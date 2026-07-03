@@ -2,6 +2,8 @@
 
 Thank you for helping improve `skill2workflow`. The project is still pre-alpha, so the most valuable contributions are small, runnable, and easy to verify.
 
+If you arrived from a developer post, start by running the fresh-checkout CLI smoke below. Then pick a contribution lane that ends in a focused test, fixture, or documentation artifact.
+
 ## Project Direction
 
 `skill2workflow` converts standard Agent `SKILL.md` files into controlled workflows that can be validated, visualized, executed, resumed, and audited.
@@ -71,7 +73,7 @@ http://localhost:4173/web/control.html
 
 ## Contribution Lanes
 
-Good first contribution lanes:
+Good first contribution lanes for developers:
 
 - Parser coverage for real-world `SKILL.md` formats
 - Workflow node types and compiler rules
