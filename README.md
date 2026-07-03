@@ -16,6 +16,17 @@ This repository is intentionally starting with a small executable harness instea
 SKILL.md -> Skill IR -> Workflow DSL -> Local Executor -> Run Log
 ```
 
+For developers, the quickest loop is:
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+PYTHONPATH=src python3 -m skill2workflow.cli compile examples/skills/approval-flow/SKILL.md -o /tmp/skill2workflow-workflow.json
+PYTHONPATH=src python3 -m skill2workflow.cli validate /tmp/skill2workflow-workflow.json --format json
+PYTHONPATH=src python3 -m skill2workflow.cli visualize /tmp/skill2workflow-workflow.json -o /tmp/skill2workflow-litegraph.json
+```
+
+No runtime dependency install is required for the current harness. Runtime code uses the Python standard library, and contribution lanes are documented in `CONTRIBUTING.md`.
+
 LiteGraph visualization, enterprise control plane features, and connector expansion are part of the staged roadmap in the approved spec.
 
 ## Visual Overview
