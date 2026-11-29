@@ -55,6 +55,13 @@ total uncompressed limit, exact member names, ZIP symlink/path safety, manifest
 digests, Workflow DSL validation, and secret-like values. Invalid bundles
 return a stable redacted report and a non-zero exit code.
 
+Both JSON members must use unique field names within every object. Repeated
+names, including equivalent JSON escape spellings and equal repeated values,
+receive the existing `invalid_json` code even when the file digests match.
+Verification never chooses the last value or repairs the archive. Recreate an
+ambiguous Bundle from reviewed, unambiguous Workflow DSL; valid Bundle bytes,
+digests and report schemas are unchanged.
+
 Publish a verified bundle into one explicit local control plane:
 
 ```bash
@@ -71,6 +78,15 @@ overwrites a different published artifact. A repeated identical publication
 is idempotent under the existing control-plane contract; a different document
 for the same workflow/version is rejected as an immutable-artifact conflict.
 
+Bundle verification and CLI DSL admission complete before state initialization;
+invalid source leaves a new destination absent and an existing destination
+untouched. Ordinary `publish` and `authoring-publish` share this admission
+ordering. The normal control plane still revalidates and enforces publication
+rules; failures after admission retain existing cleanup/transaction limits.
+
+If you have two local DSL files instead of bundles, [compare the drafts
+directly](authoring.md#compare-two-local-drafts); no packaging is needed.
+
 Review two bundles before publication:
 
 ```bash
@@ -85,6 +101,12 @@ reports only workflow identity, versions, digests, changed sections, and node
 or edge IDs. Titles, descriptions, connector requests, trigger inputs, and
 credentials never enter the report. Different workflow IDs fail closed rather
 than producing a misleading comparison.
+
+Each side's workflow digest and its changes come from the same verified read.
+For example, changing an HTTP node's JSON body from `{"enabled":true}` to
+`{"enabled":1}` lists the node ID under `changes.nodes.changed`; neither the
+field name nor its values are printed. The report identifies **where** to
+inspect, not whether the new request is safe to approve.
 
 Check a received bundle and optional trigger input without creating state or
 calling a connector:
@@ -101,6 +123,137 @@ input, input-schema, and connector-mapping admission contract. Its report is
 side-effect-free and value-free: it reports input keys/counts and mapping
 status, never input values, credentials, connector calls, or run state. A
 blocked report exits non-zero so it can gate a later `bundle-run` step.
+In text mode, a blocked input names the declared field or required mapping
+position. If the input passes its schema but omits a declared HTTP mapping
+source, the verified bundle can identify its input pointer and type as well.
+The same hint is available when `bundle-run` refuses the input before
+execution. No trigger values are printed.
+
+## Understand a received bundle before running it
+
+If a colleague sends only a `.s2w` file, you can inspect its plan without
+extracting it, obtaining credentials, or starting a run:
+
+```bash
+skill2workflow bundle-explain review.s2w --format text --execution-notes
+```
+
+The notes distinguish steps that only record progress, human decisions, and
+connector calls. For example, the Operations Analysis fixture's “Run metrics
+query command” step actually has an unconfigured HTTP connector; the notes
+identify that missing request. The runtime does not execute its prose as a
+shell command. Exit zero means the plan was explained, **not** that it is
+ready to run.
+
+Omit `--execution-notes` for a compact plan, or omit both options for the
+same [JSON explanation](workflow-explanation.md#local-cli) as ordinary DSL.
+The plan does not show request URLs, bodies, or credentials. If approval
+depends on a particular destination or payload, review the corresponding DSL
+as well. Use the check below for input and HTTP configuration.
+
+## Review HTTP requests in a received bundle
+
+For example, the author can save the **Two Approvals** draft as DSL and run
+`skill2workflow bundle-create two-stage-http.workflow.json -o review.s2w`.
+The reviewer needs only the resulting file and the installed CLI:
+
+```bash
+printf '%s\n' '{"case_id":"demo-001"}' | skill2workflow bundle-preflight review.s2w \
+  --input-stdin --http-request-checks --format text
+```
+
+For the unmodified example, expect `HTTP requests: 2 checked; 2 configured`.
+A missing request instead names its node, the DSL field to fix, and the
+recorded Skill step line if available. The original Skill need not be present.
+The command verifies the archive **before** reading the test input, does not
+extract files, and does not send either connector request. Use `--input FILE`
+instead for file input, or `--http-mapping-checks` instead of request checks
+for the mapping-only report. See [preflight profiles and limits](workflow-preflight.md#http-request-check).
+
+## Hand off the exact archive you reviewed
+
+As the reviewer, run `skill2workflow bundle-verify review.s2w`. Check that it
+exits successfully and reports `valid: true`. Copy the **top-level
+`bundle_sha256`** (the archive digest, not `workflow.sha256`) into your review
+record as `REVIEWED_SHA`. Inspect the behavior of *that* archive, then check
+the intended input against it:
+
+```bash
+skill2workflow bundle-explain review.s2w --expected-bundle-sha256 "$REVIEWED_SHA" \
+  --format text --execution-notes
+skill2workflow bundle-preflight review.s2w --expected-bundle-sha256 "$REVIEWED_SHA" \
+  --input input.json --http-request-checks --format text
+```
+
+If you approve it, send the digest with your decision through the team's
+trusted review channel. The operator sets `REVIEWED_SHA` from **that decision**,
+not by hashing the newly received file. For local publication:
+
+```bash
+skill2workflow bundle-publish review.s2w --expected-bundle-sha256 "$REVIEWED_SHA" --state-dir ./published
+```
+
+Or, for a local run instead of publication, require the same HTTP checks on
+the input that will actually be used:
+
+```bash
+skill2workflow bundle-run review.s2w --expected-bundle-sha256 "$REVIEWED_SHA" \
+  --input input.json --require-ready-http-request --state-dir ./runs
+```
+
+The value must be 64 lowercase hexadecimal characters. A mismatch exits
+non-zero before reading test input, creating state, or calling a connector.
+Matching identifies the archive bytes only: it does not authenticate the
+reviewer, pin a separate input file or service policy, or grant
+`--allow-side-effects`. Omitting the option keeps the existing behavior.
+
+If your review also recorded a [publication candidate checksum](workflow-releases.md#publish-a-reviewed-local-draft),
+add `--expected-candidate-checksum "$REVIEWED_CHECKSUM"` to `bundle-publish`.
+With both options, both checks must pass. Do not use `bundle_sha256` or the
+manifest's `workflow.sha256` as the publication candidate checksum.
+
+## Review and publish a bundle to a service
+
+When your colleague sends only `review.s2w`, you can check the workflow against
+the target service without extracting the archive. Set `SERVICE_URL` and
+`TOKEN_FILE` for that service; use `REVIEWED_SHA` from the trusted handoff above.
+
+```bash
+skill2workflow bundle-service-release-preflight review.s2w \
+  --expected-bundle-sha256 "$REVIEWED_SHA" --http-request-checks --format text \
+  --service-url "$SERVICE_URL" --auth-token-file "$TOKEN_FILE"
+skill2workflow bundle-service-release-target-review review.s2w \
+  --expected-bundle-sha256 "$REVIEWED_SHA" \
+  --service-url "$SERVICE_URL" --auth-token-file "$TOKEN_FILE"
+```
+
+The first command checks empty input by default. To check an intended input,
+add `--input input.json`; use non-secret test data since it goes to the
+service. A workflow can pass local review but be blocked by the service's
+HTTP origin policy. If input is missing, text mode uses the verified DSL
+and the submitted input to identify declared fields or mapping sources to fix.
+Neither check publishes or runs it. Inspect the target
+state: `new` means the version was free at review time, `idempotent` means it
+already matches, and `conflict` means the version contains different content.
+
+If you decide to publish, set `REVIEWED_CHECKSUM` from the reviewed preflight's
+`Candidate SHA-256` or the target review's `candidate_checksum`, **not**
+from the archive digest. Then explicitly run:
+
+```bash
+skill2workflow bundle-service-publish review.s2w \
+  --expected-bundle-sha256 "$REVIEWED_SHA" --expected-candidate-checksum "$REVIEWED_CHECKSUM" \
+  --service-url "$SERVICE_URL" --auth-token-file "$TOKEN_FILE"
+```
+
+Each command verifies the archive again and uses the DSL from that same read.
+The service never receives ZIP bytes or the manifest. The existing 1 MiB
+request-envelope limit still applies to the DSL and optional test input.
+Publishing does not promote an alias or start a run. If the receipt is
+unconfirmed, repeat the read-only target review before deciding whether to
+retry. See the [remote release contract](remote-workflow-release.md).
+
+## Run a reviewed bundle
 
 Run a verified bundle through the normal local executor without publishing it:
 
@@ -113,14 +266,38 @@ PYTHONPATH=src python3 -m skill2workflow.cli bundle-run \
 
 `bundle-run` verifies the bundle before creating run state, then uses the same
 executor, storage, retry, timeout, and credential-file boundaries as `run`.
-It always requires the same `bundle-preflight` admission report to be ready.
-When the report contains connector nodes, the operator must also pass the
+By default it requires the basic `bundle-preflight` admission report to be
+ready. This checks input and required mapping sources; it does not establish
+that an HTTP request is configured. When the report identifies connector
+side effects, the operator must also pass the
 explicit `--allow-side-effects` switch; without it the command exits before
 creating state, resolving credentials, or making a network call. With
 `--input`, the bounded input is stored under `context.input`. An authorized
 run may execute explicitly requested connector side effects, but it does not
 create a published version, promote an alias, or introduce a second execution
 authority. Invalid bundles fail before the state directory is initialized.
+
+### Require HTTP checks before creating a run
+
+Add `--require-ready-http-request` to check the verified DSL and current
+input with the same profile as `bundle-preflight --http-request-checks`.
+A missing request on a later branch, an origin disallowed by the workflow,
+or an invalid HTTP mapping can block the run **before its first node**. If
+the report is blocked, the command exits 1 and returns the 0.3.0 preflight report
+(or its text with `--format text`), not a run summary. Invalid archives,
+unreadable input, or checks that exceed the preflight limits can be refused
+without a report. None of these refusals creates run state, resolves
+credentials or calls a connector.
+
+Passing the check does **not** grant `--allow-side-effects`, resolve
+credentials, test the endpoint, or apply a remote service's policy. Once
+you separately authorize effects, the local executor can make real requests.
+It uses the verified workflow and input already checked, not a saved report
+or a second read from either file. A prior review of a different input does
+not qualify the current input. A successful run summary has the usual format;
+it is not a record of which preflight profile you selected.
+
+### Admission failures and run summaries
 
 Automation that needs a stable refusal contract can add `--format json`:
 
@@ -155,6 +332,193 @@ the run identity, status counters, and the three `context.bundle_run` evidence
 fields. It omits Workflow DSL, trigger input, node-result payloads, connector
 responses, and credentials. Without `--summary`, the existing complete local
 run-state output remains available for debugging.
+
+To check the **same run** later, keep its `run_id` and query the same local
+state directory. For example, after an operator has handled an approval:
+
+```bash
+skill2workflow show "$RUN_ID" --bundle-summary \
+  --state-dir /tmp/skill2workflow-bundle-run
+```
+
+Set `RUN_ID` to the `run_id` in the initial summary. Add `--storage sqlite`
+if that was the backend used to start the run (the default is JSON). This
+returns the same summary format with the **current** saved status, node and
+counts, including while a gate is still waiting. It does not start a new run,
+approve a gate, open the archive or call a connector. Plain `show` still
+prints the full state; use `--bundle-summary` when sharing a status update.
+
+This read needs one existing run record. A missing workspace, an ordinary
+non-Bundle run, or missing or malformed Bundle evidence produces exit code 1
+without a summary. Inspection does not initialize a workspace or infer a
+digest for older records. The reported digest comes from the trusted local
+run state; this is not a fresh verification of the archive.
+
+### Decide the gate you reviewed
+
+For a standalone local Bundle run, save and inspect its summary before making
+a decision. Use the same `RUN_ID`, state directory and storage backend throughout:
+
+```bash
+skill2workflow show "$RUN_ID" --bundle-summary --state-dir "$STATE_DIR" > gate-1.json
+# Compare the two branches without submitting either decision.
+skill2workflow resume "$RUN_ID" --reviewed-bundle-summary gate-1.json --state-dir "$STATE_DIR" --dry-run --format text
+# If you approve, require this branch's local HTTP checks to pass before recording the decision:
+skill2workflow resume "$RUN_ID" --reviewed-bundle-summary gate-1.json --state-dir "$STATE_DIR" --require-ready-http-request
+```
+
+Add `--reject` to the **decision** command to take the failure branch instead.
+Add `--storage sqlite` to both commands for a SQLite workspace. The saved
+output of `bundle-run --summary` works too. The check compares the entire
+summary, including run ID, archive digest, current node and event count, to
+the stored waiting run. Even a later visit to the same node is a new decision.
+Success returns the updated Bundle summary, not the full run payload. Check
+its `status`: the workflow may be completed, failed, or waiting again.
+
+Reusing the first summary for another gate is refused. Save a new gate in a **different file**;
+don't redirect the decision output over the review you are using. Unlike
+`show`, approving or rejecting is an execution step: the selected branch
+can call real connectors using the run's existing authorization. The summary
+is a precondition, not a signature, permission grant, or decision audit log.
+An identical copy or restored snapshot of a workspace is not distinguished
+from the original. Do not use a saved summary as an exactly-once receipt
+across copies or restores.
+
+This is for trusted standalone evaluation workspaces on a local filesystem.
+Reviewed decisions in one workspace take an OS lock; the empty
+`.bundle-decision.lock` can remain after exit and should not be deleted
+while the workspace is in use. Do not mix these decisions with unguarded
+writers or live services. Ordinary `resume RUN_ID` still decides the
+**current** gate and prints full state. For published workflows, use the
+[published approval review](human-approval.md) instead.
+
+### What does this approval cover?
+
+The dry run above reads the saved DSL and checks that `gate-1.json` still
+matches this exact waiting gate. It lists both choices; `--reject` highlights
+the rejection branch but does not decide it. For the Two Approvals example,
+the first approval can reach the first HTTP POST and the next human gate.
+The second POST belongs to a **separate** decision. Rejection in this example
+goes directly to failure, but a different workflow can run connectors on its
+rejection branch.
+
+Each branch starts at its declared target and stops at the next human gate or
+terminal node. Connector failure follows `on_fallback` in preference to
+`on_failure`; without either, it can stop as failed. A progress-only step
+does not dispatch its connector metadata. Each connector node is listed once
+per branch, with the attempt limit **per visit**. A cycle can revisit it.
+The preview includes declared paths, not a prediction that any request will
+be sent or succeed: missing HTTP targets are flagged; input, credentials,
+runtime policies, deadlines and cancellation can prevent or change execution.
+
+Use the default JSON output for automation ([preview schema](../schemas/bundle-gate-preview-0.1.0.schema.json)).
+URLs, bodies, input values, credentials and provider responses are omitted;
+review the trusted source separately if the destination or payload matters.
+Neither format opens the archive, takes a decision lock, or loads a connector
+fixture. An old summary or an invalid or oversized graph is refused rather
+than rendered as an empty branch. The preview does not reserve the gate: the
+actual decision rechecks the **original summary**, not the preview output.
+
+**Will this gate's HTTP requests work with the saved input?** Add
+`--http-request-checks` to the preview:
+
+```bash
+skill2workflow resume "$RUN_ID" --reviewed-bundle-summary gate-1.json \
+  --state-dir "$STATE_DIR" --dry-run --http-request-checks --format text
+```
+
+For example, a POST with a valid URL can still be blocked by its workflow's
+allowed origins, or a query mapping can point to an object instead of a
+scalar. The check uses the input **already saved with this run**, not a new
+input file. It evaluates the fixed request and input mappings of each distinct
+HTTP action or HTTP assertion on either branch; one blocked node doesn't hide
+the others. It doesn't check later approvals or change the declared paths.
+“Passed” does not test credentials, deployment policy, provider availability
+or assertion results. No decision, credential lookup or network call occurs.
+
+Omit `--format text` for the [detailed JSON schema](../schemas/bundle-gate-preview-0.2.0.schema.json):
+`http_request_checks` lists each node ID with `passed` or `blocked` and a
+fixed issue code (or `null` on pass). The exit code is **0 for a completed
+preview**, even with blocked nodes; inspect the rows for the branch you
+plan to choose. Stale evidence or an exceeded work/report limit fails without
+a partial report. Without the flag, JSON stays at preview version 0.1.0.
+
+### Stop a decision before a known HTTP failure
+
+Use `--require-ready-http-request` on the **actual reviewed decision**.
+Suppose one approval covers two HTTP actions: the first POST is configured,
+but the second targets an origin the workflow does not allow. Ordinary
+approval can send the first POST before the second fails. The guard checks
+both before recording the choice, so neither request is sent in this case.
+
+- Only the **chosen** branch is checked (approval by default, rejection with
+  `--reject`). Possible fallback paths count, even if never taken. A broken
+  approval branch does not prevent a rejection that goes straight to a stop.
+  The stored graph itself must still be valid and within the review limits.
+  Each later human gate needs its own summary and decision.
+- The check uses the saved input and DSL under the existing decision lock,
+  before opening credentials or connector fixtures. It does not trust a
+  prior preview. A blocked request or exceeded check limit returns exit 1
+  with a diagnostic on stderr and no decision summary. The run is unchanged;
+  the workspace's empty decision lock file may remain.
+- A pass submits the choice immediately and returns the usual Bundle summary.
+  It is not a dry run or a transaction across external systems: a provider
+  can fail after an earlier effect. External connectors and credential
+  availability are not checked. The flag grants no additional permissions.
+
+For a read-only comparison, use `--dry-run --http-request-checks` instead.
+Omitting the guard keeps the existing decision behavior. It is not required
+on `--outcome-only`; if retained, the lookup still only reads the outcome.
+
+### Recover a decision when the terminal disconnects
+
+If you didn't receive the decision result, add **`--outcome-only`** to the
+original reviewed command. Keep its run ID, state directory, storage backend,
+original summary file, and `--reject` if you chose rejection. For example,
+to check whether you approved the first gate:
+
+```bash
+skill2workflow resume "$RUN_ID" --reviewed-bundle-summary gate-1.json \
+  --state-dir "$STATE_DIR" --outcome-only
+```
+
+| `status` | Exit | Meaning |
+| --- | --- | --- |
+| `recorded` | 0 | The decision recorded immediately after this gate's waiting event matches your choice. |
+| `different_decision` | 1 | That event records the opposite choice. Read `recorded_approved` to see which. |
+| `unconfirmed` | 1 | The saved run doesn't establish a decision for that observation. Don't resubmit on this evidence. |
+
+The lookup reads one bounded run record. It checks the Bundle identity and
+the original gate occurrence, even after later decisions or repeat visits to
+the same node. It doesn't take the decision lock, load credentials or connector
+fixtures, execute a branch, or repair state. An unreadable or mismatched Bundle
+identity fails without an outcome report. Existing JSON and SQLite runs need
+no migration. The output uses the [approval outcome schema](../schemas/approval-outcome-0.1.0.schema.json).
+
+Use `show --bundle-summary` to inspect **where the run is now**. Neither the
+current status nor a recorded gate decision proves which operator submitted a
+command or that an external request completed. If the writer may still be
+running, repeat the **read-only** lookup before considering another action.
+
+If the local reviewed decision receives **Ctrl+C**, the CLI exits with code
+130. Before it releases its decision lock, it checks the last saved state:
+
+| Last saved checkpoint | What Ctrl+C leaves behind |
+| --- | --- |
+| The original gate is still waiting | The gate is unchanged. If SQLite had claimed a ticket for this decision, the writer releases just that ticket. |
+| The decision is recorded and its branch is running | The decision stays recorded. The run becomes `interrupted`, with one `run_interrupted` event at the last saved node. |
+| The run already reached another gate or a terminal state | The newer checkpoint is preserved. |
+
+This cleanup does **not** retry, cancel, or compensate a provider call. A
+recorded approval and an interrupted run can both be correct. If an HTTP
+request had started, check the provider's own records before taking action.
+JSON replaces owned checkpoints as complete files; SQLite settles only this
+invocation's ticket in a transaction. Neither backend scans other runs.
+
+A hard kill, power loss, or unavailable storage can prevent cleanup. Even
+after the process stops, `show --bundle-summary` may then report `running`;
+it is the **saved** status, not a process liveness check. An outcome lookup
+never changes this status or repairs old runs.
 
 Every successful `bundle-run` also stores a compact `context.bundle_run`
 metadata object with `bundle_verified`, `side_effects_authorized`, and the

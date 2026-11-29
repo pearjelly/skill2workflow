@@ -2,6 +2,150 @@
 
 The example pack shows how standard Agent `SKILL.md` files become controlled Workflow DSL fixtures. Each example keeps Workflow DSL as the execution truth source; LiteGraph JSON is committed only as an inspectable visual fixture.
 
+## Preview a bundled Skill
+
+Run `skill2workflow example-skill` to list the bundled source-backed examples.
+To try one **without copying a file**, preview it with an unused absolute root:
+
+```bash
+skill2workflow quickstart --example approval-flow --root /tmp/approval-preview --dry-run --format text
+```
+
+Choose according to what you want to test:
+
+| Bundled Skill | What to expect from Quickstart |
+| --- | --- |
+| `approval-flow` | Ready with no input. Remove `--dry-run` to create a workspace waiting at the human gate. |
+| `http-action-flow` · `two-stage-http` | Supply non-secret JSON with `--input FILE` or `--input-stdin`: string fields `record_id` and `title` for the first, or `case_id` for the second. The HTTP endpoints are placeholders; preview does not send a request. |
+| `http-operation-retry` | Supply non-secret strings `operation_id` and `title`. One approval covers the initial POST and up to one retry. Use only with an API that deduplicates that body field. |
+| `customer-service-escalation` · `risk-review` · `sales-follow-up` | Refused as shipped: each has an inferred HTTP action without a request. Export and edit the Skill if you intend to run it. |
+| `operations-analysis` | Refused as shipped: a tool precedes the first approval. Review the order and configure the intended request in a local copy. |
+
+Use `--example` for the unchanged bundled source or `--skill` for your edited
+copy, not both. Neither option changes approval or request checks.
+
+To try the HTTP example, start with no input:
+
+```bash
+skill2workflow quickstart --example http-action-flow --root /tmp/http-preview --dry-run --format text
+```
+
+`BLOCKED` is expected. The two input corrections identify `/record_id` and
+`/title` as JSON strings. Pipe in a synthetic object to check the correction:
+
+```bash
+printf '%s\n' '{"record_id":"demo-001","title":"Review a demo task"}' | \
+  skill2workflow quickstart --example http-action-flow --root /tmp/http-preview --dry-run --format text --input-stdin
+```
+
+This reports `READY`. Neither preview creates the workspace or contacts an
+endpoint. If you already have a file, use `--input input.json` instead.
+
+## Rehearse a POST after an ambiguous response
+
+Run `skill2workflow rehearse http-operation-retry` after installation. Type
+`approve`: a local receiver records one operation, then returns HTTP 503.
+The executor repeats the POST with the same operation ID. The receiver
+recognizes it and returns 200 without a second write. Compare the saved
+attempt report with the independent receiver count: **2 POST requests; 1
+provider write**. With `reject` neither request is sent. No account, real
+credential or external API is used; the temporary SQLite and receiver state
+are discarded on exit.
+
+Export the source with `skill2workflow example-skill http-operation-retry`.
+It uses ordinary body mappings plus an [explicit node retry](skill-http-actions.md#declare-a-retry).
+The receiver is a single-process demonstration, not a production deduplication
+store. A real API must enforce its own key contract; sending an ID alone
+does not make a POST safe to repeat.
+
+## Rehearse two approvals locally
+
+With the CLI installed, run:
+
+```bash
+skill2workflow rehearse two-stage-http
+```
+
+Start by typing `approve` at the first prompt, then `reject` at the second.
+You should see `Receiver observed: POST /prepare` followed by
+`Run status: failed (gate rejected)`. The first POST happened; rejecting the
+second gate does not undo it. The `SQLite audit` line shows the choices read
+back from the run's audit records; the receiver line independently reports
+the mapped POSTs it accepted. Run the command again and try other choices:
+
+| Your decisions | What the local receiver observes |
+| --- | --- |
+| Reject first | No requests |
+| Approve first, reject second | Only `POST /prepare` |
+| Approve both | `POST /prepare`, then `POST /commit` |
+
+This runs the actual bundled Skill through compilation, local publication,
+SQLite execution and two separate human gates. Only the two reserved HTTP
+targets in the temporary DSL are rebound to this process's IPv4 loopback
+receiver. It uses synthetic input; no checkout, API key, external service or
+chosen port is required. The receiver counts a POST only when its path and
+mapped body match the expected stage. It is not a test of a real provider.
+
+Type `quit` to leave without deciding the current gate. A blank or unrecognized
+word does not approve. End-of-input at a prompt stops with exit 1; Ctrl+C
+exits 130. Finishing either branch or typing `quit` exits 0. The receiver
+closes and the temporary state is removed on normal exit: this is a
+walkthrough, not a resumable workspace. For a persistent run, use
+[Quickstart](quickstart.md).
+
+## Rehearse an HTTP result check
+
+Can an approved run fail even when **both HTTP requests succeed**? Try the
+installed example with the local provider set to “not ready”:
+
+```bash
+skill2workflow rehearse http-action-flow --provider-result not-ready
+```
+
+Type `approve`. The POST creates a synthetic record; the GET reads the status
+of **that same record** using the mapped input ID. The receiver accepts the
+POST with 201 and returns 200 for the status check, but its JSON says
+`{"ready":false}`. The CLI reads back the connector results from SQLite:
+
+```text
+POST /tasks: HTTP 201 (accepted)
+GET /tasks/status: HTTP 200
+Assertion /ready == true: not matched
+Delivery step: not reached. The accepted POST was not rolled back.
+Run status: failed
+```
+
+Run `skill2workflow rehearse http-action-flow` for the default “ready” result
+and approve again. Both HTTP status codes stay the same, but the assertion now
+matches and the delivery step is recorded. That step marks progress; it does
+not send a separate delivery. Try `reject` at the gate to prevent **both**
+requests. Approval covers this POST and its read-back, not two separate gates.
+
+The example's credential handle is resolved only from a generated in-memory
+fixture. No account, credential file, custom URL, or real business input is
+needed. The temporary workspace and receiver have the same lifetime as the
+two-approval rehearsal. An observed mismatch is an expected demonstration
+and exits 0; inability to verify the saved evidence exits nonzero.
+
+## Copy a source Skill from an installation
+
+You don't need a checkout. In a new, empty directory, copy the two-stage example
+(the shell redirection would overwrite an existing `SKILL.md`):
+
+```bash
+skill2workflow example-skill two-stage-http > SKILL.md
+skill2workflow compile SKILL.md -o workflow.json
+printf '%s\n' '{"case_id":"demo-001"}' | skill2workflow preflight workflow.json --input-stdin --http-request-checks --format text
+```
+
+The unmodified example reports `READY` and `HTTP requests: 2 checked; 2 configured`.
+The two HTTP node rows point back to lines 19 and 21 of the copied Skill.
+Preflight does not send either request. Edit the copied steps, then repeat the compile and
+preflight commands to check your changes. The compiler records the source path you
+supplied, so a copy compiled as `SKILL.md` has different source references from
+the repository fixture. The HTTP connector fixture has no source Skill; its DSL
+is listed separately below.
+
 ## Example Matrix
 
 | Scenario | Source Skill | Workflow DSL | LiteGraph | Control Pattern |
@@ -13,6 +157,8 @@ The example pack shows how standard Agent `SKILL.md` files become controlled Wor
 | Operations analysis | `examples/skills/operations-analysis/SKILL.md` | `examples/workflows/operations-analysis.workflow.json` | `examples/workflows/operations-analysis.litegraph.json` | Metrics query, threshold check, owner confirmation |
 | HTTP connector | n/a | `examples/workflows/http-connector.workflow.json` | `examples/workflows/http-connector.litegraph.json` | Editable HTTP connector request and body input-mapping fixture |
 | Skill HTTP action | `examples/skills/http-action-flow/SKILL.md` | `examples/workflows/http-action-flow.workflow.json` | `examples/workflows/http-action-flow.litegraph.json` | Explicit approval, mapped POST, credential handles, and executable result check |
+| Two-stage HTTP action | `examples/skills/two-stage-http/SKILL.md` | `examples/workflows/two-stage-http.workflow.json` | `examples/workflows/two-stage-http.litegraph.json` | Separately reviewed gates before two mapped POST actions |
+| Provider-deduplicated operation | [Skill](../examples/skills/http-operation-retry/SKILL.md) | [Workflow](../examples/workflows/http-operation-retry.workflow.json) | [LiteGraph](../examples/workflows/http-operation-retry.litegraph.json) | One gate covers the initial POST and one retry with a stable body key |
 | Local external connector | `examples/connectors/local_echo_connector.py` | runtime-generated | n/a | Explicitly loaded external connector fixture with credential and audit redaction |
 | Lark/Feishu task connector | `examples/connectors/lark_task_connector.py` | runtime-generated | n/a | Explicitly loaded product-shaped dry-run connector package with compact audit metadata |
 | Lark/Feishu task pilot | `examples/connectors/lark_task_connector.py` | runtime-generated | runtime-generated | Sales renewal risk workflow with manual gate before dry-run owner task handoff |
@@ -51,21 +197,49 @@ http://localhost:4173/web/
 
 ## Scenario Notes
 
+The approval and four enterprise scenarios are **control-shape fixtures**, not
+ready-to-run business integrations. The runtime does not execute shell or code
+instructions. Ordinary steps and text-only verification record progress rather
+than performing or verifying business work. Inferred command steps have an
+unconfigured HTTP connector and must be deliberately configured before use;
+hard-gate prose alone does not enforce an approval. Review actual node behavior:
+
+```bash
+skill2workflow explain examples/workflows/sales-follow-up.workflow.json \
+  --format text --execution-notes
+```
+
+For a source-first executable approval/action/check path, use the
+[Skill HTTP action example](skill-http-actions.md), with reviewed endpoints,
+input and credential handles. Compilation or a completed example run alone is
+not evidence that CRM updates, messages or business checks were performed.
+
 ### Sales Follow-Up
 
-This example keeps customer-facing sales activity controlled. The workflow requires the account owner to approve the follow-up before the CRM update command can run, then verifies the audit trail.
+This shape places an account-owner human gate before a CRM update placeholder.
+It does not send a follow-up or update CRM as committed. Bind a reviewed action
+and replace the text-only audit check with an explicit assertion when automated
+business evidence is intended.
 
 ### Customer Service Escalation
 
-This example separates support triage from escalation authority. It checks SLA context, drafts an escalation plan, pauses for support lead approval, runs the handoff command, and verifies acknowledgement.
+This shape separates recorded triage and escalation preparation from a support
+lead's decision. The handoff action is an HTTP placeholder; SLA and acknowledgement
+checks are descriptive verification nodes, not executable checks.
 
 ### Risk Review
 
-This example models a risk decision where the AI can collect and summarize evidence but cannot apply a hold, release, or escalation state without analyst approval.
+This shape illustrates an analyst decision before a disposition placeholder.
+It does not collect evidence, run a risk model, apply a hold/release or verify
+the resulting record without separately configured actions and checks.
 
 ### Operations Analysis
 
-This example starts with a metrics query command, checks threshold breaches, drafts an operating narrative, waits for business owner confirmation, and verifies that every action has an owner and due date.
+This shape has an unconfigured query before the owner decision, so the committed
+runtime path fails at that request rather than collecting metrics. Threshold
+and follow-up checks are descriptive. It is not accepted by controlled
+quickstart's approval-before-connector rule; use the HTTP action example above
+for that first-use journey.
 
 ### HTTP Connector
 
@@ -80,6 +254,52 @@ a separate credential provider for the header handle. It defaults action
 responses to metadata-only retention and adds no retries. See the
 [declaration and published-run guide](skill-http-actions.md); the installed-wheel
 qualification uses a real isolated loopback server, not a live provider.
+
+### Two-stage HTTP action
+
+This source-first example places a separate human decision before each POST.
+It maps the same non-secret `case_id` into both bodies; the first approval
+does not authorize the second action. The checked-in `example.invalid` origins
+are placeholders, not a working service. Before any real use, review and
+replace both URLs and allowed origins, arrange any necessary credentials
+separately, and confirm the provider's side-effect and retry semantics.
+
+To review the compiled flow without making requests:
+
+```bash
+PYTHONPATH=src python3 -m skill2workflow.cli explain examples/workflows/two-stage-http.workflow.json --format text --execution-notes
+```
+
+In the [installed editor](installed-ui.md), select **Two Approvals**
+and click **Load Example**. Follow the success path on the canvas: each
+**Review** node precedes its own **Submit** action. Under **Workflow input**,
+enter `{"case_id":"demo-001"}` and click **Check HTTP requests** to check both
+actions and their mappings. Compare with `{}` to see the missing required
+field. To repeat the check outside the browser, choose **Save DSL**. In the
+directory containing that downloaded file, run:
+
+```bash
+printf '%s\n' '{"case_id":"demo-001"}' | skill2workflow preflight \
+  two-stage-http.workflow.json --input-stdin --http-request-checks --format text
+```
+
+The installed CLI should print `READY`; replacing the object with `{}`
+prints `BLOCKED` and exits 1. No checkout or saved test-input file is
+needed. Neither check approves a gate or contacts an endpoint.
+
+For a configured copy, [controlled quickstart](quickstart.md) starts at the
+first gate. After approving it, inspect the current run again before deciding
+the second gate. The generated approval command is bound to the first waiting
+event and must not be reused for the second; use
+[`approval-review` to get fresh guarded commands](quickstart.md#refresh-commands-for-a-later-gate).
+Rejecting the second gate
+prevents its POST but does not undo the first. Neither approval nor replay
+protection guarantees exactly-once effects or reversibility. The example uses
+metadata-only response retention and no automatic retries; it does not verify
+the business outcome.
+
+To exercise these paths without editing an endpoint, use the
+[local two-approval rehearsal](#rehearse-two-approvals-locally).
 
 ### Local External Connector Prototype
 
@@ -143,8 +363,12 @@ Use it when evaluating whether trigger input, body/query connector mapping, cred
 - every source skill must compile to its committed Workflow DSL fixture
 - every Workflow DSL fixture must render to its committed LiteGraph fixture
 
+When changing a bundled source, also check its `example-skill` export and its
+named Quickstart preview against the guide above. A source that cannot start
+as shipped should explain why, not silently fall back to the default Skill.
+
 Run the focused check with:
 
 ```bash
-PYTHONPATH=src python3 -m unittest tests.test_examples -v
+PYTHONPATH=src python3 -m unittest tests.test_examples tests.test_example_skill_cli -v
 ```

@@ -16,11 +16,16 @@ POST /api/v1/recurring-schedules/{schedule_id}/disable
 POST /api/v1/recurring-schedules/{schedule_id}/enable
 ```
 
-For stale-inventory protection, an operator may instead send exactly one
-`expected_next_run_at` field:
+For stale-inventory protection, send the observed `expected_next_run_at`.
+Add the optional `expected_revision` from the
+[same edit-state read](remote-schedule-update.md#read-the-revision-before-editing)
+to also guard against a configuration change:
 
 ```json
-{"expected_next_run_at": "2026-08-11T01:00:00+00:00"}
+{
+  "expected_next_run_at": "2026-08-11T01:00:00+00:00",
+  "expected_revision": "schedrev_0123456789abcdef0123456789abcdef"
+}
 ```
 
 The value is compared with the persisted schedule inside the same
@@ -29,6 +34,12 @@ HTTP `409` with `recurring schedule action precondition failed`; malformed or
 null values return `400`. Omitting the field retains the original idempotent
 action behavior for compatibility. A successful action still returns the
 same fixed response schema and never exposes trigger input.
+
+When both guards are supplied, add a fresh `--operation-id`
+(`operation_id` in JSON) to enable
+[read-only receipt lookup](remote-schedule-update.md#recover-an-unconfirmed-update).
+Legacy empty, cursor-only and revision-guarded requests still work without a
+receipt. The identifier does not change the action response.
 
 `schedule_id` is limited to 128 letters, numbers, `_`, `-`, and `.`. The
 service must be ready before a mutation is accepted. The response is the
@@ -45,10 +56,11 @@ contract:
 }
 ```
 
-The write is idempotent. Repeating the same action returns `200` with
-`changed: false`; it does not create another state transition. Unknown IDs
-return a fixed `404`, malformed bodies return `400`, and authentication or
-service failures do not disclose scheduler state.
+Without an operation identifier, repeating the same action with matching
+preconditions returns `200` with `changed: false`; it does not create another
+transition. A retained operation identifier is for lookup, not resubmission.
+Unknown IDs return a fixed `404`, malformed bodies return `400`, and
+authentication or service failures do not disclose scheduler state.
 
 The transition uses the recurring store's existing `BEGIN IMMEDIATE` SQLite
 transaction, so it serializes with due-dispatch claims. The authenticated
@@ -59,10 +71,13 @@ the source of truth for scheduler state, while the control audit records the
 operator evidence after that state transaction succeeds.
 
 If the scheduler commit succeeds but the control-audit append fails, the action
-can return `503` after the requested enabled state is already durable. Retry the
-same enable/disable endpoint after recovery. Because the transition is
-idempotent, the retry returns `200` with `changed: false` and completes the
-missing operator evidence; it never manufactures a second state transition.
+can return `503` after the requested enabled state is already durable. Read the
+original receipt first if the action opted in. Otherwise read the current edit
+state and review the outcome before retrying after recovery. With
+matching preconditions and the desired enabled state already set, a retry
+returns `200` with `changed: false` and completes the missing operator evidence
+without a second transition. An old revision is rejected rather than retried
+without protection.
 
 ## CLI
 
@@ -84,6 +99,7 @@ PYTHONPATH=src python3 -m skill2workflow.cli service-schedule-enable \
 PYTHONPATH=src python3 -m skill2workflow.cli service-schedule-disable \
   schedule_hourly_report \
   --expected-next-run-at 2026-08-11T01:00:00+00:00 \
+  --expected-revision schedrev_0123456789abcdef0123456789abcdef \
   --service-url http://127.0.0.1:8080 \
   --auth-token-file /path/to/ingress.token
 ```

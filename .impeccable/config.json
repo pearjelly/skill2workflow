@@ -1,0 +1,26 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "codex-grid-background",
+        "value": "*",
+        "files": [
+          "web/styles.css"
+        ],
+        "createdAt": "2026-10-27T22:59:05.355Z",
+        "reason": "Existing node-editor canvas uses a grid as a graph workspace, as documented in the surface brief."
+      },
+      {
+        "rule": "codex-grid-background",
+        "value": "*",
+        "files": [
+          "web/index.html"
+        ],
+        "createdAt": "2026-10-27T22:59:20.165Z",
+        "reason": "Existing graph-editor canvas uses a grid as a workspace, as documented in the surface brief."
+      }
+    ]
+  }
+}

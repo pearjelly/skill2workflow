@@ -37,6 +37,8 @@ skill2workflow service-recurring-schedules \
 
 The CLI keeps the token out of argv, disables proxies and redirects, validates
 the response headers and schema, and prints only the fixed redacted contract.
+For a guarded edit, [read one schedule's revision and cursor together](remote-schedule-update.md#read-the-revision-before-editing)
+with `service-recurring-schedule-get`; the bounded inventory is for discovery.
 Use the protected `service-schedule-enable` and `service-schedule-disable`
 commands for deliberate remote changes, or the local `schedule-enable`,
 `schedule-disable`, and `schedule-dispatches` commands on the service host.

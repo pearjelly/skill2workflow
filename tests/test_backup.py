@@ -1,17 +1,21 @@
+import errno
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from skill2workflow import backup as backup_module
 from skill2workflow.backup import (
     BACKUP_RETENTION_PLAN_SCHEMA_VERSION,
     BACKUP_RETENTION_POLICY_SCHEMA_VERSION,
@@ -27,6 +31,8 @@ from skill2workflow.backup import (
     build_remote_backup_retention_plan,
     create_state_backup,
     inspect_state_backup_readiness,
+    _validate_database,
+    _validate_runtime_state,
     _iter_workflow_artifact_records,
     list_state_backups,
     normalize_backup_retention_policy,
@@ -39,6 +45,737 @@ from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringSched
 
 
 class StateBackupTests(TestCase):
+    def test_local_backup_readiness_text_explains_real_lease_and_preserves_state(self):
+        from skill2workflow.cli import main
+
+        with TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'private-state-canary'
+            _populate_state(state)
+            dispatcher = RecurringScheduleDispatcher(state, owner_id='private-owner-canary', lease_seconds=30)
+            try:
+                self.assertTrue(dispatcher.try_acquire(now_epoch=time.time()))
+                for blocked in (True, False):
+                    if not blocked:
+                        dispatcher.release()
+                    before = {p.relative_to(state): p.read_bytes() for p in state.rglob('*')
+                              if p.is_file() and not p.name.endswith('-shm')
+                              and (not p.name.endswith('-wal') or p.stat().st_size)}
+                    output, error = StringIO(), StringIO()
+                    with redirect_stdout(output), redirect_stderr(error):
+                        status = main(['backup-readiness', '--state-dir', str(state), '--format', 'text'])
+                    self.assertEqual(status, 1 if blocked else 0)
+                    text = output.getvalue()
+                    self.assertEqual(error.getvalue(), '')
+                    self.assertTrue(text.startswith('Backup preflight: ' + ('BLOCKED' if blocked else 'READY') + '\n'))
+                    self.assertIn('Database boundary: 3', text)
+                    self.assertIn('Workflow artifacts checked: 1', text)
+                    self.assertIn('not proof of process exit, a writer lock or a clean run audit', text)
+                    self.assertIn('No backup was created', text)
+                    self.assertIn('Keep the service and other writers stopped', text)
+                    if blocked:
+                        self.assertIn('wait for the lease to expire', text)
+                        self.assertIn('Do not delete or edit the lease', text)
+                    else:
+                        self.assertIn('Run backup, then backup-verify', text)
+                    for canary in (tmp, 'private-state-canary', 'private-owner-canary', 'workflow_backup', 'preserved'):
+                        self.assertNotIn(canary, text)
+                    after = {p.relative_to(state): p.read_bytes() for p in state.rglob('*')
+                             if p.is_file() and not p.name.endswith('-shm')
+                             and (not p.name.endswith('-wal') or p.stat().st_size)}
+                    self.assertEqual(after, before)
+            finally:
+                dispatcher.release()
+
+    def test_local_backup_readiness_text_retains_refusal_and_interrupt_exits(self):
+        from skill2workflow.cli import main
+
+        with TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'missing-state-canary'
+            arguments = ['backup-readiness', '--state-dir', str(state), '--format', 'text']
+            for failure, status, expected in ((None, 2, 'backup readiness unavailable\n'),
+                                              (ValueError('private-error-canary'), 2, 'backup readiness unavailable\n'),
+                                              (OSError('private-path-canary'), 2, 'backup readiness unavailable\n'),
+                                              (sqlite3.DatabaseError('private-database-canary'), 2, 'backup readiness unavailable\n'),
+                                              (KeyboardInterrupt(), 130, 'backup readiness interrupted\n')):
+                output, error = StringIO(), StringIO()
+                source = (patch.object(backup_module, 'build_state_backup_readiness_report', side_effect=failure)
+                          if failure is not None else nullcontext())
+                with source, redirect_stdout(output), redirect_stderr(error):
+                    self.assertEqual(main(arguments), status)
+                self.assertEqual((output.getvalue(), error.getvalue()), ('', expected))
+                self.assertFalse(state.exists())
+
+    def test_local_backup_readiness_explicit_json_and_legacy_text_keep_read_only_boundary(self):
+        from skill2workflow.cli import main
+
+        with TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'state'
+            _populate_state(state)
+            (state / 'state-layout.json').unlink()
+            (state / 'scheduler.sqlite3').unlink()
+            before = {p.relative_to(state): p.read_bytes() for p in state.rglob('*') if p.is_file()}
+            reports = []
+            for extra in ([], ['--format', 'json'], ['--format', 'text']):
+                output, error = StringIO(), StringIO()
+                with redirect_stdout(output), redirect_stderr(error):
+                    self.assertEqual(main(['backup-readiness', '--state-dir', str(state), *extra]), 0)
+                self.assertEqual(error.getvalue(), '')
+                reports.append(output.getvalue())
+            self.assertEqual(reports[0], reports[1])
+            self.assertTrue(json.loads(reports[0])['scheduler_database_synthesized'])
+            self.assertIn('Legacy state has no scheduler database', reports[2])
+            self.assertIn('Upgrade a separate copy before starting the current service', reports[2])
+            self.assertEqual({p.relative_to(state): p.read_bytes() for p in state.rglob('*') if p.is_file()}, before)
+
+    def test_local_backup_readiness_checks_real_lease_without_writing_state(self):
+        from skill2workflow.backup import build_state_backup_readiness_report
+        from skill2workflow.cli import main
+
+        with TemporaryDirectory() as tmp:
+            state = Path(tmp) / "private-state"
+            _populate_state(state)
+            dispatcher = RecurringScheduleDispatcher(state, owner_id="private-lease-owner", lease_seconds=30)
+            args = ["backup-readiness", "--state-dir", str(state)]
+
+            def durable_files():
+                return {p.relative_to(state): p.read_bytes() for p in state.rglob("*")
+                        if p.is_file() and not p.name.endswith("-shm")
+                        and (not p.name.endswith("-wal") or p.stat().st_size)}
+
+            try:
+                self.assertTrue(dispatcher.try_acquire(now_epoch=time.time()))
+                for blocked in (True, False):
+                    if not blocked:
+                        dispatcher.release()
+                    expected = build_state_backup_readiness_report(state)
+                    self.assertEqual(expected["active_scheduler_lease"], blocked)
+                    before = durable_files()
+                    output, error = StringIO(), StringIO()
+                    with redirect_stdout(output), redirect_stderr(error):
+                        status = main(args)
+                    self.assertEqual(status, 1 if blocked else 0)
+                    self.assertEqual(error.getvalue(), "")
+                    self.assertEqual(json.loads(output.getvalue()), expected)
+                    self.assertNotIn("private-lease-owner", output.getvalue())
+                    self.assertNotIn(tmp, output.getvalue())
+                    self.assertEqual(durable_files(), before)
+            finally:
+                dispatcher.release()
+
+    def test_local_backup_readiness_refuses_missing_or_damaged_state_and_handles_interrupt(self):
+        from skill2workflow.cli import main
+
+        with TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "not-initialized"
+            state = Path(tmp) / "private-state"
+            _populate_state(state)
+            artifact = next((state / "workflows").rglob("*.json"))
+            artifact.write_text('{"private-workflow-content":true}', encoding="utf-8")
+            for path in (missing, state):
+                with self.subTest(path=path.name):
+                    output, error = StringIO(), StringIO()
+                    with redirect_stdout(output), redirect_stderr(error):
+                        status = main(["backup-readiness", "--state-dir", str(path)])
+                    self.assertEqual((status, output.getvalue(), error.getvalue()),
+                                     (2, "", "backup readiness unavailable\n"))
+            self.assertFalse(missing.exists())
+            output, error = StringIO(), StringIO()
+            with patch("skill2workflow.backup.build_state_backup_readiness_report", side_effect=KeyboardInterrupt), \
+                    redirect_stdout(output), redirect_stderr(error):
+                status = main(["backup-readiness", "--state-dir", str(state)])
+            self.assertEqual((status, output.getvalue(), error.getvalue()),
+                             (130, "", "backup readiness interrupted\n"))
+
+    def test_restore_refuses_member_or_parent_link_replaced_after_verification(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            _populate_state(source)
+            original = backup_module._verify_backup_directory
+
+            for relative in ("runs.sqlite3", "workflows"):
+                with self.subTest(relative=relative):
+                    backup = root / (relative + "-backup")
+                    output = root / (relative + "-restore")
+                    moved = root / (relative + "-saved")
+                    create_state_backup(source, backup)
+
+                    def verify_then_replace(directory):
+                        manifest = original(directory)
+                        member = directory / relative
+                        member.rename(moved)
+                        member.symlink_to(moved, target_is_directory=relative == "workflows")
+                        return manifest
+
+                    with patch.object(backup_module, "_verify_backup_directory", side_effect=verify_then_replace):
+                        with self.assertRaisesRegex(ValueError, "backup file changed during restore"):
+                            restore_state_backup(backup, output)
+                    self.assertFalse(output.exists())
+                    self.assertEqual(list(root.glob(".*.restore-*")), [])
+                    self.assertTrue((backup / relative).is_symlink())
+                    self.assertTrue(moved.exists())
+
+    def test_backup_member_open_cannot_block_on_a_fifo_replacement(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source, backup = root / "source", root / "backup"
+            _populate_state(source)
+            create_state_backup(source, backup)
+            member = backup / "runs.sqlite3"
+            replacement = root / "pending"
+            os.mkfifo(replacement, mode=0o600)
+            original_open, original_path_open = os.open, Path.open
+            swaps = []
+
+            def guarded_open(path, flags, *args, **kwargs):
+                if Path(path) in (member, Path(member.name)):
+                    self.assertTrue(flags & os.O_NONBLOCK)
+                    replacement.replace(member)
+                    swaps.append(True)
+                return original_open(path, flags, *args, **kwargs)
+
+            def guard_path_open(path, *args, **kwargs):
+                self.assertNotEqual(path, member, "backup members need descriptor-bound nonblocking opens")
+                return original_path_open(path, *args, **kwargs)
+
+            with patch("os.open", guarded_open), patch.object(Path, "open", guard_path_open):
+                with self.assertRaisesRegex(ValueError, "backup file changed"):
+                    verify_state_backup(backup)
+            self.assertEqual(swaps, [True])
+
+    def test_restore_reads_at_most_one_extra_byte_if_a_member_grows_during_copy(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source, backup, output = root / "source", root / "backup", root / "restore"
+            _populate_state(source)
+            create_state_backup(source, backup)
+            member = backup / "runs.sqlite3"
+            length = member.stat().st_size
+            original_verify = backup_module._verify_backup_directory
+            original_open, original_read = os.open, os.read
+            copying = False
+            member_fd = None
+            lengths = []
+
+            def verify_then_copy(directory):
+                nonlocal copying
+                manifest = original_verify(directory)
+                copying = True
+                return manifest
+
+            def record_open(path, flags, *args, **kwargs):
+                nonlocal member_fd
+                fd = original_open(path, flags, *args, **kwargs)
+                if copying and Path(path) in (member, Path(member.name)):
+                    member_fd = fd
+                return fd
+
+            def grow_before_read(fd, count):
+                if fd != member_fd:
+                    return original_read(fd, count)
+                if not lengths:
+                    with member.open("ab") as handle:
+                        handle.write(b" " * 4096)
+                chunk = original_read(fd, count)
+                lengths.append(len(chunk))
+                return chunk
+
+            with patch.object(backup_module, "_verify_backup_directory", side_effect=verify_then_copy), \
+                    patch("os.open", record_open), patch("os.read", grow_before_read):
+                with self.assertRaisesRegex(ValueError, "backup file changed during restore"):
+                    restore_state_backup(backup, output)
+            self.assertEqual(sum(lengths), length + 1)
+            self.assertEqual(member.stat().st_size, length + 4096)
+            self.assertFalse(output.exists())
+            self.assertEqual(set(root.iterdir()), {source, backup})
+
+    def test_undeclared_tree_entries_are_invalid_without_following_them(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, backup = root / "source", root / "backup"
+            _populate_state(source)
+            create_state_backup(source, backup)
+            extra = backup / "extra"
+            for kind in ("directory", "symlink", "fifo"):
+                with self.subTest(kind=kind):
+                    if kind == "directory":
+                        extra.mkdir()
+                    elif kind == "symlink":
+                        extra.symlink_to(root / "missing")
+                    else:
+                        os.mkfifo(extra)
+                    try:
+                        with self.assertRaisesRegex(ValueError, "backup directory contains undeclared or missing files"):
+                            verify_state_backup(backup)
+                    finally:
+                        if kind == "directory":
+                            extra.rmdir()
+                        else:
+                            extra.unlink()
+            self.assertEqual(verify_state_backup(backup)["status"], "valid")
+
+    def test_created_backup_report_does_not_reopen_published_manifest(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source, output = root / "source", root / "backup"
+            _populate_state(source)
+            read_text = Path.read_text
+            original_open = os.open
+
+            def fail_if_published(path, *args, **kwargs):
+                if path == output / "manifest.json":
+                    raise PermissionError("injected post-publication I/O failure")
+                return read_text(path, *args, **kwargs)
+
+            def fail_open_if_published(path, flags, *args, **kwargs):
+                if Path(path) == output / "manifest.json":
+                    raise PermissionError("injected post-publication I/O failure")
+                return original_open(path, flags, *args, **kwargs)
+
+            with patch.object(Path, "read_text", fail_if_published), patch("os.open", fail_open_if_published):
+                report = create_state_backup(source, output)
+
+            self.assertEqual(report["status"], "created")
+            self.assertEqual({**report, "status": "valid"}, verify_state_backup(output))
+
+    def test_verified_backup_report_is_from_the_manifest_checked_not_a_second_read(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, output = root / "source", root / "backup"
+            _populate_state(source)
+            created = create_state_backup(source, output)
+            original = backup_module._verify_backup_directory
+
+            def verify_then_change(path):
+                verified = original(path)
+                (path / "manifest.json").write_text(
+                    json.dumps({**verified, "workflow_artifact_count": 999}), encoding="utf-8",
+                )
+                return verified
+
+            with patch.object(backup_module, "_verify_backup_directory", side_effect=verify_then_change):
+                report = verify_state_backup(output)
+
+            self.assertEqual(report, {**created, "status": "valid"})
+            with self.assertRaisesRegex(ValueError, "workflow artifact count"):
+                verify_state_backup(output)
+
+    def test_backup_manifest_byte_limit_applies_to_create_verify_restore_and_inventory(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, parent = root / "source", root / "backups"
+            parent.mkdir(mode=0o700)
+            output, restore = parent / "backup", root / "restore"
+            _populate_state(source)
+            create_state_backup(source, output)
+            manifest = output / "manifest.json"
+            limit = manifest.stat().st_size
+
+            with patch.object(backup_module, "MAX_BACKUP_MANIFEST_BYTES", limit):
+                self.assertEqual(verify_state_backup(output)["status"], "valid")
+                with manifest.open("ab") as handle:
+                    handle.write(b" ")
+                for operation in (
+                    lambda: verify_state_backup(output),
+                    lambda: restore_state_backup(output, restore),
+                ):
+                    with self.assertRaisesRegex(ValueError, "backup manifest exceeds"):
+                        operation()
+                self.assertEqual(list_state_backups(parent)["backups"][0]["status"], "invalid")
+                self.assertEqual(
+                    build_remote_backup_inventory_page(parent)["backups"][0]["status"], "invalid",
+                )
+            self.assertFalse(restore.exists())
+
+            with patch.object(backup_module, "MAX_BACKUP_MANIFEST_BYTES", 128):
+                with self.assertRaisesRegex(ValueError, "backup manifest exceeds"):
+                    create_state_backup(source, parent / "too-large")
+            self.assertEqual(list(parent.iterdir()), [output])
+
+    def test_bad_manifest_shape_and_ambiguous_json_do_not_break_inventory(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, parent = root / "source", root / "backups"
+            parent.mkdir(mode=0o700)
+            _populate_state(source)
+            valid, invalid = parent / "valid", parent / "invalid"
+            create_state_backup(source, valid)
+            create_state_backup(source, invalid)
+            path = invalid / "manifest.json"
+            raw = path.read_text(encoding="utf-8")
+            manifest = json.loads(raw)
+            cases = {
+                "duplicate root key": raw.replace("{", '{"database_count": 3,', 1),
+                "duplicate file key": raw.replace('"kind": "sqlite"', '"kind": "sqlite", "kind": "sqlite"', 1),
+                "layout array": json.dumps({**manifest, "state_layout_version": []}),
+                "datetime overflow": json.dumps({**manifest, "created_at": "0001-01-01T00:00:00+01:00"}),
+                "nested overflow": "[" * 2000 + "0" + "]" * 2000,
+                "integer too large": raw.replace('"database_count": 3', '"database_count": ' + "9" * 2000, 1),
+            }
+            for case, value in cases.items():
+                with self.subTest(case=case):
+                    path.write_text(value, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        verify_state_backup(invalid)
+                    local = list_state_backups(parent)
+                    self.assertEqual(
+                        {item["name"]: item["status"] for item in local["backups"]},
+                        {"valid": "valid", "invalid": "invalid"},
+                    )
+                    remote = build_remote_backup_inventory_page(parent)
+                    self.assertEqual([item["status"] for item in remote["backups"]], ["valid", "invalid"])
+
+    def test_backup_manifest_open_does_not_accept_replaced_file_or_block_on_fifo(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, output = root / "source", root / "backup"
+            _populate_state(source)
+            create_state_backup(source, output)
+            path = output / "manifest.json"
+            raw = path.read_bytes()
+            original_open = os.open
+            for fifo in (False, True):
+                with self.subTest(fifo=fifo):
+                    candidate = root / f"candidate-{fifo}"
+                    if fifo:
+                        os.mkfifo(candidate, mode=0o600)
+                    else:
+                        candidate.write_bytes(raw)
+                        candidate.chmod(0o600)
+                    swaps = []
+
+                    def swap_before_open(name, flags, *args, **kwargs):
+                        if Path(name) == path.resolve():
+                            self.assertTrue(flags & os.O_NONBLOCK)
+                            candidate.replace(path)
+                            swaps.append(True)
+                        return original_open(name, flags, *args, **kwargs)
+
+                    with patch("os.open", side_effect=swap_before_open):
+                        with self.assertRaisesRegex(ValueError, "backup manifest changed"):
+                            verify_state_backup(output)
+                    self.assertEqual(swaps, [True])
+                    path.unlink()
+                    path.write_bytes(raw)
+                    path.chmod(0o600)
+
+    def test_backup_manifest_growth_is_bounded_during_the_read(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source, output = root / "source", root / "backup"
+            _populate_state(source)
+            create_state_backup(source, output)
+            path = output / "manifest.json"
+            limit = path.stat().st_size
+            original_open, original_read = os.open, os.read
+            manifest_fd = None
+            read_sizes = []
+
+            def record_manifest_fd(name, flags, *args, **kwargs):
+                nonlocal manifest_fd
+                descriptor = original_open(name, flags, *args, **kwargs)
+                if Path(name) == path:
+                    manifest_fd = descriptor
+                return descriptor
+
+            def grow_before_read(descriptor, count):
+                if descriptor != manifest_fd:
+                    return original_read(descriptor, count)
+                if not read_sizes:
+                    with path.open("ab") as handle:
+                        handle.write(b" " * 4096)
+                data = original_read(descriptor, count)
+                read_sizes.append(len(data))
+                return data
+
+            with patch.object(backup_module, "MAX_BACKUP_MANIFEST_BYTES", limit), \
+                    patch("os.open", record_manifest_fd), patch("os.read", grow_before_read):
+                with self.assertRaisesRegex(ValueError, "backup manifest exceeds"):
+                    verify_state_backup(output)
+            self.assertEqual(sum(read_sizes), limit + 1)
+
+    def test_backup_does_not_replace_destination_created_after_verification(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, output = root / "source", root / "backup"
+            _populate_state(source)
+            original = backup_module._verify_backup_directory
+            inodes = []
+
+            def verify_then_create(staging):
+                result = original(staging)
+                output.mkdir()
+                inodes.append(output.stat().st_ino)
+                return result
+
+            with patch.object(backup_module, "_verify_backup_directory", side_effect=verify_then_create):
+                with self.assertRaisesRegex(ValueError, "backup output directory must not already exist"):
+                    create_state_backup(source, output)
+
+            self.assertEqual(inodes, [output.stat().st_ino])
+            self.assertEqual(list(output.iterdir()), [])
+            self.assertEqual(set(root.iterdir()), {source, output})
+
+    def test_restore_does_not_replace_destination_created_after_verification(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, backup, output = root / "source", root / "backup", root / "restore"
+            _populate_state(source)
+            create_state_backup(source, backup)
+            inodes = []
+
+            def verify_then_create(state_dir, **kwargs):
+                result = _validate_runtime_state(state_dir, **kwargs)
+                if state_dir.name.startswith(".restore.restore-"):
+                    output.mkdir()
+                    inodes.append(output.stat().st_ino)
+                return result
+
+            with patch.object(backup_module, "_validate_runtime_state", side_effect=verify_then_create):
+                with self.assertRaisesRegex(ValueError, "restore state directory must not already exist"):
+                    restore_state_backup(backup, output)
+
+            self.assertEqual(inodes, [output.stat().st_ino])
+            self.assertEqual(list(output.iterdir()), [])
+            self.assertEqual(set(root.iterdir()), {source, backup, output})
+            self.assertEqual(verify_state_backup(backup)["status"], "valid")
+
+    def test_cli_refuses_unsupported_publication_without_partial_output(self):
+        from skill2workflow.cli import main
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, output = root / "source", root / "backup"
+            _populate_state(source)
+            stdout, stderr = StringIO(), StringIO()
+            with patch(
+                "skill2workflow._directory_publish._rename_noreplace",
+                side_effect=OSError(errno.EOPNOTSUPP, str(output)),
+            ), redirect_stdout(stdout), redirect_stderr(stderr):
+                status = main(["backup", "--state-dir", str(source), "--output-dir", str(output)])
+
+            self.assertEqual(status, 1)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertEqual(
+                stderr.getvalue(),
+                "backup output directory requires a local filesystem and platform supporting "
+                "atomic directory rename without replacement\n",
+            )
+            self.assertEqual(list(root.iterdir()), [source])
+
+    def test_backup_never_recreates_database_removed_after_preflight(self):
+        from skill2workflow.backup import _require_database_files
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, backup = root / "state#literal", root / "backup"
+            _populate_state(state)
+            removed = state / "runs.sqlite3"
+
+            def remove_after_preflight(*args, **kwargs):
+                result = _require_database_files(*args, **kwargs)
+                removed.unlink()
+                return result
+
+            with patch("skill2workflow.backup._require_database_files", side_effect=remove_after_preflight):
+                with self.assertRaisesRegex(ValueError, "source SQLite database changed during backup"):
+                    create_state_backup(state, backup)
+            self.assertFalse(removed.exists())
+            self.assertEqual(list(root.iterdir()), [state])
+
+    def test_backup_source_open_does_not_create_database_in_lock_or_copy_race(self):
+        for mode in ("rw", "ro"):
+            with self.subTest(mode=mode), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state, backup = root / "state#literal", root / "backup"
+                _populate_state(state)
+                target = state.resolve() / "runs.sqlite3"
+                real_connect = sqlite3.connect
+                removed = []
+
+                def disappear_during_open(database, *args, **kwargs):
+                    if str(database) == target.as_uri() + "?mode=" + mode:
+                        self.assertTrue(kwargs.get("uri"))
+                        target.unlink()
+                        removed.append(True)
+                    return real_connect(database, *args, **kwargs)
+
+                with patch("skill2workflow.backup.sqlite3.connect", side_effect=disappear_during_open):
+                    with self.assertRaises((ValueError, sqlite3.OperationalError)):
+                        create_state_backup(state, backup)
+                self.assertEqual(removed, [True])
+                self.assertFalse(target.exists())
+                self.assertEqual(list(root.iterdir()), [state])
+
+    def test_backup_rejects_source_replacement_even_when_database_bytes_match(self):
+        from skill2workflow.backup import _backup_database
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, backup = root / "state", root / "backup"
+            _populate_state(state)
+            held = state / "previous-runs.sqlite3"
+
+            def replace_before_copy(source_path, destination_path, *args, **kwargs):
+                if source_path.name == "runs.sqlite3":
+                    source_path.rename(held)
+                    shutil.copyfile(held, source_path)
+                return _backup_database(source_path, destination_path, *args, **kwargs)
+
+            with patch("skill2workflow.backup._backup_database", side_effect=replace_before_copy):
+                with self.assertRaisesRegex(ValueError, "source SQLite database changed during backup"):
+                    create_state_backup(state, backup)
+            self.assertEqual((state / "runs.sqlite3").read_bytes(), held.read_bytes())
+            self.assertEqual(list(root.iterdir()), [state])
+
+    def test_backup_refuses_legacy_scheduler_appearing_during_copy(self):
+        from skill2workflow.backup import _backup_database
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, backup = root / "state", root / "backup"
+            _populate_state(state)
+            (state / "state-layout.json").unlink()
+            scheduler = state / "scheduler.sqlite3"
+            saved = state / "previous-scheduler.sqlite3"
+            scheduler.rename(saved)
+
+            def recreate_during_copy(source_path, destination_path, *args, **kwargs):
+                if source_path.name == "control.sqlite3":
+                    shutil.copyfile(saved, scheduler)
+                return _backup_database(source_path, destination_path, *args, **kwargs)
+
+            with patch("skill2workflow.backup._backup_database", side_effect=recreate_during_copy):
+                with self.assertRaisesRegex(ValueError, "source SQLite database changed during backup"):
+                    create_state_backup(state, backup)
+            self.assertEqual(scheduler.read_bytes(), saved.read_bytes())
+            self.assertEqual(list(root.iterdir()), [state])
+
+    def test_backup_refuses_source_layout_change_during_copy(self):
+        from skill2workflow.backup import _backup_database
+        from skill2workflow.state_layout import write_state_layout_marker
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, backup = root / "state", root / "backup"
+            _populate_state(state)
+            (state / "state-layout.json").unlink()
+
+            def mark_during_copy(source_path, destination_path, *args, **kwargs):
+                if source_path.name == "control.sqlite3":
+                    write_state_layout_marker(state)
+                return _backup_database(source_path, destination_path, *args, **kwargs)
+
+            with patch("skill2workflow.backup._backup_database", side_effect=mark_during_copy):
+                with self.assertRaisesRegex(ValueError, "source state layout changed during backup"):
+                    create_state_backup(state, backup)
+            self.assertTrue((state / "state-layout.json").is_file())
+            self.assertEqual(list(root.iterdir()), [state])
+
+    def test_backup_verification_opens_every_database_read_only(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state?literal"
+            backup = root / "backup#literal"
+            _populate_state(state)
+            create_state_backup(state, backup)
+            files_before = {p.relative_to(backup): p.read_bytes() for p in backup.rglob("*") if p.is_file()}
+            real_connect = sqlite3.connect
+            observed = []
+
+            def readonly_only(database, *args, **kwargs):
+                self.assertTrue(kwargs.get("uri"), str(database))
+                self.assertTrue(str(database).endswith("?mode=ro"), str(database))
+                connection = real_connect(database, *args, **kwargs)
+                with self.assertRaises(sqlite3.OperationalError):
+                    connection.execute("create table readonly_probe (value integer)")
+                observed.append(str(database))
+                return connection
+
+            with patch("skill2workflow.backup.sqlite3.connect", side_effect=readonly_only):
+                self.assertEqual(verify_state_backup(backup)["status"], "valid")
+                inventory = list_state_backups(root)
+                self.assertEqual(next(item for item in inventory["backups"] if item["name"] == backup.name)["status"], "valid")
+            self.assertGreaterEqual(len(observed), 6)
+            self.assertEqual(files_before, {p.relative_to(backup): p.read_bytes() for p in backup.rglob("*") if p.is_file()})
+
+    def test_removed_database_is_not_recreated_during_backup_state_validation(self):
+        for missing in ("control.sqlite3", "scheduler.sqlite3"):
+            with self.subTest(missing=missing), TemporaryDirectory() as tmp:
+                state = Path(tmp) / "state#literal"
+                _populate_state(state)
+                target = state / missing
+
+                def remove_after_validation(path, name):
+                    _validate_database(path, name)
+                    if name == "scheduler.sqlite3":
+                        target.unlink()
+
+                with patch("skill2workflow.backup._validate_database", side_effect=remove_after_validation):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        _validate_runtime_state(state)
+                self.assertFalse(target.exists())
+
+    def test_cli_backup_verification_reports_database_disappearance_without_recreating_or_leaking_path(self):
+        from skill2workflow.cli import main
+        with TemporaryDirectory(prefix="private-parent-canary-") as tmp:
+            root = Path(tmp)
+            state, backup = root / "state", root / "backup"
+            _populate_state(state)
+            create_state_backup(state, backup)
+            target = backup / "control.sqlite3"
+
+            def remove_after_validation(path, name):
+                _validate_database(path, name)
+                if name == "scheduler.sqlite3":
+                    target.unlink()
+
+            stdout, stderr = StringIO(), StringIO()
+            with patch("skill2workflow.backup._validate_database", side_effect=remove_after_validation), \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
+                status = main(["backup-verify", "--backup-dir", str(backup)])
+            self.assertEqual(status, 1)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertEqual(stderr.getvalue(), "state backup operation failed\n")
+            self.assertNotIn(tmp, stderr.getvalue())
+            self.assertFalse(target.exists())
+
+    def test_backup_inventory_marks_disappeared_database_invalid_without_recreating_it(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, parent = root / "state", root / "backups"
+            parent.mkdir(mode=0o700)
+            _populate_state(state)
+            backup = parent / "backup#literal"
+            create_state_backup(state, backup)
+            target = backup / "scheduler.sqlite3"
+
+            def remove_after_validation(path, name):
+                _validate_database(path, name)
+                if name == "scheduler.sqlite3":
+                    target.unlink()
+
+            with patch("skill2workflow.backup._validate_database", side_effect=remove_after_validation):
+                inventory = list_state_backups(parent)
+            self.assertEqual(inventory["backups"][0]["status"], "invalid")
+            self.assertFalse(target.exists())
+
+    def test_backup_and_restore_treat_uri_characters_in_paths_as_literal(self):
+        for suffix in ("?private", "#fragment", "%25", " space 中文"):
+            with self.subTest(suffix=suffix), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state_dir = root / ("state" + suffix)
+                backup_dir = root / ("backup" + suffix)
+                restored_dir = root / ("restored" + suffix)
+                expected = _populate_state(state_dir)
+                self.assertEqual(inspect_state_backup_readiness(state_dir)["status"], "ready")
+                create_state_backup(state_dir, backup_dir)
+                self.assertEqual(verify_state_backup(backup_dir)["status"], "valid")
+                restore_state_backup(backup_dir, restored_dir)
+                self.assertEqual(LocalControlPlane(restored_dir, storage="sqlite").get_workflow(
+                    "workflow_backup", "0.1.0"), expected["workflow"])
+                self.assertEqual(set(root.iterdir()), {state_dir, backup_dir, restored_dir})
+
     def test_workflow_artifact_registry_streams_without_fetchall(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -88,6 +825,34 @@ class StateBackupTests(TestCase):
 
         self.assertEqual(cancellation[0], waiting["run_id"])
         self.assertIn(cancellation[1], {"requested", "applied"})
+
+    def test_backup_preserves_a_claimed_but_unsaved_waiting_decision(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            control = LocalControlPlane(state, storage="sqlite")
+            control.publish_workflow(_waiting_workflow())
+            waiting = control.run_published_workflow("workflow_cancel_backup", "0.1.0")
+            run_id = waiting["run_id"]
+            store = control.executor.store
+            store.claim_execution(run_id, "old-owner", "waiting-ticket", expected_state=waiting)
+            RecurringScheduleStore(state)
+            create_state_backup(state, root / "backup")
+            restore_state_backup(root / "backup", root / "restored")
+            successor = LocalControlPlane(root / "restored", storage="sqlite", execution_owner="successor")
+            self.assertEqual(successor.recover_interrupted_runs_batch(max_items=10), ([], 1))
+            self.assertEqual(successor.get_run(run_id), waiting)
+            self.assertEqual(successor.list_audit_events(run_id=run_id, event_type="run_resumed"), [])
+            rejected = successor.resume_published_run(run_id, approved=False,
+                                                      expected_waiting_sequence=len(waiting["events"]))
+            self.assertEqual(rejected["status"], "failed")
+
+            with store._connection() as connection:
+                connection.execute("update run_events set node_id = ? where run_id = ? and sequence = ?",
+                                   ("different-node", run_id, len(waiting["events"])))
+            with self.assertRaisesRegex(ValueError, "SQLite run execution ledger is invalid"):
+                create_state_backup(state, root / "invalid-backup")
+            self.assertFalse((root / "invalid-backup").exists())
 
     def test_backup_round_trip_preserves_trigger_idempotency_replay_safety(self):
         with TemporaryDirectory() as tmp:
@@ -165,7 +930,14 @@ class StateBackupTests(TestCase):
         self.assertTrue(evidence["checks"]["active_lease_blocked"])
         self.assertTrue(evidence["checks"]["verified_before_restore"])
         self.assertTrue(evidence["checks"]["point_in_time_snapshot"])
+        self.assertTrue(evidence["checks"]["restore_run_audit_guard_passed"])
+        self.assertTrue(evidence["checks"]["restored_offline_audit_clean"])
         self.assertTrue(evidence["checks"]["restored_service_ready"])
+        self.assertTrue(evidence["checks"]["restored_go_live_audit_clean"])
+        self.assertTrue(evidence["checks"]["held_service_reports_dispatch_disabled"])
+        self.assertTrue(evidence["checks"]["held_service_preserves_due_dispatch"])
+        self.assertTrue(evidence["checks"]["restarted_service_dispatches_due_once"])
+        self.assertTrue(evidence["checks"]["enabled_process_refuses_edited_hold_config"])
         self.assertTrue(evidence["checks"]["tampering_rejected"])
         self.assertTrue(evidence["checks"]["credentials_excluded"])
 
@@ -359,20 +1131,20 @@ class StateBackupTests(TestCase):
             backup_dir = root / "backup"
             restored_dir = root / "restored"
             create_state_backup(state_dir, backup_dir)
-            copyfile = shutil.copyfile
+            original_copy = backup_module._copy_backup_member
 
-            def copy_then_tamper(source, destination):
-                result = copyfile(source, destination)
-                if Path(destination).name == "runs.sqlite3":
-                    with Path(destination).open("ab") as handle:
-                        handle.write(b"changed-during-restore")
-                return result
+            def copy_then_tamper(backup, relative, size, destination):
+                original_copy(backup, relative, size, destination)
+                if destination.name == "runs.sqlite3":
+                    with destination.open("r+b") as handle:
+                        handle.write(b"!")
 
-            with patch("skill2workflow.backup.shutil.copyfile", side_effect=copy_then_tamper):
+            with patch.object(backup_module, "_copy_backup_member", side_effect=copy_then_tamper):
                 with self.assertRaisesRegex(ValueError, "changed during restore"):
                     restore_state_backup(backup_dir, restored_dir)
 
-        self.assertFalse(restored_dir.exists())
+            self.assertFalse(restored_dir.exists())
+            self.assertEqual(list(root.glob(".restored.restore-*")), [])
 
     def test_backup_is_owner_only_and_clears_expired_lease_from_snapshot(self):
         with TemporaryDirectory() as tmp:

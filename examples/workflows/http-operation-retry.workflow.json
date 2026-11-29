@@ -1,0 +1,187 @@
+{
+  "schema_version": "0.1.0",
+  "workflow": {
+    "id": "workflow_http_operation_retry",
+    "name": "http-operation-retry",
+    "description": "Approve a retriable POST to a provider that deduplicates operations by a caller-issued body field.",
+    "version": "0.1.0",
+    "status": "draft"
+  },
+  "entry": "start",
+  "nodes": [
+    {
+      "id": "start",
+      "type": "start",
+      "title": "Start",
+      "description": "Workflow entry point.",
+      "on_success": "node_001_review_the_operation_and_its_one_retry"
+    },
+    {
+      "id": "node_001_review_the_operation_and_its_one_retry",
+      "type": "human_gate",
+      "title": "Review the operation and its one retry",
+      "description": "Review the operation and its one retry",
+      "requires": [],
+      "produces": [
+        "node_001_review_the_operation_and_its_one_retry_result"
+      ],
+      "guard": null,
+      "action": {
+        "kind": "human_approval",
+        "prompt": "Review the operation and its one retry"
+      },
+      "retry": {
+        "max_attempts": 0
+      },
+      "metadata": {
+        "source": {
+          "file": "examples/skills/http-operation-retry/SKILL.md",
+          "kind": "ordered_step",
+          "index": 1,
+          "line": 24,
+          "section": "Steps"
+        }
+      },
+      "connector": {
+        "id": "manual",
+        "kind": "manual"
+      },
+      "on_success": "node_002_submit_operation",
+      "on_failure": "failure"
+    },
+    {
+      "id": "node_002_submit_operation",
+      "type": "tool_call",
+      "title": "Submit operation",
+      "description": "Submit operation",
+      "requires": [],
+      "produces": [
+        "node_002_submit_operation_result"
+      ],
+      "guard": null,
+      "action": {
+        "kind": "tool_call",
+        "instruction": "Submit operation"
+      },
+      "retry": {
+        "max_attempts": 1,
+        "backoff_ms": 25
+      },
+      "metadata": {
+        "source": {
+          "file": "examples/skills/http-operation-retry/SKILL.md",
+          "kind": "ordered_step",
+          "index": 2,
+          "line": 25,
+          "section": "Steps"
+        }
+      },
+      "connector": {
+        "request": {
+          "method": "POST",
+          "url": "https://example.invalid/operations",
+          "allowed_origins": [
+            "https://example.invalid"
+          ],
+          "input_mapping": [
+            {
+              "from": "/input/operation_id",
+              "to": "/body/operation_id"
+            },
+            {
+              "from": "/input/title",
+              "to": "/body/title"
+            }
+          ],
+          "response_mode": "metadata"
+        },
+        "id": "http",
+        "kind": "http"
+      },
+      "on_success": "end",
+      "on_failure": "failure"
+    },
+    {
+      "id": "failure",
+      "type": "failure",
+      "title": "Failure",
+      "description": "Terminal failure node."
+    },
+    {
+      "id": "end",
+      "type": "end",
+      "title": "End",
+      "description": "Workflow completed."
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge_001_start_to_node_001_review_the_operation_and_its_one_retry",
+      "from": "start",
+      "to": "node_001_review_the_operation_and_its_one_retry",
+      "condition": null,
+      "label": "next"
+    },
+    {
+      "id": "edge_002_node_001_review_the_operation_and_its_one_retry_to_node_002_submit_operation",
+      "from": "node_001_review_the_operation_and_its_one_retry",
+      "to": "node_002_submit_operation",
+      "condition": null,
+      "label": "next"
+    },
+    {
+      "id": "edge_003_node_002_submit_operation_to_end",
+      "from": "node_002_submit_operation",
+      "to": "end",
+      "condition": null,
+      "label": "next"
+    },
+    {
+      "id": "edge_node_001_review_the_operation_and_its_one_retry_failure",
+      "from": "node_001_review_the_operation_and_its_one_retry",
+      "to": "failure",
+      "condition": {
+        "expr": "node.status == 'failed'"
+      },
+      "label": "failure"
+    },
+    {
+      "id": "edge_node_002_submit_operation_failure",
+      "from": "node_002_submit_operation",
+      "to": "failure",
+      "condition": {
+        "expr": "node.status == 'failed'"
+      },
+      "label": "failure"
+    }
+  ],
+  "state_schema": {},
+  "guards": [],
+  "checkpoints": [],
+  "policies": {
+    "default_retry": {
+      "max_attempts": 0
+    },
+    "default_timeout_ms": 300000
+  },
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "operation_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64
+      },
+      "title": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 120
+      }
+    },
+    "required": [
+      "operation_id",
+      "title"
+    ],
+    "additionalProperties": false
+  }
+}

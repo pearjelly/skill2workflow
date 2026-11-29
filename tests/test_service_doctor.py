@@ -3,6 +3,7 @@ import socket
 import subprocess
 import sys
 from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +11,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.cli import main
-from skill2workflow.service import RuntimeService, load_service_config
+from skill2workflow.service import RuntimeService, _http_server, load_service_config
 from skill2workflow.service_bootstrap import initialize_service_workspace
 from skill2workflow.service_doctor import diagnose_service
 
@@ -110,6 +111,94 @@ class ServiceDoctorTests(TestCase):
         self.assertEqual(checks["auth"]["status"], "passed")
         self.assertEqual(checks["state"]["status"], "passed")
 
+    def test_bind_check_agrees_with_runtime_on_a_recently_closed_listener(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary) / "runtime"
+            with _http_server("localhost", 0, BaseHTTPRequestHandler) as server:
+                host, port = server.server_address
+                initialized = initialize_service_workspace(root, host="localhost", port=port)
+                config_file = Path(initialized["config_file"])
+                active = diagnose_service(config_file)
+                self.assertEqual(active["checks"][-1]["code"], "address_unavailable")
+                with socket.create_connection((host, port), timeout=2) as client:
+                    accepted, _ = server.get_request()
+                    with accepted:
+                        # Put the server side into TIME_WAIT, not the client.
+                        accepted.settimeout(2)
+                        accepted.shutdown(socket.SHUT_WR)
+                        self.assertEqual(client.recv(1), b"")
+                        client.shutdown(socket.SHUT_WR)
+                        self.assertEqual(accepted.recv(1), b"")
+
+            before = _workspace_snapshot(root)
+            report = diagnose_service(config_file)
+            with _http_server("localhost", port, BaseHTTPRequestHandler) as restarted:
+                self.assertEqual(restarted.server_address, (host, port))
+            self.assertEqual(report["checks"][-1], {
+                "id": "bind", "status": "passed", "code": "address_available",
+            })
+            self.assertEqual(_workspace_snapshot(root), before)
+
+    def test_bind_check_detects_listen_failure_and_closes_the_socket(self):
+        with TemporaryDirectory() as temporary:
+            initialized = initialize_service_workspace(Path(temporary) / "runtime", host="localhost", port=0)
+            bound = []
+
+            def fail_to_listen(server):
+                self.assertEqual(server.server_address[0], "127.0.0.1")
+                bound.append(server.socket)
+                raise OSError("private listener failure")
+
+            with patch("socketserver.TCPServer.server_activate", autospec=True, side_effect=fail_to_listen):
+                report = diagnose_service(Path(initialized["config_file"]))
+            self.assertEqual(report["checks"][-1], {
+                "id": "bind", "status": "failed", "code": "address_unavailable",
+            })
+            self.assertEqual([sock.fileno() for sock in bound], [-1])
+            self.assertNotIn("private listener failure", json.dumps(report))
+
+    def test_text_doctor_has_fixed_guidance_and_the_same_exit_as_json(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary) / "private-workspace-canary"
+            token = "private-token-canary-0123456789abcdef"
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(1)
+                initialized = initialize_service_workspace(root, port=listener.getsockname()[1], token_factory=lambda: token)
+                config_file = initialized["config_file"]
+                (root / "secrets" / "connectors").chmod(0o755)
+                before = _workspace_snapshot(root)
+                machine = _doctor_cli(config_file)
+                self.assertEqual(_doctor_cli(config_file, "--format", "json"), machine)
+                status, text, stderr = _doctor_cli(config_file, "--format", "text")
+                self.assertEqual((status, stderr), (machine[0], ""))
+                self.assertEqual(status, 1)
+                self.assertEqual(json.loads(machine[1])["status"], "not_ready")
+                for phrase in ("NOT READY", "unsafe_permissions", "owner", "address_unavailable",
+                               "loopback port", "service-go-live-check"):
+                    self.assertIn(phrase, text)
+                for private in (str(root), token, "private-workspace-canary"):
+                    self.assertNotIn(private, text)
+                self.assertEqual(_workspace_snapshot(root), before)
+
+            (root / "secrets" / "connectors").chmod(0o700)
+            status, text, stderr = _doctor_cli(config_file, "--format", "text")
+            self.assertEqual((status, stderr), (0, ""))
+            self.assertEqual(text.splitlines()[0], "Service pre-start checks: READY")
+            self.assertIn("initializable", text)
+            self.assertIn("does not reserve", text)
+
+    def test_text_doctor_explains_skipped_checks_without_echoing_invalid_config(self):
+        with TemporaryDirectory() as temporary:
+            config_file = Path(temporary) / "private-config-canary.json"
+            config_file.write_text('{"private-value-canary": true}', encoding="utf-8")
+            status, text, stderr = _doctor_cli(str(config_file), "--format", "text")
+        self.assertEqual((status, stderr), (1, ""))
+        self.assertIn("Service pre-start checks: NOT READY", text)
+        self.assertIn("Configuration [invalid]", text)
+        self.assertEqual(text.count("[blocked_by_config]"), 4)
+        self.assertNotIn("canary", text)
+
     def test_invalid_config_returns_machine_readable_failure_and_skips_dependents(self):
         with TemporaryDirectory() as temporary:
             config = Path(temporary) / "service.json"
@@ -145,7 +234,7 @@ class ServiceDoctorTests(TestCase):
 
             corrupt = diagnose_service(config_file)
             with patch(
-                "skill2workflow.service_doctor.socket.socket",
+                "socket.socket",
                 side_effect=OSError("socket unavailable"),
             ):
                 no_socket = diagnose_service(config_file)
@@ -200,3 +289,13 @@ def _workspace_snapshot(root: Path):
             )
         )
     return snapshot
+
+
+def _doctor_cli(config_file, *flags):
+    stdout, stderr = StringIO(), StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        try:
+            status = main(["service-doctor", "--config", config_file, *flags])
+        except SystemExit as error:
+            status = error.code
+    return status, stdout.getvalue(), stderr.getvalue()

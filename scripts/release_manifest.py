@@ -52,14 +52,36 @@ PACKAGED_UI_DATA_FILES = frozenset(
         "data/share/skill2workflow/examples/workflows/http-connector.workflow.json",
         "data/share/skill2workflow/examples/workflows/http-action-flow.litegraph.json",
         "data/share/skill2workflow/examples/workflows/http-action-flow.workflow.json",
+        "data/share/skill2workflow/examples/workflows/http-operation-retry.litegraph.json",
+        "data/share/skill2workflow/examples/workflows/http-operation-retry.workflow.json",
         "data/share/skill2workflow/examples/workflows/operations-analysis.litegraph.json",
         "data/share/skill2workflow/examples/workflows/operations-analysis.workflow.json",
         "data/share/skill2workflow/examples/workflows/risk-review.litegraph.json",
         "data/share/skill2workflow/examples/workflows/risk-review.workflow.json",
         "data/share/skill2workflow/examples/workflows/sales-follow-up.litegraph.json",
         "data/share/skill2workflow/examples/workflows/sales-follow-up.workflow.json",
+        "data/share/skill2workflow/examples/workflows/two-stage-http.litegraph.json",
+        "data/share/skill2workflow/examples/workflows/two-stage-http.workflow.json",
     }
 )
+
+
+# These are CLI examples, not additional HTTP routes.
+PACKAGED_EXAMPLE_SKILL_FILES = frozenset(
+    f"data/share/skill2workflow/examples/skills/{name}/SKILL.md" for name in (
+        "approval-flow", "customer-service-escalation", "http-action-flow",
+        "http-operation-retry", "operations-analysis", "risk-review", "sales-follow-up", "two-stage-http",
+    )
+)
+PACKAGED_SERVICE_CONFIG_SCHEMA = "data/share/skill2workflow/schemas/service-config-0.2.0.schema.json"
+PACKAGED_DATA_FILES = PACKAGED_UI_DATA_FILES | PACKAGED_EXAMPLE_SKILL_FILES | {PACKAGED_SERVICE_CONFIG_SCHEMA}
+_RETRY_EXAMPLE_FILES = {
+    "data/share/skill2workflow/examples/skills/http-operation-retry/SKILL.md",
+    "data/share/skill2workflow/examples/workflows/http-operation-retry.workflow.json",
+    "data/share/skill2workflow/examples/workflows/http-operation-retry.litegraph.json",
+}
+_PRE_RETRY_DATA_FILES = PACKAGED_DATA_FILES - _RETRY_EXAMPLE_FILES
+_PRE_CONFIG_SCHEMA_DATA_FILES = _PRE_RETRY_DATA_FILES - {PACKAGED_SERVICE_CONFIG_SCHEMA}
 
 
 def build_release_manifest(wheel: Path) -> Dict[str, object]:
@@ -91,7 +113,9 @@ def build_release_manifest(wheel: Path) -> Dict[str, object]:
                     for name in names
                     if name.startswith(f"{data_root}/")
                 }
-                if data_members != PACKAGED_UI_DATA_FILES:
+                # Provenance for an existing wheel uses its original inventory.
+                # The current build qualifier separately requires all current assets.
+                if data_members not in (PACKAGED_DATA_FILES, _PRE_RETRY_DATA_FILES, _PRE_CONFIG_SCHEMA_DATA_FILES):
                     raise RuntimeError("wheel data area contains unexpected or missing members")
 
             metadata_name = f"{dist_info}/METADATA"

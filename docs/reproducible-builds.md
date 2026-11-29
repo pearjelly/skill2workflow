@@ -14,7 +14,16 @@ python3 scripts/reproducible_build.py \
 
 The command creates an isolated build environment, installs the minimum
 packaging toolchain, and invokes `pip wheel --no-deps --no-build-isolation`
-twice. Each build receives the same value-free environment:
+twice.
+
+The temporary environment follows `python -m venv` platform defaults: POSIX
+uses links to preserve standalone Python loader-relative library paths;
+Windows keeps copies. It does not enable system site packages. Keep the base
+interpreter stable while the builds run. This changes neither the required
+wheel inventory nor the equality/evidence contract, and does not bypass
+environment failures.
+
+Each build receives the same value-free environment:
 
 - `SOURCE_DATE_EPOCH=946684800` (2000-01-01T00:00:00Z by default)
 - `PYTHONHASHSEED=0`

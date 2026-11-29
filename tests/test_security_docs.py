@@ -15,6 +15,9 @@ class SecurityBoundaryDocumentationTests(TestCase):
 
         self.assertEqual(schema["properties"]["schema_version"]["const"], "skill2workflow-service-0.2.0")
         self.assertEqual(schema["properties"]["runtime"]["properties"]["storage"]["const"], "sqlite")
+        runtime = schema["properties"]["runtime"]
+        self.assertNotIn("recurring_dispatch_enabled", runtime["required"])
+        self.assertEqual(runtime["properties"]["recurring_dispatch_enabled"], {"type": "boolean", "default": True})
         self.assertEqual(
             schema["properties"]["auth"]["properties"]["provider"]["const"],
             "bearer_token_file",

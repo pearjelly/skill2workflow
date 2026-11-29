@@ -22,7 +22,7 @@ class BaselineDeadlineTests(TestCase):
              patch.object(baseline, '_run_command', return_value=(0, False)) as runner:
             result = baseline.run_baseline(Path(temporary) / 'baseline')
         self.assertEqual(runner.call_count, 2)
-        self.assertEqual(runner.call_args_list[0].kwargs, {'timeout_seconds': 180, 'suite_deadline': 600})
+        self.assertEqual(runner.call_args_list[0].kwargs, {'timeout_seconds': 240, 'suite_deadline': 600})
         self.assertEqual(runner.call_args_list[1].kwargs, {'timeout_seconds': .25, 'suite_deadline': 600})
         self.assertEqual(result['status'], 'failed')
         self.assertEqual(result['check_count'], 19)
@@ -34,6 +34,22 @@ class BaselineDeadlineTests(TestCase):
                        'not Windows', 'not an absolute wall-clock guarantee',
                        'preserves the owner-only work directory'):
             self.assertIn(phrase, guide)
+
+    def test_unit_suite_gets_bounded_headroom_without_expanding_other_checks(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch.object(baseline.time, 'monotonic', side_effect=[0, 400, 400] + [600] * 17), \
+             patch.object(baseline, '_run_command', return_value=(0, False)) as runner:
+            result = baseline.run_baseline(Path(temporary) / 'baseline')
+        self.assertEqual(runner.call_args_list[0].kwargs, {'timeout_seconds': 200, 'suite_deadline': 600})
+        self.assertEqual(runner.call_args_list[1].kwargs, {'timeout_seconds': 180, 'suite_deadline': 600})
+        self.assertEqual(result['passed_count'], 2)
+        self.assertEqual(result['status'], 'failed')
+        process = Mock(pid=12345, returncode=0)
+        process.wait.return_value = 0
+        with patch.object(baseline.time, 'monotonic', return_value=0), \
+             patch.object(baseline.subprocess, 'Popen', return_value=process):
+            self.assertEqual(baseline._run_command(['fixed'], ROOT, timeout_seconds=1000), (0, False))
+        self.assertEqual(process.wait.call_args.kwargs, {'timeout': 240})
 
     def test_exhausted_budget_admits_no_subprocess(self):
         with tempfile.TemporaryDirectory() as temporary, \

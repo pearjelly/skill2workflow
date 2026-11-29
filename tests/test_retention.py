@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from skill2workflow.backup import verify_state_backup
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.retention import (
     RETENTION_READINESS_SCHEMA_VERSION,
@@ -16,12 +17,97 @@ from skill2workflow.retention import (
     build_state_retention_readiness_report,
     inspect_state_retention,
     normalize_retention_policy,
+    _purge_retained_copy,
 )
 from skill2workflow.schedules import RecurringScheduleStore
 from skill2workflow.storage import rebuild_audit_integrity
 
 
 class StateRetentionTests(TestCase):
+    def test_apply_does_not_replace_destination_created_after_verification(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, output = root / "source", root / "retained"
+            before = _populate_retention_state(source)
+            inodes = []
+
+            def verify_then_create(backup):
+                result = verify_state_backup(backup)
+                if backup.name == "verification-backup":
+                    output.mkdir()
+                    inodes.append(output.stat().st_ino)
+                return result
+
+            with patch("skill2workflow.retention.verify_state_backup", side_effect=verify_then_create):
+                with self.assertRaisesRegex(ValueError, "retention output directory must not already exist"):
+                    apply_state_retention(source, output, _policy())
+
+            self.assertEqual(inodes, [output.stat().st_ino])
+            self.assertEqual(list(output.iterdir()), [])
+            self.assertEqual(set(root.iterdir()), {source, output})
+            self.assertEqual(_database_bytes(source), before)
+
+    def test_retention_removes_timeout_projection_only_from_retained_copy(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, output = root / "source", root / "retained"
+            control = LocalControlPlane(source, storage="sqlite")
+            workflow = _waiting_workflow()
+            workflow["policies"] = {"workflow_timeout_ms": 5}
+            control.publish_workflow(workflow)
+            control.executor._clock = lambda: "2025-01-01T00:00:00+00:00"
+            run = control.run_published_workflow("workflow_cancel_retention", "0.1.0")
+            control.expire_workflow_deadlines("2025-01-01T00:00:01+00:00")
+            RecurringScheduleStore(source)
+            run_id = run["run_id"]
+            with control.executor.store._connection() as connection:
+                connection.execute("update runs set updated_at = '2025-01-01' where run_id = ?", (run_id,))
+            result = apply_state_retention(source, output, _policy())
+            self.assertEqual(result["deleted_terminal_runs"], 1)
+            with closing(sqlite3.connect(output / "runs.sqlite3")) as connection:
+                self.assertEqual(connection.execute("select * from run_deadline_index").fetchall(), [])
+            self.assertEqual(control.executor.workflow_timeout_page(1, "")[0], [run_id])
+
+    def test_purge_explicitly_enables_uri_and_keeps_attached_runs_read_only(self):
+        with TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'retained #?% 国际'
+            _populate_retention_state(state)
+            connect = sqlite3.connect
+            options = []
+            attached = []
+
+            class CheckedConnection:
+                def __init__(self, connection):
+                    self.connection = connection
+
+                def __getattr__(self, name):
+                    return getattr(self.connection, name)
+
+                def execute(inner, sql, parameters=()):
+                    result = inner.connection.execute(sql, parameters)
+                    if sql.lower().startswith('attach database'):
+                        attached.append(parameters[0])
+                        with self.assertRaisesRegex(sqlite3.OperationalError, 'readonly'):
+                            inner.connection.execute('delete from run_state.runs')
+                    return result
+
+            def checked_connect(database, *args, **kwargs):
+                connection = connect(database, *args, **kwargs)
+                if str(database) == str(state / 'control.sqlite3') and not options:
+                    options.append(kwargs)
+                    return CheckedConnection(connection)
+                return connection
+
+            with patch('skill2workflow.retention.sqlite3.connect', side_effect=checked_connect):
+                result = _purge_retained_copy(state, '2026-01-01T00:00:00+00:00',
+                                             ('completed', 'failed'), ('completed', 'failed'))
+            self.assertEqual(options, [{'uri': True}])
+            self.assertEqual(attached, [(state / 'runs.sqlite3').resolve().as_uri() + '?mode=ro'])
+            self.assertEqual(result['deleted_terminal_runs'], 1)
+            with closing(connect(state / 'runs.sqlite3')) as connection:
+                self.assertCountEqual(connection.execute('select status from runs').fetchall(),
+                                      [('waiting',), ('failed',)])
+
     def test_remote_readiness_returns_counts_only_when_state_is_quiesced(self):
         with TemporaryDirectory() as tmp:
             source = Path(tmp) / "source"

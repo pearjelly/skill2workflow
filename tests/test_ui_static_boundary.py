@@ -56,6 +56,13 @@ def request(port, path, method='GET'):
 
 
 class UiStaticBoundaryTests(TestCase):
+    def test_packaged_cli_skill_and_config_schema_are_not_public_editor_assets(self):
+        with server(ROOT) as port:
+            for path in ("/examples/skills/two-stage-http/SKILL.md", "/schemas/service-config-0.2.0.schema.json"):
+                with self.subTest(path=path):
+                    status, _, body = request(port, path)
+                    self.assertEqual((status, body), (404, REFUSAL))
+
     def fixture(self, root):
         for relative in PUBLIC:
             target = root / relative

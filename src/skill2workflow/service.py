@@ -6,8 +6,10 @@ import hmac
 import json
 import os
 import re
+import selectors
 import signal
 import socket
+import socketserver
 import sqlite3
 import stat
 import threading
@@ -20,6 +22,8 @@ from typing import Callable, Dict, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__
+from ._json_values import DuplicateJsonKeyError, request_json_object, unique_json_object
+from ._secret_file import read_secret_file, read_stable_regular_file
 from .backup import (
     MAX_REMOTE_BACKUP_INVENTORY_ITEMS,
     MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS,
@@ -30,7 +34,13 @@ from .backup import (
     inspect_state_backup_readiness,
     normalize_backup_retention_policy,
 )
-from .control_plane import LocalControlPlane
+from .artifact_io import WorkflowCandidateMismatch, validate_expected_candidate_checksum
+from .approval_review import _approval_outcome_report
+from .control_plane import (
+    LocalControlPlane, MAX_RUN_AUDIT_PAGE_ITEMS, MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES,
+    MAX_RUN_AUDIT_SUMMARY_RESPONSE_BYTES, RUN_AUDIT_SUMMARY_SCHEMA_VERSION,
+    WaitingAuditConflict, normalize_expected_waiting_sequence, run_audit_page_position,
+)
 from .connectors import ConnectorRuntime, normalize_http_allowed_origins
 from .credentials import (
     DirectoryCredentialProvider,
@@ -42,11 +52,13 @@ from .explain import (
     build_workflow_explanation,
 )
 from .preflight import (
+    HttpMappingPreflightBudgetError,
     MAX_WORKFLOW_PREFLIGHT_BYTES,
     MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS,
     build_workflow_preflight,
     normalize_preflight_input,
     build_workflow_release_preflight,
+    build_workflow_release_request_preflight,
     build_workflow_release_target_review,
     WORKFLOW_RELEASE_TARGET_REVIEW_SCHEMA_VERSION,
 )
@@ -83,13 +95,27 @@ from .dashboard import (
     MAX_AUDIT_EVENT_LIST_ITEMS,
     build_support_bundle_from_control,
 )
-from .schedules import RecurringScheduleDispatcher, SchedulerLeaseError
+from .schedules import (
+    MAX_RECURRING_SCHEDULE_EDIT_STATE_BYTES, RECURRING_DISPATCH_RUN_REVIEW_SCHEMA_VERSION,
+    MAX_RECURRING_SCHEDULE_UPDATE_RECEIPT_BYTES,
+    RecurringScheduleDispatcher, ScheduleKeyRepairConflict, ScheduleRevisionConflict,
+    ScheduleTriggerKeyError, SchedulerLeaseError, ScheduleUpdateOperationConflict,
+    valid_recurring_schedule_edit_state, validate_recurring_schedule_revision,
+    validate_recurring_schedule_update_operation, validate_recurring_schedule_update_operation_id,
+)
 from .retention import (
     build_state_retention_readiness_report,
     normalize_retention_policy,
 )
 from .operational_readiness import (
+    MAX_WORKSPACE_READINESS_REQUEST_BYTES,
+    WORKSPACE_READINESS_MISMATCH,
+    WORKSPACE_READINESS_SCHEMA_VERSION,
+    WORKSPACE_DISPATCH_READINESS_SCHEMA_VERSION,
     OPERATIONAL_READINESS_SCHEMA_VERSION,
+    _workspace_directory_identity,
+    _workspace_proof_for_identity,
+    validate_workspace_readiness_request,
     build_operational_readiness_report,
 )
 from .state_layout import ensure_service_state_layout, mark_service_state_initialized
@@ -100,6 +126,7 @@ from .state_layout import (
     validate_current_state_marker,
 )
 from .telemetry import RuntimeTelemetry
+from .storage import ExecutionFencedError
 from .triggers import TriggerIdempotencyError
 from .webhooks import (
     MAX_REQUEST_BODY_BYTES,
@@ -122,6 +149,7 @@ WORKFLOW_DEPRECATION_SCHEMA_VERSION = "skill2workflow-workflow-deprecation-0.1.0
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 MAX_AUTH_TOKEN_BYTES = 16 * 1024
 MAX_SERVICE_CONFIG_BYTES = 64 * 1024
+MAX_SERVICE_CONFIG_NESTING = 16  # The current config uses at most three nested containers.
 LIVE_CONTROL_SNAPSHOT_MAX_ITEMS = 100
 MAX_LIVE_CONTROL_SNAPSHOT_BYTES = MAX_LIVE_SNAPSHOT_BYTES
 MAX_RUN_DETAIL_RESPONSE_BYTES = 64 * 1024
@@ -152,6 +180,8 @@ MAX_RETENTION_READINESS_RESPONSE_BYTES = 16 * 1024
 MAX_OPERATIONAL_READINESS_RESPONSE_BYTES = 16 * 1024
 MAX_RECURRING_SCHEDULE_ACTION_RESPONSE_BYTES = 16 * 1024
 MAX_CONCURRENT_BUSINESS_REQUESTS = 16
+_TRIGGER_RECEIPT_PATH = "/api/v1/trigger-receipts"
+_TRIGGER_RUN_REVIEW_PATH = "/api/v1/trigger-run-reviews"
 REQUEST_SOCKET_TIMEOUT_SECONDS = 5.0
 WORKFLOW_DEADLINE_SWEEP_INTERVAL_SECONDS = 1.0
 MAX_SERVICE_SCHEDULER_BATCH = 100
@@ -185,6 +215,14 @@ class ServiceConfig:
     backup_parent_dir: Optional[Path] = None
     http_allowed_origins: Optional[Tuple[str, ...]] = None
     lark_tenant_access_token: Optional[Dict[str, str]] = None
+    recurring_dispatch_enabled: bool = True
+
+    def loopback_origin(self) -> str:
+        """Return the configured service origin without opening workspace files."""
+        if self.port == 0:
+            raise ValueError("service configuration must use a nonzero port")
+        host = "[::1]" if self.host == "::1" else "127.0.0.1"
+        return f"http://{host}:{self.port}"
 
 
 def load_service_config(path: Path) -> ServiceConfig:
@@ -194,62 +232,43 @@ def load_service_config(path: Path) -> ServiceConfig:
     return parse_service_config(payload)
 
 
-def _read_service_config_payload(path: Path):
-    """Read one bounded configuration without following a path race."""
+def _read_service_config_payload(path: Path, *, owner_only: bool = False):
+    """Read and decode one bounded, unambiguous configuration document."""
+    raw = read_stable_regular_file(
+        path, label="service config", max_bytes=MAX_SERVICE_CONFIG_BYTES,
+        oversized_message="service config exceeds the size limit", owner_only=owner_only,
+    )
+    _check_service_config_nesting(raw)
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json_object)
+    except DuplicateJsonKeyError:
+        raise ValueError("service config contains duplicate object keys") from None
+    except (ValueError, RecursionError):
+        raise ValueError("service config is unavailable") from None
 
-    config_path = Path(path)
-    try:
-        before = config_path.lstat()
-    except OSError as error:
-        raise ValueError("service config is unavailable") from error
-    if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
-        raise ValueError("service config must be a regular non-symlink file")
-    if before.st_size > MAX_SERVICE_CONFIG_BYTES:
-        raise ValueError("service config exceeds the size limit")
 
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        descriptor = os.open(config_path, flags)
-    except OSError as error:
-        raise ValueError("service config is unavailable") from error
-    try:
-        try:
-            opened = os.fstat(descriptor)
-            if (
-                not stat.S_ISREG(opened.st_mode)
-                or opened.st_dev != before.st_dev
-                or opened.st_ino != before.st_ino
-            ):
-                raise ValueError("service config changed while being read")
-            if opened.st_size > MAX_SERVICE_CONFIG_BYTES:
-                raise ValueError("service config exceeds the size limit")
-            chunks = []
-            remaining = MAX_SERVICE_CONFIG_BYTES + 1
-            while remaining:
-                chunk = os.read(descriptor, min(4096, remaining))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                remaining -= len(chunk)
-            raw = b"".join(chunks)
-            if len(raw) > MAX_SERVICE_CONFIG_BYTES:
-                raise ValueError("service config exceeds the size limit")
-            after = config_path.lstat()
-            if after.st_dev != before.st_dev or after.st_ino != before.st_ino:
-                raise ValueError("service config changed while being read")
-            if after.st_size > MAX_SERVICE_CONFIG_BYTES:
-                raise ValueError("service config exceeds the size limit")
-        except OSError as error:
-            raise ValueError("service config is unavailable") from error
-    finally:
-        os.close(descriptor)
-
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ValueError("service config is unavailable") from error
+def _check_service_config_nesting(raw: bytes) -> None:
+    """Bound the stdlib decoder's stack use; leave syntax and duplicate keys to it."""
+    if raw.count(b"{") + raw.count(b"[") <= MAX_SERVICE_CONFIG_NESTING:
+        return  # Too few openers to exceed the limit, even counting quoted ones.
+    depth = 0
+    quoted = escaped = False
+    for byte in raw:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif byte == ord("\\"):
+                escaped = True
+            elif byte == ord('"'):
+                quoted = False
+        elif byte == ord('"'):
+            quoted = True
+        elif byte in b"[{":
+            depth += 1
+            if depth > MAX_SERVICE_CONFIG_NESTING:
+                raise ValueError(f"service config exceeds {MAX_SERVICE_CONFIG_NESTING} levels of JSON nesting")
+        elif depth and byte in b"]}":
+            depth -= 1
 
 
 def parse_service_config(payload: object) -> ServiceConfig:
@@ -271,10 +290,11 @@ def parse_service_config(payload: object) -> ServiceConfig:
     if not isinstance(service, dict) or set(service) != {"host", "port"}:
         raise ValueError("service config service must contain only host and port")
     if not isinstance(runtime, dict) or not set(runtime).issubset(
-        {"state_dir", "storage", "backup_parent_dir", "http_allowed_origins"}
+        {"state_dir", "storage", "backup_parent_dir", "http_allowed_origins", "recurring_dispatch_enabled"}
     ) or set(runtime) < {"state_dir", "storage"}:
         raise ValueError(
-            "service config runtime must contain state_dir and storage, with optional backup_parent_dir and http_allowed_origins"
+            "service config runtime must contain state_dir and storage, with optional "
+            "backup_parent_dir, http_allowed_origins, and recurring_dispatch_enabled"
         )
     if not isinstance(auth, dict) or set(auth) != {"provider", "token_file"}:
         raise ValueError("service config auth must contain only provider and token_file")
@@ -291,6 +311,9 @@ def parse_service_config(payload: object) -> ServiceConfig:
     port = service.get("port")
     state_dir_value = runtime.get("state_dir")
     storage = runtime.get("storage")
+    recurring_dispatch_enabled = runtime.get("recurring_dispatch_enabled", True)
+    if type(recurring_dispatch_enabled) is not bool:
+        raise ValueError("service runtime.recurring_dispatch_enabled must be a boolean")
     auth_token_file = _absolute_path(auth.get("token_file"), "service auth.token_file")
     credential_dir = _absolute_path(credentials.get("directory"), "service credentials.directory")
     lark_tenant_access_token = credentials.get("lark_tenant_access_token")
@@ -342,6 +365,7 @@ def parse_service_config(payload: object) -> ServiceConfig:
         lark_tenant_access_token=lark_tenant_access_token,
         backup_parent_dir=backup_parent_dir,
         http_allowed_origins=http_allowed_origins,
+        recurring_dispatch_enabled=recurring_dispatch_enabled,
     )
 
 
@@ -381,53 +405,12 @@ class FileBearerTokenAuthenticator:
 def read_service_bearer_token(token_file: Path) -> str:
     """Read one private Bearer token through a bounded, identity-checked descriptor."""
 
-    token_file = Path(token_file)
-    try:
-        details = token_file.lstat()
-    except OSError as error:
-        raise ValueError("service auth token file is unavailable") from error
-    if stat.S_ISLNK(details.st_mode) or not stat.S_ISREG(details.st_mode):
-        raise ValueError("service auth token file must be a regular non-symlink file")
-    if stat.S_IMODE(details.st_mode) & 0o077:
-        raise ValueError("service auth token file must not be accessible by group or others")
-
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        descriptor = os.open(token_file, flags)
-    except OSError as error:
-        raise ValueError("service auth token file is unavailable") from error
-    try:
-        try:
-            opened = os.fstat(descriptor)
-            if (
-                not stat.S_ISREG(opened.st_mode)
-                or opened.st_dev != details.st_dev
-                or opened.st_ino != details.st_ino
-            ):
-                raise ValueError("service auth token file changed while being read")
-            if stat.S_IMODE(opened.st_mode) & 0o077:
-                raise ValueError(
-                    "service auth token file must not be accessible by group or others"
-                )
-            if opened.st_size > MAX_AUTH_TOKEN_BYTES:
-                raise ValueError("service auth token file exceeds the size limit")
-            chunks = []
-            remaining = MAX_AUTH_TOKEN_BYTES + 1
-            while remaining:
-                chunk = os.read(descriptor, min(4096, remaining))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                remaining -= len(chunk)
-            payload = b"".join(chunks)
-            if len(payload) > MAX_AUTH_TOKEN_BYTES:
-                raise ValueError("service auth token file exceeds the size limit")
-        except OSError as error:
-            raise ValueError("service auth token file is unavailable") from error
-    finally:
-        os.close(descriptor)
+    payload = read_secret_file(
+        token_file,
+        label="service auth token file",
+        max_bytes=MAX_AUTH_TOKEN_BYTES,
+        oversized_message="service auth token file exceeds the size limit",
+    )
     try:
         token = payload.decode("utf-8")
     except UnicodeDecodeError as error:
@@ -447,6 +430,7 @@ class RuntimeService:
     def __init__(self, config: ServiceConfig, event_logger=None):
         self.config = config
         validate_service_runtime_environment(config)
+        self._workspace_identity = _workspace_directory_identity(config.state_dir)
         ensure_service_state_layout(config.state_dir)
         self.telemetry = RuntimeTelemetry(config.state_dir)
         self.authenticator = FileBearerTokenAuthenticator(config.auth_token_file)
@@ -465,6 +449,7 @@ class RuntimeService:
             credential_provider=self.credential_provider,
             connector_runtime=self.connector_runtime,
             telemetry=self.telemetry,
+            recurring_dispatch_enabled=config.recurring_dispatch_enabled,
         )
         self.control_plane = LocalControlPlane(
             config.state_dir,
@@ -478,6 +463,8 @@ class RuntimeService:
             require_stopped=False,
         )
         mark_service_state_initialized(config.state_dir)
+        if _workspace_directory_identity(config.state_dir) != self._workspace_identity:
+            raise ValueError("service state directory changed during startup")
         self.event_logger = event_logger
         self._request_admission = threading.BoundedSemaphore(
             MAX_CONCURRENT_BUSINESS_REQUESTS
@@ -488,6 +475,7 @@ class RuntimeService:
         # the serving thread already owns the lock.
         self._lifecycle_lock = threading.RLock()
         self._status = "starting"
+        self._shutdown_writer: Optional[socket.socket] = None
         self._server = _http_server(config.host, config.port, _handler_for(self))
         self._server.timeout = 0.2
         self._log_lifecycle("starting")
@@ -500,6 +488,12 @@ class RuntimeService:
     @property
     def server_address(self):
         return self._server.server_address
+
+    def _matches_workspace_readiness(self, challenge: str, expected: str) -> bool:
+        current = _workspace_directory_identity(self.config.state_dir)
+        return current == self._workspace_identity and hmac.compare_digest(
+            _workspace_proof_for_identity(current, challenge), expected,
+        )
 
     def readiness(self):
         if self.status != "ready":
@@ -522,8 +516,14 @@ class RuntimeService:
         with self._lifecycle_lock:
             if self._status in {"starting", "ready"}:
                 self._status = "draining"
-                self.scheduler.stop_dispatching()
-                self._log_lifecycle("draining")
+                try:
+                    self.scheduler.stop_dispatching()
+                    self._log_lifecycle("draining")
+                finally:
+                    if self._shutdown_writer is not None:
+                        # EOF wakes the listener even if drain wins the race
+                        # just before select(). No connection to the HTTP port.
+                        self._shutdown_writer.close()
 
     def admit_request(self, route: str) -> str:
         """Atomically decide whether one request may enter the service.
@@ -550,19 +550,7 @@ class RuntimeService:
         try:
             try:
                 self.scheduler.start()
-                # Keep the drain check and ready publication atomic.  A
-                # signal can arrive after scheduler.start() returns but before
-                # the state is written; the lock prevents that request from
-                # being overwritten by the normal startup path.
-                with self._lifecycle_lock:
-                    if self._status == "draining":
-                        return
-                    self._status = "ready"
-                    self._log_lifecycle("ready")
-                if ready_callback:
-                    ready_callback(self)
-                while self.status == "ready":
-                    self._server.handle_request()
+                self._serve_listener(ready_callback)
             except BaseException:
                 had_primary_error = True
                 raise
@@ -583,6 +571,35 @@ class RuntimeService:
                     self._log_lifecycle("stopped")
             if cleanup_error is not None and not had_primary_error:
                 raise cleanup_error
+
+    def _serve_listener(self, ready_callback) -> None:
+        reader, writer = socket.socketpair()
+        with reader, writer, selectors.DefaultSelector() as selector:
+            selector.register(reader, selectors.EVENT_READ)
+            selector.register(self._server, selectors.EVENT_READ)
+            try:
+                with self._lifecycle_lock:
+                    self._shutdown_writer = writer
+                    if self._status == "draining":
+                        return
+                    self._status = "ready"
+                    # Signal handlers on this thread can re-enter the RLock
+                    # between the above check and store. EOF is irreversible.
+                    if writer.fileno() == -1:
+                        self._status = "draining"
+                        return
+                    self._log_lifecycle("ready")
+                if ready_callback:
+                    ready_callback(self)
+                while self.status == "ready":
+                    events = selector.select()
+                    if any(key.fileobj is reader for key, _ in events):
+                        return
+                    if events and self.status == "ready":
+                        self._server.handle_request()
+            finally:
+                with self._lifecycle_lock:
+                    self._shutdown_writer = None
 
     def _log_lifecycle(self, status: str) -> None:
         if self.event_logger is None:
@@ -635,7 +652,7 @@ def _require_private_directory(path: Path, label: str) -> None:
 
 
 class ServiceScheduleLoop:
-    """Keep one dispatcher lease alive and poll recurring schedules off the HTTP thread."""
+    """Run lease renewal, recurring dispatch and deadline expiry independently."""
 
     def __init__(
         self,
@@ -643,7 +660,12 @@ class ServiceScheduleLoop:
         credential_provider=None,
         telemetry=None,
         connector_runtime=None,
+        *,
+        recurring_dispatch_enabled: bool = True,
     ):
+        if type(recurring_dispatch_enabled) is not bool:
+            raise ValueError("recurring dispatch setting must be a boolean")
+        self._recurring_dispatch_enabled = recurring_dispatch_enabled
         self.dispatcher = RecurringScheduleDispatcher(
             state_dir,
             credential_provider=credential_provider,
@@ -658,38 +680,47 @@ class ServiceScheduleLoop:
         self._recovery_complete = threading.Event()
         self._dispatch_thread = None
         self._heartbeat_thread = None
+        self._deadline_thread = None
         self._last_error = ""
         self._dispatch_gate_lock = threading.RLock()
         self._dispatch_enabled = True
+        self._recovery_generation = 0
+        self._deadline_sweep_lock = threading.Lock()
         self._next_workflow_deadline_sweep = 0.0
 
     def start(self) -> None:
-        now = time.time()
-        if self.dispatcher.try_acquire(now_epoch=now):
-            self._recover_after_acquire(now)
-            if not self._dispatch_stop.is_set():
-                self._recovery_complete.set()
-        self._heartbeat_thread = threading.Thread(
-            target=self._heartbeat,
-            name="skill2workflow-scheduler-heartbeat",
-            daemon=True,
-        )
-        self._dispatch_thread = threading.Thread(
-            target=self._dispatch,
-            name="skill2workflow-scheduler-dispatch",
-            daemon=True,
-        )
-        self._heartbeat_thread.start()
-        self._dispatch_thread.start()
+        self._try_recover_scheduler()
+        with self._dispatch_gate_lock:
+            try:
+                self._heartbeat_thread = self._start_worker(self._heartbeat, "heartbeat")
+                if self._recurring_dispatch_enabled:
+                    self._dispatch_thread = self._start_worker(self._dispatch, "dispatch")
+                self._deadline_thread = self._start_worker(self._poll_deadlines, "deadlines")
+            except BaseException:
+                # A partial worker startup must not admit recurring effects.
+                self.stop_dispatching()
+                raise
+
+    @staticmethod
+    def _start_worker(target, name: str) -> threading.Thread:
+        # Keep references only to started workers so partial startup can drain.
+        worker = threading.Thread(target=target, name=f"skill2workflow-scheduler-{name}", daemon=True)
+        worker.start()
+        return worker
 
     def is_ready(self) -> bool:
         return bool(
             self._heartbeat_thread
             and self._heartbeat_thread.is_alive()
-            and self._dispatch_thread
-            and self._dispatch_thread.is_alive()
+            and (
+                not self._recurring_dispatch_enabled
+                or (self._dispatch_thread and self._dispatch_thread.is_alive())
+            )
+            and self._deadline_thread
+            and self._deadline_thread.is_alive()
+            and not self._dispatch_stop.is_set()
             and not self._last_error
-            and self.dispatcher.has_lease(now_epoch=time.time())
+            and self.dispatcher.has_current_lease()
             and self._recovery_complete.is_set()
         )
 
@@ -697,18 +728,73 @@ class ServiceScheduleLoop:
         self.stop_dispatching()
         if self._dispatch_thread:
             self._dispatch_thread.join()
+        if self._deadline_thread:
+            self._deadline_thread.join()
         self._heartbeat_stop.set()
         if self._heartbeat_thread:
             self._heartbeat_thread.join()
         self.dispatcher.release()
 
     def stop_dispatching(self) -> None:
-        """Prevent new recurring dispatches without waiting for an active one."""
+        """Prevent new scheduled work without waiting for already admitted work."""
 
         with self._dispatch_gate_lock:
             self._dispatch_enabled = False
             self._dispatch_stop.set()
-            self._recovery_complete.clear()
+            # Stop new admissions, but preserve recovery for HTTP writes already
+            # admitted. A lost lease still invalidates them during drain.
+
+    def capture_operator_write_guard(self) -> Callable[[sqlite3.Connection], None]:
+        """Bind a request to its recovery generation and transaction-time lease."""
+        check_recovery = self._capture_recovery_guard()
+
+        def check(connection: sqlite3.Connection) -> None:
+            check_recovery()
+            self.dispatcher.require_current_lease(connection)
+
+        return check
+
+    def capture_execution_guard(self) -> Callable[[], None]:
+        """Keep a run mutation on the recovery generation that admitted it."""
+        check_recovery = self._capture_recovery_guard()
+
+        def check() -> None:
+            check_recovery()
+            try:
+                owned = self.dispatcher.has_current_lease()
+            except (OSError, ValueError, sqlite3.Error):
+                owned = False
+            if not owned:
+                raise SchedulerLeaseError("scheduler lease is unavailable during run mutation")
+            check_recovery()
+
+        return check
+
+    def _capture_recovery_guard(self, generation: Optional[int] = None) -> Callable[[], None]:
+        with self._dispatch_gate_lock:
+            expected = self._recovery_generation if generation is None else generation
+
+        def check() -> None:
+            with self._dispatch_gate_lock:
+                if (expected != self._recovery_generation or self._last_error
+                        or not self._recovery_complete.is_set()):
+                    raise SchedulerLeaseError("scheduler recovery changed before the write")
+
+        return check
+
+    def _scheduler_run_write_guard(self, generation: Optional[int] = None) -> Callable[[], None]:
+        """Recheck ownership after obtaining a run or audit writer lock."""
+        check_recovery = self._capture_recovery_guard(generation) if generation is not None else None
+
+        def check() -> None:
+            if check_recovery is not None:
+                check_recovery()
+            if not self.dispatcher.has_current_lease():
+                raise SchedulerLeaseError("scheduler lease was lost before a background write")
+            if check_recovery is not None:
+                check_recovery()
+
+        return check
 
     def _heartbeat(self) -> None:
         while not self._heartbeat_stop.is_set():
@@ -716,17 +802,16 @@ class ServiceScheduleLoop:
                 self._heartbeat_stop.wait(0.2)
                 continue
             try:
-                now = time.time()
-                if self.dispatcher.has_lease(now_epoch=now):
-                    self.dispatcher.renew(now_epoch=now)
-                    delay = self.dispatcher.lease_seconds / 3
+                if self._recovery_complete.is_set() and self.dispatcher.has_current_lease():
+                    if not self.dispatcher.renew():
+                        self._recovery_complete.clear()
+                    delay = self.dispatcher.lease_seconds / 3 if self._recovery_complete.is_set() else 0.2
                 else:
+                    # A renewal can commit after another worker observed the
+                    # previous expiry. A live row alone cannot reactivate
+                    # that retired recovery generation.
                     self._recovery_complete.clear()
-                    acquired = self.dispatcher.try_acquire(now_epoch=now)
-                    if acquired:
-                        self._recover_after_acquire(now)
-                        if not self._dispatch_stop.is_set():
-                            self._recovery_complete.set()
+                    self._try_recover_scheduler()
                     delay = 0.2
             except Exception as error:
                 self._record_failure(error)
@@ -738,9 +823,9 @@ class ServiceScheduleLoop:
             if not self._admit_dispatch():
                 return
             try:
-                now_epoch = time.time()
-                if self.dispatcher.has_lease(now_epoch=now_epoch) and self._recovery_complete.is_set():
-                    self._sweep_workflow_deadlines(now_epoch)
+                with self._dispatch_gate_lock:
+                    generation = self._recovery_generation
+                if self._admit_scheduler_work(generation):
                     tracked_dispatch = False
                     if self.telemetry is not None:
                         try:
@@ -752,8 +837,9 @@ class ServiceScheduleLoop:
                     try:
                         self.dispatcher.dispatch_due(
                             datetime.now(timezone.utc).isoformat(),
-                            now_epoch=now_epoch,
                             max_items=MAX_SERVICE_SCHEDULER_BATCH,
+                            admit_trigger=lambda: self._admit_scheduler_work(generation),
+                            claim_guard=lambda: self._require_dispatch_generation(generation),
                         )
                     finally:
                         if self.telemetry is not None:
@@ -767,49 +853,130 @@ class ServiceScheduleLoop:
                 self._record_failure(error)
             self._dispatch_stop.wait(0.2)
 
+    def _poll_deadlines(self) -> None:
+        while not self._dispatch_stop.is_set():
+            try:
+                with self._dispatch_gate_lock:
+                    generation = self._recovery_generation
+                self._sweep_workflow_deadlines(generation=generation)
+            except SchedulerLeaseError:
+                pass
+            except Exception as error:
+                self._record_failure(error)
+            self._dispatch_stop.wait(0.2)
+
     def _admit_dispatch(self) -> bool:
         """Atomically admit one new recurring dispatch before shutdown."""
 
         with self._dispatch_gate_lock:
-            return self._dispatch_enabled
+            return self._recurring_dispatch_enabled and self._dispatch_enabled
+
+    def _mark_recovery_complete(self) -> None:
+        with self._dispatch_gate_lock:
+            if not self._dispatch_stop.is_set() and not self._last_error:
+                self._recovery_generation += 1
+                self._recovery_complete.set()
+
+    def _admit_scheduler_work(self, generation: int) -> bool:
+        """Check lease and recovery before admitting scheduled work."""
+
+        with self._dispatch_gate_lock:
+            if (not self._dispatch_enabled or self._last_error or not self._recovery_complete.is_set()
+                    or generation != self._recovery_generation):
+                return False
+        try:
+            owned = self.dispatcher.has_current_lease()
+        except Exception as error:
+            self._record_failure(error)
+            return False
+        if not owned:
+            with self._dispatch_gate_lock:
+                if generation == self._recovery_generation:
+                    self._recovery_complete.clear()
+            return False
+        with self._dispatch_gate_lock:
+            return bool(self._dispatch_enabled and self._recovery_complete.is_set()
+                        and not self._last_error and generation == self._recovery_generation)
+
+    def _require_dispatch_generation(self, generation: int) -> None:
+        # Called from the SQLite claim transaction: only check in-memory
+        # admission here; ownership is read on that transaction's connection.
+        with self._dispatch_gate_lock:
+            if (not self._dispatch_enabled or not self._recovery_complete.is_set()
+                    or self._last_error or generation != self._recovery_generation):
+                raise SchedulerLeaseError("scheduler recovery changed before claiming due work")
 
     def _record_failure(self, error: Exception) -> None:
-        self._recovery_complete.clear()
-        self._last_error = type(error).__name__
+        with self._dispatch_gate_lock:
+            if self._last_error:
+                return
+            self._recovery_complete.clear()
+            self._last_error = type(error).__name__
         try:
             self.dispatcher.release()
         except (OSError, sqlite3.Error, ValueError):
             pass
 
-    def _sweep_workflow_deadlines(self, now_epoch: float, force: bool = False) -> None:
-        if not force and float(now_epoch) < self._next_workflow_deadline_sweep:
-            return
-        self.dispatcher.control_plane.expire_workflow_deadlines(
-            now=datetime.now(timezone.utc).isoformat()
-        )
-        self._next_workflow_deadline_sweep = (
-            float(now_epoch) + WORKFLOW_DEADLINE_SWEEP_INTERVAL_SECONDS
-        )
+    def _sweep_workflow_deadlines(self, force: bool = False, *, generation: Optional[int] = None) -> None:
+        # Serialize periodic work with the forced sweep during lease recovery.
+        # Admission is checked after obtaining the lock, not before waiting.
+        with self._deadline_sweep_lock:
+            if self._dispatch_stop.is_set() or self._last_error:
+                return
+            started_at = time.monotonic()
+            if not force and started_at < self._next_workflow_deadline_sweep:
+                return
+            if generation is not None:
+                if not self._admit_scheduler_work(generation):
+                    return
+            elif force and not self.dispatcher.has_current_lease():
+                raise SchedulerLeaseError("scheduler lease was lost before deadline recovery")
+            write_guard = self._scheduler_run_write_guard(generation)
+            self.dispatcher.control_plane.expire_workflow_deadlines(
+                now=datetime.now(timezone.utc).isoformat(), write_guard=write_guard,
+            )
+            write_guard()
+            self._next_workflow_deadline_sweep = (
+                started_at + WORKFLOW_DEADLINE_SWEEP_INTERVAL_SECONDS
+            )
+            if self.telemetry is not None:
+                try:
+                    self.telemetry.observe_workflow_deadline_sweep_completed()
+                except Exception:
+                    pass  # Metrics must not affect scheduler readiness or durable work.
 
-    def _recover_after_acquire(self, now_epoch: float) -> None:
+    def _try_recover_scheduler(self) -> None:
+        if not self.dispatcher.try_acquire():
+            return
+        try:
+            self._recover_after_acquire()
+        except SchedulerLeaseError:
+            # A competing lease is normal standby, not a permanent fault.
+            # Release only our own row so a later heartbeat can try again.
+            self.dispatcher.release()
+            return
+        self._mark_recovery_complete()
+
+    def _recover_after_acquire(self) -> None:
+        write_guard = self._scheduler_run_write_guard()
         while True:
             recovered = self.dispatcher.recover_stale_claims(
-                now_epoch=now_epoch,
                 max_items=MAX_SERVICE_SCHEDULER_BATCH,
+                after_acquire=True,
             )
             if recovered < MAX_SERVICE_SCHEDULER_BATCH:
                 break
-            if not self.dispatcher.renew(now_epoch=time.time()):
+            if not self.dispatcher.renew():
                 raise SchedulerLeaseError("scheduler lease was lost during stale-claim recovery")
         while True:
             _recovered, processed = (
                 self.dispatcher.control_plane.recover_interrupted_runs_batch(
-                    max_items=MAX_SERVICE_SCHEDULER_BATCH
+                    max_items=MAX_SERVICE_SCHEDULER_BATCH, write_guard=write_guard,
                 )
             )
             if processed < MAX_SERVICE_SCHEDULER_BATCH:
                 break
-            if not self.dispatcher.renew(now_epoch=time.time()):
+            if not self.dispatcher.renew():
                 raise SchedulerLeaseError(
                     "scheduler lease was lost during interrupted-run recovery"
                 )
@@ -819,18 +986,19 @@ class ServiceScheduleLoop:
                 self.dispatcher.control_plane.reconcile_interrupted_run_audits_batch(
                     max_items=MAX_SERVICE_SCHEDULER_BATCH,
                     after_run_id=after_run_id,
+                    write_guard=write_guard,
                 )
             )
             if processed < MAX_SERVICE_SCHEDULER_BATCH:
                 break
             if not next_run_id or next_run_id == after_run_id:
                 break
-            if not self.dispatcher.renew(now_epoch=time.time()):
+            if not self.dispatcher.renew():
                 raise SchedulerLeaseError(
                     "scheduler lease was lost during interrupted-run audit reconciliation"
                 )
             after_run_id = next_run_id
-        self._sweep_workflow_deadlines(now_epoch, force=True)
+        self._sweep_workflow_deadlines(force=True)
 
 
 def serve_runtime_service(
@@ -936,8 +1104,8 @@ def _handler_for(service: RuntimeService):
                         self._handle_backup_retention_plan()
                     elif self.command == "POST" and path == "/api/v1/retention-readiness":
                         self._handle_retention_readiness()
-                    elif self.command == "GET" and path == "/api/v1/operational-readiness":
-                        self._handle_operational_readiness()
+                    elif self.command in {"GET", "POST"} and path == "/api/v1/operational-readiness":
+                        self._handle_operational_readiness(check_workspace=self.command == "POST")
                     elif self.command == "GET" and path == "/api/v1/audit-integrity":
                         self._handle_audit_integrity()
                     elif self.command == "GET" and path == "/api/v1/runtime-info":
@@ -948,6 +1116,10 @@ def _handler_for(service: RuntimeService):
                         self._handle_workflow_explanation(_workflow_explanation_parts(path))
                     elif self.command == "POST" and _workflow_preflight_parts(path) is not None:
                         self._handle_workflow_preflight(_workflow_preflight_parts(path))
+                    elif path == _TRIGGER_RECEIPT_PATH or path.startswith(_TRIGGER_RECEIPT_PATH + "/"):
+                        self._handle_trigger_lookup(_trigger_lookup_parts(path, _TRIGGER_RECEIPT_PATH))
+                    elif path == _TRIGGER_RUN_REVIEW_PATH or path.startswith(_TRIGGER_RUN_REVIEW_PATH + "/"):
+                        self._handle_trigger_lookup(_trigger_lookup_parts(path, _TRIGGER_RUN_REVIEW_PATH), find_run=True)
                     elif self.command == "POST" and path == "/api/v1/workflow-release-preflights":
                         self._handle_workflow_release_preflight()
                     elif self.command == "POST" and path == "/api/v1/workflow-release-target-reviews":
@@ -962,6 +1134,10 @@ def _handler_for(service: RuntimeService):
                         self._handle_workflow_diff(_workflow_diff_parts(path))
                     elif self.command == "GET" and path == "/api/v1/recurring-schedules":
                         self._handle_recurring_schedule_list()
+                    elif self.command == "GET" and _recurring_schedule_update_receipt_id(path):
+                        self._handle_recurring_schedule_update_receipt(_recurring_schedule_update_receipt_id(path))
+                    elif self.command == "GET" and _recurring_schedule_update(path):
+                        self._handle_recurring_schedule_edit_state(_recurring_schedule_update(path))
                     elif self.command == "POST" and path == "/api/v1/recurring-schedules":
                         self._handle_recurring_schedule_create()
                     elif self.command == "PATCH" and _recurring_schedule_patch(path):
@@ -987,6 +1163,8 @@ def _handler_for(service: RuntimeService):
                             _recurring_schedule_dispatch_review(path),
                             write=self.command == "POST",
                         )
+                    elif _recurring_schedule_dispatch_id(path, "run"):
+                        self._handle_recurring_dispatch_run_review(_recurring_schedule_dispatch_id(path, "run"))
                     elif self.command == "GET" and _recurring_schedule_dispatch_list(path) is not None:
                         self._handle_recurring_schedule_dispatch_list(
                             _recurring_schedule_dispatch_list(path)
@@ -1082,11 +1260,12 @@ def _handler_for(service: RuntimeService):
                 return
             readiness_status, _ = service.readiness()
             try:
-                lease_owned = service.scheduler.dispatcher.has_lease(now_epoch=time.time())
+                lease_owned = service.scheduler.dispatcher.has_current_lease()
                 payload = service.telemetry.render(
                     service_status=service.status,
                     ready=readiness_status == 200,
                     scheduler_lease_owned=lease_owned,
+                    recurring_dispatch_enabled=service.config.recurring_dispatch_enabled,
                 )
             except (OSError, sqlite3.Error, ValueError):
                 self._send_json(503, {"error": "metrics unavailable"})
@@ -1170,6 +1349,22 @@ def _handler_for(service: RuntimeService):
                     400,
                     {"error": "run detail request must not include a body"},
                 )
+                return
+            try:
+                sequence = _approval_outcome_query(self.path)
+            except ValueError:
+                self._send_json(400, {"error": "approval outcome query is invalid"})
+                return
+            if sequence is not None:
+                try:
+                    approved = service.control_plane.read_recorded_approval(run_id, sequence)
+                except FileNotFoundError:
+                    self._send_json(404, {"error": "run not found"})
+                    return
+                except (ValueError, OSError, sqlite3.Error):
+                    self._send_json(503, {"error": "approval outcome unavailable"})
+                    return
+                self._send_json(200, _approval_outcome_report(run_id, sequence, approved), compact=True)
                 return
             try:
                 detail = build_run_detail_from_control(
@@ -1334,12 +1529,20 @@ def _handler_for(service: RuntimeService):
                 return
             self._send_json(200, payload)
 
+        def _recurring_operator_write_guard(self):
+            # Capture before probing readiness; a recovery racing the probe
+            # cannot silently re-admit this request under a new generation.
+            guard = service.scheduler.capture_operator_write_guard()
+            if service.readiness()[0] == 200:
+                return guard
+            self._send_json(503, {"error": "service is not ready"})
+            return None
+
         def _handle_recurring_schedule_create(self):
             """Create or replay one authenticated recurring schedule."""
 
-            readiness_status, _ = service.readiness()
-            if readiness_status != 200:
-                self._send_json(503, {"error": "service is not ready"})
+            lease_guard = self._recurring_operator_write_guard()
+            if lease_guard is None:
                 return
             authenticated, reason = service.authenticator.authenticate(
                 self.headers.get("Authorization", "")
@@ -1373,7 +1576,7 @@ def _handler_for(service: RuntimeService):
                 body = read_request_body(self)
                 if not body:
                     raise ValueError("recurring schedule create body must contain schedule")
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
                 if (
                     not isinstance(payload, dict)
                     or set(payload) != {"schedule"}
@@ -1382,7 +1585,7 @@ def _handler_for(service: RuntimeService):
                     raise ValueError("recurring schedule create body must contain schedule")
                 definition, created = (
                     service.scheduler.dispatcher.store.add_with_result(
-                        payload["schedule"]
+                        payload["schedule"], lease_guard=lease_guard,
                     )
                 )
                 service.control_plane.record_recurring_schedule_created(
@@ -1404,6 +1607,10 @@ def _handler_for(service: RuntimeService):
                     400,
                     {"error": "recurring schedule create body must be valid JSON"},
                 )
+            except SchedulerLeaseError:
+                self._send_json(503, {"error": "service is not ready"})
+            except ScheduleTriggerKeyError as error:
+                self._send_json(400, {"error": str(error)})
             except ValueError as error:
                 message = str(error)
                 if "already exists" in message:
@@ -1465,12 +1672,65 @@ def _handler_for(service: RuntimeService):
                 return
             self._send_json(200, payload)
 
+        def _handle_recurring_schedule_edit_state(self, schedule_id: str):
+            """Serve the revision and cursor without reading trigger values."""
+            authenticated, reason = service.authenticator.authenticate(self.headers.get("Authorization", ""))
+            if not authenticated:
+                if reason == "provider_unavailable":
+                    self._send_json(503, {"error": "authentication unavailable"})
+                else:
+                    self._send_json(401, {"error": "authentication required"}, headers={"WWW-Authenticate": "Bearer"})
+                return
+            try:
+                target = urlsplit(self.path)
+                if target.query or target.fragment or _content_length(self) != 0:
+                    self._send_json(400, {"error": "recurring schedule edit-state lookup requires an empty request"})
+                    return
+                report = service.scheduler.dispatcher.store.get_edit_state(schedule_id)
+                if report is None:
+                    self._send_json(404, {"error": "recurring schedule edit state not found"})
+                    return
+                if not valid_recurring_schedule_edit_state(report, schedule_id):
+                    raise ValueError("recurring schedule edit state is invalid")
+                if len(json.dumps(report, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > MAX_RECURRING_SCHEDULE_EDIT_STATE_BYTES:
+                    raise ValueError("recurring schedule edit state exceeds response limit")
+                self._send_json(200, report, compact=True)
+            except WebhookError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            except (ValueError, OSError, sqlite3.Error):
+                self._send_json(503, {"error": "recurring schedule edit state unavailable"})
+
+        def _handle_recurring_schedule_update_receipt(self, operation_id: str):
+            """Read a recent committed outcome without touching the scheduler lease."""
+            authenticated, reason = service.authenticator.authenticate(self.headers.get("Authorization", ""))
+            if not authenticated:
+                if reason == "provider_unavailable":
+                    self._send_json(503, {"error": "authentication unavailable"})
+                else:
+                    self._send_json(401, {"error": "authentication required"}, headers={"WWW-Authenticate": "Bearer"})
+                return
+            try:
+                target = urlsplit(self.path)
+                if target.query or target.fragment or _content_length(self) != 0:
+                    self._send_json(400, {"error": "recurring schedule update receipt lookup requires an empty request"})
+                    return
+                report = service.scheduler.dispatcher.store.get_update_receipt(operation_id)
+                if report is None:
+                    self._send_json(404, {"error": "recurring schedule update receipt not found"})
+                    return
+                if len(json.dumps(report, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > MAX_RECURRING_SCHEDULE_UPDATE_RECEIPT_BYTES:
+                    raise ValueError("recurring schedule update receipt exceeds response limit")
+                self._send_json(200, report, compact=True)
+            except WebhookError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            except (ValueError, OSError, sqlite3.Error):
+                self._send_json(503, {"error": "recurring schedule update receipt unavailable"})
+
         def _handle_recurring_schedule_update(self, schedule_id: str):
             """Update one recurring definition with a progress CAS guard."""
 
-            readiness_status, _ = service.readiness()
-            if readiness_status != 200:
-                self._send_json(503, {"error": "service is not ready"})
+            lease_guard = self._recurring_operator_write_guard()
+            if lease_guard is None:
                 return
             authenticated, reason = service.authenticator.authenticate(
                 self.headers.get("Authorization", "")
@@ -1506,10 +1766,10 @@ def _handler_for(service: RuntimeService):
                     raise ValueError(
                         "recurring schedule update body must contain schedule and expected_next_run_at"
                     )
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
                 if (
                     not isinstance(payload, dict)
-                    or set(payload) != {"schedule", "expected_next_run_at"}
+                    or set(payload) - {"expected_revision", "operation_id"} != {"schedule", "expected_next_run_at"}
                     or not isinstance(payload.get("schedule"), dict)
                     or not isinstance(payload.get("expected_next_run_at"), str)
                     or not payload.get("expected_next_run_at")
@@ -1521,6 +1781,8 @@ def _handler_for(service: RuntimeService):
                     schedule_id,
                     payload["schedule"],
                     expected_next_run_at=payload["expected_next_run_at"],
+                    lease_guard=lease_guard,
+                    **_schedule_edit_options(payload),
                 )
                 service.control_plane.record_recurring_schedule_definition_updated(
                     schedule_id,
@@ -1541,6 +1803,12 @@ def _handler_for(service: RuntimeService):
                     400,
                     {"error": "recurring schedule update body must be valid JSON"},
                 )
+            except SchedulerLeaseError:
+                self._send_json(503, {"error": "service is not ready"})
+            except (ScheduleRevisionConflict, ScheduleUpdateOperationConflict) as error:
+                self._send_json(409, {"error": str(error)})
+            except ScheduleTriggerKeyError as error:
+                self._send_json(400, {"error": str(error)})
             except ValueError as error:
                 message = str(error)
                 if "not found" in message:
@@ -1561,11 +1829,10 @@ def _handler_for(service: RuntimeService):
                 self._send_json(503, {"error": "recurring schedule update unavailable"})
 
         def _handle_recurring_schedule_patch(self, schedule_id: str):
-            """Patch safe recurring fields while preserving trigger metadata."""
+            """Patch schedule fields or repair only an unusable trigger key prefix."""
 
-            readiness_status, _ = service.readiness()
-            if readiness_status != 200:
-                self._send_json(503, {"error": "service is not ready"})
+            lease_guard = self._recurring_operator_write_guard()
+            if lease_guard is None:
                 return
             authenticated, reason = service.authenticator.authenticate(
                 self.headers.get("Authorization", "")
@@ -1597,26 +1864,33 @@ def _handler_for(service: RuntimeService):
             )
             try:
                 body = read_request_body(self)
-                if not body:
-                    raise ValueError(
-                        "recurring schedule patch body must contain schedule and expected_next_run_at"
-                    )
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object) if body else None
+                shape_error = {"error": "recurring schedule patch body must contain schedule or "
+                                        "repair_key_prefix and expected_next_run_at"}
                 if (
                     not isinstance(payload, dict)
-                    or set(payload) != {"schedule", "expected_next_run_at"}
-                    or not isinstance(payload.get("schedule"), dict)
                     or not isinstance(payload.get("expected_next_run_at"), str)
                     or not payload.get("expected_next_run_at")
                 ):
-                    raise ValueError(
-                        "recurring schedule patch body must contain schedule and expected_next_run_at"
+                    self._send_json(400, shape_error)
+                    return
+                store = service.scheduler.dispatcher.store
+                expected = payload["expected_next_run_at"]
+                fields = set(payload) - {"expected_revision", "operation_id"}
+                options = _schedule_edit_options(payload)
+                if fields == {"repair_key_prefix", "expected_next_run_at"}:
+                    definition, changed = store.repair_key_prefix_with_result(
+                        schedule_id, payload["repair_key_prefix"], expected_next_run_at=expected,
+                        lease_guard=lease_guard, **options,
                     )
-                definition, changed = service.scheduler.dispatcher.store.patch_with_result(
-                    schedule_id,
-                    payload["schedule"],
-                    expected_next_run_at=payload["expected_next_run_at"],
-                )
+                elif fields == {"schedule", "expected_next_run_at"} and isinstance(payload["schedule"], dict):
+                    definition, changed = store.patch_with_result(
+                        schedule_id, payload["schedule"], expected_next_run_at=expected,
+                        lease_guard=lease_guard, **options,
+                    )
+                else:
+                    self._send_json(400, shape_error)
+                    return
                 service.control_plane.record_recurring_schedule_patched(
                     schedule_id,
                     changed,
@@ -1636,17 +1910,21 @@ def _handler_for(service: RuntimeService):
                     400,
                     {"error": "recurring schedule patch body must be valid JSON"},
                 )
+            except SchedulerLeaseError:
+                self._send_json(503, {"error": "service is not ready"})
+            except (ScheduleKeyRepairConflict, ScheduleRevisionConflict, ScheduleUpdateOperationConflict) as error:
+                self._send_json(409, {"error": str(error)})
+            except ScheduleTriggerKeyError as error:
+                self._send_json(400, {"error": str(error)})
             except ValueError as error:
                 message = str(error)
-                if "not found" in message:
+                if message.startswith("recurring schedule not found: "):
                     self._send_json(404, {"error": "recurring schedule not found"})
-                elif "precondition failed" in message:
+                elif message == "recurring schedule patch precondition failed":
                     self._send_json(
                         409,
                         {"error": "recurring schedule patch precondition failed"},
                     )
-                elif "body must" in message:
-                    self._send_json(400, {"error": message})
                 else:
                     self._send_json(
                         400,
@@ -1658,9 +1936,8 @@ def _handler_for(service: RuntimeService):
         def _handle_recurring_schedule_delete(self, schedule_id: str):
             """Retire one authenticated recurring schedule safely."""
 
-            readiness_status, _ = service.readiness()
-            if readiness_status != 200:
-                self._send_json(503, {"error": "service is not ready"})
+            lease_guard = self._recurring_operator_write_guard()
+            if lease_guard is None:
                 return
             authenticated, reason = service.authenticator.authenticate(
                 self.headers.get("Authorization", "")
@@ -1696,10 +1973,10 @@ def _handler_for(service: RuntimeService):
                     raise ValueError(
                         "recurring schedule delete body must contain expected_next_run_at and confirm"
                     )
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
                 if (
                     not isinstance(payload, dict)
-                    or set(payload) != {"expected_next_run_at", "confirm"}
+                    or set(payload) - {"expected_revision"} != {"expected_next_run_at", "confirm"}
                     or not isinstance(payload.get("expected_next_run_at"), str)
                     or not payload.get("expected_next_run_at")
                     or payload.get("confirm") is not True
@@ -1710,6 +1987,8 @@ def _handler_for(service: RuntimeService):
                 deleted = service.scheduler.dispatcher.store.delete_with_result(
                     schedule_id,
                     expected_next_run_at=payload["expected_next_run_at"],
+                    lease_guard=lease_guard,
+                    **_schedule_revision_options(payload),
                 )
                 service.control_plane.record_recurring_schedule_deleted(
                     schedule_id,
@@ -1730,6 +2009,10 @@ def _handler_for(service: RuntimeService):
                     400,
                     {"error": "recurring schedule delete body must be valid JSON"},
                 )
+            except SchedulerLeaseError:
+                self._send_json(503, {"error": "service is not ready"})
+            except ScheduleRevisionConflict as error:
+                self._send_json(409, {"error": str(error)})
             except ValueError as error:
                 message = str(error)
                 if "not found" in message:
@@ -1762,9 +2045,8 @@ def _handler_for(service: RuntimeService):
         def _handle_recurring_schedule_action(self, schedule_id: str, enabled: bool):
             """Apply one authenticated, idempotent recurring-schedule state change."""
 
-            readiness_status, _ = service.readiness()
-            if readiness_status != 200:
-                self._send_json(503, {"error": "service is not ready"})
+            lease_guard = self._recurring_operator_write_guard()
+            if lease_guard is None:
                 return
             authenticated, reason = service.authenticator.authenticate(
                 self.headers.get("Authorization", "")
@@ -1800,11 +2082,8 @@ def _handler_for(service: RuntimeService):
                     raise ValueError(
                         "recurring schedule action body must be an empty JSON object"
                     )
-                payload = json.loads(body.decode("utf-8"))
-                if not isinstance(payload, dict) or set(payload) not in (
-                    set(),
-                    {"expected_next_run_at"},
-                ):
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
+                if not isinstance(payload, dict) or set(payload) - {"expected_next_run_at", "expected_revision", "operation_id"}:
                     raise ValueError(
                         "recurring schedule action body must be an empty JSON object"
                     )
@@ -1822,12 +2101,13 @@ def _handler_for(service: RuntimeService):
                     raise ValueError(
                         "expected_next_run_at must be a non-empty timestamp"
                     )
-                state_kwargs = {}
+                state_kwargs = _schedule_edit_options(payload)
                 if has_expected_next_run_at:
                     state_kwargs["expected_next_run_at"] = expected_next_run_at
                 definition, changed = service.scheduler.dispatcher.store.set_enabled_with_result(
                     schedule_id,
                     enabled,
+                    lease_guard=lease_guard,
                     **state_kwargs,
                 )
                 service.control_plane.record_recurring_schedule_change(
@@ -1853,6 +2133,12 @@ def _handler_for(service: RuntimeService):
                     400,
                     {"error": "recurring schedule action body must be valid JSON"},
                 )
+            except SchedulerLeaseError:
+                self._send_json(503, {"error": "service is not ready"})
+            except (ScheduleRevisionConflict, ScheduleUpdateOperationConflict) as error:
+                self._send_json(409, {"error": str(error)})
+            except ScheduleTriggerKeyError as error:
+                self._send_json(400, {"error": str(error)})
             except ValueError as error:
                 if "recurring schedule not found" in str(error):
                     self._send_json(404, {"error": "recurring schedule not found"})
@@ -1863,12 +2149,48 @@ def _handler_for(service: RuntimeService):
                     )
                 elif "expected_next_run_at" in str(error):
                     self._send_json(400, {"error": str(error)})
+                elif str(error).startswith(("expected_revision must be", "operation_id ")):
+                    self._send_json(400, {"error": str(error)})
                 elif "body must" in str(error):
                     self._send_json(400, {"error": str(error)})
                 else:
                     self._send_json(503, {"error": "recurring schedule action unavailable"})
             except (OSError, sqlite3.Error):
                 self._send_json(503, {"error": "recurring schedule action unavailable"})
+
+        def _handle_recurring_dispatch_run_review(self, dispatch_id: str):
+            """Read claim-time run evidence without changing dispatch state."""
+            authenticated, reason = service.authenticator.authenticate(self.headers.get("Authorization", ""))
+            if not authenticated:
+                if reason == "provider_unavailable":
+                    self._send_json(503, {"error": "authentication unavailable"})
+                else:
+                    self._send_json(401, {"error": "authentication required"}, headers={"WWW-Authenticate": "Bearer"})
+                return
+            target = urlsplit(self.path)
+            if target.query or target.fragment:
+                self._send_json(404, {"error": "recurring dispatch run evidence not found"})
+                return
+            if self.command != "GET":
+                self._send_json(405, {"error": "recurring dispatch run lookup requires GET"}, headers={"Allow": "GET"})
+                return
+            try:
+                if _content_length(self) != 0:
+                    self._send_json(400, {"error": "recurring dispatch run lookup must not include a body"})
+                    return
+                binding = service.scheduler.dispatcher.store.lookup_dispatch_trigger_binding(dispatch_id)
+                run = service.control_plane.lookup_bound_trigger_run(*binding) if binding is not None else None
+            except WebhookError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+                return
+            except (ValueError, OSError, sqlite3.Error):
+                self._send_json(503, {"error": "recurring dispatch run evidence unavailable"})
+                return
+            if run is None:
+                self._send_json(404, {"error": "recurring dispatch run evidence not found"})
+                return
+            self._send_json(200, {"schema_version": RECURRING_DISPATCH_RUN_REVIEW_SCHEMA_VERSION,
+                                  "dispatch_id": dispatch_id, "run": run}, compact=True)
 
         def _handle_recurring_schedule_dispatch_review(
             self,
@@ -1878,11 +2200,9 @@ def _handler_for(service: RuntimeService):
         ):
             """Read or persist one explicit review of an uncertain dispatch."""
 
-            if write:
-                readiness_status, _ = service.readiness()
-                if readiness_status != 200:
-                    self._send_json(503, {"error": "service is not ready"})
-                    return
+            lease_guard = self._recurring_operator_write_guard() if write else None
+            if write and lease_guard is None:
+                return
             authenticated, reason = service.authenticator.authenticate(
                 self.headers.get("Authorization", "")
             )
@@ -1918,7 +2238,7 @@ def _handler_for(service: RuntimeService):
                         raise ValueError(
                             "recurring dispatch review body must contain expected_completed_at and outcome"
                         )
-                    payload = json.loads(body.decode("utf-8"))
+                    payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
                     if (
                         not isinstance(payload, dict)
                         or set(payload) != {"expected_completed_at", "outcome"}
@@ -1933,6 +2253,7 @@ def _handler_for(service: RuntimeService):
                             dispatch_id,
                             expected_completed_at=payload["expected_completed_at"],
                             outcome=payload["outcome"],
+                            lease_guard=lease_guard,
                         )
                     )
                     service.control_plane.record_recurring_schedule_dispatch_review(
@@ -1970,6 +2291,8 @@ def _handler_for(service: RuntimeService):
                     400,
                     {"error": "recurring dispatch review body must be valid JSON"},
                 )
+            except SchedulerLeaseError:
+                self._send_json(503, {"error": "service is not ready"})
             except ValueError as error:
                 message = str(error)
                 if "not found" in message:
@@ -2245,9 +2568,11 @@ def _handler_for(service: RuntimeService):
                 return
             try:
                 body = read_request_body(self)
-                payload = json.loads(body.decode("utf-8")) if body else {}
-                if not isinstance(payload, dict) or set(payload) not in ({}, {"input"}):
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object) if body else {}
+                if not isinstance(payload, dict) or not set(payload).issubset({"input", "report_version"}):
                     raise ValueError("workflow preflight request must contain an optional input object")
+                if "report_version" in payload and payload["report_version"] not in ("0.2.0", "0.3.0"):
+                    raise ValueError("unsupported workflow preflight report version")
                 input_present = "input" in payload
                 if input_present and not isinstance(payload.get("input"), dict):
                     raise ValueError("workflow preflight request input must be an object")
@@ -2263,14 +2588,25 @@ def _handler_for(service: RuntimeService):
                 return
             workflow_id, version = parts
             try:
+                workflow, publication_status = service.control_plane.get_workflow_with_publication_status(
+                    workflow_id, version,
+                )
+                request_checks = payload.get("report_version") == "0.3.0"
                 report = build_workflow_preflight(
-                    service.control_plane.get_workflow(workflow_id, version),
+                    workflow,
                     input_value=payload.get("input"),
                     input_present=input_present,
+                    http_mapping_checks=payload.get("report_version") == "0.2.0",
+                    http_request_checks=request_checks,
+                    service_http_allowed_origins=service.connector_runtime.http_allowed_origins if request_checks else None,
                 )
+                report["workflow"]["status"] = publication_status
                 encoded = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
                 if len(encoded) > MAX_WORKFLOW_PREFLIGHT_RESPONSE_BYTES:
                     raise ValueError("workflow preflight exceeds response limit")
+            except HttpMappingPreflightBudgetError:
+                self._send_json(400, {"error": "workflow preflight request rejected"})
+                return
             except ValueError as error:
                 message = str(error).lower()
                 if "version not found" in message:
@@ -2457,7 +2793,7 @@ def _handler_for(service: RuntimeService):
                 return
             try:
                 body = read_request_body(self)
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
                 if (
                     not isinstance(payload, dict)
                     or set(payload) != {"policy"}
@@ -2515,7 +2851,7 @@ def _handler_for(service: RuntimeService):
                 return
             try:
                 body = read_request_body(self)
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
                 if (
                     not isinstance(payload, dict)
                     or set(payload) != {"policy"}
@@ -2552,7 +2888,7 @@ def _handler_for(service: RuntimeService):
                 return
             self._send_json(200, report)
 
-        def _handle_operational_readiness(self):
+        def _handle_operational_readiness(self, *, check_workspace=False):
             """Serve one aggregate, redacted operator readiness report."""
 
             authenticated, reason = service.authenticator.authenticate(
@@ -2574,19 +2910,46 @@ def _handler_for(service: RuntimeService):
                 return
             try:
                 content_length = _content_length(self)
+                if check_workspace:
+                    if content_length > MAX_WORKSPACE_READINESS_REQUEST_BYTES:
+                        raise WebhookError("operational readiness workspace check is too large", status_code=413)
+                    request = json.loads(
+                        read_request_body(self).decode("utf-8"), object_pairs_hook=request_json_object,
+                    )
+                    challenge, expected = validate_workspace_readiness_request(request)
+                    include_dispatch = request.get("include_recurring_dispatch", False)
             except WebhookError as error:
                 self._send_json(error.status_code, {"error": str(error)})
                 return
-            if content_length != 0:
+            except (ValueError, RecursionError):
+                self._send_json(400, {"error": "operational readiness workspace check rejected"})
+                return
+            if not check_workspace and content_length != 0:
                 self._send_json(
                     400,
                     {"error": "operational readiness request must not include a body"},
                 )
                 return
             try:
+                if check_workspace and not service._matches_workspace_readiness(challenge, expected):
+                    self._send_json(412, {"error": WORKSPACE_READINESS_MISMATCH})
+                    return
                 report = build_operational_readiness_report(service)
                 if report.get("schema_version") != OPERATIONAL_READINESS_SCHEMA_VERSION:
                     raise ValueError("operational readiness schema is invalid")
+                if check_workspace:
+                    if not service._matches_workspace_readiness(challenge, expected):
+                        self._send_json(412, {"error": WORKSPACE_READINESS_MISMATCH})
+                        return
+                    report = {
+                        "schema_version": WORKSPACE_READINESS_SCHEMA_VERSION,
+                        "workspace": "matched",
+                        "challenge": challenge,
+                        "operational_readiness": report,
+                    }
+                    if include_dispatch:
+                        report["schema_version"] = WORKSPACE_DISPATCH_READINESS_SCHEMA_VERSION
+                        report["recurring_dispatch"] = "enabled" if service.config.recurring_dispatch_enabled else "held"
                 encoded = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
                 if len(encoded) > MAX_OPERATIONAL_READINESS_RESPONSE_BYTES:
                     raise ValueError("operational readiness exceeds response limit")
@@ -2682,7 +3045,7 @@ def _handler_for(service: RuntimeService):
                     "service_status": service.status,
                     "service_ready": readiness_status == 200,
                     "scheduler_lease_owned": bool(
-                        service.scheduler.dispatcher.has_lease(now_epoch=time.time())
+                        service.scheduler.dispatcher.has_current_lease()
                     ),
                 }
                 encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
@@ -2719,18 +3082,27 @@ def _handler_for(service: RuntimeService):
                 return
             try:
                 body = read_request_body(self)
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
                 if (
                     not isinstance(payload, dict)
-                    or set(payload) != {"workflow"}
                     or not isinstance(payload.get("workflow"), dict)
                 ):
                     raise ValueError(
                         "workflow release preflight request must contain one workflow object"
                     )
-                response = build_workflow_release_preflight(payload["workflow"])
-                if response.get("schema_version") != WORKFLOW_RELEASE_PREFLIGHT_SCHEMA_VERSION:
-                    raise ValueError("workflow release preflight schema is invalid")
+                if payload.get("report_version") == "0.2.0":
+                    if not set(payload).issubset({"workflow", "input", "report_version"}):
+                        raise ValueError("unsupported workflow release preflight field")
+                    response = build_workflow_release_request_preflight(
+                        payload["workflow"], input_value=payload.get("input"), input_present="input" in payload,
+                        service_http_allowed_origins=service.connector_runtime.http_allowed_origins,
+                    )
+                else:
+                    if set(payload) != {"workflow"}:
+                        raise ValueError("unsupported workflow release preflight field")
+                    response = build_workflow_release_preflight(payload["workflow"])
+                    if response.get("schema_version") != WORKFLOW_RELEASE_PREFLIGHT_SCHEMA_VERSION:
+                        raise ValueError("workflow release preflight schema is invalid")
                 encoded = json.dumps(response, ensure_ascii=False, indent=2).encode("utf-8")
                 if len(encoded) > MAX_WORKFLOW_PREFLIGHT_BYTES:
                     raise ValueError("workflow release preflight exceeds response limit")
@@ -2776,7 +3148,7 @@ def _handler_for(service: RuntimeService):
                 return
             try:
                 body = read_request_body(self)
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
                 if (
                     not isinstance(payload, dict)
                     or set(payload) != {"workflow"}
@@ -2859,14 +3231,19 @@ def _handler_for(service: RuntimeService):
             )
             try:
                 body = read_request_body(self)
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
                 if (
                     not isinstance(payload, dict)
-                    or set(payload) != {"workflow"}
+                    or not set(payload).issubset({"workflow", "expected_candidate_checksum"})
                     or not isinstance(payload.get("workflow"), dict)
                 ):
                     raise ValueError("workflow release request must contain one workflow object")
-                record = service.control_plane.publish_workflow(payload["workflow"])
+                options = {}
+                if "expected_candidate_checksum" in payload:
+                    options["expected_candidate_checksum"] = validate_expected_candidate_checksum(
+                        payload["expected_candidate_checksum"],
+                    )
+                record = service.control_plane.publish_workflow(payload["workflow"], **options)
                 response = {
                     "schema_version": WORKFLOW_RELEASE_SCHEMA_VERSION,
                     "workflow_id": str(record.get("workflow_id", "")),
@@ -2880,6 +3257,8 @@ def _handler_for(service: RuntimeService):
                 self._send_json(200, response)
             except WebhookError as error:
                 self._send_json(error.status_code, {"error": str(error)})
+            except WorkflowCandidateMismatch as error:
+                self._send_json(412, {"error": str(error)})
             except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError, OverflowError, RecursionError) as error:
                 if "immutable" in str(error).lower():
                     self._send_json(409, {"error": "workflow version is immutable"})
@@ -2925,7 +3304,7 @@ def _handler_for(service: RuntimeService):
             )
             try:
                 body = read_request_body(self)
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
                 fields = {
                     "workflow_id",
                     "version",
@@ -3017,7 +3396,7 @@ def _handler_for(service: RuntimeService):
             )
             try:
                 body = read_request_body(self)
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
                 base_fields = {"workflow_id", "version"}
                 cas_fields = base_fields | {"expected_checksum", "expected_aliases"}
                 if (
@@ -3170,15 +3549,39 @@ def _handler_for(service: RuntimeService):
                     {"error": "audit consistency request must not include a body"},
                 )
                 return
+            query = urlsplit(self.path).query
+            summary_only = not run_id and query == "summary=1"
+            page = None
+            if query and not summary_only:
+                try:
+                    if run_id:
+                        raise ValueError("audit consistency query is invalid")
+                    page = _run_audit_page_query(query)
+                except ValueError:
+                    self._send_json(400, {"error": "audit consistency query is invalid"})
+                    return
             try:
-                payload = service.control_plane.inspect_run_audit(run_id=run_id)
-                encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-                if len(encoded) > MAX_AUDIT_CONSISTENCY_RESPONSE_BYTES:
+                if page is None:
+                    options = {"summary_only": True} if summary_only else {}
+                    payload = service.control_plane.inspect_run_audit(run_id=run_id, **options)
+                else:
+                    payload = service.control_plane.inspect_run_audit_page(**page)
+                if summary_only and (not isinstance(payload, dict)
+                                     or set(payload) != {"schema_version", "status", "summary"}
+                                     or payload["schema_version"] != RUN_AUDIT_SUMMARY_SCHEMA_VERSION):
+                    raise ValueError("audit consistency summary schema is invalid")
+                encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                limit = MAX_AUDIT_CONSISTENCY_RESPONSE_BYTES
+                if page is not None:
+                    limit = MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES
+                elif summary_only:
+                    limit = MAX_RUN_AUDIT_SUMMARY_RESPONSE_BYTES
+                if len(encoded) > limit:
                     raise ValueError("audit consistency exceeds response limit")
             except (ValueError, OSError, sqlite3.Error):
                 self._send_json(503, {"error": "audit consistency unavailable"})
                 return
-            self._send_json(200, payload)
+            self._send_json(200, payload, compact=True)
 
         def _handle_support_bundle(self):
             """Serve one bounded, redacted diagnostic package."""
@@ -3213,7 +3616,7 @@ def _handler_for(service: RuntimeService):
                 return
             try:
                 readiness_status, _ = service.readiness()
-                lease_owned = service.scheduler.dispatcher.has_lease(now_epoch=time.time())
+                lease_owned = service.scheduler.dispatcher.has_current_lease()
                 payload = build_support_bundle_from_control(
                     service.control_plane,
                     service.telemetry,
@@ -3229,6 +3632,56 @@ def _handler_for(service: RuntimeService):
                 self._send_json(503, {"error": "support bundle unavailable"})
                 return
             self._send_json(200, payload)
+
+        def _handle_trigger_lookup(self, parts, *, find_run=False):
+            """Find saved trigger evidence without admitting or replaying execution."""
+            label = "trigger run evidence" if find_run else "trigger receipt"
+            authenticated, reason = service.authenticator.authenticate(self.headers.get("Authorization", ""))
+            if not authenticated:
+                if reason == "provider_unavailable":
+                    self._send_json(503, {"error": "authentication unavailable"})
+                else:
+                    self._send_json(401, {"error": "authentication required"}, headers={"WWW-Authenticate": "Bearer"})
+                return
+            target = urlsplit(self.path)
+            if parts is None or target.query or target.fragment:
+                self._send_json(404, {"error": f"{label} not found"})
+                return
+            if self.command != "POST":
+                self._send_json(405, {"error": f"{label} lookup requires POST"}, headers={"Allow": "POST"})
+                return
+            try:
+                body = read_request_body(self)
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
+                if not isinstance(payload, dict) or set(payload) != {"source", "idempotency_key", "input"}:
+                    raise ValueError("invalid trigger lookup envelope")
+                source, key = payload["source"], payload["idempotency_key"]
+                if (not isinstance(source, str) or not 1 <= len(source) <= 128
+                        or any(ord(char) < 0x20 or ord(char) == 0x7F for char in source)
+                        or not isinstance(key, str) or not key or not isinstance(payload["input"], dict)):
+                    raise ValueError("invalid trigger lookup envelope")
+                payload.update(workflow_id=parts[0], version=parts[1])
+                lookup = (service.control_plane.lookup_trigger_run if find_run
+                          else service.control_plane.lookup_trigger_receipt)
+                evidence = lookup(payload)
+            except WebhookError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+                return
+            except TriggerIdempotencyError:
+                self._send_json(409, {"error": f"{label} cannot be confirmed"})
+                return
+            except (ValueError, TypeError, RecursionError, OverflowError):
+                self._send_json(400, {"error": f"{label} request rejected"})
+                return
+            except (OSError, sqlite3.Error):
+                self._send_json(503, {"error": f"{label} unavailable"})
+                return
+            if evidence is None:
+                self._send_json(404, {"error": f"{label} not found"})
+                return
+            # Use the same compact encoding as the bounded SQLite record so
+            # a receipt at the byte limit still fits the service client limit.
+            self._send_json(200, evidence, compact=True)
 
         def _handle_webhook(self):
             readiness_status, _ = service.readiness()
@@ -3280,6 +3733,7 @@ def _handler_for(service: RuntimeService):
                 self._send_json(400, {"error": str(error)})
 
         def _handle_cancel(self, run_id: str):
+            execution_guard = service.scheduler.capture_execution_guard()
             readiness_status, _ = service.readiness()
             if readiness_status != 200:
                 self._send_json(503, {"error": "service is not ready"})
@@ -3316,10 +3770,13 @@ def _handler_for(service: RuntimeService):
                 body = read_request_body(self)
                 if not body:
                     raise ValueError("run cancellation body must be an empty JSON object")
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
                 if payload != {}:
                     raise ValueError("run cancellation body must be an empty JSON object")
-                state = service.control_plane.cancel_published_run(run_id)
+                with service.control_plane.executor.bind_execution_guard(execution_guard):
+                    execution_guard()
+                    state = service.control_plane.cancel_published_run(run_id)
+                    execution_guard()
                 self._send_json(
                     200,
                     {"run_id": run_id, "status": str(state["status"])},
@@ -3330,6 +3787,8 @@ def _handler_for(service: RuntimeService):
                 self._send_json(error.status_code, {"error": str(error)})
             except (UnicodeDecodeError, json.JSONDecodeError):
                 self._send_json(400, {"error": "run cancellation body must be valid JSON"})
+            except SchedulerLeaseError:
+                self._send_json(503, {"error": "service is not ready"})
             except ValueError as error:
                 status_code = (
                     409
@@ -3346,6 +3805,7 @@ def _handler_for(service: RuntimeService):
                 self._send_json(status_code, {"error": str(error)})
 
         def _handle_resume(self, run_id: str):
+            execution_guard = service.scheduler.capture_execution_guard()
             readiness_status, _ = service.readiness()
             if readiness_status != 200:
                 self._send_json(503, {"error": "service is not ready"})
@@ -3382,17 +3842,28 @@ def _handler_for(service: RuntimeService):
                 body = read_request_body(self)
                 if not body:
                     raise ValueError("run resume body must contain approved boolean")
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
                 if (
                     not isinstance(payload, dict)
-                    or set(payload) != {"approved"}
+                    or set(payload) not in ({"approved"}, {"approved", "expected_waiting_sequence"})
                     or not isinstance(payload["approved"], bool)
                 ):
                     raise ValueError("run resume body must contain approved boolean")
-                state = service.control_plane.resume_published_run(
-                    run_id,
-                    approved=payload["approved"],
-                )
+                resume_options = {}
+                if 'expected_waiting_sequence' in payload:
+                    try:
+                        resume_options['expected_waiting_sequence'] = normalize_expected_waiting_sequence(
+                            payload['expected_waiting_sequence'])
+                    except ValueError:
+                        raise ValueError('run resume body must contain approved boolean') from None
+                with service.control_plane.executor.bind_execution_guard(execution_guard):
+                    execution_guard()
+                    state = service.control_plane.resume_published_run(
+                        run_id,
+                        approved=payload["approved"],
+                        **resume_options,
+                    )
+                    execution_guard()
                 self._send_json(
                     200,
                     {
@@ -3410,14 +3881,28 @@ def _handler_for(service: RuntimeService):
                     400,
                     {"error": "run resume body must contain approved boolean"},
                 )
+            except WaitingAuditConflict:
+                self._send_json(409, {"error": "waiting run audit requires review"})
+            except ExecutionFencedError:
+                # A replacement can fence a ticket after an admitted effect.
+                # Do not present that as only a stale waiting-gate conflict.
+                try:
+                    execution_guard()
+                except SchedulerLeaseError:
+                    self._send_json(503, {"error": "service is not ready"})
+                else:
+                    self._send_json(409, {"error": "run is not waiting"})
+            except SchedulerLeaseError:
+                self._send_json(503, {"error": "service is not ready"})
             except ValueError as error:
                 if str(error).startswith(f"run {run_id} "):
                     self._send_json(409, {"error": "run is not waiting"})
                 else:
                     self._send_json(400, {"error": str(error)})
 
-        def _send_json(self, status_code: int, payload: Dict[str, object], headers=None) -> None:
-            data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        def _send_json(self, status_code: int, payload: Dict[str, object], headers=None, *, compact=False) -> None:
+            options = {"separators": (",", ":")} if compact else {"indent": 2}
+            data = json.dumps(payload, ensure_ascii=False, **options).encode("utf-8")
             self._response_status = status_code
             self._response_started = True
             self.send_response(status_code)
@@ -3469,7 +3954,7 @@ def _request_route(method: str, path: str) -> str:
         return "backup_retention_plan"
     if method == "POST" and path == "/api/v1/retention-readiness":
         return "retention_readiness"
-    if method == "GET" and path == "/api/v1/operational-readiness":
+    if method in {"GET", "POST"} and path == "/api/v1/operational-readiness":
         return "operational_readiness"
     if method == "GET" and path == "/api/v1/audit-integrity":
         return "audit_integrity"
@@ -3481,6 +3966,10 @@ def _request_route(method: str, path: str) -> str:
         return "workflow_explanation"
     if method == "POST" and _workflow_preflight_parts(path) is not None:
         return "workflow_preflight"
+    if method == "POST" and _trigger_lookup_parts(path, _TRIGGER_RECEIPT_PATH) is not None:
+        return "trigger_receipt"
+    if method == "POST" and _trigger_lookup_parts(path, _TRIGGER_RUN_REVIEW_PATH) is not None:
+        return "trigger_run_review"
     if method == "POST" and path == "/api/v1/workflow-release-preflights":
         return "workflow_release_preflight"
     if method == "POST" and path == "/api/v1/workflow-release-target-reviews":
@@ -3495,6 +3984,10 @@ def _request_route(method: str, path: str) -> str:
         return "workflow_diff"
     if method == "GET" and path == "/api/v1/recurring-schedules":
         return "recurring_schedule_list"
+    if method == "GET" and _recurring_schedule_update_receipt_id(path):
+        return "recurring_schedule_update_receipt"
+    if method == "GET" and _recurring_schedule_update(path):
+        return "recurring_schedule_edit_state"
     if method == "POST" and path == "/api/v1/recurring-schedules":
         return "recurring_schedule_create"
     if method == "PATCH" and _recurring_schedule_patch(path):
@@ -3509,6 +4002,8 @@ def _request_route(method: str, path: str) -> str:
         return "recurring_schedule_dispatch_page"
     if method in {"GET", "POST"} and _recurring_schedule_dispatch_review(path):
         return "recurring_schedule_dispatch_review"
+    if method == "GET" and _recurring_schedule_dispatch_id(path, "run"):
+        return "recurring_schedule_dispatch_run_review"
     if method == "POST" and _recurring_schedule_action(path):
         return "recurring_schedule_action"
     if method == "GET" and path == "/api/v1/audit-consistency":
@@ -3535,9 +4030,17 @@ def _request_route(method: str, path: str) -> str:
 
 
 def _http_server(host: str, port: int, handler):
+    if host == "localhost":
+        host = "127.0.0.1"
+
     class RuntimeHTTPServer(ThreadingHTTPServer):
         daemon_threads = False
         block_on_close = True
+
+        def server_bind(self):
+            # Only the bound address is used; reverse DNS must not gate startup.
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
 
     if host == "::1":
         class IPv6HTTPServer(RuntimeHTTPServer):
@@ -3545,6 +4048,25 @@ def _http_server(host: str, port: int, handler):
 
         return IPv6HTTPServer((host, port), handler)
     return RuntimeHTTPServer((host, port), handler)
+
+
+def _schedule_revision_options(payload: Dict[str, object]) -> Dict[str, object]:
+    if "expected_revision" not in payload:
+        return {}
+    revision = payload["expected_revision"]
+    validate_recurring_schedule_revision(revision)
+    return {"expected_revision": revision}
+
+
+def _schedule_edit_options(payload: Dict[str, object]) -> Dict[str, object]:
+    options = _schedule_revision_options(payload)
+    if "operation_id" in payload:
+        operation_id = payload["operation_id"]
+        validate_recurring_schedule_update_operation(
+            operation_id, options.get("expected_revision"), payload.get("expected_next_run_at"),
+        )
+        options["operation_id"] = operation_id
+    return options
 
 
 def _recurring_schedule_action(path: str):
@@ -3555,14 +4077,22 @@ def _recurring_schedule_action(path: str):
         or parts[5] not in {"enable", "disable"}
     ):
         return None
-    schedule_id = parts[4]
-    if (
-        not schedule_id
-        or len(schedule_id) > 128
-        or any(not (char.isalnum() or char in {"-", "_", "."}) for char in schedule_id)
-    ):
+    schedule_id = _decode_schedule_path_id(parts[4])
+    if schedule_id is None:
         return None
     return schedule_id, parts[5]
+
+
+def _recurring_schedule_update_receipt_id(path: str) -> str:
+    prefix = "/api/v1/recurring-schedule-update-receipts/"
+    if not path.startswith(prefix):
+        return ""
+    operation_id = path[len(prefix):]
+    try:
+        validate_recurring_schedule_update_operation_id(operation_id)
+    except ValueError:
+        return ""
+    return operation_id
 
 
 def _recurring_schedule_update(path: str):
@@ -3572,49 +4102,29 @@ def _recurring_schedule_update(path: str):
         or parts[:4] != ["", "api", "v1", "recurring-schedules"]
     ):
         return ""
-    schedule_id = parts[4]
-    if (
-        not schedule_id
-        or len(schedule_id) > 128
-        or any(not (char.isalnum() or char in {"-", "_", "."}) for char in schedule_id)
-    ):
-        return ""
-    return schedule_id
+    return _decode_schedule_path_id(parts[4]) or ""
 
 
 def _recurring_schedule_patch(path: str):
     """Return a safe schedule id for the PATCH mutation route."""
-
-    parts = path.split("/")
-    if (
-        len(parts) != 5
-        or parts[:4] != ["", "api", "v1", "recurring-schedules"]
-    ):
-        return ""
-    schedule_id = parts[4]
-    if (
-        not schedule_id
-        or len(schedule_id) > 128
-        or any(not (char.isalnum() or char in {"-", "_", "."}) for char in schedule_id)
-    ):
-        return ""
-    return schedule_id
+    return _recurring_schedule_update(path)
 
 
 def _recurring_schedule_delete(path: str):
-    parts = path.split("/")
-    if (
-        len(parts) != 5
-        or parts[:4] != ["", "api", "v1", "recurring-schedules"]
-    ):
-        return ""
-    schedule_id = parts[4]
+    return _recurring_schedule_update(path)
+
+
+def _decode_schedule_path_id(segment: str):
+    try:
+        schedule_id = unquote(segment, errors="strict")
+    except UnicodeDecodeError:
+        return None
     if (
         not schedule_id
         or len(schedule_id) > 128
         or any(not (char.isalnum() or char in {"-", "_", "."}) for char in schedule_id)
     ):
-        return ""
+        return None
     return schedule_id
 
 
@@ -3628,14 +4138,7 @@ def _recurring_schedule_dispatch_list(path: str):
         or parts[5] != "dispatches"
     ):
         return None
-    schedule_id = parts[4]
-    if (
-        not schedule_id
-        or len(schedule_id) > 128
-        or any(not (char.isalnum() or char in {"-", "_", "."}) for char in schedule_id)
-    ):
-        return None
-    return schedule_id
+    return _decode_schedule_path_id(parts[4])
 
 
 def _recurring_schedule_dispatch_page(path: str):
@@ -3648,27 +4151,26 @@ def _recurring_schedule_dispatch_page(path: str):
         or parts[5] != "dispatch-pages"
     ):
         return None
-    schedule_id = parts[4]
-    if (
-        not schedule_id
-        or len(schedule_id) > 128
-        or any(not (char.isalnum() or char in {"-", "_", "."}) for char in schedule_id)
-    ):
-        return None
-    return schedule_id
+    return _decode_schedule_path_id(parts[4])
 
 
 def _recurring_schedule_dispatch_review(path: str):
     """Return a safe dispatch id for the explicit uncertain-review route."""
+    return _recurring_schedule_dispatch_id(path, "review")
 
+
+def _recurring_schedule_dispatch_id(path: str, action: str):
     parts = path.split("/")
     if (
         len(parts) != 6
         or parts[:4] != ["", "api", "v1", "recurring-schedule-dispatches"]
-        or parts[5] != "review"
+        or parts[5] != action
     ):
         return None
-    dispatch_id = parts[4]
+    try:
+        dispatch_id = unquote(parts[4], errors="strict")
+    except UnicodeDecodeError:
+        return None
     if (
         not dispatch_id
         or len(dispatch_id) > 128
@@ -3698,6 +4200,16 @@ def _run_detail_id(path: str) -> str:
     ):
         return ""
     return run_id
+
+
+def _approval_outcome_query(request_path: str) -> Optional[int]:
+    target = urlsplit(request_path)
+    if not re.search(r"(?:^|&)approval_outcome(?:=|&|$)", target.query):
+        return None  # Preserve ordinary run-detail queries and responses.
+    match = re.fullmatch(r"approval_outcome=([1-9][0-9]{0,9})", target.query)
+    if match is None or target.fragment:
+        raise ValueError("approval outcome query is invalid")
+    return normalize_expected_waiting_sequence(int(match.group(1)))
 
 
 def _run_page_query(request_path: str) -> Dict[str, object]:
@@ -3870,6 +4382,22 @@ def _backup_inventory_page_query(request_path: str) -> Dict[str, object]:
     return {"max_items": max_items, "cursor": cursor}
 
 
+def _run_audit_page_query(query: str) -> Dict[str, object]:
+    if len(query) > 512:
+        raise ValueError("run audit page query is invalid")
+    fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=3)
+    if (fields.get("page") != ["1"] or set(fields) - {"page", "max_items", "cursor"}
+            or any(len(values) != 1 for values in fields.values())):
+        raise ValueError("run audit page query is invalid")
+    raw_limit = fields.get("max_items", [str(MAX_RUN_AUDIT_PAGE_ITEMS)])[0]
+    if not re.fullmatch(r"[1-9][0-9]?", raw_limit):
+        raise ValueError("run audit page query is invalid")
+    max_items = int(raw_limit)
+    cursor = fields.get("cursor", [""])[0]
+    run_audit_page_position(max_items, cursor)
+    return {"max_items": max_items, "cursor": cursor}
+
+
 def _audit_consistency_run_id(path: str) -> str:
     parts = path.split("/")
     if len(parts) != 5 or parts[:3] != ["", "api", "v1"] or parts[3] != "audit-consistency":
@@ -3925,6 +4453,24 @@ def _workflow_preflight_parts(path: str):
         any(ord(char) < 0x20 or ord(char) == 0x7F for char in value)
         for value in values
     ):
+        return None
+    return values
+
+
+def _trigger_lookup_parts(path: str, route: str):
+    prefix = route + "/"
+    if not path.startswith(prefix):
+        return None
+    parts = path[len(prefix):].split("/")
+    if len(parts) != 2:
+        return None
+    try:
+        values = tuple(unquote(part, errors="strict") for part in parts)
+    except UnicodeDecodeError:
+        return None
+    if any(not 1 <= len(value) <= 128 or any(
+        ord(char) < 0x20 or ord(char) == 0x7F or char in "/?#" for char in value
+    ) for value in values):
         return None
     return values
 

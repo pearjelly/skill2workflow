@@ -26,6 +26,13 @@ documents. The default is `0`, preserving immediate retries when no delay is
 declared. This bounded connector retry backoff is intentionally fixed rather
 than exponential. Node policy takes precedence over `policies.default_retry`.
 
+The two fields inherit independently. For example, with workflow defaults of
+two retries and a 125 ms delay, a node with `{"max_attempts":1}` still waits
+125 ms before its single retry. Omit a field in new DSL to inherit its default;
+the runtime also accepts `null` in legacy files. An explicit zero overrides
+the default. Local and Bundle explanation JSON
+show the effective settings in each node's `retry` object.
+
 If a node does not declare `retry.max_attempts`, the executor falls back to:
 
 ```json
@@ -40,6 +47,38 @@ If a node does not declare `retry.max_attempts`, the executor falls back to:
 
 Missing, invalid, negative, and boolean retry values are treated as `0`;
 legacy `backoff_ms` values above the bound are clamped to `60000`.
+
+To see what actually happened to a saved HTTP action, use the local
+[`show --http-results --format text` report](run-detail.md#diagnose-saved-http-results-locally).
+It distinguishes a scheduled retry from a started attempt and can show an
+earlier failure even when the final attempt succeeded. Neither the retry
+policy nor a later success proves how many effects the provider applied.
+
+## Node-visit limit
+
+A transition can lead back to an earlier node, including a connector that
+already succeeded. To stop an active segment from looping indefinitely, the
+executor allows **the number of distinct workflow nodes plus one** node
+visits per drive. The initial drive includes the entry node. A human gate
+ends the drive; resuming starts a fresh budget at the chosen successor.
+Retries within one connector visit do not consume additional node visits.
+This existing limit is not a count of HTTP requests or a lifetime limit on
+how many decisions a run may have.
+
+When all visits are used and another node is next, the run stops **before**
+starting that visit. It saves one terminal `run_failed` event with
+`error_code: "execution_visit_limit"`, the numeric `visit_limit`, and the
+next node's ID. It clears the active clocks and preserves earlier node
+results. In particular, a successful POST on an earlier visit is not
+relabeled as failed or rolled back. Inspect the saved transitions for a
+cycle and check provider evidence before considering a new run. A cycle
+need not always exhaust the limit: it can exit, stop at another gate, or
+fail for a different reason first.
+
+After a decision, [trace the recorded visits and attempts](run-detail.md#trace-one-recorded-decision)
+to see the stop. The published terminal audit row uses the saved failure
+timestamp, including after repair of a missing audit append. An already
+audited decision cannot append another failure by being submitted again.
 
 ## Timeout Boundary
 
@@ -66,8 +105,10 @@ background expiry when used as a standalone local executor. The self-hosted
 SQLite service adds a bounded deadline sweep on the active scheduler lease:
 roughly once per second it atomically expires waiting runs whose deadline has
 passed, records the same fixed failure evidence, and reconciles the terminal
-audit event. A pending cancellation wins over expiry. The sweep is capped at
-256 candidates per pass and never resumes the workflow or executes a successor.
+audit event. A pending cancellation wins over expiry. The indexed sweep loads
+up to 256 candidates per pass, oldest due deadline first, so a backlog can
+take several passes. Terminal audit repair has a separate bounded scan.
+Neither resumes the workflow nor executes a successor.
 
 Each node may also declare an optional `timeout_ms` active-execution boundary
 from `0` to 24 hours. A node timeout starts when that node becomes current and

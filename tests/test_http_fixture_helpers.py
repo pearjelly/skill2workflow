@@ -1,5 +1,6 @@
 import http.client
 import http.server
+import importlib
 import inspect
 from pathlib import Path
 import threading
@@ -52,6 +53,30 @@ class HttpFixtureHelperTests(TestCase):
                     server.shutdown()
                     thread.join(3)
                 self.assertFalse(thread.is_alive())
+
+    def test_fixture_servers_bind_without_reverse_dns(self):
+        for server_class in (http_fixtures.HTTPServer, http_fixtures.ThreadingHTTPServer):
+            with self.subTest(server_class=server_class.__name__), patch(
+                'socket.getfqdn', side_effect=AssertionError('unexpected reverse DNS')
+            ):
+                with server_class(('127.0.0.1', 0), http.server.BaseHTTPRequestHandler) as server:
+                    self.assertEqual(server.server_name, '127.0.0.1')
+                    self.assertGreater(server.server_port, 0)
+
+    def test_standalone_smokes_use_loopback_servers_without_reverse_dns(self):
+        helper = importlib.import_module('scripts.smoke_http_fixture')
+        for name in ('http_assertion_smoke', 'skill_http_action_smoke', 'cancellation_smoke',
+                     'security_boundary_smoke', 'interrupted_recovery_smoke'):
+            module = importlib.import_module('scripts.' + name)
+            server_class = getattr(module, 'ThreadingHTTPServer', None) or module.HTTPServer
+            self.assertIn(server_class, (helper.HTTPServer, helper.ThreadingHTTPServer))
+        for server_class in (helper.HTTPServer, helper.ThreadingHTTPServer):
+            with self.subTest(server_class=server_class.__name__), patch(
+                'socket.getfqdn', side_effect=AssertionError('unexpected reverse DNS')
+            ):
+                with server_class(('127.0.0.1', 0), http.server.BaseHTTPRequestHandler) as server:
+                    self.assertEqual(server.server_name, '127.0.0.1')
+                    self.assertGreater(server.server_port, 0)
 
     def test_owned_http_fixtures_share_the_test_only_helper(self):
         import tests

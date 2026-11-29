@@ -2,6 +2,9 @@
 
 import copy
 import json
+from .frontmatter import SkillHttpSchemeError, SkillHttpTargetError
+from .http_assertions import _request_target_is_wire_safe
+from .retry_policy import MAX_RETRY_BACKOFF_MS
 
 from .connectors import (
     ConnectorExecutionError,
@@ -11,6 +14,17 @@ from .connectors import (
     _validate_http_request_metadata,
     normalize_http_allowed_origins,
 )
+
+
+def skill_http_retry(value):
+    """Accept only an explicit, bounded source opt-in; never clamp or coerce."""
+    if not isinstance(value, dict) or set(value) - {"max_attempts", "backoff_ms"}:
+        raise ValueError("Invalid Skill step annotation")
+    retries, delay = value.get("max_attempts"), value.get("backoff_ms", 0)
+    if (type(retries) is not int or not 0 <= retries <= 3
+            or type(delay) is not int or not 0 <= delay <= MAX_RETRY_BACKOFF_MS):
+        raise ValueError("Invalid Skill step annotation")
+    return dict(value)
 
 
 def skill_http_action_binding(config):
@@ -26,6 +40,10 @@ def skill_http_action_binding(config):
             raise ValueError()
         url, method, headers = request.get("url"), request.get("method", "GET"), request.get("headers", {})
         if not isinstance(url, str) or not isinstance(method, str) or not isinstance(headers, dict):
+            raise ValueError()
+        if not url.startswith(("http://", "https://")):
+            if url.lower().startswith(("http://", "https://")):
+                raise SkillHttpSchemeError()
             raise ValueError()
         if any(not isinstance(key, str) or not isinstance(value, str) for key, value in headers.items()):
             raise ValueError()
@@ -46,6 +64,10 @@ def skill_http_action_binding(config):
                     or not isinstance(mapping.get("from"), str) or not isinstance(mapping.get("to"), str)):
                 raise ValueError()
         normalized = _normalize_input_mapping(mappings)
+        if not _request_target_is_wire_safe(
+            url, include_query=not any(item['target_kind'] == 'query' for item in normalized)
+        ):
+            raise SkillHttpTargetError()
         body = request.get("body")
         if body is not None and not isinstance(body, dict) and any(item["target_kind"] == "body" for item in normalized):
             raise ValueError()
@@ -70,6 +92,8 @@ def skill_http_action_binding(config):
         binding.update(id="http", kind="http")
         binding["request"].setdefault("response_mode", "metadata")
         return binding
+    except (SkillHttpSchemeError, SkillHttpTargetError):
+        raise
     except (ConnectorExecutionError, ValueError, TypeError, AttributeError,
             UnicodeError, OverflowError, RecursionError) as error:
         raise ValueError("Invalid Skill step annotation") from error

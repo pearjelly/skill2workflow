@@ -37,7 +37,7 @@ class DemoBootstrapTests(TestCase):
 
         with TemporaryDirectory() as tmp:
             work_dir = Path(tmp) / "demo"
-            work_dir.mkdir()
+            run_demo_bootstrap(repo_root=repo_root, work_dir=work_dir, reset=True)
             stale_file = work_dir / "stale.txt"
             stale_file.write_text("old", encoding="utf-8")
 

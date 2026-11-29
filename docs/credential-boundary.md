@@ -115,8 +115,11 @@ The production service path does not accept `--credential-file`. Its required di
 The directory must be an absolute, non-symlink directory accessible only to
 its owner (`0700`). Every resolved handle must name a regular non-symlink UTF-8
 file with mode `0600` and at most 64 KiB. Resolution inspects the directory and
-file, opens the value with no-follow semantics, then verifies the same directory
-and file identities through the opened regular-file descriptor before reading.
+file and opens the value with no-follow and nonblocking flags where supported.
+On platforms with directory-relative opens, the handle is opened relative to
+the already checked directory descriptor. Resolution checks the directory and
+the regular-file descriptor's identity before and after reading, and refuses
+observed changes to the file's permissions, size or modification metadata.
 Path replacement, symbolic links, devices, sockets, wide permissions, invalid
 UTF-8, empty values, and oversized input all fail with the same value-free
 `credential handle not found` boundary.
@@ -124,8 +127,9 @@ UTF-8, empty values, and oversized input all fail with the same value-free
 Rotation remains execution-time and atomic: write the replacement as `0600` in
 the same private directory, fsync it according to the operator's durability
 policy, then atomically rename it onto the handle. An in-place update also
-remains visible to the next execution, but atomic replacement avoids partial
-reads. The provider never returns a partially inspected replacement.
+remains visible to the next execution after the update has finished. Use atomic
+replacement to avoid interrupting reads. An overlapping read with a detected
+change fails without returning the old or partially updated value.
 
 For the explicitly configured Feishu China tenant-token descriptor, the public
 `lark_bot_access_token` handle is derived at execution time from the non-secret

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/approval-review-0.2.0.schema.json",
+  "title": "Observed local SQLite gate, guarded commands and possible effects",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "status", "run", "waiting_event_sequence", "operator_commands", "effects"],
+  "properties": {
+    "schema_version": {"const": "skill2workflow-approval-review-0.2.0"},
+    "status": {"$ref": "approval-review-0.1.0.schema.json#/properties/status"},
+    "run": {"$ref": "approval-review-0.1.0.schema.json#/properties/run"},
+    "waiting_event_sequence": {"$ref": "approval-review-0.1.0.schema.json#/properties/waiting_event_sequence"},
+    "operator_commands": {"$ref": "approval-review-0.1.0.schema.json#/properties/operator_commands"},
+    "effects": {"oneOf": [{"type": "null"}, {"$ref": "bundle-gate-preview-0.1.0.schema.json#/properties/branches"}]}
+  },
+  "if": {"properties": {"status": {"const": "ready_for_review"}}},
+  "then": {"allOf": [
+    {"$ref": "approval-review-0.1.0.schema.json#/then"}, {"properties": {"effects": {"type": "object"}}}
+  ]},
+  "else": {"allOf": [
+    {"$ref": "approval-review-0.1.0.schema.json#/else"}, {"properties": {"effects": {"type": "null"}}}
+  ]}
+}

@@ -15,6 +15,7 @@ EXPECTED_ALERTS = (
     "Skill2WorkflowSchedulerLeaseLost",
     "Skill2WorkflowUncertainDispatch",
     "Skill2WorkflowBusinessRequestSaturation",
+    "Skill2WorkflowDeadlineSweepBacklog",
     "Skill2WorkflowHttp5xxResponses",
 )
 FIXED_METRICS = (
@@ -22,6 +23,8 @@ FIXED_METRICS = (
     "skill2workflow_scheduler_lease_owned",
     "skill2workflow_schedule_dispatches",
     "skill2workflow_service_inflight_requests",
+    "skill2workflow_workflow_deadline_due_runs",
+    "skill2workflow_workflow_deadline_sweep_age_seconds",
     "skill2workflow_http_requests_total",
 )
 FORBIDDEN_MARKERS = (

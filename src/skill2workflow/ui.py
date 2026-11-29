@@ -6,6 +6,8 @@ import io
 import json
 import os
 import re
+import socket
+import socketserver
 import stat
 import sysconfig
 from functools import partial
@@ -15,7 +17,9 @@ from typing import Callable, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
+from ._json_values import request_json_object
 from .compiler import compile_ir_to_workflow, summarize_skill_compile, validate_workflow_structured
+from .control_plane import normalize_expected_waiting_sequence
 from .dashboard import MAX_LIVE_SNAPSHOT_BYTES
 from .live_snapshot import fetch_live_control_snapshot
 from .parser import MAX_SKILL_FILE_BYTES, parse_skill_text
@@ -74,7 +78,7 @@ from .service_client import (
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 _DATA_ROOT = Path("share") / "skill2workflow"
-# Keep this exact inventory equal to the strict release data-member gate.
+# Keep this inventory equal to the release's public UI set, not CLI-only data.
 UI_STATIC_FILES = frozenset({
     "web/app.js", "web/control.css", "web/control.html", "web/control.js",
     "web/index.html", "web/input-review.js", "web/styles.css",
@@ -90,12 +94,16 @@ UI_STATIC_FILES = frozenset({
     "examples/workflows/http-connector.workflow.json",
     "examples/workflows/http-action-flow.litegraph.json",
     "examples/workflows/http-action-flow.workflow.json",
+    "examples/workflows/http-operation-retry.litegraph.json",
+    "examples/workflows/http-operation-retry.workflow.json",
     "examples/workflows/operations-analysis.litegraph.json",
     "examples/workflows/operations-analysis.workflow.json",
     "examples/workflows/risk-review.litegraph.json",
     "examples/workflows/risk-review.workflow.json",
     "examples/workflows/sales-follow-up.litegraph.json",
     "examples/workflows/sales-follow-up.workflow.json",
+    "examples/workflows/two-stage-http.litegraph.json",
+    "examples/workflows/two-stage-http.workflow.json",
 })
 _MAX_UI_ASSET_BYTES = 8 * 1024 * 1024
 _LIVE_SNAPSHOT_PATH = "/api/v1/control-snapshot"
@@ -293,6 +301,8 @@ def serve_ui(
 
     if str(host).lower() not in _LOOPBACK_HOSTS:
         raise ValueError("UI server must bind to a loopback host")
+    if str(host).lower() == "localhost":
+        host = "127.0.0.1"
     if (service_url is None) != (auth_token_file is None):
         raise ValueError("live UI mode requires both --service-url and --auth-token-file")
     if service_url is not None:
@@ -804,7 +814,7 @@ def serve_ui(
                 )
                 return
             try:
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 payload = None
             if payload != {}:
@@ -1035,7 +1045,7 @@ def serve_ui(
                 )
                 return
             try:
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 payload = None
             if (
@@ -1154,7 +1164,7 @@ def serve_ui(
                 self._write_json(400, {"error": "skill compile body is malformed"})
                 return
             try:
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 payload = None
             if (
@@ -1164,7 +1174,7 @@ def serve_ui(
                 or not isinstance(payload.get("skill_markdown"), str)
                 or not isinstance(payload.get('diagnostics', False), bool)
                 or ('diagnostic_version' in payload and
-                    (payload.get('diagnostics') is not True or payload['diagnostic_version'] != '0.2.0'))
+                    (payload.get('diagnostics') is not True or payload['diagnostic_version'] not in ('0.2.0', '0.3.0', '0.4.0', '0.5.0', '0.6.0')))
             ):
                 self._write_json(400, {"error": "skill compile body is malformed"})
                 return
@@ -1187,7 +1197,11 @@ def serve_ui(
                 rejected = {"error": "skill compile rejected"}
                 if payload.get('diagnostics') is True:
                     rejected['diagnostic'] = skill_compile_diagnostic(
-                        error, extended=payload.get('diagnostic_version') == '0.2.0')
+                        error, extended=payload.get('diagnostic_version') == '0.2.0',
+                        http_extended=payload.get('diagnostic_version') == '0.3.0',
+                        target_extended=payload.get('diagnostic_version') == '0.4.0',
+                        comment_extended=payload.get('diagnostic_version') == '0.5.0',
+                        number_extended=payload.get('diagnostic_version') == '0.6.0')
                 self._write_json(400, rejected)
                 return
             self._write_json(200, response_body, content_type="application/json")
@@ -1215,7 +1229,8 @@ def serve_ui(
                 payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_draft_preflight_object,
                                      parse_constant=_draft_preflight_constant)
                 if (not isinstance(payload, dict) or 'workflow' not in payload
-                        or set(payload) - {'workflow', 'input'}):
+                        or set(payload) - {'workflow', 'input', 'report_version'}
+                        or ('report_version' in payload and payload['report_version'] not in ('0.2.0', '0.3.0'))):
                     raise ValueError("invalid envelope")
                 workflow = payload['workflow']
                 encoded = json.dumps(workflow, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
@@ -1223,7 +1238,9 @@ def serve_ui(
                     raise ValueError("workflow too large")
                 supplied = normalize_trigger_input(payload.get('input', {}))
                 json.dumps(supplied, ensure_ascii=False, allow_nan=False)
-                report = build_workflow_preflight(workflow, supplied, input_present='input' in payload)
+                report = build_workflow_preflight(workflow, supplied, input_present='input' in payload,
+                                                  http_mapping_checks=payload.get('report_version') == '0.2.0',
+                                                  http_request_checks=payload.get('report_version') == '0.3.0')
                 response = json.dumps(report, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
                 if len(response) > MAX_WORKFLOW_PREFLIGHT_BYTES:
                     raise ValueError("report too large")
@@ -1255,7 +1272,7 @@ def serve_ui(
                 self._write_json(400, {"error": "workflow validation body is malformed"})
                 return
             try:
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
             except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
                 payload = None
             if not isinstance(payload, dict) or set(payload) != {"workflow"}:
@@ -1362,7 +1379,7 @@ def serve_ui(
                 self._write_json(400, {"error": f"{action} body is malformed"})
                 return None
             try:
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 payload = None
             if (
@@ -1405,7 +1422,7 @@ def serve_ui(
                 self._write_json(400, {"error": "workflow empty trigger body is malformed"})
                 return
             try:
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 payload = None
             if (
@@ -1482,7 +1499,7 @@ def serve_ui(
                 self._write_json(400, {"error": "workflow release preflight body is malformed"})
                 return
             try:
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 payload = None
             if (
@@ -1546,7 +1563,7 @@ def serve_ui(
                 self._write_json(400, {"error": "workflow release target review body is malformed"})
                 return
             try:
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 payload = None
             if (
@@ -1610,7 +1627,7 @@ def serve_ui(
                 self._write_json(400, {"error": "workflow publication body is malformed"})
                 return
             try:
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 payload = None
             if (
@@ -1676,7 +1693,7 @@ def serve_ui(
                 self._write_json(400, {"error": "workflow promotion body is malformed"})
                 return
             try:
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 payload = None
             if (
@@ -1752,7 +1769,7 @@ def serve_ui(
                 self._write_json(400, {"error": "workflow deprecation body is malformed"})
                 return
             try:
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 payload = None
             if (
@@ -1844,12 +1861,12 @@ def serve_ui(
                 )
                 return
             try:
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 payload = None
             if (
                 not isinstance(payload, dict)
-                or set(payload) != {"approved"}
+                or set(payload) not in ({"approved"}, {"approved", "expected_waiting_sequence"})
                 or not isinstance(payload.get("approved"), bool)
             ):
                 self._write_json(
@@ -1857,15 +1874,26 @@ def serve_ui(
                     {"error": "human gate decision body must contain approved boolean"},
                 )
                 return
+            resume_options = {}
+            if 'expected_waiting_sequence' in payload:
+                try:
+                    resume_options['expected_waiting_sequence'] = normalize_expected_waiting_sequence(
+                        payload['expected_waiting_sequence'])
+                except ValueError:
+                    self._write_json(400, {"error": "human gate decision body must contain approved boolean"})
+                    return
             try:
                 result = post_run_resume(
                     configured_service_url,
                     token_file,
                     run_id,
                     approved=payload["approved"],
+                    **resume_options,
                 )
             except ServiceActionError as error:
-                if error.status_code == 404:
+                if error.status_code == 400 and resume_options:
+                    self._write_json(400, {"error": "guarded human gate decision was refused"})
+                elif error.status_code == 404:
                     self._write_json(404, {"error": "run not found"})
                 elif error.status_code == 409:
                     self._write_json(409, {"error": "run is not waiting"})
@@ -1917,7 +1945,7 @@ def serve_ui(
                 )
                 return
             try:
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 payload = None
             if payload != {}:
@@ -1964,8 +1992,26 @@ def serve_ui(
             if self.command != "HEAD":
                 self.wfile.write(body)
 
+    class NoReverseDns:
+        def server_bind(self):
+            # HTTPServer normally resolves the bound address back to a name;
+            # the UI does not need that lookup to serve loopback requests.
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
+    class SingleUiServer(NoReverseDns, HTTPServer):
+        pass
+
+    class ThreadedUiServer(NoReverseDns, ThreadingHTTPServer):
+        pass
+
     handler = partial(QuietHandler, directory=str(root))
-    server_class = HTTPServer if once else ThreadingHTTPServer
+    server_class = SingleUiServer if once else ThreadedUiServer
+    if host == "::1":
+        class IPv6UiServer(server_class):
+            address_family = socket.AF_INET6
+
+        server_class = IPv6UiServer
     server = server_class((host, int(port)), handler)
     server.live_service_url = service_url
     server.live_auth_token_file = Path(auth_token_file) if auth_token_file else None
@@ -2096,7 +2142,7 @@ def _parse_live_workflow_reference_path(path: str, prefix: str, *, component_cou
 
 
 def _parse_live_run_page_cursor(query: str) -> str:
-    """Accept only one opaque cursor for the fixed live run-page proxy."""
+    """Accept one opaque run cursor within the service's 512-character bound."""
 
     if not query:
         return ""
@@ -2109,7 +2155,7 @@ def _parse_live_run_page_cursor(query: str) -> str:
     cursor = values["cursor"][0]
     if (
         not cursor
-        or len(cursor) > 128
+        or len(cursor) > 512
         or any(char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" for char in cursor)
     ):
         raise ValueError("run page cursor is invalid")

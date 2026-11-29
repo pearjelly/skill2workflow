@@ -22,6 +22,85 @@ The JSON result uses the fixed
 The text form is a presentation of the same result and is not an execution
 input.
 
+If you received a portable `.s2w` instead of a JSON draft,
+[`bundle-explain`](workflow-bundles.md#understand-a-received-bundle-before-running-it)
+verifies the archive first, then returns this same explanation. Its optional
+`--expected-bundle-sha256` ties the review to a specific archive.
+
+In text output, terminal control and direction-formatting characters in
+workflow/node identifiers, types, entry/transition targets and connector IDs
+appear as visible escapes rather than changing the terminal display. For
+example, a newline in an identifier appears as `\n` on the same line;
+ordinary Unicode identifiers, including Chinese text, remain readable. This
+is not a redaction or a new identifier restriction: review metadata before
+sharing it. JSON reports, source DSL values, validation, execution and remote
+service responses remain unchanged. Existing preflight text uses the same
+presentation rule.
+
+## Explain What Actually Runs
+
+For an explicit, static review of the built-in executor's behavior, add the
+opt-in text notes:
+
+```bash
+skill2workflow explain workflow.json --format text --execution-notes
+```
+
+The ordinary plan is followed by one note per node. `step`, `instruction` and
+text-only `verification` nodes record progress only: they do not execute the
+described work or check business results. A `human_gate` waits for an explicit
+decision; a hard-gate declaration alone does not create that wait. `tool_call`
+nodes attempt connector dispatch, not shell/code instructions. HTTP assertions
+perform an HTTP request and the declared JSON checks. Connector metadata on
+non-tool nodes is not dispatched as a request.
+
+Each tool call shows its dispatch limit **per visit**: the initial attempt,
+any retries allowed after failure, and the fixed delay before each retry.
+For example, `1 initial attempt + up to 2 retries (125 ms before each retry)`
+permits at most three dispatch attempts if that node is reached. A successful
+first attempt needs no retry. Repeating a dispatch can repeat an external
+effect, but a missing request can fail every attempt without sending anything.
+
+**Tool calls with retries enabled** counts only tool-call nodes with a positive
+retry limit. The JSON field `summary.retrying_node_count` instead counts all
+nodes with a positive resolved policy, including gates and recording-only
+steps that never dispatch. Neither number predicts requests for a run.
+
+The notes identify unconfigured HTTP requests, missing URLs and invalid
+request targets for ordinary HTTP and HTTP assertions. They share the
+target check used by HTTP request preflight, without printing the URL.
+When a target needs repair, its note gives the source DSL pointer and, if
+available, the recorded Skill step line. The pointer uses the zero-based
+index in the reviewed DSL; the Skill line is one-based and may have moved
+since compilation. No file path or original step text is printed.
+A query mapping rebuilds the query, not the path; a fragment is not sent.
+Use `preflight --http-request-checks` with sample input to check mappings,
+request metadata and workflow origin policy. A usable target alone does not
+prove that a request is valid or safe. Unknown
+connector IDs require an explicitly registered implementation. The notes do
+not load plugins, inspect credential stores, validate service policy, call a
+provider, test availability or prove a successful business outcome. They cover
+all nodes, not just the path a particular decision will take. A completed run
+can still contain only recorded progress rather than completed business work.
+A successful exit means the static notes were rendered, not that the workflow
+is ready to run; warnings about missing requests do not change that exit code.
+
+This local option requires `--format text`; using it with default JSON is an
+argument error before the workflow is read. The enhanced text has a combined
+64 KiB UTF-8 bound and refuses oversized output before printing a partial plan.
+The default JSON report, ordinary text output, Workflow DSL, publication and
+execution remain unchanged; the remote explanation route has no new option.
+
+For an uncompiled controlled Skill, use
+`quickstart --skill SKILL.md --root /absolute/unused-root --dry-run --format text --execution-notes`
+with non-secret input as needed. It pairs the readiness summary with these same
+node notes from one compilation, before any workspace is created; see
+[Quickstart static review](quickstart.md#review-what-would-actually-run).
+
+The editor also shows a compact, read-only node-type explanation below **Type**.
+It requires matching source DSL and does not establish request readiness;
+see [selected-node review](authoring.md#compile-a-local-skillmd).
+
 ## Remote published version
 
 An authenticated self-hosted operator can inspect an immutable published
@@ -72,6 +151,7 @@ cannot fit those bounds; it never returns a misleading partial plan.
 ```bash
 PYTHONPATH=src python3 -m unittest \
   tests.test_explain \
+  tests.test_execution_notes \
   tests.test_workflow_explanation_remote \
   tests.test_service.RuntimeServiceTests.test_remote_workflow_explanation_is_authenticated_bounded_and_value_free \
   -v

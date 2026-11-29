@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/run-http-results-0.1.0.json",
+  "title": "skill2workflow saved local HTTP node results",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "run_status", "nodes"],
+  "properties": {
+    "schema_version": {"const": "skill2workflow-run-http-results-0.1.0"},
+    "run_id": {"type": "string", "pattern": "^run_[A-Za-z0-9_-]{1,123}$"},
+    "run_status": {"enum": ["created", "running", "waiting", "completed", "failed", "cancelled", "interrupted"]},
+    "nodes": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["node_id", "connector", "outcome", "http_status", "attempts"],
+        "properties": {
+          "node_id": {"type": "string", "minLength": 1, "maxLength": 512},
+          "connector": {"enum": ["http", "http_assert"]},
+          "outcome": {"enum": ["response_received", "http_error", "assertion_matched", "assertion_mismatch", "invalid_assertion_response", "local_request_refused", "no_response_recorded", "no_result", "unconfirmed"]},
+          "http_status": {"type": ["integer", "null"], "minimum": 100, "maximum": 599},
+          "attempts": {"type": ["integer", "null"], "minimum": 1, "maximum": 1000000000}
+        },
+        "allOf": [
+          {"if": {"properties": {"outcome": {"enum": ["no_result", "unconfirmed"]}}},
+           "then": {"properties": {"http_status": {"type": "null"}, "attempts": {"type": "null"}}}},
+          {"if": {"properties": {"outcome": {"enum": ["local_request_refused", "no_response_recorded"]}}},
+           "then": {"properties": {"http_status": {"type": "null"}}}},
+          {"if": {"properties": {"outcome": {"const": "response_received"}}},
+           "then": {"properties": {"connector": {"const": "http"}, "http_status": {"type": "integer", "minimum": 200, "maximum": 299}}}},
+          {"if": {"properties": {"outcome": {"enum": ["assertion_matched", "assertion_mismatch", "invalid_assertion_response"]}}},
+           "then": {"properties": {"connector": {"const": "http_assert"}, "http_status": {"type": "integer", "minimum": 200, "maximum": 299}}}},
+          {"if": {"properties": {"outcome": {"const": "http_error"}}},
+           "then": {"properties": {"http_status": {"type": "integer", "minimum": 400, "maximum": 599}}}}
+        ]
+      }
+    }
+  }
+}

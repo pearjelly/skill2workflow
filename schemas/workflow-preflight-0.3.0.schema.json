@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/workflow-preflight-0.3.0.schema.json",
+  "title": "skill2workflow workflow trigger preflight with HTTP request checks",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "workflow", "ready", "input", "summary", "nodes", "http_requests", "issues", "safety"],
+  "properties": {
+    "schema_version": {"const": "skill2workflow-workflow-preflight-0.3.0"},
+    "workflow": {"$ref": "workflow-preflight-0.2.0.schema.json#/properties/workflow"},
+    "ready": {"$ref": "workflow-preflight-0.2.0.schema.json#/properties/ready"},
+    "input": {"$ref": "workflow-preflight-0.2.0.schema.json#/properties/input"},
+    "summary": {"$ref": "workflow-preflight-0.2.0.schema.json#/properties/summary"},
+    "nodes": {"$ref": "workflow-preflight-0.2.0.schema.json#/properties/nodes"},
+    "safety": {"$ref": "workflow-preflight-0.2.0.schema.json#/properties/safety"},
+    "http_requests": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["node_id", "status"],
+        "properties": {
+          "node_id": {"type": "string", "minLength": 1},
+          "status": {
+            "enum": ["configured", "missing_request", "missing_url", "invalid_url", "invalid_metadata",
+                     "body_too_large", "workflow_origin_blocked", "service_origin_blocked"]
+          }
+        }
+      }
+    },
+    "issues": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "anyOf": [
+          {"$ref": "workflow-preflight-0.2.0.schema.json#/properties/issues/items"},
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code", "severity", "node_id", "path"],
+            "properties": {
+              "code": {
+                "enum": ["http_request_missing", "http_url_missing", "http_url_invalid",
+                         "http_request_metadata_invalid", "http_request_body_too_large",
+                         "http_workflow_origin_blocked", "http_service_origin_blocked"]
+              },
+              "severity": {"const": "error"},
+              "node_id": {"type": "string", "minLength": 1},
+              "path": {"type": "array"}
+            },
+            "allOf": [
+              {
+                "if": {"properties": {"code": {"enum": ["http_url_missing", "http_url_invalid", "http_service_origin_blocked"]}}},
+                "then": {"properties": {"path": {"const": ["connector", "request", "url"]}}}
+              },
+              {
+                "if": {"properties": {"code": {"const": "http_request_body_too_large"}}},
+                "then": {"properties": {"path": {"const": ["connector", "request", "body"]}}}
+              },
+              {
+                "if": {"properties": {"code": {"const": "http_workflow_origin_blocked"}}},
+                "then": {"properties": {"path": {"const": ["connector", "request", "allowed_origins"]}}}
+              },
+              {
+                "if": {"properties": {"code": {"enum": ["http_request_missing", "http_request_metadata_invalid"]}}},
+                "then": {"properties": {"path": {"const": ["connector", "request"]}}}
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

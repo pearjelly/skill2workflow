@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.schedules import RecurringScheduleStore
@@ -19,6 +20,77 @@ from skill2workflow.telemetry import (
 
 
 class RuntimeTelemetryTests(TestCase):
+    def test_recurring_dispatch_mode_is_independent_of_readiness_and_lease(self):
+        with TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            LocalControlPlane(state_dir, storage="sqlite")
+            RecurringScheduleStore(state_dir)
+            telemetry = RuntimeTelemetry(state_dir)
+            for enabled, ready, lease in ((False, True, True), (False, False, False), (True, False, False)):
+                with self.subTest(enabled=enabled, ready=ready, lease=lease):
+                    rendered = telemetry.render(service_status="ready" if ready else "starting", ready=ready,
+                                                scheduler_lease_owned=lease, recurring_dispatch_enabled=enabled)
+                    self.assertIn(f"skill2workflow_recurring_dispatch_enabled {int(enabled)}\n", rendered)
+                    self.assertIn(f"skill2workflow_service_ready {int(ready)}\n", rendered)
+                    self.assertIn(f"skill2workflow_scheduler_lease_owned {int(lease)}\n", rendered)
+            default = telemetry.render(service_status="ready", ready=True, scheduler_lease_owned=True)
+            self.assertIn("skill2workflow_recurring_dispatch_enabled 1\n", default)
+            self.assertNotIn("recurring_dispatch_enabled", telemetry.aggregate(
+                service_status="ready", ready=True, scheduler_lease_owned=True,
+            ))
+
+    def test_deadline_backlog_is_bounded_and_uses_only_eligible_index_rows(self):
+        with TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            control = LocalControlPlane(state_dir, storage="sqlite")
+            RecurringScheduleStore(state_dir)
+            store = control.executor.store
+            now = datetime(2026, 8, 13, tzinfo=timezone.utc)
+            due = {"status": "waiting", "execution": {"workflow_deadline_at": now.isoformat()},
+                   "context": {"input": "private-deadline-payload"}}
+            store.save(dict(due, run_id="run_private_due"))
+            store.save(dict(due, run_id="run_private_cancelling"))
+            store.save(dict(due, run_id="run_private_future",
+                            execution={"workflow_deadline_at": "2026-08-13T00:00:00.000001+00:00"}))
+            store.save(dict(due, run_id="run_private_terminal", status="failed", error_code="workflow_timeout"))
+            with store._connection() as connection:
+                connection.execute(
+                    "insert into run_cancellations values (?, ?, ?, ?)",
+                    ("run_private_cancelling", now.isoformat(), "requested", ""),
+                )
+            telemetry = RuntimeTelemetry(state_dir, now=lambda: now)
+            with patch("skill2workflow.storage._decode_sqlite_run_state", side_effect=AssertionError("loaded state")):
+                metrics = telemetry.render(service_status="ready", ready=True, scheduler_lease_owned=False)
+            self.assertIn("skill2workflow_workflow_deadline_due_runs 1\n", metrics)
+            self.assertNotIn("run_private", metrics)
+            self.assertNotIn("private-deadline-payload", metrics)
+            for index in range(258):
+                store.save(dict(due, run_id=f"run_private_bulk_{index}"))
+            metrics = telemetry.render(service_status="ready", ready=True, scheduler_lease_owned=True)
+            self.assertIn("skill2workflow_workflow_deadline_due_runs 257\n", metrics)
+            # A read-only scrape must not infer an empty queue for a pre-index workspace.
+            with store._connection() as connection:
+                connection.execute("drop table run_deadline_index")
+            metrics = telemetry.render(service_status="starting", ready=False, scheduler_lease_owned=False)
+            self.assertNotIn("skill2workflow_workflow_deadline_due_runs", metrics)
+
+    def test_deadline_sweep_age_uses_monotonic_time_since_success(self):
+        with TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            LocalControlPlane(state_dir, storage="sqlite")
+            RecurringScheduleStore(state_dir)
+            tick = [10.0]
+            telemetry = RuntimeTelemetry(state_dir, monotonic=lambda: tick[0])
+            tick[0] = 15.0
+            metrics = telemetry.render(service_status="ready", ready=True, scheduler_lease_owned=True)
+            self.assertIn("skill2workflow_workflow_deadline_sweep_age_seconds 5.000\n", metrics)
+            telemetry.observe_workflow_deadline_sweep_completed()
+            tick[0] = 17.25
+            metrics = telemetry.render(service_status="ready", ready=True, scheduler_lease_owned=True)
+            self.assertIn("skill2workflow_workflow_deadline_sweep_age_seconds 2.250\n", metrics)
+            aggregate = telemetry.aggregate(service_status="ready", ready=True, scheduler_lease_owned=True)
+            self.assertNotIn("workflow_deadline_sweep_age_seconds", aggregate)
+
     def test_inflight_request_gauge_is_live_route_free_and_excludes_scrape(self):
         with TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "state"
@@ -233,6 +305,9 @@ class RuntimeTelemetryTests(TestCase):
             {
                 "health", "readiness", "metrics", "control_snapshot", "recurring_schedule_list",
                 "recurring_schedule_create", "recurring_schedule_action", "recurring_schedule_update", "recurring_schedule_patch", "recurring_schedule_delete", "recurring_schedule_dispatch_list", "recurring_schedule_dispatch_page", "recurring_schedule_dispatch_review",
+                "recurring_schedule_dispatch_run_review",
+                "recurring_schedule_edit_state",
+                "recurring_schedule_update_receipt",
                 "workflow_artifact_report",
                 "backup_readiness",
                 "backup_inventory",
@@ -244,6 +319,8 @@ class RuntimeTelemetryTests(TestCase):
                 "runtime_info",
                 "audit_consistency",
                 "support_bundle", "run_list", "run_page", "run_detail", "workflow_trigger", "run_cancel",
+                "trigger_receipt",
+                "trigger_run_review",
                 "audit_event_list",
                 "workflow_release", "workflow_release_target_review", "workflow_promotion", "workflow_deprecation", "workflow_inventory", "workflow_diff", "workflow_explanation", "workflow_preflight", "run_resume", "unknown",
             },

@@ -8,10 +8,13 @@ import re
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
+from http.client import HTTPException
 from pathlib import Path
 from typing import Dict, List, Optional
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
+from ._json_values import unique_json_object
 from .backup import (
     BACKUP_READINESS_SCHEMA_VERSION,
     MAX_REMOTE_BACKUP_INVENTORY_ITEMS,
@@ -21,7 +24,12 @@ from .backup import (
     REMOTE_BACKUP_RETENTION_PLAN_SCHEMA_VERSION,
 )
 from .retention import RETENTION_READINESS_SCHEMA_VERSION
-from .operational_readiness import OPERATIONAL_READINESS_SCHEMA_VERSION
+from .operational_readiness import (
+    MAX_WORKSPACE_READINESS_REQUEST_BYTES, OPERATIONAL_READINESS_SCHEMA_VERSION,
+    WORKSPACE_READINESS_MISMATCH, WORKSPACE_READINESS_SCHEMA_VERSION,
+    WORKSPACE_DISPATCH_READINESS_SCHEMA_VERSION,
+    _operational_readiness_blockers, _workspace_directory_identity, _workspace_proof_for_identity,
+)
 from .dashboard import (
     MAX_RECURRING_SCHEDULE_LIST_ITEMS,
     MAX_RECURRING_SCHEDULE_DISPATCH_LIST_ITEMS,
@@ -51,10 +59,22 @@ from .dashboard import (
     RECURRING_SCHEDULE_LIST_SCHEMA_VERSION,
     SUPPORT_BUNDLE_SCHEMA_VERSION,
 )
+from .artifact_io import (
+    WORKFLOW_CANDIDATE_MISMATCH, WorkflowCandidateMismatch,
+    publication_candidate_checksum, validate_expected_candidate_checksum,
+)
 from .control_plane import (
+    normalize_expected_waiting_sequence,
+    MAX_RUN_AUDIT_PAGE_ITEMS,
+    MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES,
     MAX_RUN_AUDIT_REPORT_RUNS,
     MAX_RUN_AUDIT_REPORT_TYPES,
+    MAX_RUN_AUDIT_SUMMARY_RESPONSE_BYTES,
     RUN_AUDIT_REPORT_SCHEMA_VERSION,
+    RUN_AUDIT_PAGE_SCHEMA_VERSION,
+    RUN_AUDIT_SUMMARY_SCHEMA_VERSION,
+    run_audit_page_cursor,
+    run_audit_page_position,
     WORKFLOW_ARTIFACT_REPORT_SCHEMA_VERSION,
     WORKFLOW_DIFF_SCHEMA_VERSION,
 )
@@ -65,13 +85,18 @@ from .explain import (
     WORKFLOW_EXPLANATION_SCHEMA_VERSION,
 )
 from .preflight import (
+    HTTP_REQUEST_PREFLIGHT_ISSUES,
     normalize_preflight_input,
+    release_preflight_matches_input,
     MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS,
     MAX_WORKFLOW_PREFLIGHT_ISSUES,
     MAX_WORKFLOW_PREFLIGHT_MAPPINGS,
     MAX_WORKFLOW_PREFLIGHT_NODES,
     WORKFLOW_PREFLIGHT_SCHEMA_VERSION,
+    WORKFLOW_HTTP_PREFLIGHT_SCHEMA_VERSION,
+    WORKFLOW_HTTP_REQUEST_PREFLIGHT_SCHEMA_VERSION,
     WORKFLOW_RELEASE_PREFLIGHT_SCHEMA_VERSION,
+    WORKFLOW_RELEASE_REQUEST_PREFLIGHT_SCHEMA_VERSION,
     WORKFLOW_RELEASE_TARGET_REVIEW_SCHEMA_VERSION,
 )
 from .service import (
@@ -84,8 +109,16 @@ from .service import (
     read_service_bearer_token,
 )
 from .storage import AUDIT_INTEGRITY_ALGORITHM, AUDIT_INTEGRITY_SCHEMA_VERSION
-from .triggers import normalize_trigger_request
-from .schedules import normalize_recurring_schedule_definition
+from .run_audit_scan import DEFAULT_RUN_AUDIT_SCAN_PAGES, scan_run_audit_pages
+from .triggers import MAX_TRIGGER_RUN_REVIEW_BYTES, normalize_trigger_request, valid_trigger_run_review
+from .schedules import (
+    MAX_RECURRING_SCHEDULE_EDIT_STATE_BYTES, RECURRING_DISPATCH_RUN_REVIEW_SCHEMA_VERSION,
+    MAX_RECURRING_SCHEDULE_UPDATE_RECEIPT_BYTES,
+    normalize_recurring_schedule_definition, valid_recurring_schedule_edit_state,
+    valid_recurring_schedule_update_receipt, validate_recurring_key_prefix,
+    validate_recurring_schedule_revision, validate_recurring_schedule_update_operation,
+    validate_recurring_schedule_update_operation_id,
+)
 from .webhooks import MAX_REQUEST_BODY_BYTES
 
 
@@ -147,6 +180,29 @@ class ServiceActionError(ValueError):
         self.status_code = int(status_code)
 
 
+class ApprovalOutcomeUnconfirmed(ServiceActionError):
+    """The service may have recorded a guarded decision without a valid reply."""
+
+    def __init__(self, status_code: int = 0):
+        super().__init__("approval decision outcome not confirmed", status_code=status_code)
+
+
+class TriggerPreflightError(ServiceActionError):
+    """The guarded trigger was not sent; a safe report may explain the refusal."""
+
+    def __init__(self, message: str, *, report=None, status_code: int = 0):
+        super().__init__(f"trigger not sent: {message}", status_code=status_code)
+        self.report = report
+
+
+class TriggerOutcomeUnconfirmed(ServiceActionError):
+    """A trigger attempt did not yield a trustworthy receipt."""
+
+
+class TriggerPreparationInterrupted(KeyboardInterrupt):
+    """Interruption in a known preparation stage that cannot submit a trigger."""
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, msg, headers, newurl):
         return None
@@ -155,12 +211,23 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def fetch_service_probe(service_url: str) -> Dict[str, object]:
     """Probe health and readiness without credentials or response disclosure."""
 
+    return _fetch_service_probe(service_url)
+
+
+def _fetch_service_probe(
+    service_url: str,
+    *,
+    deadline: Optional[float] = None,
+    monotonic=time.monotonic,
+) -> Dict[str, object]:
     health = _fetch_probe_endpoint(
         service_url,
         "/healthz",
         expected_status=200,
         expected_payload={"service": "skill2workflow", "status": "ok"},
         ready_status="ok",
+        deadline=deadline,
+        monotonic=monotonic,
     )
     readiness = _fetch_probe_endpoint(
         service_url,
@@ -173,7 +240,15 @@ def fetch_service_probe(service_url: str) -> Dict[str, object]:
         },
         ready_status="ready",
         not_ready_status="not_ready",
+        deadline=deadline,
+        monotonic=monotonic,
     )
+    return _service_probe_report(health, readiness)
+
+
+def _service_probe_report(
+    health: Dict[str, object], readiness: Dict[str, object],
+) -> Dict[str, object]:
     if health["status"] == "ok" and readiness["status"] == "ready":
         status = "ready"
     elif health["status"] == "ok" and readiness["status"] == "not_ready":
@@ -212,15 +287,28 @@ def wait_for_service_ready(
         maximum=SERVICE_WAIT_MAX_POLL_INTERVAL_SECONDS,
         allow_zero=False,
     )
+    if timeout == 0:
+        return fetch_service_probe(service_url)
+
+    # Invalid origins still fail even when the budget is too small to probe.
+    service_endpoint(service_url, "/healthz")
     deadline = float(monotonic()) + timeout
-    while True:
-        result = fetch_service_probe(service_url)
-        if result["status"] == "ready":
-            return result
+    last_result = None
+    while float(monotonic()) < deadline:
+        result = _fetch_service_probe(service_url, deadline=deadline, monotonic=monotonic)
         remaining = deadline - float(monotonic())
         if remaining <= 0:
+            break
+        if result["status"] == "ready":
             return result
+        last_result = result
         sleep(min(interval, remaining))
+    if last_result is not None:
+        return last_result
+    return _service_probe_report(
+        {"status": "unavailable", "http_status": 0},
+        {"status": "unavailable", "http_status": 0},
+    )
 
 
 def _bounded_wait_number(
@@ -250,6 +338,8 @@ def _fetch_probe_endpoint(
     expected_payload: Dict[str, object],
     ready_status: str,
     not_ready_status: str = "",
+    deadline: Optional[float] = None,
+    monotonic=time.monotonic,
 ) -> Dict[str, object]:
     endpoint = service_endpoint(service_url, path)
     request = urllib.request.Request(
@@ -261,10 +351,15 @@ def _fetch_probe_endpoint(
         urllib.request.ProxyHandler({}),
         _NoRedirect,
     )
+    timeout = SERVICE_PROBE_TIMEOUT_SECONDS
+    if deadline is not None:
+        timeout = min(timeout, deadline - float(monotonic()))
+        if timeout <= 0:
+            return {"status": "unavailable", "http_status": 0}
     status_code = 0
     payload = None
     try:
-        with opener.open(request, timeout=SERVICE_PROBE_TIMEOUT_SECONDS) as response:
+        with opener.open(request, timeout=timeout) as response:
             status_code = int(response.status)
             if _safe_json_response_headers(
                 response,
@@ -273,6 +368,7 @@ def _fetch_probe_endpoint(
                 payload = _decode_response(
                     response,
                     max_response_bytes=MAX_SERVICE_PROBE_RESPONSE_BYTES,
+                    reject_duplicate_keys=True,
                 )
     except urllib.error.HTTPError as error:
         status_code = int(error.code)
@@ -284,14 +380,15 @@ def _fetch_probe_endpoint(
                 payload = _decode_response(
                     error,
                     max_response_bytes=MAX_SERVICE_PROBE_RESPONSE_BYTES,
+                    reject_duplicate_keys=True,
                 )
-        except ServiceActionError:
+        except (ServiceActionError, OSError, HTTPException):
             payload = None
         finally:
             error.close()
     except ServiceActionError:
         return {"status": "unavailable", "http_status": status_code}
-    except (OSError, urllib.error.URLError, TimeoutError):
+    except (OSError, HTTPException):
         return {"status": "unavailable", "http_status": 0}
     if status_code == expected_status and payload == expected_payload:
         return {"status": ready_status, "http_status": status_code}
@@ -309,19 +406,31 @@ def post_run_resume(
     token_file: Path,
     run_id: str,
     approved: bool,
+    *,
+    expected_waiting_sequence: Optional[int] = None,
 ) -> Dict[str, object]:
     """Approve or reject one waiting run through the authenticated service."""
 
     if not isinstance(approved, bool):
         raise ValueError("approved must be a boolean")
+    request = {"approved": approved}
+    if expected_waiting_sequence is not None:
+        request['expected_waiting_sequence'] = normalize_expected_waiting_sequence(expected_waiting_sequence)
     normalized_run_id = _validate_run_id(run_id)
-    payload = _post_json(
-        service_url,
-        token_file,
-        f"/runs/{normalized_run_id}/resume",
-        {"approved": approved},
-        conflict_message="run is not waiting",
-    )
+    guarded = expected_waiting_sequence is not None
+    try:
+        payload = _post_json(
+            service_url,
+            token_file,
+            f"/runs/{normalized_run_id}/resume",
+            request,
+            conflict_message="run is not waiting",
+            **({"reject_duplicate_keys": True} if guarded else {}),
+        )
+    except ServiceActionError as error:
+        if guarded and (error.status_code == 0 or 200 <= error.status_code < 300 or error.status_code >= 500):
+            raise ApprovalOutcomeUnconfirmed(error.status_code) from None
+        raise
     if (
         set(payload) != {"run_id", "status", "approved"}
         or payload.get("run_id") != normalized_run_id
@@ -330,6 +439,8 @@ def post_run_resume(
         or not isinstance(payload.get("approved"), bool)
         or payload.get("approved") != approved
     ):
+        if guarded:
+            raise ApprovalOutcomeUnconfirmed(200)
         raise ServiceActionError()
     return payload
 
@@ -372,8 +483,33 @@ def fetch_run_detail(
         token_file,
         f"/runs/{normalized_run_id}",
         conflict_message="run detail unavailable",
+        reject_duplicate_keys=True,
     )
     _validate_run_detail(payload, normalized_run_id)
+    return payload
+
+
+def fetch_run_approval_evidence(service_url: str, token_file: Path, run_id: str,
+                                waiting_sequence: int) -> Dict[str, object]:
+    """Ask for the exact gate pair; older services return the ordinary detail."""
+    from .approval_review import APPROVAL_OUTCOME_SCHEMA_VERSION, _approval_outcome_report
+
+    normalized_run_id = _validate_run_id(run_id)
+    sequence = normalize_expected_waiting_sequence(waiting_sequence)
+    payload = _get_json(
+        service_url, token_file, f"/runs/{normalized_run_id}?approval_outcome={sequence}",
+        conflict_message="approval outcome unavailable", reject_duplicate_keys=True,
+    )
+    schema = payload.get("schema_version")
+    if schema == RUN_DETAIL_SCHEMA_VERSION:
+        _validate_run_detail(payload, normalized_run_id)
+        return payload
+    recorded = payload.get("recorded_approved")
+    if (schema != APPROVAL_OUTCOME_SCHEMA_VERSION or type(payload.get("waiting_event_sequence")) is not int
+            or (recorded is not None and (type(recorded) is not bool
+                                          or type(payload.get("decision_event_sequence")) is not int))
+            or payload != _approval_outcome_report(normalized_run_id, sequence, recorded)):
+        raise ServiceActionError("approval outcome unavailable")
     return payload
 
 
@@ -490,6 +626,38 @@ def fetch_recurring_schedule_list(
     return payload
 
 
+def fetch_recurring_schedule_edit_state(service_url: str, token_file: Path, schedule_id: str) -> Dict[str, object]:
+    """Fetch one redacted schedule with the current configuration and progress guards."""
+    schedule_id = _validate_schedule_id(schedule_id)
+    payload = _get_json(
+        service_url, token_file, f"/api/v1/recurring-schedules/{quote(schedule_id, safe='')}",
+        conflict_message="recurring schedule edit state unavailable",
+        not_found_message="recurring schedule edit state not found",
+        max_response_bytes=MAX_RECURRING_SCHEDULE_EDIT_STATE_BYTES,
+        reject_duplicate_keys=True,
+    )
+    if not valid_recurring_schedule_edit_state(payload, schedule_id):
+        raise ServiceActionError()
+    return payload
+
+
+def fetch_recurring_schedule_update_receipt(
+    service_url: str, token_file: Path, operation_id: str,
+) -> Dict[str, object]:
+    """Look up a committed update without resubmitting its definition."""
+    validate_recurring_schedule_update_operation_id(operation_id)
+    payload = _get_json(
+        service_url, token_file, f"/api/v1/recurring-schedule-update-receipts/{operation_id}",
+        conflict_message="recurring schedule update receipt unavailable",
+        not_found_message="recurring schedule update receipt not found; outcome is not established",
+        max_response_bytes=MAX_RECURRING_SCHEDULE_UPDATE_RECEIPT_BYTES,
+        reject_duplicate_keys=True,
+    )
+    if not valid_recurring_schedule_update_receipt(payload, operation_id):
+        raise ServiceActionError()
+    return payload
+
+
 def fetch_workflow_artifact_report(
     service_url: str,
     token_file: Path,
@@ -561,9 +729,17 @@ def fetch_workflow_preflight(
     *,
     input_value: Optional[Dict[str, object]] = None,
     input_present: bool = False,
+    http_mapping_checks: bool = False,
+    http_request_checks: bool = False,
 ) -> Dict[str, object]:
     """Run the authenticated, side-effect-free trigger preflight endpoint."""
 
+    if not isinstance(http_mapping_checks, bool):
+        raise ValueError("http_mapping_checks must be a boolean")
+    if not isinstance(http_request_checks, bool):
+        raise ValueError("http_request_checks must be a boolean")
+    if http_mapping_checks and http_request_checks:
+        raise ValueError("select only one HTTP preflight profile")
     normalized_workflow_id = _validate_workflow_ref(workflow_id, "workflow_id")
     normalized_version = _validate_workflow_ref(version, "version")
     if input_present and not isinstance(input_value, dict):
@@ -571,6 +747,10 @@ def fetch_workflow_preflight(
     if input_present and len(input_value) > MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS:
         raise ValueError("preflight input has too many properties")
     body = {"input": normalize_preflight_input(input_value)} if input_present else {}
+    if http_request_checks:
+        body["report_version"] = "0.3.0"
+    elif http_mapping_checks:
+        body["report_version"] = "0.2.0"
     payload = _post_json(
         service_url,
         token_file,
@@ -583,11 +763,14 @@ def fetch_workflow_preflight(
         not_found_message="workflow version not found",
         max_request_bytes=MAX_REMOTE_WORKFLOW_PREFLIGHT_REQUEST_BYTES,
         max_response_bytes=MAX_REMOTE_WORKFLOW_PREFLIGHT_RESPONSE_BYTES,
+        reject_duplicate_keys=True,
     )
     _validate_workflow_preflight_response(
         payload,
         workflow_id=normalized_workflow_id,
         version=normalized_version,
+        http_mapping_checks=http_mapping_checks,
+        http_request_checks=http_request_checks,
     )
     return payload
 
@@ -724,9 +907,63 @@ def fetch_operational_readiness(
         "/api/v1/operational-readiness",
         conflict_message="operational readiness unavailable",
         max_response_bytes=MAX_OPERATIONAL_READINESS_RESPONSE_BYTES,
+        reject_duplicate_keys=True,
     )
     _validate_operational_readiness(payload)
     return payload
+
+
+class RecurringDispatchEnabled(ServiceActionError):
+    """The matched workspace's running process explicitly confirmed dispatch is enabled."""
+
+    def __init__(self):
+        super().__init__("recurring dispatch is enabled")
+
+
+def fetch_workspace_operational_readiness(
+    service_url: str, token_file: Path, state_dir: Path, *,
+    expected_identity: Optional[tuple[int, int]] = None,
+    require_recurring_dispatch_held: bool = False,
+) -> Dict[str, object]:
+    """Require a direct loopback service to confirm the configured workspace."""
+    import secrets
+
+    if type(require_recurring_dispatch_held) is not bool:
+        raise ValueError("recurring dispatch hold requirement must be a boolean")
+    path = "/api/v1/operational-readiness"
+    if urlsplit(service_endpoint(service_url, path)).scheme != "http":
+        raise ValueError("configured workspace readiness requires a loopback HTTP origin")
+    identity = _workspace_directory_identity(state_dir)
+    if expected_identity is not None and identity != expected_identity:
+        raise ServiceActionError(WORKSPACE_READINESS_MISMATCH, status_code=412)
+    challenge = secrets.token_hex(16)
+    proof = _workspace_proof_for_identity(identity, challenge)
+    request = {"challenge": challenge, "workspace_proof": proof}
+    keys = {"schema_version", "workspace", "challenge", "operational_readiness"}
+    schema = WORKSPACE_READINESS_SCHEMA_VERSION
+    if require_recurring_dispatch_held:
+        request["include_recurring_dispatch"] = True
+        keys.add("recurring_dispatch")
+        schema = WORKSPACE_DISPATCH_READINESS_SCHEMA_VERSION
+    payload = _post_json(
+        service_url, token_file, path, request,
+        conflict_message="operational readiness unavailable",
+        max_request_bytes=MAX_WORKSPACE_READINESS_REQUEST_BYTES,
+        max_response_bytes=MAX_OPERATIONAL_READINESS_RESPONSE_BYTES,
+        reject_duplicate_keys=True,
+    )
+    if (set(payload) != keys or payload["schema_version"] != schema
+            or payload["workspace"] != "matched" or payload["challenge"] != challenge
+            or not isinstance(payload["operational_readiness"], dict)
+            or (require_recurring_dispatch_held and payload["recurring_dispatch"] not in ("held", "enabled"))):
+        raise ServiceActionError()
+    report = payload["operational_readiness"]
+    _validate_operational_readiness(report)
+    if _workspace_directory_identity(state_dir) != identity:
+        raise ServiceActionError(WORKSPACE_READINESS_MISMATCH, status_code=412)
+    if require_recurring_dispatch_held and payload["recurring_dispatch"] != "held":
+        raise RecurringDispatchEnabled()
+    return report
 
 
 def fetch_audit_integrity(
@@ -805,9 +1042,24 @@ def post_workflow_trigger(
     idempotency_key: str,
     source: str = "service-cli",
     trigger_input: Optional[Dict[str, object]] = None,
+    require_ready_input: bool = False,
+    require_ready_http_request: bool = False,
+    receipt_only: bool = False,
+    find_run: bool = False,
 ) -> Dict[str, object]:
-    """Trigger one published workflow through the authenticated service."""
+    """Trigger one workflow, or look up its saved receipt or run without executing."""
 
+    if not isinstance(require_ready_input, bool):
+        raise ValueError("require_ready_input must be a boolean")
+    if not isinstance(require_ready_http_request, bool):
+        raise ValueError("require_ready_http_request must be a boolean")
+    if not isinstance(receipt_only, bool):
+        raise ValueError("receipt_only must be a boolean")
+    if not isinstance(find_run, bool):
+        raise ValueError("find_run must be a boolean")
+    if sum((require_ready_input, require_ready_http_request, receipt_only, find_run)) > 1:
+        raise ValueError("trigger preflight, receipt lookup and run lookup cannot be combined")
+    guarded = require_ready_input or require_ready_http_request
     normalized_workflow_id = _validate_workflow_ref(workflow_id, "workflow_id")
     normalized_version = _validate_workflow_ref(version, "version")
     if not isinstance(idempotency_key, str) or not idempotency_key:
@@ -828,28 +1080,81 @@ def post_workflow_trigger(
             "input": {} if trigger_input is None else trigger_input,
         }
     )
-    payload = _post_json(
-        service_url,
-        token_file,
-        "/webhooks/{}/{}".format(
-            quote(normalized_workflow_id, safe=""),
-            quote(normalized_version, safe=""),
-        ),
-        {
-            "source": request["source"],
-            "idempotency_key": request["idempotency_key"],
-            "input": request["input"],
-        },
-        conflict_message="trigger idempotency conflict",
-        max_request_bytes=MAX_REMOTE_TRIGGER_REQUEST_BYTES,
+    # Freeze and bound the complete trigger envelope before doing any
+    # authenticated preflight. No input file is reopened between the requests.
+    body = _encode_request_body(
+        {"source": request["source"], "idempotency_key": request["idempotency_key"], "input": request["input"]},
+        MAX_REMOTE_TRIGGER_REQUEST_BYTES,
     )
-    _validate_trigger_response(
-        payload,
-        workflow_id=normalized_workflow_id,
-        source=str(request["source"]),
-        idempotency_key=str(request["idempotency_key"]),
-        input_keys=sorted(request["input"].keys()),
-    )
+    if guarded:
+        profile = {"http_request_checks": True} if require_ready_http_request else {"http_mapping_checks": True}
+        check_name = "HTTP request preflight" if require_ready_http_request else "input preflight"
+        try:
+            preflight = fetch_workflow_preflight(
+                service_url, token_file, normalized_workflow_id, normalized_version,
+                input_value=request["input"], input_present=trigger_input is not None,
+                **profile,
+            )
+        except KeyboardInterrupt:
+            raise TriggerPreparationInterrupted("trigger not sent: readiness check interrupted") from None
+        except ServiceActionError as error:
+            raise TriggerPreflightError(str(error), status_code=error.status_code) from None
+        except (ValueError, OSError):
+            raise TriggerPreflightError(f"{check_name} unavailable") from None
+        if (
+            preflight["input"]["provided"] != (trigger_input is not None)
+            or preflight["input"]["provided_property_count"] != len(request["input"])
+        ):
+            raise TriggerPreflightError("service action unavailable")
+        if preflight["workflow"]["status"] != "published":
+            raise TriggerPreflightError("workflow version is not published")
+        if preflight["ready"] is not True:
+            raise TriggerPreflightError(f"{check_name} is blocked", report=preflight)
+
+    route, conflict, options = "/webhooks", "trigger idempotency conflict", {}
+    if receipt_only:
+        route, conflict = "/api/v1/trigger-receipts", "trigger receipt cannot be confirmed"
+        options["not_found_message"] = "trigger receipt not found or lookup unsupported; outcome is not confirmed"
+    elif find_run:
+        route, conflict = "/api/v1/trigger-run-reviews", "trigger run evidence cannot be confirmed"
+        options = {"not_found_message": "bound run not found or lookup unsupported; outcome is not confirmed",
+                   "max_response_bytes": MAX_TRIGGER_RUN_REVIEW_BYTES}
+    try:
+        payload = _request_json(
+            service_url,
+            token_file,
+            "{}/{}/{}".format(
+                route,
+                quote(normalized_workflow_id, safe=""),
+                quote(normalized_version, safe=""),
+            ),
+            method="POST",
+            body=body,
+            conflict_message=conflict,
+            reject_duplicate_keys=True,
+            **options,
+        )
+        if find_run:
+            if not valid_trigger_run_review(payload, normalized_workflow_id):
+                raise ServiceActionError()
+            return payload
+        _validate_trigger_response(
+            payload,
+            workflow_id=normalized_workflow_id,
+            source=str(request["source"]),
+            idempotency_key=str(request["idempotency_key"]),
+            input_keys=sorted(request["input"].keys()),
+        )
+        if guarded and payload["workflow_version"] != normalized_version:
+            raise ServiceActionError()
+    except ServiceActionError as error:
+        # These fixed protocol refusals precede triggering. Other failures
+        # (including an unreadable 200 or 400/503 after admission) are not
+        # evidence that the operation did not happen. Never interpret a
+        # remote response body as operator guidance or retry on this path.
+        if receipt_only or find_run or error.status_code in {401, 403, 404, 405, 413, 429}:
+            raise
+        raise TriggerOutcomeUnconfirmed(str(error), status_code=error.status_code) from None
     return payload
 
 
@@ -857,21 +1162,41 @@ def post_workflow_release(
     service_url: str,
     token_file: Path,
     workflow: Dict[str, object],
+    *,
+    expected_candidate_checksum: Optional[str] = None,
 ) -> Dict[str, object]:
     """Publish one immutable Workflow DSL document through the service."""
 
     if not isinstance(workflow, dict):
         raise ValueError("workflow release must be a JSON object")
-    payload = _post_json(
-        service_url,
-        token_file,
-        "/api/v1/workflow-releases",
-        {"workflow": workflow},
-        conflict_message="workflow version is immutable",
-        max_request_bytes=MAX_REMOTE_WORKFLOW_RELEASE_REQUEST_BYTES,
-        max_response_bytes=MAX_REMOTE_WORKFLOW_RELEASE_RESPONSE_BYTES,
-    )
-    _validate_workflow_release_response(payload)
+    body = {"workflow": workflow}
+    if expected_candidate_checksum is not None:
+        expected_candidate_checksum = validate_expected_candidate_checksum(expected_candidate_checksum)
+    try:
+        workflow_id, version = _workflow_document_identity(workflow)
+        checksum = publication_candidate_checksum(workflow)
+    except ValueError:
+        raise ServiceActionError("workflow publication rejected", status_code=400) from None
+    if expected_candidate_checksum is not None:
+        if checksum != expected_candidate_checksum:
+            raise WorkflowCandidateMismatch()
+        body["expected_candidate_checksum"] = expected_candidate_checksum
+    try:
+        payload = _post_json(
+            service_url,
+            token_file,
+            "/api/v1/workflow-releases",
+            body,
+            conflict_message="workflow version is immutable",
+            max_request_bytes=MAX_REMOTE_WORKFLOW_RELEASE_REQUEST_BYTES,
+            max_response_bytes=MAX_REMOTE_WORKFLOW_RELEASE_RESPONSE_BYTES,
+            reject_duplicate_keys=True,
+        )
+    except ServiceActionError as error:
+        if expected_candidate_checksum is not None and error.status_code == 412:
+            raise ServiceActionError(WORKFLOW_CANDIDATE_MISMATCH, status_code=412) from None
+        raise
+    _validate_workflow_release_response(payload, workflow_id=workflow_id, version=version, checksum=checksum)
     return payload
 
 
@@ -879,21 +1204,64 @@ def post_workflow_release_preflight(
     service_url: str,
     token_file: Path,
     workflow: Dict[str, object],
+    *,
+    http_request_checks: bool = False,
+    input_value: Optional[Dict[str, object]] = None,
+    input_present: bool = False,
 ) -> Dict[str, object]:
     """Validate one unpublished Workflow DSL document without storing it."""
 
     if not isinstance(workflow, dict):
         raise ValueError("workflow release preflight must be a JSON object")
+    if not isinstance(http_request_checks, bool) or not isinstance(input_present, bool):
+        raise ValueError("workflow release preflight options must be boolean")
+    if (input_present or input_value is not None) and not http_request_checks:
+        raise ValueError("workflow release preflight input requires HTTP request checks")
+    if input_value is not None and not input_present:
+        raise ValueError("workflow release preflight input must be marked as provided")
     workflow_id, version = _workflow_document_identity(workflow)
+    body = {"workflow": workflow}
+    options = {}
+    if http_request_checks:
+        body["report_version"] = "0.2.0"
+        if input_present:
+            if not isinstance(input_value, dict) or len(input_value) > MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS:
+                raise ValueError("preflight input must be a bounded JSON object")
+            body["input"] = normalize_preflight_input(input_value)
+        checksum = publication_candidate_checksum(workflow)
+        options["reject_duplicate_keys"] = True
     payload = _post_json(
         service_url,
         token_file,
         "/api/v1/workflow-release-preflights",
-        {"workflow": workflow},
+        body,
         conflict_message="workflow release preflight unavailable",
         max_request_bytes=MAX_REMOTE_WORKFLOW_RELEASE_PREFLIGHT_REQUEST_BYTES,
         max_response_bytes=MAX_REMOTE_WORKFLOW_RELEASE_PREFLIGHT_RESPONSE_BYTES,
+        **options,
     )
+    if http_request_checks:
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {"schema_version", "candidate_checksum", "preflight"}
+            or payload["schema_version"] != WORKFLOW_RELEASE_REQUEST_PREFLIGHT_SCHEMA_VERSION
+            or payload["candidate_checksum"] != checksum
+            or not isinstance(payload["preflight"], dict)
+        ):
+            raise ServiceActionError()
+        report = payload["preflight"]
+        _validate_workflow_preflight_response(
+            report, workflow_id=workflow_id, version=version, http_request_checks=True, draft=True,
+        )
+        try:
+            matches = release_preflight_matches_input(
+                workflow, body.get("input"), input_present=input_present, report=report,
+            )
+        except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+            matches = False
+        if not matches:
+            raise ServiceActionError("release preflight findings do not match the submitted draft and input")
+        return payload
     _validate_workflow_release_preflight_response(
         payload,
         workflow_id=workflow_id,
@@ -916,6 +1284,10 @@ def post_workflow_release_target_review(
     if not isinstance(workflow, dict):
         raise ValueError("workflow release target review must be a JSON object")
     workflow_id, version = _workflow_document_identity(workflow)
+    try:
+        checksum = publication_candidate_checksum(workflow)
+    except ValueError:
+        raise ServiceActionError("workflow release target review rejected", status_code=400) from None
     payload = _post_json(
         service_url,
         token_file,
@@ -924,11 +1296,13 @@ def post_workflow_release_target_review(
         conflict_message="workflow release target review unavailable",
         max_request_bytes=MAX_REMOTE_WORKFLOW_RELEASE_PREFLIGHT_REQUEST_BYTES,
         max_response_bytes=MAX_REMOTE_WORKFLOW_RELEASE_PREFLIGHT_RESPONSE_BYTES,
+        reject_duplicate_keys=True,
     )
     _validate_workflow_release_target_review_response(
         payload,
         workflow_id=workflow_id,
         version=version,
+        candidate_checksum=checksum,
     )
     return payload
 
@@ -1047,6 +1421,8 @@ def post_recurring_schedule_state(
     enabled: bool,
     *,
     expected_next_run_at: Optional[str] = None,
+    expected_revision: Optional[str] = None,
+    operation_id: Optional[str] = None,
 ) -> Dict[str, object]:
     """Enable or disable one recurring schedule through the service boundary.
 
@@ -1069,15 +1445,18 @@ def post_recurring_schedule_state(
         ):
             raise ValueError("expected_next_run_at must be a non-empty timestamp")
         body_payload = {"expected_next_run_at": expected_next_run_at}
-    payload = _post_json(
-        service_url,
-        token_file,
-        f"/api/v1/recurring-schedules/{normalized_schedule_id}/{action}",
-        body_payload,
-        conflict_message="recurring schedule action precondition failed",
-        not_found_message="recurring schedule not found",
-    )
-    _validate_recurring_schedule_action(payload, normalized_schedule_id, enabled)
+    body_payload.update(_schedule_edit_fields(expected_revision, expected_next_run_at, operation_id))
+    with _schedule_edit_confirmation(operation_id):
+        payload = _post_json(
+            service_url,
+            token_file,
+            f"/api/v1/recurring-schedules/{quote(normalized_schedule_id, safe='')}/{action}",
+            body_payload,
+            conflict_message=_schedule_edit_conflict("recurring schedule action precondition failed", operation_id),
+            not_found_message="recurring schedule not found",
+            **({"reject_duplicate_keys": True} if operation_id is not None else {}),
+        )
+        _validate_recurring_schedule_action(payload, normalized_schedule_id, enabled)
     return payload
 
 
@@ -1111,6 +1490,8 @@ def put_recurring_schedule_update(
     definition: Dict[str, object],
     *,
     expected_next_run_at: str,
+    expected_revision: Optional[str] = None,
+    operation_id: Optional[str] = None,
 ) -> Dict[str, object]:
     """Update one recurring schedule while preserving dispatch progress."""
 
@@ -1131,23 +1512,26 @@ def put_recurring_schedule_update(
         {
             "schedule": definition,
             "expected_next_run_at": expected_next_run_at,
+            **_schedule_edit_fields(expected_revision, expected_next_run_at, operation_id),
         },
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
     if len(body) > MAX_RECURRING_SCHEDULE_UPDATE_REQUEST_BYTES:
         raise ServiceActionError("service action body is too large", status_code=413)
-    payload = _request_json(
-        service_url,
-        token_file,
-        f"/api/v1/recurring-schedules/{normalized_schedule_id}",
-        method="PUT",
-        body=body,
-        conflict_message="recurring schedule update precondition failed",
-        not_found_message="recurring schedule not found",
-        max_response_bytes=MAX_RECURRING_SCHEDULE_UPDATE_RESPONSE_BYTES,
-    )
-    _validate_recurring_schedule_update(payload, normalized)
+    with _schedule_edit_confirmation(operation_id):
+        payload = _request_json(
+            service_url,
+            token_file,
+            f"/api/v1/recurring-schedules/{quote(normalized_schedule_id, safe='')}",
+            method="PUT",
+            body=body,
+            conflict_message=_schedule_edit_conflict("recurring schedule update precondition failed", operation_id),
+            not_found_message="recurring schedule not found",
+            max_response_bytes=MAX_RECURRING_SCHEDULE_UPDATE_RESPONSE_BYTES,
+            **({"reject_duplicate_keys": True} if operation_id is not None else {}),
+        )
+        _validate_recurring_schedule_update(payload, normalized)
     return payload
 
 
@@ -1158,8 +1542,10 @@ def patch_recurring_schedule(
     patch: Dict[str, object],
     *,
     expected_next_run_at: str,
+    expected_revision: Optional[str] = None,
+    operation_id: Optional[str] = None,
 ) -> Dict[str, object]:
-    """Patch safe recurring fields while keeping the stored trigger private."""
+    """Patch schedule fields or repair a key prefix without reading trigger input."""
 
     normalized_schedule_id = _validate_schedule_id(schedule_id)
     if not isinstance(patch, dict) or not patch:
@@ -1172,33 +1558,42 @@ def patch_recurring_schedule(
         "missed_run_policy",
         "enabled",
     }
-    if set(patch) - allowed_fields:
+    repair = "repair_key_prefix" in patch
+    if repair:
+        if set(patch) != {"repair_key_prefix"}:
+            raise ValueError("repair_key_prefix must be the only patch field")
+        validate_recurring_key_prefix(patch["repair_key_prefix"])
+    elif set(patch) - allowed_fields:
         raise ValueError("recurring schedule patch contains unsupported fields")
     if not isinstance(expected_next_run_at, str) or not 1 <= len(expected_next_run_at) <= 64:
         raise ValueError("expected_next_run_at must be a non-empty timestamp")
     if any(ord(char) < 0x20 or ord(char) == 0x7F for char in expected_next_run_at):
         raise ValueError("expected_next_run_at must be a non-empty timestamp")
+    body_fields = dict(patch) if repair else {"schedule": patch}
+    body_fields["expected_next_run_at"] = expected_next_run_at
+    body_fields.update(_schedule_edit_fields(expected_revision, expected_next_run_at, operation_id))
     body = json.dumps(
-        {
-            "schedule": patch,
-            "expected_next_run_at": expected_next_run_at,
-        },
+        body_fields,
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
     if len(body) > MAX_RECURRING_SCHEDULE_PATCH_REQUEST_BYTES:
         raise ServiceActionError("service action body is too large", status_code=413)
-    payload = _request_json(
-        service_url,
-        token_file,
-        f"/api/v1/recurring-schedules/{normalized_schedule_id}",
-        method="PATCH",
-        body=body,
-        conflict_message="recurring schedule patch precondition failed",
-        not_found_message="recurring schedule not found",
-        max_response_bytes=MAX_RECURRING_SCHEDULE_PATCH_RESPONSE_BYTES,
-    )
-    _validate_recurring_schedule_patch(payload, normalized_schedule_id)
+    conflict = ("recurring schedule key repair refused; refresh schedule evidence before retrying"
+                if repair else "recurring schedule patch precondition failed")
+    with _schedule_edit_confirmation(operation_id):
+        payload = _request_json(
+            service_url,
+            token_file,
+            f"/api/v1/recurring-schedules/{quote(normalized_schedule_id, safe='')}",
+            method="PATCH",
+            body=body,
+            conflict_message=_schedule_edit_conflict(conflict, operation_id),
+            not_found_message="recurring schedule not found",
+            max_response_bytes=MAX_RECURRING_SCHEDULE_PATCH_RESPONSE_BYTES,
+            **({"reject_duplicate_keys": True} if repair or operation_id is not None else {}),
+        )
+        _validate_recurring_schedule_patch(payload, normalized_schedule_id)
     return payload
 
 
@@ -1208,6 +1603,7 @@ def delete_recurring_schedule(
     schedule_id: str,
     *,
     expected_next_run_at: str,
+    expected_revision: Optional[str] = None,
 ) -> Dict[str, object]:
     """Retire one disabled recurring schedule through the service boundary."""
 
@@ -1217,7 +1613,7 @@ def delete_recurring_schedule(
     if any(ord(char) < 0x20 or ord(char) == 0x7F for char in expected_next_run_at):
         raise ValueError("expected_next_run_at must be a non-empty timestamp")
     body = json.dumps(
-        {"expected_next_run_at": expected_next_run_at, "confirm": True},
+        {"expected_next_run_at": expected_next_run_at, "confirm": True, **_schedule_revision_field(expected_revision)},
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -1226,7 +1622,7 @@ def delete_recurring_schedule(
     payload = _request_json(
         service_url,
         token_file,
-        f"/api/v1/recurring-schedules/{normalized_schedule_id}",
+        f"/api/v1/recurring-schedules/{quote(normalized_schedule_id, safe='')}",
         method="DELETE",
         body=body,
         conflict_message="recurring schedule deletion conflict",
@@ -1235,6 +1631,45 @@ def delete_recurring_schedule(
     )
     _validate_recurring_schedule_delete(payload, normalized_schedule_id)
     return payload
+
+
+def _schedule_revision_field(expected_revision: Optional[str]) -> Dict[str, str]:
+    if expected_revision is None:
+        return {}
+    validate_recurring_schedule_revision(expected_revision)
+    return {"expected_revision": expected_revision}
+
+
+def _schedule_edit_fields(
+    expected_revision: Optional[str], expected_next_run_at: Optional[str], operation_id: Optional[str],
+) -> Dict[str, str]:
+    fields = _schedule_revision_field(expected_revision)
+    if operation_id is not None:
+        validate_recurring_schedule_update_operation(operation_id, expected_revision, expected_next_run_at)
+        fields["operation_id"] = operation_id
+    return fields
+
+
+def _schedule_edit_conflict(default: str, operation_id: Optional[str]) -> str:
+    if operation_id is None:
+        return default
+    return "recurring schedule update conflict; look up the original operation receipt before retrying"
+
+
+@contextmanager
+def _schedule_edit_confirmation(operation_id: Optional[str]):
+    """Report unconfirmed writes without retrying or changing their guards."""
+    try:
+        yield
+    except ServiceActionError as error:
+        if operation_id is not None and (
+            error.status_code < 400 or error.status_code == 408 or error.status_code >= 500
+        ):
+            raise ServiceActionError(
+                "recurring schedule update outcome unconfirmed; use service-recurring-schedule-update-receipt "
+                "with the original operation identifier before retrying", status_code=error.status_code,
+            ) from None
+        raise
 
 
 def fetch_recurring_schedule_dispatches(
@@ -1247,7 +1682,7 @@ def fetch_recurring_schedule_dispatches(
     normalized_schedule_id = _validate_schedule_id(schedule_id) if schedule_id else ""
     path = "/api/v1/recurring-schedule-dispatches"
     if normalized_schedule_id:
-        path = f"/api/v1/recurring-schedules/{normalized_schedule_id}/dispatches"
+        path = f"/api/v1/recurring-schedules/{quote(normalized_schedule_id, safe='')}/dispatches"
     payload = _get_json(
         service_url,
         token_file,
@@ -1286,7 +1721,7 @@ def fetch_recurring_schedule_dispatch_page(
         params["cursor"] = cursor
     path = "/api/v1/recurring-schedule-dispatch-pages"
     if normalized_schedule_id:
-        path = f"/api/v1/recurring-schedules/{normalized_schedule_id}/dispatch-pages"
+        path = f"/api/v1/recurring-schedules/{quote(normalized_schedule_id, safe='')}/dispatch-pages"
     payload = _get_json(
         service_url,
         token_file,
@@ -1368,6 +1803,24 @@ def fetch_recurring_schedule_dispatch_review(
     return payload
 
 
+def fetch_recurring_dispatch_run_review(service_url: str, token_file: Path, dispatch_id: str) -> Dict[str, object]:
+    """Find a recurring dispatch's bound run without submitting anything."""
+    dispatch_id = _validate_dispatch_id(dispatch_id)
+    payload = _get_json(
+        service_url, token_file, f"/api/v1/recurring-schedule-dispatches/{quote(dispatch_id, safe='')}/run",
+        conflict_message="recurring dispatch run evidence unavailable",
+        not_found_message="bound dispatch run not found or lookup unsupported; outcome is not confirmed",
+        max_response_bytes=MAX_TRIGGER_RUN_REVIEW_BYTES,
+        reject_duplicate_keys=True,
+    )
+    if (set(payload) != {"schema_version", "dispatch_id", "run"}
+            or payload["schema_version"] != RECURRING_DISPATCH_RUN_REVIEW_SCHEMA_VERSION
+            or payload["dispatch_id"] != dispatch_id
+            or not valid_trigger_run_review(payload["run"])):
+        raise ServiceActionError()
+    return payload
+
+
 def fetch_support_bundle(
     service_url: str,
     token_file: Path,
@@ -1389,22 +1842,63 @@ def fetch_audit_consistency(
     service_url: str,
     token_file: Path,
     run_id: str = "",
+    *,
+    summary_only: bool = False,
 ) -> Dict[str, object]:
     """Fetch the bounded, authenticated run/audit consistency projection."""
 
+    if not isinstance(summary_only, bool):
+        raise ValueError("summary_only must be a boolean")
+    if summary_only and run_id:
+        raise ValueError("audit consistency summary cannot target a run")
     normalized_run_id = _validate_run_id(run_id) if run_id else ""
     path = "/api/v1/audit-consistency"
     if normalized_run_id:
         path += f"/{normalized_run_id}"
+    if summary_only:
+        path += "?summary=1"
     payload = _get_json(
         service_url,
         token_file,
         path,
         conflict_message="audit consistency unavailable",
-        max_response_bytes=MAX_AUDIT_CONSISTENCY_RESPONSE_BYTES,
+        max_response_bytes=(MAX_RUN_AUDIT_SUMMARY_RESPONSE_BYTES if summary_only else MAX_AUDIT_CONSISTENCY_RESPONSE_BYTES),
+        reject_duplicate_keys=True,
     )
-    _validate_audit_consistency(payload)
+    if summary_only:
+        _validate_audit_consistency_summary(payload)
+    else:
+        _validate_audit_consistency(payload)
     return payload
+
+
+def fetch_run_audit_page(
+    service_url: str, token_file: Path, *, max_items: int = MAX_RUN_AUDIT_PAGE_ITEMS, cursor: str = "",
+) -> Dict[str, object]:
+    """Fetch one bounded page ordered by immutable run ID."""
+    after_run_id = run_audit_page_position(max_items, cursor)
+    params = {"page": "1", "max_items": str(max_items)}
+    if cursor:
+        params["cursor"] = cursor
+    payload = _get_json(
+        service_url, token_file, "/api/v1/audit-consistency?" + urlencode(params),
+        conflict_message="audit consistency unavailable", max_response_bytes=MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES,
+        reject_duplicate_keys=True,
+    )
+    _validate_run_audit_page(payload, max_items, after_run_id)
+    return payload
+
+
+def scan_run_audit(
+    service_url: str, token_file: Path, *, max_items: int = MAX_RUN_AUDIT_PAGE_ITEMS,
+    max_pages: int = DEFAULT_RUN_AUDIT_SCAN_PAGES, cursor: str = "",
+) -> Dict[str, object]:
+    """Compare a bounded run range using only validated read-only pages."""
+    service_endpoint(service_url, "/api/v1/audit-consistency")
+    return scan_run_audit_pages(
+        lambda **options: fetch_run_audit_page(service_url, token_file, **options),
+        max_items=max_items, max_pages=max_pages, cursor=cursor,
+    )
 
 
 def service_endpoint(service_url: str, path: str) -> str:
@@ -1432,6 +1926,9 @@ def service_endpoint(service_url: str, path: str) -> str:
     ):
         raise ValueError("service URL must be an unambiguous HTTPS or loopback HTTP origin")
     netloc = parsed.hostname
+    if parsed.scheme == "http" and netloc == "localhost":
+        # The loopback-only HTTP exception must not depend on name resolution.
+        netloc = "127.0.0.1"
     if ":" in netloc and not netloc.startswith("["):
         netloc = f"[{netloc}]"
     if port is not None:
@@ -1448,20 +1945,27 @@ def _post_json(
     not_found_message: str = "run not found",
     max_request_bytes: int = 0,
     max_response_bytes: int = MAX_SERVICE_ACTION_RESPONSE_BYTES,
+    *,
+    reject_duplicate_keys: bool = False,
 ) -> Dict[str, object]:
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    if max_request_bytes and len(body) > max_request_bytes:
-        raise ServiceActionError("service action body is too large", status_code=413)
     return _request_json(
         service_url,
         token_file,
         path,
         method="POST",
-        body=body,
+        body=_encode_request_body(payload, max_request_bytes),
         conflict_message=conflict_message,
         not_found_message=not_found_message,
         max_response_bytes=max_response_bytes,
+        reject_duplicate_keys=reject_duplicate_keys,
     )
+
+
+def _encode_request_body(payload: Dict[str, object], max_bytes: int) -> bytes:
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if max_bytes and len(body) > max_bytes:
+        raise ServiceActionError("service action body is too large", status_code=413)
+    return body
 
 
 def _get_json(
@@ -1471,6 +1975,8 @@ def _get_json(
     conflict_message: str,
     max_response_bytes: int = MAX_SERVICE_ACTION_RESPONSE_BYTES,
     not_found_message: str = "run not found",
+    *,
+    reject_duplicate_keys: bool = False,
 ) -> Dict[str, object]:
     return _request_json(
         service_url,
@@ -1481,6 +1987,7 @@ def _get_json(
         conflict_message=conflict_message,
         not_found_message=not_found_message,
         max_response_bytes=max_response_bytes,
+        reject_duplicate_keys=reject_duplicate_keys,
     )
 
 
@@ -1494,6 +2001,7 @@ def _request_json(
     conflict_message: str,
     max_response_bytes: int = MAX_SERVICE_ACTION_RESPONSE_BYTES,
     not_found_message: str = "run not found",
+    reject_duplicate_keys: bool = False,
 ) -> Dict[str, object]:
     endpoint = service_endpoint(service_url, path)
     token = read_service_bearer_token(token_file)
@@ -1524,7 +2032,9 @@ def _request_json(
                 response, max_response_bytes=max_response_bytes
             ):
                 raise ServiceActionError(status_code=int(response.status))
-            return _decode_response(response, max_response_bytes=max_response_bytes)
+            return _decode_response(
+                response, max_response_bytes=max_response_bytes, reject_duplicate_keys=reject_duplicate_keys,
+            )
     except urllib.error.HTTPError as error:
         try:
             status_code = int(error.code)
@@ -1536,8 +2046,8 @@ def _request_json(
         ) from error
     except ServiceActionError:
         raise
-    except (OSError, urllib.error.URLError, TimeoutError) as error:
-        raise ServiceActionError() from error
+    except (OSError, urllib.error.URLError, TimeoutError, HTTPException):
+        raise ServiceActionError() from None
 
 
 def _validate_run_detail(payload: Dict[str, object], run_id: str) -> None:
@@ -2129,11 +2639,22 @@ def _validate_workflow_preflight_response(
     *,
     workflow_id: str,
     version: str,
+    http_mapping_checks: bool = False,
+    http_request_checks: bool = False,
+    draft: bool = False,
 ) -> None:
     """Reject responses outside the fixed value-free preflight contract."""
 
     fields = {"schema_version", "workflow", "ready", "input", "summary", "nodes", "issues", "safety"}
-    if set(payload) != fields or payload.get("schema_version") != WORKFLOW_PREFLIGHT_SCHEMA_VERSION:
+    detailed_checks = http_mapping_checks or http_request_checks
+    if http_request_checks:
+        fields.add("http_requests")
+        expected_schema = WORKFLOW_HTTP_REQUEST_PREFLIGHT_SCHEMA_VERSION
+    elif http_mapping_checks:
+        expected_schema = WORKFLOW_HTTP_PREFLIGHT_SCHEMA_VERSION
+    else:
+        expected_schema = WORKFLOW_PREFLIGHT_SCHEMA_VERSION
+    if set(payload) != fields or payload.get("schema_version") != expected_schema:
         raise ServiceActionError()
     metadata = payload.get("workflow")
     if (
@@ -2141,7 +2662,8 @@ def _validate_workflow_preflight_response(
         or set(metadata) != {"id", "version", "status"}
         or metadata.get("id") != workflow_id
         or metadata.get("version") != version
-        or metadata.get("status") not in {"published", "deprecated"}
+        or not isinstance(metadata.get("status"), str)
+        or metadata.get("status") not in ({"draft"} if draft else {"published", "deprecated"})
         or not isinstance(payload.get("ready"), bool)
     ):
         raise ServiceActionError()
@@ -2155,6 +2677,7 @@ def _validate_workflow_preflight_response(
         not isinstance(input_report, dict)
         or set(input_report) != input_fields
         or not isinstance(input_report.get("provided"), bool)
+        or not isinstance(input_report.get("status"), str)
         or input_report.get("status") not in {"valid", "invalid"}
         or any(
             not _is_non_negative_integer(input_report.get(field))
@@ -2218,20 +2741,38 @@ def _validate_workflow_preflight_response(
         if (
             not isinstance(mapping, dict)
             or set(mapping) != {"status", "mapping_count", "mapped_count", "missing_required_count", "missing_optional_count"}
+            or not isinstance(mapping.get("status"), str)
             or mapping.get("status") not in {"not_applicable", "ready", "skipped", "blocked"}
             or any(not _is_non_negative_integer(mapping.get(field)) for field in ("mapping_count", "mapped_count", "missing_required_count", "missing_optional_count"))
             or mapping.get("mapping_count") > MAX_WORKFLOW_PREFLIGHT_MAPPINGS
             or mapping.get("mapped_count") + mapping.get("missing_required_count") + mapping.get("missing_optional_count") != mapping.get("mapping_count")
         ):
             raise ServiceActionError()
+    if detailed_checks and len({node["id"] for node in nodes}) != len(nodes):
+        raise ServiceActionError()
     issues = payload.get("issues")
     if not isinstance(issues, list) or len(issues) > MAX_WORKFLOW_PREFLIGHT_ISSUES:
         raise ServiceActionError()
-    for issue in issues:
+    http_codes = {"http_query_value_invalid", "http_body_parent_invalid", "http_url_too_large",
+                  "http_body_too_large", "http_mapping_invalid"}
+    allowed_codes = {"input_invalid", "required_mapping_input_missing"}
+    if detailed_checks:
+        allowed_codes.update(http_codes)
+    request_codes = set()
+    blocked_requests = {}
+    if http_request_checks:
+        request_codes = {code for code, _ in HTTP_REQUEST_PREFLIGHT_ISSUES.values()}
+        allowed_codes.update(request_codes)
+        blocked_requests = _validate_http_request_reviews(payload["http_requests"], nodes)
+        request_issues = list(blocked_requests.values())[:MAX_WORKFLOW_PREFLIGHT_ISSUES]
+        if issues[:len(request_issues)] != request_issues:
+            raise ServiceActionError()
+    for index, issue in enumerate(issues):
         if (
             not isinstance(issue, dict)
             or set(issue) != {"code", "severity", "node_id", "path"}
-            or issue.get("code") not in {"input_invalid", "required_mapping_input_missing"}
+            or not isinstance(issue.get("code"), str)
+            or issue.get("code") not in allowed_codes
             or issue.get("severity") != "error"
             or (issue.get("node_id") is not None and not _is_safe_workflow_ref(issue.get("node_id")))
             or not isinstance(issue.get("path"), list)
@@ -2239,13 +2780,23 @@ def _validate_workflow_preflight_response(
             or any(not isinstance(part, (str, int)) or isinstance(part, bool) for part in issue.get("path"))
         ):
             raise ServiceActionError()
+        if issue["code"] in request_codes and index >= min(len(blocked_requests), MAX_WORKFLOW_PREFLIGHT_ISSUES):
+            raise ServiceActionError()
+        if issue["code"] in http_codes:
+            matching = [node for node in nodes if node["id"] == issue["node_id"]]
+            if (len(matching) != 1 or matching[0]["type"] != "tool_call"
+                    or not matching[0]["connector"] or matching[0]["connector"]["id"] not in {"http", "http_assert"}
+                    or matching[0]["input_mapping"]["status"] != "blocked"
+                    or issue["node_id"] in blocked_requests
+                    or issue["path"] != ["connector", "request", "input_mapping"]):
+                raise ServiceActionError()
     safety = payload.get("safety")
-    if safety != {
+    if not isinstance(safety, dict) or safety != {
         "side_effect_free": True,
         "connector_calls": False,
         "credentials_resolved": False,
         "raw_values_included": False,
-    }:
+    } or any(not isinstance(value, bool) for value in safety.values()):
         raise ServiceActionError()
     if (
         summary["node_count"] != len(nodes)
@@ -2253,10 +2804,38 @@ def _validate_workflow_preflight_response(
         or summary["connector_node_count"] != sum(1 for node in nodes if node["connector"] is not None)
         or summary["side_effecting_node_count"] != sum(1 for node in nodes if node["connector"] is not None and node["connector"]["external_side_effect"])
         or summary["mapping_count"] != sum(node["input_mapping"]["mapping_count"] for node in nodes)
-        or summary["blocked_node_count"] != sum(1 for node in nodes if node["input_mapping"]["status"] == "blocked")
+        or summary["blocked_node_count"] != sum(
+            1 for node in nodes if node["input_mapping"]["status"] == "blocked" or node["id"] in blocked_requests
+        )
         or payload["ready"] != (input_report["status"] == "valid" and not issues)
+        or (payload["ready"] and summary["blocked_node_count"] != 0)
     ):
         raise ServiceActionError()
+
+
+def _validate_http_request_reviews(reviews, nodes):
+    """Verify ordered coverage of every built-in HTTP tool node and derive its issue."""
+    http_nodes = [
+        node for node in nodes if node["type"] == "tool_call" and node["connector"]
+        and node["connector"]["id"] in {"http", "http_assert"}
+    ]
+    if not isinstance(reviews, list) or len(reviews) != len(http_nodes):
+        raise ServiceActionError()
+    blocked = {}
+    for review, node in zip(reviews, http_nodes):
+        if (
+            not isinstance(review, dict) or set(review) != {"node_id", "status"}
+            or review["node_id"] != node["id"] or not isinstance(review["status"], str)
+        ):
+            raise ServiceActionError()
+        status = review["status"]
+        if status == "configured":
+            continue
+        if status not in HTTP_REQUEST_PREFLIGHT_ISSUES:
+            raise ServiceActionError()
+        code, path = HTTP_REQUEST_PREFLIGHT_ISSUES[status]
+        blocked[node["id"]] = {"code": code, "severity": "error", "node_id": node["id"], "path": list(path)}
+    return blocked
 
 
 def _validate_workflow_release_preflight_response(
@@ -2335,6 +2914,7 @@ def _validate_workflow_release_target_review_response(
     *,
     workflow_id: str,
     version: str,
+    candidate_checksum: str,
 ) -> None:
     """Reject responses outside the fixed point-in-time target-review contract."""
 
@@ -2346,7 +2926,7 @@ def _validate_workflow_release_target_review_response(
         set(payload) != fields
         or payload.get("schema_version")
         != WORKFLOW_RELEASE_TARGET_REVIEW_SCHEMA_VERSION
-        or not _is_hex_digest(payload.get("candidate_checksum"))
+        or payload.get("candidate_checksum") != candidate_checksum
         or not isinstance(payload.get("publication_ready"), bool)
         or not isinstance(payload.get("empty_trigger_ready"), bool)
     ):
@@ -2806,7 +3386,8 @@ def _validate_operational_readiness(payload: Dict[str, object]) -> None:
         "blocking_reasons",
         "operator_notes",
     }
-    if set(payload) != fields or payload.get("schema_version") != OPERATIONAL_READINESS_SCHEMA_VERSION:
+    if (not isinstance(payload, dict) or set(payload) != fields
+            or payload.get("schema_version") != OPERATIONAL_READINESS_SCHEMA_VERSION):
         raise ServiceActionError()
     service = payload.get("service")
     if (
@@ -2819,12 +3400,13 @@ def _validate_operational_readiness(payload: Dict[str, object]) -> None:
             "state_layout_version",
             "scheduler_lease_owned",
         }
-        or service.get("status") not in {"starting", "ready", "draining", "stopped"}
+        or service.get("status") not in ("starting", "ready", "draining", "stopped")
         or not isinstance(service.get("ready"), bool)
         or service.get("storage") != "sqlite"
         or service.get("state_layout_version")
         != "skill2workflow-sqlite-layout-0.1.0"
         or not isinstance(service.get("scheduler_lease_owned"), bool)
+        or (service["ready"] and (service["status"] != "ready" or not service["scheduler_lease_owned"]))
     ):
         raise ServiceActionError()
     checks = payload.get("checks")
@@ -2836,50 +3418,41 @@ def _validate_operational_readiness(payload: Dict[str, object]) -> None:
     if (
         not isinstance(artifacts, dict)
         or set(artifacts) != {"status", "issue_count"}
-        or artifacts.get("status") not in {"clean", "attention", "unavailable"}
-        or (
-            artifacts.get("issue_count") is not None
-            and not _is_non_negative_integer(artifacts.get("issue_count"))
-        )
-        or (artifacts.get("status") == "unavailable" and artifacts.get("issue_count") is not None)
-        or (artifacts.get("status") != "unavailable" and artifacts.get("issue_count") is None)
+        or artifacts.get("status") not in ("clean", "attention", "unavailable")
     ):
+        raise ServiceActionError()
+    artifact_status, issue_count = artifacts["status"], artifacts["issue_count"]
+    if artifact_status == "unavailable":
+        if issue_count is not None:
+            raise ServiceActionError()
+    elif not _is_non_negative_integer(issue_count) or (issue_count == 0) != (artifact_status == "clean"):
         raise ServiceActionError()
     audit = checks.get("audit_integrity")
     if (
         not isinstance(audit, dict)
         or set(audit) != {"status"}
-        or audit.get("status") not in {"valid", "invalid", "legacy_unsealed", "unavailable"}
+        or audit.get("status") not in ("valid", "invalid", "legacy_unsealed", "unavailable")
     ):
         raise ServiceActionError()
     backup = checks.get("offline_backup")
     if (
         not isinstance(backup, dict)
         or set(backup) != {"status", "active_scheduler_lease"}
-        or backup.get("status") not in {"ready", "blocked", "unavailable"}
-        or (
-            backup.get("active_scheduler_lease") is not None
-            and not isinstance(backup.get("active_scheduler_lease"), bool)
-        )
-        or (backup.get("status") == "unavailable" and backup.get("active_scheduler_lease") is not None)
-        or (backup.get("status") != "unavailable" and backup.get("active_scheduler_lease") is None)
+        or backup.get("status") not in ("ready", "blocked", "unavailable")
     ):
         raise ServiceActionError()
+    backup_status = backup["status"]
+    if backup["active_scheduler_lease"] is not {"ready": False, "blocked": True, "unavailable": None}[backup_status]:
+        raise ServiceActionError()
     reasons = payload.get("blocking_reasons")
-    allowed_reasons = {
-        "service_not_ready",
-        "state_layout_not_current",
-        "workflow_artifacts_attention",
-        "workflow_artifacts_unavailable",
-        "audit_integrity_not_valid",
-        "audit_integrity_unavailable",
-        "offline_backup_unavailable",
-    }
+    expected_reasons = _operational_readiness_blockers(
+        service_ready=service["ready"], state_layout=service["state_layout_version"],
+        artifacts=artifact_status, audit=audit["status"], backup=backup_status,
+    )
     if (
         not isinstance(reasons, list)
-        or len(reasons) > len(allowed_reasons)
-        or any(reason not in allowed_reasons for reason in reasons)
-        or len(set(reasons)) != len(reasons)
+        or len(reasons) != len(expected_reasons)
+        or any(reason not in reasons for reason in expected_reasons)
     ):
         raise ServiceActionError()
     notes = payload.get("operator_notes")
@@ -2893,9 +3466,7 @@ def _validate_operational_readiness(payload: Dict[str, object]) -> None:
             and notes != ["offline_backup_requires_stop"])
     ):
         raise ServiceActionError()
-    if payload.get("status") not in {"ready", "attention"}:
-        raise ServiceActionError()
-    expected_status = "ready" if not reasons else "attention"
+    expected_status = "ready" if not expected_reasons else "attention"
     if payload.get("status") != expected_status:
         raise ServiceActionError()
 
@@ -3421,16 +3992,7 @@ def _validate_support_bundle(payload: Dict[str, object]) -> None:
         raise ServiceActionError()
 
 
-def _validate_audit_consistency(payload: Dict[str, object]) -> None:
-    """Reject responses outside the fixed run-audit report contract."""
-
-    if set(payload) != {"schema_version", "status", "summary", "runs"}:
-        raise ServiceActionError()
-    if payload.get("schema_version") != RUN_AUDIT_REPORT_SCHEMA_VERSION:
-        raise ServiceActionError()
-    if payload.get("status") not in {"clean", "attention"}:
-        raise ServiceActionError()
-    summary = payload.get("summary")
+def _validate_audit_consistency_counts(summary) -> None:
     summary_fields = {
         "run_count", "checked_runs", "attention_runs", "missing_events",
         "duplicate_events", "unexpected_events", "truncated",
@@ -3444,8 +4006,40 @@ def _validate_audit_consistency(payload: Dict[str, object]) -> None:
         or summary.get("run_count") < summary.get("checked_runs")
     ):
         raise ServiceActionError()
-    runs = payload.get("runs")
-    if not isinstance(runs, list) or len(runs) > MAX_RUN_AUDIT_REPORT_RUNS:
+
+
+def _validate_audit_consistency_summary(payload: Dict[str, object]) -> None:
+    if (set(payload) != {"schema_version", "status", "summary"}
+            or payload["schema_version"] != RUN_AUDIT_SUMMARY_SCHEMA_VERSION):
+        raise ServiceActionError()
+    summary = payload["summary"]
+    _validate_audit_consistency_counts(summary)
+    checked = summary["checked_runs"]
+    attention = summary["attention_runs"]
+    differences = summary["missing_events"] + summary["duplicate_events"] + summary["unexpected_events"]
+    if (checked != min(summary["run_count"], MAX_RUN_AUDIT_REPORT_RUNS)
+            or summary["truncated"] != (checked < summary["run_count"])
+            or attention > checked or attention > differences or bool(attention) != bool(differences)
+            or payload["status"] != ("attention" if attention or summary["truncated"] else "clean")):
+        raise ServiceActionError()
+
+
+def _validate_audit_consistency(payload: Dict[str, object]) -> None:
+    """Reject responses outside the fixed run-audit report contract."""
+
+    if (set(payload) != {"schema_version", "status", "summary", "runs"}
+            or payload["schema_version"] != RUN_AUDIT_REPORT_SCHEMA_VERSION
+            or payload["status"] not in ("clean", "attention")):
+        raise ServiceActionError()
+    summary = payload["summary"]
+    _validate_audit_consistency_counts(summary)
+    _validate_run_audit_rows(payload["runs"], MAX_RUN_AUDIT_REPORT_RUNS)
+    if summary["checked_runs"] != len(payload["runs"]):
+        raise ServiceActionError()
+
+
+def _validate_run_audit_rows(runs, max_items):
+    if not isinstance(runs, list) or len(runs) > max_items:
         raise ServiceActionError()
     run_fields = {
         "run_id", "workflow_id", "workflow_version", "run_status", "status",
@@ -3472,7 +4066,7 @@ def _validate_audit_consistency(payload: Dict[str, object]) -> None:
                 not isinstance(run.get(field), str) or not run.get(field)
                 for field in ("run_id", "workflow_id", "workflow_version", "run_status")
             )
-            or run.get("status") not in {"clean", "attention"}
+            or run.get("status") not in ("clean", "attention")
             or any(
                 not _is_non_negative_integer(run.get(field))
                 for field in ("expected_event_count", "observed_event_count")
@@ -3482,8 +4076,48 @@ def _validate_audit_consistency(payload: Dict[str, object]) -> None:
             or not valid_differences(run.get("unexpected"))
         ):
             raise ServiceActionError()
-    if summary.get("checked_runs") != len(runs):
+
+
+def _validate_run_audit_page(payload, max_items, after_run_id):
+    if (set(payload) != {"schema_version", "status", "summary", "runs", "window"}
+            or payload["schema_version"] != RUN_AUDIT_PAGE_SCHEMA_VERSION):
         raise ServiceActionError()
+    runs = payload["runs"]
+    _validate_run_audit_rows(runs, max_items)
+    ids = [run["run_id"] for run in runs]
+    if ids != sorted(set(ids)) or (ids and ids[0] <= after_run_id):
+        raise ServiceActionError()
+    try:
+        cursors = [run_audit_page_cursor(run_id) for run_id in ids]
+    except ValueError:
+        raise ServiceActionError() from None
+    window = payload["window"]
+    if (not isinstance(window, dict) or set(window) != {"max_items", "has_more", "next_cursor"}
+            or type(window["max_items"]) is not int or window["max_items"] != max_items
+            or type(window["has_more"]) is not bool
+            or (window["has_more"] and (not cursors or window["next_cursor"] != cursors[-1]))
+            or (not window["has_more"] and window["next_cursor"] is not None)):
+        raise ServiceActionError()
+    kinds = ("missing", "duplicate", "unexpected")
+    attention = 0
+    for run in runs:
+        has_difference = any(run[kind] for kind in kinds)
+        if (run["status"] != ("attention" if has_difference else "clean")
+                or (not has_difference and run["expected_event_count"] != run["observed_event_count"])):
+            raise ServiceActionError()
+        attention += int(has_difference)
+    summary = payload["summary"]
+    if (not isinstance(summary, dict)
+            or set(summary) != {"checked_runs", "attention_runs", *(f"{kind}_events" for kind in kinds)}
+            or not all(_is_non_negative_integer(value) for value in summary.values())
+            or summary["checked_runs"] != len(runs) or summary["attention_runs"] != attention
+            or payload["status"] != ("attention" if attention else "clean")):
+        raise ServiceActionError()
+    for kind in kinds:
+        visible = sum(row["count"] for run in runs for row in run[kind])
+        capped = any(len(run[kind]) == MAX_RUN_AUDIT_REPORT_TYPES for run in runs)
+        if summary[f"{kind}_events"] < visible or (not capped and summary[f"{kind}_events"] != visible):
+            raise ServiceActionError()
 
 
 def _is_non_negative_integer(value: object) -> bool:
@@ -3515,6 +4149,11 @@ def _safe_json_response_headers(
     declared_lengths = response.headers.get_all("Content-Length", [])
     if len(declared_lengths) > 1:
         return False
+    transfer_encodings = response.headers.get_all("Transfer-Encoding", [])
+    if transfer_encodings and (
+        declared_lengths or len(transfer_encodings) != 1 or transfer_encodings[0].strip().lower() != "chunked"
+    ):
+        return False
     if declared_lengths:
         try:
             declared_length = int(declared_lengths[0])
@@ -3533,13 +4172,20 @@ def _decode_response(
     response,
     *,
     max_response_bytes: int = MAX_SERVICE_ACTION_RESPONSE_BYTES,
+    reject_duplicate_keys: bool = False,
 ) -> Dict[str, object]:
     body = response.read(max_response_bytes + 1)
     if len(body) > max_response_bytes:
         raise ServiceActionError()
+    declared = response.headers.get("Content-Length")
+    if declared is not None and len(body) != int(declared):
+        raise ServiceActionError()
     try:
-        payload = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        payload = json.loads(
+            body.decode("utf-8"),
+            object_pairs_hook=unique_json_object if reject_duplicate_keys else None,
+        )
+    except (ValueError, RecursionError) as error:
         raise ServiceActionError() from error
     if not isinstance(payload, dict):
         raise ServiceActionError()
@@ -3641,31 +4287,18 @@ def _validate_trigger_response(
         raise ServiceActionError()
 
 
-def _validate_workflow_release_response(payload: Dict[str, object]) -> None:
-    """Reject responses outside the fixed redacted release contract."""
-
-    if set(payload) != {
-        "schema_version",
-        "workflow_id",
-        "version",
-        "status",
-        "checksum",
+def _validate_workflow_release_response(
+    payload: Dict[str, object], *, workflow_id: str, version: str, checksum: str,
+) -> None:
+    """Only the compact receipt for the submitted candidate confirms its publication."""
+    if payload != {
+        "schema_version": WORKFLOW_RELEASE_SCHEMA_VERSION,
+        "workflow_id": workflow_id,
+        "version": version,
+        "status": "published",
+        "checksum": checksum,
     }:
-        raise ServiceActionError()
-    if payload.get("schema_version") != WORKFLOW_RELEASE_SCHEMA_VERSION:
-        raise ServiceActionError()
-    if any(
-        not isinstance(payload.get(field), str) or not payload.get(field)
-        for field in ("workflow_id", "version", "status", "checksum")
-    ):
-        raise ServiceActionError()
-    if payload["status"] != "published" or not _is_hex_digest(payload["checksum"]):
-        raise ServiceActionError()
-    try:
-        _validate_workflow_ref(payload["workflow_id"], "workflow_id")
-        _validate_workflow_ref(payload["version"], "version")
-    except ValueError as error:
-        raise ServiceActionError() from error
+        raise ServiceActionError("workflow publication outcome unconfirmed; review the target before retrying")
 
 
 def _validate_workflow_promotion_response(

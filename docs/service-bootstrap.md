@@ -68,10 +68,13 @@ boundary intentionally permits the legacy unrestricted behavior.
 Initialization is fail-closed. A relative root, non-loopback host, invalid port,
 missing parent, symlink target, weak generated secret, or existing target is
 rejected. The target must not already exist, and there is no force or overwrite
-mode. On failure, cleanup is best-effort: it checks a held directory identity
-and skips recursive removal if that identity cannot be verified or the path has
-already been replaced. The identity check and removal are not atomic; they do
-not protect against a concurrent path replacement. Use a trusted, stable parent.
+mode. Bootstrap checks the identity of the new directory before reporting
+success. If setup fails or is interrupted with Ctrl+C, cleanup is best-effort:
+it uses the original held directory identity and skips recursive removal if it
+cannot be verified or the path has been replaced. Ctrl+C exits with status
+`130`; after setup has completed it can leave a complete workspace. The
+identity checks and path operations are not atomic. Use a trusted, stable
+parent; abrupt termination or arbitrary concurrent changes are not covered.
 If cleanup is skipped or fails, a partial workspace or a moved original may
 remain, including an ingress secret. Locate and protect it, then inspect and
 remove it manually only after confirming ownership; choose an unused root for
@@ -130,6 +133,9 @@ owner-only file through your secret manager. The service derives the existing
 `lark_bot_access_token` handle in memory for each execution; do not create or
 rotate a static tenant-token file. The App Secret is never a command-line
 value, configuration value, or Workflow DSL field.
+Both the default and Feishu configurations can be
+[validated offline](service-config-boundary.md#validate-a-generated-configuration-offline)
+before mounting credentials.
 
 After creating the private App Secret file, explicitly verify the Feishu
 credential exchange before sending business work:
@@ -146,7 +152,9 @@ and readiness checks remain local and do not make this provider call.
 
 ## Data And Security Boundary
 
-The generated listener remains loopback-only. Public or cross-host traffic still
+The generated listener remains loopback-only. `localhost` binds to IPv4
+`127.0.0.1`; use `::1` for IPv6 loopback and connect to the matching address.
+Public or cross-host traffic still
 requires the external TLS reverse-proxy boundary described in
 [`security-boundary.md`](security-boundary.md). The initializer does not create
 certificates, proxy rules, firewall policy, or a service account. For a

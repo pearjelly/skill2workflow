@@ -109,13 +109,13 @@ class CredentialTests(TestCase):
 
             def replace_before_open(path, flags, *args, **kwargs):
                 nonlocal replaced
-                if Path(path) == value and not replaced:
+                if Path(path) in (value, Path(value.name)) and not replaced:
                     replaced = True
                     replacement.replace(value)
                 return real_open(path, flags, *args, **kwargs)
 
             with patch(
-                "skill2workflow.credentials.os.open",
+                "os.open",
                 side_effect=replace_before_open,
             ):
                 with self.assertRaisesRegex(CredentialResolutionError, "not found"):
@@ -138,6 +138,7 @@ class CredentialTests(TestCase):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "credentials.json"
             path.write_text(json.dumps({"credentials": {"demo_api_token": "secret-token"}}), encoding="utf-8")
+            path.chmod(0o644)  # The explicit local evaluation path retains its permission policy.
 
             provider = load_credential_file(path)
 
@@ -148,7 +149,7 @@ class CredentialTests(TestCase):
             path = Path(tmp) / "credentials.json"
             path.write_bytes(b"{" + b"x" * MAX_CREDENTIAL_FILE_BYTES)
 
-            with patch("skill2workflow.credentials.os.open") as open_file:
+            with patch("os.open") as open_file:
                 with self.assertRaisesRegex(
                     ValueError,
                     f"credential file exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes",
@@ -208,7 +209,7 @@ class CredentialTests(TestCase):
                 return real_open(open_path, flags, *args, **kwargs)
 
             with patch(
-                "skill2workflow.credentials.os.open",
+                "os.open",
                 side_effect=replace_before_open,
             ):
                 with self.assertRaisesRegex(ValueError, "changed while being read"):
@@ -220,7 +221,7 @@ class CredentialTests(TestCase):
             path.write_text("{}", encoding="utf-8")
 
             with patch(
-                "skill2workflow.credentials.os.read",
+                "os.read",
                 return_value=b"x" * (MAX_CREDENTIAL_FILE_BYTES + 1),
             ):
                 with self.assertRaisesRegex(

@@ -32,6 +32,7 @@ on:
       - "docs/service-soak.md"
       - "docs/remote-audit-events.md"
       - "schemas/audit-event-list-0.1.0.schema.json"
+      - "schemas/service-config-0.2.0.schema.json"
       - "src/skill2workflow/dashboard.py"
       - "src/skill2workflow/service.py"
       - "src/skill2workflow/service_client.py"
@@ -77,9 +78,25 @@ jobs:
           PY
       - name: Run release preflight dry-run
         run: |
+          baseline_dir="$RUNNER_TEMP/skill2workflow-release-baseline-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           PYTHONPATH=src python scripts/release_preflight.py \
             --version "${{ steps.package.outputs.version }}" \
             --notes "docs/releases/v${{ steps.package.outputs.version }}.md" \
             --dry-run \
             --skip-git \
-            --production-baseline
+            --production-baseline \
+            --production-baseline-work-dir "$baseline_dir"
+      - name: Show Production Baseline evidence
+        if: ${{ always() }}
+        run: |
+          report="$RUNNER_TEMP/skill2workflow-release-baseline-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/production-baseline-evidence.json"
+          {
+            printf '## Production Baseline\n\n'
+            if [[ -f "$report" && ! -L "$report" ]]; then
+              printf '%s\n' '```json'
+              cat -- "$report"
+              printf '%s\n' '```'
+            else
+              printf '%s\n' 'This attempt did not produce a completed baseline report. Check the preflight step result.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

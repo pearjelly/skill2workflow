@@ -11,6 +11,35 @@ repository.
 python3 scripts/package_smoke.py --work-dir /tmp/skill2workflow-package-smoke
 ```
 
+Choose a new or empty dedicated work directory. The qualifier creates a private
+`.skill2workflow-package-smoke` safety marker; a non-empty directory must have
+that exact regular-file marker before reset or reuse. `--no-reset` does not
+bypass admission or make managed build outputs read-only. Roots, the home
+directory and its ancestors, repository ancestors/descendants, target symlinks
+and invalid/symlink markers are refused before any environment is cleared.
+New/adopted directories use `0700` and markers `0600` on POSIX.
+
+The runner also holds an exclusive local-process lease on the owner-only
+`.skill2workflow-smoke.lock` for the entire qualification. A second participating
+runner receives `smoke work_dir is already in use` before clearing environments
+or building, including with `--no-reset`. Reset preserves the directory, marker
+and lock inode; lock-file presence alone is not proof of a live owner. Do not
+delete the lock to force a retry. Failure to acquire or confirm release fails
+the qualification rather than falling back to an unlocked run.
+
+Old unmarked evidence directories are never auto-adopted or deleted. Use a
+fresh unused path, or inspect/protect their contents before manual cleanup;
+never stamp an unrelated folder to force acceptance. Keep the selected target
+and trusted parent stable, without nonparticipating writers. Output consumers
+must hold the same `smoke_workspace_session(..., reset=False)` lease or be kept
+separate from resets. Do not reuse another active drill's managed subdirectories.
+The lease coordinates cooperating local processes, not distributed/NFS users,
+manual lock removal or malicious path replacement. Marker checks prevent
+accidental reset, not hostile concurrent changes.
+The source-only directory guard is loaded from this checkout without importing
+product runtime modules into the qualifier; installed checks still execute
+against the isolated wheel with source imports disabled.
+
 The command creates two isolated environments:
 
 - `build-venv` contains the packaging toolchain and builds exactly one
@@ -18,11 +47,208 @@ The command creates two isolated environments:
 - `venv` installs only that wheel with `--no-index --no-deps` and runs the
   installed console script.
 
+The two environments are created in parallel in separate directories. Both
+must finish successfully before build-tool installation begins. Both follow
+`python -m venv` platform defaults: POSIX links preserve standalone
+interpreter shared-library paths, while Windows keeps copies. System site
+packages stay disabled, and the base interpreter must remain stable and
+available while qualification runs. This is a build-environment compatibility
+choice, not a weaker installation/source-isolation check or a self-contained
+Python distribution promise. Environment failures still fail the gate.
+
 Runtime checks execute under `PYTHONNOUSERSITE=1` with `PYTHONPATH` removed.
 They run from `isolated/`, not from the checkout, and verify package metadata,
 workflow validation, production-module imports, and help for the minimum
 release command set: publish/run, service, recurring dispatch, backup/restore,
 state upgrade, retention, cancellation, and operator snapshot export.
+Every required command still runs through the actual installed executable.
+The read-only `--help` checks run in batches of at most four; a failed batch
+drains its started jobs without admitting the next batch. One later batch
+runs six jobs with at most three active: two installed runtime test partitions,
+release preflight, trigger recovery, HTTP assertions, and Skill HTTP actions.
+The partitions enumerate the same ordered inventory and run alternating,
+non-overlapping cases. A missing result, skipped test, duplicate test ID, or
+failed test fails the gate. The long runtime and trigger-recovery jobs start
+first. Their patches, temporary state and owned provider fixtures are isolated;
+shared installed assets and source inputs are read-only.
+The help and runtime batches do not overlap. All six jobs drain, including
+after failure, before later authoring/input checks start. Each UI journey
+retains its existing per-request helper startup and port-selection behavior.
+Every original test remains required exactly once.
+This bounds admitted qualification jobs, not all OS processes or memory; each
+drill/test retains its existing owned descendants and per-command behavior.
+Exceptions or incomplete results fail the gate, and
+the workspace lease stays held until the worker contexts finish. This reduces
+startup/wait overhead without changing Quickstart's existing 60-second package
+budget or claiming a wall-clock guarantee under arbitrary load.
+When reproducing an intermittent failure through the checkout Quickstart drill,
+opt-in [private package diagnostics](quickstart.md#private-package-failure-diagnostics)
+retain bounded raw stderr and a fixed-field outcome without changing this gate.
+These non-redacted local logs are not release artifacts or safe upload bundles.
+The installed boundary also runs all nine CLI startup cases in fresh isolated
+processes: offline authoring success/refusals must avoid loading service,
+execution and state modules, while later real execution and existing CLI patches
+still work. Required HTTP binding/credential helpers remain normal dependencies;
+no wall-time threshold or new authorization boundary is inferred from imports.
+The same installed gate checks decoded non-object Workflow roots in JSON and
+text validation, requiring the fixed `workflow_not_object` refusal, null JSON
+schema version, unchanged input bytes and no files added beside the input.
+Valid, missing-schema and unsupported-schema object reports must still match
+the validator exactly. File decode failures keep their separate stderr path.
+It also runs every `WorkflowStructureTests` case against installed code:
+graph-field shape diagnostics, unchanged string/null compatibility and topology,
+CLI refusal without input replacement, preflight before transport/credentials,
+JSON/SQLite publication without artifacts/records/runs/audit, and an actual
+loopback validation response with fixed codes and node ordinals only. This
+does not constitute full JSON Schema validation or expand runtime dispatch.
+The compiler/editor code-inventory regression remains strict about literal
+compiler codes and the fixed browser allowlist. Contributor browser-module
+checks also cover recognized shape reasons, unknown-code fallback, blocked
+invalid downloads and corrected current results; no Node runtime dependency
+is added to normal package installation or the Python-only qualification gate.
+The entire `WorkflowMetadataTests` class is required as well. It checks fixed
+metadata errors and paths, required versus optional fields, literal Unicode
+identity and open extension metadata, both CLI validation formats and untouched
+source, rejection before CLI JSON/SQLite state initialization, preflight and
+explanation refusals, and JSON/SQLite publication without invalid artifacts,
+records, runs or audit. Valid publication must retain exact string identities
+and extension metadata while copying status to published. The existing metadata
+error code and editor allowlist remain unchanged.
+`CliPublicationAdmissionTests` runs in full against installed code, plus the
+corrected existing authoring-tamper CLI case whose absence assertion now executes
+before temporary-directory cleanup. JSON/SQLite checks cover bad raw sources,
+verified-set and Bundle refusals before publisher construction, unchanged input
+and existing destinations, successful/idempotent publication without execution,
+and retained final control-plane validation after a CLI precheck. Missing input
+must be diagnosed as a file, not a run. No later storage rollback is inferred.
+The full `CliJsonFileTests` class is required too: real FIFO and post-stat FIFO
+substitution must refuse in bounded child processes, while regular-file links
+and JSON types remain compatible. Exact 8 MiB input, descriptor-size and read
+growth bounds, path/link replacement, same-size in-place changes, disappearance,
+and descriptor closure across success/read/decode failures are checked against
+installed code. The existing no-skip gate still applies; this qualification
+uses platforms with the required named-pipe/nonblocking primitives. It makes
+no general filesystem deadline or hostile-writer snapshot claim.
+The installed `PreflightStdinTests` separately compare file and opt-in stream
+input across all local preflight profiles. They cover a real piped command,
+a literal file named `-`, the exact raw byte limit, short reads, invalid
+input and interruption without producing a readiness verdict.
+The full 11-case `JsonValueBoundaryTests` class is also required against the
+wheel. It covers fixed finite/UTF-8 workflow refusals, cycles and unsupported
+objects, retained schema diagnostics, CLI refusal before JSON/SQLite state,
+overflow literals and valid Unicode/numbers, unchanged artifact bytes, trigger
+copy compatibility and rejection before key/run/audit admission, corrected
+same-key retry, invalid publication without artifacts or records, and literal/
+mapped outbound HTTP body refusal before credentials/transport with unchanged
+valid request bytes. Exact test-count and no-skip requirements are retained;
+this does not qualify migration or replay of historical invalid data.
+The entire seven-method `JsonDuplicateAdmissionTests` class is mandatory too.
+It checks equal/nested/escaped duplicate fields, unique-key order and decoded
+types, raw workflow refusal before JSON/SQLite state, write-back preservation,
+checksum-matched Bundle and every authoring member, verified-load/publication
+refusals and explicit source repair retaining all original backup bytes.
+Known invalid-JSON codes and no-skip/exact-count gates remain unchanged; runtime
+historical readers and already-decoded caller dictionaries are out of scope.
+The full `HttpJsonAdmissionTests` class is mandatory against installed code.
+It covers direct Webhook rejection, a real authenticated waiting gate that is
+not consumed by a repeated decision, service trigger/release/preflight refusal,
+local compilation/validation and live-proxy refusal without forwarding, corrected
+requests, valid types/scopes and a checked inventory of HTTP JSON readers.
+Duplicate exceptions retain no source document or submitted key/value. This
+qualifies fresh request admission, not historical-state rewriting or provider
+exactly-once behavior.
+
+The full `ApprovalConcurrencyTests` class is also mandatory. Deterministic
+barriers verify stale waiting-snapshot refusal without a repeated effect,
+the earlier control-to-executor handoff through actual overlapping authenticated
+requests without approving the next gate, snapshot copying/run identity,
+same-executor overlapping invocation cleanup followed by real SQLite takeover,
+timeout identity cleanup, multi-gate advancement and failed-audit repair in
+JSON/SQLite, and the existing authenticated HTTP conflict response. All owned
+threads and synthetic connector effects are bounded; no live provider or
+exactly-once claim is involved.
+
+The installed gate also runs the full `LegacyWaitingAuditTests` class. It
+checks complete and interrupted historical batches in JSON and SQLite, and
+verifies that conflicting evidence leaves the run untouched and returns
+HTTP 409. Use the separate two-checkout probe for a real old writer.
+
+The full `ApprovalPreconditionTests` class is required too. It checks a real
+concurrent WAL writer against the compact read snapshot, actual guarded service/
+client/CLI decisions, stale and repeat-node sequence refusal without effects,
+fixed optional serialization and legacy bytes, invalid values before token/run
+access, strict HTTP null/type/range rejection, bound audit retry/current-gate
+semantics and the existing atomic handoff fence. No web-console adoption or
+new report/DSL schema is implied by these installed checks.
+
+The full `ConsoleApprovalPreconditionTests` class separately requires exact
+guarded and legacy proxy bytes, token hiding, invalid/duplicate guard refusal
+before forwarding, fixed upstream refusal without downgrade and a real service
+stale-view race that never consumes the later gate. The Node control-action
+suite covers matching loaded evidence, reviewed-ordinal capture, confirmation
+ownership, disabled/recovery descriptions and existing unknown-outcome fences.
+
+The full `QuickstartApprovalPreconditionTests` class is also mandatory. A real
+compiled two-gate Skill proves that the emitted local approval argv works once
+and cannot approve/reject a later gate. Freshly reviewed rejection, unchanged
+legacy forwarding, value-free pre-state/credential refusals and missing-waiting-
+evidence cleanup run against the installed code. The existing 22-check native
+Quickstart drill independently inspects the actual installed waiting event,
+checks exact generated argv, and executes the emitted approval/rejection argv
+for the bundled and input-aware journeys instead of reconstructing unbound
+commands. No response field, check, no-skip rule or deadline is removed.
+
+The full `LocalRunReviewTests` class is mandatory too: raw CLI compatibility,
+redaction and waiting ordinals, no-initialization/no-full-state/no-JSON-import
+reads, fixed missing/unsafe/corrupt state refusals, explicit read-only URI opens
+on reserved/Unicode paths, database-level write refusal, bounded 50-event and
+64 KiB output, coherent concurrent WAL evidence and actual emitted Quickstart
+inspection. The native 22-check journey executes that `inspect_run` argv and
+compares its waiting ordinal to independent full-state evidence. Existing
+commands and response schemas remain unchanged; a local read does not claim a
+cross-database backup snapshot or hostile path-replacement defense.
+The class also corrupts the selected SQLite event tail and requires fixed local
+and authenticated-service refusals. It covers missing and misnumbered rows,
+non-object payloads, summary-count mismatches and sparse legacy state. Damage
+outside the bounded selected tail is not claimed as detected by this check.
+The same installed class also requires fixed local and authenticated-service
+refusal when summary/run-row metadata or selected event payload/index metadata
+disagree, including missing run/summary rows. A valid missing run remains not
+found. This comparison does not authenticate the database or read full state.
+
+`InterruptedWorkspaceTests` also runs in full: the imported installed workspace
+guard must accept the recovery kind, and isolated repository-script probes must
+refuse unrelated/symlink/forbidden targets, preserve live-runner canaries, keep
+private markers, reset only owned outputs and fail rather than print passing
+JSON when release cannot be confirmed. Script probes stop before provider
+startup and do not import source modules into the parent interpreter. This
+qualifies repository tooling and its shared installed guard, not an installed
+recovery CLI command; the real nine-check crash drill remains a separate gate.
+
+`ProductionBaselineWorkspaceTests` runs in full as well. It exercises the
+wheel's baseline marker and lock through the repository runner, including an
+actual competing process during checks and report publication. Old valid marker
+bytes remain accepted; target/marker symlinks cannot reset evidence, and a
+failed release cannot print a successful verdict. This is workspace-boundary
+qualification, not a replacement for the actual 19-check baseline bundle.
+
+`ServiceSoakWorkspaceTests` also runs in full against the wheel's shared
+workspace guard. Repository-script probes cover legacy marker compatibility,
+target/marker symlink refusal, an independent busy contender, lifetime
+ownership and unconfirmed-release refusal. The actual service-soak cutover
+drill remains a separate real-process check.
+
+Installed retention checks also require explicit parent-connection URI handling,
+read-only run-database attachment under reserved/Unicode paths, source/protected
+state preservation, and cancelled/interrupted ledger disposal. These real
+copy-on-write cases must run in the installed interpreter, not merely appear
+in command help; SQLite build defaults must not hide a missing URI flag.
+The mandatory HTTP assertion journey also runs all ten real loopback cases
+through that installed CLI. It checks ordinary matches/failures, exact numeric
+equality, precision/underflow refusals, successor suppression and identical
+persisted SQLite results, plus three source-precision refusals without output
+replacement or network access. Earlier two/eight-case results no longer qualify it;
+see [HTTP JSON assertions](http-json-assertions.md).
 The installed command set also includes the protected `service-resume`,
 `service-cancel`, redacted `service-show`, bounded `service-runs`, bounded
 `service-run-page`, bounded
@@ -42,10 +268,105 @@ The installed command set also includes the protected `service-resume`,
 `service-workflow-deprecate`, protected
 `service-trigger`, protected
 `service-schedule-enable`, `service-schedule-disable`,
-`service-recurring-schedule-add`, `service-recurring-schedule-update`,
+`service-recurring-schedule-get`, `service-recurring-schedule-add`, `service-recurring-schedule-update`,
+`service-recurring-schedule-update-receipt`,
 `service-recurring-schedule-delete`, and
 owner-only `service-support-bundle` operator
 clients.
+
+Each help check remains a separate invocation of the installed console script.
+Help, version and argument-parser refusals defer execution/service imports;
+passing those probes is not evidence that the runtime works. Qualification
+retains explicit production-module imports and real installed command checks,
+without cached help, omitted checks or expanded deadlines.
+
+Installed workspace checks replace the root during service setup and the
+Quickstart handoff, verify no replacement is deleted or reported as success,
+and test Ctrl+C with both confirmed and unconfirmed cleanup.
+The guided terminal handoff checks real POSIX argument parsing with spaces,
+Unicode and shell punctuation, executes the redacted inspection and both
+guarded decision choices, and checks refusal before provisioning if a path
+cannot be shown safely. Text preview retains the JSON preflight exit status
+and creates no workspace or decision commands.
+The installed Service Doctor checklist keeps fixed guidance and JSON exit
+parity, and the listener probe is checked against an active service listener,
+a restart with a connection in `TIME_WAIT`, and a failed listen that must
+close its socket.
+The installed configured-instance go-live check starts two disposable
+workspaces with the same port and token. It rejects the wrong state directory,
+accepts the configured one, and refuses legacy or stale acknowledgements.
+Installed checks also refuse contradictory readiness reports on both paths,
+reject duplicate reply fields, and exercise a real service draining during the
+aggregate check without reporting ready.
+The live audit scan fixture uses a temporary WAL database so an independent
+writer really commits between pages. It verifies the commit and the second
+page read: a writer timeout returning the same public refusal is not a pass.
+The installed tests also create a real backup and restore with a published
+workflow and waiting run. They verify its checksum, saved receipt and waiting
+sequence after restart and restore, then complete the same run on the restored
+copy without changing the original state. This is not a substitute for the
+[Linux Docker gate](docker-self-host.md), which separately verifies the
+actual container mounts.
+Installed local backup-readiness checks also cover optional terminal guidance
+against real held/released leases and legacy state, preserving default JSON,
+exit statuses, source bytes and value-free failure/interruption output.
+New Quickstart workspaces additionally prove pre-service backup readiness and
+guarded restore of their unchanged waiting gate, no lease or dispatch, failed
+initialization cleanup and refusal to publish into a replaced workspace.
+The SQLite connection-mode regression forces the affected-build policy in
+the installed package, checks ordered admission and true read-only access,
+then exercises metrics and go-live reads concurrently with real run writes.
+This does not qualify every system SQLite build or filesystem.
+The installed WAL read probe distinguishes a platform cold-read failure from
+a coherent live snapshot. It checks snapshot stability through a real
+separate writer commit and verifies the new value and database integrity.
+Alias, run-review, and audit evidence snapshot fixtures use the same
+cross-process writer boundary, with SQLite-created sidecars.
+Installed approval checks also exercise the guarded offline SQLite command
+against a concurrent local decision, an active service, and lease loss after
+an admitted effect. The command must not enter a successor connector after
+observing lease loss.
+The installed service approval cases cover delayed bodies, run-writer lock
+waits, same-process recovery, graceful drain, and takeover during a connector
+attempt without executing its successor.
+The installed cancellation cases verify a delayed request after takeover,
+an approval racing immediate cancellation or deadline expiry, and restoration
+of older terminal states with corroborated execution tickets.
+Installed scheduler cases contend real SQLite run and audit writers during
+takeover, check the original sweep generation after reacquisition, and verify
+that releasing abandoned waiting tickets respects the recovery batch limit.
+They also delay lease renewal, acquisition, claim recovery, and due-work
+claiming behind a real scheduler writer. Expired or obsolete claims must not
+advance the schedule, and takeover must expose abandoned claims even if their
+individual expiry is later than the old lease.
+
+The installed trigger/recovery drill also checks receipt-only recovery after
+alias removal and version deprecation, including absent, pending, conflicting
+and invalid receipts, without sending a second trigger.
+It also simulates receipt storage failing after an actual loopback connector
+effect, checks refusal of malformed HTTP receipts, and verifies that recovery
+guidance does not perform another request.
+The same gate verifies run lookup without a saved receipt, first-write
+atomicity, alias retirement, backup/restore and retention of the binding.
+It also checks that schedule edits do not retarget a claimed occurrence and
+that `service-recurring-dispatch-find-run` locates saved runs after a failed or
+interrupted dispatch without replaying them.
+Schedule key admission checks cover write-time refusal, the legacy repair
+path, and remote create, update, patch and enable boundaries.
+The installed prefix-only repair drill checks concurrent repairs, unchanged
+input/progress and refusal to retarget an already-claimed occurrence.
+The installed schedule revision drill checks redacted edit-state reads,
+stale configuration guards at unchanged dispatch progress, concurrent edits,
+atomic rollback and revision persistence across backup/restore.
+The installed scheduler write drill checks HTTP requests blocked across
+takeover or while waiting for the SQLite writer, with expired lease,
+same-process recovery and graceful shutdown cases.
+The installed schedule update receipt drill injects a post-commit audit
+failure, verifies the outcome without replay, and checks rollback, bounded
+retention and backup/restore.
+It also exercises the same lookup for ordinary patches, prefix repair, and
+enable/disable, checking shared operation-ID conflicts, no-ops and lease-loss
+refusal without a receipt.
 
 The qualification also copies the public approval-flow `SKILL.md` fixture into
 `isolated/` and invokes the installed `compile --output … --review` command.
@@ -72,15 +393,17 @@ despite nested metadata with colliding names. It verifies original step source
 lines, gates and resulting DSL validation as well; module imports or source
 markers alone do not qualify frontmatter compatibility.
 
-The installed compile-recovery drill additionally requires ten actual CLI/API
-cases: four finite diagnostic refusals, two exact legacy refusals, invalid
-opt-in rejection, corrected API success, and refused/corrected CLI compilation.
+The installed compile-recovery drill requires 30 actual CLI/API cases:
+12 bounded diagnostic refusals, two exact legacy refusals, invalid opt-in
+rejection, four API success/correction cases and 11 CLI checks.
 It checks no-store, source-free bounded evidence and absence of API filesystem
 effects. Incomplete evidence fails the package gate. The artifact CI separately
 runs `scripts/skill_compile_recovery_smoke.py --executable … --browser-module-tests`
-to render all four actual installed reports through the served editor and
-pinned vendor modules. No source-backend substitution or silent skip qualifies
-that installed path; Node remains development tooling only.
+to render the existing recovery reports through the served editor and pinned
+vendor modules. Numeric 0.6.0 evidence is currently backend-only: those module
+checks do not claim the unfinished browser message is integrated. No
+source-backend substitution or silent skip qualifies that installed path;
+Node remains development tooling only.
 
 The same mandatory installed `--browser-module-tests` flag also executes
 `tests/test_draft_load_ownership.cjs` against those actual served app/vendor
@@ -89,6 +412,14 @@ suppression, immediate cross-source invalidation, uncommitted-form and layout
 edit fencing, current JSON recovery and the no-fetch-cancellation fallback.
 An older installed module that lacks the ownership behavior must fail this gate
 even when the source module passes; source markers are not qualification.
+
+Those ownership and HTTP-inspector suites also require duplicate-key refusal
+for raw file imports, example/compile payloads and headers/body edits, with
+unchanged draft/field state, stale failure suppression and blocked downloads
+until explicit correction. Per-object scopes, escaped-name equivalence, Unicode,
+deep containers, literal string content and original precision checks must hold
+against the actual served app module. No test filter or source substitution
+qualifies this path; ordinary Python-only installation gains no Node dependency.
 
 The mandatory installed `scripts/preflight_input_boundary_smoke.py` journey
 compiles and publishes through the selected CLI, accepts exact-limit ASCII and
@@ -116,11 +447,60 @@ outside the checkout with source imports disabled. Incomplete refusal evidence
 fails the package gate.
 
 The installed draft-input drill requires all eight schema-reason codes and
-paths alongside its original five input/module cases. In the release-artifact
+paths, its original input/module and array-source cases, plus seven detailed
+mapping checks and two HTTP request checks (26 total). The latter exercise a
+missing and a configured request through the installed 0.3.0 draft endpoint;
+the served-module drill presents both results in the editor. Mapping evidence covers invalid query values, body
+parents, mapped URL/body size, corrected success, unknown-key redaction and
+unsupported-version refusal. In the release-artifact
 CI job, `--browser-module-tests` additionally requires Node regressions against
-the installed helper's served `input-review.js` and its real reports. A source
+the installed helper's served `input-review.js`, checkbox HTML and real basic/
+detailed reports. Version matching, option-change invalidation, no automatic
+downgrade, exact raw-number submission and value-free correction text must pass. A source
 module marker alone cannot qualify the error explanations. Node is development
 qualification tooling; ordinary Python-only installation remains unchanged.
+
+The installed HTTP boundary suite also requires the opt-in 0.3.0
+[request preflight](workflow-preflight.md#http-request-check) cases. They
+exercise the local CLI and authenticated loopback service, confirm fixed
+read-only and value-free responses, and reject a downgrade to the mapping-only
+report. Legacy readiness results must remain unchanged.
+Its transport cases require the installed executor to refuse malformed
+decoded hosts and unsendable headers before credential lookup, retain a
+value-free durable failure, and still send Latin-1 values and credential
+overrides correctly to loopback.
+
+The installed trigger/recovery suite also requires the 0.3.0 opt-in guard to
+refuse an unconfigured version without a run, audit append or idempotency claim;
+a configured version must start once with the checked input, pause at approval
+and remain recoverable by the existing receipt lookup.
+The installed guard also refuses a valid compactly published workflow whose
+static JSON body expands past the outbound 1 MiB limit, without creating a
+run or claiming its trigger key. The installed preflight cases distinguish
+exact-limit UTF-8, query-only mappings, and body mappings that replace values.
+The same suites verify exact-origin policy checks independent of URL length and
+prove that the running service's allowlist cannot be overridden by a caller.
+The installed guard must block a prohibited version without a trigger claim
+and still allow a permitted version to reach the original approval gate.
+An installed connector must also send a long path and an exact-limit mapped
+URL to an allowed loopback origin, refuse one extra byte, and continue to
+reject disallowed schemes, hosts, and ports before credential lookup.
+The installed candidate preflight checks unpublished DSL under the active
+service policy, rejects unbound or downgraded reports, and requires an intact
+verified authoring set before any network request. The reviewed checksum must
+match a later explicit publication of the same candidate.
+The installed publication guard must reject changed raw and verified-set
+candidates before networking, reject a server-side mismatch before artifact
+creation, and preserve the one-winner rule for concurrent publications to
+the same immutable version.
+
+The package result also includes `ui_cursor_boundary_status`. This gate runs
+the named UI-proxy cursor tests with the installed interpreter in isolated
+mode, rejecting an accidental import from `src/`. It checks a real
+service-generated long run cursor, unchanged forwarding through the fixed
+read-only proxy, the 512-character run bound, unchanged 128-character audit
+bound, and refusal of extra parameters or invalid characters. These are
+disposable loopback requests; no production service or credential is used.
 
 The qualification also starts the installed `ui` with
 the source checkout unavailable, fetches `/web/index.html`, and checks that the
@@ -172,15 +552,24 @@ Before installation, the qualification opens the wheel itself. It requires
 the byte-for-byte official Apache-2.0 license under the single `dist-info`
 directory, pinned by SHA-256, verifies the name, version, license expression,
 and Python compatibility metadata, and allows only the `skill2workflow`
-package, its `dist-info` content, and the exact packaged UI/example data area.
+package, its `dist-info` content, and the exact packaged data area. Current
+wheels must include the public service configuration schema byte-for-byte from
+the checkout. It is a local deployment resource, not a UI route.
+The bundled source `SKILL.md` files are CLI resources for
+[`example-skill`](examples.md#copy-a-source-skill-from-an-installation); they
+are not added to the installed UI's static file allowlist.
+The current wheel must include the HTTP operation retry Skill and its two
+generated JSON fixtures. Provenance inspection still recognizes the exact
+inventories of earlier wheels; partial sets do not pass.
 It rejects private or state artifacts
 such as Pilot evidence, secret directories, SQLite databases, tokens, keys,
 JSONL state, bytecode, and unexpected top-level trees.
 
 The inspected METADATA also carries canonical Homepage, Documentation,
 Repository, Issues, Changelog, and Security project URLs plus classifiers for
-Python 3.9 through 3.14. The CI matrix proves the supported floor and current
-stable endpoint; the classifiers make the same compatibility intent visible
+Python 3.9 through 3.14. The CI matrix targets the supported floor and current
+stable endpoint; require passing evidence for the exact release revision.
+The classifiers make the compatibility intent visible
 to package-index users, while the extra links expose release history and the
 private vulnerability-reporting policy directly from the package record.
 

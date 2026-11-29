@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
+import sys
 import tempfile
 from pathlib import Path
 from typing import Dict
+
+from ._smoke_workspace import prepare_smoke_workspace, smoke_workspace_session
 
 from .compiler import compile_ir_to_workflow, validate_workflow
 from .control_plane import LocalControlPlane
@@ -23,10 +25,11 @@ DEFAULT_UI_URL = "http://localhost:4173/web/control.html"
 def run_demo_bootstrap(repo_root: Path, work_dir: Path = DEFAULT_WORK_DIR, reset: bool = True) -> Dict[str, object]:
     """Generate local demo artifacts from committed examples."""
     repo_root = Path(repo_root).resolve()
-    work_dir = Path(work_dir).resolve()
-    if reset:
-        _reset_work_dir(repo_root, work_dir)
+    with smoke_workspace_session(repo_root, work_dir, kind='demo', reset=reset) as workspace:
+        return _run_demo_in_workspace(repo_root, workspace)
 
+
+def _run_demo_in_workspace(repo_root: Path, work_dir: Path) -> Dict[str, object]:
     artifacts_dir = work_dir / "artifacts"
     state_dir = work_dir / "state"
     artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -92,18 +95,17 @@ def main(argv=None) -> int:
     parser.add_argument("--no-reset", action="store_true", help="Keep existing demo work directory contents.")
     args = parser.parse_args(argv)
 
-    result = run_demo_bootstrap(args.repo_root, args.work_dir, reset=not args.no_reset)
+    try:
+        result = run_demo_bootstrap(args.repo_root, args.work_dir, reset=not args.no_reset)
+    except (OSError, RuntimeError, ValueError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 
-def _reset_work_dir(repo_root: Path, work_dir: Path) -> None:
-    if work_dir == repo_root or repo_root in work_dir.parents:
-        raise ValueError("demo work_dir must be outside the repository when reset is enabled")
-    if work_dir == Path(work_dir.anchor):
-        raise ValueError("demo work_dir cannot be a filesystem root")
-    if work_dir.exists():
-        shutil.rmtree(work_dir)
+def _reset_work_dir(repo_root: Path, work_dir: Path) -> Path:
+    return prepare_smoke_workspace(repo_root, work_dir, kind='demo', reset=True)
 
 
 def _write_json(path: Path, value: object) -> None:

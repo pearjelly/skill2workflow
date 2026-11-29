@@ -2,20 +2,18 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import stat
 from pathlib import Path
 from typing import Dict, Optional
 
-from .service import ServiceConfig, parse_service_config
+from .service import ServiceConfig, _read_service_config_payload, parse_service_config
 
 
 SYSTEMD_SERVICE_UNIT_RESULT_SCHEMA_VERSION = (
     "skill2workflow-systemd-service-unit-result-0.1.0"
 )
-MAX_SYSTEMD_SERVICE_CONFIG_BYTES = 64 * 1024
 _IDENTITY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}\Z")
 _UNIT_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.service\Z")
 _UNSAFE_UNIT_ARGUMENT_CHARACTERS = {"\x00", "\r", "\n", "\t", " ", '"', "'", "\\", "$", "%"}
@@ -57,6 +55,7 @@ def write_systemd_service_unit(
             else None
         ),
         http_allowed_origins=loaded.http_allowed_origins,
+        recurring_dispatch_enabled=loaded.recurring_dispatch_enabled,
     )
     unit_file = _new_unit_file(output_path)
     user = _identity(service_user, "service user")
@@ -93,51 +92,17 @@ def _private_regular_file(path: Path, label: str) -> Path:
 
 
 def _read_private_service_config(path: Path):
-    """Read one bounded config through the checked no-follow file descriptor."""
-
-    candidate, before = _private_regular_file_details(path, "service config")
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    """Keep the systemd path and permissions policy on the shared reader."""
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        raise ValueError("service config must be an absolute path")
     try:
-        descriptor = os.open(candidate, flags)
-    except OSError as error:
+        # Resolve the parent first. Do not resolve the final component after
+        # the shared reader has checked it and closed its descriptor.
+        candidate = candidate.parent.resolve(strict=True) / candidate.name
+    except (OSError, RuntimeError) as error:
         raise ValueError("service config is unavailable") from error
-    try:
-        try:
-            opened = os.fstat(descriptor)
-            if not _same_entry(before, opened) or not stat.S_ISREG(opened.st_mode):
-                raise ValueError("service config changed while being read")
-            if stat.S_IMODE(opened.st_mode) & 0o077:
-                raise ValueError("service config must not be accessible by group or others")
-            if opened.st_size > MAX_SYSTEMD_SERVICE_CONFIG_BYTES:
-                raise ValueError("service config exceeds the size limit")
-            chunks = []
-            remaining = MAX_SYSTEMD_SERVICE_CONFIG_BYTES + 1
-            while remaining:
-                chunk = os.read(descriptor, min(4096, remaining))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                remaining -= len(chunk)
-            raw = b"".join(chunks)
-            if len(raw) > MAX_SYSTEMD_SERVICE_CONFIG_BYTES:
-                raise ValueError("service config exceeds the size limit")
-            after = candidate.lstat()
-            if not _same_entry(before, after):
-                raise ValueError("service config changed while being read")
-        except OSError as error:
-            raise ValueError("service config is unavailable") from error
-    finally:
-        os.close(descriptor)
-    try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ValueError("service config is unavailable") from error
-    try:
-        return candidate.resolve(strict=True), payload
-    except OSError as error:
-        raise ValueError("service config is unavailable") from error
+    return candidate, _read_service_config_payload(candidate, owner_only=True)
 
 
 def _private_regular_file_details(path: Path, label: str):
@@ -153,10 +118,6 @@ def _private_regular_file_details(path: Path, label: str):
     if stat.S_IMODE(details.st_mode) & 0o077:
         raise ValueError(f"{label} must not be accessible by group or others")
     return candidate, details
-
-
-def _same_entry(first, second) -> bool:
-    return first.st_dev == second.st_dev and first.st_ino == second.st_ino
 
 
 def _new_unit_file(path: Path) -> Path:

@@ -50,6 +50,28 @@ def post(payload, path=PATH, headers=None, raw=None):
 
 
 class DraftInputPreflightTests(TestCase):
+    def test_array_mapping_indices_match_preflight_without_exposing_input(self):
+        cases = [('²', True, False), ('9' * 5000, True, False),
+                 ('0' * 5000, True, True), ('²', False, True)]
+        for token, required, ready in cases:
+            draft = workflow()
+            draft.pop('input_schema', None)
+            call = next(node for node in draft['nodes'] if node.get('connector', {}).get('id') == 'http')
+            call['connector']['request']['input_mapping'] = [
+                {'from': '/input/items/' + token, 'to': '/body/id', 'required': required}]
+            supplied = {'items': ['private-value-canary'], 'record_id': 'synthetic-id'}
+            before = copy.deepcopy((draft, supplied))
+            with self.subTest(token=token[:4], required=required), \
+                    patch('skill2workflow.connectors._open_http_request') as transport:
+                status, headers, raw = post({'workflow': draft, 'input': supplied})
+                self.assertEqual(status, 200)
+                self.assertEqual(headers['Cache-Control'], 'no-store')
+                self.assertEqual(json.loads(raw), build_workflow_preflight(draft, supplied, input_present=True))
+                self.assertEqual(json.loads(raw)['ready'], ready)
+                self.assertNotIn(b'private-value-canary', raw)
+                transport.assert_not_called()
+            self.assertEqual((draft, supplied), before)
+
     def test_editor_input_review_wiring_is_ephemeral_and_requires_source(self):
         page = (ROOT / 'web/index.html').read_text(encoding='utf-8')
         app = (ROOT / 'web/app.js').read_text(encoding='utf-8')
@@ -69,8 +91,11 @@ class DraftInputPreflightTests(TestCase):
 
     def test_installed_gate_requires_all_case_and_module_evidence(self):
         from scripts import package_smoke
-        complete = {'ok': True, 'installed': True, 'cases_verified': 13, 'module_served': True, 'diagnostics_verified': 8}
-        for value in (complete, {}, dict(complete, cases_verified=5), dict(complete, module_served=False), dict(complete, diagnostics_verified=0)):
+        complete = {'ok': True, 'installed': True, 'cases_verified': 26, 'module_served': True,
+                    'diagnostics_verified': 8, 'http_mapping_cases_verified': 7, 'http_request_cases_verified': 2}
+        for value in (complete, {}, dict(complete, cases_verified=17), dict(complete, module_served=False),
+                      dict(complete, diagnostics_verified=0), dict(complete, http_mapping_cases_verified=0),
+                      dict(complete, http_request_cases_verified=0)):
             with patch('scripts.package_smoke._run', return_value=json.dumps(value)):
                 if value == complete:
                     self.assertTrue(package_smoke._qualify_installed_draft_input_ui(Path('/repo'), Path('/bin/cli'), Path('/isolated')))

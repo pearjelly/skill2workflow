@@ -19,6 +19,7 @@ import zipfile
 from pathlib import Path, PureWindowsPath
 from typing import Dict, Optional, Tuple
 
+from ._json_values import unique_json_object
 from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from .compiler import validate_workflow_structured
 from .secret_hygiene import scan_json_value
@@ -198,7 +199,9 @@ def verify_workflow_bundle(bundle: Path) -> Dict[str, object]:
     return _finalize_verification_report(report, workflow)
 
 
-def load_verified_workflow_bundle(bundle: Path) -> Dict[str, object]:
+def load_verified_workflow_bundle(
+    bundle: Path, *, expected_bundle_sha256: Optional[str] = None,
+) -> Dict[str, object]:
     """Load a bundle's Workflow DSL only after the full verification boundary.
 
     This is the explicit local-import primitive used by ``bundle-publish``.
@@ -207,20 +210,27 @@ def load_verified_workflow_bundle(bundle: Path) -> Dict[str, object]:
     turn archive contents into an error response.
     """
 
-    workflow, _ = load_verified_workflow_bundle_with_report(bundle)
+    workflow, _ = load_verified_workflow_bundle_with_report(
+        bundle, expected_bundle_sha256=expected_bundle_sha256,
+    )
     return workflow
 
 
 def load_verified_workflow_bundle_with_report(
-    bundle: Path,
+    bundle: Path, *, expected_bundle_sha256: Optional[str] = None,
 ) -> Tuple[Dict[str, object], Dict[str, object]]:
     """Load a verified workflow and its value-free report from one read.
 
     The workflow and report are produced from the same bounded archive bytes,
-    so callers can retain the archive SHA-256 without introducing a second
-    path read or a time-of-check/time-of-use gap.
+    so an optional expected digest identifies exactly the bytes consumed,
+    without reopening the path. It is not a signature or execution approval.
     """
 
+    if expected_bundle_sha256 is not None and (
+        not isinstance(expected_bundle_sha256, str) or len(expected_bundle_sha256) != 64
+        or any(c not in "0123456789abcdef" for c in expected_bundle_sha256)
+    ):
+        raise ValueError("expected bundle SHA-256 must be 64 lowercase hexadecimal characters")
     report = _new_verification_report()
     try:
         raw = _read_bundle_bytes(Path(bundle))
@@ -244,6 +254,8 @@ def load_verified_workflow_bundle_with_report(
         raise ValueError("workflow bundle verification failed") from error
     if workflow is None:
         raise ValueError("workflow bundle verification failed")
+    if expected_bundle_sha256 is not None and report["bundle_sha256"] != expected_bundle_sha256:
+        raise ValueError("workflow bundle does not match the reviewed archive SHA-256")
     return workflow, _finalize_verification_report(report, workflow)
 
 
@@ -255,12 +267,8 @@ def diff_workflow_bundles(from_bundle: Path, to_bundle: Path) -> Dict[str, objec
     workflow.
     """
 
-    from_report = verify_workflow_bundle(from_bundle)
-    to_report = verify_workflow_bundle(to_bundle)
-    if not from_report.get("valid") or not to_report.get("valid"):
-        raise ValueError("workflow bundle verification failed")
-    from_workflow = load_verified_workflow_bundle(from_bundle)
-    to_workflow = load_verified_workflow_bundle(to_bundle)
+    from_workflow, from_report = load_verified_workflow_bundle_with_report(from_bundle)
+    to_workflow, to_report = load_verified_workflow_bundle_with_report(to_bundle)
     from_meta = from_report.get("workflow") or {}
     to_meta = to_report.get("workflow") or {}
     workflow_id = str(from_meta.get("id") or "")
@@ -460,7 +468,8 @@ def _read_member_bounded(archive: zipfile.ZipFile, info: zipfile.ZipInfo, limit:
 
 
 def _parse_object(raw: bytes) -> Dict[str, object]:
-    value = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+    value = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant,
+                       object_pairs_hook=unique_json_object)
     if not isinstance(value, dict):
         raise ValueError("bundle JSON member must be an object")
     return value

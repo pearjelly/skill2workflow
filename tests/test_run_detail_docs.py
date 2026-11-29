@@ -39,6 +39,10 @@ class RunDetailDocumentationTests(TestCase):
             "no-store",
         ):
             self.assertIn(phrase, guide)
+        for phrase in ('--storage sqlite --redacted', 'mode=ro', 'without constructing an executor',
+                       'local run review unavailable', 'stable and trusted',
+                       'not an atomic snapshot', 'Without `--redacted`'):
+            self.assertIn(phrase, guide)
 
     def test_public_docs_cross_link_run_detail_and_installed_command(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")

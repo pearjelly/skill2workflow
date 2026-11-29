@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/workspace-readiness-0.2.0.schema.json",
+  "title": "skill2workflow matched workspace and loaded recurring dispatch mode",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "workspace", "challenge", "operational_readiness", "recurring_dispatch"],
+  "properties": {
+    "schema_version": {"const": "skill2workflow-workspace-readiness-0.2.0"},
+    "workspace": {"const": "matched"},
+    "challenge": {"type": "string", "minLength": 32, "maxLength": 32, "pattern": "^[0-9a-f]{32}$"},
+    "operational_readiness": {"$ref": "operational-readiness-0.1.0.json"},
+    "recurring_dispatch": {"enum": ["held", "enabled"]}
+  }
+}

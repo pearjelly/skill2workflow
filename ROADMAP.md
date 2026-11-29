@@ -2,6 +2,10 @@
 
 This roadmap turns the approved `skill2workflow` design into small, verifiable delivery loops. Each loop should leave behind a runnable command, tests, documentation, and an inspectable artifact.
 
+[Current status](#status-at-a-glance) · [Active work](#active-loop) ·
+[Next selection](#rolling-loop-queue) · [Delivery history](#delivery-history) ·
+[Release direction](#release-direction) · [Rules](#roadmap-rules)
+
 ## Product Direction
 
 The near-term target is a self-hosted, single-tenant workflow runtime for one team. The project remains local-first and dependency-light while adding the minimum controls needed for a durable production path.
@@ -17,6 +21,12 @@ Workflow DSL remains the authoritative execution source of truth. LiteGraph and 
 - Active loop: None; Loop 285 is complete with reader-focused documentation entrypoints
 - Next maturity gate: Production Baseline
 - Next decision: review the remaining first-use handoff and real service/recovery evidence before selecting the next first-value or Production Baseline delivery loop
+
+Authoring follow-up: [opt-in HTTP request readiness](docs/workflow-preflight.md#http-request-check)
+extends the editor's missing-request guidance to local and service preflight
+without changing the existing release or trigger contracts. The
+[exact-version trigger guard](docs/remote-trigger.md#also-require-http-request-configuration)
+can require that opt-in report before sending a run request.
 
 ## Production Readiness Path
 
@@ -53,6 +63,371 @@ SQLite is the minimum production persistence baseline for Self-hosted Beta. JSON
 ### Production Baseline
 
 **Status:** Directional; Loops 44-285 complete, further loop numbers unassigned.
+
+The delivered controls and their limits remain in the
+[historical evolution](#production-baseline-evolution). They do not by themselves
+establish sustained real-team operating readiness or advance this gate.
+
+## Active Loop
+
+No delivery loop is currently active. The detailed entries below are retained
+as historical evidence for completed Production Baseline loops; the current
+completion point and next-selection rule are authoritative in “Status At A
+Glance” and “Rolling Loop Queue”.
+
+Completed loop details are in [Delivery History](#detailed-loop-records), not
+active work. Select another loop only after reviewing the evidence and scope.
+
+## Rolling Loop Queue
+
+This rolling queue is ordered. Loop 285 is complete and there is no active delivery loop; review the remaining first-use handoff and real service/recovery evidence before selecting the next first-value or Production Baseline delivery fix. The Loop 285 plan restores a short first-use README, a task-oriented documentation hub and a complete linked reference, with bounded navigation and link/anchor checks instead of repeated capability/history prose. Installed-build variability and sustained real service/recovery evidence remain part of qualification; maturity is unchanged.
+
+Keep this section for selection, not completed delivery records. The existing
+[unnumbered follow-ups](#unnumbered-follow-up-records) and
+[completed-loop matrix](#completed-loop-matrix) are historical evidence below;
+they do not assign new loop numbers or promise a release.
+
+Selection rules:
+
+- Merge or explicitly defer the current loop before starting the next one.
+- Keep work local-first and dependency-light unless an approved capability requires otherwise.
+- Prefer trust, recovery, and operator evidence over broader platform surface area.
+- Do not expand live SaaS behavior beyond the Loop 38 decision without a new readiness review.
+- Keep candidate loops tentative until evidence from the preceding loop is complete.
+
+## Capability Baseline
+
+The project is a runnable local-first harness across all five approved architecture layers:
+
+| Area | Current capability |
+| --- | --- |
+| Ingestion and compilation | Parse structured `SKILL.md` files into Skill IR, compile Workflow DSL, validate against the schema, and report structured errors |
+| Authoring | Render Workflow DSL as LiteGraph JSON, inspect run overlays, and write back allowlisted visual edits without making the graph authoritative |
+| Runtime | Execute and resume durable runs with JSON or SQLite state, bounded active timeout policy, human gates, retry/recovery policy, run context, connector events, and verifiable SQLite audit evidence |
+| Control plane | Transactionally publish/deprecate immutable workflow versions and promote stable SQLite aliases, publish/promote/deprecate/inventory bounded versions through the authenticated service, protect live deprecation with checksum-plus-alias compare-and-swap guards, inspect registry/file artifact consistency, trigger runs from CLI/webhook/schedules with SQLite idempotency, query audit evidence, export read-only operator snapshots, inspect redacted runs, write a redacted support bundle, rotate the local ingress token atomically, preflight retention policy and trigger inputs/mappings through authenticated service diagnostics, inspect bounded local and protected remote backup inventories (including cursor-paged older evidence) and retention plans, inspect bounded redacted local workflow inventory, and consume aggregate operational readiness through the authenticated service |
+| Extensions and safety | Run built-in and explicitly loaded connectors behind manifest, bounded descriptor-bound fixture loading, credential-handle, input-mapping, audit-redaction, and secret-hygiene boundaries |
+
+Important boundaries:
+
+- Published workflow artifacts remain immutable JSON documents in both storage modes.
+- Visual write-back is allowlisted; topology, node ids, transition targets, and connector identity remain DSL-controlled.
+- JSON and JSONL remain the dependency-light defaults for examples, local development, and evaluation; SQLite is the minimum production persistence baseline.
+- Connector package loading is explicit. Automatic discovery, installation, and marketplace behavior are deferred.
+- `0.1.x` compatibility covers the documented Workflow DSL `0.1.0` contract; undocumented internals remain experimental.
+
+## Delivery History
+
+The detailed implementation plans under `docs/superpowers/plans/` are the historical evidence for these loops.
+
+These are delivery records, not the current work queue. Expand the relevant
+record when reviewing evidence; current maturity and selection remain above.
+The original numbered headings and links are retained for existing references.
+The [structure-preservation record](docs/superpowers/plans/2026-11-21-roadmap-current-history-separation.md)
+describes this organization and its compatibility checks.
+
+### Unnumbered Follow-up Records
+
+<details>
+<summary>Open unnumbered follow-up evidence</summary>
+
+Unnumbered first-use follow-up:
+[shared first-run workspace identity](docs/superpowers/plans/2026-11-11-quickstart-workspace-handoff.md)
+prevents Quickstart from adopting a replacement root for publication or
+cleanup and keeps interruption failures explicit.
+
+[Guided Quickstart terminal handoff](docs/superpowers/plans/2026-11-12-quickstart-terminal-handoff.md)
+lets a first-time operator copy exact inspection, guarded decision, and service
+commands without reconstructing argument arrays. Default JSON stays stable.
+
+[Checked Quickstart preview corrections](docs/superpowers/plans/2026-11-21-quickstart-preview-guidance.md)
+name declared input fields from the same Skill compilation before workspace
+creation, without exporting input values or changing the default JSON report.
+
+[Static Quickstart execution review](docs/superpowers/plans/2026-11-21-quickstart-execution-review.md)
+pairs input readiness with the existing node-behavior notes before creating a
+workspace, so recorded prose is not mistaken for an automated action or check.
+
+[Actionable, restart-accurate Service Doctor](docs/superpowers/plans/2026-11-12-service-doctor-terminal.md)
+checks startup with the runtime listener setup and explains failures without
+printing private configuration or changing the machine report.
+
+[Consistent operational readiness](docs/remote-operational-readiness.md#fixed-contract)
+refuses a passing summary that contradicts its checks and reports a shutdown
+observed during the aggregate scan without changing the readiness schema.
+
+[Bounded audit coverage summary](docs/remote-audit-consistency.md#check-coverage-without-exporting-run-identities)
+distinguishes a valid audit chain from complete run-to-audit evidence, without
+exporting run IDs or interpreting a partial window as clean.
+[Paged run-to-audit inspection](docs/remote-audit-consistency.md#walk-beyond-the-recent-window)
+extends diagnosis to older retained runs without requiring a known ID or
+losing records at the page byte limit.
+[Resumable audit scans](docs/remote-audit-consistency.md#scan-a-bounded-range-automatically)
+automate cursor traversal with a request budget and preserve validated progress
+on interruption or an unavailable page.
+[Offline audit scans](docs/run-audit-consistency.md#scan-a-stopped-restored-copy)
+check run-to-audit coverage on the restored copy before service startup,
+without initialization, credentials, or a scheduler lease.
+[Guarded restores](docs/backup-restore.md#require-a-clean-run-audit-before-publishing)
+can require complete run-to-audit coverage before publishing a restored copy,
+without changing the default forensic restore path.
+The [Docker recovery gate](docs/docker-self-host.md#persistence-updates-and-recovery)
+checks both admission and refusal on isolated mounted copies before starting
+the restored service.
+
+[Restored-service recurring-dispatch hold](docs/superpowers/plans/2026-11-21-restored-recurring-dispatch-hold.md)
+keeps due schedules untouched while reviewing an isolated copy, without
+turning off recovery, deadlines, or manual actions. Omission preserves normal
+dispatch; resuming is an explicit configuration change and restart. Final
+qualification is recorded in the plan, without changing project maturity.
+[Loaded dispatch-hold confirmation](docs/superpowers/plans/2026-11-21-confirm-running-dispatch-hold.md)
+adds an opt-in same-instance gate so editing a pause configuration without
+restarting cannot be mistaken for a held running process. Older services
+cannot silently downgrade the required check.
+
+[Container recovery dispatch review](docs/superpowers/plans/2026-11-21-docker-restored-dispatch-hold.md)
+qualifies held inspection and explicit enabled restart against an isolated
+restored container, preserving original state and the normal configuration.
+
+[Offline backup terminal guidance](docs/superpowers/plans/2026-11-21-backup-readiness-terminal.md)
+turns the local preflight into actionable operator text without changing JSON,
+exit statuses, lease state or backup creation.
+
+[Pre-service Quickstart backup](docs/superpowers/plans/2026-11-21-quickstart-pre-service-backup.md)
+prepares the new waiting workspace for verified backup before service startup,
+without a lease, dispatch or decision and without repairing old state.
+
+[Mixed-mode SQLite mitigation](docs/superpowers/plans/2026-11-12-sqlite-mode-isolation.md)
+keeps the reproduced Apple SQLite build from overlapping live read-only and
+writable connections to the same database in one process.
+
+[WAL read-only diagnosis and qualification](docs/superpowers/plans/2026-11-12-sqlite-wal-read-probe.md)
+separates cold sidecar-dependent access from live cross-process snapshot
+evidence and keeps the read-only storage boundary intact.
+
+[Lease-owned local approval](docs/superpowers/plans/2026-11-11-local-approval-lease.md)
+prevents concurrent guarded commands from both executing one reviewed gate
+and refuses the local path when the service owns the scheduler lease.
+
+[Lease-fenced service approval](docs/superpowers/plans/2026-11-11-service-approval-lease.md)
+rechecks the original recovery generation after acquiring the run writer and
+before connector attempts, so delayed requests cannot use a replacement lease.
+
+[Cancellation and terminal wait ownership](docs/superpowers/plans/2026-11-12-cancellation-lease.md)
+fence delayed cancellation across takeover and prevent an unsaved approval
+from rewriting a waiting run that was cancelled or expired first.
+
+[Lease-owned background run maintenance](docs/superpowers/plans/2026-11-12-scheduler-run-write-lease.md)
+protects expiry, interrupted-run recovery, and their audit repair from delayed
+writers after takeover. Ticket release shares the recovery batch limit.
+
+[Transaction-time scheduler admission](docs/superpowers/plans/2026-11-12-scheduler-transaction-clock.md)
+prevents late renewal and obsolete claims, and surfaces abandoned occurrences
+even when their claim expiry outlives the former scheduler lease.
+
+[local approval review](docs/superpowers/plans/2026-11-11-local-approval-review.md)
+prints fresh, guarded commands for a later gate without making a decision.
+The two-stage example verifies both choices against a local receiver. This
+does not change Workflow DSL, the service decision path, or project maturity.
+
+The corresponding [live-service approval review](docs/superpowers/plans/2026-11-11-service-approval-review.md)
+uses the existing authenticated run-detail request to generate fresh,
+gate-bound decision commands. It does not submit a decision or add a route.
+
+[Read-only approval outcome recovery](docs/human-approval.md#check-an-uncertain-decision-without-replaying-it)
+finds the exact recorded SQLite decision after a lost service reply or an
+interrupted local Quickstart command, even after the gate leaves the recent
+event window. It does not replay a decision or establish a connector outcome.
+Interrupting a guarded remote client gives the same recovery instruction;
+the service can still complete an already admitted decision.
+
+[Opt-in checked service triggers](docs/superpowers/plans/2026-11-11-guarded-service-trigger.md)
+check the exact published version and submit the same input snapshot only
+after detailed preflight passes. The default trigger and maturity are unchanged.
+
+[Receipt-only trigger recovery](docs/superpowers/plans/2026-11-11-trigger-receipt-recovery.md)
+looks up the original saved receipt without a second trigger, even after alias
+removal or version deprecation. It does not treat missing evidence as proof that
+no run or external effect occurred.
+
+[Unconfirmed-trigger recovery guidance](docs/superpowers/plans/2026-11-11-trigger-outcome-recovery.md)
+removes the unsafe fresh-key recommendation and distinguishes a missing or
+malformed receipt from a pre-submission refusal. It never retries an operation.
+The same recovery applies to a terminal interruption after submission; an
+interrupted readiness check does not send the trigger.
+
+[Exact trigger-to-run recovery](docs/superpowers/plans/2026-11-11-trigger-run-review.md)
+persists the binding with the initial SQLite run, so a read-only lookup can
+find an existing run even if the separate receipt write was interrupted.
+
+[Claim-time recurring dispatch recovery](docs/superpowers/plans/2026-11-11-recurring-dispatch-run-recovery.md)
+prevents later definition edits from retargeting claimed occurrences and
+locates saved runs by dispatch ID without replaying them.
+
+[Schedule key admission](docs/superpowers/plans/2026-11-11-schedule-trigger-key-admission.md)
+moves unusable key failures to configuration time without rekeying legacy
+definitions or losing their operator recovery paths.
+
+[Prefix-only schedule repair](docs/superpowers/plans/2026-11-11-schedule-key-prefix-repair.md)
+repairs a legacy invalid prefix without resending private input or overwriting
+a concurrent repair, while preserving dispatch progress.
+
+[Guarded recurring schedule edits](docs/superpowers/plans/2026-11-11-recurring-schedule-revision.md)
+separate configuration changes from dispatch progress so the service can
+reject a stale edit even when the next run time is unchanged.
+
+[Lease-fenced scheduler writes](docs/superpowers/plans/2026-11-11-scheduler-write-lease.md)
+prevent a request admitted by the old service from changing a schedule or
+recording a dispatch review after lease takeover.
+
+[Recoverable schedule update outcomes](docs/superpowers/plans/2026-11-11-schedule-update-receipt.md)
+give a guarded full update a bounded, read-only receipt that commits with
+the definition and can be inspected after a failed confirmation.
+
+[Shared schedule edit receipts](docs/superpowers/plans/2026-11-11-schedule-edit-receipts.md)
+extend the same recovery to safe patches, prefix repairs and state actions
+without asking operators to send trigger input.
+
+Unnumbered credential-read hardening:
+[stable token and credential reads](docs/superpowers/plans/2026-11-11-stable-secret-file-reads.md)
+refuse observed replacement or mutation during reads while retaining normal
+rotation, size limits and redacted errors. The local threaded service and
+security drill qualify the change without advancing project maturity.
+
+The follow-on [serialized local token rotation](docs/superpowers/plans/2026-11-11-serialize-token-rotation.md)
+prevents overlapping CLI rotations from both committing and distinguishes
+post-publication sync failures from an unchanged token.
+
+Unnumbered first-use follow-up evidence: the editor now offers an explicit
+[detailed HTTP mapping check](docs/superpowers/plans/2026-10-29-editor-http-mapping-checks.md)
+using the existing 0.2.0 preflight, while retaining the basic default and
+side-effect-free boundary. Installed helper/module, correction-path and full
+regression evidence qualify this refinement, not a new maturity gate or release.
+
+Unnumbered request-admission hardening:
+[fresh HTTP JSON admission](docs/superpowers/plans/2026-10-29-http-json-admission.md)
+now rejects duplicate fields before service operations, local helper work or
+proxy forwarding, including contradictory human-gate decisions. Existing
+malformed-request responses, valid types, DSL and historical state stay intact.
+Actual service/helper, installed-wheel, Python 3.9 and 2,071-test full discovery
+evidence qualify this fix without advancing maturity or dispatching remote CI.
+
+Unnumbered approval lifecycle hardening:
+[invocation-owned approvals](docs/superpowers/plans/2026-10-29-approval-concurrency.md)
+fix later-gate audit-repair stalls, stale SQLite waiting-snapshot replay and
+cross-request execution cleanup. Deterministic takeover, JSON/SQLite multi-gate
+repair, actual Python 3.9, installed-wheel and 2,076-test full discovery evidence
+preserve existing DSL/state layout and qualify the fix without an exactly-once,
+distributed ownership, release or maturity claim.
+
+Unnumbered recovery-tool safety:
+[owned crash-drill workspaces](docs/superpowers/plans/2026-10-29-interrupted-workspace-safety.md)
+refuse unrelated targets and concurrent runners before token/config writes,
+using the existing private marker and lifetime lease. Real primary/Python 3.9
+crash drills preserve the nine-check protocol; installed guard/script probes
+and 2,081-test full discovery qualify the tooling fix, not generic historical
+audit reconstruction or a maturity advance.
+
+Unnumbered approval handoff hardening:
+[control snapshot binding](docs/superpowers/plans/2026-10-29-approval-snapshot-handoff.md)
+prevents an older in-flight request from approving a later gate during executor
+handoff. Actual authenticated races, installed qualification, Python 3.9 and
+final 2,087-test evidence are recorded alongside an earlier unexplained package
+nonzero. Future completed test failures retain bounded private child logs;
+the later pass does not explain the earlier failure or advance maturity.
+
+Unnumbered observed-gate approval protection:
+[optional waiting-sequence preconditions](docs/superpowers/plans/2026-10-29-approval-waiting-precondition.md)
+bind a direct service/client/CLI decision to the reviewed durable gate event,
+including repeat visits to the same node, without changing the default body,
+Workflow DSL or state layout. One SQLite read snapshot keeps run details and
+the observed sequence coherent. Authenticated stale-decision/evidence-repair
+tests, actual Python 3.9, installed qualification and final 2,097-test discovery
+qualify the opt-in path. Earlier documentation failures remain recorded.
+That loop qualifies the direct service/client/CLI path; the console adoption
+below is separate. No silent fallback, exactly-once guarantee or maturity
+advance is claimed.
+
+Unnumbered console approval protection:
+[reviewed-gate console decisions](docs/superpowers/plans/2026-10-29-console-approval-precondition.md)
+require coherent loaded evidence and forward its waiting sequence through the
+token-hiding proxy, while preserving legacy direct proxy requests. Source,
+installed, Python 3.9 and final 2,101-test discovery checks pass. After browser
+connectivity is restored, real native-confirmation stale-page refusal, explicit
+fresh review, normal approval/rejection, keyboard and desktop/mobile/intermediate
+checks qualify the same installed assets. Earlier interrupted observations are
+retained; no confirmation override, guard downgrade, release or maturity advance
+is claimed.
+
+Unnumbered local quickstart approval protection:
+[gate-bound generated commands](docs/superpowers/plans/2026-10-29-quickstart-approval-precondition.md)
+bind new approve_run argv to its initial waiting event and add the optional
+local resume-published precondition without changing legacy calls, result keys,
+DSL or state layout. Real two-gate replay, old/new isolated-artifact comparison,
+Python 3.9, exact emitted-command native qualification and final 2,105-test
+discovery qualify the handoff. Local/ownerless concurrency limits remain;
+old saved commands are not rewritten and no release/maturity claim is added.
+
+Unnumbered local redacted run review:
+[read-only numbered inspection](docs/superpowers/plans/2026-10-29-local-redacted-run-review.md)
+adds optional control-run --redacted for existing SQLite state and emits it in
+new Quickstart inspect_run argv. It reuses the fixed 50-event/64 KiB run-detail
+contract without runtime/schema initialization or JSON import, retaining raw
+CLI, DSL and state compatibility. After disk space recovers on November 1,
+unchanged runtime bytes pass a separate 2,112-case full run. An additional
+native package timeout exposes budget pressure: two independent batches spend
+about 24.5 seconds serially. The same five isolated runtime/release/trigger/HTTP
+checks now share one three-worker batch, preserving arguments, assertions,
+drainage and the original deadline. Source/packaging checks, actual Python 3.9
+127-case checks, fresh native 22-check qualification and final 2,116-case full
+discovery pass. The disk-exhausted run, native timeout, bounded observer and one
+stale integration-test failure remain separate evidence; none is relabelled.
+The corrected integration test executes all five current gates with exact
+arguments. This closes the scoped refinement without a release or maturity
+advance; the broader first-use/service-readiness work remains open.
+
+Unnumbered production baseline workspace protection:
+[exclusive evidence-directory ownership](docs/superpowers/plans/2026-11-09-production-baseline-workspace-lease.md)
+keeps the legacy marker and guards reset, checks, cleanup and report publication
+with the same lock. Target/marker symlinks and competing runs cannot erase
+active evidence. The isolated wheel gate includes all four workspace cases.
+The real 19-check local bundle passes, including 2,120 tests, installation,
+reproducible build, backup/restore, recovery, scheduling and service cutovers.
+An independent no-reset probe is refused during the run and can acquire the
+lease afterward without changing the report. All budgets and the report schema
+remain unchanged. This does not advance maturity or replace real-team evidence.
+
+Unnumbered service-soak workspace protection:
+[service-soak workspace lease](docs/superpowers/plans/2026-11-11-service-soak-workspace-lease.md)
+extends the same cooperating-process ownership through cutovers, shutdown and
+evidence publication, preserving the legacy marker and report schema. Real
+three-cycle/18-trigger cutover evidence, six workspace regressions, isolated
+wheel admission and final 2,126-test discovery pass. Existing timeout and
+runtime behavior remain unchanged; this does not advance maturity.
+
+Unnumbered approval-evidence tail integrity:
+[bounded SQLite event-tail checks](docs/superpowers/plans/2026-11-11-run-detail-tail-integrity.md)
+refuse local and authenticated redacted review when the selected tail cannot
+support its displayed one-based ordinals. Missing/misnumbered rows, invalid
+payloads and count mismatches are covered by the installed review test class;
+the check is not a full-history audit. The final 2,128-test discovery passes
+without changing valid response schemas, raw local state or Workflow DSL.
+This safety refinement does not advance project maturity.
+
+Unnumbered compact approval-projection consistency:
+[same-snapshot redundant-field checks](docs/superpowers/plans/2026-11-11-run-detail-projection-consistency.md)
+refuse contradictory run-summary/run-row identity, status or current node,
+and contradictory selected event payload/index type, node or timestamp. The
+whole installed review test class covers fixed local and authenticated-service
+refusals. Focused 186-case checks and final 2,130-test discovery pass; valid
+schemas, raw state and Workflow DSL remain unchanged. This is not full-state
+verification, database authentication or a maturity promotion.
+
+</details>
+
+### Production Baseline Evolution
+
+<details>
+<summary>Open the evolution of Production Baseline controls</summary>
 
 Loop 91 adds bounded remote Workflow inventory after the remote-deprecation
 evidence. Loop 92 adds policy-bound remote retention readiness after the
@@ -152,12 +527,12 @@ manual scheduler drain drill. Bounded run-audit inspection became Loop 130 after
 These are verified as bounded local controls, not maturity-gate advances;
 Production Baseline remains directional.
 
-## Active Loop
+</details>
 
-No delivery loop is currently active. The detailed entries below are retained
-as historical evidence for completed Production Baseline loops; the current
-completion point and next-selection rule are authoritative in “Status At A
-Glance” and “Rolling Loop Queue”.
+### Detailed Loop Records
+
+<details>
+<summary>Open detailed completed loops 56–285</summary>
 
 ### Loop 56: Linux systemd Supervision
 
@@ -492,6 +867,9 @@ execution, with fixed errors that expose only a JSON path and reason.
 compatibility behavior, and pre-execution boundary. Contract, runtime,
 publication, SQLite idempotency, documentation, and full-suite tests cover
 valid, malformed, missing, mistyped, unknown, and legacy inputs.
+A follow-up verifies exact large integer bounds through local and remote
+preflight, guarded triggers, and Quickstart. An out-of-range request leaves
+its key unclaimed, while accepted replay preserves the exact integer.
 
 **Safety boundary:** This is a bounded local contract, not full JSON Schema,
 field-level secrecy, coercion, redaction, encryption, rate limiting, hosted
@@ -2071,14 +2449,19 @@ fixed probe payload and preserves the existing `ready`/`not_ready`/`unavailable`
 exit codes. No service route, credential, schema, or lifecycle behavior changes.
 
 **Evidence:** Client tests cover ready-after-retry, deadline return, and timing
-validation; CLI tests cover option forwarding and stable exit mapping. The
-installed package smoke includes `service-wait --help`, while existing probe,
-security, service-boundary, and full-suite checks remain green.
+validation; CLI tests cover option forwarding and stable exit mapping. A
+follow-up exercises the shared deadline against a stalled loopback service,
+rejects late readiness, and qualifies the cases against the installed package.
+Docker and systemd startup now reuse the wait with `--config` before checking
+the authenticated workspace. The Linux container drill exercises this path on
+initial start, restart, and restored-state startup.
 
 **Safety boundary:** This is a bounded client-side wait, not a service-side
 readiness override, retry of business requests, or proxy/TLS bypass. Invalid
 origins still fail before network access, and every probe retains the existing
-five-second request timeout and 8 KiB response bound.
+five-second request timeout ceiling and 8 KiB response bound. Positive waits
+also cap the socket timeout by their remaining budget, as documented in
+[`docs/service-probe.md`](docs/service-probe.md).
 
 The focused evidence command is:
 
@@ -3554,6 +3937,9 @@ classification, and result normalization. The real bundle passed all 19
 checks, including the full 928-test suite, package/reproducibility proofs,
 state-safety drills, service boundary checks, and the three-cycle service
 soak.
+A release follow-up uses the bundle once for overlapping unit, compilation
+and wheel verification. Fresh per-attempt workspaces preserve earlier reports;
+the release CI summary shows only the redacted stage evidence.
 
 **Safety boundary:** This is an aggregation and release-review aid only. It
 does not change Workflow DSL, runtime, storage, connector behavior, or
@@ -4000,6 +4386,9 @@ permissions and the operational Doctor remain separate controls.
 rejection, post-stat growth rejection, symlink rejection, path-replacement
 fencing, and successful loading of the existing schema. The contract is
 documented in [`docs/service-config-boundary.md`](docs/service-config-boundary.md).
+A follow-up shares the reader with systemd generation, rejects duplicate JSON
+fields and observed same-inode edits, and verifies that startup, Doctor, and
+configured waiting fail before dependent actions on a rejected document.
 
 **Safety boundary:** This bounds the local startup configuration read only. It
 does not change service HTTP bodies, credential values, Workflow DSL
@@ -4328,6 +4717,9 @@ define the local/remote request and response contracts. Builder, CLI, service,
 client, telemetry, package-smoke, documentation, and full-suite tests cover
 determinism, missing mappings, input-schema errors, authentication, bounds,
 redaction, and the no-side-effect boundary.
+A follow-up adds value-free field and mapping corrections to CLI text,
+including checked paths from a local draft, bundle, or submitted release
+candidate. The JSON contract and admission verdicts are unchanged.
 
 **Safety boundary:** Preflight is an admission hint, not a dry-run or a second
 execution authority. It does not contact providers, inspect credential stores,
@@ -7047,10 +7439,6 @@ request forwarding, server-side Bearer authentication, and no browser token.
 Static UI and isolated-wheel qualification tests lock the shared conflict flag,
 disabled actions, explicit refresh message, and installed script inclusion.
 
-## Rolling Loop Queue
-
-This rolling queue is ordered. Loop 285 is complete and there is no active delivery loop; review the remaining first-use handoff and real service/recovery evidence before selecting the next first-value or Production Baseline delivery fix. The Loop 285 plan restores a short first-use README, a task-oriented documentation hub and a complete linked reference, with bounded navigation and link/anchor checks instead of repeated capability/history prose. Installed-build variability and sustained real service/recovery evidence remain part of qualification; maturity is unchanged.
-
 ### Loop 261: Self-Hosted Feishu Tenant Credentials
 
 **Status:** Complete.
@@ -7763,6 +8151,102 @@ specialist boundary were reviewed. Complete production-baseline release
 preflight passed. Exact CI and final closure qualification are recorded in
 `docs/superpowers/plans/2026-10-23-reader-focused-documentation-entrypoints.md`.
 
+</details>
+
+### Early Delivery Summary
+
+<details>
+<summary>Open the delivery summary for loops 1–79</summary>
+
+| Loop | Status | Delivered |
+| --- | --- | --- |
+| Loop 1: Parser | Complete | Frontmatter, hard gates, checklist normalization, source line mapping |
+| Loop 2: Compiler / Validator | Complete | Ordered workflow generation, node and edge validation, terminal-node checks |
+| Loop 3: Executor | Complete | Local JSON-backed run state, human gate pause/resume, run list and detail |
+| Loop 4: LiteGraph | Complete | Static LiteGraph editor, node inspector, run-state coloring, graph validation |
+| Loop 5: Control Plane | Complete | Immutable publish, workflow lifecycle index, published-version runs, audit JSONL, connector placeholders |
+| Loop 6: Workflow DSL Contract | Complete | JSON Schema, structured validator output, golden workflow fixture coverage |
+| Loop 7: Visual Write-Back | Complete | `write-back` CLI, `Save DSL`, source Workflow DSL embedding, topology-preserving write-back |
+| Loop 8: Runtime Durability | Complete | Storage boundary, SQLite run state, SQLite workflow registry, SQLite audit events, JSON import path |
+| Loop 9: Control Plane Hardening | Complete | `resume-published`, `control-runs`, `control-run`, audit filters, deprecated-version guard |
+| Loop 10: Connector Runtime MVP | Complete | Active connector manifests, manual and HTTP bindings, HTTP execution, connector run events, connector audit events |
+| Loop 11: Authoring Experience | Complete | Example gallery, richer LiteGraph parameter forms, safe action/retry/HTTP request write-back, authoring docs |
+| Loop 12: Open Source Release Readiness | Complete | `CONTRIBUTING.md`, issue templates, release notes, DSL compatibility policy, stability boundaries |
+| Loop 13: Local Control Plane UI | Complete | `control-snapshot`, example snapshot fixture, static control-plane inspector, docs |
+| Loop 14: Release Tagging | Complete | Annotated `v0.1.0` tag, GitHub release, release notes published from verified `main` |
+| Loop 15: Release Automation | Complete | Read-only release preflight script, version/tag/notes guards, CI dry-run, maintainer docs |
+| Loop 16: Workflow Example Pack | Complete | Enterprise example skills, synchronized Workflow DSL and LiteGraph fixtures, example docs and gallery entries |
+| Loop 17: Connector Runtime Hardening | Complete | Deterministic HTTP connector tests, timeout/error normalization, retry/timeout docs, credential boundary docs |
+| Loop 18: Control Plane Operator UX | Complete | Snapshot operator insights, static Operator view, attention/recent/connector/version tables, docs |
+| Loop 19: Demo And Contributor Onboarding | Complete | Resettable local demo helper, generated onboarding artifacts, README/HARNESS entry path, tests |
+| Loop 20: Packaging And Installability | Complete | Package metadata guards, editable install smoke helper, installed console-script verification, contributor docs |
+| Loop 21: Runtime Policy And Recovery | Complete | Connector retry policy execution, retry/recovery events, audit promotion, runtime policy docs |
+| Loop 22: Credential Boundary And Secret Hygiene | Complete | Credential boundary docs, committed-fixture secret hygiene scanner, CI guardrail, contributor guidance |
+| Loop 23: Trigger And Local Run API | Complete | Trigger envelope, local trigger command, run-start audit metadata, trigger docs |
+| Loop 24: Workflow Inputs And Run Context | Complete | Trigger input persistence, durable run context, compact audit boundary, executor context tests |
+| Loop 25: Credential Provider Interface | Complete | Local credential provider, connector handle metadata, credential-file CLI path, leakage tests |
+| Loop 26: Local Webhook Adapter | Complete | Local webhook request contract, stdlib webhook server, trigger-boundary adapter, JSON/SQLite tests, docs |
+| Loop 27: Run Overlay In Visual Editor | Complete | Read-only run overlay contract, LiteGraph node overlays, control snapshot `node_overlays`, static Nodes view, docs |
+| Loop 28: Pilot Playbook And Example | Complete | Local customer-support pilot smoke, webhook-triggered scenario, credential handle proof, snapshot and LiteGraph overlay artifacts, pilot docs |
+| Loop 29: Scheduled Trigger Boundary | Complete | Deterministic local schedule contract, schedule CLI, due-run helper, audit tests, schedule smoke, docs |
+| Loop 30: Trigger Input Mapping | Complete | Body-only HTTP connector input mapping from durable trigger context, validator/schema coverage, CLI/webhook/schedule tests, docs |
+| Loop 31: Connector Extension Contract | Complete | Minimum connector manifest contract, execution handoff boundary, credential/audit rules, registry contract tests, docs |
+| Loop 32: Pilot Scenario Pack | Complete | Multi-scenario local pilot pack for customer support, sales renewal, and risk exception workflows, with mapped connector input evidence and artifacts |
+| Loop 33: Connector Extension Prototype | Complete | Explicit local external connector fixture, narrow runtime registration, published workflow smoke, credential-handle isolation, and compact audit evidence |
+| Loop 34: Connector Packaging Boundary | Complete | Repeatable local connector package layout, explicit-loading smoke contract, compatibility notes, and stability boundaries |
+| Loop 35: First Product Connector Candidate | Complete | Lark/Feishu task connector selected, alternatives compared, package boundary and dry-run smoke plan documented |
+| Loop 36: First Product Connector Package Smoke | Complete | Lark/Feishu task connector dry-run package fixture, explicit-loading smoke, credential-handle evidence, and compact connector metadata |
+| Loop 37: Product Connector Pilot Scenario | Complete | Sales renewal risk workflow using the Lark/Feishu task dry-run connector after a manual gate, with webhook trigger, audit, snapshot, and LiteGraph overlay artifacts |
+| Loop 38: Live Connector Readiness Review | Complete | Decision note approving only scoped live Lark/Feishu `create_task` follow-up, with credential, idempotency, failure, audit, test, and rollback boundaries |
+| Loop 39: Scoped Live Lark Task Connector | Complete | Explicit live `create_task` opt-in, fake-transport coverage, native provider idempotency, redaction and rollback boundaries, and one redacted real-validation evidence note |
+| Loop 40: Controlled Live Connector Pilot | Complete | Paid assisted five-day, five-run Pilot with two private cases, a human rejection, safety exercises, fixed verification, a `continue` decision, and finalized redacted evidence |
+| Loop 41: Self-hosted Runtime Service Boundary | Complete | Versioned service configuration, loopback-only ingress, health/readiness probes, graceful signal shutdown, SQLite restart continuity, operator guide, and real-process smoke evidence |
+| Loop 42: Authenticated Ingress And Production Credentials | Complete | File-backed bearer authentication, execution-time directory credentials, compact ingress audit, request-size guard, external TLS contract, and security smoke evidence |
+| Loop 43: Durable Recurring Scheduling And Safe Dispatch | Complete | Persistent interval schedules, explicit missed-run policy, claim-before-execute dispatch ledger, restart recovery, SQLite lease exclusion, standby takeover, and real-process evidence |
+| Loop 44: Verified Backup And Restore | Complete | Offline three-database locking, referenced workflow artifacts, owner-only manifest, SHA-256 and integrity verification, atomic new-directory restore, credential exclusion, and real-process recovery drill |
+| Loop 45: State Upgrade And Migration | Complete | Owner-only layout marker, read-only legacy/current/future preflight, mandatory pre-upgrade backup, source-preserving atomic copy upgrade, rollback boundary, and real-process cutover drill |
+| Loop 46: Runtime Observability Export | Complete | Authenticated Prometheus aggregate metrics, fixed status/route labels, process-local HTTP counters, strict operational NDJSON, and real-process leakage evidence |
+| Loop 47: Data Retention And Disposal | Complete | Versioned fixed retention policy, aggregate stopped-state plan, protected waiting/claimed state, secure-delete vacuumed copy, atomic publication, and real-process cutover evidence |
+| Loop 48: Durable Cooperative Run Cancellation | Complete | Independent SQLite cancellation ledger, authenticated route and CLI, immediate waiting stop, running/retry safe points, stale-save protection, backup/retention integration, and real-process concurrency evidence |
+| Loop 49: Interrupted Run Recovery | Complete | Lease-owned execution tickets, transactional interruption, stale-writer fencing, graceful-drain protection, backup/retention/metrics integration, and real-process crash evidence |
+| Loop 50: Release Artifact Qualification | Complete | Wheel-only isolated install, scrubbed import environment, installed production-module and command contract checks, Beta metadata, and release-preflight enforcement |
+| Loop 51: Secure Service Bootstrap | Complete | Non-overwriting owner-only workspace, generated ingress secret, absolute versioned configuration, installed CLI contract, and authenticated real-process first-run evidence |
+| Loop 52: Installed Controlled Quickstart | Complete | Bundled standard Skill, validated DSL, immutable SQLite publication, one human gate, one-step resume, and installed-wheel authenticated trigger evidence |
+| Loop 53: Operational Readiness Doctor | Complete | Fixed secret-free startup checks, descriptor-bound token validation, private runtime directories, stable exits, and real CLI failure evidence |
+| Loop 54: Descriptor-bound Connector Credentials | Complete | Private descriptor-bound value reads, bounded UTF-8 input, atomic rotation, fixed errors, and real transport-suppression evidence |
+| Loop 55: Authenticated Live Operator Snapshot | Complete | Zero-write authenticated service snapshot, fixed collection and byte bounds, safe CLI retrieval, private atomic output, and real-process observability evidence |
+| Loop 56: Linux systemd Supervision | Complete | Non-overwriting CLI unit generation, fixed Linux sandboxing, state-only write access, SIGTERM-only shutdown, target-host verification steps, and portable real-CLI evidence |
+| Loop 57: Authenticated Human-Gate Decisions | Complete | Exact authenticated resume body, durable success/failure branch, waiting-only conflict, compact audit evidence, and real threaded-service verification |
+| Loop 58: Protected Remote Operator Action Clients | Complete | Token-file authenticated resume/cancel CLI, fixed origin and response safety, compact errors, and installed-wheel command evidence |
+| Loop 59: Authenticated Redacted Run Detail | Complete | Fixed redacted run-detail schema, authenticated service route, protected `service-show` client, and bounded leakage/read-only evidence |
+| Loop 60: Authenticated Redacted Run Discovery | Complete | Fixed redacted run-list schema, authenticated service route, protected `service-runs` client, and bounded leakage/read-only evidence |
+| Loop 61: Authenticated Redacted Support Bundle | Complete | Fixed redacted support-bundle schema, structured aggregate observability, protected `service-support-bundle` client, 0600 atomic output, and bounded leakage/read-only evidence |
+| Loop 62: Durable SQLite Trigger Idempotency | Complete | Atomic SQLite trigger claims, compact replay, fixed conflicts, unresolved-outcome fencing, and backup/restore replay-safety evidence |
+| Loop 63: Bounded Active Execution Timeout | Complete | Bounded active execution deadline, fixed timeout evidence, human-gate pause semantics, and policy/schema validation |
+| Loop 64: Declarative Fallback Transitions | Complete | Explicit connector fallback transition, failed-attempt preservation, fixed audit evidence, compiler validation, and LiteGraph projection |
+| Loop 65: SQLite Audit Integrity | Complete | SHA-256 audit links, compact verification result, legacy-column upgrade, backup rejection, and retained-copy rechain |
+| Loop 66: Bounded Trigger Inputs | Complete | Shared canonical input limit and fixed oversize failure contract across CLI, schedules, recurring schedules, and webhooks |
+| Loop 67: Declarative Trigger Input Contracts | Complete | Optional bounded `input_schema`, publication/runtime validation, fixed path-only errors, and legacy open-object compatibility |
+| Loop 68: Bounded Service Request Admission | Complete | Fixed 16-slot process-local business-handler budget, retryable `429`, probe availability, and slot-release regression evidence |
+| Loop 69: Stable Workflow Version Promotion Aliases | Complete | Bounded workflow aliases, explicit promotion, exact-version precedence, deprecation cleanup, and alias-scoped replay-safe trigger resolution |
+| Loop 70: Published Artifact Integrity Verification | Complete | Registry checksum verification before artifact reads, promotion, trigger validation, and execution, with fixed redacted failures and side-effect suppression |
+| Loop 71: Reviewable Workflow Releases | Complete | Bounded structural `workflow-diff`, value redaction, and compare-and-swap alias promotion protection |
+| Loop 72: Atomic Workflow Alias Promotion | Complete | SQLite transactionally couples compare-and-swap validation, alias mutation, and the promotion audit append under concurrent operators |
+| Loop 73: Atomic Workflow Registry Mutations | Complete | SQLite transactionally couples immutable publication/deprecation registry changes with audit evidence and preserves concurrent versions |
+| Loop 74: Workflow Artifact Consistency | Complete | Bounded registry/file consistency report, guarded known-failure cleanup, and installed CLI/schema contract |
+| Loop 75: Run Audit Consistency | Complete | Atomic run-audit batches, bounded cross-database consistency report, and installed CLI/schema contract |
+| Loop 76: Remote Run Audit Consistency | Complete | Authenticated zero-write endpoint, exact bounded remote client, readiness-independent diagnostics, telemetry/docs/package evidence |
+| Loop 77: Targeted Remote Run Audit Inspection | Complete | Safe targeted route and CLI selection beyond the global report window, exact report compatibility, and operator evidence |
+| Loop 78: Remote Recurring-Schedule Inventory | Complete | Authenticated zero-write schedule inventory, fixed redacted schema, bounded client/CLI, telemetry/docs/package evidence |
+| Loop 79: Protected Remote Recurring-Schedule Actions | Complete | Protected idempotent schedule enable/disable, fixed action schema, dispatcher-safe SQLite mutation, bounded audit evidence, and installed client/CLI contract |
+
+</details>
+
+### Completed Loop Matrix
+
+<details>
+<summary>Open goals and exit artifacts for loops 39–285</summary>
+
 | Loop | Status | Goal | Exit artifact |
 | --- | --- | --- | --- |
 | Loop 39: Scoped Live Lark Task Connector | Complete | Explicit live `create_task` opt-in, fake-transport coverage, native provider idempotency, redaction and rollback boundaries, and one redacted real-validation evidence note |
@@ -8013,6 +8497,17 @@ preflight passed. Exact CI and final closure qualification are recorded in
 | Loop 284: Preflight Input Admission Boundary | Complete | Stop reporting unadmittable input as ready | Shared canonical input normalization, fixed remote refusals, real service and mandatory installed-CLI boundary evidence |
 | Loop 285: Reader Focused Documentation Entrypoints | Complete | Let readers find first-use, deployment and recovery paths without reading delivery history | Short README, complete task/reference navigation, local link/anchor checks and retained specialist contracts |
 
+</details>
+
+### Delivery-Time Scope Boundaries
+
+These limits describe each loop at delivery time. Later loops may extend a
+capability; use the current capability baseline and linked contract guides for
+today's supported boundary.
+
+<details>
+<summary>Open the delivery-time scope and exclusions</summary>
+
 Loop 40 is complete. Any future Pilot must begin under a new authorization boundary and still produce reproducible controlled live-pilot evidence, explicit failure and rollback exercises, and a decision to continue, harden, or defer broader live integration work. The repository must not commit live credentials or raw live payload evidence.
 
 The Loop 39 validation remains recorded at `docs/lark-live-connector-validation.md`. Live behavior remains limited to the fixed `create_task` action. The one scoped live connector validation is not the controlled real-team business-workflow pilot required for Loop 40. The earlier stopped Pilot is retained separately at `docs/controlled-pilot-deferral-review.md` and did not contribute to the completed evidence.
@@ -8247,119 +8742,7 @@ startup/teardown exceptions. It excludes scheduler retries, worker force-kill,
 remote lease reconciliation, external provider compensation, and any guarantee
 that an external side effect was rolled back after local cleanup.
 
-Selection rules:
-
-- Merge or explicitly defer the current loop before starting the next one.
-- Keep work local-first and dependency-light unless an approved capability requires otherwise.
-- Prefer trust, recovery, and operator evidence over broader platform surface area.
-- Do not expand live SaaS behavior beyond the Loop 38 decision without a new readiness review.
-- Keep candidate loops tentative until evidence from the preceding loop is complete.
-
-## Capability Baseline
-
-The project is a runnable local-first harness across all five approved architecture layers:
-
-| Area | Current capability |
-| --- | --- |
-| Ingestion and compilation | Parse structured `SKILL.md` files into Skill IR, compile Workflow DSL, validate against the schema, and report structured errors |
-| Authoring | Render Workflow DSL as LiteGraph JSON, inspect run overlays, and write back allowlisted visual edits without making the graph authoritative |
-| Runtime | Execute and resume durable runs with JSON or SQLite state, bounded active timeout policy, human gates, retry/recovery policy, run context, connector events, and verifiable SQLite audit evidence |
-| Control plane | Transactionally publish/deprecate immutable workflow versions and promote stable SQLite aliases, publish/promote/deprecate/inventory bounded versions through the authenticated service, protect live deprecation with checksum-plus-alias compare-and-swap guards, inspect registry/file artifact consistency, trigger runs from CLI/webhook/schedules with SQLite idempotency, query audit evidence, export read-only operator snapshots, inspect redacted runs, write a redacted support bundle, rotate the local ingress token atomically, preflight retention policy and trigger inputs/mappings through authenticated service diagnostics, inspect bounded local and protected remote backup inventories (including cursor-paged older evidence) and retention plans, inspect bounded redacted local workflow inventory, and consume aggregate operational readiness through the authenticated service |
-| Extensions and safety | Run built-in and explicitly loaded connectors behind manifest, bounded descriptor-bound fixture loading, credential-handle, input-mapping, audit-redaction, and secret-hygiene boundaries |
-
-Important boundaries:
-
-- Published workflow artifacts remain immutable JSON documents in both storage modes.
-- Visual write-back is allowlisted; topology, node ids, transition targets, and connector identity remain DSL-controlled.
-- JSON and JSONL remain the dependency-light defaults for examples, local development, and evaluation; SQLite is the minimum production persistence baseline.
-- Connector package loading is explicit. Automatic discovery, installation, and marketplace behavior are deferred.
-- `0.1.x` compatibility covers the documented Workflow DSL `0.1.0` contract; undocumented internals remain experimental.
-
-## Delivery History
-
-The detailed implementation plans under `docs/superpowers/plans/` are the historical evidence for these loops.
-
-| Loop | Status | Delivered |
-| --- | --- | --- |
-| Loop 1: Parser | Complete | Frontmatter, hard gates, checklist normalization, source line mapping |
-| Loop 2: Compiler / Validator | Complete | Ordered workflow generation, node and edge validation, terminal-node checks |
-| Loop 3: Executor | Complete | Local JSON-backed run state, human gate pause/resume, run list and detail |
-| Loop 4: LiteGraph | Complete | Static LiteGraph editor, node inspector, run-state coloring, graph validation |
-| Loop 5: Control Plane | Complete | Immutable publish, workflow lifecycle index, published-version runs, audit JSONL, connector placeholders |
-| Loop 6: Workflow DSL Contract | Complete | JSON Schema, structured validator output, golden workflow fixture coverage |
-| Loop 7: Visual Write-Back | Complete | `write-back` CLI, `Save DSL`, source Workflow DSL embedding, topology-preserving write-back |
-| Loop 8: Runtime Durability | Complete | Storage boundary, SQLite run state, SQLite workflow registry, SQLite audit events, JSON import path |
-| Loop 9: Control Plane Hardening | Complete | `resume-published`, `control-runs`, `control-run`, audit filters, deprecated-version guard |
-| Loop 10: Connector Runtime MVP | Complete | Active connector manifests, manual and HTTP bindings, HTTP execution, connector run events, connector audit events |
-| Loop 11: Authoring Experience | Complete | Example gallery, richer LiteGraph parameter forms, safe action/retry/HTTP request write-back, authoring docs |
-| Loop 12: Open Source Release Readiness | Complete | `CONTRIBUTING.md`, issue templates, release notes, DSL compatibility policy, stability boundaries |
-| Loop 13: Local Control Plane UI | Complete | `control-snapshot`, example snapshot fixture, static control-plane inspector, docs |
-| Loop 14: Release Tagging | Complete | Annotated `v0.1.0` tag, GitHub release, release notes published from verified `main` |
-| Loop 15: Release Automation | Complete | Read-only release preflight script, version/tag/notes guards, CI dry-run, maintainer docs |
-| Loop 16: Workflow Example Pack | Complete | Enterprise example skills, synchronized Workflow DSL and LiteGraph fixtures, example docs and gallery entries |
-| Loop 17: Connector Runtime Hardening | Complete | Deterministic HTTP connector tests, timeout/error normalization, retry/timeout docs, credential boundary docs |
-| Loop 18: Control Plane Operator UX | Complete | Snapshot operator insights, static Operator view, attention/recent/connector/version tables, docs |
-| Loop 19: Demo And Contributor Onboarding | Complete | Resettable local demo helper, generated onboarding artifacts, README/HARNESS entry path, tests |
-| Loop 20: Packaging And Installability | Complete | Package metadata guards, editable install smoke helper, installed console-script verification, contributor docs |
-| Loop 21: Runtime Policy And Recovery | Complete | Connector retry policy execution, retry/recovery events, audit promotion, runtime policy docs |
-| Loop 22: Credential Boundary And Secret Hygiene | Complete | Credential boundary docs, committed-fixture secret hygiene scanner, CI guardrail, contributor guidance |
-| Loop 23: Trigger And Local Run API | Complete | Trigger envelope, local trigger command, run-start audit metadata, trigger docs |
-| Loop 24: Workflow Inputs And Run Context | Complete | Trigger input persistence, durable run context, compact audit boundary, executor context tests |
-| Loop 25: Credential Provider Interface | Complete | Local credential provider, connector handle metadata, credential-file CLI path, leakage tests |
-| Loop 26: Local Webhook Adapter | Complete | Local webhook request contract, stdlib webhook server, trigger-boundary adapter, JSON/SQLite tests, docs |
-| Loop 27: Run Overlay In Visual Editor | Complete | Read-only run overlay contract, LiteGraph node overlays, control snapshot `node_overlays`, static Nodes view, docs |
-| Loop 28: Pilot Playbook And Example | Complete | Local customer-support pilot smoke, webhook-triggered scenario, credential handle proof, snapshot and LiteGraph overlay artifacts, pilot docs |
-| Loop 29: Scheduled Trigger Boundary | Complete | Deterministic local schedule contract, schedule CLI, due-run helper, audit tests, schedule smoke, docs |
-| Loop 30: Trigger Input Mapping | Complete | Body-only HTTP connector input mapping from durable trigger context, validator/schema coverage, CLI/webhook/schedule tests, docs |
-| Loop 31: Connector Extension Contract | Complete | Minimum connector manifest contract, execution handoff boundary, credential/audit rules, registry contract tests, docs |
-| Loop 32: Pilot Scenario Pack | Complete | Multi-scenario local pilot pack for customer support, sales renewal, and risk exception workflows, with mapped connector input evidence and artifacts |
-| Loop 33: Connector Extension Prototype | Complete | Explicit local external connector fixture, narrow runtime registration, published workflow smoke, credential-handle isolation, and compact audit evidence |
-| Loop 34: Connector Packaging Boundary | Complete | Repeatable local connector package layout, explicit-loading smoke contract, compatibility notes, and stability boundaries |
-| Loop 35: First Product Connector Candidate | Complete | Lark/Feishu task connector selected, alternatives compared, package boundary and dry-run smoke plan documented |
-| Loop 36: First Product Connector Package Smoke | Complete | Lark/Feishu task connector dry-run package fixture, explicit-loading smoke, credential-handle evidence, and compact connector metadata |
-| Loop 37: Product Connector Pilot Scenario | Complete | Sales renewal risk workflow using the Lark/Feishu task dry-run connector after a manual gate, with webhook trigger, audit, snapshot, and LiteGraph overlay artifacts |
-| Loop 38: Live Connector Readiness Review | Complete | Decision note approving only scoped live Lark/Feishu `create_task` follow-up, with credential, idempotency, failure, audit, test, and rollback boundaries |
-| Loop 39: Scoped Live Lark Task Connector | Complete | Explicit live `create_task` opt-in, fake-transport coverage, native provider idempotency, redaction and rollback boundaries, and one redacted real-validation evidence note |
-| Loop 40: Controlled Live Connector Pilot | Complete | Paid assisted five-day, five-run Pilot with two private cases, a human rejection, safety exercises, fixed verification, a `continue` decision, and finalized redacted evidence |
-| Loop 41: Self-hosted Runtime Service Boundary | Complete | Versioned service configuration, loopback-only ingress, health/readiness probes, graceful signal shutdown, SQLite restart continuity, operator guide, and real-process smoke evidence |
-| Loop 42: Authenticated Ingress And Production Credentials | Complete | File-backed bearer authentication, execution-time directory credentials, compact ingress audit, request-size guard, external TLS contract, and security smoke evidence |
-| Loop 43: Durable Recurring Scheduling And Safe Dispatch | Complete | Persistent interval schedules, explicit missed-run policy, claim-before-execute dispatch ledger, restart recovery, SQLite lease exclusion, standby takeover, and real-process evidence |
-| Loop 44: Verified Backup And Restore | Complete | Offline three-database locking, referenced workflow artifacts, owner-only manifest, SHA-256 and integrity verification, atomic new-directory restore, credential exclusion, and real-process recovery drill |
-| Loop 45: State Upgrade And Migration | Complete | Owner-only layout marker, read-only legacy/current/future preflight, mandatory pre-upgrade backup, source-preserving atomic copy upgrade, rollback boundary, and real-process cutover drill |
-| Loop 46: Runtime Observability Export | Complete | Authenticated Prometheus aggregate metrics, fixed status/route labels, process-local HTTP counters, strict operational NDJSON, and real-process leakage evidence |
-| Loop 47: Data Retention And Disposal | Complete | Versioned fixed retention policy, aggregate stopped-state plan, protected waiting/claimed state, secure-delete vacuumed copy, atomic publication, and real-process cutover evidence |
-| Loop 48: Durable Cooperative Run Cancellation | Complete | Independent SQLite cancellation ledger, authenticated route and CLI, immediate waiting stop, running/retry safe points, stale-save protection, backup/retention integration, and real-process concurrency evidence |
-| Loop 49: Interrupted Run Recovery | Complete | Lease-owned execution tickets, transactional interruption, stale-writer fencing, graceful-drain protection, backup/retention/metrics integration, and real-process crash evidence |
-| Loop 50: Release Artifact Qualification | Complete | Wheel-only isolated install, scrubbed import environment, installed production-module and command contract checks, Beta metadata, and release-preflight enforcement |
-| Loop 51: Secure Service Bootstrap | Complete | Non-overwriting owner-only workspace, generated ingress secret, absolute versioned configuration, installed CLI contract, and authenticated real-process first-run evidence |
-| Loop 52: Installed Controlled Quickstart | Complete | Bundled standard Skill, validated DSL, immutable SQLite publication, one human gate, one-step resume, and installed-wheel authenticated trigger evidence |
-| Loop 53: Operational Readiness Doctor | Complete | Fixed secret-free startup checks, descriptor-bound token validation, private runtime directories, stable exits, and real CLI failure evidence |
-| Loop 54: Descriptor-bound Connector Credentials | Complete | Private descriptor-bound value reads, bounded UTF-8 input, atomic rotation, fixed errors, and real transport-suppression evidence |
-| Loop 55: Authenticated Live Operator Snapshot | Complete | Zero-write authenticated service snapshot, fixed collection and byte bounds, safe CLI retrieval, private atomic output, and real-process observability evidence |
-| Loop 56: Linux systemd Supervision | Complete | Non-overwriting CLI unit generation, fixed Linux sandboxing, state-only write access, SIGTERM-only shutdown, target-host verification steps, and portable real-CLI evidence |
-| Loop 57: Authenticated Human-Gate Decisions | Complete | Exact authenticated resume body, durable success/failure branch, waiting-only conflict, compact audit evidence, and real threaded-service verification |
-| Loop 58: Protected Remote Operator Action Clients | Complete | Token-file authenticated resume/cancel CLI, fixed origin and response safety, compact errors, and installed-wheel command evidence |
-| Loop 59: Authenticated Redacted Run Detail | Complete | Fixed redacted run-detail schema, authenticated service route, protected `service-show` client, and bounded leakage/read-only evidence |
-| Loop 60: Authenticated Redacted Run Discovery | Complete | Fixed redacted run-list schema, authenticated service route, protected `service-runs` client, and bounded leakage/read-only evidence |
-| Loop 61: Authenticated Redacted Support Bundle | Complete | Fixed redacted support-bundle schema, structured aggregate observability, protected `service-support-bundle` client, 0600 atomic output, and bounded leakage/read-only evidence |
-| Loop 62: Durable SQLite Trigger Idempotency | Complete | Atomic SQLite trigger claims, compact replay, fixed conflicts, unresolved-outcome fencing, and backup/restore replay-safety evidence |
-| Loop 63: Bounded Active Execution Timeout | Complete | Bounded active execution deadline, fixed timeout evidence, human-gate pause semantics, and policy/schema validation |
-| Loop 64: Declarative Fallback Transitions | Complete | Explicit connector fallback transition, failed-attempt preservation, fixed audit evidence, compiler validation, and LiteGraph projection |
-| Loop 65: SQLite Audit Integrity | Complete | SHA-256 audit links, compact verification result, legacy-column upgrade, backup rejection, and retained-copy rechain |
-| Loop 66: Bounded Trigger Inputs | Complete | Shared canonical input limit and fixed oversize failure contract across CLI, schedules, recurring schedules, and webhooks |
-| Loop 67: Declarative Trigger Input Contracts | Complete | Optional bounded `input_schema`, publication/runtime validation, fixed path-only errors, and legacy open-object compatibility |
-| Loop 68: Bounded Service Request Admission | Complete | Fixed 16-slot process-local business-handler budget, retryable `429`, probe availability, and slot-release regression evidence |
-| Loop 69: Stable Workflow Version Promotion Aliases | Complete | Bounded workflow aliases, explicit promotion, exact-version precedence, deprecation cleanup, and alias-scoped replay-safe trigger resolution |
-| Loop 70: Published Artifact Integrity Verification | Complete | Registry checksum verification before artifact reads, promotion, trigger validation, and execution, with fixed redacted failures and side-effect suppression |
-| Loop 71: Reviewable Workflow Releases | Complete | Bounded structural `workflow-diff`, value redaction, and compare-and-swap alias promotion protection |
-| Loop 72: Atomic Workflow Alias Promotion | Complete | SQLite transactionally couples compare-and-swap validation, alias mutation, and the promotion audit append under concurrent operators |
-| Loop 73: Atomic Workflow Registry Mutations | Complete | SQLite transactionally couples immutable publication/deprecation registry changes with audit evidence and preserves concurrent versions |
-| Loop 74: Workflow Artifact Consistency | Complete | Bounded registry/file consistency report, guarded known-failure cleanup, and installed CLI/schema contract |
-| Loop 75: Run Audit Consistency | Complete | Atomic run-audit batches, bounded cross-database consistency report, and installed CLI/schema contract |
-| Loop 76: Remote Run Audit Consistency | Complete | Authenticated zero-write endpoint, exact bounded remote client, readiness-independent diagnostics, telemetry/docs/package evidence |
-| Loop 77: Targeted Remote Run Audit Inspection | Complete | Safe targeted route and CLI selection beyond the global report window, exact report compatibility, and operator evidence |
-| Loop 78: Remote Recurring-Schedule Inventory | Complete | Authenticated zero-write schedule inventory, fixed redacted schema, bounded client/CLI, telemetry/docs/package evidence |
-| Loop 79: Protected Remote Recurring-Schedule Actions | Complete | Protected idempotent schedule enable/disable, fixed action schema, dispatcher-safe SQLite mutation, bounded audit evidence, and installed client/CLI contract |
+</details>
 
 ## Release Direction
 

@@ -1,3 +1,4 @@
+import ast
 import hashlib
 from pathlib import Path
 from tests.documentation_fixtures import assert_guide_reachable
@@ -101,7 +102,23 @@ class PackagingMetadataTests(TestCase):
         self.assertIn('"isolated_from_source": True', text)
         self.assertIn("REQUIRED_CONSOLE_COMMANDS", text)
         self.assertIn("skill2workflow", text)
-        self.assertIn('command, "--help"', text)
+        help_runner_calls = []
+        for call in ast.walk(ast.parse(text)):
+            if not isinstance(call, ast.Call):
+                continue
+            if isinstance(call.func, ast.Name) and call.func.id == '_run' and call.args:
+                arguments = call.args[0]
+            elif (isinstance(call.func, ast.Attribute) and call.func.attr == 'submit'
+                  and len(call.args) >= 2 and isinstance(call.args[0], ast.Name)
+                  and call.args[0].id == '_run'):
+                arguments = call.args[1]
+            else:
+                continue
+            if (isinstance(arguments, ast.List) and len(arguments.elts) == 3
+                    and isinstance(arguments.elts[1], ast.Name) and arguments.elts[1].id == 'command'
+                    and isinstance(arguments.elts[2], ast.Constant) and arguments.elts[2].value == '--help'):
+                help_runner_calls.append(call)
+        self.assertTrue(help_runner_calls, 'required help checks must invoke the real command runner')
         self.assertIn('"--version"', text)
         self.assertIn('version_matches_metadata', text)
         self.assertIn('"run"', text)
@@ -138,8 +155,11 @@ class PackagingMetadataTests(TestCase):
         self.assertIn("validateWorkflowReleaseTargetReview", text)
         self.assertIn('b"response.status === 409"', text)
         self.assertIn('b"candidate.targetReview = null"', text)
-        self.assertIn('b"state.liveWorkflowPromotionConflict = true"', text)
-        self.assertIn('b"state.liveWorkflowDeprecationConflict = true"', text)
+        # Promotion and deprecation share one handler; exercise actual conflict
+        # behavior in test_control_governance_ownership.cjs, not obsolete writes.
+        self.assertIn('b\'"liveWorkflowPromotionConflict" : "liveWorkflowDeprecationConflict"\'', text)
+        self.assertIn('b"state[conflictKey] = conflict"', text)
+        self.assertIn('b"state.liveWorkflowGovernanceNeedsReview = true"', text)
         self.assertIn('b"state.liveScheduleDispatchReviewConflict = true"', text)
         self.assertIn('b"state.liveRunActionConflict = true"', text)
 

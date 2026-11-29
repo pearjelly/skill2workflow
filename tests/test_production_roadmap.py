@@ -462,7 +462,9 @@ class ProductionRoadmapTests(TestCase):
         self.assertIn("Current maturity: Self-hosted Beta", readme)
         self.assertIn("Delivery Loops 1-285 are complete", readme)
         self.assertIn("Loop 40", readme)
-        self.assertIn("self-hosted, single-tenant runtime for one team", ' '.join(readme.split()))
+        normalized = ' '.join(readme.split())
+        for boundary in ("self-hosted", "single-tenant", "runtime for one team"):
+            self.assertIn(boundary, normalized)
         self.assertIn("`ROADMAP.md`", readme)
         self.assertIn("Loop 40 completed a paid assisted Pilot", readme)
         candidate_loop_titles = [

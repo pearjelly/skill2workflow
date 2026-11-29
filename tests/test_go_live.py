@@ -1,6 +1,6 @@
 import json
 import threading
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -270,3 +270,96 @@ class GoLiveTests(TestCase):
             Path("token"),
             verify_lark_tenant_credential=True,
         )
+
+
+class GoLiveTextTests(TestCase):
+    def test_text_cli_explains_doctor_refusal_without_contacting_service(self):
+        with TemporaryDirectory(prefix="private-config-canary-") as temporary:
+            args = ["service-go-live-check", "--config", str(Path(temporary) / "missing.json"),
+                    "--configured-instance", "--format", "text"]
+            stdout, stderr = StringIO(), StringIO()
+            with patch("skill2workflow.go_live.fetch_service_probe") as probe, \
+                    patch("skill2workflow.go_live.fetch_workspace_operational_readiness") as protected, \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
+                code = main(args)
+            probe.assert_not_called()
+            protected.assert_not_called()
+        self.assertEqual((code, stderr.getvalue()), (1, ""))
+        text = stdout.getvalue()
+        self.assertTrue(text.startswith("Go-live: BLOCKED\n"))
+        self.assertIn("FAIL  Local Doctor", text)
+        self.assertIn("Configuration", text)
+        self.assertIn("service-doctor --format text", text)
+        self.assertIn("SKIP  Service probe", text)
+        self.assertIn("SKIP  Operational readiness", text)
+        self.assertNotIn(temporary, text)
+
+    def test_json_default_and_explicit_json_keep_the_same_machine_report(self):
+        args = ["service-go-live-check", "--config", "missing.json", "--configured-instance"]
+        outputs = []
+        for extra in ([], ["--format", "json"]):
+            stdout = StringIO()
+            with redirect_stdout(stdout):
+                self.assertEqual(main(args + extra), 1)
+            outputs.append(stdout.getvalue())
+        self.assertEqual(outputs[0], outputs[1])
+        report = json.loads(outputs[0])
+        self.assertEqual(report["schema_version"], "skill2workflow-go-live-check-0.1.0")
+        self.assertEqual(report["configured_instance"], {"status": "not_checked"})
+
+    def test_text_reports_only_fixed_guidance_for_blockers_and_notes(self):
+        from skill2workflow.go_live import render_go_live_text
+
+        report = {
+            "status": "not_ready",
+            "local_doctor": {"status": "ready", "failed_check_ids": []},
+            "service_probe": {"status": "ready"},
+            "configured_instance": {"status": "matched"},
+            "operational_readiness": {
+                "status": "attention",
+                "blocking_reasons": ["workflow_artifacts_attention", "audit_integrity_not_valid",
+                                     "offline_backup_unavailable", "private-reason-canary\x1b[2J"],
+                "operator_notes": ["offline_backup_requires_stop", "private-note-canary"],
+            },
+            "private": "private-value-canary",
+        }
+        before = json.dumps(report)
+        text = render_go_live_text(report)
+        self.assertEqual(json.dumps(report), before)
+        self.assertTrue(text.startswith("Go-live: BLOCKED\n"))
+        self.assertIn("PASS  Configured workspace", text)
+        self.assertIn("FAIL  Operational readiness", text)
+        for instruction in ("service-workflow-artifacts", "service-audit-integrity",
+                            "service-backup-readiness", "Stop the service before making an offline backup"):
+            self.assertIn(instruction, text)
+        self.assertNotIn("private-", text)
+        self.assertNotIn("\x1b", text)
+
+    def test_text_distinguishes_skipped_and_unavailable_checks(self):
+        from skill2workflow.go_live import render_go_live_text
+
+        common = {
+            "local_doctor": {"status": "ready"},
+            "service_probe": {"status": "not_checked"},
+            "operational_readiness": {"status": "not_checked"},
+        }
+        cases = (
+            ({"status": "not_ready", "configured_instance": {"status": "port_not_configured"}},
+             "FAIL  Configured workspace", "nonzero loopback port"),
+            ({"status": "not_ready", "lark_tenant_credential": {"status": "not_ready", "reason": "not_configured"}},
+             "FAIL  Feishu credential", "not configured for this deployment"),
+            ({"status": "not_ready", "service_probe": {"status": "not_ready"}},
+             "FAIL  Service probe", "responded but is not ready"),
+            ({"status": "not_ready", "service_probe": {"status": "unavailable"}},
+             "UNAVAILABLE  Service probe", "configured listener"),
+            ({"status": "unavailable", "service_probe": {"status": "ready"},
+              "operational_readiness": {"status": "unavailable"}},
+             "UNAVAILABLE  Operational readiness", "protected readiness route"),
+            ({"status": "ready", "service_probe": {"status": "ready"}, "operational_readiness": {"status": "ready"}},
+             "Go-live: READY", "checked independently"),
+        )
+        for changes, stage, guidance in cases:
+            with self.subTest(stage=stage):
+                text = render_go_live_text({**common, **changes})
+                self.assertIn(stage, text)
+                self.assertIn(guidance, text)

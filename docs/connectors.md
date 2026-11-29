@@ -84,6 +84,17 @@ network access. This setting is omitted by default for compatibility and is
 not applied to explicitly loaded external connectors, whose provider-specific
 egress must be reviewed separately.
 
+An origin consists of scheme, host, and port. Its 512-byte limit does not
+apply to the path, query, or fragment of a request URL. The complete URL
+still has the separate 16 KiB UTF-8 limit before and after input mapping,
+whether or not an allowlist is configured.
+
+The [opt-in request preflight](workflow-preflight.md#http-request-check)
+uses the same checks for built-in HTTP connectors: local review applies the
+workflow list, and authenticated service review also applies the running
+service's list. Denials identify the scope without returning addresses or
+allowlist entries. The runtime enforces the lists again at dispatch.
+
 This is exact-origin governance, not a wildcard matcher, DNS-rebinding
 defense, IP-range policy, network firewall, or multi-tenant isolation. Operators
 should combine it with the documented external TLS and host-network boundary.
@@ -98,22 +109,68 @@ Request metadata is bounded independently of the 1 MiB body boundary:
 - Headers: at most `64` entries and `65,536` UTF-8 bytes in combined names and
   values; empty names and NUL/CR/LF characters are rejected.
 
+The final HTTP request target (path and query) must contain only printable
+non-space ASCII. Percent-encode spaces, control characters and non-ASCII path
+or query text. Query input mappings use URL encoding and also normalize any
+existing query before this check; URL fragments are not sent. An invalid final
+target fails with `http connector request metadata is invalid` before credential
+resolution or network access.
+Raw tab characters before a fragment are also refused before query mapping:
+Python's URL parser would otherwise silently strip them and could change the
+destination or query. A percent-encoded tab such as `%09` remains data. This
+can change execution of older DSL that relied on the silent normalization;
+DSL validation and the stored artifact format are unchanged.
+
 Malformed or oversized metadata raises a fixed `ConnectorExecutionError`
 before network access. Static URL, method, and header failures are rejected
 before credential handles are resolved, and request-construction exceptions
 are normalized instead of escaping as raw `urllib`/`http.client` exceptions.
+The decoded authority is checked without DNS: a host with spaces or control
+characters, an unencodable hostname, or an out-of-range port is refused.
+Use the ASCII IDNA spelling for an internationalized domain when the original
+spelling cannot be sent as the default `Host` header.
+
+The standard-library HTTP transport encodes effective header values as
+Latin-1. Values it cannot encode fail before opening a connection. For static
+values, this check runs before credential lookup; a header replaced by a
+credential or by the transport is checked only if it will actually be sent.
+Header case, replacement order, and the existing UTF-8 metadata size limit
+are unchanged. For Unicode application content, use a UTF-8 JSON body rather
+than placing it in a header, unless the receiving API specifies a header
+encoding.
+
+For built-in HTTP requests, every credential descriptor's object, target,
+nonempty name and handle, and header-name syntax are checked before any handle
+is resolved. A malformed later descriptor cannot trigger an earlier token
+exchange. Handle availability and resolved values still require the provider;
+a later provider failure may occur after earlier handles were resolved. Header
+values and total size are checked again after resolution.
 
 ### HTTP Payload Boundary
 
 The built-in HTTP connector applies one fixed `1,048,576`-byte (`1 MiB`) bound
-to both directions. A serialized request body that exceeds the bound fails
-before the network opener is called. A successful or error response is read at most one
+to both directions. A request body that cannot be serialized or exceeds the
+bound fails before credential resolution and before the network opener is
+called. This includes values mapped into the body. A successful or error response is read at most one
 byte beyond the bound so an oversized body is rejected before it is returned
 or persisted in run state. Response bodies must be valid UTF-8; invalid bytes
 produce the fixed connector error `http connector response body must be valid
 UTF-8`. Oversized bodies produce the fixed request/response errors and never
 return a partial payload. This is a memory and state-size boundary, not a
 content-redaction or provider-side cancellation guarantee.
+
+The [opt-in request preflight](workflow-preflight.md#http-request-check) uses
+the same byte representation for static bodies. The limit is measured on
+the outbound body, not on the compact publication envelope.
+
+For ordinary JSON-tree request bodies and inputs, body mapping sizes the final
+JSON before copying mapped values. Repeated large values that would exceed the
+limit are rejected early; overwritten values are not copied into an
+intermediate body. Exact-limit bodies remain accepted. Direct Python callers
+can supply shared containers, cycles, subclasses or non-JSON objects; these
+retain the earlier deepcopy behavior to preserve alias semantics and do not
+receive this early expansion bound. This does not impose a hard process-memory
+ceiling on JSON encoding or connector execution.
 
 Set `response_mode` to `metadata` when a workflow only needs completion status
 and must not retain provider response values in run state:
@@ -190,6 +247,21 @@ Supported mapping fields:
 | `required` | Optional boolean. Defaults to `true`; when `false`, missing input leaves the static request unchanged. |
 
 Input mapping never mutates the published Workflow DSL artifact. It applies only to the outbound request copy immediately before HTTP execution. Mapped values are not written to audit events; connector audit metadata may include compact mapping status and input keys only.
+
+When a source pointer traverses an array, decimal digit indices are resolved
+within its length without converting an arbitrarily large index to an integer.
+Existing leading-zero and Unicode decimal-digit indices remain supported.
+Out-of-range indices and non-decimal digit-like tokens are treated as missing;
+the `required` setting determines whether that blocks the request. Preflight
+uses the same array-index rules.
+
+Query mapping values and target names must be UTF-8 encodable. If encoding
+fails, the connector returns a fixed error before credential resolution or
+network access. Preflight checks mapping presence, not query encoding.
+The runtime encodes the final query incrementally and stops when the existing
+16,384-byte URL limit would be exceeded, instead of constructing an unbounded
+URL from repeated mappings. It uses the final overwritten parameter values and
+the existing encoding and byte limit. This is not a process-memory ceiling.
 
 Current input mapping limits:
 
@@ -595,6 +667,21 @@ transition unless the node declares an explicit `on_fallback` path. Request
 body serialization failures use the fixed message
 `http connector request.body must be JSON serializable`; network failures use
 `http connector request failed`; and timeouts use `http connector timed out`.
+The final JSON request body, including mapped values, must have finite numbers
+and UTF-8-encodable strings/keys. Nonfinite or unencodable bodies use that same
+fixed serialization error before credential resolution or HTTP transport;
+valid body bytes and query conversion remain unchanged. This is an outbound
+body guard, not general validation of direct-executor context or historical
+run data.
+An invalid URL or hostname encoding rejected by the HTTP transport uses the fixed message
+`http connector request metadata is invalid`; HTTP protocol exceptions use the
+same fixed network-failure message.
+Protocol failure does not prove the remote server performed no effect. The
+existing retry policy applies, so a retry can repeat a non-idempotent request;
+review retry settings and use provider-side idempotency where available.
+If cancellation is requested while such a request is in flight, the executor
+checks it after the response fails and before retrying. Cancellation cannot
+undo an effect the provider has already performed.
 Underlying URL, provider-transport, proxy, socket, and exception text is never
 copied into the connector failure message or durable run state. An explicitly
 retained full HTTP response body remains governed by the existing response

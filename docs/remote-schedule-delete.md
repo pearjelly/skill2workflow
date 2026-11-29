@@ -9,7 +9,7 @@ makes retries safe.
 ## Contract
 
 The endpoint requires service readiness, the active scheduler lease, a Bearer
-token, and an exact confirmation body:
+token, and an exact confirmation body with optional `expected_revision`:
 
 ```text
 DELETE /api/v1/recurring-schedules/{schedule_id}
@@ -18,6 +18,7 @@ DELETE /api/v1/recurring-schedules/{schedule_id}
 ```json
 {
   "expected_next_run_at": "2026-08-11T01:00:00+00:00",
+  "expected_revision": "schedrev_0123456789abcdef0123456789abcdef",
   "confirm": true
 }
 ```
@@ -26,7 +27,10 @@ DELETE /api/v1/recurring-schedules/{schedule_id}
 compares it inside the same `BEGIN IMMEDIATE` transaction used by dispatcher
 claims. The schedule must already be disabled and there must be no active claim
 (`claimed` dispatch) for it. Stale, active, or enabled schedules return fixed `409`
-responses; unknown IDs return fixed `404` responses.
+responses; unknown IDs return fixed `404` responses. Read the cursor and
+configuration revision [together](remote-schedule-update.md#read-the-revision-before-editing).
+A stale revision prevents retirement even if the cursor has not moved; a
+tombstone still makes a retry a no-op after retirement.
 
 The successful response is the fixed redacted
 [`recurring-schedule-delete-0.1.0`](../schemas/recurring-schedule-delete-0.1.0.schema.json)
@@ -57,6 +61,7 @@ no-op response.
 skill2workflow service-recurring-schedule-delete \
   schedule_hourly_report \
   --expected-next-run-at 2026-08-11T01:00:00+00:00 \
+  --expected-revision schedrev_0123456789abcdef0123456789abcdef \
   --service-url https://service.example \
   --auth-token-file /run/secrets/skill2workflow-ingress-token
 ```

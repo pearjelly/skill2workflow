@@ -3,7 +3,7 @@ import threading
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler
 from tests.http_fixtures import HTTPServer
-from io import BytesIO, StringIO
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -18,6 +18,135 @@ from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES
 
 
 class CliTests(TestCase):
+    def test_remote_preflight_text_format_matches_local_and_preserves_exit_codes(self):
+        from skill2workflow.preflight import build_workflow_preflight, render_workflow_preflight_text
+        fixture = Path(__file__).resolve().parents[1] / 'examples/workflows/http-connector.workflow.json'
+        workflow = json.loads(fixture.read_text(encoding='utf-8'))
+        workflow['workflow']['status'] = 'published'
+        node = next(item for item in workflow['nodes'] if item.get('connector', {}).get('id') == 'http')
+        node['connector']['request']['input_mapping'] = [{'from': '/input/v', 'to': '/query/v'}]
+        for detailed, supplied in ((False, {'v': 'ok'}), (False, {}), (True, {'v': 'ok'}), (True, {'v': {'private-value-canary': 1}})):
+            report = build_workflow_preflight(workflow, supplied, input_present=True, http_mapping_checks=detailed)
+            args = ['service-workflow-preflight', workflow['workflow']['id'], '--version', workflow['workflow']['version'],
+                    '--service-url', 'http://127.0.0.1:8080', '--auth-token-file', '/unused', '--format', 'text']
+            if detailed: args.append('--http-mapping-checks')
+            output, error = StringIO(), StringIO()
+            with patch('skill2workflow.cli.fetch_workflow_preflight', return_value=report) as fetch, redirect_stdout(output), redirect_stderr(error):
+                status = main(args)
+            self.assertEqual(status, 0 if report['ready'] else 1)
+            self.assertEqual(output.getvalue(), render_workflow_preflight_text(report))
+            self.assertEqual(error.getvalue(), '')
+            self.assertEqual(fetch.call_args.kwargs.get('http_mapping_checks', False), detailed)
+            self.assertNotIn('private-value-canary', output.getvalue())
+            if detailed and not report['ready']:
+                self.assertIn('Use a string, number, or boolean', output.getvalue())
+
+    def test_remote_preflight_text_cannot_inject_terminal_control_characters(self):
+        from skill2workflow.preflight import build_workflow_preflight
+        fixture = Path(__file__).resolve().parents[1] / 'examples/workflows/http-connector.workflow.json'
+        workflow = json.loads(fixture.read_text(encoding='utf-8'))
+        workflow['workflow']['status'] = 'published'
+        report = build_workflow_preflight(workflow)
+        report['nodes'][0]['type'] = 'start\x1b[2J\nspoof\u202e'
+        args = ['service-workflow-preflight', workflow['workflow']['id'], '--version', workflow['workflow']['version'],
+                '--service-url', 'http://127.0.0.1:8080', '--auth-token-file', '/unused', '--format', 'text']
+        output = StringIO()
+        with patch('skill2workflow.service_client._post_json', return_value=report), redirect_stdout(output):
+            main(args)
+        self.assertNotIn('\x1b', output.getvalue())
+        self.assertNotIn('\u202e', output.getvalue())
+        self.assertNotIn('\nspoof', output.getvalue())
+
+    def test_remote_preflight_malformed_response_is_value_free(self):
+        from skill2workflow.preflight import build_workflow_preflight
+        fixture = Path(__file__).resolve().parents[1] / 'examples/workflows/http-connector.workflow.json'
+        workflow = json.loads(fixture.read_text(encoding='utf-8'))
+        workflow['workflow']['status'] = 'published'
+        for detailed in (False, True):
+            report = build_workflow_preflight(workflow, http_mapping_checks=detailed)
+            report['input']['status'] = {'private-canary': True}
+            args = ['service-workflow-preflight', workflow['workflow']['id'], '--version', workflow['workflow']['version'],
+                    '--service-url', 'http://127.0.0.1:8080', '--auth-token-file', '/unused']
+            if detailed: args.append('--http-mapping-checks')
+            output, error = StringIO(), StringIO()
+            with patch('skill2workflow.service_client._post_json', return_value=report), redirect_stdout(output), redirect_stderr(error):
+                self.assertEqual(main(args), 1)
+            self.assertEqual(output.getvalue(), '')
+            self.assertEqual(error.getvalue().strip(), 'service action unavailable')
+            self.assertNotIn('private-canary', error.getvalue())
+
+    def test_remote_preflight_http_mapping_checks_are_explicit(self):
+        for enabled in (False, True):
+            report = {'ready': False, 'schema_version': 'test'}
+            args = ['service-workflow-preflight', 'workflow_test', '--version', '0.1.0',
+                    '--service-url', 'http://127.0.0.1:8080', '--auth-token-file', '/unused']
+            if enabled:
+                args.append('--http-mapping-checks')
+            output = StringIO()
+            with patch('skill2workflow.cli.fetch_workflow_preflight', return_value=report) as fetch, redirect_stdout(output):
+                self.assertEqual(main(args), 1)
+            self.assertEqual(fetch.call_args.kwargs.get('http_mapping_checks', False), enabled)
+            self.assertEqual(json.loads(output.getvalue()), report)
+
+    def test_corrupt_one_shot_schedule_cli_refuses_without_traceback(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            schedules = root / 'schedules'
+            schedules.mkdir()
+            (schedules / 'broken.json').write_bytes(b'[' * 200000 + b'"private-canary"' + b']' * 200000)
+            for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:00Z']):
+                output, error = StringIO(), StringIO()
+                with redirect_stdout(output), redirect_stderr(error):
+                    code = main(command + ['--state-dir', str(root)])
+                self.assertEqual(code, 1)
+                self.assertEqual(error.getvalue().strip(), 'schedule file cannot be decoded as JSON')
+                self.assertNotIn('private-canary', output.getvalue() + error.getvalue())
+                self.assertNotIn('Traceback', error.getvalue())
+
+    def test_cli_round_trip_preserves_large_integer_metadata_exactly(self):
+        huge = 9007199254740993
+        workflow = _workflow()
+        workflow['nodes'][0]['metadata'] = {'source': {'line': huge}, 'counter': huge}
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, graph, edited = root / 'workflow.json', root / 'graph.json', root / 'edited.json'
+            source.write_text(json.dumps(workflow), encoding='utf-8')
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(main(['validate', str(source), '--format', 'json']), 0)
+                self.assertEqual(main(['visualize', str(source), '-o', str(graph)]), 0)
+                self.assertEqual(main(['write-back', str(source), str(graph), '-o', str(edited)]), 0)
+                self.assertEqual(main(['validate', str(edited), '--format', 'json']), 0)
+            result = json.loads(edited.read_text(encoding='utf-8'))
+            self.assertEqual(result['nodes'][0]['metadata'], workflow['nodes'][0]['metadata'])
+            self.assertEqual(json.loads(source.read_text(encoding='utf-8')), workflow)
+
+    def test_cli_round_trip_preserves_large_retry_and_http_body_integers(self):
+        huge = 9007199254740993
+        fixture = Path(__file__).resolve().parents[1] / 'examples/workflows/http-connector.workflow.json'
+        workflow = json.loads(fixture.read_text(encoding='utf-8'))
+        node = next(node for node in workflow['nodes'] if node['id'] == 'call_api')
+        node['retry']['max_attempts'] = huge
+        node['connector']['request']['body']['counter'] = huge
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, graph, edited = root / 'workflow.json', root / 'graph.json', root / 'edited.json'
+            source.write_text(json.dumps(workflow), encoding='utf-8')
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(main(['validate', str(source), '--format', 'json']), 0)
+                self.assertEqual(main(['visualize', str(source), '-o', str(graph)]), 0)
+                graph_data = json.loads(graph.read_text(encoding='utf-8'))
+                target = next(item for item in graph_data['nodes'] if item['properties']['workflow_node_id'] == 'call_api')
+                target['title'] = 'Reviewed HTTP endpoint'
+                graph.write_text(json.dumps(graph_data), encoding='utf-8')
+                self.assertEqual(main(['write-back', str(source), str(graph), '-o', str(edited)]), 0)
+                self.assertEqual(main(['validate', str(edited), '--format', 'json']), 0)
+            result = json.loads(edited.read_text(encoding='utf-8'))
+            updated = next(item for item in result['nodes'] if item['id'] == 'call_api')
+            self.assertEqual(updated['title'], 'Reviewed HTTP endpoint')
+            self.assertEqual(updated['retry']['max_attempts'], huge)
+            self.assertEqual(updated['connector']['request']['body']['counter'], huge)
+            self.assertEqual(json.loads(source.read_text(encoding='utf-8')), workflow)
+
     def test_compile_preserves_frontmatter_identity_and_fixed_duplicate_refusal(self):
         with TemporaryDirectory() as temporary:
             source = Path(temporary) / 'SKILL.md'
@@ -436,10 +565,9 @@ name: authoring-publish
                         "sqlite",
                     ]
                 )
-
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stderr.getvalue(), "authoring artifact verification failed\n")
-        self.assertFalse(state_dir.exists())
+            self.assertEqual(exit_code, 1)
+            self.assertEqual(stderr.getvalue(), "authoring artifact verification failed\n")
+            self.assertFalse(state_dir.exists())
 
     def test_explicit_connector_fixture_runs_local_and_bundle_workflows(self):
         with TemporaryDirectory() as tmp:
@@ -1356,6 +1484,64 @@ name: authoring-publish
 
         self.assertEqual(exit_code, 2)
         self.assertEqual(json.loads(stdout.getvalue()), expected)
+
+    def test_service_wait_config_uses_only_the_configured_loopback_address(self):
+        from skill2workflow.service_bootstrap import initialize_service_workspace
+
+        report = {
+            "schema_version": "skill2workflow-service-probe-0.1.0", "status": "ready",
+            "health": {"status": "ok", "http_status": 200},
+            "readiness": {"status": "ready", "http_status": 200},
+        }
+        for host, origin in (("127.0.0.1", "127.0.0.1"), ("localhost", "127.0.0.1"), ("::1", "[::1]")):
+            with self.subTest(host=host), TemporaryDirectory() as temporary:
+                root = Path(temporary) / "workspace"
+                workspace = initialize_service_workspace(root, host=host, port=43210)
+                Path(workspace["token_file"]).unlink()
+                Path(workspace["state_dir"]).rename(root / "offline-state")
+                stdout, stderr = StringIO(), StringIO()
+                with patch("skill2workflow.cli.wait_for_service_ready", return_value=report) as wait, \
+                        redirect_stdout(stdout), redirect_stderr(stderr):
+                    status = main(["service-wait", "--config", workspace["config_file"],
+                                   "--timeout-seconds", "2.5", "--poll-interval-seconds", "0.25"])
+                self.assertEqual((status, json.loads(stdout.getvalue()), stderr.getvalue()), (0, report, ""))
+                wait.assert_called_once_with(f"http://{origin}:43210", timeout_seconds=2.5, poll_interval_seconds=0.25)
+                self.assertFalse(Path(workspace["state_dir"]).exists())
+                self.assertFalse(Path(workspace["token_file"]).exists())
+
+    def test_service_wait_config_refuses_bad_targets_without_contacting_a_listener(self):
+        from skill2workflow.service_bootstrap import initialize_service_workspace
+
+        with TemporaryDirectory(prefix="private-config-canary-") as temporary:
+            root = Path(temporary)
+            workspace = initialize_service_workspace(root / "workspace", port=0)
+            config = Path(workspace["config_file"])
+            nonloopback = root / "nonloopback.json"
+            payload = json.loads(config.read_text(encoding="utf-8"))
+            payload["service"] = {"host": "private-target.invalid", "port": 43210}
+            nonloopback.write_text(json.dumps(payload), encoding="utf-8")
+            nonloopback.chmod(0o600)
+            symlink = root / "symlink.json"
+            symlink.symlink_to(config)
+            for path, error in ((config, "service configuration must use a nonzero port"),
+                                (nonloopback, "service configuration is unavailable or invalid"),
+                                (root / "absent.json", "service configuration is unavailable or invalid"),
+                                (symlink, "service configuration is unavailable or invalid")):
+                with self.subTest(path=path.name):
+                    stdout, stderr = StringIO(), StringIO()
+                    with patch("skill2workflow.cli.wait_for_service_ready") as wait, \
+                            redirect_stdout(stdout), redirect_stderr(stderr):
+                        self.assertEqual(main(["service-wait", "--config", str(path)]), 1)
+                    wait.assert_not_called()
+                    self.assertEqual((stdout.getvalue(), stderr.getvalue().strip()), ("", error))
+
+    def test_service_wait_rejects_conflicting_target_options_before_probing(self):
+        for targets in ([], ["--config", "config.json", "--service-url", "http://127.0.0.1:8080"]):
+            with self.subTest(targets=targets), patch("skill2workflow.cli.wait_for_service_ready") as wait, \
+                    redirect_stderr(StringIO()), self.assertRaises(SystemExit) as refused:
+                main(["service-wait", *targets])
+            self.assertEqual(refused.exception.code, 2)
+            wait.assert_not_called()
 
     def test_service_audit_integrity_command_prints_report(self):
         stdout = StringIO()
@@ -2569,6 +2755,24 @@ name: authoring-publish
         self.assertEqual(plan["status"], "upgrade_required")
         self.assertEqual(upgraded["status"], "upgraded")
 
+    def test_backup_commands_support_uri_characters_without_creating_other_paths(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflow = root / "workflow.json"
+            workflow.write_text(json.dumps(_workflow()), encoding="utf-8")
+            state, backup, restored = root / "state?team", root / "backup#safe", root / "restored%25"
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(main(["publish", str(workflow), "--state-dir", str(state), "--storage", "sqlite"]), 0)
+            RecurringScheduleStore(state)
+            for arguments in (
+                ["backup", "--state-dir", str(state), "--output-dir", str(backup)],
+                ["backup-verify", "--backup-dir", str(backup)],
+                ["restore", "--backup-dir", str(backup), "--state-dir", str(restored)],
+            ):
+                with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                    self.assertEqual(main(arguments), 0, arguments[0])
+            self.assertEqual(set(root.iterdir()), {workflow, state, backup, restored})
+
     def test_backup_verify_and_restore_commands_round_trip_sqlite_state(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -3171,9 +3375,15 @@ name: authoring-publish
             workflow_path.write_text("{}", encoding="utf-8")
             stdout = StringIO()
             stderr = StringIO()
-            growing_bytes = BytesIO(b"{}" + b"x" * MAX_CLI_JSON_DOCUMENT_BYTES)
+            original_stat = Path.stat
 
-            with patch("pathlib.Path.open", return_value=growing_bytes):
+            def stat_then_grow(path, *args, **kwargs):
+                details = original_stat(path, *args, **kwargs)
+                if path == workflow_path:
+                    workflow_path.write_bytes(b"{}" + b"x" * MAX_CLI_JSON_DOCUMENT_BYTES)
+                return details
+
+            with patch("pathlib.Path.stat", new=stat_then_grow):
                 with redirect_stdout(stdout), redirect_stderr(stderr):
                     exit_code = main(["validate", str(workflow_path)])
 
@@ -3199,6 +3409,57 @@ name: authoring-publish
         self.assertEqual(stdout.getvalue(), "")
         self.assertIn("workflow document must be a JSON object", stderr.getvalue())
         self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_validate_json_non_object_roots_keep_structured_refusal_and_input(self):
+        expected = {
+            "valid": False,
+            "schema_version": None,
+            "errors": [{
+                "code": "workflow_not_object",
+                "message": "workflow document must be a JSON object",
+                "path": [],
+                "severity": "error",
+            }],
+        }
+        for value in ([], ["private-root-canary"], None, "private-root-canary", True, 42, 1.5):
+            for format_name in ("json", "text"):
+                with self.subTest(value=value, format=format_name), TemporaryDirectory() as tmp:
+                    workflow_path = Path(tmp) / "workflow.json"
+                    original = json.dumps(value).encode("utf-8")
+                    workflow_path.write_bytes(original)
+                    stdout, stderr = StringIO(), StringIO()
+                    with redirect_stdout(stdout), redirect_stderr(stderr):
+                        status = main(["validate", str(workflow_path), "--format", format_name])
+                    self.assertEqual(status, 1)
+                    if format_name == "json":
+                        self.assertEqual(json.loads(stdout.getvalue()), expected)
+                        self.assertEqual(stderr.getvalue(), "")
+                    else:
+                        self.assertEqual(stdout.getvalue(), "")
+                        self.assertEqual(stderr.getvalue(), expected["errors"][0]["message"] + "\n")
+                    self.assertNotIn("private-root-canary", stdout.getvalue() + stderr.getvalue())
+                    self.assertEqual(workflow_path.read_bytes(), original)
+                    self.assertEqual(list(Path(tmp).iterdir()), [workflow_path])
+
+    def test_validate_json_object_reports_preserve_schema_and_validator_results(self):
+        from skill2workflow.compiler import validate_workflow_structured
+        unsupported = _workflow()
+        unsupported["schema_version"] = "unsupported"
+        for workflow in (_workflow(), {}, unsupported):
+            with self.subTest(schema=workflow.get("schema_version")), TemporaryDirectory() as tmp:
+                source = Path(tmp) / "workflow.json"
+                source.write_text(json.dumps(workflow), encoding="utf-8")
+                stdout, stderr = StringIO(), StringIO()
+                errors = validate_workflow_structured(workflow)
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    status = main(["validate", str(source), "--format", "json"])
+                self.assertEqual(status, 1 if errors else 0)
+                self.assertEqual(stderr.getvalue(), "")
+                self.assertEqual(json.loads(stdout.getvalue()), {
+                    "valid": not errors,
+                    "schema_version": workflow.get("schema_version"),
+                    "errors": errors,
+                })
 
     def test_schedule_commands_add_list_and_run_due(self):
         with TemporaryDirectory() as tmp:

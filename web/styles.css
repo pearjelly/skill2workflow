@@ -28,8 +28,8 @@ body {
   background: var(--bg);
   color: var(--text);
   font-family:
-    Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
-    sans-serif;
+    "Avenir Next", Avenir, "Segoe UI", "Noto Sans", "PingFang SC",
+    "Microsoft YaHei", sans-serif;
 }
 
 button,
@@ -242,6 +242,15 @@ textarea {
   gap: 12px;
 }
 
+.node-execution-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .node-form label {
   display: grid;
   gap: 6px;
@@ -376,6 +385,19 @@ textarea {
   text-transform: none;
 }
 
+.http-url-field {
+  display: grid;
+  gap: 6px;
+}
+
+.http-url-feedback {
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 .validation-panel {
   min-height: 0;
   padding-top: 12px;
@@ -392,22 +414,22 @@ textarea {
 
 .validation-panel li {
   padding: 9px 10px;
-  border-left: 3px solid var(--warning);
+  border: 1px solid #e4ca9e;
   border-radius: 5px;
   background: #fff7e8;
   color: #613600;
   font-size: 13px;
-  line-height: 1.35;
+  line-height: 1.5;
 }
 
 .validation-panel li.ok {
-  border-color: var(--success);
+  border-color: #acd6bf;
   background: #e9f7ef;
   color: var(--success);
 }
 
 .validation-panel li.error {
-  border-color: var(--danger);
+  border-color: #edbbb7;
   background: #fdeceb;
   color: var(--danger);
 }
@@ -415,6 +437,28 @@ textarea {
 #http-draft-notice:not([hidden]) {
   margin-top: 8px;
 }
+
+.http-notice-action {
+  max-width: 100%;
+  min-height: 34px;
+  margin-top: 8px;
+  margin-bottom: 4px;
+  padding: 6px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--accent-strong);
+  font: inherit;
+  font-size: 14px;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.http-notice-action:hover { border-color: var(--accent-strong); }
+.http-notice-action:disabled { color: var(--muted); border-color: var(--line); cursor: default; }
+.http-notice-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .skill-review-panel[hidden] {
   display: none;
@@ -425,6 +469,9 @@ textarea {
 .workflow-input-panel summary span { display: block; color: var(--muted); font-size: 12px; font-weight: 400; margin: 3px 0 0 16px; }
 .workflow-input-content { display: grid; gap: 10px; padding-top: 14px; min-width: 0; }
 .workflow-input-content label { color: var(--muted); font-size: 12px; font-weight: 700; }
+.workflow-input-content .input-http-checks { display: flex; align-items: center; gap: 8px; min-height: 34px; color: var(--text); font-size: 14px; font-weight: 400; line-height: 1.5; cursor: pointer; }
+.input-http-checks input { flex: 0 0 auto; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.input-http-checks input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .workflow-input-content textarea { width: 100%; min-width: 0; padding: 9px 10px; border: 1px solid var(--line); border-radius: 6px; background: #fbfcfe; color: var(--text); font: 12px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; resize: vertical; caret-color: var(--accent); }
 .workflow-input-content textarea[readonly] { color: #566273; background: #f4f6f9; margin-top: 6px; }
 .workflow-input-content textarea::placeholder { color: var(--muted); opacity: 1; }
@@ -443,6 +490,7 @@ textarea {
 #input-preflight-status[data-state="ready"] { color: var(--success); background: #e9f7ef; }
 #input-preflight-status[data-state="blocked"], #input-preflight-status[data-state="error"] { color: var(--danger); background: #fdeceb; }
 .input-preflight-issues li { color: var(--danger); }
+.input-preflight-issues .http-notice-action { display: block; margin: 4px 0 0; }
 .workflow-input-content ::selection { background: #d6eaff; color: var(--text); }
 
 @media (max-width: 900px) {

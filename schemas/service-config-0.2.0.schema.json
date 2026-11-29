@@ -4,6 +4,15 @@
   "title": "skill2workflow self-hosted service configuration",
   "type": "object",
   "additionalProperties": false,
+  "$defs": {
+    "credentialHandle": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z]",
+      "not": {"pattern": "[^A-Za-z0-9_.-]"}
+    }
+  },
   "required": [
     "schema_version",
     "service",
@@ -55,6 +64,10 @@
         },
         "storage": {
           "const": "sqlite"
+        },
+        "recurring_dispatch_enabled": {
+          "type": "boolean",
+          "default": true
         }
       }
     },
@@ -83,6 +96,23 @@
         "directory": {
           "type": "string",
           "minLength": 1
+        },
+        "lark_tenant_access_token": {
+          "description": "Optional Feishu tenant-token references. Omit or use null for directory credentials alone. Never put the App Secret or token here.",
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["handle", "app_id", "app_secret_handle"],
+          "properties": {
+            "handle": {"$ref": "#/$defs/credentialHandle"},
+            "app_secret_handle": {"$ref": "#/$defs/credentialHandle"},
+            "app_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "not": {"pattern": "[\\r\\n\\u0000]"}
+            }
+          },
+          "$comment": "Runtime also checks that the two handles differ and that app_id fits in 256 UTF-8 bytes."
         }
       }
     }

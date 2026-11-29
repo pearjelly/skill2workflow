@@ -7,6 +7,42 @@ requests, input values, or other workflow content into the diff output.
 
 ## Structural Diff
 
+Bundle and published-version comparisons distinguish JSON values even inside
+nested arrays and objects: a boolean `true`, an integer `1`, and a decimal
+`1.0` are different in the parsed DSL. Object key order is ignored. Nodes
+and edges are matched by ID, but array order inside a node (such as a request
+body) is significant. This is a structural comparison, not a prediction that
+every change will alter the business outcome.
+
+For unpublished DSL files, use [`diff BEFORE AFTER`](authoring.md#compare-two-local-drafts)
+instead. It does not require a version bump or a registry.
+
+### Publish a reviewed local draft
+
+When reviewing a draft, save `to.candidate_checksum` from the diff report
+with your decision. Use that recorded value when publishing the file:
+
+```bash
+skill2workflow publish after.json --state-dir ./control --storage sqlite \
+  --expected-candidate-checksum "$REVIEWED_CHECKSUM"
+```
+
+Do not calculate a new checksum from the incoming file at publish time. If
+someone edited it after review, the command exits nonzero without opening
+the state directory or appending an audit event. Compare the revised draft
+and review the change before trying again. JSON formatting and the source
+`workflow.status` do not change the candidate; the published status is always
+`published`. A matching pin does not replace an existing immutable version,
+authorize publication, or trigger a run.
+
+`authoring-publish` and `bundle-publish` accept the same option. They still
+verify their entire source first. For a Bundle, the candidate checksum
+identifies the DSL that will be published; [the archive digest](workflow-bundles.md#hand-off-the-exact-archive-you-reviewed)
+identifies the exact bytes handed over. You can require both. Omitting
+`--expected-candidate-checksum` preserves existing publication behavior.
+
+### Compare published versions
+
 Run the diff against exact published versions:
 
 ```bash
@@ -69,11 +105,11 @@ both the alias registry and the audit chain unchanged. This is the production
 concurrency contract; JSON storage remains the dependency-light local
 evaluation mode and does not provide cross-process transaction coordination.
 
-SQLite promotion reads the target directly and streams only records belonging to
-that workflow while removing the alias. It does not materialize unrelated
-workflow versions in the global registry before the transaction. This bounds
-promotion source memory by the selected workflow's version history while
-preserving the same alias uniqueness and CAS semantics.
+SQLite promotion reads the target directly and looks up only the records
+holding the selected alias. It does not decode unrelated versions, even
+those belonging to the same workflow. Registry updates, alias index changes,
+and the audit append commit together; a failed audit write does not move
+the alias. The index does not replace target artifact verification.
 
 ## Atomic Publication and Deprecation
 

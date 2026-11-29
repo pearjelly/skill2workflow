@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/recurring-schedule-edit-state-0.1.0.schema.json",
+  "title": "skill2workflow recurring schedule edit state",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "schedule_id", "workflow_id", "workflow_version", "status",
+    "enabled", "starts_at", "next_run_at", "interval_seconds", "missed_run_policy", "revision"
+  ],
+  "properties": {
+    "schema_version": {"const": "skill2workflow-recurring-schedule-edit-state-0.1.0"},
+    "schedule_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Schedule identifier consisting of letters, numbers, periods, underscores, or hyphens."
+    },
+    "workflow_id": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "workflow_version": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "status": {"enum": ["active", "disabled"]},
+    "enabled": {"type": "boolean"},
+    "starts_at": {"type": "string", "format": "date-time", "maxLength": 64},
+    "next_run_at": {"type": "string", "format": "date-time", "maxLength": 64},
+    "interval_seconds": {"type": "integer", "minimum": 1, "maximum": 31536000},
+    "missed_run_policy": {"enum": ["latest", "skip"]},
+    "revision": {"type": "string", "minLength": 41, "maxLength": 41, "pattern": "^schedrev_[0-9a-f]{32}$"}
+  },
+  "if": {"properties": {"enabled": {"const": true}}},
+  "then": {"properties": {"status": {"const": "active"}}},
+  "else": {"properties": {"status": {"const": "disabled"}}}
+}

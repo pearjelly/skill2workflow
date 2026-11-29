@@ -7,10 +7,13 @@ signature, or a claim of complete historical export.
 
 ## Preconditions and command
 
-Stop or otherwise coordinate writes when a stable point-in-time window is
-required. The command verifies the complete local SQLite audit chain before it
-reads the bounded page and writes nothing if that verification is not `valid`.
-JSON/JSONL state is intentionally rejected.
+The command verifies the complete local SQLite audit chain and reads the
+bounded page from the same read-only snapshot. A concurrent append cannot put
+events newer than the verified chain head into that export. It writes nothing
+if the chain is not `valid`; missing state and unsealed legacy chains are not
+initialized or migrated by this command. JSON/JSONL state is intentionally
+rejected. The snapshot describes one point in time, not later changes. Long
+verification may delay writers depending on SQLite journal mode.
 
 ```bash
 skill2workflow audit-evidence \
@@ -59,11 +62,37 @@ bounded event fields, exact filter correspondence, ascending page sequence,
 and cursor/truncation consistency. Its compact output contains only `valid`,
 event count, truncation, and head digest. The public shape is published as
 [`schemas/audit-evidence-0.1.0.schema.json`](../schemas/audit-evidence-0.1.0.schema.json).
+Invalid UTF-8, JSON, or parser depth errors are reported with fixed text rather
+than parser details. The file verifier compares exceptionally long JSON integer
+tokens without converting them to arbitrary-precision integers. This preserves
+the existing integer contract without depending on interpreter conversion
+limits. The byte limit is not a time limit: run verification of untrusted files
+under an operator-controlled time and resource limit when that matters; the
+verifier does not impose one itself.
 
 This is a structural/redaction check, not an authenticity signature, proof of
 the exporting host, proof that the page was a complete history, or a fresh
 verification of the source SQLite database. Keep the expected digest or use an
 operator-approved authenticated channel when provenance matters.
+
+To additionally check that the envelope is arithmetically consistent with a
+first page from the declared chain, opt in:
+
+```bash
+skill2workflow audit-evidence-verify /path/to/audit-window.json --check-page-consistency
+```
+
+This checks the page total against the declared chain count, the expected
+first-page length and truncation, and the cursor against the oldest returned
+sequence. Filtered totals may be lower than the chain count; sequence numbers
+may have gaps after retention. It cannot prove that the page came from the
+declared chain or from one snapshot, and it is not an authenticity check.
+Earlier `0.1.0` exporters read the chain and page separately, so concurrent
+writes could produce a structurally valid file that fails this optional check.
+The default verifier preserves that historical count behavior. As required
+by the schema, a boolean `window.returned` is rejected even though older
+verifiers could mistake it for an integer. New exports perform the optional
+consistency check before writing the file.
 
 ## Sensitive-data and filesystem boundary
 
@@ -84,9 +113,12 @@ directory.
 
 An invalid chain, legacy JSON/JSONL state, unsupported local filesystem safety
 primitives, malformed filters, or output failure leaves no export. The command
-does not repair the audit chain, retry connectors, mutate state, acquire a
-scheduler lease, upload evidence, sign/encrypt output, or reconcile provider
-outcomes. Use the verified offline backup path for durable full-state retention.
+issues no SQL writes to the source database and does not repair its audit chain.
+SQLite may nevertheless create or retain `-wal` and `-shm` sidecar files when
+reading a WAL-mode database; read-only SQL does not promise zero filesystem
+changes. The command does not retry connectors, acquire a scheduler lease,
+upload evidence, sign/encrypt output, or reconcile provider outcomes. Use the
+verified offline backup path for durable full-state retention.
 
 ## Evidence
 

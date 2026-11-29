@@ -33,6 +33,30 @@ Create a JSON document such as:
 
 The runtime derives the trigger source as `recurring-schedule:<schedule.id>` and derives one idempotency key per scheduled occurrence. Callers cannot override the source. Trigger input is persisted in run context, so it must not contain secrets. The canonical UTF-8 JSON input object is capped at 1 MiB, matching CLI, webhook, and one-shot schedule triggers; oversized definitions are rejected before persistence.
 
+Configuration validation rejects an unusable prefix before creation or a full
+update. `idempotency_key_prefix` accepts **1–102 ASCII bytes**, using only
+letters, digits, `_`, `.`, `:`, or `-`. Each generated key appends `:` and a
+25-byte UTC timestamp, leaving a 128-byte trigger key. When the prefix is
+omitted it defaults to the schedule ID, which must satisfy the same limit;
+otherwise supply an explicit valid prefix. An explicit prefix must be a
+nonempty string.
+
+Previously stored invalid prefixes remain readable and can be disabled or
+retired. They are never rewritten automatically. Enabling one, or applying an
+ordinary patch that leaves it enabled, is refused until the prefix is fixed.
+An already-active legacy definition can still produce a failed dispatch without
+starting a run. Use [prefix-only repair](remote-schedule-patch.md#repair-only-an-unusable-key-prefix)
+with the observed `next_run_at` and `revision` to preserve input and dispatch
+progress without overwriting another configuration edit.
+The installed client safely encodes a previously stored non-ASCII schedule
+ID for remote maintenance; the repaired key prefix itself must still be ASCII.
+
+Inspect a failed dispatch and its run/audit evidence before taking action; the
+scheduler does not automatically replay a failed occurrence. Changing the
+prefix changes subsequent idempotency keys, so review the consequences and use
+the existing controlled update and recovery procedures. Do not assume an
+external effect did or did not occur merely from a failed dispatch.
+
 The public JSON Schema is [`schemas/recurring-schedule-0.2.0.schema.json`](../schemas/recurring-schedule-0.2.0.schema.json).
 
 ## Missed-run Policy
@@ -53,9 +77,30 @@ Dispatch uses claim-before-execute inside a SQLite transaction. The scheduler fi
 | `completed` | The trigger returned a durable run and trigger id. |
 | `failed` | Invocation raised an error; only the error type is retained. |
 | `skipped` | The declared `skip` policy omitted a missed range. |
-| `uncertain` | A previous owner lost its lease after claiming and before recording a terminal result. |
+| `uncertain` | The previous owner did not record a terminal result, or the claimed request could not be admitted safely. |
 
-On restart, an expired `claimed` record becomes `uncertain`. It is not retried automatically because the external effect might already have happened. An operator must inspect the workflow or connector result before deciding on a new manual action.
+Each new claim also records a private fingerprint of its exact trigger request
+in that transaction. If the workflow ID, requested version/alias, input or
+key prefix changes before the request is read for invocation, that claim
+stays `uncertain` with `DispatchRequestChanged`; an unreadable request gets
+`DispatchRequestUnavailable`. Neither is automatically retried. A later
+occurrence can use the edited definition. Interval-only edits do not change
+the trigger request. A stable alias is still resolved at trigger admission;
+use an exact version when an occurrence must target that version.
+
+After acquiring the scheduler lease and before admitting new work, the service
+or manual runner moves leftover `claimed` records to `uncertain`. This includes
+records whose individual claim expiry is later than the former owner's global
+lease. They are not retried automatically because the external effect might
+already have happened. Inspect workflow and provider evidence before taking a
+new manual action.
+
+When the dispatch record lacks a run ID, use
+[read-only run lookup](remote-schedule-dispatch-reviews.md#find-the-run-behind-a-dispatch).
+It does not change the dispatch or substitute for provider evidence.
+The [real-process crash drill](interrupted-recovery.md#fault-drill) covers
+this recovery path from an in-flight scheduled request through read-only
+lookup and an explicit review that does not replay it.
 
 After that inspection, an operator may persist one explicit review without
 changing the dispatch status. The review outcome is one of
@@ -71,8 +116,7 @@ updates each claim as it is read. The long-running service takeover applies a
 fixed 100-row batch boundary, renews the lease between full batches, and keeps
 each write transaction bounded; a large dispatch ledger therefore cannot turn
 restart recovery into one unbounded lease-held write or unbounded source read.
-The `uncertain`
-transition, no-automatic-retry rule, and return count are unchanged.
+The `uncertain` transition never authorizes an automatic retry.
 
 This design suppresses duplicate claims in one SQLite state directory, but it is not exactly-once. A crash can leave execution outcome uncertain, and a downstream system can still accept a duplicate if an operator retries. Use provider-native idempotency for effectful connectors and treat `schedule-dispatches` as the recovery ledger.
 
@@ -80,7 +124,79 @@ This design suppresses duplicate claims in one SQLite state directory, but it is
 
 All SQLite scheduling paths share one global SQLite lease. The active service renews it while dispatching. A second process using the same state directory may run as a standby, but its `GET /readyz` returns HTTP 503 until it owns the lease. After a graceful active shutdown, the standby acquires the released lease and becomes ready. After a crash, takeover waits for lease expiry and marks stale claims `uncertain` before dispatching new work.
 
-Only the lease owner dispatches. The lease coordinates service processes that share one local SQLite filesystem; it is not a distributed lock for network filesystems or multiple independent databases. Do not run `schedule-run-due` concurrently with the service: the command respects the same lease and fails if another dispatcher owns it.
+A dispatcher acquires the lease before selecting work. The lease coordinates service processes that share one local SQLite filesystem; it is not a distributed lock for network filesystems or multiple independent databases. Do not run `schedule-run-due` concurrently with the service: the command fails if another dispatcher already owns the lease, but see the expiry limitation below.
+
+Live acquisition, renewal, claim recovery, and claiming due work read the lease
+clock after acquiring the scheduler database's writer lock. A renewal that
+obtains the writer after expiry cannot extend the old lease. Claiming due work
+rechecks ownership before committing; a refused transaction leaves the schedule
+and dispatch ledger unchanged. The `--now` option still selects which
+occurrences are due and does not change the live lease clock.
+
+[Guarded offline SQLite approval](human-approval.md#bind-a-decision-to-an-observed-gate)
+uses the same lease. It refuses while an active service or another local
+operation owns it, and does not select or dispatch any schedules.
+
+### Remote operator writes during takeover
+
+Remote create, update, patch (including prefix repair), enable/disable,
+retirement and uncertain-dispatch review require the ready service. After
+obtaining the SQLite writer lock, the service checks that its original
+recovery generation still applies and that its lease is still owned and
+unexpired. A request that read its body or waited for SQLite during takeover
+cannot write from the old service, even if that same process later recovers
+and becomes ready again. The refusal is HTTP `503` with
+`{"error":"service is not ready"}`, without a scheduler change or a
+successful-mutation audit event. Authentication may already have been audited.
+
+During graceful shutdown, a request admitted while ready can finish while
+the same lease remains valid; new remote writes are refused. Read-only
+schedule inventory and edit-state reads remain available on a standby.
+After a refusal, wait for the active service to become ready and re-read
+[the edit state](remote-schedule-update.md#read-the-revision-before-editing)
+or [dispatch evidence](remote-schedule-dispatch-reviews.md) before resubmitting.
+Other failures can still occur after a commit; a generic `503` or disconnect
+does not by itself prove that an edit was not applied.
+For a guarded update, patch, prefix repair or enable/disable action, opt in to a
+[durable outcome receipt](remote-schedule-update.md#recover-an-unconfirmed-update)
+before sending the request so you can check it without resubmitting the definition.
+
+This applies to remote operator writes to the scheduler database. It does
+not change local authoring commands, define a fence for in-flight provider
+requests, or guarantee exactly-once delivery.
+
+### Manual scheduler lease
+
+The manual SQLite `schedule-run-due` lease lasts 60 seconds and is renewed
+in the background while its batch runs. The command checks ownership before
+and after each one-shot trigger and before admitting each recurring trigger;
+renewal errors or observed lease loss stop further admission and cause the
+command to fail. Claimed recurring triggers not admitted are marked
+`uncertain` when possible. An already admitted trigger can still complete or
+cause an external effect, and a one-shot schedule can remain pending after
+its trigger completes. Inspect its run and idempotency receipt before retrying.
+These checks are not an atomic fence around remote requests: pauses, clock
+changes, storage failure, and lease takeover can still overlap with an
+in-flight or already admitted request. Do not start the service or another
+due-run command until the manual command has actually exited. A batch limit
+does not guarantee an individual request finishes before lease expiry.
+
+If `schedule-run-due` acquires the lease but stale-claim recovery raises an
+error, it attempts to release its own lease before returning the error. It
+does not release a lease already taken over by a different owner. This does not
+repair a corrupt claim or replay an uncertain effect; investigate and repair
+the underlying problem before retrying. A process crash or failed SQLite lease
+release can still require waiting for lease expiry.
+
+The service returns to standby after ordinary lease loss during recovery. If
+another worker has already observed expiry and closed admission, a pending
+renewal committing does not reopen the old generation; the next heartbeat
+runs recovery before admitting work again. A
+storage or invalid-state failure still fails closed: an initial startup failure
+closes the listener and attempts lease cleanup; a standby that fails recovery
+after takeover stays not ready and attempts to release its lease. Inspect the
+durable state and provider evidence, repair the underlying issue, and restart
+the failed instance; do not replay uncertain work automatically.
 
 When manually draining a large backlog, use `schedule-run-due --max-items N`
 with `N` from `1` through `100`. The invocation claims and processes at most
@@ -89,9 +205,21 @@ the remaining due records for a later invocation. Omitting the option retains
 the historical complete-batch behavior.
 
 During graceful service shutdown, the dispatcher closes its admission gate before
-the process releases the lease. A dispatch that already passed that gate may
-finish and record `completed`, `failed`, or `uncertain` evidence; no new
-scheduled trigger begins after `draining` is published.
+the process releases the lease. The gate is checked separately for each
+claimed trigger, not just once per batch. A trigger admitted before draining
+may still start or finish; none is admitted afterward. Remaining claimed but
+unadmitted entries are recorded as `uncertain` with the fixed error type
+`DispatchNotAdmitted` and are not replayed automatically. If recording fails or
+the process crashes, normal stale-claim recovery still applies. Inspect the
+ledger and any provider evidence before manual follow-up.
+
+The service checks the original recovery generation and shutdown admission in
+the transaction that claims due work, and checks ownership and recovery for each
+claimed trigger. Losing and later reacquiring a lease does not reopen an older
+batch; an obsolete batch waiting for the writer cannot advance an occurrence.
+Unadmitted claims are conservatively recorded as `uncertain` when possible.
+These checks are not atomic with external requests: a previously admitted
+request can still start or finish after lease loss and can have provider effects.
 
 The long-running service scheduler applies the same fixed `1` through `100`
 batch boundary on every polling pass. A larger due backlog remains eligible
@@ -111,9 +239,35 @@ pending cooperative cancellation wins the race. Audit emission is reconciled
 with the same retry-safe missing-event path used by operator actions.
 
 Only the current scheduler lease owner performs the sweep; a standby takes it
-over after lease acquisition. Each pass is capped at 256 candidates. The
-standalone JSON/SQLite executor still checks deadlines at its own safe points,
-but does not run a background sweeper.
+over after lease acquisition. Each pass selects up to 256 due runs in deadline
+order, with run ID as the tie-breaker. A compact SQLite index excludes runs
+without a deadline, future deadlines, and pending cancellations before the
+sweep loads complete state. Expiry still rechecks the persisted execution
+deadline in the same transaction. A backlog can take several passes; this
+cadence is not a per-run expiry latency guarantee.
+The poll interval uses monotonic time; eligibility still uses UTC wall time
+against the persisted deadline. See [deadline gauges](observability.md#metric-contract)
+to distinguish outstanding due work from a sweep that has not completed.
+
+Periodic expiry runs on a separate worker from recurring dispatch and
+heartbeat renewal. An outbound connector waiting for a response does not
+directly block expiry of an unrelated waiting run. The worker starts new
+passes only after lease recovery. It rechecks the admitting recovery generation
+and live lease after acquiring each SQLite writer for run changes or audit
+repair. Losing ownership stops that pass without recording sweep success.
+Shutdown stops new passes, waits for an admitted pass to finish, then releases
+the lease. A storage failure still closes scheduler readiness.
+
+A separate page of up to 256 workflow-timeout run IDs lets the same owner
+revisit missing audit evidence even while new deadlines expire. Already-audited
+runs do not require a complete state read. If ownership changes after a run
+commit but before the audit append, the committed timeout stands and the next
+owner can repair its missing event from durable state. A restart begins the
+repair scan again. The repair adds only missing terminal evidence and
+does not rewrite or duplicate an existing terminal event, including an older
+event with a different timestamp. This is not a reconstruction of all audit
+history. The standalone JSON/SQLite executor still checks deadlines at its own
+safe points, but does not run a background sweeper.
 
 ## Operator Commands
 
@@ -158,9 +312,12 @@ PYTHONPATH=src python3 -m skill2workflow.cli schedule-dispatch-review-get \
 Remote operators can update an existing recurring definition through the
 authenticated `PUT /api/v1/recurring-schedules/{schedule_id}` route. The
 protected `service-recurring-schedule-update` command requires the last
-observed `next_run_at` value as a compare-and-swap token, so a concurrent
-dispatch produces a safe `409` instead of silently resetting progress. See
-[`remote-schedule-update.md`](remote-schedule-update.md).
+observed `next_run_at` so a concurrent dispatch produces a safe `409`.
+Use [`service-recurring-schedule-get`](remote-schedule-update.md#read-the-revision-before-editing)
+to read that cursor and the configuration revision together. Pass
+`--expected-revision` as well to prevent overwriting another edit at the
+same cursor. Use a [patch](remote-schedule-patch.md) when trigger input should
+remain untouched.
 
 Retire a schedule only after disabling it and confirming the latest
 `next_run_at`:
@@ -169,6 +326,7 @@ Retire a schedule only after disabling it and confirming the latest
 PYTHONPATH=src python3 -m skill2workflow.cli service-recurring-schedule-delete \
   schedule_hourly_report \
   --expected-next-run-at 2026-08-11T01:00:00+00:00 \
+  --expected-revision schedrev_0123456789abcdef0123456789abcdef \
   --service-url http://127.0.0.1:8080 \
   --auth-token-file /run/secrets/skill2workflow-ingress-token
 ```
@@ -229,6 +387,22 @@ PYTHONPATH=src python3 -m skill2workflow.cli schedule-run-due \
 ```
 
 The legacy `skill2workflow-schedule-0.1.0` format remains a local one-shot JSON schedule for evaluation and compatibility. Each one-shot document is capped at a fixed 2 MiB UTF-8 envelope on save and every read path; an oversized or growing file fails closed before JSON normalization. The long-running service dispatches only the durable `0.2.0` SQLite contract.
+
+New recurring definitions, including remote creates, reject an id already
+occupied by a one-shot file, even if that file is corrupt or a dangling
+symlink. Local one-shot creation likewise rejects an id already present in the
+recurring table, even if its definition is corrupt. Existing historical
+cross-kind collisions are not migrated, and an identical retry of an existing
+recurring definition remains idempotent. SQLite-mode local one-shot adds and
+recurring creates through the supported local or remote entry points serialize
+their conflict check and write with the shared scheduler database's writer lock.
+The lock is held during the file write, so slow or stalled storage can delay
+other scheduler writes or cause a lock timeout. This is not an atomic
+filesystem/SQLite transaction: a file-write or SQLite commit failure can leave
+a partial or complete file despite an error. Inspect it before retrying. Direct
+file changes, direct one-shot store writes and JSON-storage writers do not
+participate in the lock. Protect the state directory and coordinate those
+writers separately.
 
 The remote create path is documented in
 [`remote-schedule-create.md`](remote-schedule-create.md). It is retry-safe for

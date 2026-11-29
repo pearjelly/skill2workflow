@@ -37,7 +37,7 @@ function setup() {
   };
   context.Blob = class {constructor(parts) { this.parts = parts; }};
   context.URL = {createObjectURL(value) { blob = value; return 'blob:local-test'; }, revokeObjectURL() {}};
-  const expose = `window.graphTest = {cacheElements, registerNodeTypes, saveGraph, renderInspector,
+  const expose = `window.graphTest = {cacheElements, registerNodeTypes, saveGraph, renderInspector, updateSelectedNode, workflowDslFromGraph, workflowFromEditor,
     get graph() {return graph;}, get source() {return currentWorkflowDsl;},
     addType(type) {const node=LiteGraph.createNode('skill2workflow/'+type);
       node.properties.workflow_node_id='test_'+type; graph.add(node); return node;},
@@ -71,6 +71,91 @@ function writeBack(graph, workflow=fixture) {
       workflow:fs.existsSync(output) ? JSON.parse(fs.readFileSync(output, 'utf8')) : null};
   } finally { fs.rmSync(directory, {recursive:true, force:true}); }
 }
+
+test('browser export and real CLI write-back agree on imported HTTP policy edits', () => {
+  for (const configured of [false, true]) {
+    const workflow = clone(fixture);
+    const item = workflow.nodes.find(node => node.type === 'step');
+    item.type = 'tool_call';
+    item.connector = {id:'http',kind:'http',request:{url:'https://example.invalid/read'}};
+    if (configured) Object.assign(item.connector.request, {response_mode:'metadata',allowed_origins:['https://example.invalid']});
+    const initial = setup(); initial.api.load(workflow); const graph = initial.save();
+    const visual = graph.nodes.find(node => node.properties.workflow_node_id === item.id);
+    Object.assign(visual.properties.connector.request, {response_mode:'full',allowed_origins:['https://api.example.invalid']});
+    const imported = setup(); imported.api.loadGraph(graph);
+    const browser = clone(imported.api.workflowDslFromGraph());
+    const cli = writeBack(graph, workflow);
+    assert.equal(cli.status, 0, cli.message);
+    assert.deepEqual(browser, cli.workflow);
+    assert.deepEqual(clone(imported.api.source), workflow);
+  }
+});
+
+test('legacy HTTP metadata round-trips literally through browser DSL, saved graph and CLI', () => {
+  for (const value of [null, false, 0, ['https://example.invalid/not-a-string'], {b:[true],a:1}]) {
+    const workflow=clone(fixture), item=workflow.nodes[1]; item.type='tool_call';
+    item.connector={id:'http',kind:'http',request:{method:value,url:value,headers:value}};
+    const ui=setup(); ui.api.load(workflow); ui.api.renderInspector(ui.node(item.id));
+    assert.equal(ui.elements.get('http-url-feedback').hidden,false);
+    const expected=clone(workflow);
+    ui.node('start').title=expected.nodes.find(n=>n.id==='start').title='Reviewed title';
+    assert.deepEqual(clone(ui.api.workflowDslFromGraph()),expected);
+    assert.deepEqual(clone(ui.api.workflowFromEditor()),expected);
+    const saved=ui.save(); assert.deepEqual(saved.extra.source_workflow,expected);
+    const cli=writeBack(saved,workflow);
+    assert.equal(cli.status,0,cli.message); assert.deepEqual(cli.workflow,expected);
+    assert.deepEqual(clone(ui.api.source),workflow);
+  }
+});
+
+test('a displayed non-text HTTP value is not an implicit string edit; a typed replacement is', () => {
+  const workflow=clone(fixture), item=workflow.nodes[1]; item.type='tool_call';
+  item.connector={id:'http',kind:'http',request:{method:['POST'],url:['https://example.invalid/request'],headers:null}};
+  const ui=setup(); ui.api.load(workflow); ui.api.renderInspector(ui.node(item.id));
+  const method=ui.elements.get('node-http-method'), url=ui.elements.get('node-http-url');
+  assert.equal(method.value,''); assert.equal(url.value,'');
+  assert.match(method.placeholder,/non-text/i); assert.match(url.placeholder,/non-text/i);
+  url.value=item.connector.request.url[0]; ui.api.updateSelectedNode();
+  method.value='POST'; ui.api.updateSelectedNode();
+  const expected=clone(workflow);
+  expected.nodes[1].connector.request={method:'POST',url:url.value,headers:null};
+  assert.deepEqual(clone(ui.api.workflowFromEditor()),expected);
+  assert.deepEqual(writeBack(ui.save(),workflow).workflow,expected);
+  assert.deepEqual(clone(ui.api.source),workflow);
+});
+
+test('an ill-typed HTTP metadata edit stays in the recovery graph, not the embedded or exported DSL', () => {
+  for(const [key,value] of [['url',['https://private-canary.invalid']],['method',['POST']],['headers',null]]){
+    const workflow=clone(fixture),item=workflow.nodes[1];item.type='tool_call';
+    item.connector={id:'http',kind:'http',request:{url:'https://example.invalid',method:'GET',headers:{}}};
+    const ui=setup();ui.api.load(workflow);
+    ui.node(item.id).properties.connector.request[key]=value;
+    assert.throws(()=>ui.api.workflowDslFromGraph(),new RegExp('connector.request.'+key));
+    const saved=ui.save();
+    assert.deepEqual(saved.nodes.find(n=>n.properties.workflow_node_id===item.id).properties.connector.request[key],value);
+    assert.deepEqual(saved.extra.source_workflow,workflow);
+    const cli=writeBack(saved,workflow);assert.equal(cli.status,1);assert.equal(cli.workflow,null);
+    assert.match(cli.message,new RegExp('connector.request.'+key));assert.doesNotMatch(cli.message,/private-canary/);
+    ui.node(item.id).properties.connector.request[key]=key==='headers'?{'X-Reviewed':'yes'}:'reviewed';
+    if(key==='url')ui.node(item.id).properties.connector.request.url='https://example.invalid/reviewed';
+    const fixed=ui.save(),result=writeBack(fixed,workflow);
+    assert.equal(result.status,0,result.message);assert.deepEqual(result.workflow,fixed.extra.source_workflow);
+  }
+});
+
+test('recovery graph retains malformed HTTP policy and real CLI accepts its corrected version', () => {
+  const workflow=clone(fixture), item=workflow.nodes[1];item.type='tool_call';
+  item.connector={id:'http',kind:'http',request:{url:'https://example.invalid',response_mode:'metadata',allowed_origins:['https://example.invalid']}};
+  const initial=setup();initial.api.load(workflow);const graph=initial.save();
+  graph.nodes.find(node=>node.properties.workflow_node_id===item.id).properties.connector.request.response_mode='invalid';
+  const imported=setup();imported.api.loadGraph(graph);const saved=imported.save();
+  assert.ok(saved);assert.match(imported.elements.get('status-pill').textContent,/HTTP policy invalid/i);
+  assert.deepEqual(saved.extra.source_workflow,workflow);
+  const rejected=writeBack(saved,workflow);assert.equal(rejected.status,1);assert.match(rejected.message,/response_mode/);
+  saved.nodes.find(node=>node.properties.workflow_node_id===item.id).properties.connector.request.response_mode='full';
+  const repaired=writeBack(saved,workflow);assert.equal(repaired.status,0,repaired.message);
+  assert.equal(repaired.workflow.nodes[1].connector.request.response_mode,'full');
+});
 
 test('Save Graph materializes titles omitted by the real pinned LiteGraph serializer', () => {
   const context = setup();
@@ -145,6 +230,114 @@ test('title completion never repairs explicit blanks, changed identities or topo
   assert.match(writeBack(identity).message, /graph node set does not match/);
 });
 
+test('a graph with changed node set is saved for recovery and rejected by real CLI write-back', () => {
+  for (const action of ['add', 'remove']) {
+    const context = setup();
+    if (action === 'add') context.api.addType('step');
+    else context.api.graph.remove(context.node('end'));
+    const graph = context.save();
+    assert.ok(graph, action);
+    assert.match(context.elements.get('status-pill').textContent, /graph saved.*node mismatch/i);
+    const result = writeBack(graph);
+    assert.equal(result.status, 1, action);
+    assert.match(result.message, /graph node set does not match workflow DSL/, action);
+  }
+});
+
+test('real CLI refuses explicit node type conflicts and accepts omitted legacy metadata', () => {
+  const context=setup();const base=context.save();
+  for(const change of ['graph_type','property_type','both']){
+    const graph=clone(base);const node=graph.nodes.find(item=>item.properties.workflow_node_id===fixture.nodes[1].id);
+    if(change==='graph_type'||change==='both')node.type='skill2workflow/tool_call';
+    if(change==='property_type'||change==='both')node.properties.node_type='tool_call';
+    const result=writeBack(graph);assert.equal(result.status,1,change);assert.match(result.message,/node type.*workflow DSL/i);
+  }
+  const legacy=clone(base);for(const node of legacy.nodes){delete node.type;delete node.properties.node_type;}
+  const result=writeBack(legacy);assert.equal(result.status,0,result.message);assert.deepEqual(result.workflow,fixture);
+});
+
+test('real CLI preserves omitted HTTP request fields from the source workflow', () => {
+  const workflow=clone(fixture),node=workflow.nodes[1];node.type='tool_call';
+  node.connector={id:'http',kind:'http',request:{url:'https://example.invalid/read',method:'POST',
+    headers:{'X-Synthetic':'value'},body:{message:'synthetic'},timeout_ms:1000,allowed_origins:['https://example.invalid']}};
+  const context=setup();context.api.load(workflow);const original=context.save();
+  for(const missing of ['request','null','url','body','allowed_origins']){
+    const graph=clone(original),binding=graph.nodes.find(n=>n.properties.workflow_node_id===node.id).properties.connector;
+    if(missing==='request')delete binding.request;
+    else if(missing==='null')binding.request=null;
+    else delete binding.request[missing];
+    const result=writeBack(graph,workflow);assert.equal(result.status,0,missing+': '+result.message);
+    assert.deepEqual(result.workflow,workflow,missing);
+  }
+});
+
+test('special node identifiers survive browser export and real CLI write-back', () => {
+  for (const id of ['__proto__', 'constructor', 'toString']) {
+    const workflow=clone(fixture), old=workflow.nodes[1].id;workflow.nodes[1].id=id;
+    if(workflow.entry===old)workflow.entry=id;
+    for(const node of workflow.nodes)for(const key of ['on_success','on_failure','on_fallback'])if(node[key]===old)node[key]=id;
+    for(const edge of workflow.edges){if(edge.from===old)edge.from=id;if(edge.to===old)edge.to=id;}
+    const context=setup();context.api.load(workflow);const graph=context.save();
+    assert.ok(graph,id);const result=writeBack(graph,workflow);
+    assert.equal(result.status,0,id+': '+result.message);assert.deepEqual(result.workflow,workflow,id);
+  }
+});
+
+test('fallback transitions retain their own slot through browser export and CLI write-back', () => {
+  for(const failure of [true,false]){
+    const workflow=clone(fixture),node=workflow.nodes[4];node.type='tool_call';node.connector={id:'http',kind:'http'};
+    node.on_fallback=workflow.nodes[1].id;
+    if(!failure){delete node.on_failure;workflow.edges=workflow.edges.filter(edge=>!(edge.from===node.id&&edge.label==='failure'));}
+    workflow.edges.push({id:'fallback-edge',from:node.id,to:node.on_fallback,label:'fallback'});
+    const context=setup();context.api.load(workflow);const graph=context.save();assert.ok(graph);
+    const graphNode=graph.nodes.find(item=>item.properties.workflow_node_id===node.id);
+    assert.deepEqual(graphNode.outputs.map(output=>output.name),failure?['success','failure','fallback']:['success','fallback']);
+    const link=graph.links.find(item=>item[1]===graphNode.id&&item[2]===graphNode.outputs.length-1);
+    assert.ok(link,'fallback link');
+    const result=writeBack(graph,workflow);assert.equal(result.status,0,result.message);assert.deepEqual(result.workflow,workflow);
+  }
+});
+
+test('graph-only recovery includes derived fallback links when explicit edges are absent', () => {
+  const workflow=clone(fixture),node=workflow.nodes[4];node.type='tool_call';node.connector={id:'http',kind:'http'};
+  node.on_fallback=workflow.nodes[1].id;workflow.edges=[];
+  const context=setup();context.api.load(workflow);const graph=context.save();assert.ok(graph);
+  const graphNode=graph.nodes.find(item=>item.properties.workflow_node_id===node.id);
+  const slot=graphNode.outputs.findIndex(output=>output.name==='fallback');assert.ok(slot>=0);
+  assert.ok(graph.links.some(link=>link[1]===graphNode.id&&link[2]===slot));
+  assert.equal(context.elements.get('status-pill').textContent,'Graph saved');
+});
+
+test('legacy failure and fallback edge labels round-trip through the real CLI unchanged', () => {
+  for(const branch of ['failure','fallback'])for(const label of [null,'next','legacy_hint']){
+    const workflow=clone(fixture),node=workflow.nodes[4];node.type='tool_call';node.connector={id:'http',kind:'http'};
+    let edge;
+    if(branch==='fallback'){
+      node.on_fallback=workflow.nodes[1].id;edge={id:'fallback-edge',from:node.id,to:node.on_fallback};workflow.edges.push(edge);
+    }else{edge=workflow.edges.find(item=>item.from===node.id&&item.label==='failure');delete edge.label;}
+    if(label!==null)edge.label=label;
+    const context=setup();context.api.load(workflow);const graph=context.save();
+    assert.equal(context.elements.get('status-pill').textContent,'Graph saved',branch+' '+label);
+    const result=writeBack(graph,workflow);assert.equal(result.status,0,branch+' '+label+': '+result.message);
+    assert.deepEqual(result.workflow,workflow,branch+' '+label);
+  }
+});
+
+test('real CLI accepts recovery and failure targets for existing graph branches', () => {
+  for(const branch of ['failure-to-recovery','success-to-failure']){
+    const workflow=clone(fixture),node=workflow.nodes[4];node.type='tool_call';node.connector={id:'http',kind:'http'};
+    if(branch==='failure-to-recovery'){
+      const edge=workflow.edges.find(e=>e.from===node.id&&e.label==='failure');node.on_failure=workflow.nodes[1].id;edge.to=node.on_failure;
+    }else{
+      const edge=workflow.edges.find(e=>e.from===node.id&&e.to===node.on_success);node.on_fallback=node.on_success;
+      workflow.edges.push({id:'fallback-edge',from:node.id,to:node.on_fallback,label:'fallback'});
+      node.on_success='failure';edge.to='failure';edge.label='success';
+    }
+    const context=setup();context.api.load(workflow);const graph=context.save();assert.ok(graph,branch);
+    const result=writeBack(graph,workflow);assert.equal(result.status,0,branch+': '+result.message);assert.deepEqual(result.workflow,workflow,branch);
+  }
+});
+
 test('invalid inspector input blocks graph download and valid saves announce success', () => {
   for (const graphOnly of [false,true]) {
     const context = setup();
@@ -163,6 +356,34 @@ test('invalid inspector input blocks graph download and valid saves announce suc
     assert.equal(context.downloads.length, 1);
     assert.equal(context.elements.get('status-pill').textContent, 'Invalid DSL');
   }
+});
+
+test('graph-only download cannot silently discard invalid input after selecting another node', () => {
+  const context = setup();const graph = context.save();delete graph.extra.source_workflow;
+  context.api.loadGraph(graph);
+  const node = context.api.graph._nodes.find(item => item.properties.node_type === 'step');
+  node.properties.connector = {id:'http',kind:'http',request:{url:'https://example.invalid'}};
+  context.api.renderInspector(node);
+  context.elements.get('node-http-body').value = '{';context.api.updateSelectedNode();
+  context.api.renderInspector(null);context.api.saveGraph();
+  assert.equal(context.downloads.length,1);assert.notEqual(context.elements.get('status-pill').textContent,'Graph saved');
+  context.api.renderInspector(node);assert.equal(context.elements.get('node-http-body').value,'{');
+  context.elements.get('node-http-body').value = 'null';context.api.updateSelectedNode();context.api.saveGraph();
+  assert.equal(context.downloads.length,2);assert.equal(context.elements.get('status-pill').textContent,'Graph saved');
+});
+
+test('graph-only direct save keeps invalid HTTP JSON private and recoverable across selection', () => {
+  const context=setup();const graph=context.save();delete graph.extra.source_workflow;context.api.loadGraph(graph);
+  const node=context.api.graph._nodes.find(item=>item.properties.node_type==='step');
+  node.properties.connector={id:'http',kind:'http',request:{url:'https://example.invalid'}};
+  context.api.renderInspector(node);context.elements.get('node-http-body').value='private-value-canary';
+  context.api.saveGraph();assert.equal(context.downloads.length,1);
+  const message=context.elements.get('validation-list').children.map(item=>item.textContent).join(' ');
+  assert.match(message,/Body JSON must be valid JSON/);assert.doesNotMatch(message,/private-value-canary|unexpected token/i);
+  context.api.renderInspector(null);context.api.renderInspector(node);
+  assert.equal(context.elements.get('node-http-body').value,'private-value-canary');
+  context.elements.get('node-http-body').value='null';context.api.updateSelectedNode();context.api.saveGraph();
+  assert.equal(context.downloads.length,2);assert.equal(context.elements.get('status-pill').textContent,'Graph saved');
 });
 
 test('Save Graph synchronizes pending allowlisted form edits before serialization', () => {

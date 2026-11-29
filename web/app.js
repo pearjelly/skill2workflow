@@ -5,10 +5,44 @@
   const WORKFLOW_VALIDATION_URL = "/api/v1/workflow-validations";
   const WORKFLOW_VALIDATION_SCHEMA_VERSION = "skill2workflow-local-workflow-validation-0.1.0";
   const MAX_SKILL_INPUT_BYTES = 2 * 1024 * 1024;
+  const MAX_SKILL_COMPILE_RESPONSE_BYTES = 2 * 1024 * 1024;
+  const LOCAL_REQUEST_DEADLINE_MS = 60000;
+  const MAX_EXAMPLE_RESPONSE_BYTES = 8 * 1024 * 1024;
+  const MAX_WORKFLOW_VALIDATION_RESPONSE_BYTES = 32 * 1024;
   const MAX_SKILL_COMPILE_REVIEW_COUNT = 10000;
   const MAX_WORKFLOW_VALIDATION_ERROR_COUNT = 100000;
   const MAX_WORKFLOW_VALIDATION_ERRORS = 100;
   const MAX_WORKFLOW_VALIDATION_NODE_INDEX = 100000;
+  const HTTP_URL_HINTS = {
+    incomplete: "Enter an HTTP(S) URL with a host.",
+    port_range: "Use a numeric port from 0 to 65535, or omit the port.",
+    port_syntax: "For compatibility across Python versions, use only digits 0–9 for a port from 0 to 65535, or omit it.",
+    userinfo: "Remove the username or password from the URL; configure credentials separately.",
+    path_encoding: "Percent-encode spaces, controls and non-ASCII characters in the URL path.",
+    query_encoding: "Percent-encode spaces, controls and non-ASCII characters in the query string.",
+    query_tab: "Replace the literal tab in the query string with %09.",
+  };
+  const KNOWN_WORKFLOW_VALIDATION_CODES = new Set([
+    "allowed_origin_entry_invalid", "allowed_origins_invalid", "allowed_origins_too_many",
+    "connector_binding_invalid", "connector_binding_missing", "connector_id_invalid", "duplicate_edge_id", "duplicate_node_id",
+    "edge_id_invalid", "edge_not_declared_by_transition", "edge_not_object", "edge_source_invalid", "edge_source_missing",
+    "edge_target_invalid", "edge_target_missing",
+    "edges_not_list", "end_node_missing", "entry_missing", "fallback_transition_unsupported",
+    "http_assertion_invalid", "human_gate_failure_missing", "input_mapping_invalid",
+    "input_mapping_required_invalid", "input_mapping_source_invalid", "input_mapping_target_invalid",
+    "input_schema_additional_properties_invalid", "input_schema_depth_exceeded", "input_schema_enum_invalid",
+    "input_schema_invalid", "input_schema_keyword_invalid", "input_schema_keyword_unsupported",
+    "input_schema_length_range_invalid", "input_schema_node_invalid", "input_schema_number_range_invalid",
+    "input_schema_properties_invalid", "input_schema_properties_too_many", "input_schema_property_name_invalid",
+    "input_schema_required_invalid", "input_schema_required_unknown", "input_schema_root_invalid",
+    "input_schema_too_large", "input_schema_type_invalid", "node_id_invalid", "node_not_object", "node_success_missing",
+    "node_timeout_invalid", "node_transition_target_invalid", "node_transition_target_missing", "node_type_invalid",
+    "nodes_not_list", "policies_invalid",
+    "policy_timeout_invalid", "policy_workflow_timeout_invalid", "response_mode_invalid", "retry_backoff_invalid",
+    "retry_invalid", "retry_max_attempts_invalid", "terminal_edge_source", "terminal_transition_declared",
+    "transition_edge_missing", "unreachable_nodes", "unsupported_schema_version", "workflow_invalid",
+    "workflow_metadata_invalid", "workflow_not_object",
+  ]);
   const SKILL_COMPILE_REVIEW_NOTICES = {
     checklist_not_found: "No supported ordered steps were found. This draft uses the compiler's generic review step.",
     human_gate_not_inferred: "No human approval node was inferred. Add a human gate before real-world effects when approval is required.",
@@ -45,28 +79,49 @@
     "operations-analysis.workflow.json": "../examples/workflows/operations-analysis.workflow.json",
     "http-connector.workflow.json": "../examples/workflows/http-connector.workflow.json",
     "http-action-flow.workflow.json": "../examples/workflows/http-action-flow.workflow.json",
+    "http-operation-retry.workflow.json": "../examples/workflows/http-operation-retry.workflow.json",
+    "two-stage-http.workflow.json": "../examples/workflows/two-stage-http.workflow.json",
   };
 
   let graph;
   let canvas;
   let selectedNode = null;
   let httpInspectorSnapshot = null;
+  let appliedInspectorFields = null;
+  const pendingInspectorEdits = new Map();
+  let pendingErrorControl = null;
+  const PENDING_EDIT_MESSAGE = "A node has pending invalid input. Correct the unfinished field before saving.";
+  const INSPECTOR_EDIT_FIELDS = ["nodeTitle", "nodeDescription", "nodeTimeout", "nodeAction", "nodeRetryMax", "nodeRetryBackoff", "nodeHttpMethod", "nodeHttpUrl", "nodeHttpHeaders", "nodeHttpBody", "nodeHttpTimeout"];
   let currentWorkflow = {};
   let currentWorkflowDsl = null;
   let validationErrors = [];
   let stagedSkillMarkdown = null;
+  let skillReadPending = false;
   let skillCompileLoading = false;
+  let workflowValidationRevision = 0;
+  let workflowValidationController = null;
   let skillSelectionRevision = 0;
   let skillCompileRevision = 0;
   let skillCompileController = null;
   let draftLoadRevision = 0;
   let pendingDraftLoad = null;
   let exampleLoadController = null;
+  let fileLoadController = null;
   let inputReview = null;
   let httpDraftNoticeWasShown = false;
   let replacingDraft = false;
+  let savedGraphDraftSnapshot = null;
+  let draftNeedsGraphDownload = false;
 
   const els = {};
+  const PRECISION_WARNING = "This draft contains a number whose precision or integer/decimal type cannot be preserved by the browser. Use a lossless editor and CLI validation instead.";
+  const DUPLICATE_JSON_WARNING = "This JSON repeats a field name within an object. Keep one declaration per field.";
+  class DraftPrecisionError extends Error {}
+  class DraftDuplicateKeyError extends Error {}
+  class InvalidUtf8Error extends Error {}
+  class FileBytesUnavailableError extends Error {}
+  class MultipleSkillSignaturesError extends Error {}
+  class UnsafeGraphAssignmentError extends Error {}
 
   window.addEventListener("DOMContentLoaded", init);
 
@@ -108,13 +163,16 @@
         panel: document.getElementById("workflow-input-panel"), summary: document.getElementById("input-contract-summary"),
         fields: document.getElementById("input-contract-fields"), schema: document.getElementById("input-schema-json"),
         schemaDetails: document.getElementById("input-schema-details"), input: document.getElementById("draft-input-json"),
+        httpChecks: document.getElementById("check-http-mappings"),
+        requests: document.getElementById("check-draft-requests"),
         check: document.getElementById("check-draft-input"), clear: document.getElementById("clear-draft-input"),
         status: document.getElementById("input-preflight-status"), issues: document.getElementById("input-preflight-issues"),
-      }, getWorkflow: workflowFromEditor,
+      }, getWorkflow: workflowFromEditor, requestNavigator,
     });
     resizeCanvas();
     graph.start();
-    loadSample();
+    markGraphDraftReference(false);
+    loadSample(true);
   }
 
   function cacheElements() {
@@ -134,6 +192,7 @@
     els.nodeHeading = document.getElementById("node-heading");
     els.nodeId = document.getElementById("node-id");
     els.nodeType = document.getElementById("node-type");
+    els.nodeExecutionNote = document.getElementById("node-execution-note");
     els.nodeStatus = document.getElementById("node-status");
     els.nodeOverlay = document.getElementById("node-overlay");
     els.nodeTitle = document.getElementById("node-title");
@@ -142,15 +201,18 @@
     els.nodeAction = document.getElementById("node-action");
     els.nodeRetryMax = document.getElementById("node-retry-max");
     els.nodeRetryBackoff = document.getElementById("node-retry-backoff");
+    els.retryHint = document.getElementById("retry-hint");
     els.connectorSection = document.getElementById("connector-section");
     els.nodeConnectorId = document.getElementById("node-connector-id");
     els.nodeConnectorKind = document.getElementById("node-connector-kind");
     els.httpSection = document.getElementById("http-section");
     els.nodeHttpMethod = document.getElementById("node-http-method");
     els.nodeHttpUrl = document.getElementById("node-http-url");
+    els.httpUrlFeedback = document.getElementById("http-url-feedback");
     els.nodeHttpHeaders = document.getElementById("node-http-headers");
     els.nodeHttpBody = document.getElementById("node-http-body");
     els.nodeHttpTimeout = document.getElementById("node-http-timeout");
+    els.nodeHttpConfig = document.getElementById("node-http-config");
     els.nodeSource = document.getElementById("node-source");
     els.assertionSection = document.getElementById("assertion-section");
     els.nodeAssertionMethod = document.getElementById("node-assertion-method");
@@ -160,32 +222,49 @@
     els.nodeAssertionFailure = document.getElementById("node-assertion-failure");
     els.nodeAssertionConfig = document.getElementById("node-assertion-config");
     els.validationList = document.getElementById("validation-list");
+    els.inspectorEditError = document.getElementById("inspector-edit-error");
+    els.reviewPendingEdit = document.getElementById("review-pending-edit");
     els.httpDraftNotice = document.getElementById("http-draft-notice");
+    els.findHttpRequest = document.getElementById("find-http-request");
+    els.reviewRequestOmissions = document.getElementById("review-request-omissions");
+    els.restoreRequestFields = document.getElementById("restore-request-fields");
+    els.requestOmissionsHint = document.getElementById("request-omissions-hint");
     els.skillReviewPanel = document.getElementById("skill-review-panel");
     els.skillReviewList = document.getElementById("skill-review-list");
   }
 
   function bindEvents() {
     window.addEventListener("resize", resizeCanvas);
-    els.loadSample.addEventListener("click", loadSample);
+    window.addEventListener("beforeunload", function (event) {
+      if (!pendingInspectorEdits.size && !hasUnsavedGraphDraft()) return;
+      event.preventDefault();
+      event.returnValue = "";
+    });
+    els.loadSample.addEventListener("click", function () { return loadSample(false); });
     els.fitView.addEventListener("click", fitGraph);
     els.validateGraph.addEventListener("click", validateCurrentWorkflow);
     els.saveWorkflow.addEventListener("click", saveWorkflow);
     els.saveGraph.addEventListener("click", saveGraph);
+    if (els.reviewPendingEdit) els.reviewPendingEdit.addEventListener("click", reviewPendingEdit);
+    if (els.findHttpRequest) els.findHttpRequest.addEventListener("click", focusMissingHttpRequest);
+    if (els.reviewRequestOmissions) els.reviewRequestOmissions.addEventListener("click", reviewRequestOmissions);
+    if (els.restoreRequestFields) els.restoreRequestFields.addEventListener("click", restoreMissingRequestFields);
     els.fileInput.addEventListener("change", loadSelectedFile);
     els.skillInput.addEventListener("change", stageSelectedSkill);
     els.compileSkill.addEventListener("click", compileStagedSkill);
     els.nodeForm.addEventListener("input", function () {
       if (inputReview) inputReview.invalidate();
-      const wasPending = pendingDraftLoad !== null || skillCompileLoading;
-      invalidateDraftLoads(false);
+      invalidateWorkflowValidation();
+      const wasPending = invalidateDraftLoadsForEdit();
       if (wasPending) setStatus("Draft changed", "idle");
       refreshHttpDraftNotice();
     });
     els.nodeTitle.addEventListener("input", updateSelectedNode);
     els.nodeDescription.addEventListener("input", updateSelectedNode);
+    els.nodeTimeout.addEventListener("input", updateSelectedNode);
     els.nodeAction.addEventListener("input", updateSelectedNode);
     els.nodeRetryMax.addEventListener("input", updateSelectedNode);
+    els.nodeRetryBackoff.addEventListener("input", updateSelectedNode);
     els.nodeHttpMethod.addEventListener("input", updateSelectedNode);
     els.nodeHttpUrl.addEventListener("input", updateSelectedNode);
     els.nodeHttpHeaders.addEventListener("input", updateSelectedNode);
@@ -220,8 +299,8 @@
       WorkflowNode.prototype.onDrawForeground = drawNodeOverlay;
       WorkflowNode.prototype.onConnectionsChange = function () {
         if (inputReview) inputReview.invalidate();
-        const wasPending = pendingDraftLoad !== null || skillCompileLoading;
-        invalidateDraftLoads(false);
+        invalidateWorkflowValidation();
+        const wasPending = invalidateDraftLoadsForEdit();
         if (wasPending) setStatus("Draft changed", "idle");
         refreshHttpDraftNotice();
         window.requestAnimationFrame(validateGraph);
@@ -235,8 +314,25 @@
   }
 
   function bindDraftGraphChanges() {
-    graph.onNodeAdded = refreshHttpDraftNotice;
-    graph.onNodeRemoved = refreshHttpDraftNotice;
+    function invalidateForNodeChange() {
+      if (replacingDraft) return;
+      if (inputReview) inputReview.invalidate();
+      invalidateWorkflowValidation();
+      const wasPending = invalidateDraftLoadsForEdit();
+      if (wasPending) setStatus("Draft changed", "idle");
+    }
+    graph.onNodeAdded = function () {
+      refreshHttpDraftNotice();
+      if (!replacingDraft) validateGraph();
+      invalidateForNodeChange();
+    };
+    graph.onNodeRemoved = function (node) {
+      pendingInspectorEdits.delete(node);
+      if (node === selectedNode) renderInspector(null);
+      refreshHttpDraftNotice();
+      if (!replacingDraft) validateGraph();
+      invalidateForNodeChange();
+    };
   }
 
   function drawNodeOverlay(ctx) {
@@ -278,10 +374,14 @@
   }
 
   function invalidateDraftLoads(clearSkill) {
+    invalidateWorkflowValidation();
     draftLoadRevision++;
     pendingDraftLoad = null;
+    skillReadPending = false;
     if (exampleLoadController) exampleLoadController.abort();
     exampleLoadController = null;
+    if (fileLoadController) fileLoadController.abort();
+    fileLoadController = null;
     skillSelectionRevision++;
     cancelSkillCompile();
     if (clearSkill) {
@@ -291,8 +391,20 @@
     }
   }
 
-  function beginDraftLoad() {
-    invalidateDraftLoads(true);
+  function invalidateDraftLoadsForEdit() {
+    const wasReadingSkill = skillReadPending;
+    const wasPending = pendingDraftLoad !== null || skillCompileLoading || wasReadingSkill;
+    if (!wasPending) return false;
+    invalidateDraftLoads(false);
+    if (wasReadingSkill) {
+      setSkillCompileFeedback("Reading SKILL.md was cancelled because the draft changed. Choose the Skill again."
+        + (stagedSkillMarkdown ? " The previous Skill is still staged; Compile SKILL will use it." : ""));
+    }
+    return true;
+  }
+
+  function beginDraftLoad(clearSkill) {
+    invalidateDraftLoads(clearSkill === true);
     const operation = { revision: draftLoadRevision, snapshot: compileDraftSnapshot() };
     pendingDraftLoad = operation;
     return operation;
@@ -301,32 +413,112 @@
   function ownsDraftLoad(operation) {
     if (pendingDraftLoad !== operation || operation.revision !== draftLoadRevision) return false;
     if (compileDraftSnapshot() !== operation.snapshot) {
-      invalidateDraftLoads(false);
+      invalidateDraftLoadsForEdit();
       setStatus("Draft changed", "idle");
       return false;
     }
     return true;
   }
 
-  async function loadSample() {
-    const operation = beginDraftLoad();
-    const controller = typeof AbortController === "function" ? new AbortController() : null;
+  function confirmDiscardPendingInspectorEdits() {
+    if (!pendingInspectorEdits.size && !hasUnsavedGraphDraft()) return true;
+    const message = pendingInspectorEdits.size
+      ? "Replacing the draft will discard unfinished invalid node edits and may discard other graph changes. Correct them and use Save Graph to keep the draft. Continue?"
+      : "The graph draft has changed. Use Save Graph to keep the draft and its layout before replacing it. Continue?";
+    try {
+      if (typeof window.confirm !== "function") throw new Error("confirmation unavailable");
+      return window.confirm(message) === true;
+    } catch (_error) {
+      setStatus("Confirmation unavailable; draft kept", "invalid");
+      setSkillCompileFeedback("Confirmation unavailable. Your current draft was kept; correct any invalid fields and save the graph before trying to replace it.");
+      return false;
+    }
+  }
+
+  function markGraphDraftReference(needsDownload) {
+    draftNeedsGraphDownload = Boolean(needsDownload);
+    try {
+      savedGraphDraftSnapshot = compileDraftSnapshot();
+    } catch (_error) {
+      savedGraphDraftSnapshot = null;
+      draftNeedsGraphDownload = true;
+    }
+  }
+
+  function hasUnsavedGraphDraft() {
+    if (!graph) return false;
+    if (draftNeedsGraphDownload) return true;
+    if (savedGraphDraftSnapshot === null) return false;
+    try {
+      return compileDraftSnapshot() !== savedGraphDraftSnapshot;
+    } catch (_error) {
+      return true;
+    }
+  }
+
+  function localCancellationController() {
+    if (typeof AbortController === "function") return new AbortController();
+    const listeners = new Set();
+    const signal = {
+      aborted: false,
+      addEventListener: function (name, listener) { if (name === "abort") listeners.add(listener); },
+      removeEventListener: function (name, listener) { if (name === "abort") listeners.delete(listener); },
+    };
+    return { signal: signal, abort: function () {
+      if (signal.aborted) return;
+      signal.aborted = true;
+      listeners.forEach(function (listener) { listener(); });
+      listeners.clear();
+    } };
+  }
+
+  async function loadSample(allowInitialFallback) {
+    const exampleName = els.exampleSelect && els.exampleSelect.value ? els.exampleSelect.value : "approval-flow.workflow.json";
+    if (!Object.prototype.hasOwnProperty.call(EXAMPLES, exampleName)) {
+      invalidateDraftLoads(false);
+      setSkillCompileFeedback("This example is unavailable in this editor version. Choose another example or load its Workflow DSL with Load JSON.");
+      setStatus("Example load failed", "invalid");
+      return;
+    }
+    if (!confirmDiscardPendingInspectorEdits()) return;
+    const operation = beginDraftLoad(false);
+    const nativeAbort = typeof AbortController === "function";
+    const controller = localCancellationController();
     exampleLoadController = controller;
     setStatus("Loading", "idle");
-    const exampleName = els.exampleSelect && els.exampleSelect.value ? els.exampleSelect.value : "approval-flow.workflow.json";
-    const exampleUrl = EXAMPLES[exampleName] || EXAMPLES["approval-flow.workflow.json"];
+    const exampleUrl = EXAMPLES[exampleName];
+    let deadline;
     try {
-      const response = await fetch(exampleUrl, { cache: "no-store", credentials: "omit", signal: controller ? controller.signal : undefined });
+      deadline = localRequestDeadline(controller);
+      const response = await deadline.wait(fetch(exampleUrl, { cache: "no-store", credentials: "omit", signal: nativeAbort ? controller.signal : undefined }));
       if (!ownsDraftLoad(operation)) return;
       if (!response.ok) {
         throw new Error("example workflow unavailable");
       }
-      const documentJson = await response.json();
+      const documentJson = parseDraftJson(await deadline.wait(readBoundedUtf8Response(response, MAX_EXAMPLE_RESPONSE_BYTES, controller.signal)));
       if (!ownsDraftLoad(operation)) return;
+      setSkillCompileFeedback("");
       loadDocument(documentJson, exampleName);
     } catch (error) {
-      if (ownsDraftLoad(operation)) loadDocument(defaultWorkflow(), "embedded-example");
+      if (ownsDraftLoad(operation)) {
+        if (error instanceof DraftPrecisionError) {
+          setSkillCompileFeedback(PRECISION_WARNING);
+          setStatus("Example load failed", "invalid");
+        } else if (error instanceof DraftDuplicateKeyError) {
+          setSkillCompileFeedback(DUPLICATE_JSON_WARNING + " Your current draft was kept; load a corrected JSON file.");
+          setStatus("Example load failed", "invalid");
+        } else if (allowInitialFallback === true) {
+          loadDocument(defaultWorkflow(), "embedded-example");
+          setSkillCompileFeedback((deadline && deadline.timedOut ? "The example loading timed out. " : "The example could not be loaded. ")
+            + "An embedded example is open; try loading the example again.");
+        } else {
+          setSkillCompileFeedback((deadline && deadline.timedOut ? "The example loading timed out. " : "The example could not be loaded. ")
+            + "Your current draft was kept; try again.");
+          setStatus("Example load failed", "invalid");
+        }
+      }
     } finally {
+      if (deadline) deadline.close();
       if (pendingDraftLoad === operation) pendingDraftLoad = null;
       if (exampleLoadController === controller) exampleLoadController = null;
     }
@@ -337,18 +529,31 @@
     if (!file) {
       return;
     }
-    const operation = beginDraftLoad();
     event.target.value = "";
+    if (!confirmDiscardPendingInspectorEdits()) return;
+    const operation = beginDraftLoad();
+    const controller = localCancellationController();
+    fileLoadController = controller;
+    let deadline;
     setStatus("Loading JSON", "idle");
     try {
-      const documentJson = JSON.parse(await file.text());
+      deadline = localRequestDeadline(controller);
+      const text = await deadline.wait(readDraftFileUtf8(file, controller.signal));
       if (!ownsDraftLoad(operation)) return;
-      loadDocument(documentJson, file.name);
+      loadDocument(parseDraftJson(text), file.name);
     } catch (error) {
       if (!ownsDraftLoad(operation)) return;
-      setSkillCompileFeedback("Could not load JSON. Choose a valid Workflow DSL or LiteGraph JSON file and try again.");
+      setSkillCompileFeedback(error instanceof DraftPrecisionError ? PRECISION_WARNING
+        : error instanceof InvalidUtf8Error ? "The JSON file is not valid UTF-8. Your current draft was kept; save the file as UTF-8 and choose it again."
+        : error instanceof FileBytesUnavailableError ? "This browser cannot verify UTF-8 JSON files. Your current draft was kept; use a browser with UTF-8 file support."
+        : error instanceof DraftDuplicateKeyError ? DUPLICATE_JSON_WARNING + " Your current draft was kept; choose the corrected JSON file and try again."
+        : deadline && deadline.timedOut ? "JSON file reading timed out. Your current draft was kept; choose the file again."
+          + (stagedSkillMarkdown ? " The previous Skill is still staged; Compile SKILL will use it." : "")
+        : "Could not load JSON. Choose a valid Workflow DSL or LiteGraph JSON file and try again.");
       setStatus("JSON load failed", "invalid");
     } finally {
+      if (deadline) deadline.close();
+      if (fileLoadController === controller) fileLoadController = null;
       if (pendingDraftLoad === operation) pendingDraftLoad = null;
     }
   }
@@ -356,7 +561,13 @@
   async function stageSelectedSkill(event) {
     const file = event.target.files && event.target.files[0];
     if (!file) return;
-    const operation = beginDraftLoad();
+    const operation = beginDraftLoad(false);
+    const controller = localCancellationController();
+    fileLoadController = controller;
+    let deadline;
+    skillReadPending = true;
+    updateSkillCompileControls();
+    setStatus("Reading SKILL", "idle");
     event.target.value = "";
     try {
       if (typeof file.size !== "number" || file.size < 1 || file.size > MAX_SKILL_INPUT_BYTES) {
@@ -365,22 +576,31 @@
       if (typeof TextDecoder !== "function") {
         throw new Error("this browser cannot verify UTF-8 SKILL.md input");
       }
-      const bytes = await file.arrayBuffer();
+      deadline = localRequestDeadline(controller);
+      const bytes = await deadline.wait(file.arrayBuffer());
       if (!ownsDraftLoad(operation)) return;
+      if (bytes.byteLength > MAX_SKILL_INPUT_BYTES) throw new Error("SKILL.md is outside the 2 MiB limit");
       const markdown = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      if (!markdown || new TextEncoder().encode(markdown).length > MAX_SKILL_INPUT_BYTES) {
-        throw new Error("SKILL.md is outside the 2 MiB limit");
-      }
+      // TextDecoder already consumed one optional signature. Never send a second
+      // to the parser as if it were the first, or hide the frontmatter delimiter.
+      if (markdown.startsWith("\uFEFF")) throw new MultipleSkillSignaturesError();
+      if (!markdown) throw new Error("SKILL.md is empty");
       stagedSkillMarkdown = markdown;
       validateGraph();
       setStatus("SKILL staged", "idle");
     } catch (error) {
       if (!ownsDraftLoad(operation)) return;
-      setSkillCompileFeedback("Could not read SKILL.md. Choose a UTF-8 file between 1 byte and 2 MiB.");
+      setSkillCompileFeedback((deadline && deadline.timedOut ? "Reading SKILL.md timed out. Choose the file again."
+        : error instanceof MultipleSkillSignaturesError ? "SKILL.md has multiple leading UTF-8 byte order marks. Save with at most one and choose the file again."
+        : "Could not read SKILL.md. Choose a UTF-8 file between 1 byte and 2 MiB.")
+        + (stagedSkillMarkdown ? " The previous Skill is still staged; Compile SKILL will use it." : ""));
       setStatus("SKILL rejected", "invalid");
     } finally {
+      if (deadline) deadline.close();
+      if (fileLoadController === controller) fileLoadController = null;
       if (pendingDraftLoad === operation) {
         pendingDraftLoad = null;
+        skillReadPending = false;
         updateSkillCompileControls();
       }
     }
@@ -402,11 +622,99 @@
     resizeCanvas();
   }
 
+  function cancelResponseStream(stream) {
+    try { Promise.resolve(stream.cancel()).catch(function () {}); }
+    catch (_error) { /* Cancellation is best-effort; keep the original failure. */ }
+  }
+
+  function localRequestDeadline(controller) {
+    let timedOut = false;
+    let abortListener;
+    const aborted = new Promise(function (_resolve, reject) {
+      abortListener = function () { reject(new Error("request aborted")); };
+      controller.signal.addEventListener("abort", abortListener, { once: true });
+    });
+    const timer = setTimeout(function () { timedOut = true; controller.abort(); }, LOCAL_REQUEST_DEADLINE_MS);
+    return {
+      wait: function (promise) {
+        Promise.resolve(promise).then(function (value) {
+          if (controller.signal.aborted && value && value.body && typeof value.body.cancel === "function") {
+            cancelResponseStream(value.body);
+          }
+        }, function () {});
+        return Promise.race([promise, aborted]);
+      },
+      get timedOut() { return timedOut; },
+      close: function () {
+        clearTimeout(timer);
+        controller.signal.removeEventListener("abort", abortListener);
+      },
+    };
+  }
+
+  async function readBoundedUtf8Response(response, maxBytes, signal) {
+    const body = response.body;
+    if (!body || typeof body.getReader !== "function") throw new Error("response stream unavailable");
+    const length = response.headers && response.headers.get("Content-Length");
+    if (length !== null && length !== undefined && /^\d+$/.test(length)
+        && Number(length) > maxBytes) {
+      cancelResponseStream(body);
+      throw new Error("response too large");
+    }
+    return readUtf8Stream(body, maxBytes, signal);
+  }
+
+  function decodeUtf8(decoder, bytes, stream = false) {
+    try { return decoder.decode(bytes, { stream }); }
+    catch (_error) { throw new InvalidUtf8Error(); }
+  }
+
+  async function readDraftFileUtf8(file, signal) {
+    if (typeof TextDecoder !== "function") throw new FileBytesUnavailableError();
+    // Local operator-selected DSL and LiteGraph files have no network response cap.
+    if (typeof file.stream === "function") return readUtf8Stream(file.stream(), Infinity, signal);
+    if (typeof file.arrayBuffer !== "function") throw new FileBytesUnavailableError();
+    const bytes = await file.arrayBuffer();
+    if (signal.aborted) throw new Error("file read cancelled");
+    return decodeUtf8(new TextDecoder("utf-8", { fatal: true }), bytes);
+  }
+
+  async function readUtf8Stream(body, maxBytes, signal) {
+    const reader = body.getReader();
+    const cancelOnAbort = function () { cancelResponseStream(reader); };
+    try {
+      if (signal) {
+        if (signal.aborted) {
+          cancelOnAbort();
+          throw new Error("response aborted");
+        }
+        signal.addEventListener("abort", cancelOnAbort, { once: true });
+      }
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      let total = 0, text = "";
+      while (true) {
+        const chunk = await reader.read();
+        if (signal && signal.aborted) throw new Error("response aborted");
+        if (chunk.done) break;
+        total += chunk.value.byteLength;
+        if (total > maxBytes) throw new Error("response too large");
+        text += decodeUtf8(decoder, chunk.value, true);
+      }
+      return text + decodeUtf8(decoder);
+    } catch (error) {
+      cancelResponseStream(reader);
+      throw error;
+    } finally {
+      if (signal) signal.removeEventListener("abort", cancelOnAbort);
+      reader.releaseLock();
+    }
+  }
+
   function compileDraftSnapshot() {
     return JSON.stringify({ workflow: currentWorkflowDsl, graph: graph ? graph.serialize() : null });
   }
 
-  async function skillCompileFailure(response, markdown, evidence, extended) {
+  async function skillCompileFailure(response, markdown, evidence, extended, signal) {
     const fallback = "SKILL.md was rejected. Review its frontmatter, process sections and step declarations; choose the corrected file and compile again.";
     if (response.status === 404 || response.status === 405 || response.status === 501) {
       return "Use skill2workflow ui instead of a static HTTP server to compile SKILL.md.";
@@ -414,23 +722,7 @@
     if (response.status === 413) return "The local compile request exceeds its size limit. Shorten the Skill or use the CLI compile command.";
     if (response.status !== 400) return "Local SKILL compilation is unavailable. Check the helper and retry.";
     try {
-      if (Number(response.headers.get("Content-Length")) > 1024) {
-        if (response.body) await response.body.cancel();
-        return fallback;
-      }
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder("utf-8", { fatal: true });
-      let total = 0, text = "";
-      try {
-        while (true) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          total += chunk.value.byteLength;
-          if (total > 1024) { await reader.cancel(); return fallback; }
-          text += decoder.decode(chunk.value, { stream: true });
-        }
-        text += decoder.decode();
-      } finally { reader.releaseLock(); }
+      const text = await readBoundedUtf8Response(response, 1024, signal);
       const payload = JSON.parse(text);
       if (plainObject(payload) && payload.error === "skill compile body is malformed" && !payload.diagnostic) {
         return "The local helper could not accept this compile request. Update skill2workflow ui or use the CLI compile command.";
@@ -438,14 +730,38 @@
       if (!plainObject(payload) || payload.error !== "skill compile rejected" || Object.keys(payload).length !== 2
         || !plainObject(payload.diagnostic)) return fallback;
       const diagnostic = payload.diagnostic;
-      const expectedVersion = extended ? "skill2workflow-skill-compile-diagnostic-0.2.0" : "skill2workflow-skill-compile-diagnostic-0.1.0";
+      const expectedVersion = "skill2workflow-skill-compile-diagnostic-"
+        + (extended === "0.6.0" ? "0.6.0" : extended === "0.5.0" ? "0.5.0" : extended === "0.4.0" ? "0.4.0" : extended === "0.3.0" ? "0.3.0" : extended ? "0.2.0" : "0.1.0");
       if (Object.keys(diagnostic).length !== 3 || diagnostic.schema_version !== expectedVersion
         || !Object.prototype.hasOwnProperty.call(diagnostic, "line") || typeof diagnostic.code !== "string"
         || diagnostic.line !== null && (!Number.isSafeInteger(diagnostic.line) || diagnostic.line < 1
           || diagnostic.line > markdown.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/).length)) return fallback;
       const location = diagnostic.line === null ? "" : " near line " + diagnostic.line;
       const recovery = " Choose the corrected SKILL.md and compile again.";
-      if (!extended && diagnostic.code === "skill_invalid" && diagnostic.line === null) evidence.generic = true;
+      if (extended !== "0.6.0" && diagnostic.code === "skill_invalid" && diagnostic.line === null) evidence.generic = true;
+      if ((extended === "0.3.0" || extended === "0.4.0" || extended === "0.5.0" || extended === "0.6.0") && diagnostic.code === "http_scheme_case" && diagnostic.line !== null) {
+        evidence.httpScheme = true;
+        return "An HTTP request URL has an uppercase or mixed-case scheme" + location
+          + ". Use lowercase http:// or https://." + recovery;
+      }
+      if ((extended === "0.4.0" || extended === "0.5.0" || extended === "0.6.0") && diagnostic.code === "http_target_unescaped" && diagnostic.line !== null) {
+        evidence.httpTarget = true;
+        return "An HTTP request URL contains unescaped characters" + location
+          + ". Remove tabs from the URL; percent-encode intended tabs, other controls, spaces and non-ASCII characters in its path or query." + recovery;
+      }
+      if ((extended === "0.5.0" || extended === "0.6.0") && diagnostic.line !== null && diagnostic.code === "unclosed_html_comment") {
+        evidence.comment = true;
+        return "An HTML comment is unclosed" + location + ". Close it with -->." + recovery;
+      }
+      if ((extended === "0.5.0" || extended === "0.6.0") && diagnostic.line !== null && diagnostic.code === "ambiguous_html_comment") {
+        evidence.comment = true;
+        return "An HTML comment ends with ambiguous content" + location + ". Move visible text or declarations to a separate line." + recovery;
+      }
+      if (extended === "0.6.0" && diagnostic.line !== null && diagnostic.code === "number_precision_loss") {
+        evidence.number = true;
+        return "A declared JSON number cannot be represented without changing its value" + location
+          + ". Use an exact integer or a decimal the compiler can preserve unchanged; reduce precision only if intended." + recovery;
+      }
       if (extended && diagnostic.code === "unclosed_fence" && diagnostic.line !== null) {
         evidence.unclosed = true;
         return "A code fence is unclosed" + location + ". Close it with a matching fence and container." + recovery;
@@ -458,12 +774,14 @@
   }
 
   async function compileStagedSkill() {
-    if (!stagedSkillMarkdown || skillCompileLoading) return;
+    if (!stagedSkillMarkdown || skillCompileLoading || skillReadPending) return;
+    if (!confirmDiscardPendingInspectorEdits()) return;
     const markdown = stagedSkillMarkdown;
     invalidateDraftLoads(false);
     const selection = skillSelectionRevision;
     const revision = ++skillCompileRevision;
     let snapshot;
+    let deadline, controller, knownRejected = false;
     let failure = "Could not compile SKILL.md. Check the local helper and retry, or use the CLI compile command.";
     setSkillCompileFeedback("");
     skillCompileLoading = true;
@@ -472,48 +790,120 @@
     try {
       snapshot = compileDraftSnapshot();
       skillCompileController = new AbortController();
-      const response = await fetch(SKILL_COMPILE_URL, {
+      controller = skillCompileController;
+      deadline = localRequestDeadline(controller);
+      const waitForCompile = deadline.wait;
+      const response = await waitForCompile(fetch(SKILL_COMPILE_URL, {
         method: "POST",
         cache: "no-store",
         credentials: "omit",
         signal: skillCompileController.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ skill_markdown: markdown, diagnostics: true }),
-      });
+      }));
       if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
       if (!response.ok) {
         const evidence = {};
-        failure = await skillCompileFailure(response, markdown, evidence, false);
+        failure = await waitForCompile(skillCompileFailure(response, markdown, evidence, false, controller.signal));
         if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
         if (evidence.generic) {
+          knownRejected = true;
           try {
-            const extended = await fetch(SKILL_COMPILE_URL, {
+            const extended = await waitForCompile(fetch(SKILL_COMPILE_URL, {
               method: "POST", cache: "no-store", credentials: "omit",
               signal: skillCompileController.signal,
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ skill_markdown: markdown, diagnostics: true, diagnostic_version: "0.2.0" }),
-            });
+            }));
             if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
             if (!extended.ok) {
               const extra = {};
-              const message = await skillCompileFailure(extended, markdown, extra, true);
+              const message = await waitForCompile(skillCompileFailure(extended, markdown, extra, true, controller.signal));
+              if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
               if (extra.unclosed) failure = message;
+              if (extra.generic) {
+                const httpDiagnostic = await waitForCompile(fetch(SKILL_COMPILE_URL, {
+                  method: "POST", cache: "no-store", credentials: "omit",
+                  signal: skillCompileController.signal,
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ skill_markdown: markdown, diagnostics: true, diagnostic_version: "0.3.0" }),
+                }));
+                if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
+                if (!httpDiagnostic.ok) {
+                  const httpEvidence = {};
+                  const httpMessage = await waitForCompile(skillCompileFailure(httpDiagnostic, markdown, httpEvidence, "0.3.0", controller.signal));
+                  if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
+                  if (httpEvidence.httpScheme) failure = httpMessage;
+                  if (httpEvidence.generic) {
+                    const targetDiagnostic = await waitForCompile(fetch(SKILL_COMPILE_URL, {
+                      method: "POST", cache: "no-store", credentials: "omit",
+                      signal: skillCompileController.signal,
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ skill_markdown: markdown, diagnostics: true, diagnostic_version: "0.4.0" }),
+                    }));
+                    if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
+                    if (!targetDiagnostic.ok) {
+                      const targetEvidence = {};
+                      const targetMessage = await waitForCompile(skillCompileFailure(targetDiagnostic, markdown, targetEvidence, "0.4.0", controller.signal));
+                      if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
+                      if (targetEvidence.httpTarget) failure = targetMessage;
+                      if (targetEvidence.generic) {
+                        const commentDiagnostic = await waitForCompile(fetch(SKILL_COMPILE_URL, {
+                          method: "POST", cache: "no-store", credentials: "omit",
+                          signal: skillCompileController.signal,
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({ skill_markdown: markdown, diagnostics: true, diagnostic_version: "0.5.0" }),
+                        }));
+                        if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
+                        if (!commentDiagnostic.ok) {
+                          const commentEvidence = {};
+                          const commentMessage = await waitForCompile(skillCompileFailure(commentDiagnostic, markdown, commentEvidence, "0.5.0", controller.signal));
+                          if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
+                          if (commentEvidence.comment) failure = commentMessage;
+                          if (commentEvidence.generic) {
+                            const numberDiagnostic = await waitForCompile(fetch(SKILL_COMPILE_URL, {
+                              method: "POST", cache: "no-store", credentials: "omit",
+                              signal: skillCompileController.signal,
+                              headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify({ skill_markdown: markdown, diagnostics: true, diagnostic_version: "0.6.0" }),
+                            }));
+                            if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
+                            if (!numberDiagnostic.ok) {
+                              const numberEvidence = {};
+                              const numberMessage = await waitForCompile(skillCompileFailure(numberDiagnostic, markdown, numberEvidence, "0.6.0", controller.signal));
+                              if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
+                              if (numberEvidence.number) failure = numberMessage;
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
             }
           } catch (_error) { /* Older or unavailable helpers retain the generic refusal. */ }
         }
         throw new Error("compile rejected");
       }
       failure = "The helper returned an invalid compiled draft. Retry with skill2workflow ui or use the CLI compile command.";
-      const compiled = parseSkillCompileResponse(await response.json());
+      const compiledPayload = parseDraftJson(await waitForCompile(readBoundedUtf8Response(response, MAX_SKILL_COMPILE_RESPONSE_BYTES, controller.signal)));
+      const compiled = parseSkillCompileResponse(compiledPayload);
       if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
       if (compileDraftSnapshot() !== snapshot) { setStatus("Draft changed; compile again", "idle"); return; }
       loadDocument(compiled.workflow, "Compiled SKILL.md", compiled.review);
     } catch (error) {
       if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
       if (snapshot !== undefined && compileDraftSnapshot() !== snapshot) { setStatus("Draft changed; compile again", "idle"); return; }
-      setSkillCompileFeedback(failure);
+      setSkillCompileFeedback(deadline && deadline.timedOut ? (knownRejected
+        ? "SKILL.md was rejected, but additional diagnostics timed out. The draft and staged Skill are unchanged; check the local helper and retry."
+        : "SKILL compilation timed out. The draft and staged Skill are unchanged; check the local helper and retry.")
+        : error instanceof DraftPrecisionError ? PRECISION_WARNING
+        : error instanceof DraftDuplicateKeyError ? "The helper returned JSON with a repeated field name. Your draft and staged Skill were kept; update skill2workflow ui or use CLI compile."
+        : failure);
       setStatus("SKILL compile failed", "invalid");
     } finally {
+      if (deadline) deadline.close();
       if (revision === skillCompileRevision) {
         skillCompileController = null;
         skillCompileLoading = false;
@@ -523,27 +913,45 @@
   }
 
   function updateSkillCompileControls() {
-    els.compileSkill.disabled = !stagedSkillMarkdown || skillCompileLoading;
+    els.compileSkill.disabled = !stagedSkillMarkdown || skillCompileLoading || skillReadPending;
     els.compileSkill.textContent = skillCompileLoading ? "Compiling SKILL…" : "Compile SKILL";
   }
 
   function loadDocument(documentJson, label, skillCompileReview) {
-    invalidateDraftLoads(true);
+    invalidateDraftLoads(false);
     if (els.fileInput) els.fileInput.value = "";
+    let replacingLiveGraph = false;
     try {
       const normalized = normalizeDocument(documentJson);
       const graphJson = normalized.graphJson;
+      // Configure away from the live canvas: LiteGraph can throw after it has
+      // already cleared a graph when serialized nodes or groups are malformed.
+      assertGraphIdentities(graphJson);
+      const nextGraph = new LGraph();
+      nextGraph.configure(deepClone(graphJson));
+      assertGraphIdentitiesPreserved(graphJson, nextGraph);
+      const nextWorkflowDsl = normalized.workflowDsl ? deepClone(normalized.workflowDsl) : null;
+      invalidateDraftLoads(true);
+      const oldGraph = graph;
+      const wasRunning = oldGraph && oldGraph.status === LGraph.STATUS_RUNNING;
       replacingDraft = true;
+      replacingLiveGraph = true;
+      if (canvas) canvas.setGraph(nextGraph);
+      graph = nextGraph;
+      bindDraftGraphChanges();
+      if (wasRunning) {
+        oldGraph.stop();
+        graph.start();
+      }
+      pendingInspectorEdits.clear();
       httpDraftNoticeWasShown = false;
       if (els.httpDraftNotice) {
         els.httpDraftNotice.hidden = true;
         els.httpDraftNotice.textContent = "";
       }
       renderSkillCompileReview(null);
-      graph.clear();
-      graph.configure(graphJson);
       currentWorkflow = graphJson.workflow || {};
-      currentWorkflowDsl = normalized.workflowDsl ? deepClone(normalized.workflowDsl) : null;
+      currentWorkflowDsl = nextWorkflowDsl;
       if (inputReview) inputReview.reset(currentWorkflowDsl);
       applyNodeTheme(new Set());
       renderInspector(null);
@@ -551,9 +959,13 @@
       renderSkillCompileReview(skillCompileReview || null);
       fitGraph();
       setStatus(label || "Loaded", validationErrors.length ? "invalid" : "valid");
+      markGraphDraftReference(Boolean(skillCompileReview));
     } catch (error) {
-      renderSkillCompileReview(null);
-      renderValidation([error.message], new Set());
+      setSkillCompileFeedback(error instanceof UnsafeGraphAssignmentError
+        ? "This graph contains prototype or runtime override fields. Remove those structural fields before importing it. Your current draft was kept."
+        : replacingLiveGraph
+        ? "Could not finish loading this workflow or graph. Check the current graph before saving or retrying."
+        : "Could not load this workflow or graph. Your current draft was kept; choose a valid file or try again.");
       setStatus("Load failed", "invalid");
     } finally {
       replacingDraft = false;
@@ -611,11 +1023,81 @@
     throw new Error("Expected Workflow DSL JSON or skill2workflow LiteGraph JSON.");
   }
 
+  function graphIdentityKey(value) {
+    if ((typeof value !== "string" && typeof value !== "number") || value === "") throw new Error("Invalid graph identity");
+    const key = String(value);
+    if (key === "__proto__" || key === "prototype" || key === "constructor") throw new Error("Invalid graph identity");
+    return key;
+  }
+
+  function graphLinkIdentity(link) {
+    if (Array.isArray(link) && link.length >= 5) return link.slice(0, 5);
+    if (plainObject(link)) return [link.id, link.origin_id, link.origin_slot, link.target_id, link.target_slot];
+    throw new Error("Invalid graph link");
+  }
+
+  function assertGraphIdentities(graphJson) {
+    assertSafeGraphAssignments(graphJson);
+    const nodes = new Set();
+    graphJson.nodes.forEach(function (node) {
+      if (!plainObject(node)) throw new Error("Invalid graph node");
+      const key = graphIdentityKey(node.id);
+      if (nodes.has(key)) throw new Error("Duplicate graph node");
+      nodes.add(key);
+    });
+    const links = new Set();
+    graphJson.links.forEach(function (link) {
+      const identity = graphLinkIdentity(link);
+      if (identity.some(function (value) { return value === undefined; })) throw new Error("Incomplete graph link");
+      const key = graphIdentityKey(identity[0]);
+      if (links.has(key)) throw new Error("Duplicate graph link");
+      links.add(key);
+    });
+  }
+
+  function assertSafeGraphAssignments(graphJson) {
+    function checkFields(value, prototype) {
+      if (!plainObject(value)) return;
+      Object.keys(value).forEach(function (key) {
+        if (key === "__proto__" || key === "constructor" || key === "prototype"
+            || prototype && typeof prototype[key] === "function") {
+          throw new UnsafeGraphAssignmentError("Unsafe graph assignment");
+        }
+      });
+    }
+    checkFields(graphJson, LGraph.prototype);
+    graphJson.nodes.forEach(function (node) {
+      if (!plainObject(node)) return;
+      const registered = Object.prototype.hasOwnProperty.call(LiteGraph.registered_node_types, node.type)
+        ? LiteGraph.registered_node_types[node.type] : LiteGraph.LGraphNode;
+      checkFields(node, registered.prototype);
+      if (Object.prototype.hasOwnProperty.call(node, "graph")) throw new UnsafeGraphAssignmentError("Unsafe graph assignment");
+      // LiteGraph merges direct node object fields into existing runtime
+      // objects. Nested connector payloads and source metadata are data, not
+      // assignment targets, and deliberately retain their literal JSON keys.
+      Object.keys(node).forEach(function (key) { checkFields(node[key], null); });
+    });
+  }
+
+  function assertGraphIdentitiesPreserved(graphJson, configuredGraph) {
+    const result = configuredGraph.serialize();
+    if (result.nodes.length !== graphJson.nodes.length || result.links.length !== graphJson.links.length) throw new Error("Graph identity changed");
+    result.nodes.forEach(function (node, index) {
+      if (node.id !== graphJson.nodes[index].id) throw new Error("Graph node identity changed");
+    });
+    const links = new Map(result.links.map(function (link) { return [graphIdentityKey(link[0]), link.slice(0, 5)]; }));
+    graphJson.links.forEach(function (link) {
+      const original = graphLinkIdentity(link);
+      const saved = links.get(graphIdentityKey(original[0]));
+      if (!saved || original.some(function (value, index) { return value !== saved[index]; })) throw new Error("Graph link identity changed");
+    });
+  }
+
   function workflowDslToLiteGraph(workflow) {
     const nodes = workflow.nodes || [];
-    const nodeIdMap = {};
+    const nodeIdMap = new Map();
     nodes.forEach(function (node, index) {
-      nodeIdMap[node.id] = index + 1;
+      nodeIdMap.set(node.id, index + 1);
     });
 
     const graphNodes = nodes.map(function (node, index) {
@@ -631,7 +1113,7 @@
         mode: 0,
         title: node.title || node.id,
         inputs: nodeType === "start" ? [] : [{ name: "in", type: "flow", link: null }],
-        outputs: nodeOutputs(Boolean(node.on_success), Boolean(node.on_failure)),
+        outputs: nodeOutputs(Boolean(node.on_success), Boolean(node.on_failure), Boolean(node.on_fallback)),
         properties: {
           workflow_node_id: node.id,
           node_type: nodeType,
@@ -652,15 +1134,15 @@
     const graphLinks = [];
     const edges = workflow.edges && workflow.edges.length ? workflow.edges : derivedEdges(nodes);
     edges.forEach(function (edge) {
-      if (!nodeIdMap[edge.from] || !nodeIdMap[edge.to]) {
+      if (!nodeIdMap.has(edge.from) || !nodeIdMap.has(edge.to)) {
         return;
       }
       const sourceNode = nodes.find(function (node) {
         return node.id === edge.from;
       });
       const linkId = graphLinks.length + 1;
-      const sourceGraphId = nodeIdMap[edge.from];
-      const targetGraphId = nodeIdMap[edge.to];
+      const sourceGraphId = nodeIdMap.get(edge.from);
+      const targetGraphId = nodeIdMap.get(edge.to);
       const sourceSlot = sourceSlotFor(edge, sourceNode || {});
       const targetSlot = graphLinks.filter(function (link) {
         return link[3] === targetGraphId;
@@ -695,13 +1177,16 @@
     };
   }
 
-  function nodeOutputs(hasSuccess, hasFailure) {
+  function nodeOutputs(hasSuccess, hasFailure, hasFallback) {
     const outputs = [];
     if (hasSuccess) {
       outputs.push({ name: "success", type: "flow", links: [] });
     }
     if (hasFailure) {
       outputs.push({ name: "failure", type: "flow", links: [] });
+    }
+    if (hasFallback) {
+      outputs.push({ name: "fallback", type: "flow", links: [] });
     }
     return outputs;
   }
@@ -725,15 +1210,22 @@
       if (node.on_failure) {
         edges.push({ from: node.id, to: node.on_failure, label: "failure" });
       }
+      if (node.on_fallback) {
+        edges.push({ from: node.id, to: node.on_fallback, label: "fallback" });
+      }
     });
     return edges;
   }
 
   function sourceSlotFor(edge, sourceNode) {
-    if (edge.label === "failure" || edge.to === sourceNode.on_failure) {
-      return 1;
+    let label = String(edge.label || "").toLowerCase();
+    if (!["success", "failure", "fallback"].includes(label)) {
+      label = edge.to === sourceNode.on_fallback ? "fallback"
+        : edge.to === sourceNode.on_failure ? "failure" : "success";
     }
-    return 0;
+    const outputs = nodeOutputs(Boolean(sourceNode.on_success), Boolean(sourceNode.on_failure), Boolean(sourceNode.on_fallback));
+    const slot = outputs.findIndex(function (output) { return output.name === label; });
+    return slot < 0 ? 0 : slot;
   }
 
   function attachOutputLink(node, slot, linkId) {
@@ -754,13 +1246,20 @@
     node.inputs[slot].link = linkId;
   }
 
-  function validateGraph() {
+  function validateGraph(options) {
     if (!graph) {
       return [];
     }
     const errors = [];
     const invalidNodeIds = new Set();
     const workflowIds = new Set();
+
+    if (pendingInspectorEdits.size) {
+      errors.push(PENDING_EDIT_MESSAGE);
+      const selectedPending = pendingInspectorEdits.get(selectedNode);
+      if (selectedPending) errors.push(selectedPending.error);
+      pendingInspectorEdits.forEach(function (_values, node) { invalidNodeIds.add(node.id); });
+    }
 
     graph._nodes.forEach(function (node) {
       const workflowId = node.properties && node.properties.workflow_node_id;
@@ -776,6 +1275,34 @@
       workflowIds.add(workflowId);
     });
 
+    if (currentWorkflowDsl && !(options && options.allowSourceIdentityMismatch)) {
+      const mismatches = graphNodeTypeMismatches(currentWorkflowDsl);
+      if (mismatches.length) {
+        errors.push("Graph node type does not match Workflow DSL. Restore the original type before checking or saving DSL; Save Graph retains the visual draft.");
+        mismatches.forEach(function (node) { invalidNodeIds.add(node.id); });
+      }
+      const connectorMismatches = graphConnectorMismatches(currentWorkflowDsl);
+      if (connectorMismatches.length) {
+        errors.push("Graph connector identity does not match Workflow DSL. Restore the source connector before checking or saving DSL; Save Graph retains the visual draft.");
+        connectorMismatches.forEach(function (node) { invalidNodeIds.add(node.id); });
+      }
+      const requestMismatches = graphHttpRequestMismatches(currentWorkflowDsl);
+      if (requestMismatches.length) {
+        errors.push("Graph HTTP request omits fields from the source DSL. Restore the request before checking or saving DSL; Save Graph retains the visual draft.");
+        requestMismatches.forEach(function (node) { invalidNodeIds.add(node.id); });
+      }
+      const metadataIssues = graphHttpMetadataIssues(currentWorkflowDsl);
+      if (metadataIssues.length) {
+        errors.push(metadataIssues[0].message);
+        metadataIssues.forEach(item => invalidNodeIds.add(item.node.id));
+      }
+      const policyMismatches = graphHttpPolicyMismatches(currentWorkflowDsl);
+      if (policyMismatches.length) {
+        errors.push("Graph HTTP policy has invalid response_mode or allowed_origins. Save Graph, correct the graph JSON, and reload before saving DSL.");
+        policyMismatches.forEach(function (node) { invalidNodeIds.add(node.id); });
+      }
+    }
+
     currentLinks().forEach(function (link) {
       const source = getNodeByGraphId(link.origin_id);
       const target = getNodeByGraphId(link.target_id);
@@ -787,22 +1314,9 @@
       }
 
       const sourceType = source.properties && source.properties.node_type;
-      const targetType = target.properties && target.properties.node_type;
-      const output = source.outputs && source.outputs[link.origin_slot];
-      const outputName = output && output.name ? output.name : "success";
       if (TERMINAL_TYPES.has(sourceType)) {
         errors.push(source.title + " is terminal and cannot have outgoing links.");
         invalidNodeIds.add(source.id);
-      }
-      if (outputName === "failure" && targetType !== "failure") {
-        errors.push(source.title + " failure output must target a failure node.");
-        invalidNodeIds.add(source.id);
-        invalidNodeIds.add(target.id);
-      }
-      if (outputName === "success" && targetType === "failure") {
-        errors.push(source.title + " success output cannot target failure.");
-        invalidNodeIds.add(source.id);
-        invalidNodeIds.add(target.id);
       }
     });
 
@@ -813,6 +1327,7 @@
     if (canvas) {
       canvas.setDirty(true, true);
     }
+    renderNodeExecutionNote(selectedNode);
     return errors;
   }
 
@@ -868,17 +1383,10 @@
       return true;
     }
     const sourceType = sourceNode.properties && sourceNode.properties.node_type;
-    const targetType = targetNode.properties && targetNode.properties.node_type;
-    const output = sourceNode.outputs && sourceNode.outputs[sourceSlot];
-    const outputName = output && output.name ? output.name : "success";
-
     if (TERMINAL_TYPES.has(sourceType)) {
       return false;
     }
-    if (outputName === "failure") {
-      return targetType === "failure";
-    }
-    return targetType !== "failure";
+    return true;
   }
 
   function applyNodeTheme(invalidNodeIds) {
@@ -901,6 +1409,8 @@
   }
 
   function renderValidation(errors) {
+    if (els.reviewPendingEdit) els.reviewPendingEdit.hidden = !pendingInspectorEdits.size;
+    renderPendingFieldError();
     els.validationList.innerHTML = "";
     if (!errors.length) {
       const item = document.createElement("li");
@@ -946,24 +1456,83 @@
 
   function refreshHttpDraftNotice() {
     const notice = els.httpDraftNotice;
-    if (!notice || replacingDraft || !graph || !Array.isArray(graph._nodes)) return;
-    const missing = graph._nodes.some(function (node) {
+    if (replacingDraft || !graph || !Array.isArray(graph._nodes)) return;
+    const sources = httpSourceNodes();
+    refreshRequestOmissions(sources);
+    if (els.httpUrlFeedback && els.nodeHttpUrl) {
+      const props = selectedNode && selectedNode.properties;
+      const connector = props && props.connector;
+      const selectedHttp = props && props.node_type === "tool_call"
+        && plainObject(connector) && connector.id === "http";
+      const value = els.nodeHttpUrl.value;
+      const unchanged = httpInspectorSnapshot && httpInspectorSnapshot.node === selectedNode
+        && value === httpInspectorSnapshot.values.url;
+      const issue = selectedHttp && httpUrlIssue(unchanged ? value : value.trim(),
+        retainedHttpRequest(sources.get(props.workflow_node_id), connector));
+      if (issue && els.httpUrlFeedback.textContent !== HTTP_URL_HINTS[issue]) els.httpUrlFeedback.textContent = HTTP_URL_HINTS[issue];
+      els.httpUrlFeedback.hidden = !issue;
+      if (typeof els.nodeHttpUrl.setAttribute === "function") {
+        els.nodeHttpUrl.setAttribute("aria-invalid", issue ? "true" : "false");
+        if (issue) {
+          els.nodeHttpUrl.setAttribute("aria-describedby", "http-url-feedback");
+        } else if (typeof els.nodeHttpUrl.removeAttribute === "function") {
+          els.nodeHttpUrl.removeAttribute("aria-describedby");
+        }
+      }
+    }
+    if (!notice) return;
+    const missing = missingHttpDraftRequests(sources);
+    const pendingUrlReady = missing.some(function ({node, kind}) {
+      if (kind !== "http") return false;
       const props = node && node.properties;
       const connector = props && props.connector;
-      if (!props || props.node_type !== "tool_call" || !plainObject(connector) || connector.id !== "http") return false;
-      if (node === selectedNode && httpInspectorSnapshot && httpInspectorSnapshot.node === node
-          && els.nodeHttpUrl.value !== httpInspectorSnapshot.values.url
-          && !httpUrlPresent(els.nodeHttpUrl.value.trim())) return true;
-      return !plainObject(connector.request) || !httpUrlPresent(connector.request.url);
+      const pending = pendingInspectorEdits.get(node);
+      if (!pending || !pending.httpUrlChanged || !props || props.node_type !== "tool_call"
+          || !plainObject(connector) || connector.id !== "http") return false;
+      const retained = retainedHttpRequest(sources.get(props.workflow_node_id), connector);
+      return (!plainObject(connector.request) || httpUrlIssue(connector.request.url, retained))
+        && !httpUrlIssue(pending.nodeHttpUrl.trim(), retained);
     });
-    if (missing) {
+    if (els.findHttpRequest) {
+      els.findHttpRequest.hidden = !missing.length;
+      const label = missing.some(item => item.issue !== "incomplete")
+        ? "Find HTTP request to correct" : "Find missing HTTP request";
+      if (els.findHttpRequest.textContent !== label) els.findHttpRequest.textContent = label;
+    }
+    if (missing.length) {
       httpDraftNoticeWasShown = true;
-      const message = "An HTTP tool request needs an HTTP(S) URL. It will fail if reached without configuration. Configure the request in the draft; shell commands are not executed.";
+      const messages = [];
+      for (const kind of ["http", "http_assert"]) {
+        const affected = missing.filter(item => item.kind === kind);
+        if (!affected.length) continue;
+        const incomplete = affected.filter(item => item.issue === "incomplete").length;
+        const noun = kind === "http" ? "HTTP tool request" : "HTTP assertion";
+        for (const [count, reason] of [[incomplete, "an HTTP(S) URL"], [affected.length - incomplete, "a URL correction"]]) {
+          if (count) messages.push((count === 1 ? "An " + noun + " needs " : count + " " + noun + "s need ") + reason + ".");
+        }
+        if (kind === "http") {
+          if (incomplete) messages.push("An unconfigured request will fail if reached.");
+          messages.push("Configure " + (affected.length === 1 ? "the request" : "these requests")
+            + " in the draft; shell commands are not executed.");
+        } else {
+          messages.push("Assertion endpoints are read-only here; update the Skill or source DSL and reload.");
+        }
+      }
+      if (pendingUrlReady) messages.push("An entered URL is still pending because inspector edits are invalid; correct them before saving.");
+      // A shared notice must not attribute one node's source line to another.
+      const target = missing.length === 1 ? missing[0] : missing.find(item => item.node === selectedNode);
+      const issues = new Set(target ? [target.issue] : missing.map(item => item.issue));
+      for (const issue of issues) if (issue !== "incomplete") messages.push(HTTP_URL_HINTS[issue]);
+      const location = target && httpSourceCorrection(target.node);
+      if (location) messages.push(location);
+      const message = messages.join(" ");
       if (notice.textContent !== message) notice.textContent = message;
       notice.className = "";
       notice.hidden = false;
     } else if (httpDraftNoticeWasShown) {
-      const message = "No missing HTTP request URL detected in the current draft. This does not validate the request or execute it.";
+      const message = "No missing HTTP request URL detected in the current draft. "
+        + (pendingInspectorEdits.size ? "Pending invalid edits are not applied; correct them before saving. " : "")
+        + "This does not validate the request or execute it.";
       if (notice.textContent !== message) notice.textContent = message;
       notice.className = "ok";
       notice.hidden = false;
@@ -973,8 +1542,332 @@
     }
   }
 
-  function httpUrlPresent(value) {
-    return typeof value === "string" && /^https?:\/\/[^/?#\s]+/.test(value);
+  function httpSourceNodes() {
+    return new Map(currentWorkflowDsl && Array.isArray(currentWorkflowDsl.nodes)
+      ? currentWorkflowDsl.nodes.map(function (node) { return [node.id, node]; }) : []);
+  }
+
+  function retainedHttpRequest(source, visualConnector) {
+    // URL edits are writable, but input mappings are retained from the DSL.
+    const connector = source ? source.connector : visualConnector;
+    return connector && connector.request;
+  }
+
+  function missingHttpDraftRequests(sourceNodes = httpSourceNodes()) {
+    if (!graph || !Array.isArray(graph._nodes)) return [];
+    const missing = [];
+    graph._nodes.forEach(function (node) {
+      const props = node && node.properties;
+      const connector = props && props.connector;
+      const source = props && sourceNodes.get(props.workflow_node_id);
+      const binding = source ? source.connector : connector;
+      if (!props || (source ? source.type : props.node_type) !== "tool_call" || !plainObject(binding)) return;
+      const kind = binding.id;
+      if (kind !== "http" && kind !== "http_assert") return;
+      if (kind === "http_assert" && currentWorkflowDsl && !source) return;
+      const retained = retainedHttpRequest(source, connector);
+      // Assertions are read-only. With a conflicting visual HTTP binding, the
+      // source also remains the only evidence of what would actually execute.
+      if (kind === "http_assert" || (source && (!graphNodeTypeMatches(source, node) || !graphConnectorMatches(source, node)
+          || !graphHttpRequestVisible(source, node) || !graphHttpPolicyValid(source, node)))) {
+        const issue = httpUrlIssue(retained && retained.url, retained);
+        if (issue) missing.push({node, kind, issue});
+        return;
+      }
+      const pending = pendingInspectorEdits.get(node);
+      // Returning to the original empty field can still be pending after a
+      // request was configured. Inspect its current value, not snapshot dirtiness.
+      const issue = (pending && httpUrlIssue(pending.nodeHttpUrl.trim(), retained))
+          || (node === selectedNode && httpInspectorSnapshot && httpInspectorSnapshot.node === node
+              && httpUrlIssue(els.nodeHttpUrl.value.trim(), retained))
+          || httpUrlIssue(connector.request && connector.request.url, retained);
+      if (issue) missing.push({node, kind, issue});
+    });
+    return missing;
+  }
+
+  function focusMissingHttpRequest() {
+    if (replacingDraft) return;
+    const missing = missingHttpDraftRequests();
+    if (!missing.length) {
+      refreshHttpDraftNotice();
+      return;
+    }
+    const index = missing.findIndex(item => item.node === selectedNode);
+    const {node, kind} = missing[(index + 1) % missing.length];
+    selectInspectorNode(node);
+    const sourceNode = currentWorkflowDsl && Array.isArray(currentWorkflowDsl.nodes)
+      && currentWorkflowDsl.nodes.find(function (item) { return item.id === node.properties.workflow_node_id; });
+    const sourceMatches = !sourceNode || (graphNodeTypeMatches(sourceNode, node) && graphConnectorMatches(sourceNode, node));
+    let field = els.nodeId;
+    if (sourceMatches && kind === "http_assert" && !els.assertionSection.hidden) field = els.nodeAssertionUrl;
+    if (sourceMatches && kind === "http" && !els.nodeHttpUrl.disabled && !els.httpSection.hidden) field = els.nodeHttpUrl;
+    if (field && typeof field.focus === "function") field.focus();
+  }
+
+  function selectInspectorNode(node) {
+    if (canvas && typeof canvas.selectNode === "function") canvas.selectNode(node);
+    // selectNode updates the pinned vendor's canvas selection but does not
+    // invoke onNodeSelected. Render explicitly, restoring any pending fields.
+    renderInspector(node);
+    if (canvas && canvas.ds && typeof canvas.centerOnNode === "function") {
+      if (!Number.isFinite(canvas.ds.scale) || canvas.ds.scale < 1) canvas.ds.scale = 1;
+      canvas.centerOnNode(node);
+    }
+  }
+
+  function reviewPendingEdit() {
+    if (replacingDraft || !pendingInspectorEdits.size) return;
+    const node = pendingInspectorEdits.has(selectedNode) ? selectedNode : pendingInspectorEdits.keys().next().value;
+    if (node !== selectedNode) {
+      if (hasUnappliedInspectorFields()) return;
+      selectInspectorNode(node);
+    } else {
+      // Save Graph may have shown only the draft-wide refusal.
+      validateGraph();
+    }
+    const field = els[pendingInspectorEdits.get(node).field];
+    if (field && !field.disabled) field.focus();
+  }
+
+  function renderPendingFieldError() {
+    const hint = els.inspectorEditError;
+    if (!hint) return;
+    const pending = pendingInspectorEdits.get(selectedNode);
+    // URL validation already owns its inline message and ARIA state.
+    const field = pending && pending.field !== "nodeHttpUrl" ? els[pending.field] : null;
+    if (pendingErrorControl && pendingErrorControl !== field) {
+      pendingErrorControl.removeAttribute("aria-invalid");
+      pendingErrorControl.removeAttribute("aria-errormessage");
+      pendingErrorControl = null;
+    }
+    const label = field && field.closest && field.closest("label");
+    if (label) {
+      if (label.nextElementSibling !== hint) label.after(hint);
+      if (hint.textContent !== pending.error) hint.textContent = pending.error;
+      hint.hidden = false;
+      field.setAttribute("aria-invalid", "true");
+      field.setAttribute("aria-errormessage", hint.id);
+      pendingErrorControl = field;
+    } else {
+      hint.hidden = true;
+      hint.textContent = "";
+    }
+  }
+
+  // Bind navigation to the reviewed graph, not just a reusable DSL node ID.
+  // Capturing once per blocked report keeps the individual row actions cheap.
+  function requestNavigator() {
+    const reviewedGraph = graph;
+    let snapshot;
+    try { snapshot = compileDraftSnapshot(); } catch (_error) { return null; }
+    return function (id, code) {
+      if (graph !== reviewedGraph || replacingDraft || pendingInspectorEdits.size || hasUnappliedInspectorFields()) return false;
+      try { if (compileDraftSnapshot() !== snapshot) return false; } catch (_error) { return false; }
+      const node = graph._nodes.find(n => n.properties?.workflow_node_id === id);
+      if (!node || matchedSourceIndex(node) < 0 || node.properties.node_type !== "tool_call") return false;
+      const kind = node.properties.connector?.id;
+      if (kind !== "http" && kind !== "http_assert") return false;
+      let field;
+      switch (code) {
+        case "http_request_missing": case "http_url_missing": case "http_url_invalid": case "http_workflow_origin_blocked":
+          field = kind === "http" ? els.nodeHttpUrl : els.nodeAssertionUrl; break;
+        case "http_request_body_too_large":
+          field = kind === "http" ? els.nodeHttpBody : els.nodeAssertionConfig; break;
+        case "http_request_metadata_invalid":
+          field = kind === "http" ? els.nodeHttpConfig : els.nodeAssertionConfig; break;
+        default: return false;
+      }
+      selectInspectorNode(node);
+      const details = field.closest("details");
+      if (details) details.open = true;
+      field.focus();
+      return true;
+    };
+  }
+
+  function hasUnappliedInspectorFields() {
+    return appliedInspectorFields && INSPECTOR_EDIT_FIELDS.some((key, i) => els[key].value !== appliedInspectorFields[i]);
+  }
+
+  function requestOmissions(sources = httpSourceNodes()) {
+    if (replacingDraft || !graph || !sources.size) return [];
+    const repairs = [];
+    for (const node of graph._nodes) {
+      const id = node.properties && node.properties.workflow_node_id;
+      if (typeof id !== "string" || !id) continue;
+      const source = sources.get(id);
+      if (!source || source.type !== "tool_call" || !plainObject(source.connector) || source.connector.id !== "http"
+          || !graphNodeTypeMatches(source, node) || !graphConnectorMatches(source, node)) continue;
+      const original = source.connector.request, visual = node.properties.connector.request;
+      // A present null, array or scalar is a conflict, not permission to replace it.
+      if (!plainObject(original) || (visual !== undefined && !plainObject(visual))) continue;
+      const fields = Object.keys(original).filter(key => !hasRequestField(visual, key));
+      if (!visual || fields.length) repairs.push({node, original, fields});
+    }
+    // Do not guess a binding in an incomplete or ambiguous node set.
+    return repairs.length && graphNodeSetMatches(currentWorkflowDsl) ? repairs : [];
+  }
+
+  function refreshRequestOmissions(sources) {
+    const review = els.reviewRequestOmissions, restore = els.restoreRequestFields, hint = els.requestOmissionsHint;
+    if (!review || !restore || !hint) return;
+    const repairs = requestOmissions(sources), selected = repairs.find(item => item.node === selectedNode);
+    review.hidden = !repairs.some(item => item.node !== selectedNode);
+    hint.hidden = restore.hidden = !selected;
+    restore.disabled = !selected || pendingInspectorEdits.has(selectedNode);
+    if (!selected) return;
+    const known = ["method", "url", "headers", "body", "timeout_ms", "input_mapping", "response_mode", "allowed_origins"];
+    const names = selected.fields.filter(key => known.includes(key));
+    const other = selected.fields.length - names.length;
+    if (other) names.push(other === 1 ? "1 other field" : other + " other fields");
+    hint.textContent = (names.length ? "Missing from this graph: " + names.join(", ") + ". " : "The graph omits the request object. ")
+      + (restore.disabled ? "Correct this node’s unfinished edits before restoring." : "Existing draft values will be kept.");
+  }
+
+  function reviewRequestOmissions() {
+    const repairs = requestOmissions();
+    if (!repairs.length) return;
+    const index = repairs.findIndex(item => item.node === selectedNode);
+    selectInspectorNode(repairs[(index + 1) % repairs.length].node);
+    const target = els.restoreRequestFields.disabled ? els.nodeHttpUrl : els.restoreRequestFields;
+    if (typeof target.focus === "function") target.focus();
+  }
+
+  function restoreMissingRequestFields() {
+    let repair = requestOmissions().find(item => item.node === selectedNode);
+    if (!repair || pendingInspectorEdits.has(selectedNode) || !httpInspectorSnapshot
+        || httpInspectorSnapshot.node !== selectedNode) return;
+    // Autofill can leave new text in a control before its input event. Admit
+    // those edits first; don't replace them with the restored source values.
+    if (hasUnappliedInspectorFields()) {
+      updateSelectedNode();
+      if (pendingInspectorEdits.has(selectedNode)) return;
+      repair = requestOmissions().find(item => item.node === selectedNode);
+    }
+    if (repair) {
+      const connector = repair.node.properties.connector;
+      const request = Object.assign(Object.create(null), connector.request);
+      for (const key of repair.fields) request[key] = deepClone(repair.original[key]);
+      connector.request = request;
+    }
+    if (inputReview) inputReview.invalidate();
+    invalidateWorkflowValidation();
+    invalidateDraftLoadsForEdit();
+    renderInspector(selectedNode);
+    validateGraph();
+    if (typeof els.nodeHttpUrl.focus === "function") els.nodeHttpUrl.focus();
+  }
+
+  function httpUrlIssue(value, request) {
+    if (typeof value !== "string" || /[\r\n\u0000]/.test(value)) return "incomplete";
+    // Inspect literal components: a browser URL parser would silently encode
+    // the very path/query the Python HTTP client will refuse.
+    const target = value.split("#", 1)[0];
+    const match = /^https?:\/\/([^/?#]+)/.exec(target);
+    if (!match || /\s/.test(match[1])) return "incomplete";
+    const authority = match[1];
+    const host = authority.slice(authority.lastIndexOf("@") + 1);
+    if (!host || host[0] === ":") return "incomplete";
+    if (authority.includes("@")) return "userinfo";
+    // Only a colon outside an IPv6 literal starts the port. As in the
+    // runtime, an empty port selects the default; never rewrite the URL.
+    const end = host[0] === "[" ? host.indexOf("]") : -1;
+    if (host[0] === "[" && end <= 1) return "incomplete";
+    const colon = host.indexOf(":", end + 1);
+    if (colon !== -1) {
+      const port = host.slice(colon + 1);
+      if (port && !/^[0-9]+$/.test(port)) return "port_syntax";
+      if (Number(port) > 65535) return "port_range";
+    }
+    const suffix = target.slice(match[0].length);
+    const query = suffix.indexOf("?");
+    const unescaped = /[^\x21-\x7e]/;
+    if (unescaped.test(query < 0 ? suffix : suffix.slice(0, query))) return "path_encoding";
+    // A query mapping rebuilds the query, even without an optional input.
+    // A body mapping never changes how the URL is sent.
+    if (query >= 0) {
+      const queryText = suffix.slice(query + 1);
+      if (queryText.includes("\t")) return "query_tab";
+      if (unescaped.test(queryText) && !(request && Array.isArray(request.input_mapping)
+          && request.input_mapping.some(m => m && typeof m.to === "string" && /^\/query\/[^/]+$/.test(m.to)))) {
+        return "query_encoding";
+      }
+    }
+    return null;
+  }
+
+  function matchedSourceIndex(node) {
+    const id = node.properties && node.properties.workflow_node_id;
+    const nodes = currentWorkflowDsl && currentWorkflowDsl.nodes;
+    if (!Array.isArray(nodes) || typeof id !== "string" || !id) return -1;
+    const index = nodes.findIndex(item => item && item.id === id);
+    if (index < 0 || nodes.some((item, i) => i !== index && item && item.id === id)
+        || graph._nodes.some(item => item !== node && item && item.properties && item.properties.workflow_node_id === id)) return -1;
+    return graphNodeTypeMatches(nodes[index], node) && graphConnectorMatches(nodes[index], node) ? index : -1;
+  }
+
+  function httpSourceCorrection(node) {
+    const index = matchedSourceIndex(node);
+    if (index < 0) return "";
+    const source = currentWorkflowDsl.nodes[index];
+    const field = plainObject(source.connector.request) ? "request/url" : "request";
+    const origin = source.metadata && source.metadata.source;
+    const line = origin && origin.kind === "ordered_step" && Number.isSafeInteger(origin.line)
+      && origin.line >= 1 && origin.line <= MAX_SKILL_INPUT_BYTES ? " (recorded Skill line " + origin.line + ")" : "";
+    return "Source field: /nodes/" + index + "/connector/" + field + line + ".";
+  }
+
+  function nodeExecutionMessage(node) {
+    if (!node || replacingDraft || !graph || !Array.isArray(graph._nodes) || !graph._nodes.includes(node)) return "";
+    if (!currentWorkflowDsl || !Array.isArray(currentWorkflowDsl.nodes)) {
+      return "Execution behavior requires the source Workflow DSL. Load the DSL to review this node.";
+    }
+    const unavailable = "Execution behavior cannot be determined: this node does not match the source Workflow DSL. Load matching DSL to review it.";
+    const index = matchedSourceIndex(node);
+    if (index < 0) return unavailable;
+    const props = node.properties || {};
+    const source = currentWorkflowDsl.nodes[index];
+    const type = source.type || "step";
+    const connector = plainObject(props.connector) ? props.connector : null;
+    let message;
+    switch (type) {
+      case "start": message = "Starts control flow; it does not perform business work."; break;
+      case "step":
+      case "instruction": message = "Records progress only. The instruction text is not executed."; break;
+      case "verification": message = "Records progress only; it does not check business results. Use an explicit executable check, such as an HTTP assertion."; break;
+      case "human_gate": message = "Pauses a run for an explicit approve or reject decision."; break;
+      case "end": message = "Marks the run complete. Completion alone does not prove the described business work was done."; break;
+      case "failure": message = "Marks the run as failed when this node is reached."; break;
+      case "tool_call":
+        if (!connector) return "Execution behavior cannot be determined without a connector binding. Review the source Workflow DSL.";
+        if (connector.id === "http") {
+          message = "Attempts an HTTP request during execution, not the shell/code instruction text. No request is made here.";
+        } else if (connector.id === "http_assert") {
+          const request = source.connector.request;
+          const issue = httpUrlIssue(request && request.url, request);
+          message = !issue ? "Checks the declared JSON assertions against an HTTP response during execution. No request is made here."
+            : (issue === "incomplete" ? "The HTTP assertion needs an HTTP(S) URL before it can check a response." : HTTP_URL_HINTS[issue])
+              + " Update the Skill or source DSL and reload.";
+        } else if (connector.id === "manual") {
+          message = "The built-in manual connector requires a human gate; this tool-call binding cannot execute. Review the source DSL.";
+        } else {
+          message = "Requires an explicitly registered connector. This editor does not verify its availability or effects.";
+        }
+        break;
+      default: return "This node type is not supported by the editor. Review its execution behavior in the source DSL and runtime.";
+    }
+    if (connector && type !== "tool_call" && (type !== "human_gate" || connector.id !== "manual")) {
+      message += " Connector metadata on this node type is not dispatched.";
+    }
+    return message;
+  }
+
+  function renderNodeExecutionNote(node) {
+    if (!els.nodeExecutionNote) return;
+    const message = nodeExecutionMessage(node);
+    if (els.nodeExecutionNote.textContent !== message) els.nodeExecutionNote.textContent = message;
+    els.nodeExecutionNote.hidden = !message;
   }
 
   function renderHttpAssertionReview(node, connector) {
@@ -1028,12 +1921,32 @@
     els.nodeAssertionFailure.textContent = destination("on_failure");
   }
 
+  function inspectorSourceNode(props) {
+    const nodes = currentWorkflowDsl && currentWorkflowDsl.nodes;
+    return Array.isArray(nodes) && nodes.find(function (n) { return n && n.id === props.workflow_node_id; });
+  }
+
+  function retryInspectorState(props, node = inspectorSourceNode(props)) {
+    const source = node && plainObject(node.retry) ? node.retry : null;
+    const first = Boolean(node && node.retry == null && node.type === "tool_call" && props.node_type === node.type);
+    // With no source policy, unmarked graph values were historically ignored.
+    // A first edit starts from the actual DSL, never those dormant values.
+    const visual = node && !source && !(first && props.declare_retry === true) ? null : props.retry;
+    return { source, visual, first, editable: plainObject(visual) || (visual == null && Boolean(source || first)) };
+  }
+
+  function retryInspectorValue(retry, source, key) {
+    // An omitted graph field means "keep the source", not "use the default".
+    return retry && retry[key] !== undefined ? retry[key] : source && source[key];
+  }
+
   function renderInspector(node) {
     selectedNode = node;
     const hasNode = Boolean(node);
     const props = hasNode ? node.properties || {} : {};
     const action = props.action && typeof props.action === "object" ? props.action : null;
-    const retry = props.retry && typeof props.retry === "object" ? props.retry : null;
+    const sourceNode = hasNode && inspectorSourceNode(props);
+    const retryState = retryInspectorState(props, sourceNode);
     const connector = props.connector && typeof props.connector === "object" ? props.connector : null;
     const request = connector && connector.request && typeof connector.request === "object" ? connector.request : {};
     els.nodeHeading.textContent = hasNode ? node.title : "No selection";
@@ -1045,25 +1958,37 @@
     els.nodeDescription.value = hasNode ? props.description || "" : "";
     els.nodeTimeout.value = hasNode && props.timeout_ms !== undefined ? props.timeout_ms : "";
     els.nodeAction.value = action ? action.prompt || action.instruction || "" : "";
-    els.nodeRetryMax.value = retry && retry.max_attempts !== undefined ? retry.max_attempts : "";
-    els.nodeRetryBackoff.value = retry && retry.backoff_ms !== undefined ? retry.backoff_ms : "";
+    const count = retryInspectorValue(retryState.visual, retryState.source, "max_attempts");
+    const delay = retryInspectorValue(retryState.visual, retryState.source, "backoff_ms");
+    els.nodeRetryMax.value = count == null ? "" : count;
+    els.nodeRetryBackoff.value = delay == null ? "" : delay;
     els.nodeConnectorId.value = connector ? connector.id || "" : "";
     els.nodeConnectorKind.value = connector ? connector.kind || "" : "";
-    els.nodeHttpMethod.value = request.method || "";
-    els.nodeHttpUrl.value = request.url || "";
+    els.nodeHttpMethod.value = typeof request.method === "string" ? request.method : "";
+    els.nodeHttpMethod.placeholder = request.method !== undefined && typeof request.method !== "string"
+      ? "Non-text value; see configuration" : "GET (default)";
+    els.nodeHttpUrl.value = typeof request.url === "string" ? request.url : "";
+    els.nodeHttpUrl.placeholder = request.url !== undefined && typeof request.url !== "string"
+      ? "Non-text value; enter a URL" : "";
     els.nodeHttpHeaders.value = request.headers === undefined ? "" : stringifyJsonInput(request.headers);
     els.nodeHttpBody.value = request.body === undefined ? "" : stringifyJsonInput(request.body);
     els.nodeHttpTimeout.value = request.timeout_ms !== undefined ? request.timeout_ms : "";
+    if (els.nodeHttpConfig) {
+      els.nodeHttpConfig.value = connector && connector.id === "http" ? JSON.stringify(connector, null, 2) : "";
+      if (typeof els.nodeHttpConfig.setSelectionRange === "function") els.nodeHttpConfig.setSelectionRange(0, 0);
+      els.nodeHttpConfig.scrollTop = 0;
+    }
     els.nodeSource.value = hasNode ? JSON.stringify(props.source || {}, null, 2) : "";
-    renderHttpAssertionReview(node, connector);
+    renderHttpAssertionReview(node, currentWorkflowDsl ? sourceNode && sourceNode.connector : connector);
     els.connectorSection.hidden = !connector;
     els.httpSection.hidden = !connector || connector.id !== "http";
     els.nodeTitle.disabled = !hasNode;
     els.nodeDescription.disabled = !hasNode;
     els.nodeTimeout.disabled = !hasNode;
     els.nodeAction.disabled = !hasNode || !action;
-    els.nodeRetryMax.disabled = !hasNode || !retry;
-    els.nodeRetryBackoff.disabled = !hasNode || !retry;
+    els.nodeRetryMax.disabled = !retryState.editable;
+    els.nodeRetryBackoff.disabled = !retryState.editable;
+    if (els.retryHint) els.retryHint.hidden = !retryState.editable;
     els.nodeHttpMethod.disabled = !hasNode || !connector || connector.id !== "http";
     els.nodeHttpUrl.disabled = !hasNode || !connector || connector.id !== "http";
     els.nodeHttpHeaders.disabled = !hasNode || !connector || connector.id !== "http";
@@ -1075,6 +2000,13 @@
       request: connector.request === undefined ? undefined : deepClone(connector.request),
       values: httpInspectorValues(),
     } : null;
+    appliedInspectorFields = hasNode ? INSPECTOR_EDIT_FIELDS.map(key => els[key].value) : null;
+    const pending = pendingInspectorEdits.get(node);
+    if (pending) {
+      INSPECTOR_EDIT_FIELDS.forEach(function (key) { els[key].value = pending[key]; });
+    }
+    if (pendingInspectorEdits.size && !replacingDraft) validateGraph();
+    renderNodeExecutionNote(node);
     refreshHttpDraftNotice();
   }
 
@@ -1090,13 +2022,16 @@
     if (!selectedNode) {
       return;
     }
-    const syncResult = syncInspectorToSelectedNode(false);
+    const syncResult = syncInspectorToSelectedNode();
     if (!syncResult.ok) {
+      rememberInvalidInspectorEdits(syncResult);
       renderValidation([syncResult.error]);
       setStatus("Invalid input", "invalid");
       refreshHttpDraftNotice();
       return;
     }
+    pendingInspectorEdits.delete(selectedNode);
+    appliedInspectorFields = INSPECTOR_EDIT_FIELDS.map(key => els[key].value);
     selectedNode.title = els.nodeTitle.value;
     selectedNode.properties.description = els.nodeDescription.value;
     selectedNode.setDirtyCanvas(true, true);
@@ -1105,11 +2040,49 @@
     refreshHttpDraftNotice();
   }
 
-  function syncInspectorToSelectedNode(strict) {
+  function rememberInvalidInspectorEdits({field, error}) {
+    if (!selectedNode) return;
+    const pending = {};
+    INSPECTOR_EDIT_FIELDS.forEach(function (key) { pending[key] = els[key].value; });
+    pending.httpUrlChanged = Boolean(httpInspectorSnapshot && httpInspectorSnapshot.node === selectedNode
+      && els.nodeHttpUrl.value !== httpInspectorSnapshot.values.url);
+    pending.error = error;
+    pending.field = field;
+    pendingInspectorEdits.set(selectedNode, pending);
+    if (inputReview) inputReview.invalidate();
+    invalidateWorkflowValidation();
+    invalidateDraftLoadsForEdit();
+    refreshHttpDraftNotice();
+  }
+
+  function syncInspectorToSelectedNode() {
     if (!selectedNode || !selectedNode.properties) {
       return { ok: true };
     }
-    const props = selectedNode.properties;
+    const original = selectedNode.properties;
+    // Stage every mutable inspector field so a later validation error cannot
+    // leave an earlier field applied to the graph.
+    const props = Object.assign(Object.create(null), original);
+    ["action", "retry", "connector"].forEach(function (key) {
+      const value = original[key];
+      if (value && typeof value === "object") {
+        props[key] = Array.isArray(value) ? value.slice() : Object.assign(Object.create(null), value);
+      }
+    });
+    const result = syncInspectorProperties(props);
+    if (!result.ok) return result;
+    ["action", "retry", "declare_retry", "connector", "timeout_ms"].forEach(function (key) {
+      if (Object.prototype.hasOwnProperty.call(props, key)) original[key] = props[key];
+    });
+    if (els.nodeHttpConfig && original.connector && original.connector.id === "http") {
+      els.nodeHttpConfig.value = JSON.stringify(original.connector, null, 2);
+      if (typeof els.nodeHttpConfig.setSelectionRange === "function") els.nodeHttpConfig.setSelectionRange(0, 0);
+      els.nodeHttpConfig.scrollTop = 0;
+    }
+    return result;
+  }
+
+  function syncInspectorProperties(props) {
     if (props.action && typeof props.action === "object") {
       if (Object.prototype.hasOwnProperty.call(props.action, "prompt")) {
         props.action.prompt = els.nodeAction.value;
@@ -1118,35 +2091,23 @@
       }
     }
     if (els.nodeTimeout.value !== "") {
-      const nodeTimeout = Number(els.nodeTimeout.value);
-      if (!Number.isInteger(nodeTimeout) || nodeTimeout < 0 || nodeTimeout > 86400000) {
-        return { ok: false, error: "Node timeout must be an integer between 0 and 86400000 ms." };
+      const nodeTimeout = exactIntegerInput(els.nodeTimeout.value);
+      if (nodeTimeout === null || nodeTimeout > 86400000) {
+        return { ok: false, field: "nodeTimeout", error: "Node timeout must be an integer between 0 and 86400000 ms." };
       }
       props.timeout_ms = nodeTimeout;
     } else if (Object.prototype.hasOwnProperty.call(props, "timeout_ms")) {
       props.timeout_ms = null;
     }
-    if (props.retry && typeof props.retry === "object" && els.nodeRetryMax.value !== "") {
-      const maxAttempts = Number(els.nodeRetryMax.value);
-      if (!Number.isInteger(maxAttempts) || maxAttempts < 0) {
-        return { ok: false, error: "Retry attempts must be a non-negative integer." };
-      }
-      props.retry.max_attempts = maxAttempts;
-    }
-    if (props.retry && typeof props.retry === "object" && els.nodeRetryBackoff.value !== "") {
-      const backoffMs = Number(els.nodeRetryBackoff.value);
-      if (!Number.isInteger(backoffMs) || backoffMs < 0 || backoffMs > 60000) {
-        return { ok: false, error: "Retry backoff must be an integer between 0 and 60000 ms." };
-      }
-      props.retry.backoff_ms = backoffMs;
-    }
+    const retryError = syncRetryInputs(props);
+    if (retryError) return retryError;
     const connector = props.connector;
     if (!connector || typeof connector !== "object" || connector.id !== "http") {
       return { ok: true };
     }
     const snapshot = httpInspectorSnapshot;
     if (!snapshot || snapshot.node !== selectedNode) {
-      return { ok: false, error: "Select the HTTP node again before editing its request." };
+      return { ok: false, field: "nodeId", error: "Select the HTTP node again before editing its request." };
     }
     const values = httpInspectorValues();
     const changed = Object.keys(values).filter(function (key) { return values[key] !== snapshot.values[key]; });
@@ -1164,50 +2125,181 @@
       const value = values[key].trim();
       if (key === "method") {
         if (!value || value.length > 32 || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(value)) {
-          return { ok: false, error: "Method must be an HTTP token (1-32 characters). Use GET for the default method." };
+          return { ok: false, field: "nodeHttpMethod", error: "Method must be an HTTP token (1-32 characters). Use GET for the default method." };
         }
         request.method = value;
       } else if (key === "url") {
         request.url = value;
       } else if (key === "timeout_ms") {
-        const timeout = Number(value);
-        if (!value || !Number.isInteger(timeout) || timeout < 0) {
-          return { ok: false, error: "HTTP timeout must be a non-negative integer. Enter 0 for the runtime default." };
+        const timeout = exactIntegerInput(values[key]);
+        if (timeout === null) {
+          return { ok: false, field: "nodeHttpTimeout", error: "HTTP timeout must be a non-negative integer no greater than 9007199254740991. Enter 0 for the runtime default." };
         }
         request.timeout_ms = timeout;
       } else {
-        const parsed = parseJsonInput(value, key === "headers" ? "Headers JSON" : "Body JSON", strict);
-        if (!parsed.ok) return parsed;
+        const parsed = parseJsonInput(value, key === "headers" ? "Headers JSON" : "Body JSON");
+        const field = key === "headers" ? "nodeHttpHeaders" : "nodeHttpBody";
+        if (!parsed.ok) return { ok: false, field, error: parsed.error };
         if (!parsed.hasValue) {
-          return { ok: false, error: key === "headers"
+          return { ok: false, field, error: key === "headers"
             ? "Headers JSON is empty. Enter {} to clear literal headers."
             : "Body JSON is empty. Enter null to send no body." };
         }
         if (key === "headers" && (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value))) {
-          return { ok: false, error: "Headers JSON must be an object." };
+          return { ok: false, field, error: "Headers JSON must be an object." };
         }
         request[key] = parsed.value;
       }
     }
     if (typeof request.url !== "string" || !/^https?:\/\/[^/?#\s]+/.test(request.url)) {
-      return { ok: false, error: "Set an HTTP(S) URL to configure this request." };
+      return { ok: false, field: "nodeHttpUrl", error: "Set an HTTP(S) URL to configure this request." };
     }
     connector.request = request;
     return { ok: true };
   }
 
-  function parseJsonInput(text, label, strict) {
+  function syncRetryInputs(props) {
+    const state = retryInspectorState(props);
+    if (!state.editable) return;
+    const retry = state.visual || Object.create(null);
+    for (const [key, input] of [["max_attempts", els.nodeRetryMax], ["backoff_ms", els.nodeRetryBackoff]]) {
+      const previous = retryInspectorValue(retry, state.source, key);
+      const text = String(input.value);
+      const unchanged = text === (previous == null ? "" : String(previous));
+      if (unchanged && previous == null) continue;
+      if (text === "" && !unchanged) {
+        retry[key] = null;
+        continue;
+      }
+      // Validate untouched graph values in their original type, not their textbox
+      // rendering (e.g. [1] also displays as "1"). Preserve existing large counts.
+      const value = unchanged && Number.isInteger(previous) && previous >= 0 ? previous
+        : graphInteger(unchanged ? previous : text);
+      if (key === "max_attempts" && value === null) {
+        return { ok: false, field: "nodeRetryMax", error: "Retry attempts must be a non-negative integer no greater than 9007199254740991." };
+      }
+      if (key === "backoff_ms" && (value === null || value > 60000)) {
+        return { ok: false, field: "nodeRetryBackoff", error: "Retry backoff must be an integer between 0 and 60000 ms." };
+      }
+      if (!unchanged) retry[key] = value;
+    }
+    if (Object.keys(retry).length) {
+      props.retry = retry;
+      if (state.first) props.declare_retry = true;
+    }
+  }
+
+  function exactIntegerInput(value) {
+    const text = String(value);
+    if (text.length > 256) return null;
+    const match = /^(-?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
+    if (!match) return null;
+    const fraction = match[3] === undefined ? (match[4] || "") : match[3];
+    let digits = ((match[2] || "") + fraction).replace(/^0+/, "");
+    if (!digits) return 0;
+    if (match[1]) return null;
+    const exponent = match[5] === undefined ? 0 : Number(match[5]);
+    if (!Number.isSafeInteger(exponent)) return null;
+    const scale = exponent - fraction.length;
+    if (scale < 0) {
+      const cut = -scale;
+      if (cut >= digits.length || /[1-9]/.test(digits.slice(-cut))) return null;
+      digits = digits.slice(0, -cut);
+    } else if (scale > 0) {
+      if (digits.length + scale > 16) return null;
+      digits += "0".repeat(scale);
+    }
+    const maximum = "9007199254740991";
+    if (digits.length > maximum.length || (digits.length === maximum.length && digits > maximum)) return null;
+    return Number(digits);
+  }
+
+  function assertSafeParsedNumbers(value) {
+    const pending = [value];
+    while (pending.length) {
+      const item = pending.pop();
+      if (typeof item === "number") {
+        if (!Number.isFinite(item) || (Number.isInteger(item) && !Number.isSafeInteger(item))) {
+          throw new DraftPrecisionError();
+        }
+      } else if (item && typeof item === "object") {
+        Object.keys(item).forEach(function (key) { pending.push(item[key]); });
+      }
+    }
+  }
+
+  // Compare decimal values without converting their significant digits to a
+  // Number. Also retain the JSON spelling's integer/float distinction, which
+  // affects consumers such as Python's JSON decoder.
+  function jsonNumberSignature(token) {
+    const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(token);
+    if (!match) return null;
+    const fraction = match[3] || "";
+    const digits = (match[2] + fraction).replace(/^0+/, "");
+    const isFloat = /[.eE]/.test(token);
+    if (!digits) return (isFloat ? "f:" : "i:") + "0";
+    const exponent = Number(match[4] || "0");
+    if (!Number.isSafeInteger(exponent)) return null;
+    let end = digits.length;
+    while (digits[end - 1] === "0") end -= 1;
+    const trimmed = digits.slice(0, end);
+    const scale = exponent - fraction.length + digits.length - end;
+    if (!Number.isSafeInteger(scale)) return null;
+    return (isFloat ? "f:" : "i:") + match[1] + trimmed + "e" + scale;
+  }
+
+  function parseDraftJson(text) {
+    const parsed = JSON.parse(text);
+    // JSON.parse owns syntax validation. Scan complete string/number tokens and
+    // container punctuation once, without traversing or rewriting parsed data.
+    const tokens = /"(?:\\.|[^"\\])*"|(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)|([{}\[\],:])/g;
+    const scopes = [];
+    let match, precisionLost = false;
+    while ((match = tokens.exec(text)) !== null) {
+      const punctuation = match[2];
+      if (punctuation === "{" || punctuation === "[") {
+        scopes.push({keys: punctuation === "{" ? new Set() : null, expectingKey: punctuation === "{"});
+      } else if (punctuation === "}" || punctuation === "]") {
+        scopes.pop();
+      } else {
+        const scope = scopes[scopes.length - 1];
+        if (scope && scope.keys) {
+          if (punctuation === ",") scope.expectingKey = true;
+          else if (match[0][0] === '"' && scope.expectingKey) {
+            const key = JSON.parse(match[0]);
+            if (scope.keys.has(key)) throw new DraftDuplicateKeyError();
+            scope.keys.add(key);
+            scope.expectingKey = false;
+          }
+        }
+      }
+      if (match[1] === undefined) continue;
+      const token = match[1];
+      const value = Number(token);
+      const signature = jsonNumberSignature(token);
+      if (!Number.isFinite(value) || signature === null || signature !== jsonNumberSignature(JSON.stringify(value))) {
+        precisionLost = true;
+      }
+    }
+    if (precisionLost) throw new DraftPrecisionError();
+    return parsed;
+  }
+
+  function parseJsonInput(text, label) {
     const trimmed = String(text || "").trim();
     if (!trimmed) {
       return { ok: true, hasValue: false };
     }
     try {
-      return { ok: true, hasValue: true, value: JSON.parse(trimmed) };
+      return { ok: true, hasValue: true, value: parseDraftJson(trimmed) };
     } catch (error) {
-      if (!strict) {
-        return { ok: false, error: label + " must be valid JSON." };
+      if (error instanceof DraftPrecisionError) {
+        return { ok: false, error: PRECISION_WARNING };
       }
-      return { ok: false, error: label + " must be valid JSON: " + error.message };
+      if (error instanceof DraftDuplicateKeyError) {
+        return { ok: false, error: label + " repeats a field name. Keep one declaration per field." };
+      }
+      return { ok: false, error: label + " must be valid JSON." };
     }
   }
 
@@ -1219,17 +2311,20 @@
     let sourceWorkflow = null;
     try {
       if (currentWorkflowDsl) {
-        sourceWorkflow = workflowDslFromGraph();
+        sourceWorkflow = workflowDslFromGraph({ allowNodeSetMismatch: true, rememberInvalid: true });
       } else {
-        const syncResult = syncInspectorToSelectedNode(true);
-        if (!syncResult.ok) throw new Error(syncResult.error);
+        const syncResult = syncInspectorToSelectedNode();
+        if (!syncResult.ok) {
+          rememberInvalidInspectorEdits(syncResult);
+          throw new Error(syncResult.error);
+        }
       }
     } catch (error) {
       renderValidation([error.message]);
       setStatus("Invalid DSL", "invalid");
       return;
     }
-    if (validateGraph().length) {
+    if (validateGraph({ allowSourceIdentityMismatch: true }).length) {
       return;
     }
     const serialized = graph.serialize();
@@ -1242,21 +2337,46 @@
       version: GRAPH_VERSION,
       workflow: currentWorkflow,
       extra: Object.assign(
-        {},
+        Object.create(null),
         serialized.extra || {},
         { truth_source: "workflow_dsl" },
         sourceWorkflow ? { source_workflow: sourceWorkflow } : {}
       ),
     });
     downloadJson(graphJson, (currentWorkflow.name || "workflow") + ".litegraph.json");
-    setStatus("Graph saved", "valid");
+    markGraphDraftReference(false);
+    if (sourceWorkflow && !graphNodeSetMatches(sourceWorkflow)) {
+      renderValidation(["Graph saved for recovery. Restore the original nodes before write-back or saving DSL."]);
+      setStatus("Graph saved (node mismatch)", "idle");
+    } else if (sourceWorkflow && graphNodeTypeMismatches(sourceWorkflow).length) {
+      renderValidation(["Graph saved for recovery. Restore the original node types before write-back or saving DSL."]);
+      setStatus("Graph saved (type mismatch)", "idle");
+    } else if (sourceWorkflow && graphConnectorMismatches(sourceWorkflow).length) {
+      renderValidation(["Graph saved for recovery. Restore the source connector identity before checking or saving DSL."]);
+      setStatus("Graph saved (connector mismatch)", "idle");
+    } else if (sourceWorkflow && graphHttpRequestMismatches(sourceWorkflow).length) {
+      renderValidation(["Graph saved for recovery. Restore the source HTTP request before checking or saving DSL."]);
+      setStatus("Graph saved (HTTP request mismatch)", "idle");
+    } else if (sourceWorkflow && graphHttpMetadataIssues(sourceWorkflow).length) {
+      renderValidation(["Graph saved for recovery. Correct the HTTP request field type before saving DSL."]);
+      setStatus("Graph saved (HTTP field type)", "idle");
+    } else if (sourceWorkflow && graphHttpPolicyMismatches(sourceWorkflow).length) {
+      renderValidation(["Graph saved for recovery. Correct response_mode or allowed_origins in the graph JSON and reload before saving DSL."]);
+      setStatus("Graph saved (HTTP policy invalid)", "idle");
+    } else if (sourceWorkflow && !sameSet(workflowEdgeSet(sourceWorkflow, true), graphEdgeSet())) {
+      renderValidation(["Graph saved for recovery. Restore the original links before write-back or saving DSL."]);
+      setStatus("Graph saved (topology mismatch)", "idle");
+    } else {
+      setStatus("Graph saved", "valid");
+    }
   }
 
   async function saveWorkflow() {
     const workflow = workflowFromEditor();
     if (!workflow) return;
-
-    const validation = await requestWorkflowValidation(workflow);
+    const operation = beginWorkflowValidation();
+    const validation = await requestWorkflowValidation(workflow, operation);
+    if (!ownsWorkflowValidation(operation)) return;
     if (validation === false) return;
     if (!validation) {
       downloadJson(workflow, (currentWorkflow.name || "workflow") + ".workflow.json");
@@ -1273,7 +2393,9 @@
   async function validateCurrentWorkflow() {
     const workflow = workflowFromEditor();
     if (!workflow) return;
-    const validation = await requestWorkflowValidation(workflow);
+    const operation = beginWorkflowValidation();
+    const validation = await requestWorkflowValidation(workflow, operation);
+    if (!ownsWorkflowValidation(operation)) return;
     if (validation === false) return;
     if (!validation) {
       renderValidation([
@@ -1295,7 +2417,7 @@
     }
     let workflow;
     try {
-      workflow = workflowDslFromGraph();
+      workflow = workflowDslFromGraph({ rememberInvalid: true });
     } catch (error) {
       renderValidation([error.message]);
       setStatus("Invalid DSL", "invalid");
@@ -1310,32 +2432,71 @@
     return workflow;
   }
 
-  async function requestWorkflowValidation(workflow) {
+  function invalidateWorkflowValidation() {
+    workflowValidationRevision++;
+    if (workflowValidationController) workflowValidationController.abort();
+    workflowValidationController = null;
+  }
+
+  function beginWorkflowValidation() {
+    invalidateWorkflowValidation();
+    const operation = { revision: workflowValidationRevision, snapshot: compileDraftSnapshot() };
+    workflowValidationController = new AbortController();
+    operation.controller = workflowValidationController;
+    operation.signal = workflowValidationController.signal;
+    setStatus("Validating DSL", "idle");
+    return operation;
+  }
+
+  function ownsWorkflowValidation(operation) {
+    if (operation.revision !== workflowValidationRevision) return false;
+    if (compileDraftSnapshot() !== operation.snapshot || pendingInspectorEdits.size) {
+      invalidateWorkflowValidation();
+      setStatus("Draft changed; validate again", "idle");
+      return false;
+    }
+    return true;
+  }
+
+  async function requestWorkflowValidation(workflow, operation) {
+    let deadline;
     try {
-      const response = await fetch(WORKFLOW_VALIDATION_URL, {
+      deadline = localRequestDeadline(operation.controller);
+      const response = await deadline.wait(fetch(WORKFLOW_VALIDATION_URL, {
         method: "POST",
         cache: "no-store",
+        credentials: "omit",
+        signal: operation.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ workflow: workflow }),
-      });
+      }));
+      if (!ownsWorkflowValidation(operation)) return false;
       if (response.status === 404) return null;
       if (!response.ok) {
         throw new Error("local Workflow DSL validation is unavailable");
       }
-      const validation = parseWorkflowValidationResponse(await response.json());
+      const validation = parseWorkflowValidationResponse(JSON.parse(await deadline.wait(
+        readBoundedUtf8Response(response, MAX_WORKFLOW_VALIDATION_RESPONSE_BYTES, operation.signal))), workflow);
+      if (!ownsWorkflowValidation(operation)) return false;
       if (!validation.valid) {
         renderWorkflowValidation(validation);
         return false;
       }
       return validation;
-    } catch (error) {
-      renderValidation(["Could not validate Workflow DSL: " + error.message]);
+    } catch (_error) {
+      if (!ownsWorkflowValidation(operation)) return false;
+      renderValidation([deadline && deadline.timedOut
+        ? "Workflow DSL validation timed out. No DSL was saved by this attempt; retry with skill2workflow ui or use the CLI validate command."
+        : "Could not validate Workflow DSL. Retry with skill2workflow ui or use the CLI validate command."]);
       setStatus("DSL validation failed", "invalid");
       return false;
+    } finally {
+      if (deadline) deadline.close();
+      if (operation.revision === workflowValidationRevision) workflowValidationController = null;
     }
   }
 
-  function parseWorkflowValidationResponse(payload) {
+  function parseWorkflowValidationResponse(payload, workflow) {
     if (!plainObject(payload)
       || Object.keys(payload).length !== 5
       || payload.schema_version !== WORKFLOW_VALIDATION_SCHEMA_VERSION
@@ -1358,12 +2519,15 @@
       if (!plainObject(error)
         || !errorKeys.includes("code")
         || errorKeys.length > 2
+        || errorKeys.some(function (key) { return key !== "code" && key !== "node_index"; })
         || typeof error.code !== "string"
         || !/^[a-z0-9_]{1,64}$/.test(error.code)
         || (Object.prototype.hasOwnProperty.call(error, "node_index")
           && (!Number.isSafeInteger(error.node_index)
             || error.node_index < 0
-            || error.node_index > MAX_WORKFLOW_VALIDATION_NODE_INDEX))) {
+            || error.node_index > MAX_WORKFLOW_VALIDATION_NODE_INDEX
+            || !Array.isArray(workflow.nodes)
+            || error.node_index >= workflow.nodes.length))) {
         throw new Error("local Workflow DSL validation returned an invalid response");
       }
     });
@@ -1380,7 +2544,10 @@
       const location = Object.prototype.hasOwnProperty.call(error, "node_index")
         ? " node " + (error.node_index + 1)
         : "";
-      return "Workflow DSL" + location + ": " + error.code.replace(/_/g, " ") + ".";
+      const message = KNOWN_WORKFLOW_VALIDATION_CODES.has(error.code)
+        ? error.code.replace(/_/g, " ")
+        : "unrecognized validation issue; use CLI validate for details";
+      return "Workflow DSL" + location + ": " + message + ".";
     });
     if (validation.truncated) {
       errors.push("Workflow DSL: additional validation errors were omitted from this bounded response.");
@@ -1389,22 +2556,173 @@
     setStatus("Invalid DSL", "invalid");
   }
 
-  function workflowDslFromGraph() {
-    const syncResult = syncInspectorToSelectedNode(true);
+  function graphNodeSetMatches(workflow) {
+    const sourceIds = new Set(workflow.nodes.map(function (node) { return node.id; }));
+    const graphIds = new Set(graph._nodes.map(function (node) {
+      return node.properties && node.properties.workflow_node_id;
+    }));
+    return sourceIds.size === workflow.nodes.length && graphIds.size === graph._nodes.length
+      && sourceIds.size === graphIds.size
+      && Array.from(sourceIds).every(function (id) { return graphIds.has(id); });
+  }
+
+  function graphNodeTypeMatches(source, node) {
+    const expected = source.type || "step";
+    return typeof expected === "string" && node.type === "skill2workflow/" + expected
+      && node.properties && node.properties.node_type === expected;
+  }
+
+  function graphNodeTypeMismatches(workflow) {
+    const sourceNodes = new Map(workflow.nodes.map(function (node) { return [node.id, node]; }));
+    return graph._nodes.filter(function (node) {
+      const id = node.properties && node.properties.workflow_node_id;
+      const source = sourceNodes.get(id);
+      return source && !graphNodeTypeMatches(source, node);
+    });
+  }
+
+  function graphConnectorMatches(source, node) {
+    const original = source.connector;
+    const visual = node.properties && node.properties.connector;
+    if (original == null && visual == null) return true;
+    if (!plainObject(original) || !plainObject(visual)) return false;
+    return original.id === visual.id && original.kind === visual.kind;
+  }
+
+  function graphConnectorMismatches(workflow) {
+    const sourceNodes = new Map(workflow.nodes.map(function (node) { return [node.id, node]; }));
+    return graph._nodes.filter(function (node) {
+      const id = node.properties && node.properties.workflow_node_id;
+      const source = sourceNodes.get(id);
+      return source && !graphConnectorMatches(source, node);
+    });
+  }
+
+  function graphHttpRequestVisible(source, node) {
+    if (!graphConnectorMatches(source, node) || !plainObject(source.connector) || source.connector.id !== "http") return true;
+    const original = source.connector.request;
+    if (!plainObject(original)) return true;
+    const visual = node.properties.connector.request;
+    if (!plainObject(visual)) return false;
+    return Object.keys(original).every(key => hasRequestField(visual, key));
+  }
+
+  function hasRequestField(request, key) {
+    return request && Object.prototype.hasOwnProperty.call(request, key) && request[key] !== undefined;
+  }
+
+  function sameJsonField(left, right) {
+    const pairs = [[left, right]];
+    while (pairs.length) {
+      const [a, b] = pairs.pop();
+      if (Object.is(a, b)) continue;
+      if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+      const keys = Object.keys(a);
+      if (keys.length !== Object.keys(b).length) return false;
+      for (const key of keys) {
+        if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+        pairs.push([a[key], b[key]]);
+      }
+    }
+    return true;
+  }
+
+  function httpMetadataIssue(source, node) {
+    if (!graphConnectorMatches(source, node) || !plainObject(source.connector) || source.connector.id !== "http") return "";
+    return httpMetadataFieldError(source.connector.request, node.properties.connector.request);
+  }
+
+  function httpMetadataFieldError(original, visual) {
+    if (!plainObject(visual)) return "";
+    for (const key of ["method", "url", "headers"]) {
+      if (!hasRequestField(visual, key)) continue;
+      if (key === "headers" ? plainObject(visual[key]) : typeof visual[key] === "string") continue;
+      if (plainObject(original) && hasRequestField(original, key) && sameJsonField(original[key], visual[key])) continue;
+      const expected = key === "headers" ? "an object" : "a string";
+      return "HTTP connector.request." + key + " must be " + expected + " when changed. Save Graph retains the visual draft.";
+    }
+    return "";
+  }
+
+  function graphHttpMetadataIssues(workflow) {
+    const sources = new Map(workflow.nodes.map(node => [node.id, node]));
+    const issues = [];
+    for (const node of graph._nodes) {
+      const source = node.properties && sources.get(node.properties.workflow_node_id);
+      const message = source && httpMetadataIssue(source, node);
+      if (message) issues.push({node, message});
+    }
+    return issues;
+  }
+
+  function graphHttpRequestMismatches(workflow) {
+    const sourceNodes = new Map(workflow.nodes.map(function (node) { return [node.id, node]; }));
+    return graph._nodes.filter(function (node) {
+      const id = node.properties && node.properties.workflow_node_id;
+      const source = sourceNodes.get(id);
+      return source && !graphHttpRequestVisible(source, node);
+    });
+  }
+
+  function graphHttpPolicyValid(source, node) {
+    if (!graphConnectorMatches(source, node) || !plainObject(source.connector) || source.connector.id !== "http") return true;
+    const request = node.properties.connector.request;
+    if (!plainObject(request)) return true;
+    return (!Object.prototype.hasOwnProperty.call(request, "response_mode")
+        || request.response_mode === "full" || request.response_mode === "metadata")
+      && (!Object.prototype.hasOwnProperty.call(request, "allowed_origins") || Array.isArray(request.allowed_origins));
+  }
+
+  function graphHttpPolicyMismatches(workflow) {
+    const sourceNodes = new Map(workflow.nodes.map(function (node) { return [node.id, node]; }));
+    return graph._nodes.filter(function (node) {
+      const id = node.properties && node.properties.workflow_node_id;
+      const source = sourceNodes.get(id);
+      return source && !graphHttpPolicyValid(source, node);
+    });
+  }
+
+  function workflowDslFromGraph(options) {
+    if (pendingInspectorEdits.size) {
+      throw new Error(PENDING_EDIT_MESSAGE);
+    }
+    if ((!options || !options.allowNodeSetMismatch) && graphNodeTypeMismatches(currentWorkflowDsl).length) {
+      throw new Error("Graph node type does not match Workflow DSL. Restore the original type before checking or saving DSL; Save Graph retains the visual draft.");
+    }
+    if ((!options || !options.allowNodeSetMismatch) && graphConnectorMismatches(currentWorkflowDsl).length) {
+      throw new Error("Graph connector identity does not match Workflow DSL. Restore the source connector before checking or saving DSL; Save Graph retains the visual draft.");
+    }
+    if ((!options || !options.allowNodeSetMismatch) && graphHttpRequestMismatches(currentWorkflowDsl).length) {
+      throw new Error("Graph HTTP request omits fields from the source DSL. Restore the request before checking or saving DSL; Save Graph retains the visual draft.");
+    }
+    if ((!options || !options.allowNodeSetMismatch) && graphHttpPolicyMismatches(currentWorkflowDsl).length) {
+      throw new Error("Graph HTTP policy has invalid response_mode or allowed_origins. Save Graph, correct the graph JSON, and reload before saving DSL.");
+    }
+    const syncResult = syncInspectorToSelectedNode();
     if (!syncResult.ok) {
+      if (options && options.rememberInvalid) rememberInvalidInspectorEdits(syncResult);
       throw new Error(syncResult.error);
     }
     const workflow = deepClone(currentWorkflowDsl);
-    const graphNodeByWorkflowId = {};
+    const graphNodeByWorkflowId = new Map();
     graph._nodes.forEach(function (node) {
       if (node.properties && node.properties.workflow_node_id) {
-        graphNodeByWorkflowId[node.properties.workflow_node_id] = node;
+        graphNodeByWorkflowId.set(node.properties.workflow_node_id, node);
       }
     });
+    if ((!options || !options.allowNodeSetMismatch) && !graphNodeSetMatches(workflow)) {
+      throw new Error("Graph node set does not match Workflow DSL. Restore the original nodes before checking or saving DSL; Save Graph retains the visual draft.");
+    }
     workflow.nodes.forEach(function (node) {
-      const graphNode = graphNodeByWorkflowId[node.id];
-      if (!graphNode) {
+      const graphNode = graphNodeByWorkflowId.get(node.id);
+      if (!graphNode || !graphNodeTypeMatches(node, graphNode) || !graphConnectorMatches(node, graphNode)
+          || !graphHttpRequestVisible(node, graphNode) || !graphHttpPolicyValid(node, graphNode)) {
         return;
+      }
+      const issue = httpMetadataIssue(node, graphNode);
+      if (issue) {
+        if (options && options.allowNodeSetMismatch) return;
+        throw new Error(issue);
       }
       node.title = graphNode.title || node.title;
       const description = graphNode.properties && graphNode.properties.description ? graphNode.properties.description : "";
@@ -1419,7 +2737,7 @@
   function applyAuthoringProperties(node, props) {
     applyNodeTimeoutProperties(node, props.timeout_ms);
     applyActionProperties(node, props.action);
-    applyRetryProperties(node, props.retry);
+    applyRetryProperties(node, props.retry, props.declare_retry === true);
     applyConnectorProperties(node, props.connector);
   }
 
@@ -1431,8 +2749,8 @@
       delete node.timeout_ms;
       return;
     }
-    const timeout = Number(graphTimeout);
-    if (!Number.isInteger(timeout) || timeout < 0 || timeout > 86400000) {
+    const timeout = graphInteger(graphTimeout);
+    if (timeout === null || timeout > 86400000) {
       throw new Error(node.id + " timeout_ms must be an integer between 0 and 86400000.");
     }
     node.timeout_ms = timeout;
@@ -1453,24 +2771,32 @@
     }
   }
 
-  function applyRetryProperties(node, graphRetry) {
-    if (!node.retry || !graphRetry) {
-      return;
-    }
-    if (graphRetry.max_attempts !== undefined) {
-      const maxAttempts = Number(graphRetry.max_attempts);
-      if (!Number.isInteger(maxAttempts) || maxAttempts < 0) {
+  function applyRetryProperties(node, graphRetry, declare) {
+    const creating = node.retry == null;
+    if (graphRetry == null || (creating && (!declare || node.type !== "tool_call"))) return;
+    const retry = creating ? {} : node.retry;
+    if (!plainObject(retry) || !plainObject(graphRetry)) throw new Error(node.id + " retry must remain an object.");
+    if (graphRetry.max_attempts === null) {
+      if (retry.max_attempts != null) delete retry.max_attempts;
+    } else if (graphRetry.max_attempts !== undefined
+        && !(Number.isInteger(retry.max_attempts) && retry.max_attempts >= 0
+             && graphRetry.max_attempts === retry.max_attempts)) {
+      const maxAttempts = graphInteger(graphRetry.max_attempts);
+      if (maxAttempts === null) {
         throw new Error(node.id + " retry.max_attempts must be a non-negative integer.");
       }
-      node.retry.max_attempts = maxAttempts;
+      retry.max_attempts = maxAttempts;
     }
-    if (graphRetry.backoff_ms !== undefined) {
-      const backoffMs = Number(graphRetry.backoff_ms);
-      if (!Number.isInteger(backoffMs) || backoffMs < 0 || backoffMs > 60000) {
+    if (graphRetry.backoff_ms === null) {
+      if (retry.backoff_ms != null) delete retry.backoff_ms;
+    } else if (graphRetry.backoff_ms !== undefined) {
+      const backoffMs = graphInteger(graphRetry.backoff_ms);
+      if (backoffMs === null || backoffMs > 60000) {
         throw new Error(node.id + " retry.backoff_ms must be an integer between 0 and 60000.");
       }
-      node.retry.backoff_ms = backoffMs;
+      retry.backoff_ms = backoffMs;
     }
+    if (creating && Object.keys(retry).length) node.retry = retry;
   }
 
   function applyConnectorProperties(node, graphConnector) {
@@ -1487,17 +2813,40 @@
       ? node.connector.request
       : {};
     const request = graphConnector.request;
-    if (request.method !== undefined) node.connector.request.method = String(request.method || "");
-    if (request.url !== undefined) node.connector.request.url = String(request.url || "");
-    if (request.headers !== undefined) node.connector.request.headers = deepClone(request.headers);
+    // httpMetadataIssue admitted these edits. Leave unchanged legacy values
+    // at the source rather than turning an array or null into executable text.
+    if (typeof request.method === "string") node.connector.request.method = request.method;
+    if (typeof request.url === "string") node.connector.request.url = request.url;
+    if (plainObject(request.headers)) node.connector.request.headers = deepClone(request.headers);
     if (request.body !== undefined) node.connector.request.body = deepClone(request.body);
-    if (request.timeout_ms !== undefined) {
-      const timeout = Number(request.timeout_ms);
-      if (!Number.isInteger(timeout) || timeout < 0) {
+    if (request.timeout_ms !== undefined && !unchangedHttpTimeout(node.connector.request.timeout_ms, request.timeout_ms)) {
+      const timeout = graphInteger(request.timeout_ms);
+      if (timeout === null) {
         throw new Error(node.id + " connector.request.timeout_ms must be a non-negative integer.");
       }
       node.connector.request.timeout_ms = timeout;
     }
+    if (Object.prototype.hasOwnProperty.call(request, "response_mode")) {
+      if (request.response_mode !== "full" && request.response_mode !== "metadata") {
+        throw new Error("HTTP connector request.response_mode must be full or metadata.");
+      }
+      node.connector.request.response_mode = request.response_mode;
+    }
+    if (Object.prototype.hasOwnProperty.call(request, "allowed_origins")) {
+      if (!Array.isArray(request.allowed_origins)) {
+        throw new Error("HTTP connector request.allowed_origins must be a list.");
+      }
+      node.connector.request.allowed_origins = deepClone(request.allowed_origins);
+    }
+  }
+
+  function unchangedHttpTimeout(previous, value) {
+    return (previous === null || ["boolean", "string", "number"].includes(typeof previous))
+      && Object.is(previous, value);
+  }
+
+  function graphInteger(value) {
+    return typeof value === "number" || typeof value === "string" ? exactIntegerInput(value) : null;
   }
 
   function validateWorkflowDsl(workflow) {
@@ -1523,9 +2872,11 @@
     if (!sameSet(workflowEdges, graphEdges)) {
       errors.push("Graph topology does not match Workflow DSL.");
     }
+    const sourceNodes = new Map(currentWorkflowDsl && Array.isArray(currentWorkflowDsl.nodes)
+      ? currentWorkflowDsl.nodes.map(node => [node.id, node]) : []);
     workflow.nodes.forEach(function (node) {
       if (node.timeout_ms !== undefined) {
-        const nodeTimeout = Number(node.timeout_ms);
+        const nodeTimeout = node.timeout_ms;
         if (!Number.isInteger(nodeTimeout) || nodeTimeout < 0 || nodeTimeout > 86400000) {
           errors.push(node.id + " timeout_ms must be an integer between 0 and 86400000.");
         }
@@ -1545,25 +2896,27 @@
       if (node.type === "tool_call" && (!node.connector || !node.connector.id)) {
         errors.push(node.id + " tool_call must define connector.id.");
       }
-      if (node.retry && node.retry.max_attempts !== undefined) {
-        const maxAttempts = Number(node.retry.max_attempts);
+      if (node.retry && node.retry.max_attempts != null) {
+        const maxAttempts = node.retry.max_attempts;
         if (!Number.isInteger(maxAttempts) || maxAttempts < 0) {
           errors.push(node.id + " retry.max_attempts must be a non-negative integer.");
         }
       }
-      if (node.retry && node.retry.backoff_ms !== undefined) {
-        const backoffMs = Number(node.retry.backoff_ms);
+      if (node.retry && node.retry.backoff_ms != null) {
+        const backoffMs = node.retry.backoff_ms;
         if (!Number.isInteger(backoffMs) || backoffMs < 0 || backoffMs > 60000) {
           errors.push(node.id + " retry.backoff_ms must be an integer between 0 and 60000.");
         }
       }
       if (node.connector && node.connector.id === "http" && node.connector.request) {
-        if (node.connector.request.headers !== undefined && !plainObject(node.connector.request.headers)) {
-          errors.push(node.id + " connector.request.headers must be an object.");
-        }
+        const source = sourceNodes.get(node.id);
+        const request = source && source.connector && source.connector.id === "http" && source.connector.request;
+        const issue = httpMetadataFieldError(request, node.connector.request);
+        if (issue) errors.push(issue);
         if (node.connector.request.timeout_ms !== undefined) {
-          const timeout = Number(node.connector.request.timeout_ms);
-          if (!Number.isInteger(timeout) || timeout < 0) {
+          const timeout = node.connector.request.timeout_ms;
+          if ((!Number.isSafeInteger(timeout) || timeout < 0)
+              && !(request && unchangedHttpTimeout(request.timeout_ms, timeout))) {
             errors.push(node.id + " connector.request.timeout_ms must be a non-negative integer.");
           }
         }
@@ -1585,30 +2938,36 @@
     return errors;
   }
 
-  function workflowEdgeSet(workflow) {
+  function workflowEdgeSet(workflow, deriveWhenEmpty) {
+    const edges = deriveWhenEmpty && (!Array.isArray(workflow.edges) || !workflow.edges.length)
+      ? derivedEdges(workflow.nodes) : workflow.edges;
+    const nodeById = new Map(workflow.nodes.map(function (node) { return [node.id, node]; }));
     return new Set(
-      workflow.edges.map(function (edge) {
-        const kind = String(edge.label || "").toLowerCase() === "failure" ? "failure" : "success";
-        return edge.from + "->" + edge.to + ":" + kind;
+      edges.map(function (edge) {
+        const source = nodeById.get(edge.from) || {};
+        const outputs = nodeOutputs(Boolean(source.on_success), Boolean(source.on_failure), Boolean(source.on_fallback));
+        const output = outputs[sourceSlotFor(edge, source)];
+        const kind = output && (output.name === "failure" || output.name === "fallback") ? output.name : "success";
+        return JSON.stringify([edge.from, edge.to, kind]);
       })
     );
   }
 
   function graphEdgeSet() {
-    const graphNodeById = {};
+    const graphNodeById = new Map();
     graph._nodes.forEach(function (node) {
-      graphNodeById[node.id] = node;
+      graphNodeById.set(node.id, node);
     });
     const edges = new Set();
     currentLinks().forEach(function (link) {
-      const source = graphNodeById[link.origin_id];
-      const target = graphNodeById[link.target_id];
+      const source = graphNodeById.get(link.origin_id);
+      const target = graphNodeById.get(link.target_id);
       if (!source || !target || !source.properties || !target.properties) {
         return;
       }
       const output = source.outputs && source.outputs[link.origin_slot];
-      const kind = output && output.name === "failure" ? "failure" : "success";
-      edges.add(source.properties.workflow_node_id + "->" + target.properties.workflow_node_id + ":" + kind);
+      const kind = output && (output.name === "failure" || output.name === "fallback") ? output.name : "success";
+      edges.add(JSON.stringify([source.properties.workflow_node_id, target.properties.workflow_node_id, kind]));
     });
     return edges;
   }

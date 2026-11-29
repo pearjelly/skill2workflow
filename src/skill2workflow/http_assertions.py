@@ -4,9 +4,25 @@ import json
 import math
 import re
 from urllib.parse import urlsplit
+from .frontmatter import SkillHttpSchemeError, SkillHttpTargetError, SkillNumberPrecisionError
 
 
 CONFIG_ERROR = "http assertion configuration is invalid"
+
+
+def _request_target_is_wire_safe(url, *, include_query=True):
+    """Match the ASCII request-target restrictions of Python's HTTP client."""
+    # urlsplit silently removes tabs, including from host/path/query. Reject
+    # them before parsing so query normalization cannot alter the destination.
+    # A fragment is never sent and does not participate in request routing.
+    if '\t' in url.partition('#')[0]:
+        return False
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    target = parsed.path + (('?' + parsed.query) if include_query and parsed.query else '')
+    return all(33 <= ord(character) <= 126 for character in target)
 
 
 def validate_http_assertion_binding(binding):
@@ -67,9 +83,49 @@ def _constant(value):
     raise ValueError("invalid constant")
 
 
-def load_assertion_json(payload):
+class _ResponseDecimal(str):
+    """Keep a response number's bounded token without binary rounding."""
+
+    __slots__ = ()
+
+
+def _response_decimal(value):
+    _number(value)  # Preserve existing token-length and finite-range refusals.
+    return _ResponseDecimal(value)
+
+
+def _decimal_key(value):
+    """Normalize equality without expanding even an extremely small exponent."""
+    coefficient, _, exponent = value.lower().partition('e')
+    whole, _, fraction = coefficient.lstrip('-').partition('.')
+    digits = (whole + fraction).lstrip('0')
+    if not digits:
+        return False, '', 0  # All signed/exponent forms of zero compare equally.
+    significant = digits.rstrip('0')
+    scale = int(exponent or '0') - len(fraction) + len(digits) - len(significant)
+    return coefficient.startswith('-'), significant, scale
+
+
+def _load_json(payload, parse_float):
     return json.loads(payload, object_pairs_hook=_object, parse_int=_number,
-                      parse_float=_number, parse_constant=_constant)
+                      parse_float=parse_float, parse_constant=_constant)
+
+
+def _source_number(value):
+    number = _number(value)
+    original = _decimal_key(value)
+    if original == _decimal_key(str(number)):
+        return number
+    negative, significant, scale = original
+    # Preserve integer-valued decimals exactly instead of rounding to a float.
+    # The guard also bounds expansion independently of the finite-range check.
+    if scale >= 0 and len(significant) + scale <= 4096:
+        return int(('-' if negative else '') + significant + '0' * scale)
+    raise SkillNumberPrecisionError()
+
+
+def load_assertion_json(payload):
+    return _load_json(payload, _source_number)
 
 
 def skill_http_assertion_binding(config):
@@ -84,12 +140,17 @@ def skill_http_assertion_binding(config):
         if set(request) - {"url", "method", "headers", "timeout_ms", "allowed_origins", "input_mapping", "response_mode"}:
             raise ValueError()
         url = request.get("url")
-        if not isinstance(url, str) or len(url.encode("utf-8")) > 16384 or any(c in url for c in "\r\n\x00"):
+        if isinstance(url, str) and not url.startswith(("http://", "https://")) and url.lower().startswith(("http://", "https://")):
+            raise SkillHttpSchemeError()
+        if (not isinstance(url, str) or not url.startswith(("http://", "https://"))
+                or len(url.encode("utf-8")) > 16384 or any(c in url for c in "\r\n\x00")):
             raise ValueError()
         parsed = urlsplit(url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None or parsed.password is not None:
             raise ValueError()
         parsed.port
+        if not _request_target_is_wire_safe(url, include_query=not bool(request.get('input_mapping'))):
+            raise SkillHttpTargetError()
         if "timeout_ms" in request and (type(request["timeout_ms"]) is not int or not 0 <= request["timeout_ms"] <= 86400000):
             raise ValueError()
         headers = request.get("headers", {})
@@ -111,6 +172,8 @@ def skill_http_assertion_binding(config):
                     or len(item["handle"].encode("utf-8")) > 1024):
                 raise ValueError()
         return binding
+    except (SkillHttpSchemeError, SkillHttpTargetError):
+        raise
     except (ValueError, TypeError, AttributeError, UnicodeError) as error:
         raise ValueError("Invalid Skill step annotation") from error
 
@@ -118,7 +181,7 @@ def skill_http_assertion_binding(config):
 def evaluate_http_assertions(payload, checks):
     """Return only a fixed outcome; never return response or expected values."""
     try:
-        document = load_assertion_json(payload)
+        document = _load_json(payload, _response_decimal)
     except (ValueError, TypeError, RecursionError, OverflowError):
         return "http assertion response is invalid"
     for check in checks:
@@ -136,8 +199,14 @@ def evaluate_http_assertions(payload, checks):
             return "http assertion did not match"
         expected = check["equals"]
         # JSON numbers compare numerically; booleans never equal 0 or 1.
-        if (isinstance(actual, bool) != isinstance(expected, bool)
-                or type(actual) not in (str, int, float, bool, type(None))
-                or actual != expected):
+        if type(actual) in (int, _ResponseDecimal) and type(expected) in (int, float):
+            # Expected floats mean their canonical JSON decimal representation,
+            # not the implementation's hidden binary fraction.
+            matched = _decimal_key(str(actual)) == _decimal_key(str(expected))
+        else:
+            matched = (type(actual) in (str, bool, type(None))
+                       and isinstance(actual, bool) == isinstance(expected, bool)
+                       and actual == expected)
+        if not matched:
             return "http assertion did not match"
     return None

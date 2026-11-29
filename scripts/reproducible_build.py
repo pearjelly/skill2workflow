@@ -54,7 +54,8 @@ def run_reproducible_build(
     first_wheel_dir.mkdir(parents=True, exist_ok=True)
     second_wheel_dir.mkdir(parents=True, exist_ok=True)
 
-    venv.EnvBuilder(with_pip=True, clear=True).create(build_venv_dir)
+    # Use the platform CLI default, preserving standalone Python library paths.
+    venv.EnvBuilder(with_pip=True, clear=True, symlinks=os.name != "nt").create(build_venv_dir)
     build_python = _venv_executable(build_venv_dir, "python")
     _run(
         [

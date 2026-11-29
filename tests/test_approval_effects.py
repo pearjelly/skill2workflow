@@ -1,0 +1,162 @@
+"""Read-only branch scope for a real local published approval handoff."""
+
+import json
+from contextlib import contextmanager
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from skill2workflow.rehearsal import _bound_plan, _receiver, _start
+from skill2workflow.sqlite_lock_probe import _wal_writer
+from skill2workflow.storage import SqliteRunStore
+from tests.test_approval_preconditions import _approve_in_wal_writer, _control, _sequence
+from tests.test_approval_review import _invoke, _quickstart
+from tests.test_bundle_gate_preview import _routes
+
+
+PRIVATE = "private-operation-input"
+
+
+class ApprovalEffectsTests(TestCase):
+    def test_guard_and_effects_follow_real_published_run_only_to_next_gate(self):
+        with TemporaryDirectory() as temp, _receiver(PRIVATE) as (origin, received):
+            workflow, (gate, prepare, next_gate, commit) = _bound_plan("two-stage-http", origin, (
+                ("human_gate", None), ("http", "/prepare"), ("human_gate", None), ("http", "/commit")))
+            prepare["retry"] = {"max_attempts": 1}
+            control, run = _start(workflow, temp, origin, {"case_id": PRIVATE}, "two-stage-http", StringIO())
+            args = ["approval-review", run["run_id"], "--state-dir", temp]
+            before = _invoke([*args, "--format", "json"])
+            audit = control.list_audit_events(run_id=run["run_id"])
+            with patch("skill2workflow.connectors._open_http_request", side_effect=AssertionError), \
+                    patch("skill2workflow.connectors._apply_http_credentials", side_effect=AssertionError):
+                code, raw, err = _invoke([*args, "--show-effects", "--format", "json"])
+                self.assertEqual((code, err), (0, ""))
+                report = json.loads(raw)
+                self.assertEqual(report["schema_version"], "skill2workflow-approval-review-0.2.0")
+                self.assertEqual(report["operator_commands"], json.loads(before[1])["operator_commands"])
+                self.assertEqual(report["run"]["current_node"], gate["id"])
+                approve, reject = report["effects"]["approve"], report["effects"]["reject"]
+                self.assertEqual([(r["node_id"], r["http_method"], r["attempt_limit_per_visit"])
+                                  for r in approve["connector_nodes"]], [(prepare["id"], "POST", 2)])
+                self.assertEqual(approve["next_gates"], [next_gate["id"]])
+                self.assertEqual((reject["connector_nodes"], reject["terminal_states"]), ([], ["failed"]))
+                code, text, err = _invoke([*args, "--show-effects"])
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("HTTP POST; up to 2 attempts per visit", text)
+                self.assertLess(text.index("up to 2 attempts"), text.index("resume-published"))
+                for value in (origin, PRIVATE, commit["id"], "/prepare", "/commit"):
+                    self.assertNotIn(value, raw + text)
+            self.assertEqual(_invoke([*args, "--format", "json"]), before)
+            self.assertEqual(control.get_run(run["run_id"]), run)
+            self.assertEqual((received, control.list_audit_events(run_id=run["run_id"])), ([], audit))
+            decide = report["operator_commands"]["approve_run"][1:]
+            self.assertEqual(_invoke(decide)[0], 0)
+            self.assertEqual(received, ["prepare"])
+            fresh = json.loads(_invoke([*args, "--show-effects", "--format", "json"])[1])
+            self.assertNotEqual(report["waiting_event_sequence"], fresh["waiting_event_sequence"])
+            self.assertEqual([r["node_id"] for r in fresh["effects"]["approve"]["connector_nodes"]], [commit["id"]])
+            self.assertEqual(_invoke(decide)[0], 1)
+            self.assertEqual(_invoke(fresh["operator_commands"]["reject_run"][1:])[0], 0)
+            done = json.loads(_invoke([*args, "--show-effects", "--format", "json"])[1])
+            self.assertEqual((done["status"], done["effects"], set(done["operator_commands"])),
+                             ("not_waiting", None, {"inspect_run"}))
+            self.assertEqual(received, ["prepare"])
+
+    def test_rejection_can_dispatch_and_fallback_and_cycle_are_not_summed(self):
+        with TemporaryDirectory() as temp:
+            _, run = _start(_routes(cycle=True), temp, "http://127.0.0.1:1", {}, "routes", StringIO())
+            args = ["approval-review", run["run_id"], "--state-dir", temp, "--show-effects"]
+            code, raw, err = _invoke([*args, "--format", "json"])
+            self.assertEqual((code, err), (0, ""))
+            left, right = (json.loads(raw)["effects"][choice] for choice in ("approve", "reject"))
+            self.assertEqual([r["node_id"] for r in left["connector_nodes"]], ["prepare", "backup"])
+            self.assertTrue(left["may_repeat_nodes"])
+            self.assertEqual(left["next_gates"], ["next"])
+            self.assertEqual([r["node_id"] for r in right["connector_nodes"]], ["notify"])
+            self.assertEqual(right["next_gates"], ["gate"])
+            self.assertNotIn("private-preview-canary", raw)
+            self.assertNotIn("decoy", raw)
+
+    def test_concurrent_approval_cannot_mix_a_gate_with_a_later_runs_saved_dsl(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            control, _, waiting = _control(root)
+            args = ["approval-review", waiting["run_id"], "--state-dir", temp, "--show-effects", "--format", "json"]
+            original, changed = SqliteRunStore._connection, []
+            @contextmanager
+            def during_read(store):
+                with original(store) as connection:
+                    if store.read_only:
+                        def before_saved_workflow(sql):
+                            if not changed and "select state_json from runs" in sql.lower():
+                                changed.append(commit(root, waiting["run_id"]))
+                        connection.set_trace_callback(before_saved_workflow)
+                    yield connection
+
+            with _wal_writer(control.executor.store.db_path, _approve_in_wal_writer) as commit:
+                with patch.object(SqliteRunStore, "_connection", during_read):
+                    code, raw, err = _invoke(args)
+                self.assertEqual((code, err, changed), (0, "", [("gate_two", ["effect_one"])]))
+                old = json.loads(raw)
+                self.assertEqual((old["run"]["current_node"], old["waiting_event_sequence"]), ("gate_one", _sequence(waiting)))
+                self.assertEqual([r["node_id"] for r in old["effects"]["approve"]["connector_nodes"]], ["effect_one"])
+                fresh = json.loads(_invoke(args)[1])
+                self.assertEqual(fresh["run"]["current_node"], "gate_two")
+                self.assertEqual([r["node_id"] for r in fresh["effects"]["approve"]["connector_nodes"]],
+                                 ["effect_two", "effect_three"])
+                self.assertNotEqual(old["waiting_event_sequence"], fresh["waiting_event_sequence"])
+
+    def test_unconfirmed_wait_and_excessive_graph_never_offer_scoped_commands(self):
+        with TemporaryDirectory() as temp:
+            result, args = _quickstart(Path(temp))
+            store = SqliteRunStore(Path(result["state_dir"]))
+            saved = store.load(result["run_id"])
+            checkpoint = {"type": "checkpoint", "node_id": PRIVATE}
+            store.save({**saved, "events": [*saved["events"], *([checkpoint] * 50)]})
+            report = json.loads(_invoke([*args, "--show-effects", "--format", "json"])[1])
+            self.assertEqual((report["status"], report["effects"], list(report["operator_commands"])),
+                             ("waiting_evidence_unavailable", None, ["inspect_run"]))
+            graph = saved["workflow"]
+            graph["nodes"].extend({"id": f"unused_{i}", "type": "end"} for i in range(1000))
+            store.save(saved)
+            for fmt in ("text", "json"):
+                code, out, err = _invoke([*args, "--show-effects", "--format", fmt])
+                self.assertEqual((code, out, err), (1, "", "approval effects unavailable; no decision commands generated\n"))
+
+    def test_each_rendered_format_is_bounded_before_any_command_is_printed(self):
+        for name, json_fits in (("node" + "\u202e" * 7000, True), ("wide" * 9000, False)):
+            with self.subTest(json_fits=json_fits), TemporaryDirectory() as temp:
+                workflow = json.loads(json.dumps(_routes()).replace('"prepare"', json.dumps(name)))
+                _, run = _start(workflow, temp, "http://127.0.0.1:1", {}, "routes", StringIO())
+                args = ["approval-review", run["run_id"], "--state-dir", temp, "--show-effects"]
+                code, raw, err = _invoke([*args, "--format", "json"])
+                if json_fits:
+                    self.assertEqual((code, err), (0, ""))
+                    self.assertLessEqual(len(raw.encode()), 64 * 1024)
+                    self.assertEqual(json.loads(raw)["effects"]["approve"]["starts_at"], name)
+                else:
+                    self.assertEqual((code, raw), (1, ""))
+                code, text, err = _invoke(args)
+                self.assertEqual((code, text, err), (1, "", "approval effects unavailable; no decision commands generated\n"))
+
+    def test_inconsistent_or_unreadable_saved_state_cannot_yield_decision_commands(self):
+        with TemporaryDirectory() as temp:
+            result, args = _quickstart(Path(temp))
+            store = SqliteRunStore(Path(result["state_dir"]))
+            saved = store.load(result["run_id"])
+            for change in ({"status": "completed"}, {"current_node": PRIVATE}, {"workflow_id": PRIVATE},
+                           {"events": saved["events"] + [{"type": "note"}]}, {"events": [None] * len(saved["events"])},
+                           {"workflow": {}}):
+                with self.subTest(change=list(change)), store._connection() as db:
+                    db.execute("update runs set state_json=? where run_id=?",
+                               (json.dumps({**saved, **change}), result["run_id"]))
+                self.assertEqual(_invoke(args)[0], 0)  # The old compact contract doesn't read state_json.
+                self.assertEqual(_invoke([*args, "--show-effects"])[:2], (1, ""))
+            for raw in (PRIVATE, ' ' * (8 * 1024 * 1024 + 1)):
+                with store._connection() as db:
+                    db.execute("update runs set state_json=? where run_id=?", (raw, result["run_id"]))
+                code, out, err = _invoke([*args, "--show-effects", "--format", "json"])
+                self.assertEqual((code, out), (1, ""))
+                self.assertNotIn(PRIVATE, err)

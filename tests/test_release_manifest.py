@@ -7,6 +7,8 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from scripts.release_manifest import (
+    PACKAGED_DATA_FILES,
+    PACKAGED_EXAMPLE_SKILL_FILES,
     MANIFEST_SCHEMA_VERSION,
     PACKAGED_UI_DATA_FILES,
     build_release_manifest,
@@ -15,6 +17,66 @@ from scripts.release_manifest import (
 
 
 class ReleaseManifestTests(TestCase):
+    def test_config_schema_is_required_for_current_wheels_but_older_manifests_still_verify(self):
+        from scripts import package_smoke
+
+        member = "data/share/skill2workflow/schemas/service-config-0.2.0.schema.json"
+        root = Path(__file__).resolve().parents[1]
+        self.assertIn(member, PACKAGED_DATA_FILES)
+        self.assertNotIn(member, PACKAGED_UI_DATA_FILES)
+        prefix = "skill2workflow-0.1.0.data/"
+        retry_assets = {name for name in PACKAGED_DATA_FILES if "http-operation-retry" in name}
+        self.assertEqual(len(retry_assets), 3)
+        contents = {prefix + name: "fixture" for name in PACKAGED_DATA_FILES - retry_assets if name != member}
+        with TemporaryDirectory() as tmp:
+            wheel = Path(tmp) / "skill2workflow-0.1.0-py3-none-any.whl"
+            _write_wheel(wheel, extra=contents)
+            old_manifest = build_release_manifest(wheel)
+            self.assertNotIn(prefix + member, {entry["path"] for entry in old_manifest["files"]})
+            with self.assertRaisesRegex(RuntimeError, "missing packaged"):
+                package_smoke._verify_packaged_data_assets(wheel, root)
+            source = (root / "schemas/service-config-0.2.0.schema.json").read_bytes()
+            contents[prefix + member] = source
+            _write_wheel(wheel, extra=contents)
+            self.assertTrue(build_release_manifest(wheel)["files"])
+            with self.assertRaisesRegex(RuntimeError, "missing packaged"):
+                package_smoke._verify_packaged_data_assets(wheel, root)
+            contents.update({prefix + name: "fixture" for name in retry_assets})
+            del contents[prefix + member]
+            _write_wheel(wheel, extra=contents)
+            with self.assertRaisesRegex(RuntimeError, "unexpected or missing"):
+                build_release_manifest(wheel)
+            for wrong in (b"{}", b" " * len(source)):
+                contents[prefix + member] = wrong
+                _write_wheel(wheel, extra=contents)
+                with self.assertRaisesRegex(RuntimeError, "schema differs"):
+                    package_smoke._verify_packaged_data_assets(wheel, root)
+            contents[prefix + member] = source
+            _write_wheel(wheel, extra=contents)
+            package_smoke._verify_packaged_data_assets(wheel, root)
+            self.assertIn(prefix + member, {entry["path"] for entry in build_release_manifest(wheel)["files"]})
+            contents[prefix + member + ".old"] = b"{}"
+            _write_wheel(wheel, extra=contents)
+            with self.assertRaisesRegex(RuntimeError, "unexpected or missing"):
+                build_release_manifest(wheel)
+
+    def test_cli_skill_sources_are_mandatory_in_a_populated_data_area_but_not_ui_assets(self):
+        self.assertEqual(PACKAGED_UI_DATA_FILES & PACKAGED_EXAMPLE_SKILL_FILES, set())
+        sources = Path(__file__).resolve().parents[1] / "examples/skills"
+        self.assertEqual(PACKAGED_EXAMPLE_SKILL_FILES, {
+            "data/share/skill2workflow/examples/skills/" + p.parent.name + "/SKILL.md" for p in sources.glob("*/SKILL.md")
+        })
+        with TemporaryDirectory() as temporary:
+            wheel = Path(temporary) / "skill2workflow-0.1.0-py3-none-any.whl"
+            prefix = "skill2workflow-0.1.0.data/"
+            contents = {prefix + name: "fixture" for name in PACKAGED_DATA_FILES}
+            _write_wheel(wheel, extra=contents)
+            self.assertTrue(build_release_manifest(wheel)["files"])
+            del contents[prefix + sorted(PACKAGED_EXAMPLE_SKILL_FILES)[0]]
+            _write_wheel(wheel, extra=contents)
+            with self.assertRaisesRegex(RuntimeError, "unexpected or missing"):
+                build_release_manifest(wheel)
+
     def test_allowed_example_members_match_packaged_workflow_fixtures(self):
         root = Path(__file__).resolve().parents[1]
         prefix = 'data/share/skill2workflow/examples/workflows/'

@@ -8,6 +8,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class RecurringScheduleDocumentationTests(TestCase):
+    def test_guide_explains_usable_dispatch_keys_and_legacy_repair(self):
+        guide = (ROOT / 'docs' / 'recurring-scheduling.md').read_text(encoding='utf-8')
+        for text in ('102 ASCII bytes', 'Configuration validation', 'stored invalid prefixes remain readable',
+                     'does not automatically replay', 'idempotency keys'):
+            self.assertIn(text, guide)
+
     def test_recurring_schedule_schema_matches_runtime_contract(self):
         schema = json.loads(
             (ROOT / "schemas" / "recurring-schedule-0.2.0.schema.json").read_text(
@@ -24,6 +30,8 @@ class RecurringScheduleDocumentationTests(TestCase):
         self.assertEqual(recurrence["missed_run_policy"]["enum"], ["latest", "skip"])
         self.assertEqual(recurrence["interval_seconds"]["minimum"], 1)
         self.assertEqual(trigger["idempotency_key_prefix"]["pattern"], "^[A-Za-z0-9_.:-]+$")
+        self.assertEqual(trigger["idempotency_key_prefix"]["maxLength"], 102)
+        self.assertEqual(schema["allOf"][0]["then"]["properties"]["schedule"]["properties"]["id"]["maxLength"], 102)
         self.assertFalse(schema["additionalProperties"])
 
     def test_operator_guide_defines_delivery_recovery_and_lease_semantics(self):
@@ -201,4 +209,7 @@ class RecurringScheduleDocumentationTests(TestCase):
         self.assertIn("trigger input", patch_guide)
         self.assertIn("safe fields", patch_guide)
         self.assertIn("service-recurring-schedule-patch", patch_guide)
+        self.assertIn('"repair_key_prefix": "report-hourly"', patch_guide)
+        self.assertIn("different already-usable prefix returns `409`", patch_guide)
+        self.assertIn("never falls back to a full write", patch_guide)
         self.assertIn("| Loop 43: Durable Recurring Scheduling And Safe Dispatch | Complete |", roadmap)

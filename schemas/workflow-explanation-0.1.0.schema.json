@@ -51,7 +51,10 @@
         "connector_node_count": {"type": "integer", "minimum": 0},
         "side_effecting_node_count": {"type": "integer", "minimum": 0},
         "terminal_node_count": {"type": "integer", "minimum": 0},
-        "retrying_node_count": {"type": "integer", "minimum": 0},
+        "retrying_node_count": {
+          "type": "integer", "minimum": 0,
+          "description": "Nodes whose resolved max_attempts is positive, including non-tool nodes. This configuration count is not a count of connector dispatches or network requests."
+        },
         "timed_node_count": {"type": "integer", "minimum": 0},
         "input_property_count": {"type": "integer", "minimum": 0, "maximum": 128},
         "required_input_count": {"type": "integer", "minimum": 0, "maximum": 128}

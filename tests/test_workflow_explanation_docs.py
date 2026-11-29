@@ -8,6 +8,26 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class WorkflowExplanationDocumentationTests(TestCase):
+    def test_opt_in_execution_notes_explain_recorded_progress_and_placeholder_actions(self):
+        guide = (ROOT / 'docs/workflow-explanation.md').read_text(encoding='utf-8')
+        examples = (ROOT / 'docs/examples.md').read_text(encoding='utf-8')
+        for phrase in ('--execution-notes', 'record progress only', 'human_gate',
+                       'unconfigured HTTP', '64 KiB', 'default JSON', 'static'):
+            self.assertIn(phrase, guide)
+        for phrase in ('control-shape fixtures', 'does not execute shell',
+                       'text-only verification', 'unconfigured HTTP',
+                       'quickstart', '--execution-notes'):
+            self.assertIn(phrase, examples)
+
+    def test_text_control_escaping_is_documented_as_presentation_only(self):
+        guide = (ROOT / 'docs/workflow-explanation.md').read_text(encoding='utf-8')
+        compatibility = (ROOT / 'docs/workflow-dsl-compatibility.md').read_text(encoding='utf-8')
+        for phrase in ('terminal control', 'direction-formatting', 'visible escapes',
+                       'ordinary Unicode', 'JSON', 'not a redaction'):
+            self.assertIn(phrase, guide)
+        self.assertIn('explain --format text', compatibility)
+        self.assertIn('JSON', compatibility)
+
     def test_fixed_schema_and_public_surfaces_are_linked(self):
         schema = json.loads(
             (ROOT / "schemas" / "workflow-explanation-0.1.0.schema.json").read_text(

@@ -18,6 +18,9 @@ and is capped at 64 KiB. Events are returned in sequence order within each
 page. When `window.truncated` is true, pass the opaque `window.next_cursor`
 back as `cursor` to read the preceding page. The total is the count for the
 selected filter (not a count of raw payload bytes).
+Each page's count and rows use one SQLite read snapshot. Separate cursor
+requests use separate snapshots, so concurrent writes can change later totals;
+cursor paging is not a frozen multi-page export.
 
 Every event is projected through a fixed allowlist: sequence, type, safe
 workflow/run identifiers, timestamp, node/connector status, retry counters,

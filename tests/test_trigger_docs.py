@@ -8,6 +8,21 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class TriggerDocumentationTests(TestCase):
+    def test_one_shot_guide_explains_key_validation_and_storage_semantics(self):
+        guide = (ROOT / 'docs/triggers.md').read_text(encoding='utf-8')
+        self.assertIn('102 ASCII bytes', guide)
+        self.assertIn('validates the effective trigger key before saving', guide)
+        self.assertIn('Existing invalid definitions remain readable', guide)
+        self.assertIn('SQLite enforces', guide)
+        self.assertIn('JSON storage records', guide)
+
+    def test_one_shot_guide_explains_post_trigger_save_failure(self):
+        guide = (ROOT / 'docs/triggers.md').read_text(encoding='utf-8')
+        for phrase in ('saving the one-shot schedule status fails', 'completed idempotency receipt',
+                       'unresolved or conflicting claim', 'With JSON storage',
+                       'external actions again', 'provider evidence'):
+            self.assertIn(phrase, guide)
+
     def test_trigger_guide_publishes_durable_idempotency_boundary(self):
         guide = (ROOT / "docs" / "triggers.md").read_text(encoding="utf-8")
         roadmap = (ROOT / "ROADMAP.md").read_text(encoding="utf-8")

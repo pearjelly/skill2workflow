@@ -5,10 +5,13 @@ from __future__ import annotations
 import copy
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
+from ._visit_limit import VISIT_LIMIT_CODE
 from .connectors import (
     BUILTIN_CONNECTOR_IDS,
     EXTERNAL_CONNECTOR_DURABLE_FAILURE,
@@ -16,15 +19,14 @@ from .connectors import (
     ConnectorRuntime,
     connector_ref,
 )
-from .storage import create_run_store
+from .storage import ExecutionFencedError, MAX_WORKFLOW_DEADLINE_SWEEP_RUNS, create_run_store
+from .retry_policy import MAX_RETRY_BACKOFF_MS, effective_retry_policy
 
 
 RunState = Dict[str, object]
 MAX_ACTIVE_TIMEOUT_MS = 86_400_000
 MAX_NODE_TIMEOUT_MS = 86_400_000
 MAX_WORKFLOW_TIMEOUT_MS = 2_592_000_000
-MAX_RETRY_BACKOFF_MS = 60_000
-MAX_WORKFLOW_DEADLINE_SWEEP_RUNS = 256
 
 # External connector results keep their immediate runtime contract, but the
 # executor must not persist arbitrary provider/business strings.  This is a
@@ -206,17 +208,35 @@ class LocalExecutor:
         execution_owner: str = "",
         clock: Callable[[], str] = None,
         sleeper: Callable[[float], None] = None,
+        execution_guard: Callable[[], None] = None,
     ):
         self.state_dir = Path(state_dir)
         self.store = create_run_store(self.state_dir, storage)
         self.credential_provider = credential_provider
         self.connector_runtime = connector_runtime or ConnectorRuntime()
         self.execution_owner = str(execution_owner or "")
+        self._execution_guard = execution_guard
         self._clock = clock or _now
         self._sleep = sleeper or time.sleep
-        self._execution_ids: Dict[str, str] = {}
+        self._execution_ids = ContextVar("skill2workflow_execution_ids", default=None)
+        self._request_execution_guard = ContextVar("skill2workflow_request_execution_guard", default=None)
 
-    def run(self, workflow: Dict[str, object], context: Dict[str, object] = None) -> RunState:
+    @contextmanager
+    def bind_execution_guard(self, guard: Callable[[], None]):
+        """Scope a service lease check to the current request."""
+        token = self._request_execution_guard.set(guard)
+        try:
+            yield
+        finally:
+            self._request_execution_guard.reset(token)
+
+    def _current_execution_guard(self):
+        return self._request_execution_guard.get() or self._execution_guard
+
+    def run(
+        self, workflow: Dict[str, object], context: Dict[str, object] = None, *,
+        trigger_fingerprint: str = "",
+    ) -> RunState:
         workflow_meta = workflow.get("workflow", {})
         if not isinstance(workflow_meta, dict):
             workflow_meta = {}
@@ -254,21 +274,37 @@ class LocalExecutor:
             },
         }
         self._start_workflow_window(state)
+        execution_token = None
         if self.execution_owner:
             execution_id = f"execution_{uuid.uuid4().hex}"
             self.store.start_execution(
-                state, self.execution_owner, execution_id
+                state, self.execution_owner, execution_id,
+                **({"trigger_fingerprint": trigger_fingerprint} if trigger_fingerprint else {}),
             )
-            self._execution_ids[str(state["run_id"])] = execution_id
+            execution_ids = dict(self._execution_ids.get() or {})
+            execution_ids[str(state["run_id"])] = execution_id
+            execution_token = self._execution_ids.set(execution_ids)
+        elif trigger_fingerprint:
+            self.store.start_trigger_run(state, trigger_fingerprint)
         else:
             self._save(state)
         try:
             return self._drive(state)
         finally:
-            self._execution_ids.pop(str(state["run_id"]), None)
+            if execution_token is not None:
+                self._execution_ids.reset(execution_token)
 
-    def resume(self, run_id: str, approved: bool = True) -> RunState:
-        state = self._load(run_id)
+    def resume(
+        self, run_id: str, approved: bool = True, *, expected_state: RunState = None
+    ) -> RunState:
+        if expected_state is None:
+            state = self._load(run_id)
+        else:
+            if not isinstance(expected_state, dict) or expected_state.get("run_id") != run_id:
+                raise ExecutionFencedError("execution ownership was fenced")
+            # Keep the control layer's original decision target through the
+            # atomic storage claim; a second load could retarget a later gate.
+            state = copy.deepcopy(expected_state)
         if state["status"] != "waiting":
             raise ValueError(f"run {run_id} is not waiting")
 
@@ -278,46 +314,52 @@ class LocalExecutor:
         if not isinstance(next_node, str):
             raise ValueError(f"run {run_id} cannot resume from {node['id']}")
 
+        execution_token = None
         if self.execution_owner:
+            guard = self._current_execution_guard()
             execution_id = f"execution_{uuid.uuid4().hex}"
             self.store.claim_execution(
-                run_id, self.execution_owner, execution_id
+                run_id, self.execution_owner, execution_id, expected_state=state,
+                **({"execution_guard": guard} if guard is not None else {}),
             )
-            self._execution_ids[run_id] = execution_id
+            execution_ids = dict(self._execution_ids.get() or {})
+            execution_ids[run_id] = execution_id
+            execution_token = self._execution_ids.set(execution_ids)
 
-        result = {
-            "status": "approved" if approved else "rejected",
-            "title": node.get("title", node["id"]),
-            "approved": approved,
-            "timestamp": self._now(),
-        }
-        if node.get("type") == "human_gate":
-            result["connector"] = connector_ref(node.get("connector") or {"id": "manual", "kind": "manual"})
-        state["node_results"][node["id"]] = result
-        state["events"].append(
-            {
-                "type": "human_gate_resumed",
-                "node_id": node["id"],
+        try:
+            result = {
+                "status": "approved" if approved else "rejected",
+                "title": node.get("title", node["id"]),
                 "approved": approved,
-                "connector_id": "manual",
-                "connector_kind": "manual",
                 "timestamp": self._now(),
             }
-        )
-        state["status"] = "running"
-        self._start_workflow_window(state)
-        timed_out = self._workflow_timeout_if_exceeded(state)
-        if timed_out is not None:
-            return timed_out
-        state["current_node"] = next_node
-        self._clear_execution_window(state)
-        try:
+            if node.get("type") == "human_gate":
+                result["connector"] = connector_ref(node.get("connector") or {"id": "manual", "kind": "manual"})
+            state["node_results"][node["id"]] = result
+            state["events"].append(
+                {
+                    "type": "human_gate_resumed",
+                    "node_id": node["id"],
+                    "approved": approved,
+                    "connector_id": "manual",
+                    "connector_kind": "manual",
+                    "timestamp": self._now(),
+                }
+            )
+            state["status"] = "running"
+            self._start_workflow_window(state)
+            timed_out = self._workflow_timeout_if_exceeded(state)
+            if timed_out is not None:
+                return timed_out
+            state["current_node"] = next_node
+            self._clear_execution_window(state)
             self._save(state)
             if state["status"] == "cancelled":
                 return state
             return self._drive(state)
         finally:
-            self._execution_ids.pop(run_id, None)
+            if execution_token is not None:
+                self._execution_ids.reset(execution_token)
 
     def cancel(self, run_id: str) -> RunState:
         """Request durable cancellation and apply it immediately when safely waiting."""
@@ -328,7 +370,10 @@ class LocalExecutor:
     def request_cancel(self, run_id: str):
         """Return cancellation state plus whether this call created the request."""
 
-        return self.store.request_cancellation(run_id)
+        guard = self._current_execution_guard()
+        return self.store.request_cancellation(
+            run_id, **({"execution_guard": guard} if guard is not None else {}),
+        )
 
     def list_runs(self, limit: int = None) -> List[RunState]:
         states = self.store.list() if limit is None else self.store.list_bounded(limit)
@@ -376,6 +421,12 @@ class LocalExecutor:
             return reader(run_id)
         return _summarize_run(self._load(run_id))
 
+    def lookup_trigger_run(self, fingerprint: str, workflow_id: str) -> Optional[RunState]:
+        reader = getattr(self.store, "lookup_trigger_run", None)
+        if not callable(reader):
+            raise ValueError("trigger run lookup requires SQLite")
+        return reader(fingerprint, workflow_id)
+
     def get_run_detail_projection(
         self, run_id: str, max_events: int
     ) -> RunState:
@@ -407,12 +458,13 @@ class LocalExecutor:
         )
 
     def recover_interrupted_runs_batch(
-        self, max_items: int
+        self, max_items: int, *, write_guard: Optional[Callable[[], None]] = None,
     ) -> Tuple[List[RunState], int]:
         if not self.execution_owner:
             raise ValueError("interrupted run recovery requires an execution owner")
         return self.store.recover_interrupted_batch(
-            self.execution_owner, max_items=max_items
+            self.execution_owner, max_items=max_items,
+            **({"write_guard": write_guard} if write_guard is not None else {}),
         )
 
     def iter_interrupted_runs(self, after_run_id: str = ""):
@@ -421,12 +473,15 @@ class LocalExecutor:
         return self.store.iter_interrupted_runs(after_run_id=after_run_id)
 
     def expire_workflow_deadlines(
-        self, now: str = None, limit: int = MAX_WORKFLOW_DEADLINE_SWEEP_RUNS
+        self, now: str = None, limit: int = MAX_WORKFLOW_DEADLINE_SWEEP_RUNS, *,
+        write_guard: Optional[Callable[[], None]] = None,
     ) -> List[RunState]:
         """Expire bounded waiting runs without resuming workflow execution."""
 
         timestamp = self._now() if now is None else str(now)
-        return self.store.expire_waiting_workflow_deadlines(timestamp, limit=limit)
+        return self.store.expire_waiting_workflow_deadlines(
+            timestamp, limit=limit, **({"write_guard": write_guard} if write_guard is not None else {}),
+        )
 
     def list_workflow_timeout_runs(
         self, limit: int = MAX_WORKFLOW_DEADLINE_SWEEP_RUNS
@@ -434,6 +489,11 @@ class LocalExecutor:
         """Return bounded terminal timeout states for audit reconciliation."""
 
         return self.store.list_workflow_timeout_runs(limit=limit)
+
+    def workflow_timeout_page(self, limit: int, after_run_id: str) -> Tuple[List[str], str]:
+        """Read a bounded SQLite page for historical deadline reconciliation."""
+
+        return self.store.workflow_timeout_page(limit, after_run_id)
 
     def _drive(self, state: RunState) -> RunState:
         if state.get("status") == "cancelled":
@@ -451,7 +511,8 @@ class LocalExecutor:
         if cancelled is not None:
             return cancelled
 
-        for _ in range(len(node_map) + 1):
+        visit_limit = len(node_map) + 1
+        for _ in range(visit_limit):
             cancelled = self._cancel_if_requested(state)
             if cancelled is not None:
                 return cancelled
@@ -545,9 +606,19 @@ class LocalExecutor:
             state["current_node"] = next_node
             self._save(state)
 
+        # The final visit's result and transition are already durable. The
+        # current node is the *next* visit; do not start it or change its result.
+        if state["status"] == "cancelled":
+            return state
+        cancelled = self._cancel_if_requested(state)
+        if cancelled is not None:
+            return cancelled
         state["status"] = "failed"
+        state["error_code"] = VISIT_LIMIT_CODE
         state["error"] = "execution exceeded workflow node count"
+        self._clear_execution_window(state)
         self._clear_workflow_window(state)
+        self._event(state, "run_failed", state["current_node"], {"error_code": VISIT_LIMIT_CODE, "visit_limit": visit_limit})
         self._save(state)
         return state
 
@@ -573,8 +644,9 @@ class LocalExecutor:
             self._save(state)
             return state
 
-        max_attempts = _retry_max_attempts(node, state.get("workflow", {}))
-        backoff_ms = _retry_backoff_ms(node, state.get("workflow", {}))
+        workflow = state.get("workflow")
+        policy = effective_retry_policy(node.get("retry"), workflow.get("policies") if isinstance(workflow, dict) else None)
+        max_attempts, backoff_ms = policy["max_attempts"], policy["backoff_ms"]
         self._event(
             state,
             "node_started",
@@ -1046,21 +1118,26 @@ class LocalExecutor:
 
     def _save(self, state: RunState) -> None:
         run_id = str(state.get("run_id", ""))
-        execution_id = self._execution_ids.get(run_id, "")
+        execution_id = (self._execution_ids.get() or {}).get(run_id, "")
         if self.execution_owner and execution_id:
+            guard = self._current_execution_guard()
             self.store.save_execution(
-                state, self.execution_owner, execution_id
+                state, self.execution_owner, execution_id,
+                **({"execution_guard": guard} if guard is not None else {}),
             )
             return
         self.store.save(state)
 
     def _ensure_execution_active(self, state: RunState) -> None:
         run_id = str(state.get("run_id", ""))
-        execution_id = self._execution_ids.get(run_id, "")
+        execution_id = (self._execution_ids.get() or {}).get(run_id, "")
         if self.execution_owner and execution_id:
             self.store.ensure_execution_active(
                 run_id, self.execution_owner, execution_id
             )
+            guard = self._current_execution_guard()
+            if guard is not None:
+                guard()
 
     def _load(self, run_id: str) -> RunState:
         return self.store.load(run_id)
@@ -1172,48 +1249,12 @@ def _deadline_after(started_at: str, timeout_ms: int) -> str:
     return (_parse_timestamp(started_at) + timedelta(milliseconds=timeout_ms)).isoformat()
 
 
-def _retry_max_attempts(node: Dict[str, object], workflow: object) -> int:
-    retry = node.get("retry")
-    if isinstance(retry, dict) and retry.get("max_attempts") is not None:
-        return _non_negative_int(retry.get("max_attempts"))
-
-    if isinstance(workflow, dict):
-        policies = workflow.get("policies")
-        if isinstance(policies, dict):
-            default_retry = policies.get("default_retry")
-            if isinstance(default_retry, dict):
-                return _non_negative_int(default_retry.get("max_attempts"))
-    return 0
-
-
-def _retry_backoff_ms(node: Dict[str, object], workflow: object) -> int:
-    retry = node.get("retry")
-    if isinstance(retry, dict) and retry.get("backoff_ms") is not None:
-        return _bounded_non_negative_int(retry.get("backoff_ms"), MAX_RETRY_BACKOFF_MS)
-
-    if isinstance(workflow, dict):
-        policies = workflow.get("policies")
-        if isinstance(policies, dict):
-            default_retry = policies.get("default_retry")
-            if isinstance(default_retry, dict):
-                return _bounded_non_negative_int(
-                    default_retry.get("backoff_ms"), MAX_RETRY_BACKOFF_MS
-                )
-    return 0
-
-
 def _non_negative_int(value: object) -> int:
     if isinstance(value, bool):
         return 0
     if isinstance(value, int) and value > 0:
         return value
     return 0
-
-
-def _bounded_non_negative_int(value: object, maximum: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return 0
-    return min(value, maximum)
 
 
 def _input_mapping_event_fields(summary: object) -> Dict[str, object]:

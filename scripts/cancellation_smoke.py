@@ -15,8 +15,13 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import closing
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+
+try:
+    from .smoke_http_fixture import HTTPServer
+except ImportError:
+    from smoke_http_fixture import HTTPServer
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +30,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from skill2workflow.control_plane import LocalControlPlane
+from skill2workflow._smoke_workspace import run_smoke_workspace_cli
 from skill2workflow.retention import apply_state_retention
 from skill2workflow.service import SERVICE_SCHEMA_VERSION
 
@@ -38,8 +44,10 @@ def main(argv=None) -> int:
     parser.add_argument("--work-dir", type=Path, required=True)
     args = parser.parse_args(argv)
 
-    work_dir = args.work_dir.resolve()
-    work_dir.mkdir(parents=True, exist_ok=True)
+    return run_smoke_workspace_cli(ROOT, args.work_dir, kind='cancellation', exercise=_run_in_workspace)
+
+
+def _run_in_workspace(work_dir: Path) -> dict:
     state_dir = work_dir / "state"
     token_file = work_dir / "ingress.token"
     credential_dir = work_dir / "credentials"
@@ -255,8 +263,7 @@ def main(argv=None) -> int:
     if not all(evidence["checks"].values()):
         evidence["status"] = "failed"
     evidence_path.write_text(json.dumps(evidence, indent=2), encoding="utf-8")
-    print(json.dumps(evidence, indent=2))
-    return 0 if evidence["status"] == "passed" else 1
+    return evidence
 
 
 def _start_service(config_path: Path):

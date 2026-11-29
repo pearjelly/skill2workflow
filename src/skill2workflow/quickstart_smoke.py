@@ -5,9 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
+import selectors
 import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import time
@@ -18,34 +19,270 @@ from typing import Dict, List
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 
+from ._smoke_workspace import prepare_smoke_workspace, smoke_workspace_session
+
 
 # Wheel qualification builds an isolated virtual environment. On a busy CI
 # worker, dependency installation alone can exceed the old 25-second limit.
 # Keep a finite bound so an actual stalled build still fails visibly.
 PACKAGE_QUALIFICATION_TIMEOUT_SECONDS = 60
+PACKAGE_REPORT_MAX_BYTES = 1024 * 1024
+PACKAGE_PROCESS_REAP_TIMEOUT_SECONDS = 5
+PACKAGE_STDERR_MAX_BYTES = 1024 * 1024
+PACKAGE_DIAGNOSTIC_SCHEMA_VERSION = 'skill2workflow-quickstart-package-diagnostics-0.1.0'
+
+
+class _PackageCleanupError(RuntimeError):
+    def __init__(self):
+        super().__init__('quickstart wheel qualification cleanup could not be confirmed')
+
+
+class _PackageTimeoutError(RuntimeError):
+    def __init__(self):
+        super().__init__('quickstart wheel qualification timed out')
+
+
+def _private_capture_file(path: Path):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+    descriptor = os.open(str(path), flags, 0o600)
+    try:
+        os.set_inheritable(descriptor, False)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _write_capture_bytes(descriptor, data):
+    while data:
+        written = os.write(descriptor, data)
+        if written <= 0:
+            raise OSError('diagnostic write made no progress')
+        data = data[written:]
+
+
+class _PackageDiagnostics:
+    """Opt-in raw bytes: private, bounded, never forwarded or called redacted."""
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.bytes_written = 0
+        self.truncated = False
+        self.capture_error = False
+        try:
+            self.directory.mkdir(mode=0o700)
+            self.descriptor = _private_capture_file(self.directory / 'stderr.log')
+        except OSError:
+            raise RuntimeError('quickstart package diagnostics could not be created') from None
+
+    def record(self, data):
+        remaining = max(0, PACKAGE_STDERR_MAX_BYTES - self.bytes_written)
+        if len(data) > remaining:
+            self.truncated = True
+        retained = data[:remaining]
+        try:
+            while retained:
+                written = os.write(self.descriptor, retained)
+                if written <= 0:
+                    raise OSError('diagnostic write made no progress')
+                self.bytes_written += written
+                retained = retained[written:]
+        except OSError:
+            self.capture_error = True
+            raise RuntimeError('quickstart package diagnostic capture failed') from None
+
+    def finish(self, status, returncode):
+        try:
+            os.close(self.descriptor)
+        except OSError:
+            self.capture_error = True
+        report = {
+            'schema_version': PACKAGE_DIAGNOSTIC_SCHEMA_VERSION,
+            'status': 'failed' if self.capture_error and status == 'passed' else status,
+            'returncode': returncode,
+            'stderr_bytes': self.bytes_written,
+            'stderr_truncated': self.truncated,
+            'capture_error': self.capture_error,
+        }
+        descriptor = None
+        try:
+            descriptor = _private_capture_file(self.directory / 'summary.json')
+            _write_capture_bytes(descriptor, (json.dumps(report, sort_keys=True) + '\n').encode('utf-8'))
+        except OSError:
+            self.capture_error = True
+        finally:
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    self.capture_error = True
+        if self.capture_error:
+            raise RuntimeError('quickstart package diagnostic capture failed') from None
+
+
+def _package_process_groups_available() -> bool:
+    return os.name == 'posix' and callable(getattr(os, 'killpg', None))
+
+
+def _stop_package_process(process) -> None:
+    """Stop only the owned group while its leader is still unreaped."""
+    try:
+        if type(process.pid) is not int or process.pid <= 1 or process.returncode is not None:
+            raise _PackageCleanupError()
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait(timeout=PACKAGE_PROCESS_REAP_TIMEOUT_SECONDS)
+    except BaseException:
+        raise _PackageCleanupError() from None
+
+
+def _run_package_qualification(repo_root: Path, package_work: Path, *, diagnostic_dir=None):
+    if not _package_process_groups_available():
+        raise RuntimeError('quickstart wheel qualification process supervision unavailable')
+    deadline = time.monotonic() + PACKAGE_QUALIFICATION_TIMEOUT_SECONDS
+    if time.monotonic() >= deadline:
+        raise _PackageTimeoutError()
+    diagnostics = _PackageDiagnostics(diagnostic_dir) if diagnostic_dir is not None else None
+    status, returncode, failed = 'failed', None, False
+    try:
+        if diagnostics is not None and time.monotonic() >= deadline:
+            raise _PackageTimeoutError()
+        result = _run_package_process(repo_root, package_work, deadline, diagnostics)
+        returncode = result.returncode
+        status = 'passed' if returncode == 0 else 'failed'
+        return result
+    except BaseException as error:
+        failed = True
+        if isinstance(error, _PackageCleanupError):
+            status = 'cleanup_unconfirmed'
+        elif isinstance(error, _PackageTimeoutError):
+            status = 'timed_out'
+        elif isinstance(error, (KeyboardInterrupt, SystemExit)):
+            status = 'interrupted'
+        if diagnostics is not None and isinstance(error, OSError):
+            diagnostics.capture_error = True
+            raise RuntimeError('quickstart package diagnostic capture failed') from None
+        raise
+    finally:
+        if diagnostics is not None:
+            try:
+                diagnostics.finish(status, returncode)
+            except RuntimeError:
+                # Preserve an existing failure, especially unconfirmed cleanup
+                # or interruption. A capture failure can never turn it into a pass.
+                if not failed:
+                    raise
+
+
+def _capture_package_streams(process, selector, command, deadline, diagnostics):
+    selector.register(process.stdout, selectors.EVENT_READ, 'stdout')
+    selector.register(process.stderr, selectors.EVENT_READ, 'stderr')
+    captured = bytearray()
+    open_streams = 2
+    while open_streams:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(command, PACKAGE_QUALIFICATION_TIMEOUT_SECONDS)
+        events = selector.select(remaining)
+        if not events:
+            raise subprocess.TimeoutExpired(command, PACKAGE_QUALIFICATION_TIMEOUT_SECONDS)
+        for key, _ in events:
+            chunk = os.read(key.fileobj.fileno(), 65536)
+            if not chunk:
+                selector.unregister(key.fileobj)
+                open_streams -= 1
+            elif key.data == 'stderr':
+                diagnostics.record(chunk)
+            elif len(captured) + len(chunk) > PACKAGE_REPORT_MAX_BYTES:
+                raise RuntimeError('quickstart wheel qualification report exceeds byte limit')
+            else:
+                captured.extend(chunk)
+    return captured
+
+
+def _run_package_process(repo_root, package_work, deadline, diagnostics):
+    command = [sys.executable, str(repo_root / 'scripts' / 'package_smoke.py'),
+               '--work-dir', str(package_work)]
+    if diagnostics is not None:
+        command.append('--stage-progress')
+    try:
+        process = subprocess.Popen(command, cwd=str(repo_root), stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE if diagnostics is not None else subprocess.DEVNULL,
+                                   start_new_session=True)
+    except OSError:
+        if diagnostics is not None:
+            raise RuntimeError('quickstart wheel qualification could not start') from None
+        raise
+    selector = None
+    captured = bytearray()
+    try:
+        selector = selectors.DefaultSelector()
+        if diagnostics is not None:
+            captured = _capture_package_streams(process, selector, command, deadline, diagnostics)
+        else:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise subprocess.TimeoutExpired(command, PACKAGE_QUALIFICATION_TIMEOUT_SECONDS)
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                if len(captured) + len(chunk) > PACKAGE_REPORT_MAX_BYTES:
+                    raise RuntimeError('quickstart wheel qualification report exceeds byte limit')
+                captured.extend(chunk)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(command, PACKAGE_QUALIFICATION_TIMEOUT_SECONDS)
+        returncode = process.wait(timeout=remaining)
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(command, PACKAGE_QUALIFICATION_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        # Do not signal a potentially reused group ID after the leader was reaped.
+        _stop_package_process(process)
+        raise _PackageTimeoutError() from None
+    except BaseException:
+        if process.returncode is None:
+            _stop_package_process(process)
+        raise
+    finally:
+        try:
+            if selector is not None:
+                selector.close()
+        finally:
+            try:
+                process.stdout.close()
+            finally:
+                if diagnostics is not None:
+                    process.stderr.close()
+    try:
+        stdout = captured.decode('utf-8')
+    except UnicodeDecodeError:
+        raise RuntimeError('quickstart wheel qualification report is not UTF-8') from None
+    return subprocess.CompletedProcess(command, returncode, stdout, '')
 
 
 def run_quickstart_smoke(
-    repo_root: Path, work_dir: Path, reset: bool = True
+    repo_root: Path, work_dir: Path, reset: bool = True, *, package_diagnostics: bool = False
 ) -> Dict[str, object]:
     repo_root = Path(repo_root).resolve()
-    work_dir = Path(work_dir).resolve()
-    if reset:
-        _reset_work_dir(repo_root, work_dir)
-    work_dir.mkdir(parents=True, exist_ok=True)
+    if not _package_process_groups_available():
+        raise RuntimeError('quickstart wheel qualification process supervision unavailable')
+    with smoke_workspace_session(repo_root, work_dir, kind='quickstart', reset=reset) as workspace:
+        if package_diagnostics:
+            return _run_quickstart_in_workspace(repo_root, workspace, package_diagnostics=True)
+        return _run_quickstart_in_workspace(repo_root, workspace)
+
+
+def _run_quickstart_in_workspace(repo_root: Path, work_dir: Path, *, package_diagnostics=False) -> Dict[str, object]:
     package_work = work_dir / "package"
-    package = subprocess.run(
-        [
-            sys.executable,
-            str(repo_root / "scripts" / "package_smoke.py"),
-            "--work-dir",
-            str(package_work),
-        ],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        timeout=PACKAGE_QUALIFICATION_TIMEOUT_SECONDS,
-    )
+    if package_diagnostics:
+        package = _run_package_qualification(repo_root, package_work,
+                                             diagnostic_dir=work_dir / 'package-diagnostics')
+    else:
+        package = _run_package_qualification(repo_root, package_work)
     if package.returncode != 0:
         raise RuntimeError("quickstart wheel qualification failed")
     package_result = json.loads(package.stdout)
@@ -111,6 +348,17 @@ Do not complete the review before an operator approves it.
     ingress = ingress_file.read_text(encoding="utf-8").strip()
     redacted = ingress not in raw_initialize
     operator_commands = initialized.get("operator_commands", {})
+    waiting, _ = _run_json(
+        [str(console), "control-run", str(initialized["run_id"]),
+         "--state-dir", str(state_dir), "--storage", "sqlite"],
+        isolated, environment,
+    )
+    waiting_events = waiting.get('events', [])
+    waiting_sequence = next((index + 1 for index in range(len(waiting_events) - 1, -1, -1)
+                             if waiting_events[index].get('type') == 'human_gate_waiting'), None)
+    if (waiting_sequence is None
+            or waiting_events[waiting_sequence - 1].get('node_id') != waiting.get('current_node')):
+        raise RuntimeError('installed quickstart waiting evidence is missing')
     expected_commands = {
         "inspect_run": [
             "skill2workflow",
@@ -120,6 +368,7 @@ Do not complete the review before an operator approves it.
             str(state_dir),
             "--storage",
             "sqlite",
+            "--redacted",
         ],
         "approve_run": [
             "skill2workflow",
@@ -129,6 +378,9 @@ Do not complete the review before an operator approves it.
             str(state_dir),
             "--storage",
             "sqlite",
+            "--summary",
+            "--expected-waiting-sequence",
+            str(waiting_sequence),
         ],
         "service_doctor": [
             "skill2workflow",
@@ -151,33 +403,35 @@ Do not complete the review before an operator approves it.
         )
         and ingress not in json.dumps(operator_commands)
     )
+    reviewed, raw_review = _run_json(
+        [str(console)] + operator_commands['inspect_run'][1:], isolated, environment,
+    )
+    reviewed_gate = [event for event in reviewed.get('events', [])
+                     if event.get('type') == 'human_gate_waiting']
+    if (reviewed.get('schema_version') != 'skill2workflow-run-detail-0.1.0'
+            or reviewed.get('run', {}).get('run_id') != initialized['run_id']
+            or reviewed.get('run', {}).get('status') != 'waiting'
+            or not reviewed_gate or reviewed_gate[-1].get('sequence') != waiting_sequence
+            or reviewed_gate[-1].get('node_id') != waiting.get('current_node')
+            or len(raw_review.encode('utf-8')) > 64 * 1024
+            or ingress in raw_review):
+        raise RuntimeError('installed quickstart redacted waiting review is invalid')
 
-    waiting, _ = _run_json(
-        [
-            str(console),
-            "control-run",
-            str(initialized["run_id"]),
-            "--state-dir",
-            str(state_dir),
-            "--storage",
-            "sqlite",
-        ],
-        isolated,
-        environment,
-    )
     resumed, _ = _run_json(
-        [
-            str(console),
-            "resume-published",
-            str(initialized["run_id"]),
-            "--state-dir",
-            str(state_dir),
-            "--storage",
-            "sqlite",
-        ],
+        [str(console)] + operator_commands['approve_run'][1:],
         isolated,
         environment,
     )
+    outcome, raw_outcome = _run_json(
+        [str(console)] + operator_commands['approve_run'][1:] + ['--outcome-only'],
+        isolated,
+        environment,
+    )
+    if (outcome != {'schema_version': 'skill2workflow-approval-outcome-0.1.0', 'status': 'recorded',
+                    'run_id': initialized['run_id'], 'waiting_event_sequence': waiting_sequence,
+                    'decision_event_sequence': waiting_sequence + 1, 'recorded_approved': True}
+            or ingress in raw_outcome or str(workspace) in raw_outcome):
+        raise RuntimeError('installed quickstart local approval outcome is invalid')
 
     process = subprocess.Popen(
         [str(console), "service", "--config", str(config_file)],
@@ -190,6 +444,17 @@ Do not complete the review before an operator approves it.
     graceful = False
     try:
         ready = _wait_ready(port, process)
+        go_live = subprocess.run(
+            [str(console), "service-go-live-check", "--config", str(config_file),
+             "--configured-instance", "--format", "text"],
+            cwd=isolated, env=environment, capture_output=True, text=True, timeout=15,
+        )
+        if (go_live.returncode != 0 or go_live.stderr
+                or not go_live.stdout.startswith("Go-live: READY\n")
+                or "PASS  Configured workspace\n" not in go_live.stdout
+                or "PASS  Operational readiness\n" not in go_live.stdout
+                or any(value in go_live.stdout for value in (str(workspace), ingress, f"http://127.0.0.1:{port}"))):
+            raise RuntimeError("installed quickstart go-live checklist is invalid")
         triggered = _request_json(
             f"http://127.0.0.1:{port}/webhooks/{initialized['workflow_id']}/{initialized['workflow_version']}",
             ingress,
@@ -275,7 +540,12 @@ def _qualify_input_quickstart(console: Path, isolated: Path, environment: Dict[s
         def log_message(self, *args):
             pass
 
-    server = HTTPServer(('127.0.0.1', 0), Receiver)
+    class ReceiverServer(HTTPServer):
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
+    server = ReceiverServer(('127.0.0.1', 0), Receiver)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -364,8 +634,8 @@ def _qualify_input_quickstart(console: Path, isolated: Path, environment: Dict[s
                                  '--skill', str(source), '--input', str(input_file), '--port', '0'],
                                 isolated, environment)
         decision_common = ['--state-dir', str(decision['state_dir']), '--storage', 'sqlite']
-        rejected_run, _ = _run_json([str(console), 'resume-published', decision['run_id'], '--reject']
-                                    + decision_common, isolated, environment)
+        rejected_run, _ = _run_json([str(console)] + decision['operator_commands']['approve_run'][1:]
+                                    + ['--reject'], isolated, environment)
         inspected, _ = _run_json([str(console), 'control-run', decision['run_id']]
                                  + decision_common, isolated, environment)
         rejected_without_http = (rejected_run.get('status') == 'failed'
@@ -379,9 +649,16 @@ def _qualify_input_quickstart(console: Path, isolated: Path, environment: Dict[s
                                       '--skill', str(source), '--input', str(input_file), '--port', '0'], isolated, environment)
         common = ['--state-dir', str(initialized['state_dir']), '--storage', 'sqlite']
         waiting, _ = _run_json([str(console), 'control-run', initialized['run_id']] + common, isolated, environment)
+        reviewed, raw_review = _run_json(
+            [str(console)] + initialized['operator_commands']['inspect_run'][1:], isolated, environment,
+        )
         waiting_ok = (waiting.get('status') == 'waiting' and waiting.get('context', {}).get('input') == payload
-                      and not requests)
-        completed, raw_resume = _run_json([str(console), 'resume-published', initialized['run_id']] + common, isolated, environment)
+                      and reviewed.get('schema_version') == 'skill2workflow-run-detail-0.1.0'
+                      and reviewed.get('run', {}).get('status') == 'waiting'
+                      and reviewed.get('run', {}).get('run_id') == initialized['run_id']
+                      and payload['customer_id'] not in raw_review
+                      and len(raw_review.encode('utf-8')) <= 64 * 1024 and not requests)
+        completed, raw_resume = _run_json([str(console)] + initialized['operator_commands']['approve_run'][1:], isolated, environment)
         compact = (payload['customer_id'] not in raw and str(source) not in raw and str(input_file) not in raw
                    and not (accepted_root / 'example' / 'input.json').exists())
         checks = {
@@ -390,8 +667,9 @@ def _qualify_input_quickstart(console: Path, isolated: Path, environment: Dict[s
             'network_prefix_refused': prefix_refused,
             'unconfigured_action_refused': all(unconfigured_refusals),
             'custom_input_approved_http': (completed.get('status') == 'completed'
+                and completed.get('schema_version') == 'skill2workflow-resume-summary-0.1.0'
                 and requests == [{'source': 'quickstart', 'id': payload['customer_id'], 'count': 2}]
-                and 'quickstart-response-canary' not in raw_resume),
+                and payload['customer_id'] not in raw_resume and 'quickstart-response-canary' not in raw_resume),
             'custom_input_compact_result': compact,
             'quickstart_preview_no_workspace': preview_ok,
             'required_mapping_no_workspace': mapping_refused,
@@ -415,9 +693,12 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--no-reset", action="store_true")
+    parser.add_argument('--package-diagnostics', action='store_true',
+                        help='Retain bounded private raw package stderr and a summary in the work directory.')
     args = parser.parse_args(argv)
     result = run_quickstart_smoke(
-        args.repo_root, args.work_dir, reset=not args.no_reset
+        args.repo_root, args.work_dir, reset=not args.no_reset,
+        package_diagnostics=args.package_diagnostics
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
@@ -476,13 +757,8 @@ def _available_port() -> int:
         return int(server.getsockname()[1])
 
 
-def _reset_work_dir(repo_root: Path, work_dir: Path) -> None:
-    if work_dir == repo_root or repo_root in work_dir.parents:
-        raise ValueError("quickstart smoke work_dir must be outside repository")
-    if work_dir == Path(work_dir.anchor):
-        raise ValueError("quickstart smoke work_dir cannot be a filesystem root")
-    if work_dir.exists():
-        shutil.rmtree(work_dir)
+def _reset_work_dir(repo_root: Path, work_dir: Path) -> Path:
+    return prepare_smoke_workspace(repo_root, work_dir, kind='quickstart', reset=True)
 
 
 if __name__ == "__main__":

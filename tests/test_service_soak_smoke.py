@@ -2,12 +2,13 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from scripts.service_soak_smoke import (
     MAX_TOTAL_TRIGGERS,
     SOAK_EVIDENCE_SCHEMA_VERSION,
     WORK_DIR_MARKER,
-    _reset_work_dir,
+    run_soak,
     _validate_options,
     _workflow,
     _write_evidence,
@@ -47,18 +48,22 @@ class ServiceSoakSmokeTests(TestCase):
 
     def test_work_dir_reset_refuses_repository_and_filesystem_root(self):
         with self.assertRaises(ValueError):
-            _reset_work_dir(Path(__file__).resolve().parents[1])
+            run_soak(Path(__file__).resolve().parents[1])
         with self.assertRaises(ValueError):
-            _reset_work_dir(Path(Path(__file__).anchor))
+            run_soak(Path(Path(__file__).anchor))
 
     def test_work_dir_reset_requires_a_dedicated_marker(self):
         with TemporaryDirectory() as temporary:
             work_dir = Path(temporary) / "existing"
             work_dir.mkdir()
+            artifact = work_dir / 'existing-data'
+            artifact.write_text('keep')
             with self.assertRaises(ValueError):
-                _reset_work_dir(work_dir)
+                run_soak(work_dir)
+            self.assertEqual(artifact.read_text(), 'keep')
             (work_dir / WORK_DIR_MARKER).write_text(
                 "skill2workflow service soak work directory\n", encoding="utf-8"
             )
-            _reset_work_dir(work_dir)
-            self.assertFalse(work_dir.exists())
+            with patch('scripts.service_soak_smoke._run_soak_in_workspace', return_value={'status': 'passed'}):
+                self.assertEqual(run_soak(work_dir)['status'], 'passed')
+            self.assertFalse(artifact.exists())

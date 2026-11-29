@@ -1,4 +1,5 @@
 import copy
+import http.client
 import json
 from io import BytesIO
 from pathlib import Path
@@ -26,6 +27,22 @@ class Response(BytesIO):
 
 
 class HttpAssertionTests(TestCase):
+    def test_protocol_failure_is_value_free_and_follows_failure_transition(self):
+        workflow = compile_ir_to_workflow(parse_skill_text('## Steps\n1. Run status probe\n2. Deliver output\n'))
+        workflow['nodes'][1]['connector'] = copy.deepcopy(node()['connector'])
+        self.assertEqual(validate_workflow(workflow), [])
+        with TemporaryDirectory() as temporary:
+            executor = LocalExecutor(Path(temporary), storage='sqlite')
+            with patch('skill2workflow.connectors._open_http_request',
+                       side_effect=http.client.BadStatusLine('private-provider-canary')):
+                state = executor.run(workflow)
+            persisted = executor.get_run(state['run_id'])
+        for result in (state, persisted):
+            self.assertEqual(result['status'], 'failed')
+            self.assertEqual(result['node_results'][workflow['nodes'][1]['id']]['error'], 'http connector request failed')
+            self.assertNotIn('private-provider-canary', json.dumps(result))
+            self.assertNotIn(workflow['nodes'][2]['id'], result['node_results'])
+
     def test_destination_policy_refuses_before_credentials_and_transport(self):
         candidate = node()
         candidate['connector']['credentials'] = [{'target': 'header', 'name': 'Authorization', 'handle': 'token'}]

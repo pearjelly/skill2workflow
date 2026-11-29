@@ -21,6 +21,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from skill2workflow.control_plane import LocalControlPlane
+from skill2workflow._smoke_workspace import run_smoke_workspace_cli
 from skill2workflow.service import SERVICE_SCHEMA_VERSION
 from skill2workflow.telemetry import TELEMETRY_EVENT_SCHEMA_VERSION
 
@@ -34,8 +35,10 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, required=True)
     args = parser.parse_args(argv)
-    work_dir = args.work_dir.resolve()
-    work_dir.mkdir(parents=True, exist_ok=True)
+    return run_smoke_workspace_cli(ROOT, args.work_dir, kind='observability', exercise=_run_in_workspace)
+
+
+def _run_in_workspace(work_dir: Path) -> dict:
     state_dir = work_dir / "state"
     credential_dir = work_dir / "credentials"
     credential_dir.mkdir(exist_ok=True)
@@ -112,6 +115,11 @@ def main(argv=None) -> int:
             "scheduler_dispatch_gauge_visible": (
                 "skill2workflow_scheduler_dispatch_inflight 0" in second_metrics
             ),
+            "workflow_deadline_gauges_visible": (
+                "skill2workflow_workflow_deadline_due_runs 0\n" in second_metrics
+                and any(line.startswith("skill2workflow_workflow_deadline_sweep_age_seconds ")
+                        for line in second_metrics.splitlines())
+            ),
             "low_cardinality_labels": label_keys <= {"status", "route", "status_class"},
             "private_values_absent": all(
                 value not in combined_metrics and value not in serialized_logs
@@ -136,8 +144,7 @@ def main(argv=None) -> int:
     (work_dir / "observability-smoke.json").write_text(
         json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    print(json.dumps(evidence, ensure_ascii=False, indent=2))
-    return 0 if evidence["status"] == "passed" else 1
+    return evidence
 
 
 def _start_service(config_path: Path):

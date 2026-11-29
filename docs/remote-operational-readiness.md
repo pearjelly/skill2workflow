@@ -42,9 +42,24 @@ means one of the execution-safety checks needs operator action. The report is
 best-effort across independent read-only checks, so the individual check
 statuses are authoritative for diagnosis.
 
+The service samples lifecycle and scheduler ownership after the checks, so a
+shutdown or lease loss it has already observed cannot produce `ready`. The
+client independently checks that the overall status and blocking reasons match
+the individual checks, and rejects duplicate JSON fields. This applies to the
+ordinary read and to the configured-workspace check. An inconsistent report is
+unavailable, not a readiness pass. The report is still not a lock or an atomic
+snapshot across databases.
+
 The response is capped at 16 KiB. Authentication, body, and state failures use
 fixed `401`, `400`, and `503` responses. The stable support-bundle 0.1.0
 projection intentionally omits this route's telemetry counter.
+
+The separate same-host POST used by the [configured-instance check](go-live.md#4-verify-the-running-service)
+can opt into the loaded recurring-dispatch mode with
+`include_recurring_dispatch: true`. This selects the matched-workspace
+`0.2.0` envelope and does not change this GET report or ordinary `0.1.0`
+workspace requests. Use [the required-hold cutover option](go-live.md#require-complete-run-audit-coverage-after-recovery)
+to reject a running process that has not loaded an edited pause configuration.
 
 ## Safe operating sequence
 

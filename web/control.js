@@ -43,8 +43,27 @@
   const LIVE_AUDIT_ROWS_MAX = 500;
   const SERVICE_PROBE_SCHEMA = "skill2workflow-service-probe-0.1.0";
   const AUTO_REFRESH_INTERVAL_MS = 10000;
+  const RUN_ACTION_DEADLINE_MS = 60000;
   const MAX_WORKFLOW_RELEASE_BYTES = 1024 * 1024;
   const MAX_WORKFLOW_INPUT_BYTES = 1024 * 1024;
+  const MAX_UNCONFIRMED_WORKFLOW_TRIGGERS = 32;
+  const MAX_UNCONFIRMED_DISPATCH_REVIEWS = 128;
+  const UNKNOWN_ACTION_STORAGE_KEY = "skill2workflow.control.unknownActions.v1";
+  const MAX_UNKNOWN_ACTION_STORAGE_CHARS = 131072;
+  function readUnknownRunActions() {
+    try {
+      if (!window.sessionStorage) throw new Error("session storage unavailable");
+      const raw = window.sessionStorage.getItem(UNKNOWN_ACTION_STORAGE_KEY);
+      if (raw === null) return { runs: new Set(), available: true };
+      if (raw.length > MAX_UNKNOWN_ACTION_STORAGE_CHARS) throw new Error("invalid session storage");
+      const runs = JSON.parse(raw);
+      if (!Array.isArray(runs) || !runs.every(isSafeRunId)) throw new Error("invalid session storage");
+      return { runs: new Set(runs), available: true };
+    } catch (_error) {
+      return { runs: new Set(), available: false };
+    }
+  }
+  const storedUnknownActions = readUnknownRunActions();
   const state = {
     snapshot: null,
     view: "operator",
@@ -55,37 +74,57 @@
     liveRefreshEnabled: false,
     liveRefreshTimer: null,
     liveLoading: false,
+    liveSnapshotRequestId: 0,
+    snapshotLoadGeneration: 0,
+    snapshotChoicePending: false,
     humanGateLoading: false,
     runCancelLoading: false,
     liveRunActionConflict: false,
+    liveRunActionUnknown: storedUnknownActions.runs,
+    liveRunActionStorageAvailable: storedUnknownActions.available,
+    liveRunActionGeneration: 0,
     liveRunDetail: null,
     liveRunDetailId: "",
+    liveRunDetailRequestId: 0,
     liveRunDetailLoading: false,
     liveRunDetailError: false,
     liveRunRows: null,
     liveRunPageCursor: "",
     liveRunPageHasMore: false,
     liveRunPageLoading: false,
+    liveRunPageRequestId: 0,
     liveAuditRows: null,
     liveAuditPageCursor: "",
     liveAuditPageHasMore: false,
     liveAuditPageLoading: false,
+    liveAuditPageRequestId: 0,
     liveSchedules: null,
     liveSchedulesLoading: false,
+    liveSchedulesRequestId: 0,
     liveScheduleDispatchPage: null,
     liveScheduleDispatchRows: null,
     liveScheduleDispatchScheduleId: "",
     liveScheduleDispatchCursor: "",
     liveScheduleDispatchHasMore: false,
     liveScheduleDispatchLoading: false,
+    liveScheduleDispatchRequestId: 0,
+    liveScheduleDispatchGeneration: 0,
     liveScheduleDispatchError: false,
     liveScheduleDispatchReviewLoading: false,
+    liveScheduleDispatchReviewPending: false,
+    liveScheduleDispatchReviewRevision: 0,
+    liveScheduleDispatchReviewAttempts: new Map(),
+    liveScheduleDispatchReviewConflicts: new Set(),
+    liveScheduleDispatchReviewReceipt: null,
+    liveScheduleDispatchReviewReceiptNeedsReload: false,
     liveScheduleDispatchReviewError: false,
     liveScheduleDispatchReviewConflict: false,
     liveReadiness: null,
     liveReadinessLoading: false,
+    liveReadinessRequestId: 0,
     liveWorkflowInventory: null,
     liveWorkflowInventoryLoading: false,
+    liveWorkflowInventoryRequestId: 0,
     liveWorkflowExplanation: null,
     liveWorkflowExplanationKey: "",
     liveWorkflowExplanationLoading: false,
@@ -101,18 +140,27 @@
     liveWorkflowEmptyTriggerAttempt: null,
     liveWorkflowEmptyTriggerLoading: false,
     liveWorkflowEmptyTriggerError: false,
+    liveWorkflowUnconfirmedTriggers: new Map(),
+    liveWorkflowTriggerViewGeneration: 0,
     liveWorkflowInputCandidate: null,
+    liveWorkflowInputStaging: false,
     liveWorkflowInputPreflightLoading: false,
     liveWorkflowInputTriggerAttempt: null,
     liveWorkflowInputTriggerLoading: false,
     liveWorkflowInputTriggerError: false,
     liveWorkflowTriggeredRun: null,
     liveWorkflowReleaseCandidate: null,
+    liveWorkflowReleaseGeneration: 0,
     liveWorkflowReleasePreflightLoading: false,
     liveWorkflowReleaseTargetReviewLoading: false,
     liveWorkflowReleaseLoading: false,
     liveWorkflowReleaseError: false,
     liveWorkflowPromotionLoading: false,
+    liveWorkflowGovernanceGeneration: 0,
+    liveWorkflowGovernanceRevision: 0,
+    liveWorkflowGovernancePending: false,
+    liveWorkflowGovernanceNeedsReview: false,
+    liveWorkflowGovernanceOutcome: "",
     liveWorkflowPromotionError: false,
     liveWorkflowPromotionConflict: false,
     liveWorkflowDeprecationLoading: false,
@@ -129,6 +177,7 @@
   function init() {
     cacheElements();
     bindEvents();
+    renderPendingRunActions();
     loadServiceProbe();
     loadExample();
   }
@@ -154,6 +203,9 @@
     els.snapshotScope = document.getElementById("snapshot-scope");
     els.snapshotScopeTitle = document.getElementById("snapshot-scope-title");
     els.snapshotScopeDetail = document.getElementById("snapshot-scope-detail");
+    els.pendingRunActions = document.getElementById("pending-run-actions");
+    els.pendingRunActionStatus = document.getElementById("pending-run-action-status");
+    els.reviewPendingRun = document.getElementById("review-pending-run");
     els.serviceStatus = document.getElementById("service-status");
     els.runPageStatus = document.getElementById("run-page-status");
     els.auditPageStatus = document.getElementById("audit-page-status");
@@ -220,12 +272,16 @@
     els.runCancelActions = document.getElementById("run-cancel-actions");
     els.runCancelStatus = document.getElementById("run-cancel-status");
     els.cancelRun = document.getElementById("cancel-run");
+    els.runActionReview = document.getElementById("run-action-review");
+    els.runActionReviewStatus = document.getElementById("run-action-review-status");
+    els.reviewRunAction = document.getElementById("review-run-action");
     els.runDetailStatus = document.getElementById("run-detail-status");
     els.detailJson = document.getElementById("detail-json");
   }
 
   function bindEvents() {
     els.loadExample.addEventListener("click", loadExample);
+    if (els.reviewPendingRun) els.reviewPendingRun.addEventListener("click", reviewNextUnknownRun);
     els.loadLive.addEventListener("click", loadLiveSnapshot);
     els.toggleRefresh.addEventListener("click", toggleAutoRefresh);
     els.downloadBundle.addEventListener("click", downloadSupportBundle);
@@ -270,6 +326,7 @@
       decideSelectedRun(false);
     });
     els.cancelRun.addEventListener("click", cancelSelectedRun);
+    if (els.reviewRunAction) els.reviewRunAction.addEventListener("click", reviewUnknownRunAction);
     els.snapshotFile.addEventListener("change", loadSelectedFile);
     els.filterInput.addEventListener("input", function () {
       state.filter = els.filterInput.value.trim().toLowerCase();
@@ -289,45 +346,94 @@
 
   async function loadExample() {
     stopAutoRefresh();
+    const generation = ++state.snapshotLoadGeneration;
+    state.snapshotChoicePending = true;
+    updateSnapshotReadControls();
     setStatus("Loading", "");
+    let deadline;
     try {
-      const response = await fetch(EXAMPLE_URL, { cache: "no-store" });
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(EXAMPLE_URL, { cache: "no-store", signal: deadline.signal }));
+      if (generation !== state.snapshotLoadGeneration) return;
       if (!response.ok) {
         throw new Error("snapshot unavailable");
       }
-      loadSnapshot(await response.json(), "Example Snapshot");
+      const snapshot = await deadline.wait(response.json());
+      if (generation === state.snapshotLoadGeneration) loadSnapshot(snapshot, "Example Snapshot");
     } catch (error) {
-      rejectSnapshot("Example Snapshot", { error: error.message });
+      if (generation === state.snapshotLoadGeneration) {
+        if (deadline && deadline.timedOut) setStatus("Example load timed out", "is-invalid");
+        else rejectSnapshot("Example Snapshot", { error: error.message });
+      }
+    } finally {
+      if (deadline) deadline.close();
+      if (generation === state.snapshotLoadGeneration) {
+        state.snapshotChoicePending = false;
+        updateSnapshotReadControls();
+      }
     }
   }
 
   async function loadLiveSnapshot(options) {
     const background = Boolean(options && options.background);
-    if (state.liveLoading) {
+    if (background && (state.liveLoading || state.snapshotChoicePending)) {
       return;
     }
+    const generation = background ? state.snapshotLoadGeneration : ++state.snapshotLoadGeneration;
+    if (!background) {
+      state.snapshotChoicePending = true;
+      updateSnapshotReadControls();
+    }
+    const requestId = ++state.liveSnapshotRequestId;
     state.liveLoading = true;
+    const actionGeneration = state.liveRunActionGeneration;
+    const previousSnapshot = state.snapshot, previousSource = state.sourceLabel;
+    const ownsRefresh = function () {
+      return generation === state.snapshotLoadGeneration && actionGeneration === state.liveRunActionGeneration && state.snapshot === previousSnapshot
+        && state.sourceLabel === previousSource;
+    };
     setStatus(background ? "Refreshing" : "Loading", "");
     loadServiceProbe();
+    let deadline;
     try {
-      const response = await fetch(LIVE_SNAPSHOT_URL, { cache: "no-store" });
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(LIVE_SNAPSHOT_URL, { cache: "no-store", signal: deadline.signal }));
+      if (!ownsRefresh()) return;
       if (response.status === 404) {
         stopAutoRefresh();
       }
       if (!response.ok) {
         throw new Error("live snapshot unavailable");
       }
-      loadSnapshot(await response.json(), "Live Service Snapshot");
+      const snapshot = await deadline.wait(response.json());
+      if (!ownsRefresh()) return;
+      if (background && state.snapshot && validateSnapshot(snapshot).length) {
+        throw new Error("invalid live snapshot");
+      }
+      loadSnapshot(snapshot, "Live Service Snapshot");
     } catch (error) {
-      if (background && state.snapshot) {
+      if (!ownsRefresh()) return;
+      if ((background || deadline && deadline.timedOut) && state.snapshot) {
         state.liveRefreshError = true;
-        setStatus("Unavailable", "is-invalid");
+        setStatus(deadline && deadline.timedOut ? "Live snapshot timed out" : "Unavailable", "is-invalid");
         renderSnapshotScope();
       } else {
         rejectSnapshot("Live Service Snapshot", { error: "live snapshot unavailable" });
       }
     } finally {
-      state.liveLoading = false;
+      if (deadline) deadline.close();
+      if (requestId === state.liveSnapshotRequestId) state.liveLoading = false;
+      if (!background && generation === state.snapshotLoadGeneration) {
+        state.snapshotChoicePending = false;
+        updateSnapshotReadControls();
+        if (actionGeneration !== state.liveRunActionGeneration && isLiveSnapshot()) {
+          const runId = state.selected && state.selected.kind === "run" && state.selected.value
+            ? state.selected.value.run_id : "";
+          if (state.humanGateLoading || state.runCancelLoading) setStatus("Submitting", "");
+          else if (state.liveRunActionUnknown.has(runId)) setStatus("Outcome unknown", "is-invalid");
+          else if (state.liveRunActionConflict) setStatus("Run changed; reload live snapshot", "is-invalid");
+        }
+      }
     }
   }
 
@@ -388,25 +494,41 @@
   }
 
   async function loadOlderRuns() {
-    if (!isLiveSnapshot() || state.liveRunPageLoading || !state.liveRunPageHasMore) {
+    if (!isLiveSnapshot() || !state.liveModeConfigured || state.snapshotChoicePending ||
+      state.liveRunPageLoading || !state.liveRunPageHasMore || liveRunPageLimitReached()) {
+      updateRunPageControls();
       return;
     }
+    const snapshot = state.snapshot;
+    const generation = state.snapshotLoadGeneration;
+    const actionGeneration = state.liveRunActionGeneration;
+    const requestId = ++state.liveRunPageRequestId;
+    const cursor = state.liveRunPageCursor;
+    const ownsPage = function () {
+      return isLiveSnapshot() && state.liveModeConfigured && !state.snapshotChoicePending && state.snapshot === snapshot &&
+        generation === state.snapshotLoadGeneration && actionGeneration === state.liveRunActionGeneration &&
+        requestId === state.liveRunPageRequestId;
+    };
     state.liveRunPageLoading = true;
     updateRunPageControls();
     setRunPageStatus("Loading older runs…", "");
+    let deadline;
     try {
-      const url = state.liveRunPageCursor
-        ? LIVE_RUN_PAGE_URL + "?cursor=" + encodeURIComponent(state.liveRunPageCursor)
+      const url = cursor
+        ? LIVE_RUN_PAGE_URL + "?cursor=" + encodeURIComponent(cursor)
         : LIVE_RUN_PAGE_URL;
-      const response = await fetch(url, { cache: "no-store" });
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(url, { cache: "no-store", signal: deadline.signal }));
+      if (!ownsPage()) return;
       if (!response.ok) {
         throw new Error("run page unavailable");
       }
-      const page = await response.json();
-      if (!validateLiveRunPage(page)) {
+      const page = await deadline.wait(response.json());
+      if (!ownsPage()) return;
+      if (!validateLiveRunPage(page) || (page.window.has_more && page.window.next_cursor === cursor)) {
         throw new Error("run page unavailable");
       }
-      state.liveRunRows = mergeLiveRunRows(state.liveRunRows || state.snapshot.runs, page.runs);
+      state.liveRunRows = mergeLiveRunRows(state.liveRunRows || snapshot.runs, page.runs);
       state.liveRunPageCursor = page.window.next_cursor || "";
       state.liveRunPageHasMore = page.window.has_more;
       renderTables();
@@ -417,9 +539,13 @@
         "is-valid",
       );
     } catch (error) {
-      setRunPageStatus("Older runs unavailable; current rows are unchanged.", "is-invalid");
+      if (!ownsPage()) return;
+      setRunPageStatus(deadline && deadline.timedOut
+        ? "Older runs timed out; current rows and cursor are unchanged. Retry when ready."
+        : "Older runs unavailable; current rows are unchanged.", "is-invalid");
     } finally {
-      state.liveRunPageLoading = false;
+      if (deadline) deadline.close();
+      if (requestId === state.liveRunPageRequestId) state.liveRunPageLoading = false;
       updateRunPageControls();
     }
   }
@@ -427,28 +553,42 @@
   async function loadOlderAudit() {
     if (
       !isLiveSnapshot() ||
+      !state.liveModeConfigured || state.snapshotChoicePending ||
       state.liveAuditPageLoading ||
-      !state.liveAuditPageHasMore
+      !state.liveAuditPageHasMore || liveAuditPageLimitReached()
     ) {
+      updateAuditPageControls();
       return;
     }
+    const snapshot = state.snapshot;
+    const generation = state.snapshotLoadGeneration;
+    const requestId = ++state.liveAuditPageRequestId;
+    const cursor = state.liveAuditPageCursor;
+    const ownsPage = function () {
+      return isLiveSnapshot() && state.liveModeConfigured && !state.snapshotChoicePending && state.snapshot === snapshot &&
+        generation === state.snapshotLoadGeneration && requestId === state.liveAuditPageRequestId;
+    };
     state.liveAuditPageLoading = true;
     updateAuditPageControls();
     setAuditPageStatus("Loading older audit…", "");
+    let deadline;
     try {
-      const url = state.liveAuditPageCursor
-        ? LIVE_AUDIT_PAGE_URL + "?cursor=" + encodeURIComponent(state.liveAuditPageCursor)
+      const url = cursor
+        ? LIVE_AUDIT_PAGE_URL + "?cursor=" + encodeURIComponent(cursor)
         : LIVE_AUDIT_PAGE_URL;
-      const response = await fetch(url, { cache: "no-store" });
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(url, { cache: "no-store", signal: deadline.signal }));
+      if (!ownsPage()) return;
       if (!response.ok) {
         throw new Error("audit page unavailable");
       }
-      const page = await response.json();
-      if (!validateLiveAuditPage(page)) {
+      const page = await deadline.wait(response.json());
+      if (!ownsPage()) return;
+      if (!validateLiveAuditPage(page) || (page.window.truncated && page.window.next_cursor === cursor)) {
         throw new Error("audit page unavailable");
       }
       state.liveAuditRows = mergeLiveAuditRows(
-        state.liveAuditRows || (state.snapshot.audit_events || []),
+        state.liveAuditRows || (snapshot.audit_events || []),
         page.events,
       );
       state.liveAuditPageCursor = page.window.next_cursor || "";
@@ -462,49 +602,72 @@
           : "Older audit loaded.",
         "is-valid",
       );
-      setStatus("Loaded", "is-valid");
     } catch (error) {
+      if (!ownsPage()) return;
       setAuditPageStatus(
-        "Older audit unavailable; current rows are unchanged.",
+        deadline && deadline.timedOut
+          ? "Older audit timed out; current rows and cursor are unchanged. Retry when ready."
+          : "Older audit unavailable; current rows are unchanged.",
         "is-invalid",
       );
     } finally {
-      state.liveAuditPageLoading = false;
+      if (deadline) deadline.close();
+      if (requestId === state.liveAuditPageRequestId) state.liveAuditPageLoading = false;
       updateAuditPageControls();
     }
   }
 
   async function loadLiveSchedules() {
-    if (!isLiveSnapshot() || !state.liveModeConfigured || state.liveSchedulesLoading) {
+    if (!isLiveSnapshot() || !state.liveModeConfigured || state.snapshotChoicePending || state.liveSchedulesLoading) {
       return;
     }
+    const snapshot = state.snapshot, generation = state.snapshotLoadGeneration;
+    const requestId = ++state.liveSchedulesRequestId;
+    const ownsRead = function () {
+      return ownsSnapshotInventory(snapshot, generation) && requestId === state.liveSchedulesRequestId;
+    };
     state.liveSchedulesLoading = true;
     updateLiveScheduleControls();
     setSchedulePageStatus("Loading live schedules…", "");
+    let deadline;
     try {
-      const response = await fetch(LIVE_SCHEDULE_LIST_URL, { cache: "no-store" });
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(LIVE_SCHEDULE_LIST_URL, { cache: "no-store", signal: deadline.signal }));
+      if (!ownsRead()) return;
       if (!response.ok) {
         throw new Error("schedule list unavailable");
       }
-      const page = await response.json();
+      const page = await deadline.wait(response.json());
+      if (!ownsRead()) return;
       if (!validateLiveScheduleList(page)) {
         throw new Error("schedule list unavailable");
       }
       state.liveSchedules = page.schedules;
+      const selected = selectedLiveSchedule();
+      const current = selected && page.schedules.find(function (item) {
+        return item.schedule_id === selected.schedule_id;
+      });
+      if (current) {
+        state.selected = { kind: "schedule", value: current };
+        renderDetail();
+      }
       renderTables();
       setSchedulePageStatus(
         "Loaded " + page.window.returned + " of " + page.window.total +
           " schedules" + (page.window.truncated ? " (truncated)." : "."),
         "is-valid",
       );
-      setStatus("Loaded", "is-valid");
     } catch (error) {
+      if (!ownsRead()) return;
       setSchedulePageStatus(
-        "Live schedules unavailable; current rows are unchanged.",
+        deadline && deadline.timedOut
+          ? "Live schedules timed out; current rows are unchanged. Retry when ready."
+          : "Live schedules unavailable; current rows are unchanged.",
         "is-invalid",
       );
     } finally {
-      state.liveSchedulesLoading = false;
+      if (deadline) deadline.close();
+      if (requestId === state.liveSchedulesRequestId) state.liveSchedulesLoading = false;
       updateLiveScheduleControls();
     }
   }
@@ -512,48 +675,57 @@
   async function loadLiveScheduleDispatches(options) {
     const schedule = selectedLiveSchedule();
     const reset = Boolean(options && options.reset);
-    if (!schedule || state.liveScheduleDispatchLoading || (!reset && !state.liveScheduleDispatchHasMore)) {
-      return;
+    if (!state.liveModeConfigured || !schedule || state.liveScheduleDispatchLoading || (!reset && !state.liveScheduleDispatchHasMore)) {
+      return false;
     }
     const scheduleId = schedule.schedule_id;
     const cursor = reset ? "" : state.liveScheduleDispatchCursor;
+    const generation = state.liveScheduleDispatchGeneration;
+    const requestId = ++state.liveScheduleDispatchRequestId;
+    const reviewRevision = state.liveScheduleDispatchReviewRevision;
+    const canResetConflict = !state.liveScheduleDispatchReviewPending;
+    const ownsRead = function () {
+      const selected = selectedLiveSchedule();
+      return state.liveModeConfigured && selected && selected.schedule_id === scheduleId &&
+        generation === state.liveScheduleDispatchGeneration && requestId === state.liveScheduleDispatchRequestId &&
+        reviewRevision === state.liveScheduleDispatchReviewRevision;
+    };
     state.liveScheduleDispatchLoading = true;
     state.liveScheduleDispatchError = false;
-    state.liveScheduleDispatchReviewLoading = false;
-    state.liveScheduleDispatchReviewError = false;
-    if (reset) {
-      state.liveScheduleDispatchRows = null;
-      state.liveScheduleDispatchPage = null;
-      state.liveScheduleDispatchCursor = "";
-      state.liveScheduleDispatchHasMore = false;
-    }
     state.liveScheduleDispatchScheduleId = scheduleId;
     updateLiveScheduleDispatchControls();
+    updateLiveScheduleDispatchReviewControls();
     setScheduleDispatchStatus(
       cursor ? "Loading older dispatch evidence…" : "Loading bounded dispatch evidence…",
       "",
     );
+    let deadline;
     try {
       const url = LIVE_SCHEDULE_DISPATCH_PAGE_PREFIX + encodeURIComponent(scheduleId) +
         (cursor ? "/" + encodeURIComponent(cursor) : "");
-      const response = await fetch(url, { cache: "no-store" });
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(url, { cache: "no-store", signal: deadline.signal }));
+      if (!ownsRead()) return false;
       if (!response.ok) {
         throw new Error("schedule dispatch page unavailable");
       }
-      const page = await response.json();
+      const page = await deadline.wait(response.json());
+      if (!ownsRead()) return false;
       if (!validateRecurringScheduleDispatchPage(page, scheduleId)) {
         throw new Error("schedule dispatch page unavailable");
       }
       state.liveScheduleDispatchPage = page;
       state.liveScheduleDispatchRows = mergeLiveScheduleDispatchRows(
-        state.liveScheduleDispatchRows || [],
+        reset ? [] : state.liveScheduleDispatchRows || [],
         page.dispatches,
       );
       state.liveScheduleDispatchCursor = page.window.next_cursor || "";
       state.liveScheduleDispatchHasMore = Boolean(page.window.has_more && page.window.next_cursor);
-      if (reset) {
+      if (reset && canResetConflict && !state.liveScheduleDispatchReviewPending) {
+        state.liveScheduleDispatchReviewConflicts.delete(scheduleId);
         state.liveScheduleDispatchReviewError = false;
         state.liveScheduleDispatchReviewConflict = false;
+        state.liveScheduleDispatchReviewReceiptNeedsReload = false;
       }
       renderDetail();
       setScheduleDispatchStatus(
@@ -561,18 +733,43 @@
           (state.liveScheduleDispatchHasMore ? "; older evidence available." : "."),
         "is-valid",
       );
-      setStatus("Loaded", "is-valid");
+      if (!state.liveScheduleDispatchReviewLoading) setStatus("Loaded", "is-valid");
+      return true;
     } catch (error) {
+      if (!ownsRead()) return false;
       state.liveScheduleDispatchError = true;
       renderDetail();
       setScheduleDispatchStatus(
-        "Dispatch evidence unavailable; schedule metadata remains visible.",
+        deadline && deadline.timedOut
+          ? "Dispatch evidence timed out; current rows are unchanged."
+          : "Dispatch evidence unavailable; current rows are unchanged.",
         "is-invalid",
       );
+      return false;
     } finally {
-      state.liveScheduleDispatchLoading = false;
+      if (deadline) deadline.close();
+      if (requestId === state.liveScheduleDispatchRequestId) state.liveScheduleDispatchLoading = false;
       updateLiveScheduleDispatchControls();
+      updateLiveScheduleDispatchReviewControls();
     }
+  }
+
+  function invalidateScheduleDispatchView() {
+    state.liveScheduleDispatchGeneration++;
+    state.liveScheduleDispatchRequestId++;
+    state.liveScheduleDispatchPage = null;
+    state.liveScheduleDispatchRows = null;
+    state.liveScheduleDispatchScheduleId = "";
+    state.liveScheduleDispatchCursor = "";
+    state.liveScheduleDispatchHasMore = false;
+    state.liveScheduleDispatchLoading = false;
+    state.liveScheduleDispatchError = false;
+    state.liveScheduleDispatchReviewError = false;
+    state.liveScheduleDispatchReviewConflict = false;
+    state.liveScheduleDispatchReviewReceipt = null;
+    state.liveScheduleDispatchReviewReceiptNeedsReload = false;
+    // A read can lose ownership, but a pending write and its recovery record
+    // survive view changes until their own completion or deadline.
   }
 
   function mergeLiveScheduleDispatchRows(existing, additions) {
@@ -589,22 +786,39 @@
   }
 
   async function loadLiveReadiness() {
-    if (!isLiveSnapshot() || !state.liveModeConfigured || state.liveReadinessLoading) {
+    if (!isLiveSnapshot() || !state.liveModeConfigured || state.snapshotChoicePending || state.liveReadinessLoading) {
       return;
     }
+    const snapshot = state.snapshot, generation = state.snapshotLoadGeneration;
+    const requestId = ++state.liveReadinessRequestId;
+    const ownsRead = function () {
+      return ownsSnapshotInventory(snapshot, generation) && requestId === state.liveReadinessRequestId;
+    };
     state.liveReadinessLoading = true;
     updateLiveReadinessControls();
     setReadinessPageStatus("Loading live readiness…", "");
+    let deadline;
     try {
-      const response = await fetch(LIVE_OPERATIONAL_READINESS_URL, { cache: "no-store" });
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(LIVE_OPERATIONAL_READINESS_URL, { cache: "no-store", signal: deadline.signal }));
+      if (!ownsRead()) return;
       if (!response.ok) {
         throw new Error("operational readiness unavailable");
       }
-      const report = await response.json();
+      const report = await deadline.wait(response.json());
+      if (!ownsRead()) return;
       if (!validateOperationalReadiness(report)) {
         throw new Error("operational readiness unavailable");
       }
       state.liveReadiness = report;
+      if (state.selected && state.selected.kind === "readiness" && state.selected.value) {
+        const check = state.selected.value.check;
+        const current = readinessRows(report).find(function (item) { return item.check === check; });
+        state.selected = { kind: "readiness", value: current || {
+          check: check, status: "not reported", details: "This check is not present in the latest readiness report.",
+        } };
+        renderDetail();
+      }
       renderTables();
       const blocking = report.blocking_reasons.length;
       setReadinessPageStatus(
@@ -613,54 +827,108 @@
           : "Attention: " + blocking + " blocking " + (blocking === 1 ? "reason." : "reasons."),
         report.status === "ready" ? "is-valid" : "is-invalid",
       );
-      setStatus(report.status === "ready" ? "Ready" : "Attention", report.status === "ready" ? "is-valid" : "is-invalid");
     } catch (error) {
+      if (!ownsRead()) return;
       setReadinessPageStatus(
-        "Live readiness unavailable; current rows are unchanged.",
+        deadline && deadline.timedOut
+          ? "Live readiness timed out; current rows are unchanged. Retry when ready."
+          : "Live readiness unavailable; current rows are unchanged.",
         "is-invalid",
       );
     } finally {
-      state.liveReadinessLoading = false;
+      if (deadline) deadline.close();
+      if (requestId === state.liveReadinessRequestId) state.liveReadinessLoading = false;
       updateLiveReadinessControls();
     }
   }
 
+  function ownsSnapshotInventory(snapshot, generation) {
+    return isLiveSnapshot() && state.liveModeConfigured && !state.snapshotChoicePending &&
+      state.snapshot === snapshot && generation === state.snapshotLoadGeneration;
+  }
+
+  function invalidateSnapshotInventories(live) {
+    state.liveSchedulesRequestId++;
+    state.liveReadinessRequestId++;
+    state.liveSchedulesLoading = false;
+    state.liveReadinessLoading = false;
+    if (!live) {
+      state.liveSchedules = null;
+      state.liveReadiness = null;
+    }
+    setSchedulePageStatus(live && state.liveSchedules !== null
+      ? "Live snapshot changed; earlier schedule results retained. Reload Live Schedules." : "", "");
+    setReadinessPageStatus(live && state.liveReadiness
+      ? "Live snapshot changed; earlier readiness results retained. Reload Live Readiness." : "", "");
+  }
+
   async function loadLiveWorkflows() {
     if (!isLiveSnapshot() || !state.liveModeConfigured || state.liveWorkflowInventoryLoading) {
-      return;
+      return false;
     }
     state.liveWorkflowInventoryLoading = true;
+    const requestId = ++state.liveWorkflowInventoryRequestId;
+    const releaseGeneration = state.liveWorkflowReleaseGeneration;
+    const governanceGeneration = state.liveWorkflowGovernanceGeneration;
+    const governanceRevision = state.liveWorkflowGovernanceRevision;
+    const canReviewGovernance = !state.liveWorkflowGovernancePending;
+    const ownsInventory = function () {
+      return requestId === state.liveWorkflowInventoryRequestId && isLiveSnapshot() && state.liveModeConfigured &&
+        governanceRevision === state.liveWorkflowGovernanceRevision;
+    };
     updateLiveWorkflowControls();
     setWorkflowPageStatus("Loading live workflows…", "");
+    let deadline;
     try {
-      const response = await fetch(LIVE_WORKFLOW_INVENTORY_URL, { cache: "no-store" });
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(LIVE_WORKFLOW_INVENTORY_URL, { cache: "no-store", signal: deadline.signal }));
+      if (!ownsInventory()) return false;
       if (!response.ok) {
         throw new Error("workflow inventory unavailable");
       }
-      const inventory = await response.json();
+      const inventory = await deadline.wait(response.json());
+      if (!ownsInventory()) return false;
       if (!validateWorkflowInventory(inventory)) {
         throw new Error("workflow inventory unavailable");
       }
       state.liveWorkflowInventory = inventory;
-      state.liveWorkflowPromotionError = false;
-      state.liveWorkflowPromotionConflict = false;
-      state.liveWorkflowDeprecationError = false;
-      state.liveWorkflowDeprecationConflict = false;
+      const reviewed = canReviewGovernance && !state.liveWorkflowGovernancePending;
+      if (reviewed) {
+        state.liveWorkflowGovernanceNeedsReview = false;
+        state.liveWorkflowGovernanceOutcome = "";
+        state.liveWorkflowPromotionError = false;
+        state.liveWorkflowPromotionConflict = false;
+        state.liveWorkflowDeprecationError = false;
+        state.liveWorkflowDeprecationConflict = false;
+        const selected = selectedLiveWorkflow();
+        const current = selected && inventory.versions.find(function (item) {
+          return item.workflow_id === selected.workflow_id && item.version === selected.version;
+        });
+        if (current) state.selected = { kind: "live workflow", value: current };
+      }
       renderTables();
+      if (selectedLiveWorkflow()) renderDetail();
       setWorkflowPageStatus(
         "Loaded " + inventory.window.returned + " of " + inventory.window.total +
           " workflow versions" + (inventory.window.truncated ? " (truncated)." : "."),
         "is-valid",
       );
-      setStatus("Loaded", "is-valid");
+      if (releaseGeneration === state.liveWorkflowReleaseGeneration &&
+        governanceGeneration === state.liveWorkflowGovernanceGeneration && !workflowGovernanceBusy()) setStatus("Loaded", "is-valid");
+      return reviewed;
     } catch (error) {
+      if (!ownsInventory()) return false;
       setWorkflowPageStatus(
-        "Live workflows unavailable; current rows are unchanged.",
+        deadline && deadline.timedOut ? "Live workflows timed out; current rows are unchanged." : "Live workflows unavailable; current rows are unchanged.",
         "is-invalid",
       );
+      return false;
     } finally {
-      state.liveWorkflowInventoryLoading = false;
+      if (deadline) deadline.close();
+      if (requestId === state.liveWorkflowInventoryRequestId) state.liveWorkflowInventoryLoading = false;
       updateLiveWorkflowControls();
+      updateWorkflowPromotionControls();
+      updateWorkflowDeprecationControls();
     }
   }
 
@@ -764,26 +1032,31 @@
       return;
     }
     const key = workflow.workflow_id + "@" + workflow.version;
+    const generation = state.liveWorkflowTriggerViewGeneration;
     state.liveWorkflowPreflightLoading = true;
     state.liveWorkflowPreflightError = false;
     updateWorkflowPreflightControls();
     setWorkflowPreflightStatus("Checking the empty trigger shape…", "");
+    let deadline;
     try {
       const url =
         LIVE_WORKFLOW_PREFLIGHT_PREFIX +
         encodeURIComponent(workflow.workflow_id) +
         "/" +
         encodeURIComponent(workflow.version);
-      const response = await fetch(url, {
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(url, {
         method: "POST",
+        signal: deadline.signal,
         cache: "no-store",
         headers: { "Content-Type": "application/json" },
         body: "{}",
-      });
+      }));
       if (!response.ok) {
         throw new Error("workflow preflight unavailable");
       }
-      const report = await response.json();
+      const report = await deadline.wait(response.json());
+      if (!ownsWorkflowTriggerRead(workflow, generation)) return;
       if (!validateWorkflowPreflight(report, workflow)) {
         throw new Error("workflow preflight unavailable");
       }
@@ -798,6 +1071,7 @@
       );
       setStatus(report.ready ? "Preflight Ready" : "Preflight Blocked", report.ready ? "is-valid" : "is-invalid");
     } catch (error) {
+      if (!ownsWorkflowTriggerRead(workflow, generation)) return;
       state.liveWorkflowPreflight = null;
       state.liveWorkflowPreflightKey = key;
       state.liveWorkflowPreflightError = true;
@@ -807,16 +1081,99 @@
         "is-invalid",
       );
     } finally {
+      if (deadline) deadline.close();
       state.liveWorkflowPreflightLoading = false;
       updateWorkflowPreflightControls();
     }
   }
 
+  function workflowTriggerIdentity(workflow) {
+    return JSON.stringify([workflow.workflow_id, workflow.version]);
+  }
+
+  function pendingWorkflowTrigger(workflow) {
+    return workflow ? state.liveWorkflowUnconfirmedTriggers.get(workflowTriggerIdentity(workflow)) : null;
+  }
+
+  function workflowTriggerBusy() {
+    return state.liveWorkflowEmptyTriggerLoading || state.liveWorkflowInputTriggerLoading;
+  }
+
+  function restorePendingWorkflowTrigger(workflow) {
+    const attempt = pendingWorkflowTrigger(workflow);
+    if (!attempt) return;
+    if (attempt.kind === "input") {
+      if (state.liveWorkflowInputCandidate !== attempt.candidate) {
+        state.liveWorkflowInputCandidate = attempt.candidate;
+        attempt.candidate.preflight = null;
+      }
+      state.liveWorkflowInputTriggerAttempt = attempt;
+      state.liveWorkflowInputTriggerError = Boolean(attempt.failed);
+    } else {
+      state.liveWorkflowEmptyTriggerAttempt = attempt;
+      state.liveWorkflowEmptyTriggerError = Boolean(attempt.failed);
+    }
+  }
+
+  function reserveWorkflowTrigger(target, attempt, kind) {
+    const identity = workflowTriggerIdentity(target.workflow);
+    const previous = state.liveWorkflowUnconfirmedTriggers.get(identity);
+    if ((previous && previous !== attempt) || (!previous &&
+      state.liveWorkflowUnconfirmedTriggers.size >= MAX_UNCONFIRMED_WORKFLOW_TRIGGERS)) {
+      setStatus("Unconfirmed trigger limit reached; reconcile existing requests before starting more", "is-invalid");
+      return false;
+    }
+    attempt.identity = identity;
+    attempt.kind = kind;
+    attempt.sent = true;
+    attempt.failed = false;
+    state.liveWorkflowUnconfirmedTriggers.set(identity, attempt);
+    return true;
+  }
+
+  function confirmWorkflowTriggerReceipt(attempt, receipt) {
+    attempt.receipt = receipt;
+    if (state.liveWorkflowUnconfirmedTriggers.get(attempt.identity) === attempt) {
+      state.liveWorkflowUnconfirmedTriggers.delete(attempt.identity);
+    }
+  }
+
+  function ownsWorkflowTriggerView(workflow, attempt) {
+    const selected = selectedLiveWorkflow();
+    return state.liveModeConfigured && selected && workflowTriggerIdentity(selected) === workflowTriggerIdentity(workflow) &&
+      (attempt.kind === "input"
+        ? state.liveWorkflowInputTriggerAttempt === attempt && state.liveWorkflowInputCandidate === attempt.candidate
+        : state.liveWorkflowEmptyTriggerAttempt === attempt);
+  }
+
+  function ownsWorkflowTriggerRead(workflow, generation) {
+    const selected = selectedLiveWorkflow();
+    return state.liveModeConfigured && selected && generation === state.liveWorkflowTriggerViewGeneration &&
+      workflowTriggerIdentity(selected) === workflowTriggerIdentity(workflow);
+  }
+
+  function invalidateWorkflowTriggerView() {
+    state.liveWorkflowTriggerViewGeneration++;
+    state.liveWorkflowPreflight = null;
+    state.liveWorkflowPreflightKey = "";
+    state.liveWorkflowPreflightError = false;
+    state.liveWorkflowEmptyTriggerAttempt = null;
+    state.liveWorkflowEmptyTriggerError = false;
+    state.liveWorkflowInputCandidate = null;
+    state.liveWorkflowInputTriggerAttempt = null;
+    state.liveWorkflowInputTriggerError = false;
+    state.liveWorkflowTriggeredRun = null;
+    // Pending mutations and their in-memory recovery journal outlive views.
+    // Each request releases its own busy flag on completion or deadline.
+  }
+
   function liveEmptyTriggerTarget() {
     const workflow = selectedLiveWorkflow();
+    restorePendingWorkflowTrigger(workflow);
+    const pending = pendingWorkflowTrigger(workflow);
     const key = workflow ? workflow.workflow_id + "@" + workflow.version : "";
     if (
-      !workflow || workflow.status !== "published" ||
+      !workflow || workflow.status !== "published" || (pending && pending.kind !== "empty") ||
       !state.liveWorkflowPreflight || state.liveWorkflowPreflightKey !== key ||
       state.liveWorkflowPreflight.ready !== true
     ) {
@@ -826,9 +1183,9 @@
   }
 
   function liveEmptyTriggerAttempt(target) {
-    const attempt = state.liveWorkflowEmptyTriggerAttempt;
+    const attempt = pendingWorkflowTrigger(target.workflow) || state.liveWorkflowEmptyTriggerAttempt;
     if (
-      attempt && attempt.key === target.key &&
+      attempt && attempt.key === target.key && attempt.identity === workflowTriggerIdentity(target.workflow) &&
       typeof attempt.idempotencyKey === "string" &&
       /^live-ui-[A-Za-z0-9_-]{24,64}$/.test(attempt.idempotencyKey)
     ) {
@@ -842,14 +1199,14 @@
     const idempotencyKey = "live-ui-" + Array.from(bytes).map(function (value) {
       return value.toString(16).padStart(2, "0");
     }).join("");
-    const next = { key: target.key, idempotencyKey: idempotencyKey, receipt: null };
+    const next = { key: target.key, identity: workflowTriggerIdentity(target.workflow), idempotencyKey: idempotencyKey, receipt: null };
     state.liveWorkflowEmptyTriggerAttempt = next;
     return next;
   }
 
   async function triggerLiveWorkflowEmpty() {
     const target = liveEmptyTriggerTarget();
-    if (!target || state.liveWorkflowEmptyTriggerLoading) {
+    if (!target || workflowTriggerBusy()) {
       return;
     }
     const attempt = liveEmptyTriggerAttempt(target);
@@ -858,20 +1215,25 @@
       setWorkflowEmptyTriggerStatus("Secure idempotency key generation is unavailable; no run was started.", "is-invalid");
       return;
     }
-    const retry = Boolean(attempt.receipt === null && state.liveWorkflowEmptyTriggerError);
-    if (typeof window.confirm === "function" && !window.confirm(
+    const retry = Boolean(attempt.receipt === null && attempt.sent);
+    if (!confirmOperatorAction(
       (retry ? "Retry " : "Start ") + target.workflow.workflow_id + "@" + target.workflow.version +
       " with an empty trigger? This may execute its configured workflow and side effects."
     )) {
       return;
     }
+    if (!reserveWorkflowTrigger(target, attempt, "empty")) return;
     state.liveWorkflowEmptyTriggerLoading = true;
     state.liveWorkflowEmptyTriggerError = false;
     updateWorkflowEmptyTriggerControls();
+    updateWorkflowInputTriggerControls();
     setWorkflowEmptyTriggerStatus(retry ? "Retrying the same idempotent empty trigger…" : "Starting the confirmed empty trigger…", "");
+    let deadline;
     try {
-      const response = await fetch(LIVE_WORKFLOW_EMPTY_TRIGGER_URL, {
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(LIVE_WORKFLOW_EMPTY_TRIGGER_URL, {
         method: "POST",
+        signal: deadline.signal,
         cache: "no-store",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -879,15 +1241,16 @@
           version: target.workflow.version,
           idempotency_key: attempt.idempotencyKey,
         }),
-      });
+      }));
       if (!response.ok) {
         throw new Error("workflow empty trigger unavailable");
       }
-      const receipt = await response.json();
+      const receipt = await deadline.wait(response.json());
       if (!validateWorkflowEmptyTrigger(receipt, target.workflow, attempt.idempotencyKey)) {
         throw new Error("workflow empty trigger unavailable");
       }
-      attempt.receipt = receipt;
+      confirmWorkflowTriggerReceipt(attempt, receipt);
+      if (!ownsWorkflowTriggerView(target.workflow, attempt)) return;
       state.liveWorkflowTriggeredRun = { key: target.key, receipt: receipt };
       setWorkflowEmptyTriggerStatus(
         "Empty trigger accepted as " + receipt.run_id + " (" + receipt.run_status + ").",
@@ -896,14 +1259,18 @@
       setStatus("Empty Trigger Started", "is-valid");
       renderDetail();
     } catch (error) {
+      attempt.failed = true;
+      if (!ownsWorkflowTriggerView(target.workflow, attempt)) return;
       state.liveWorkflowEmptyTriggerError = true;
       setWorkflowEmptyTriggerStatus(
         "Start outcome is unavailable; retry uses the same idempotency key and never changes input.",
         "is-invalid",
       );
     } finally {
+      if (deadline) deadline.close();
       state.liveWorkflowEmptyTriggerLoading = false;
       updateWorkflowEmptyTriggerControls();
+      updateWorkflowInputTriggerControls();
     }
   }
 
@@ -921,55 +1288,92 @@
 
   function liveInputTriggerTarget() {
     const workflow = selectedLiveWorkflow();
+    restorePendingWorkflowTrigger(workflow);
+    const pending = pendingWorkflowTrigger(workflow);
     const candidate = state.liveWorkflowInputCandidate;
     const key = workflow ? workflow.workflow_id + "@" + workflow.version : "";
-    if (!workflow || workflow.status !== "published" || !candidate || candidate.key !== key ||
+    if (!workflow || workflow.status !== "published" || (pending && pending.kind !== "input") || !candidate || candidate.key !== key ||
       !candidate.preflight || candidate.preflight.ready !== true) {
       return null;
     }
     return { workflow: workflow, candidate: candidate, key: key };
   }
 
+  function stagedInputRequestBody(workflow, inputJson, idempotencyKey) {
+    const metadata = { workflow_id: workflow.workflow_id, version: workflow.version };
+    if (idempotencyKey !== undefined) metadata.idempotency_key = idempotencyKey;
+    // The parsed input is used only to check its envelope and keys. Embed the
+    // validated original text so browser number rounding cannot change it.
+    return JSON.stringify(metadata).slice(0, -1) + ',"input":' + inputJson + "}";
+  }
+
+  class StagedJsonEncodingError extends Error {}
+
+  async function readStagedJsonText(file, minBytes, maxBytes, deadline) {
+    const size = file.size;
+    if (!Number.isSafeInteger(size) || size < minBytes || size > maxBytes) {
+      throw new Error("staged file is outside the size limit");
+    }
+    if (typeof TextDecoder !== "function" || typeof file.arrayBuffer !== "function") {
+      throw new StagedJsonEncodingError("Use a browser with UTF-8 file support.");
+    }
+    const bytes = await deadline.wait(file.arrayBuffer());
+    if (bytes.byteLength !== size) throw new Error("staged file read was incomplete");
+    // Blob.text() would turn invalid bytes into real U+FFFD characters before
+    // either preflight or the operator could review the original document.
+    try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+    catch (_error) { throw new StagedJsonEncodingError("Save the file as UTF-8 and choose it again."); }
+  }
+
   async function stageWorkflowInputFile(event) {
     const workflow = selectedLiveWorkflow();
-    if (!workflow || workflow.status !== "published" || state.liveWorkflowInputPreflightLoading || state.liveWorkflowInputTriggerLoading) {
+    if (!workflow || workflow.status !== "published" || state.liveWorkflowInputStaging ||
+      state.liveWorkflowInputPreflightLoading || workflowTriggerBusy()) {
+      return;
+    }
+    if (pendingWorkflowTrigger(workflow)) {
+      restorePendingWorkflowTrigger(workflow);
+      setWorkflowInputTriggerStatus("A trigger outcome is unconfirmed; keep its original input and retry the original request.", "is-invalid");
       return;
     }
     const file = event.target.files && event.target.files[0];
     if (!file) return;
+    const generation = ++state.liveWorkflowTriggerViewGeneration;
+    state.liveWorkflowInputStaging = true;
     state.liveWorkflowInputCandidate = null;
     state.liveWorkflowInputTriggerAttempt = null;
     state.liveWorkflowInputTriggerError = false;
     updateWorkflowInputTriggerControls();
     setWorkflowInputTriggerStatus("Staging trigger input…", "");
+    let deadline;
     try {
-      if (typeof file.size !== "number" || file.size < 2 || file.size > MAX_WORKFLOW_INPUT_BYTES) {
-        throw new Error("trigger input is too large");
-      }
-      const input = JSON.parse(await file.text());
+      deadline = controlRequestDeadline();
+      const inputJson = await readStagedJsonText(file, 2, MAX_WORKFLOW_INPUT_BYTES, deadline);
+      if (!ownsWorkflowTriggerRead(workflow, generation)) return;
+      const input = JSON.parse(inputJson);
       if (!isObject(input) || Object.keys(input).length > 128) {
         throw new Error("trigger input is malformed");
       }
-      const encoded = JSON.stringify(input);
-      const requestEnvelope = JSON.stringify({
-        workflow_id: workflow.workflow_id,
-        version: workflow.version,
-        idempotency_key: "live-ui-" + "0".repeat(36),
-        input: input,
-      });
-      if (!encoded || !requestEnvelope || new TextEncoder().encode(requestEnvelope).length > MAX_WORKFLOW_INPUT_BYTES) {
+      const requestEnvelope = stagedInputRequestBody(workflow, inputJson, "live-ui-" + "0".repeat(36));
+      if (new TextEncoder().encode(requestEnvelope).length > MAX_WORKFLOW_INPUT_BYTES) {
         throw new Error("trigger input is too large");
       }
       state.liveWorkflowInputCandidate = {
         key: workflow.workflow_id + "@" + workflow.version,
-        input: input,
+        inputJson: inputJson,
         inputKeys: Object.keys(input).sort(),
         preflight: null,
       };
       setWorkflowInputTriggerStatus("Input staged in browser memory; check it before starting.", "is-valid");
     } catch (error) {
-      setWorkflowInputTriggerStatus("Input was rejected locally; use one JSON object within the limit.", "is-invalid");
+      if (!ownsWorkflowTriggerRead(workflow, generation)) return;
+      setWorkflowInputTriggerStatus(deadline && deadline.timedOut
+        ? "Input staging timed out; choose the file again. No run was started."
+        : error instanceof StagedJsonEncodingError ? "Input not staged. " + error.message
+        : "Input was rejected locally; use one JSON object within the limit.", "is-invalid");
     } finally {
+      if (deadline) deadline.close();
+      state.liveWorkflowInputStaging = false;
       event.target.value = "";
       updateWorkflowInputTriggerControls();
     }
@@ -977,22 +1381,28 @@
 
   async function preflightStagedWorkflowInput() {
     const workflow = selectedLiveWorkflow();
+    restorePendingWorkflowTrigger(workflow);
     const candidate = state.liveWorkflowInputCandidate;
     if (!workflow || !candidate || candidate.key !== workflow.workflow_id + "@" + workflow.version ||
-      state.liveWorkflowInputPreflightLoading || state.liveWorkflowInputTriggerLoading) {
+      state.liveWorkflowInputStaging || state.liveWorkflowInputPreflightLoading || workflowTriggerBusy()) {
       return;
     }
     candidate.preflight = null;
+    const generation = state.liveWorkflowTriggerViewGeneration;
     state.liveWorkflowInputPreflightLoading = true;
     updateWorkflowInputTriggerControls();
     setWorkflowInputTriggerStatus("Checking staged input without executing…", "");
+    let deadline;
     try {
-      const response = await fetch(LIVE_WORKFLOW_INPUT_PREFLIGHT_URL, {
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(LIVE_WORKFLOW_INPUT_PREFLIGHT_URL, {
+        signal: deadline.signal,
         method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ workflow_id: workflow.workflow_id, version: workflow.version, input: candidate.input }),
-      });
+        body: stagedInputRequestBody(workflow, candidate.inputJson),
+      }));
       if (!response.ok) throw new Error("workflow input preflight unavailable");
-      const report = await response.json();
+      const report = await deadline.wait(response.json());
+      if (!ownsWorkflowTriggerRead(workflow, generation) || state.liveWorkflowInputCandidate !== candidate) return;
       if (!validateWorkflowPreflight(report, workflow, true)) {
         throw new Error("workflow input preflight unavailable");
       }
@@ -1005,16 +1415,21 @@
       );
       renderDetail();
     } catch (error) {
-      setWorkflowInputTriggerStatus("Input preflight unavailable; no run was started.", "is-invalid");
+      if (!ownsWorkflowTriggerRead(workflow, generation) || state.liveWorkflowInputCandidate !== candidate) return;
+      setWorkflowInputTriggerStatus(pendingWorkflowTrigger(workflow)
+        ? "Input preflight unavailable; the previous trigger outcome is still unconfirmed. This check started no run."
+        : "Input preflight unavailable; no run was started.", "is-invalid");
     } finally {
+      if (deadline) deadline.close();
       state.liveWorkflowInputPreflightLoading = false;
       updateWorkflowInputTriggerControls();
     }
   }
 
   function liveInputTriggerAttempt(target) {
-    const attempt = state.liveWorkflowInputTriggerAttempt;
-    if (attempt && attempt.key === target.key && attempt.candidate === target.candidate &&
+    const attempt = pendingWorkflowTrigger(target.workflow) || state.liveWorkflowInputTriggerAttempt;
+    if (attempt && attempt.identity === workflowTriggerIdentity(target.workflow) &&
+      attempt.key === target.key && attempt.candidate === target.candidate &&
       typeof attempt.idempotencyKey === "string" && /^live-ui-[A-Za-z0-9_-]{24,64}$/.test(attempt.idempotencyKey)) {
       return attempt;
     }
@@ -1024,52 +1439,59 @@
     const idempotencyKey = "live-ui-" + Array.from(bytes).map(function (value) {
       return value.toString(16).padStart(2, "0");
     }).join("");
-    const next = { key: target.key, candidate: target.candidate, idempotencyKey: idempotencyKey, receipt: null };
+    const next = { key: target.key, identity: workflowTriggerIdentity(target.workflow), candidate: target.candidate, idempotencyKey: idempotencyKey, receipt: null };
     state.liveWorkflowInputTriggerAttempt = next;
     return next;
   }
 
   async function triggerStagedWorkflowInput() {
     const target = liveInputTriggerTarget();
-    if (!target || state.liveWorkflowInputTriggerLoading) return;
+    if (!target || workflowTriggerBusy() || state.liveWorkflowInputStaging || state.liveWorkflowInputPreflightLoading) return;
     const attempt = liveInputTriggerAttempt(target);
     if (!attempt) {
       setWorkflowInputTriggerStatus("Secure idempotency key generation is unavailable; no run was started.", "is-invalid");
       return;
     }
-    const retry = Boolean(attempt.receipt === null && state.liveWorkflowInputTriggerError);
-    if (typeof window.confirm === "function" && !window.confirm(
+    const retry = Boolean(attempt.receipt === null && attempt.sent);
+    if (!confirmOperatorAction(
       (retry ? "Retry " : "Start ") + target.workflow.workflow_id + "@" + target.workflow.version +
       " with the staged input? Input becomes durable run context and this may execute configured side effects."
     )) return;
+    if (!reserveWorkflowTrigger(target, attempt, "input")) return;
     state.liveWorkflowInputTriggerLoading = true;
     state.liveWorkflowInputTriggerError = false;
     updateWorkflowInputTriggerControls();
+    updateWorkflowEmptyTriggerControls();
     setWorkflowInputTriggerStatus(retry ? "Retrying the same idempotent staged input…" : "Starting the confirmed staged input…", "");
+    let deadline;
     try {
-      const response = await fetch(LIVE_WORKFLOW_INPUT_TRIGGER_URL, {
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(LIVE_WORKFLOW_INPUT_TRIGGER_URL, {
+        signal: deadline.signal,
         method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          workflow_id: target.workflow.workflow_id, version: target.workflow.version,
-          idempotency_key: attempt.idempotencyKey, input: target.candidate.input,
-        }),
-      });
+        body: stagedInputRequestBody(target.workflow, target.candidate.inputJson, attempt.idempotencyKey),
+      }));
       if (!response.ok) throw new Error("workflow input trigger unavailable");
-      const receipt = await response.json();
+      const receipt = await deadline.wait(response.json());
       if (!validateWorkflowInputTrigger(receipt, target.workflow, attempt.idempotencyKey, target.candidate.inputKeys)) {
         throw new Error("workflow input trigger unavailable");
       }
-      attempt.receipt = receipt;
+      confirmWorkflowTriggerReceipt(attempt, receipt);
+      if (!ownsWorkflowTriggerView(target.workflow, attempt)) return;
       state.liveWorkflowTriggeredRun = { key: target.key, receipt: receipt };
       setWorkflowInputTriggerStatus("Staged input accepted as " + receipt.run_id + " (" + receipt.run_status + ").", "is-valid");
       setStatus("Staged Input Started", "is-valid");
       renderDetail();
     } catch (error) {
+      attempt.failed = true;
+      if (!ownsWorkflowTriggerView(target.workflow, attempt)) return;
       state.liveWorkflowInputTriggerError = true;
       setWorkflowInputTriggerStatus("Start outcome is unavailable; retry uses the same key and unchanged staged input.", "is-invalid");
     } finally {
+      if (deadline) deadline.close();
       state.liveWorkflowInputTriggerLoading = false;
       updateWorkflowInputTriggerControls();
+      updateWorkflowEmptyTriggerControls();
     }
   }
 
@@ -1112,64 +1534,84 @@
     state.liveRunDetailId = "";
     state.liveRunDetailLoading = false;
     state.liveRunDetailError = false;
-    state.runCancelLoading = false;
     renderTables();
     renderDetail();
     loadLiveRunDetail(receipt.run_id);
   }
 
   async function stageWorkflowReleaseFile(event) {
-    if (!state.liveModeConfigured || !isLiveSnapshot() || state.liveWorkflowReleaseLoading) {
+    if (!state.liveModeConfigured || !isLiveSnapshot() || workflowReleaseBusy()) {
       return;
     }
     const file = event.target.files && event.target.files[0];
     if (!file) {
       return;
     }
+    const generation = ++state.liveWorkflowReleaseGeneration;
     state.liveWorkflowReleaseCandidate = null;
     state.liveWorkflowReleaseLoading = true;
     state.liveWorkflowReleaseError = false;
     updateWorkflowReleaseControls();
     setStatus("Staging", "");
+    let deadline;
     try {
-      if (typeof file.size !== "number" || file.size < 1 || file.size > MAX_WORKFLOW_RELEASE_BYTES) {
-        throw new Error("workflow publication body is too large");
-      }
-      const workflow = JSON.parse(await file.text());
-      const candidate = buildWorkflowReleaseCandidate(workflow);
+      deadline = controlRequestDeadline();
+      const workflowJson = await readStagedJsonText(file, 1, MAX_WORKFLOW_RELEASE_BYTES, deadline);
+      if (!ownsWorkflowRelease(generation)) return;
+      const workflow = JSON.parse(workflowJson);
+      const candidate = buildWorkflowReleaseCandidate(workflow, workflowJson);
       if (!candidate) {
         throw new Error("workflow publication body is malformed");
       }
       state.liveWorkflowReleaseCandidate = candidate;
       setStatus("Workflow staged; check it before publishing", "is-valid");
     } catch (error) {
+      if (!ownsWorkflowRelease(generation)) return;
       state.liveWorkflowReleaseError = true;
-      setStatus("Workflow rejected", "is-invalid");
+      setStatus(deadline && deadline.timedOut ? "Workflow staging timed out; choose the file again"
+        : error instanceof StagedJsonEncodingError ? "Workflow not staged. " + error.message
+        : "Workflow rejected", "is-invalid");
     } finally {
+      if (deadline) deadline.close();
       event.target.value = "";
       state.liveWorkflowReleaseLoading = false;
       updateWorkflowReleaseControls();
     }
   }
 
-  function buildWorkflowReleaseCandidate(workflow) {
+  function workflowReleaseBusy() {
+    return state.liveWorkflowReleaseLoading || state.liveWorkflowReleasePreflightLoading
+      || state.liveWorkflowReleaseTargetReviewLoading;
+  }
+
+  function ownsWorkflowRelease(generation, candidate) {
+    return generation === state.liveWorkflowReleaseGeneration && state.liveModeConfigured && isLiveSnapshot()
+      && (candidate === undefined || state.liveWorkflowReleaseCandidate === candidate);
+  }
+
+  function invalidateWorkflowRelease() {
+    state.liveWorkflowReleaseGeneration++;
+    state.liveWorkflowInventoryRequestId++;
+    state.liveWorkflowReleaseCandidate = null;
+    state.liveWorkflowReleaseError = false;
+    // View changes discard the candidate, not an in-flight request. Its own
+    // finally block releases the busy flag after completion or timeout.
+  }
+
+  function buildWorkflowReleaseCandidate(workflow, workflowJson) {
     if (!isObject(workflow) || !isObject(workflow.workflow) ||
       workflow.schema_version !== "0.1.0" ||
       !isSafeWorkflowRef(workflow.workflow.id) ||
       !isSafeWorkflowRef(workflow.workflow.version)) {
       return null;
     }
-    let body;
-    try {
-      body = JSON.stringify({ workflow: workflow });
-    } catch (error) {
-      return null;
-    }
-    if (!body || new TextEncoder().encode(body).length > MAX_WORKFLOW_RELEASE_BYTES) {
+    if (typeof workflowJson !== "string") return null;
+    const body = '{"workflow":' + workflowJson + "}";
+    if (new TextEncoder().encode(body).length > MAX_WORKFLOW_RELEASE_BYTES) {
       return null;
     }
     return {
-      workflow: workflow,
+      body: body,
       workflowId: workflow.workflow.id,
       version: workflow.workflow.version,
       preflight: null,
@@ -1180,26 +1622,32 @@
   async function preflightStagedWorkflow() {
     const candidate = state.liveWorkflowReleaseCandidate;
     if (!candidate || !state.liveModeConfigured || !isLiveSnapshot() ||
-      state.liveWorkflowReleaseLoading || state.liveWorkflowReleasePreflightLoading) {
+      workflowReleaseBusy()) {
       return;
     }
     candidate.preflight = null;
     candidate.targetReview = null;
     state.liveWorkflowReleasePreflightLoading = true;
     state.liveWorkflowReleaseError = false;
+    const generation = state.liveWorkflowReleaseGeneration;
     updateWorkflowReleaseControls();
     setStatus("Checking staged workflow", "");
+    let deadline;
     try {
-      const response = await fetch(LIVE_WORKFLOW_RELEASE_PREFLIGHT_URL, {
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(LIVE_WORKFLOW_RELEASE_PREFLIGHT_URL, {
         method: "POST",
         cache: "no-store",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ workflow: candidate.workflow }),
-      });
+        body: candidate.body,
+        signal: deadline.signal,
+      }));
+      if (!ownsWorkflowRelease(generation, candidate)) return;
       if (!response.ok) {
         throw new Error("workflow release preflight unavailable");
       }
-      const result = await response.json();
+      const result = await deadline.wait(response.json());
+      if (!ownsWorkflowRelease(generation, candidate)) return;
       if (!validateWorkflowReleasePreflight(result, candidate)) {
         throw new Error("workflow release preflight unavailable");
       }
@@ -1211,74 +1659,95 @@
         "is-valid",
       );
     } catch (error) {
+      if (!ownsWorkflowRelease(generation, candidate)) return;
       state.liveWorkflowReleaseError = true;
-      setStatus("Staged workflow validation unavailable", "is-invalid");
+      setStatus(deadline && deadline.timedOut ? "Staged workflow validation timed out; no publication attempted" : "Staged workflow validation unavailable", "is-invalid");
     } finally {
+      if (deadline) deadline.close();
       state.liveWorkflowReleasePreflightLoading = false;
       updateWorkflowReleaseControls();
     }
   }
 
+  function publishableTargetReview(review) {
+    return review && review.publication_ready === true && isChecksum(review.candidate_checksum);
+  }
+
   async function publishStagedWorkflow() {
     const candidate = state.liveWorkflowReleaseCandidate;
-    if (!candidate || !candidate.preflight || !candidate.targetReview ||
-      !candidate.targetReview.publication_ready || !state.liveModeConfigured ||
-      !isLiveSnapshot() || state.liveWorkflowReleaseLoading ||
-      state.liveWorkflowReleasePreflightLoading || state.liveWorkflowReleaseTargetReviewLoading) {
+    if (!candidate || !candidate.preflight || !publishableTargetReview(candidate.targetReview) || !state.liveModeConfigured ||
+      !isLiveSnapshot() || workflowReleaseBusy()) {
       return;
     }
-    if (typeof window.confirm === "function" && !window.confirm(
+    if (!confirmOperatorAction(
       "Publish " + candidate.workflowId + "@" + candidate.version +
       "? This creates an immutable version but does not promote an alias or execute it."
     )) {
       return;
     }
+    const reviewedChecksum = candidate.targetReview.candidate_checksum;
+    candidate.targetReview = null;
     state.liveWorkflowReleaseLoading = true;
     state.liveWorkflowReleaseError = false;
+    const generation = state.liveWorkflowReleaseGeneration;
     updateWorkflowReleaseControls();
     setStatus("Publishing", "");
+    let deadline, confirmed = false, conflict = false;
     try {
-      const response = await fetch(LIVE_WORKFLOW_RELEASE_URL, {
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(LIVE_WORKFLOW_RELEASE_URL, {
         method: "POST",
         cache: "no-store",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ workflow: candidate.workflow }),
-      });
+        body: candidate.body,
+        signal: deadline.signal,
+      }));
+      if (!ownsWorkflowRelease(generation, candidate)) return;
       if (!response.ok) {
         if (response.status === 409) {
+          conflict = true;
           candidate.targetReview = null;
           throw new Error("workflow publication target changed");
         }
         throw new Error("workflow publication unavailable");
       }
-      const result = await response.json();
-      if (!validateWorkflowRelease(result, candidate)) {
+      const result = await deadline.wait(response.json());
+      if (!ownsWorkflowRelease(generation, candidate)) return;
+      if (!validateWorkflowRelease(result, candidate, reviewedChecksum)) {
         throw new Error("workflow publication unavailable");
       }
+      confirmed = true;
       state.liveWorkflowReleaseCandidate = null;
       setStatus("Published", "is-valid");
-      await loadLiveWorkflows();
+      await deadline.wait(loadLiveWorkflows());
     } catch (error) {
+      if (!ownsWorkflowRelease(generation, confirmed ? undefined : candidate)) return;
+      if (confirmed) {
+        setStatus("Published; reload live workflows", "is-invalid");
+        return;
+      }
       state.liveWorkflowReleaseError = true;
-      if (error && error.message === "workflow publication target changed") {
+      candidate.targetReview = null;
+      if (conflict) {
         setStatus("Publish target changed; review it again before another publication", "is-invalid");
       } else {
-        setStatus("Publication unavailable", "is-invalid");
+        setStatus("Publication outcome unknown; review the target before retrying", "is-invalid");
       }
     } finally {
+      if (deadline) deadline.close();
       state.liveWorkflowReleaseLoading = false;
       updateWorkflowReleaseControls();
     }
   }
 
-  function validateWorkflowRelease(result, candidate) {
+  function validateWorkflowRelease(result, candidate, reviewedChecksum) {
     return isObject(result) &&
       result.schema_version === WORKFLOW_RELEASE_SCHEMA &&
       hasExactKeys(result, ["schema_version", "workflow_id", "version", "status", "checksum"]) &&
       result.workflow_id === candidate.workflowId &&
       result.version === candidate.version &&
       result.status === "published" &&
-      isChecksum(result.checksum);
+      result.checksum === reviewedChecksum;
   }
 
   function validateWorkflowReleasePreflight(result, candidate) {
@@ -1316,26 +1785,31 @@
   async function reviewStagedWorkflowTarget() {
     const candidate = state.liveWorkflowReleaseCandidate;
     if (!candidate || !candidate.preflight || !state.liveModeConfigured ||
-      !isLiveSnapshot() || state.liveWorkflowReleaseLoading ||
-      state.liveWorkflowReleasePreflightLoading || state.liveWorkflowReleaseTargetReviewLoading) {
+      !isLiveSnapshot() || workflowReleaseBusy()) {
       return;
     }
     candidate.targetReview = null;
     state.liveWorkflowReleaseTargetReviewLoading = true;
     state.liveWorkflowReleaseError = false;
+    const generation = state.liveWorkflowReleaseGeneration;
     updateWorkflowReleaseControls();
     setStatus("Reviewing publication target", "");
+    let deadline;
     try {
-      const response = await fetch(LIVE_WORKFLOW_RELEASE_TARGET_REVIEW_URL, {
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(LIVE_WORKFLOW_RELEASE_TARGET_REVIEW_URL, {
         method: "POST",
         cache: "no-store",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ workflow: candidate.workflow }),
-      });
+        body: candidate.body,
+        signal: deadline.signal,
+      }));
+      if (!ownsWorkflowRelease(generation, candidate)) return;
       if (!response.ok) {
         throw new Error("workflow release target review unavailable");
       }
-      const result = await response.json();
+      const result = await deadline.wait(response.json());
+      if (!ownsWorkflowRelease(generation, candidate)) return;
       if (!validateWorkflowReleaseTargetReview(result, candidate)) {
         throw new Error("workflow release target review unavailable");
       }
@@ -1351,9 +1825,11 @@
         setStatus("Publish target conflicts with a different immutable version", "is-invalid");
       }
     } catch (error) {
+      if (!ownsWorkflowRelease(generation, candidate)) return;
       state.liveWorkflowReleaseError = true;
-      setStatus("Publish target review unavailable", "is-invalid");
+      setStatus(deadline && deadline.timedOut ? "Publication target review timed out; no publication attempted" : "Publish target review unavailable", "is-invalid");
     } finally {
+      if (deadline) deadline.close();
       state.liveWorkflowReleaseTargetReviewLoading = false;
       updateWorkflowReleaseControls();
     }
@@ -1409,134 +1885,143 @@
   async function promoteLiveWorkflow() {
     const workflow = selectedLiveWorkflow();
     const promotion = liveWorkflowPromotionTarget(workflow);
-    if (!promotion || state.liveWorkflowPromotionLoading) {
+    if (!state.liveModeConfigured || !promotion || workflowGovernanceBusy() || state.liveWorkflowGovernanceNeedsReview) {
       return;
     }
-    if (typeof window.confirm === "function" && !window.confirm(
+    if (!confirmOperatorAction(
       "Promote " + workflow.workflow_id + "@" + workflow.version +
       " to the production alias? This changes the next alias-based trigger target."
     )) {
       return;
     }
-    state.liveWorkflowPromotionLoading = true;
-    state.liveWorkflowPromotionError = false;
-    state.liveWorkflowPromotionConflict = false;
-    updateWorkflowPromotionControls();
-    setWorkflowPromotionStatus("Recording the compare-and-swap promotion…", "");
-    try {
-      const response = await fetch(LIVE_WORKFLOW_PROMOTION_URL, {
-        method: "POST",
-        cache: "no-store",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          workflow_id: workflow.workflow_id,
-          version: workflow.version,
-          alias: "production",
-          expected_current_version: promotion.expectedCurrentVersion,
-        }),
-      });
-      if (!response.ok) {
-        if (response.status === 409) {
-          state.liveWorkflowPromotionConflict = true;
-          throw new Error("workflow promotion target changed");
-        }
-        throw new Error("workflow promotion unavailable");
-      }
-      const result = await response.json();
-      if (!validateWorkflowPromotion(result, workflow)) {
-        throw new Error("workflow promotion unavailable");
-      }
-      setWorkflowPromotionStatus(
-        "Production alias promoted; reload the inventory to confirm the new target.",
-        "is-valid",
-      );
-      setStatus("Promoted", "is-valid");
-      await loadLiveWorkflows();
-      const refreshed = state.liveWorkflowInventory && state.liveWorkflowInventory.versions.find(function (item) {
-        return item && item.workflow_id === workflow.workflow_id && item.version === workflow.version;
-      });
-      if (refreshed) {
-        state.selected = { kind: "live workflow", value: refreshed };
-        render();
-      }
-    } catch (error) {
-      state.liveWorkflowPromotionError = true;
-      setWorkflowPromotionStatus(
-        error && error.message === "workflow promotion target changed"
-          ? "Promotion target changed; Reload Live Workflows before another promotion."
-          : "Promotion unavailable; the production alias was not assumed to change.",
-        "is-invalid",
-      );
-    } finally {
-      state.liveWorkflowPromotionLoading = false;
-      updateWorkflowPromotionControls();
-    }
+    await changeLiveWorkflowVersion(workflow, "promotion", JSON.stringify({
+      workflow_id: workflow.workflow_id,
+      version: workflow.version,
+      alias: "production",
+      expected_current_version: promotion.expectedCurrentVersion,
+    }));
   }
 
   async function deprecateLiveWorkflow() {
     const workflow = selectedLiveWorkflow();
     const deprecation = liveWorkflowDeprecationTarget(workflow);
-    if (!deprecation || state.liveWorkflowDeprecationLoading) {
+    if (!state.liveModeConfigured || !deprecation || workflowGovernanceBusy() || state.liveWorkflowGovernanceNeedsReview) {
       return;
     }
-    if (typeof window.confirm === "function" && !window.confirm(
+    if (!confirmOperatorAction(
       "Deprecate " + workflow.workflow_id + "@" + workflow.version +
       "? This keeps the immutable artifact but prevents new starts through this version."
     )) {
       return;
     }
-    state.liveWorkflowDeprecationLoading = true;
+    await changeLiveWorkflowVersion(workflow, "deprecation", JSON.stringify({
+      workflow_id: workflow.workflow_id,
+      version: workflow.version,
+      expected_checksum: deprecation.expectedChecksum,
+      expected_aliases: deprecation.expectedAliases,
+    }));
+  }
+
+  function workflowGovernanceBusy() {
+    return state.liveWorkflowPromotionLoading || state.liveWorkflowDeprecationLoading;
+  }
+
+  function invalidateWorkflowGovernanceView() {
+    state.liveWorkflowGovernanceGeneration++;
+    state.liveWorkflowPromotionError = false;
+    state.liveWorkflowPromotionConflict = false;
     state.liveWorkflowDeprecationError = false;
     state.liveWorkflowDeprecationConflict = false;
+    // Only the owning request can release busy state. A view change is not a
+    // fresh inventory review and cannot resolve an uncertain registry write.
+  }
+
+  function ownsWorkflowGovernanceView(workflow, generation) {
+    const selected = selectedLiveWorkflow();
+    return state.liveModeConfigured && selected && generation === state.liveWorkflowGovernanceGeneration &&
+      selected.workflow_id === workflow.workflow_id && selected.version === workflow.version;
+  }
+
+  function workflowGovernanceReviewMessage() {
+    if (state.liveWorkflowGovernanceOutcome === "confirmed") {
+      return "Version change confirmed; Reload Live Workflows before another change.";
+    }
+    if (state.liveWorkflowGovernanceOutcome === "conflict") {
+      return "Version change target changed; Reload Live Workflows before another change.";
+    }
+    return "Version change outcome unconfirmed; Reload Live Workflows and review current state before another change.";
+  }
+
+  async function changeLiveWorkflowVersion(workflow, kind, body) {
+    const promotion = kind === "promotion";
+    const loadingKey = promotion ? "liveWorkflowPromotionLoading" : "liveWorkflowDeprecationLoading";
+    const errorKey = promotion ? "liveWorkflowPromotionError" : "liveWorkflowDeprecationError";
+    const conflictKey = promotion ? "liveWorkflowPromotionConflict" : "liveWorkflowDeprecationConflict";
+    const setActionStatus = promotion ? setWorkflowPromotionStatus : setWorkflowDeprecationStatus;
+    const generation = state.liveWorkflowGovernanceGeneration;
+    state[loadingKey] = true;
+    state[errorKey] = false;
+    state[conflictKey] = false;
+    state.liveWorkflowGovernanceRevision++;
+    state.liveWorkflowGovernancePending = true;
+    state.liveWorkflowGovernanceNeedsReview = true;
+    state.liveWorkflowGovernanceOutcome = "pending";
+    updateWorkflowPromotionControls();
     updateWorkflowDeprecationControls();
-    setWorkflowDeprecationStatus("Recording the checksum-and-alias compare-and-swap…", "");
+    setActionStatus(promotion ? "Recording the compare-and-swap promotion…" : "Recording the checksum-and-alias compare-and-swap…", "");
+    let deadline, confirmed = false, conflict = false, settled = false;
+    const settle = function () {
+      if (settled) return;
+      settled = true;
+      state.liveWorkflowGovernancePending = false;
+      // Inventory reads started before the outcome settled cannot unlock
+      // another change, even if their response arrives afterward.
+      state.liveWorkflowGovernanceRevision++;
+    };
     try {
-      const response = await fetch(LIVE_WORKFLOW_DEPRECATION_URL, {
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(promotion ? LIVE_WORKFLOW_PROMOTION_URL : LIVE_WORKFLOW_DEPRECATION_URL, {
         method: "POST",
         cache: "no-store",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          workflow_id: workflow.workflow_id,
-          version: workflow.version,
-          expected_checksum: deprecation.expectedChecksum,
-          expected_aliases: deprecation.expectedAliases,
-        }),
-      });
+        body: body,
+        signal: deadline.signal,
+      }));
       if (!response.ok) {
-        if (response.status === 409) {
-          state.liveWorkflowDeprecationConflict = true;
-          throw new Error("workflow deprecation target changed");
-        }
-        throw new Error("workflow deprecation unavailable");
+        conflict = response.status === 409;
+        throw new Error("version change unavailable");
       }
-      const result = await response.json();
-      if (!validateWorkflowDeprecation(result, workflow)) {
-        throw new Error("workflow deprecation unavailable");
+      const result = await deadline.wait(response.json());
+      if (!(promotion ? validateWorkflowPromotion(result, workflow) : validateWorkflowDeprecation(result, workflow))) {
+        throw new Error("version change unavailable");
       }
-      setWorkflowDeprecationStatus(
-        "Version deprecated; its immutable artifact remains available for audit and rollback review.",
-        "is-valid",
-      );
-      setStatus("Deprecated", "is-valid");
-      await loadLiveWorkflows();
-      const refreshed = state.liveWorkflowInventory && state.liveWorkflowInventory.versions.find(function (item) {
-        return item && item.workflow_id === workflow.workflow_id && item.version === workflow.version;
-      });
-      if (refreshed) {
-        state.selected = { kind: "live workflow", value: refreshed };
-        render();
-      }
+      confirmed = true;
+      state.liveWorkflowGovernanceOutcome = "confirmed";
+      settle();
+      if (!ownsWorkflowGovernanceView(workflow, generation)) return;
+      setStatus(promotion ? "Promoted" : "Deprecated", "is-valid");
+      const refreshed = await deadline.wait(loadLiveWorkflows());
+      if (!ownsWorkflowGovernanceView(workflow, generation)) return;
+      setActionStatus(refreshed ? (promotion
+        ? "Promotion confirmed; fresh inventory loaded for review of the current target."
+        : "Version deprecated; its immutable artifact remains available for audit and rollback review.")
+        : workflowGovernanceReviewMessage(), refreshed ? "is-valid" : "is-invalid");
+      setStatus(refreshed ? (promotion ? "Promoted" : "Deprecated") : workflowGovernanceReviewMessage(), refreshed ? "is-valid" : "is-invalid");
     } catch (error) {
-      state.liveWorkflowDeprecationError = true;
-      setWorkflowDeprecationStatus(
-        error && error.message === "workflow deprecation target changed"
-          ? "Deprecation target changed; Reload Live Workflows before another deprecation."
-          : "Deprecation unavailable; the version was not assumed to change.",
-        "is-invalid",
-      );
+      if (!confirmed) state.liveWorkflowGovernanceOutcome = conflict ? "conflict" : "unconfirmed";
+      settle();
+      if (!ownsWorkflowGovernanceView(workflow, generation)) return;
+      state[errorKey] = true;
+      state[conflictKey] = conflict;
+      setActionStatus(workflowGovernanceReviewMessage(), "is-invalid");
+      setStatus(workflowGovernanceReviewMessage(), "is-invalid");
     } finally {
-      state.liveWorkflowDeprecationLoading = false;
+      settle();
+      if (deadline) deadline.close();
+      state[loadingKey] = false;
+      updateWorkflowPromotionControls();
       updateWorkflowDeprecationControls();
+      if (ownsWorkflowGovernanceView(workflow, generation)) renderDetail();
     }
   }
 
@@ -1559,9 +2044,17 @@
     return workflow;
   }
 
+  function reviewedLiveWorkflow(workflow) {
+    if (!workflow || !state.liveWorkflowInventory || !Array.isArray(state.liveWorkflowInventory.versions)) return null;
+    return state.liveWorkflowInventory.versions.find(function (item) {
+      return item.workflow_id === workflow.workflow_id && item.version === workflow.version;
+    });
+  }
+
   function liveWorkflowPromotionTarget(workflow) {
+    const reviewed = reviewedLiveWorkflow(workflow);
     if (
-      !workflow || workflow.status !== "published" ||
+      !workflow || workflow.status !== "published" || !reviewed || reviewed.status !== "published" ||
       !state.liveWorkflowInventory || !Array.isArray(state.liveWorkflowInventory.versions)
     ) {
       return null;
@@ -1581,10 +2074,12 @@
   }
 
   function liveWorkflowDeprecationTarget(workflow) {
+    const reviewed = reviewedLiveWorkflow(workflow);
     if (
-      !workflow || workflow.status !== "published" ||
+      !workflow || workflow.status !== "published" || !reviewed || reviewed.status !== "published" ||
       !state.liveWorkflowInventory || !Array.isArray(state.liveWorkflowInventory.versions) ||
       !Array.isArray(workflow.aliases) || workflow.aliases.length !== 0 ||
+      !Array.isArray(reviewed.aliases) || reviewed.aliases.length !== 0 || workflow.checksum !== reviewed.checksum ||
       typeof workflow.checksum !== "string" || !/^[0-9a-f]{64}$/.test(workflow.checksum)
     ) {
       return null;
@@ -1694,7 +2189,7 @@
       page.window.returned > page.window.total ||
       typeof page.window.has_more !== "boolean" ||
       page.window.has_more !== (page.window.returned < page.window.total) ||
-      (page.window.has_more && !isSafeCursor(page.window.next_cursor)) ||
+      (page.window.has_more && !isSafeRunPageCursor(page.window.next_cursor)) ||
       (!page.window.has_more && page.window.next_cursor !== null)
     ) {
       return false;
@@ -1769,7 +2264,7 @@
       page.window.returned > page.window.total ||
       typeof page.window.truncated !== "boolean" ||
       typeof page.window.next_cursor !== "string" ||
-      !isSafeCursor(page.window.next_cursor) ||
+      (page.window.next_cursor !== "" && !isSafeCursor(page.window.next_cursor)) ||
       page.window.truncated !== Boolean(page.window.next_cursor)
     ) {
       return false;
@@ -1921,7 +2416,7 @@
     });
   }
 
-  function validateRecurringScheduleDispatchReview(review, schedule, dispatch) {
+  function validateRecurringScheduleDispatchReview(review, schedule, dispatch, expectedOutcome) {
     return isObject(review) &&
       review.schema_version === SCHEDULE_DISPATCH_REVIEW_SCHEMA &&
       hasExactKeys(review, [
@@ -1935,6 +2430,7 @@
       isBoundedString(review.expected_completed_at, 64) &&
       review.expected_completed_at === dispatch.completed_at &&
       ["effect_confirmed", "effect_not_observed", "no_conclusion"].indexOf(review.outcome) !== -1 &&
+      review.outcome === expectedOutcome &&
       isBoundedString(review.reviewed_at, 256) &&
       typeof review.changed === "boolean";
   }
@@ -1949,8 +2445,7 @@
       !report ||
       typeof report !== "object" ||
       report.schema_version !== OPERATIONAL_READINESS_SCHEMA ||
-      Object.keys(report).sort().join(",") !==
-        "blocking_reasons,checks,operator_notes,schema_version,status,service" ||
+      !hasExactKeys(report, ["schema_version", "status", "service", "checks", "blocking_reasons", "operator_notes"]) ||
       ["ready", "attention"].indexOf(report.status) === -1 ||
       !report.service ||
       typeof report.service !== "object" ||
@@ -2417,49 +2912,149 @@
     return typeof cursor === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(cursor);
   }
 
+  function isSafeRunPageCursor(cursor) {
+    return typeof cursor === "string" && /^[A-Za-z0-9_-]{1,512}$/.test(cursor);
+  }
+
   function isSafeDispatchCursor(cursor) {
     return typeof cursor === "string" && /^[A-Za-z0-9_-]{1,512}$/.test(cursor);
   }
 
+  function controlRequestDeadline() {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timer, rejectDeadline, timedOut = false;
+    const expired = new Promise(function (_resolve, reject) { rejectDeadline = reject; });
+    timer = setTimeout(function () {
+      timedOut = true;
+      if (controller) controller.abort();
+      rejectDeadline(new Error("run action timed out"));
+    }, RUN_ACTION_DEADLINE_MS);
+    return {
+      signal: controller ? controller.signal : undefined,
+      wait: function (promise) {
+        Promise.resolve(promise).then(function (value) {
+          if (timedOut && value && value.body && typeof value.body.cancel === "function") {
+            try { Promise.resolve(value.body.cancel()).catch(function () {}); } catch (_error) { /* Best effort. */ }
+          }
+        }, function () {});
+        return Promise.race([promise, expired]);
+      },
+      get timedOut() { return timedOut; },
+      close: function () { clearTimeout(timer); },
+    };
+  }
+
+  function persistUnknownRunActions() {
+    if (!state.liveRunActionStorageAvailable) return;
+    try {
+      const value = JSON.stringify(Array.from(state.liveRunActionUnknown));
+      if (value.length > MAX_UNKNOWN_ACTION_STORAGE_CHARS) throw new Error("session storage limit");
+      window.sessionStorage.setItem(UNKNOWN_ACTION_STORAGE_KEY, value);
+    } catch (_error) {
+      state.liveRunActionStorageAvailable = false;
+    }
+  }
+
+  function confirmOperatorAction(message) {
+    try {
+      if (typeof window.confirm !== "function") throw new Error("confirmation unavailable");
+      return window.confirm(message) === true;
+    } catch (_error) {
+      setStatus("Confirmation unavailable; this action was not sent", "is-invalid");
+      return false;
+    }
+  }
+
+  function reviewUnknownRunAction() {
+    const run = selectedRunForReview();
+    if (!run || !state.liveRunActionUnknown.has(run.run_id) || state.humanGateLoading || state.runCancelLoading) return;
+    if (!confirmOperatorAction(
+      "Have you reviewed this run's current state, audit evidence and any external effects? "
+      + "The earlier action may still be in progress. This acknowledgement does not verify its outcome."
+    )) return;
+    state.liveRunActionUnknown.delete(run.run_id);
+    persistUnknownRunActions();
+    renderHumanGateActions();
+    renderRunCancelActions();
+  }
+
+  function reviewNextUnknownRun() {
+    if (!isLiveSnapshot() || state.humanGateLoading || state.runCancelLoading) return;
+    const runId = state.liveRunActionUnknown.values().next().value;
+    if (!isSafeRunId(runId)) return;
+    state.selected = { kind: "run", value: { run_id: runId, status: "unknown" } };
+    state.liveRunDetail = null;
+    state.liveRunDetailId = "";
+    state.liveRunDetailError = false;
+    renderTables();
+    renderDetail();
+    loadLiveRunDetail(runId);
+  }
+
   async function decideSelectedRun(approved) {
     const run = selectedWaitingRun();
-    if (!run || state.humanGateLoading || state.liveRunActionConflict) {
+    if (!run || state.humanGateLoading || state.runCancelLoading || state.liveRunActionConflict || state.liveRunActionUnknown.has(run.run_id)) {
       return;
     }
+    const sequence = selectedWaitingSequence(run);
+    if (sequence === null) {
+      renderHumanGateActions();
+      return;
+    }
+    const snapshot = state.snapshot, detail = state.liveRunDetail;
+    const generation = state.liveRunActionGeneration;
     const decision = approved ? "approve" : "reject";
     if (
-      typeof window.confirm === "function" &&
-      !window.confirm(
+      !confirmOperatorAction(
         (approved ? "Approve" : "Reject") +
           " waiting run " +
           run.run_id +
-          "? This records the human-gate decision and resumes the workflow.",
+          " at reviewed waiting event #" + sequence +
+          "? This records only that human-gate decision and resumes the workflow.",
       )
     ) {
       return;
     }
+    if (state.snapshot !== snapshot || state.liveRunDetail !== detail
+        || selectedWaitingRun() !== run || state.liveRunActionGeneration !== generation
+        || selectedWaitingSequence(run) !== sequence) {
+      setStatus("Decision not sent; review current run evidence", "is-invalid");
+      renderHumanGateActions();
+      return;
+    }
     state.humanGateLoading = true;
+    state.liveRunActionUnknown.add(run.run_id);
+    persistUnknownRunActions();
+    state.liveRunActionGeneration++;
     state.liveRunActionConflict = false;
     renderHumanGateActions();
+    renderRunCancelActions();
     setStatus("Submitting", "");
+    let deadline, conflict = false, confirmed = false, guardedRefusal = false;
     try {
-      const response = await fetch(
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(
         LIVE_RESUME_PREFIX + encodeURIComponent(run.run_id) + "/resume",
         {
           method: "POST",
           cache: "no-store",
+          signal: deadline.signal,
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ approved: approved }),
+          body: JSON.stringify({ approved: approved, expected_waiting_sequence: sequence }),
         },
-      );
+      ));
       if (!response.ok) {
+        guardedRefusal = response.status === 400;
         if (response.status === 409) {
+          conflict = true;
+          state.liveRunActionUnknown.delete(run.run_id);
+          persistUnknownRunActions();
           state.liveRunActionConflict = true;
           throw new Error("run action target changed");
         }
         throw new Error(decision + " unavailable");
       }
-      const payload = await response.json();
+      const payload = await deadline.wait(response.json());
       if (
         !payload ||
         payload.run_id !== run.run_id ||
@@ -2469,29 +3064,42 @@
       ) {
         throw new Error(decision + " unavailable");
       }
-      setStatus(approved ? "Approved" : "Rejected", "is-valid");
-      await loadLiveSnapshot({ background: true });
+      confirmed = true;
+      state.liveRunActionUnknown.delete(run.run_id);
+      persistUnknownRunActions();
+      state.liveRunActionGeneration++;
+      state.liveRunActionConflict = true;
+      if (isLiveSnapshot() && !state.snapshotChoicePending) {
+        setStatus(approved ? "Approved" : "Rejected", "is-valid");
+        await deadline.wait(loadLiveSnapshot({ background: true }));
+        if (isLiveSnapshot() && state.liveRunActionConflict) {
+          setStatus("Action recorded; reload live snapshot", "is-invalid");
+        }
+      }
     } catch (error) {
-      setStatus(
-        error && error.message === "run action target changed"
-          ? "Run changed"
-          : "Unavailable",
+      if (!confirmed) state.liveRunActionGeneration++;
+      if (!conflict && !confirmed) state.liveRunActionUnknown.add(run.run_id);
+      if (isLiveSnapshot() && !state.snapshotChoicePending) setStatus(
+        conflict ? "Run changed" : confirmed ? "Action recorded; reload live snapshot"
+          : guardedRefusal ? "Guarded decision refused; check service compatibility and review outcome"
+          : "Outcome unknown",
         "is-invalid",
       );
     } finally {
+      if (deadline) deadline.close();
       state.humanGateLoading = false;
       renderHumanGateActions();
+      renderRunCancelActions();
     }
   }
 
   async function cancelSelectedRun() {
     const run = selectedCancellableRun();
-    if (!run || state.runCancelLoading || state.liveRunActionConflict) {
+    if (!run || state.runCancelLoading || state.humanGateLoading || state.liveRunActionConflict || state.liveRunActionUnknown.has(run.run_id)) {
       return;
     }
     if (
-      typeof window.confirm === "function" &&
-      !window.confirm(
+      !confirmOperatorAction(
         "Cancel run " +
           run.run_id +
           "? Cancellation is cooperative; an in-flight connector attempt may finish.",
@@ -2500,28 +3108,37 @@
       return;
     }
     state.runCancelLoading = true;
+    state.liveRunActionUnknown.add(run.run_id);
+    persistUnknownRunActions();
+    state.liveRunActionGeneration++;
     state.liveRunActionConflict = false;
     renderRunCancelActions();
     renderHumanGateActions();
     setStatus("Cancelling", "");
+    let deadline, conflict = false, confirmed = false;
     try {
-      const response = await fetch(
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(
         LIVE_RESUME_PREFIX + encodeURIComponent(run.run_id) + "/cancel",
         {
           method: "POST",
           cache: "no-store",
+          signal: deadline.signal,
           headers: { "Content-Type": "application/json" },
           body: "{}",
         },
-      );
+      ));
       if (!response.ok) {
         if (response.status === 409) {
+          conflict = true;
+          state.liveRunActionUnknown.delete(run.run_id);
+          persistUnknownRunActions();
           state.liveRunActionConflict = true;
           throw new Error("run action target changed");
         }
         throw new Error("cancellation unavailable");
       }
-      const payload = await response.json();
+      const payload = await deadline.wait(response.json());
       if (
         !payload ||
         payload.run_id !== run.run_id ||
@@ -2530,19 +3147,30 @@
       ) {
         throw new Error("cancellation unavailable");
       }
-      setStatus(
-        payload.status === "cancelled" ? "Cancelled" : "Cancellation requested",
-        "is-valid",
-      );
-      await loadLiveSnapshot({ background: true });
+      confirmed = true;
+      state.liveRunActionUnknown.delete(run.run_id);
+      persistUnknownRunActions();
+      state.liveRunActionGeneration++;
+      state.liveRunActionConflict = true;
+      if (isLiveSnapshot() && !state.snapshotChoicePending) {
+        setStatus(
+          payload.status === "cancelled" ? "Cancelled" : "Cancellation requested",
+          "is-valid",
+        );
+        await deadline.wait(loadLiveSnapshot({ background: true }));
+        if (isLiveSnapshot() && state.liveRunActionConflict) {
+          setStatus("Action recorded; reload live snapshot", "is-invalid");
+        }
+      }
     } catch (error) {
-      setStatus(
-        error && error.message === "run action target changed"
-          ? "Run changed"
-          : "Unavailable",
+      if (!confirmed) state.liveRunActionGeneration++;
+      if (!conflict && !confirmed) state.liveRunActionUnknown.add(run.run_id);
+      if (isLiveSnapshot() && !state.snapshotChoicePending) setStatus(
+        conflict ? "Run changed" : confirmed ? "Action recorded; reload live snapshot" : "Outcome unknown",
         "is-invalid",
       );
     } finally {
+      if (deadline) deadline.close();
       state.runCancelLoading = false;
       renderRunCancelActions();
       renderHumanGateActions();
@@ -2557,29 +3185,38 @@
     state.liveRunDetail = null;
     state.liveRunDetailLoading = true;
     state.liveRunDetailError = false;
+    const requestId = ++state.liveRunDetailRequestId;
+    const snapshot = state.snapshot;
+    const ownsDetail = function () {
+      return requestId === state.liveRunDetailRequestId && state.snapshot === snapshot
+        && isLiveSnapshot() && selectedRunIs(runId);
+    };
     renderDetail();
+    let deadline;
     try {
-      const response = await fetch(
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(
         LIVE_RUN_DETAIL_PREFIX + encodeURIComponent(runId),
-        { cache: "no-store" },
-      );
+        { cache: "no-store", signal: deadline.signal },
+      ));
       if (!response.ok) {
         throw new Error("run detail unavailable");
       }
-      const detail = await response.json();
+      const detail = await deadline.wait(response.json());
       if (!validateLiveRunDetail(detail, runId)) {
         throw new Error("run detail unavailable");
       }
-      if (!selectedRunIs(runId)) {
+      if (!ownsDetail()) {
         return;
       }
       state.liveRunDetail = detail;
     } catch (error) {
-      if (selectedRunIs(runId)) {
+      if (ownsDetail()) {
         state.liveRunDetailError = true;
       }
     } finally {
-      if (selectedRunIs(runId)) {
+      if (deadline) deadline.close();
+      if (ownsDetail()) {
         state.liveRunDetailLoading = false;
         renderDetail();
       }
@@ -2657,6 +3294,26 @@
     return run;
   }
 
+  function selectedWaitingSequence(run) {
+    const detail = state.liveRunDetail;
+    if (!run || state.snapshotChoicePending || state.liveRunDetailLoading || state.liveRunDetailError
+        || state.liveRunDetailId !== run.run_id || !validateLiveRunDetail(detail, run.run_id)
+        || detail.run.status !== "waiting" || typeof run.current_node !== "string" || !run.current_node
+        || detail.run.current_node !== run.current_node || detail.run.event_count !== run.event_count
+        || !Number.isInteger(run.event_count) || run.event_count < 1 || run.event_count > 1000000000
+        || detail.window.total !== run.event_count) return null;
+    const events = detail.events, start = detail.window.total - events.length;
+    if (!events.every(function (event, index) { return event.sequence === start + index + 1; })) return null;
+    for (let index = events.length - 1; index >= 0; index--) {
+      const event = events[index];
+      if (event.type === "human_gate_resumed") return null;
+      if (event.type === "human_gate_waiting") {
+        return event.node_id === run.current_node ? event.sequence : null;
+      }
+    }
+    return null;
+  }
+
   function selectedCancellableRun() {
     if (!isLiveSnapshot() || !state.selected || state.selected.kind !== "run") {
       return null;
@@ -2670,6 +3327,12 @@
       return null;
     }
     return run;
+  }
+
+  function selectedRunForReview() {
+    if (!isLiveSnapshot() || !state.selected || state.selected.kind !== "run") return null;
+    const run = state.selected.value;
+    return run && isSafeRunId(run.run_id) ? run : null;
   }
 
   async function loadServiceProbe() {
@@ -2753,10 +3416,26 @@
     if (!file) {
       return;
     }
+    const generation = ++state.snapshotLoadGeneration;
+    state.snapshotChoicePending = true;
+    updateSnapshotReadControls();
+    setStatus("Loading", "");
+    let deadline;
     try {
-      loadSnapshot(JSON.parse(await file.text()), file.name);
+      deadline = controlRequestDeadline();
+      const contents = await deadline.wait(file.text());
+      if (generation === state.snapshotLoadGeneration) loadSnapshot(JSON.parse(contents), file.name);
     } catch (error) {
-      rejectSnapshot(file.name, { error: error.message });
+      if (generation === state.snapshotLoadGeneration) {
+        if (deadline && deadline.timedOut) setStatus("Snapshot load timed out", "is-invalid");
+        else rejectSnapshot(file.name, { error: error.message });
+      }
+    } finally {
+      if (deadline) deadline.close();
+      if (generation === state.snapshotLoadGeneration) {
+        state.snapshotChoicePending = false;
+        updateSnapshotReadControls();
+      }
     }
   }
 
@@ -2787,12 +3466,14 @@
       : null;
     state.snapshot = snapshot;
     state.sourceLabel = label;
+    state.liveRunPageRequestId++;
+    state.liveAuditPageRequestId++;
+    invalidateSnapshotInventories(label === "Live Service Snapshot");
     state.liveRunDetail = null;
     state.liveRunDetailId = "";
     state.liveRunDetailLoading = false;
     state.liveRunDetailError = false;
     state.liveRunActionConflict = false;
-    state.runCancelLoading = false;
     state.liveWorkflowExplanation = null;
     state.liveWorkflowExplanationKey = "";
     state.liveWorkflowExplanationLoading = false;
@@ -2801,25 +3482,8 @@
     state.liveWorkflowDiffKey = "";
     state.liveWorkflowDiffLoading = false;
     state.liveWorkflowDiffError = false;
-    state.liveWorkflowPreflight = null;
-    state.liveWorkflowPreflightKey = "";
-    state.liveWorkflowPreflightLoading = false;
-    state.liveWorkflowPreflightError = false;
-    state.liveWorkflowEmptyTriggerAttempt = null;
-    state.liveWorkflowEmptyTriggerLoading = false;
-    state.liveWorkflowEmptyTriggerError = false;
-    state.liveWorkflowInputCandidate = null;
-    state.liveWorkflowInputPreflightLoading = false;
-    state.liveWorkflowInputTriggerAttempt = null;
-    state.liveWorkflowInputTriggerLoading = false;
-    state.liveWorkflowInputTriggerError = false;
-    state.liveWorkflowTriggeredRun = null;
-    state.liveWorkflowPromotionLoading = false;
-    state.liveWorkflowPromotionError = false;
-    state.liveWorkflowPromotionConflict = false;
-    state.liveWorkflowDeprecationLoading = false;
-    state.liveWorkflowDeprecationError = false;
-    state.liveWorkflowDeprecationConflict = false;
+    invalidateWorkflowTriggerView();
+    invalidateWorkflowGovernanceView();
     state.liveRunRows = null;
     state.liveRunPageCursor = "";
     state.liveRunPageHasMore = Boolean(
@@ -2838,29 +3502,12 @@
       snapshot.window.audit_events.truncated
     );
     state.liveAuditPageLoading = false;
-    state.liveScheduleDispatchPage = null;
-    state.liveScheduleDispatchRows = null;
-    state.liveScheduleDispatchScheduleId = "";
-    state.liveScheduleDispatchCursor = "";
-    state.liveScheduleDispatchHasMore = false;
-    state.liveScheduleDispatchLoading = false;
-    state.liveScheduleDispatchError = false;
-    state.liveScheduleDispatchReviewLoading = false;
-    state.liveScheduleDispatchReviewError = false;
-    state.liveScheduleDispatchReviewConflict = false;
+    invalidateScheduleDispatchView();
     if (label !== "Live Service Snapshot") {
-      state.liveSchedules = null;
-      state.liveSchedulesLoading = false;
-      setSchedulePageStatus("", "");
-      state.liveReadiness = null;
-      state.liveReadinessLoading = false;
-      setReadinessPageStatus("", "");
       state.liveWorkflowInventory = null;
       state.liveWorkflowInventoryLoading = false;
       setWorkflowPageStatus("", "");
-      state.liveWorkflowReleaseCandidate = null;
-      state.liveWorkflowReleaseLoading = false;
-      state.liveWorkflowReleaseError = false;
+      invalidateWorkflowRelease();
     }
     if (label === "Live Service Snapshot") {
       state.lastLiveLoadedAt = new Date().toISOString();
@@ -2919,12 +3566,14 @@
   function rejectSnapshot(label, details) {
     state.snapshot = null;
     state.sourceLabel = label;
+    state.liveRunPageRequestId++;
+    state.liveAuditPageRequestId++;
+    invalidateSnapshotInventories(false);
     state.liveRunDetail = null;
     state.liveRunDetailId = "";
     state.liveRunDetailLoading = false;
     state.liveRunDetailError = false;
     state.liveRunActionConflict = false;
-    state.runCancelLoading = false;
     state.liveRunRows = null;
     state.liveRunPageCursor = "";
     state.liveRunPageHasMore = false;
@@ -2933,49 +3582,20 @@
     state.liveAuditPageCursor = "";
     state.liveAuditPageHasMore = false;
     state.liveAuditPageLoading = false;
-    state.liveSchedules = null;
-    state.liveSchedulesLoading = false;
-    state.liveScheduleDispatchPage = null;
-    state.liveScheduleDispatchRows = null;
-    state.liveScheduleDispatchScheduleId = "";
-    state.liveScheduleDispatchCursor = "";
-    state.liveScheduleDispatchHasMore = false;
-    state.liveScheduleDispatchLoading = false;
-    state.liveScheduleDispatchError = false;
-    state.liveReadiness = null;
-    state.liveReadinessLoading = false;
+    invalidateScheduleDispatchView();
     state.liveWorkflowInventory = null;
     state.liveWorkflowInventoryLoading = false;
     state.liveWorkflowExplanation = null;
     state.liveWorkflowExplanationKey = "";
     state.liveWorkflowExplanationLoading = false;
     state.liveWorkflowExplanationError = false;
-    state.liveWorkflowPromotionLoading = false;
-    state.liveWorkflowPromotionError = false;
-    state.liveWorkflowPromotionConflict = false;
-    state.liveWorkflowDeprecationLoading = false;
-    state.liveWorkflowDeprecationError = false;
-    state.liveWorkflowDeprecationConflict = false;
+    invalidateWorkflowGovernanceView();
     state.liveWorkflowDiff = null;
     state.liveWorkflowDiffKey = "";
     state.liveWorkflowDiffLoading = false;
     state.liveWorkflowDiffError = false;
-    state.liveWorkflowPreflight = null;
-    state.liveWorkflowPreflightKey = "";
-    state.liveWorkflowPreflightLoading = false;
-    state.liveWorkflowPreflightError = false;
-    state.liveWorkflowEmptyTriggerAttempt = null;
-    state.liveWorkflowEmptyTriggerLoading = false;
-    state.liveWorkflowEmptyTriggerError = false;
-    state.liveWorkflowInputCandidate = null;
-    state.liveWorkflowInputPreflightLoading = false;
-    state.liveWorkflowInputTriggerAttempt = null;
-    state.liveWorkflowInputTriggerLoading = false;
-    state.liveWorkflowInputTriggerError = false;
-    state.liveWorkflowTriggeredRun = null;
-    state.liveWorkflowReleaseCandidate = null;
-    state.liveWorkflowReleaseLoading = false;
-    state.liveWorkflowReleaseError = false;
+    invalidateWorkflowTriggerView();
+    invalidateWorkflowRelease();
     setRunPageStatus("", "");
     setAuditPageStatus("", "");
     setSchedulePageStatus("", "");
@@ -3078,6 +3698,7 @@
 
   function render() {
     renderSnapshotScope();
+    renderPendingRunActions();
     renderSummary();
     renderTabs();
     renderTables();
@@ -3403,7 +4024,6 @@
         state.liveRunDetailId = "";
         state.liveRunDetailLoading = false;
         state.liveRunDetailError = false;
-        state.runCancelLoading = false;
         state.liveWorkflowExplanation = null;
         state.liveWorkflowExplanationKey = "";
         state.liveWorkflowExplanationLoading = false;
@@ -3412,35 +4032,9 @@
         state.liveWorkflowDiffKey = "";
         state.liveWorkflowDiffLoading = false;
         state.liveWorkflowDiffError = false;
-        state.liveWorkflowPreflight = null;
-        state.liveWorkflowPreflightKey = "";
-        state.liveWorkflowPreflightLoading = false;
-        state.liveWorkflowPreflightError = false;
-        state.liveWorkflowEmptyTriggerAttempt = null;
-        state.liveWorkflowEmptyTriggerLoading = false;
-        state.liveWorkflowEmptyTriggerError = false;
-        state.liveWorkflowInputCandidate = null;
-        state.liveWorkflowInputPreflightLoading = false;
-        state.liveWorkflowInputTriggerAttempt = null;
-        state.liveWorkflowInputTriggerLoading = false;
-        state.liveWorkflowInputTriggerError = false;
-        state.liveWorkflowTriggeredRun = null;
-        state.liveWorkflowPromotionLoading = false;
-        state.liveWorkflowPromotionError = false;
-        state.liveWorkflowPromotionConflict = false;
-        state.liveWorkflowDeprecationLoading = false;
-        state.liveWorkflowDeprecationError = false;
-        state.liveWorkflowDeprecationConflict = false;
-        state.liveScheduleDispatchPage = null;
-        state.liveScheduleDispatchRows = null;
-        state.liveScheduleDispatchScheduleId = "";
-        state.liveScheduleDispatchCursor = "";
-        state.liveScheduleDispatchHasMore = false;
-        state.liveScheduleDispatchLoading = false;
-        state.liveScheduleDispatchError = false;
-        state.liveScheduleDispatchReviewLoading = false;
-        state.liveScheduleDispatchReviewError = false;
-        state.liveScheduleDispatchReviewConflict = false;
+        invalidateWorkflowTriggerView();
+        invalidateWorkflowGovernanceView();
+        invalidateScheduleDispatchView();
         renderTables();
         renderDetail();
         if (kind === "run" && isLiveSnapshot()) {
@@ -3537,67 +4131,124 @@
     updateLiveScheduleDispatchReviewControls();
   }
 
-  async function reviewLiveScheduleDispatch() {
+  function currentScheduleDispatchReview() {
     const schedule = selectedLiveSchedule();
     const dispatchId = els.scheduleDispatchReviewTarget.value;
-    const outcome = els.scheduleDispatchReviewOutcome.value;
-    const dispatch = state.liveScheduleDispatchRows && state.liveScheduleDispatchRows.find(function (item) {
+    const dispatch = schedule && state.liveScheduleDispatchScheduleId === schedule.schedule_id &&
+      state.liveScheduleDispatchRows && state.liveScheduleDispatchRows.find(function (item) {
       return item && item.dispatch_id === dispatchId && item.schedule_id === (schedule && schedule.schedule_id);
     });
+    const key = schedule ? JSON.stringify([schedule.schedule_id, dispatchId]) : "";
+    const attempt = state.liveScheduleDispatchReviewAttempts.get(key);
+    const receipt = state.liveScheduleDispatchReviewReceipt;
+    return { schedule: schedule, dispatch: dispatch, dispatchId: dispatchId, key: key, attempt: attempt,
+      tokenChanged: Boolean(attempt && dispatch && (attempt.completedAt !== dispatch.completed_at || attempt.scheduledFor !== dispatch.scheduled_for)),
+      receipt: receipt && schedule && receipt.schedule_id === schedule.schedule_id && receipt.dispatch_id === dispatchId ? receipt : null,
+      conflict: Boolean(schedule && state.liveScheduleDispatchReviewConflicts.has(schedule.schedule_id)),
+    };
+  }
+
+  function ownsScheduleDispatchReview(scheduleId, dispatchId, generation) {
+    const selected = selectedLiveSchedule();
+    return state.liveModeConfigured && selected && selected.schedule_id === scheduleId &&
+      els.scheduleDispatchReviewTarget.value === dispatchId && generation === state.liveScheduleDispatchGeneration;
+  }
+
+  async function reviewLiveScheduleDispatch() {
+    const target = currentScheduleDispatchReview();
+    const schedule = target.schedule, dispatch = target.dispatch, dispatchId = target.dispatchId;
+    const outcome = target.attempt ? target.attempt.outcome : els.scheduleDispatchReviewOutcome.value;
     if (
-      !schedule || !dispatch || dispatch.status !== "uncertain" ||
+      !state.liveModeConfigured || !schedule || !dispatch || dispatch.status !== "uncertain" ||
       !isBoundedString(dispatch.completed_at, 64) ||
       ["effect_confirmed", "effect_not_observed", "no_conclusion"].indexOf(outcome) === -1 ||
-      state.liveScheduleDispatchReviewLoading
+      state.liveScheduleDispatchReviewLoading || state.liveScheduleDispatchLoading || target.tokenChanged || target.conflict || target.receipt
     ) {
+      updateLiveScheduleDispatchReviewControls();
       return;
     }
-    if (typeof window.confirm === "function" && !window.confirm(
-      "Record a review for this uncertain dispatch? This does not replay or mutate the dispatch."
+    if (!confirmOperatorAction(
+      (target.attempt ? "Retry " : "Record ") + outcome + " for " + dispatchId + " in " + schedule.schedule_id +
+      "? This does not replay or mutate the dispatch."
     )) {
       return;
     }
+    if (!target.attempt && state.liveScheduleDispatchReviewAttempts.size >= MAX_UNCONFIRMED_DISPATCH_REVIEWS) {
+      setScheduleDispatchReviewStatus("Unconfirmed review limit reached; reconcile existing reviews before recording more.", "is-invalid");
+      return;
+    }
+    const attempt = target.attempt || {
+      outcome: outcome, completedAt: dispatch.completed_at, scheduledFor: dispatch.scheduled_for,
+      body: JSON.stringify({ expected_completed_at: dispatch.completed_at, outcome: outcome }),
+    };
+    state.liveScheduleDispatchReviewAttempts.set(target.key, attempt);
+    const generation = state.liveScheduleDispatchGeneration;
     state.liveScheduleDispatchReviewLoading = true;
+    state.liveScheduleDispatchReviewPending = true;
+    state.liveScheduleDispatchReviewRevision++;
     state.liveScheduleDispatchReviewError = false;
     state.liveScheduleDispatchReviewConflict = false;
     updateLiveScheduleDispatchReviewControls();
     setScheduleDispatchReviewStatus("Recording the compare-and-swap review…", "");
+    let deadline, confirmed = false, conflict = false, settled = false;
+    const settle = function () {
+      if (settled) return;
+      settled = true;
+      state.liveScheduleDispatchReviewPending = false;
+      state.liveScheduleDispatchReviewRevision++;
+    };
     try {
-      const response = await fetch(
+      deadline = controlRequestDeadline();
+      const response = await deadline.wait(fetch(
         LIVE_SCHEDULE_DISPATCH_REVIEW_PREFIX + encodeURIComponent(dispatchId),
         {
           method: "POST",
           cache: "no-store",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ expected_completed_at: dispatch.completed_at, outcome: outcome }),
+          body: attempt.body,
+          signal: deadline.signal,
         },
-      );
+      ));
       if (!response.ok) {
-        if (response.status === 409) {
-          state.liveScheduleDispatchReviewConflict = true;
-          throw new Error("dispatch review target changed");
-        }
+        conflict = response.status === 409;
         throw new Error("dispatch review unavailable");
       }
-      const review = await response.json();
-      if (!validateRecurringScheduleDispatchReview(review, schedule, dispatch)) {
+      const review = await deadline.wait(response.json());
+      if (!validateRecurringScheduleDispatchReview(review, schedule, dispatch, attempt.outcome)) {
         throw new Error("dispatch review unavailable");
       }
+      confirmed = true;
+      state.liveScheduleDispatchReviewAttempts.delete(target.key);
+      settle();
+      if (!ownsScheduleDispatchReview(schedule.schedule_id, dispatchId, generation)) return;
+      state.liveScheduleDispatchReviewReceipt = review;
+      state.liveScheduleDispatchReviewReceiptNeedsReload = true;
       setScheduleDispatchReviewStatus(
         "Review recorded; dispatch remains uncertain and was not replayed.",
         "is-valid",
       );
       setStatus("Reviewed", "is-valid");
-      await loadLiveScheduleDispatches({ reset: true });
+      const refreshed = await deadline.wait(loadLiveScheduleDispatches({ reset: true }));
+      if (!ownsScheduleDispatchReview(schedule.schedule_id, dispatchId, generation)) return;
+      state.liveScheduleDispatchReviewReceiptNeedsReload = !refreshed;
+      setStatus(refreshed ? "Reviewed" : "Review saved; reload dispatch evidence", refreshed ? "is-valid" : "is-invalid");
     } catch (error) {
+      settle();
+      if (conflict) {
+        state.liveScheduleDispatchReviewAttempts.delete(target.key);
+        state.liveScheduleDispatchReviewConflicts.add(schedule.schedule_id);
+      }
+      if (!ownsScheduleDispatchReview(schedule.schedule_id, dispatchId, generation)) return;
       state.liveScheduleDispatchReviewError = true;
-      setScheduleDispatchReviewStatus(
-        error && error.message === "dispatch review target changed"
-          ? "Dispatch review changed; Load Dispatch Evidence before another review."
-          : "Review unavailable; dispatch state was not replayed.",
-        "is-invalid",
-      );
+      if (conflict) state.liveScheduleDispatchReviewConflict = true;
+      const message = confirmed ? "Review saved; reload dispatch evidence" : conflict
+        ? "Dispatch review changed; Load Dispatch Evidence before another review."
+        : "Review outcome unconfirmed; retry keeps the original conclusion and completion timestamp. No dispatch was replayed.";
+      setScheduleDispatchReviewStatus(message, "is-invalid");
+      setStatus(confirmed ? "Review saved; reload dispatch evidence" : conflict ? "Review conflict; reload evidence" : "Review outcome unconfirmed", "is-invalid");
     } finally {
+      settle();
+      if (deadline) deadline.close();
       state.liveScheduleDispatchReviewLoading = false;
       updateLiveScheduleDispatchReviewControls();
     }
@@ -3661,8 +4312,15 @@
     }
     updateWorkflowEmptyTriggerControls();
     const emptyTarget = liveEmptyTriggerTarget();
-    if (state.liveWorkflowEmptyTriggerLoading) {
+    const pendingTrigger = pendingWorkflowTrigger(workflow);
+    if (workflowTriggerBusy() && !pendingTrigger) {
+      setWorkflowEmptyTriggerStatus("Another trigger request is in progress; wait for its outcome.", "");
+    } else if (pendingTrigger && pendingTrigger.kind === "input") {
+      setWorkflowEmptyTriggerStatus("A staged-input trigger is unconfirmed; check and retry that original request instead.", "is-invalid");
+    } else if (state.liveWorkflowEmptyTriggerLoading) {
       setWorkflowEmptyTriggerStatus("Starting the confirmed empty trigger…", "");
+    } else if (pendingTrigger && !emptyTarget) {
+      setWorkflowEmptyTriggerStatus("Previous start outcome is unconfirmed; Check Empty Trigger, then retry the original key.", "is-invalid");
     } else if (state.liveWorkflowEmptyTriggerError && emptyTarget) {
       setWorkflowEmptyTriggerStatus("Start outcome is unavailable; retry uses the same idempotency key and never changes input.", "is-invalid");
     } else if (emptyTarget && state.liveWorkflowEmptyTriggerAttempt && state.liveWorkflowEmptyTriggerAttempt.receipt) {
@@ -3678,8 +4336,14 @@
     updateWorkflowInputTriggerControls();
     const inputCandidate = state.liveWorkflowInputCandidate;
     const inputTarget = liveInputTriggerTarget();
-    if (state.liveWorkflowInputTriggerLoading) {
+    if (workflowTriggerBusy() && !pendingTrigger) {
+      setWorkflowInputTriggerStatus("Another trigger request is in progress; wait for its outcome.", "");
+    } else if (pendingTrigger && pendingTrigger.kind === "empty") {
+      setWorkflowInputTriggerStatus("An empty trigger is unconfirmed; check and retry that original request instead of replacing input.", "is-invalid");
+    } else if (state.liveWorkflowInputTriggerLoading) {
       setWorkflowInputTriggerStatus("Starting the confirmed staged input…", "");
+    } else if (pendingTrigger && !inputTarget && !state.liveWorkflowInputPreflightLoading) {
+      setWorkflowInputTriggerStatus("Previous start outcome is unconfirmed; original input restored. Check Staged Input, then retry the original key.", "is-invalid");
     } else if (state.liveWorkflowInputTriggerError && inputTarget) {
       setWorkflowInputTriggerStatus("Start outcome is unavailable; retry uses the same key and unchanged staged input.", "is-invalid");
     } else if (inputTarget && state.liveWorkflowInputTriggerAttempt && state.liveWorkflowInputTriggerAttempt.receipt) {
@@ -3687,6 +4351,8 @@
       setWorkflowInputTriggerStatus("Staged input accepted as " + inputReceipt.run_id + " (" + inputReceipt.run_status + ").", "is-valid");
     } else if (workflow.status !== "published") {
       setWorkflowInputTriggerStatus("Only published versions can stage and start trigger input.", "");
+    } else if (state.liveWorkflowInputStaging) {
+      setWorkflowInputTriggerStatus("Staging trigger input…", "");
     } else if (!inputCandidate || inputCandidate.key !== key) {
       setWorkflowInputTriggerStatus("Stage a non-secret JSON object; it is retained as durable run context if started.", "");
     } else if (state.liveWorkflowInputPreflightLoading) {
@@ -3723,6 +4389,10 @@
     const promotion = liveWorkflowPromotionTarget(workflow);
     if (state.liveWorkflowPromotionLoading) {
       setWorkflowPromotionStatus("Recording the compare-and-swap promotion…", "");
+    } else if (workflowGovernanceBusy()) {
+      setWorkflowPromotionStatus("Another version change is in progress; wait for its outcome.", "");
+    } else if (state.liveWorkflowGovernanceNeedsReview) {
+      setWorkflowPromotionStatus(workflowGovernanceReviewMessage(), "is-invalid");
     } else if (state.liveWorkflowPromotionConflict) {
       setWorkflowPromotionStatus("Promotion target changed; Reload Live Workflows before another promotion.", "is-invalid");
     } else if (state.liveWorkflowPromotionError) {
@@ -3739,6 +4409,10 @@
     const deprecation = liveWorkflowDeprecationTarget(workflow);
     if (state.liveWorkflowDeprecationLoading) {
       setWorkflowDeprecationStatus("Recording the checksum-and-alias compare-and-swap…", "");
+    } else if (workflowGovernanceBusy()) {
+      setWorkflowDeprecationStatus("Another version change is in progress; wait for its outcome.", "");
+    } else if (state.liveWorkflowGovernanceNeedsReview) {
+      setWorkflowDeprecationStatus(workflowGovernanceReviewMessage(), "is-invalid");
     } else if (state.liveWorkflowDeprecationConflict) {
       setWorkflowDeprecationStatus("Deprecation target changed; Reload Live Workflows before another deprecation.", "is-invalid");
     } else if (state.liveWorkflowDeprecationError) {
@@ -3813,31 +4487,72 @@
 
   function renderHumanGateActions() {
     const run = selectedWaitingRun();
+    const sequence = selectedWaitingSequence(run);
     const visible = Boolean(run);
+    const unknown = run && state.liveRunActionUnknown.has(run.run_id);
     els.humanGateActions.hidden = !visible;
-    els.approveRun.disabled = !visible || state.humanGateLoading || state.runCancelLoading || state.liveRunActionConflict;
-    els.rejectRun.disabled = !visible || state.humanGateLoading || state.runCancelLoading || state.liveRunActionConflict;
+    els.approveRun.disabled = !visible || sequence === null || state.humanGateLoading || state.runCancelLoading || state.liveRunActionConflict || unknown;
+    els.rejectRun.disabled = !visible || sequence === null || state.humanGateLoading || state.runCancelLoading || state.liveRunActionConflict || unknown;
     if (visible) {
       els.humanGateStatus.textContent = state.humanGateLoading
         ? "Submitting the decision…"
+        : unknown ? "Previous action outcome is unknown; review it before another run action."
         : state.liveRunActionConflict
         ? "Run state changed; Load Live before another run action."
-        : "This run is waiting for an explicit human decision.";
+        : sequence === null
+        ? "Matching waiting-gate evidence is required; Load Live and select this run before deciding."
+        : "Decision bound to reviewed waiting event #" + sequence + ". Load Live to review a different gate.";
+      if (!state.liveRunActionStorageAvailable) {
+        els.humanGateStatus.textContent += " Uncertain action warnings are lost on reload.";
+      }
     }
+    renderRunActionReview();
   }
 
   function renderRunCancelActions() {
     const run = selectedCancellableRun();
     const visible = Boolean(run);
+    const unknown = run && state.liveRunActionUnknown.has(run.run_id);
     els.runCancelActions.hidden = !visible;
     els.cancelRun.disabled =
-      !visible || state.runCancelLoading || state.humanGateLoading || state.liveRunActionConflict;
+      !visible || state.runCancelLoading || state.humanGateLoading || state.liveRunActionConflict || unknown;
     if (visible) {
       els.runCancelStatus.textContent = state.runCancelLoading
         ? "Recording cooperative cancellation…"
+        : unknown ? "Previous action outcome is unknown; review it before another run action."
         : state.liveRunActionConflict
         ? "Run state changed; Load Live before another run action."
         : "Cancellation is cooperative; an in-flight connector attempt may finish.";
+      if (!state.liveRunActionStorageAvailable) {
+        els.runCancelStatus.textContent += " Uncertain action warnings are lost on reload.";
+      }
+    }
+    renderRunActionReview();
+  }
+
+  function renderRunActionReview() {
+    renderPendingRunActions();
+    if (!els.runActionReview || !els.reviewRunAction || !els.runActionReviewStatus) return;
+    const run = selectedRunForReview();
+    const unknown = Boolean(run && state.liveRunActionUnknown.has(run.run_id));
+    els.runActionReview.hidden = !unknown;
+    els.reviewRunAction.disabled = !unknown || state.humanGateLoading || state.runCancelLoading;
+    if (unknown) els.runActionReviewStatus.textContent = "Outcome unknown. Review the current run, audit evidence and external effects before another action; the previous request may still be running. "
+      + (state.liveRunActionStorageAvailable
+        ? "This tab's warning survives reload while session storage is retained; other tabs are not protected."
+        : "Session storage is unavailable; this tab's warning is lost on reload.");
+  }
+
+  function renderPendingRunActions() {
+    if (!els.pendingRunActions || !els.pendingRunActionStatus || !els.reviewPendingRun) return;
+    const count = state.liveRunActionUnknown.size;
+    const live = isLiveSnapshot();
+    const busy = state.humanGateLoading || state.runCancelLoading;
+    els.pendingRunActions.hidden = count === 0;
+    els.reviewPendingRun.disabled = !count || !live || busy;
+    if (count) {
+      els.pendingRunActionStatus.textContent = count + " unconfirmed run action" + (count === 1 ? "" : "s") + ". "
+        + (!live ? "Load Live to review." : busy ? "Wait for the current action." : "Review before another action.");
     }
   }
 
@@ -4038,6 +4753,11 @@
     els.workflowPreflightStatus.className = className || "";
   }
 
+  function setWorkflowEmptyTriggerStatus(text, className) {
+    els.workflowEmptyTriggerStatus.textContent = text;
+    els.workflowEmptyTriggerStatus.className = className || "";
+  }
+
   function setWorkflowInputTriggerStatus(text, className) {
     els.workflowInputTriggerStatus.textContent = text;
     els.workflowInputTriggerStatus.className = className || "";
@@ -4073,24 +4793,48 @@
     els.scheduleDispatchReviewStatus.className = className || "";
   }
 
+  function liveRunPageLimitReached() {
+    return (state.liveRunRows || (state.snapshot && state.snapshot.runs) || []).length >= LIVE_RUN_ROWS_MAX;
+  }
+
+  function liveAuditPageLimitReached() {
+    return (state.liveAuditRows || (state.snapshot && state.snapshot.audit_events) || []).length >= LIVE_AUDIT_ROWS_MAX;
+  }
+
+  function updateSnapshotReadControls() {
+    if (els.humanGateActions) renderHumanGateActions();
+    updateRunPageControls();
+    updateAuditPageControls();
+    updateLiveScheduleControls();
+    updateLiveReadinessControls();
+  }
+
   function updateRunPageControls() {
-    const enabled = isLiveSnapshot() && state.liveRunPageHasMore;
-    els.loadOlderRuns.disabled = !enabled || state.liveRunPageLoading;
+    const enabled = isLiveSnapshot() && state.liveModeConfigured && !state.snapshotChoicePending && state.liveRunPageHasMore;
+    const atLimit = liveRunPageLimitReached();
+    els.loadOlderRuns.disabled = !enabled || state.liveRunPageLoading || atLimit;
     els.loadOlderRuns.textContent = state.liveRunPageLoading
       ? "Loading Runs…"
       : "Load Older Runs";
+    if (enabled && atLimit && !state.liveRunPageLoading) {
+      setRunPageStatus("500 live runs loaded; browser limit reached. Use the service CLI for older records.", "");
+    }
   }
 
   function updateAuditPageControls() {
-    const enabled = isLiveSnapshot() && state.liveAuditPageHasMore;
-    els.loadOlderAudit.disabled = !enabled || state.liveAuditPageLoading;
+    const enabled = isLiveSnapshot() && state.liveModeConfigured && !state.snapshotChoicePending && state.liveAuditPageHasMore;
+    const atLimit = liveAuditPageLimitReached();
+    els.loadOlderAudit.disabled = !enabled || state.liveAuditPageLoading || atLimit;
     els.loadOlderAudit.textContent = state.liveAuditPageLoading
       ? "Loading Audit…"
       : "Load Older Audit";
+    if (enabled && atLimit && !state.liveAuditPageLoading) {
+      setAuditPageStatus("500 audit events loaded; browser limit reached. Use the service CLI for older records.", "");
+    }
   }
 
   function updateLiveScheduleControls() {
-    const enabled = state.liveModeConfigured && isLiveSnapshot();
+    const enabled = state.liveModeConfigured && isLiveSnapshot() && !state.snapshotChoicePending;
     els.loadLiveSchedules.disabled = !enabled || state.liveSchedulesLoading;
     els.loadLiveSchedules.textContent = state.liveSchedulesLoading
       ? "Loading Schedules…"
@@ -4103,37 +4847,45 @@
       schedule && state.liveScheduleDispatchScheduleId === schedule.schedule_id
     );
     const loading = state.liveScheduleDispatchLoading;
-    els.loadScheduleDispatches.disabled = !schedule || loading;
+    els.loadScheduleDispatches.disabled = !state.liveModeConfigured || !schedule || loading;
     els.loadScheduleDispatches.textContent = loading && !state.liveScheduleDispatchCursor
       ? "Loading Dispatches…"
       : "Load Dispatch Evidence";
-    els.loadOlderScheduleDispatches.disabled = !schedule || !sameSchedule || loading || !state.liveScheduleDispatchHasMore;
+    els.loadOlderScheduleDispatches.disabled = !state.liveModeConfigured || !schedule || !sameSchedule || loading || !state.liveScheduleDispatchHasMore;
     els.loadOlderScheduleDispatches.textContent = loading && state.liveScheduleDispatchCursor
       ? "Loading Older…"
       : "Load Older Dispatches";
   }
 
   function updateLiveScheduleDispatchReviewControls() {
-    const schedule = selectedLiveSchedule();
-    const target = els.scheduleDispatchReviewTarget.value;
-    const hasTarget = Boolean(
-      schedule && state.liveScheduleDispatchRows && state.liveScheduleDispatchRows.some(function (dispatch) {
-        return dispatch && dispatch.schedule_id === schedule.schedule_id &&
-          dispatch.dispatch_id === target && dispatch.status === "uncertain";
-      })
-    );
+    const target = currentScheduleDispatchReview();
+    const schedule = target.schedule;
+    const hasTarget = Boolean(target.dispatch && target.dispatch.status === "uncertain");
+    if (target.attempt) els.scheduleDispatchReviewOutcome.value = target.attempt.outcome;
+    else if (target.receipt) els.scheduleDispatchReviewOutcome.value = target.receipt.outcome;
     const enabled = hasTarget && [
       "effect_confirmed", "effect_not_observed", "no_conclusion",
     ].indexOf(els.scheduleDispatchReviewOutcome.value) !== -1;
-    const conflict = state.liveScheduleDispatchReviewConflict;
-    els.scheduleDispatchReviewTarget.disabled = !schedule || !state.liveScheduleDispatchRows || state.liveScheduleDispatchReviewLoading || conflict;
-    els.scheduleDispatchReviewOutcome.disabled = !enabled || state.liveScheduleDispatchReviewLoading || conflict;
-    els.reviewScheduleDispatch.disabled = !enabled || state.liveScheduleDispatchReviewLoading || conflict;
+    const conflict = target.conflict;
+    const loading = state.liveScheduleDispatchReviewLoading || state.liveScheduleDispatchLoading;
+    els.scheduleDispatchReviewTarget.disabled = !state.liveModeConfigured || !schedule || !state.liveScheduleDispatchRows || loading || conflict;
+    els.scheduleDispatchReviewOutcome.disabled = !state.liveModeConfigured || !enabled || loading || conflict || Boolean(target.attempt || target.receipt);
+    els.reviewScheduleDispatch.disabled = !state.liveModeConfigured || !enabled || loading || conflict || target.tokenChanged || Boolean(target.receipt);
     els.reviewScheduleDispatch.textContent = state.liveScheduleDispatchReviewLoading
       ? "Recording…"
-      : "Record Review";
-    if (conflict) {
+      : target.attempt ? "Retry Review" : "Record Review";
+    if (state.liveScheduleDispatchReviewLoading) {
+      setScheduleDispatchReviewStatus("Recording a review; wait for its outcome before another submission.", "");
+    } else if (conflict) {
       setScheduleDispatchReviewStatus("Dispatch review changed; Load Dispatch Evidence before another review.", "is-invalid");
+    } else if (target.tokenChanged) {
+      setScheduleDispatchReviewStatus("Dispatch metadata changed; reconcile the original review before choosing another conclusion.", "is-invalid");
+    } else if (target.receipt) {
+      setScheduleDispatchReviewStatus(state.liveScheduleDispatchReviewReceiptNeedsReload
+        ? "Review saved; reload dispatch evidence. The recorded conclusion cannot be rewritten."
+        : "Review recorded; dispatch remains uncertain and was not replayed. The recorded conclusion cannot be rewritten.", "is-valid");
+    } else if (target.attempt) {
+      setScheduleDispatchReviewStatus("Review outcome unconfirmed; retry keeps the original conclusion and completion timestamp. No dispatch was replayed.", "is-invalid");
     } else if (!schedule || !hasTarget) {
       setScheduleDispatchReviewStatus("Only uncertain dispatches can receive an explicit conclusion.", "");
     } else if (!state.liveScheduleDispatchReviewLoading && !state.liveScheduleDispatchReviewError) {
@@ -4142,7 +4894,7 @@
   }
 
   function updateLiveReadinessControls() {
-    const enabled = state.liveModeConfigured && isLiveSnapshot();
+    const enabled = state.liveModeConfigured && isLiveSnapshot() && !state.snapshotChoicePending;
     els.loadLiveReadiness.disabled = !enabled || state.liveReadinessLoading;
     els.loadLiveReadiness.textContent = state.liveReadinessLoading
       ? "Loading Readiness…"
@@ -4176,7 +4928,7 @@
       ? "Reviewing Publish Target…"
       : "Review Publish Target";
     els.publishWorkflow.disabled = !enabled || !candidate || !candidate.preflight ||
-      !candidate.targetReview || !candidate.targetReview.publication_ready || loading;
+      !publishableTargetReview(candidate.targetReview) || loading;
     els.publishWorkflow.textContent = state.liveWorkflowReleaseLoading
       ? "Publishing Workflow…"
       : "Publish Staged Workflow";
@@ -4203,7 +4955,7 @@
 
   function updateWorkflowEmptyTriggerControls() {
     const target = liveEmptyTriggerTarget();
-    const loading = state.liveWorkflowEmptyTriggerLoading || state.liveWorkflowPreflightLoading;
+    const loading = workflowTriggerBusy() || state.liveWorkflowPreflightLoading;
     const retry = Boolean(target && state.liveWorkflowEmptyTriggerError &&
       state.liveWorkflowEmptyTriggerAttempt &&
       state.liveWorkflowEmptyTriggerAttempt.key === target.key &&
@@ -4218,10 +4970,12 @@
 
   function updateWorkflowInputTriggerControls() {
     const workflow = selectedLiveWorkflow();
+    restorePendingWorkflowTrigger(workflow);
+    const pending = pendingWorkflowTrigger(workflow);
     const key = workflow ? workflow.workflow_id + "@" + workflow.version : "";
     const candidate = state.liveWorkflowInputCandidate;
     const published = Boolean(workflow && workflow.status === "published");
-    const loading = state.liveWorkflowInputPreflightLoading || state.liveWorkflowInputTriggerLoading;
+    const loading = state.liveWorkflowInputStaging || state.liveWorkflowInputPreflightLoading || workflowTriggerBusy();
     const candidateCurrent = Boolean(candidate && candidate.key === key);
     const ready = Boolean(candidateCurrent && candidate.preflight && candidate.preflight.ready === true);
     const retry = Boolean(
@@ -4231,14 +4985,15 @@
       state.liveWorkflowInputTriggerAttempt.receipt === null
     );
     els.workflowInputTriggerActions.hidden = !workflow;
-    els.workflowInputFile.disabled = !published || loading;
-    els.workflowInputFileAction.classList.toggle("is-disabled", !published || loading);
-    els.workflowInputFileAction.setAttribute("aria-disabled", String(!published || loading));
+    const fileDisabled = !published || loading || Boolean(pending);
+    els.workflowInputFile.disabled = fileDisabled;
+    els.workflowInputFileAction.classList.toggle("is-disabled", fileDisabled);
+    els.workflowInputFileAction.setAttribute("aria-disabled", String(fileDisabled));
     els.preflightWorkflowInput.disabled = !published || !candidateCurrent || loading;
     els.preflightWorkflowInput.textContent = state.liveWorkflowInputPreflightLoading
       ? "Checking Staged Input…"
       : "Check Staged Input";
-    els.triggerWorkflowInput.disabled = !ready || loading;
+    els.triggerWorkflowInput.disabled = !liveInputTriggerTarget() || loading;
     els.triggerWorkflowInput.textContent = state.liveWorkflowInputTriggerLoading
       ? "Starting Staged Input…"
       : retry
@@ -4268,7 +5023,8 @@
   function updateWorkflowPromotionControls() {
     const workflow = selectedLiveWorkflow();
     const target = liveWorkflowPromotionTarget(workflow);
-    els.promoteWorkflow.disabled = !target || state.liveWorkflowPromotionLoading || state.liveWorkflowPromotionConflict;
+    els.promoteWorkflow.disabled = !state.liveModeConfigured || !target || workflowGovernanceBusy() ||
+      state.liveWorkflowGovernanceNeedsReview || state.liveWorkflowPromotionConflict;
     els.promoteWorkflow.textContent = state.liveWorkflowPromotionLoading
       ? "Promoting…"
       : "Promote to production";
@@ -4277,7 +5033,8 @@
   function updateWorkflowDeprecationControls() {
     const workflow = selectedLiveWorkflow();
     const target = liveWorkflowDeprecationTarget(workflow);
-    els.deprecateWorkflow.disabled = !target || state.liveWorkflowDeprecationLoading || state.liveWorkflowDeprecationConflict;
+    els.deprecateWorkflow.disabled = !state.liveModeConfigured || !target || workflowGovernanceBusy() ||
+      state.liveWorkflowGovernanceNeedsReview || state.liveWorkflowDeprecationConflict;
     els.deprecateWorkflow.textContent = state.liveWorkflowDeprecationLoading
       ? "Deprecating…"
       : "Deprecate version";

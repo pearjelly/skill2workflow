@@ -54,6 +54,20 @@ sudo systemctl status skill2workflow-team-a.service
 before enabling because supported systemd directive versions vary by Linux
 distribution. The generator deliberately performs no `systemctl` operation.
 
+An active unit does not prove the application is ready. As the service user,
+wait for the configured listener, then confirm the running workspace:
+
+```bash
+sudo -u skill2workflow -- /usr/local/bin/skill2workflow service-wait \
+  --config /srv/skill2workflow/team-a/config/service.json --timeout-seconds 60 &&
+sudo -u skill2workflow -- /usr/local/bin/skill2workflow service-go-live-check \
+  --config /srv/skill2workflow/team-a/config/service.json \
+  --configured-instance --format text
+```
+
+Require `Go-live: READY` before allowing traffic. If the wait fails, inspect
+the journal below; if go-live is blocked, follow its reported next step.
+
 For a normal stop or upgrade, use `systemctl stop`. The generated unit sends
 `SIGTERM` and does not escalate to `SIGKILL`; this preserves the runtime's
 graceful-drain and interrupted-run boundaries. If a process cannot stop, retain
@@ -84,9 +98,9 @@ The generated file is a non-secret `0644` systemd unit. It contains only the
 absolute console-script, configuration, state, token-file, and credential
 directory paths; it never contains a token value, connector value, or
 `Environment=` directive. The input configuration itself must be an absolute
-private `0600` regular file and is read through one no-follow descriptor with a
-64 KiB bound before it is parsed. The executable must be an absolute regular
-non-symlink executable file.
+private `0600` regular file. It uses the shared
+[64 KiB configuration read and duplicate-field checks](service-config-boundary.md).
+The executable must be an absolute regular non-symlink executable file.
 
 The unit fixes `User`, `Group`, `UMask=0077`, `ExecStart`, restart backoff,
 `KillSignal=SIGTERM`, `SendSIGKILL=no`, and `WantedBy=multi-user.target`. It uses systemd hardening

@@ -5,18 +5,21 @@ from __future__ import annotations
 import os
 import re
 import stat
+from array import array
+from bisect import bisect_right
 from pathlib import Path
 from typing import Dict, List, Tuple
 from .http_assertions import load_assertion_json, skill_http_assertion_binding
-from .skill_http import skill_http_action_binding
+from .skill_http import skill_http_action_binding, skill_http_retry
 from .input_schema import INPUT_SCHEMA_MAX_BYTES
 from .skill_input import SKILL_INPUT_SCHEMA_ERROR, skill_input_schema_contract
-from .frontmatter import SkillFenceError, parse_frontmatter
+from .frontmatter import SkillCommentError, SkillFenceError, SkillHttpSchemeError, SkillHttpTargetError, SkillNumberPrecisionError, parse_frontmatter
+from ._skill_source import MAX_SKILL_FILE_BYTES
 from .skill_version import SKILL_WORKFLOW_VERSION_ERROR, skill_workflow_version
 
 
 SkillIR = Dict[str, object]
-MAX_SKILL_FILE_BYTES = 2 * 1024 * 1024
+_RESERVED_COMMENT = re.compile(r'<!--\s*skill2workflow\b', re.IGNORECASE)
 
 
 def parse_skill_file(path: Path) -> SkillIR:
@@ -45,6 +48,11 @@ def parse_skill_text(text: str, *, source_path: str = "SKILL.md") -> SkillIR:
         raise ValueError("SKILL.md text must be valid UTF-8") from error
     if len(encoded) > MAX_SKILL_FILE_BYTES:
         raise ValueError(f"SKILL.md exceeds {MAX_SKILL_FILE_BYTES} bytes")
+    # Interpret a signature only at the start, after counting its three bytes.
+    # A second mark could hide the frontmatter delimiter and change workflow identity.
+    if text.startswith("\ufeff\ufeff"):
+        raise ValueError("SKILL.md has multiple leading UTF-8 byte order marks; save with at most one")
+    text = text.removeprefix("\ufeff")
     metadata, body, body_start_line = _parse_frontmatter(text)
     body, input_schema = _extract_input_schema_declaration(body, body_start_line)
     body, workflow_version = _extract_workflow_version_declaration(body)
@@ -132,11 +140,30 @@ def _fence_content(line: str, *, allow_list_marker: bool):
 
 
 def _fence_aware_lines(body: str, start_line: int):
-    """Conservatively classify top-level and simple nested fenced examples."""
+    """Classify fenced examples and supported HTML comments as inert."""
     fence_char, fence_length = '', 0
     fence_quotes, fence_indent = (), 0
     fence_start = None
+    html_comment = False
+    list_comment = False
+    inline_comment = False
+    comment_start = None
     for line_number, line in enumerate(body.splitlines(), start=start_line):
+        if html_comment:
+            html_comment, tail = _comment_tail(line, 0)
+            if html_comment and '-->' in line:
+                comment_start = line_number
+            if not html_comment and tail < len(line):
+                if list_comment:
+                    raise SkillCommentError('SKILL.md list comment closing line must not contain visible text', 'ambiguous_html_comment', line_number)
+                if inline_comment:
+                    raise SkillCommentError('SKILL.md inline comment closing line must not contain visible text or declarations', 'ambiguous_html_comment', line_number)
+                raise SkillCommentError('SKILL.md standalone comment must not share a line with visible text or declarations', 'ambiguous_html_comment', line_number)
+            if not html_comment:
+                list_comment = False
+                inline_comment = False
+            yield line_number, line, True
+            continue
         if fence_char:
             content, quotes, indent, _ = _fence_content(line, allow_list_marker=False)
             closing = re.fullmatch(r'([`~]{3,})[ \t]*', content)
@@ -147,6 +174,30 @@ def _fence_aware_lines(body: str, start_line: int):
                 fence_char = ''
             yield line_number, line, True
             continue
+        if re.match(r'^ {0,3}<!--(?!\s*skill2workflow\b)', line, re.IGNORECASE):
+            html_comment, tail = _comment_tail(line, line.index('<!--') + 4)
+            if not html_comment and tail < len(line):
+                raise SkillCommentError('SKILL.md standalone comment must not share a line with visible text or declarations', 'ambiguous_html_comment', line_number)
+            if html_comment:
+                comment_start = line_number
+            yield line_number, line, True
+            continue
+        list_start = re.match(
+            r'^(?P<prefix>[ \t]*(?:[-+*][ \t]+(?:\[[ xX]\][ \t]+)?|'
+            r'\[[ xX]\][ \t]+|\d+[.)][ \t]+))<!--(?!\s*skill2workflow\b)',
+            line, re.IGNORECASE,
+        )
+        if list_start:
+            html_comment, tail = _comment_tail(line, list_start.end())
+            if html_comment:
+                list_comment = True
+                comment_start = line_number
+                yield line_number, line, True
+                continue
+            if tail == len(line):
+                yield line_number, line, True
+                continue
+            line = list_start.group('prefix') + line[tail:]
         content, quotes, indent, has_list = _fence_content(line, allow_list_marker=True)
         opening = re.match(r'^(`{3,}|~{3,})(.*)$', content)
         if opening and not (opening.group(1)[0] == '`' and '`' in opening.group(2)):
@@ -156,9 +207,72 @@ def _fence_aware_lines(body: str, start_line: int):
             fence_start = line_number
             yield line_number, line, True
         else:
+            line, html_comment = _strip_inline_comments(line)
+            inline_comment = html_comment
+            if html_comment:
+                comment_start = line_number
             yield line_number, line, False
     if fence_char:
         raise SkillFenceError(fence_start)
+    if html_comment:
+        raise SkillCommentError('Unclosed SKILL.md HTML comment', 'unclosed_html_comment', comment_start)
+
+
+def _comment_tail(line: str, position: int):
+    """Find text after adjacent ordinary comments, preserving reserved markers."""
+    while True:
+        end = line.find('-->', position)
+        if end < 0:
+            return True, len(line)
+        position = end + 3
+        while position < len(line) and line[position] in ' \t':
+            position += 1
+        if not line.startswith('<!--', position) or _RESERVED_COMMENT.match(line, position):
+            return False, position
+        position += 4
+
+
+def _strip_inline_comments(line: str):
+    """Remove ordinary inline comments without touching code spans or annotations."""
+    if '<!--' not in line:
+        return line, False
+    runs = {}
+    for match in re.finditer(r'`+', line):
+        runs.setdefault(len(match.group()), array('I')).append(match.start())
+    pieces = []
+    cursor = 0
+    code_end = -1
+    for match in re.finditer(r'`+|<!--', line):
+        start = match.start()
+        if start < cursor or start < code_end:
+            continue
+        token = match.group()
+        if token[0] == '`':
+            if _markdown_escaped(line, start):
+                continue
+            positions = runs[len(token)]
+            next_index = bisect_right(positions, start)
+            if next_index < len(positions):
+                code_end = positions[next_index] + len(token)
+            continue
+        if _markdown_escaped(line, start):
+            continue
+        if _RESERVED_COMMENT.match(line, start):
+            break
+        pieces.append(line[cursor:start])
+        end = line.find('-->', match.end())
+        if end < 0:
+            return ''.join(pieces), True
+        cursor = end + 3
+    pieces.append(line[cursor:])
+    return ''.join(pieces), False
+
+
+def _markdown_escaped(line: str, position: int) -> bool:
+    index = position - 1
+    while index >= 0 and line[index] == '\\':
+        index -= 1
+    return (position - index - 1) % 2 == 1
 
 
 def _extract_workflow_version_declaration(body: str):
@@ -195,6 +309,8 @@ def _extract_input_schema_declaration(body: str, start_line: int):
             if len(payload.encode('utf-8')) > INPUT_SCHEMA_MAX_BYTES or '<!--' in payload or '-->' in payload:
                 raise ValueError()
             schema = skill_input_schema_contract(load_assertion_json(payload))
+        except SkillNumberPrecisionError as error:
+            raise SkillNumberPrecisionError(line_number, input_schema=True) from error
         except (ValueError, TypeError, OverflowError, RecursionError) as error:
             raise ValueError(SKILL_INPUT_SCHEMA_ERROR) from error
         lines[line_number - start_line] = ''
@@ -213,7 +329,10 @@ def _read_skill_file(path: Path) -> str:
     if before.st_size > MAX_SKILL_FILE_BYTES:
         raise ValueError(f"SKILL.md exceeds {MAX_SKILL_FILE_BYTES} bytes")
 
-    flags = os.O_RDONLY
+    # A checked regular file can be swapped for a FIFO before open.  On
+    # platforms with O_NONBLOCK, avoid waiting for a writer and then reject it
+    # using the descriptor identity/type check below.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     descriptor = os.open(path, flags)
@@ -311,7 +430,16 @@ def _apply_step_annotations(body: str, start_line: int, steps: List[Dict[str, ob
                 if '<!--' in payload or '-->' in payload:
                     raise ValueError('nested comment delimiter')
                 factory = skill_http_action_binding if annotation.group(1).startswith('http ') else skill_http_assertion_binding
-                binding = factory(load_assertion_json(payload))
+                config = load_assertion_json(payload)
+                if isinstance(config, dict) and "retry" in config:
+                    selected[line_number]["http_retry"] = skill_http_retry(config.pop("retry"))
+                binding = factory(config)
+            except SkillNumberPrecisionError as error:
+                raise SkillNumberPrecisionError(line_number) from error
+            except SkillHttpSchemeError as error:
+                raise SkillHttpSchemeError(line_number) from error
+            except SkillHttpTargetError as error:
+                raise SkillHttpTargetError(line_number) from error
             except (ValueError, TypeError, RecursionError, OverflowError) as error:
                 raise ValueError('Invalid Skill step annotation') from error
             selected[line_number].update(node_type='tool_call', connector=binding)

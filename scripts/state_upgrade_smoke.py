@@ -23,6 +23,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from skill2workflow.backup import verify_state_backup
+from skill2workflow._smoke_workspace import run_smoke_workspace_cli
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.migration import inspect_state_upgrade, upgrade_state
 from skill2workflow.schedules import RecurringScheduleStore
@@ -39,8 +40,10 @@ def main(argv=None) -> int:
     parser.add_argument("--work-dir", type=Path, required=True)
     args = parser.parse_args(argv)
 
-    work_dir = args.work_dir.resolve()
-    _reset(work_dir)
+    return run_smoke_workspace_cli(ROOT, args.work_dir, kind='state-upgrade', exercise=_run_in_workspace)
+
+
+def _run_in_workspace(work_dir: Path) -> dict:
     source = work_dir / "legacy-state"
     upgraded = work_dir / "upgraded-state"
     backup = work_dir / "pre-upgrade-backup"
@@ -114,16 +117,7 @@ def main(argv=None) -> int:
     (work_dir / "state-upgrade-smoke.json").write_text(
         json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    print(json.dumps(evidence, ensure_ascii=False, indent=2))
-    return 0 if evidence["status"] == "passed" else 1
-
-
-def _reset(path: Path) -> None:
-    if path in {Path("/"), Path.home()}:
-        raise ValueError("work directory must not be the filesystem root or home directory")
-    if path.exists():
-        shutil.rmtree(path)
-    path.mkdir(parents=True)
+    return evidence
 
 
 def _state_digest(state_dir: Path) -> str:

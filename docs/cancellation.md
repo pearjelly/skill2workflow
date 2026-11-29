@@ -33,6 +33,7 @@ Responses are deliberately compact:
 - HTTP `401`: authentication failed;
 - HTTP `404`: the run does not exist;
 - HTTP `409`: the run is already `completed`, `failed`, or `interrupted` and cannot be rewritten.
+- HTTP `503`: the service is not ready or the original lease is no longer valid. Inspect the run if the cancellation outcome is unconfirmed.
 
 Repeating cancellation is idempotent. It creates one `run_cancel_requested` audit event and one terminal `run_cancelled` event, without a reason, request body, credential, connector response, or workflow payload.
 
@@ -46,7 +47,12 @@ The executor checks the durable request:
 4. after a failed connector attempt and before a retry; and
 5. after a connector result is recorded and before its successor starts.
 
-A `waiting` human gate is safe and becomes `cancelled` immediately. It cannot then be resumed. A concurrent stale save cannot overwrite that decision: SQLite run writes consult the independent cancellation ledger before committing active state.
+A `waiting` human gate is safe and becomes `cancelled` immediately. SQLite
+commits the terminal run and releases any not-yet-saved approval ticket in the
+same transaction. A stale approval cannot overwrite the cancellation, add a
+decision to the event or audit history, or start the next connector. If the
+approval was already saved and execution started, cancellation remains
+cooperative and applies at the next safe point.
 
 The runtime uses a `run_cancellations` table in `runs.sqlite3`, separate from the whole-run JSON snapshot. This avoids losing a request when an executor saves state it loaded earlier. The ledger contains only `run_id`, request/apply timestamps, and the fixed `requested` or `applied` status. It is an additive table within the current layout: older valid state can start without it, and the service creates it before accepting work; backup verification validates its exact columns whenever it is present.
 
@@ -70,11 +76,20 @@ This contract does not provide forceful thread termination, provider-side task d
 
 The service accepts requests on concurrent handler threads so a cancellation can be persisted while another request is executing. SQLite remains the durable serialization boundary. During graceful shutdown, readiness is withdrawn, no new business request or recurring scheduled trigger is admitted, and already accepted handlers or dispatches are allowed to finish before the process releases its lease.
 
+An authenticated cancellation is bound to the original recovered lease.
+It checks that lease again after taking the SQLite run writer lock. A request
+held across takeover, even if the same process later recovers, cannot submit
+the cancellation under the new lease. If a response is lost after commit,
+the durable cancellation and audit recovery rules above still apply.
+
 If the process stops after a request is persisted but before the executor reaches a safe point, Loop 49 takeover records the run as `interrupted`, applies the pending cancellation ledger entry, and fences stale writes. Operators must inspect the run and external provider outcome; neither cancellation nor interruption automatically retries or retracts the external operation.
 
 ## Backup, Observability, And Retention
 
 Verified backups copy the complete `runs.sqlite3` database and validate the cancellation ledger when present. Restores therefore preserve both terminal `cancelled` state and pending requests.
+For older state with a terminal run and a leftover active ticket, verification
+requires matching cancellation or deadline-sweep evidence. Takeover releases
+that ticket without rewriting the terminal result.
 
 Prometheus export includes the fixed low-cardinality run status `cancelled` and HTTP route `run_cancel`; neither exposes a run identifier.
 

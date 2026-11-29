@@ -26,6 +26,8 @@
             <option value="operations-analysis.workflow.json">Operations Analysis</option>
             <option value="http-connector.workflow.json">HTTP Connector</option>
             <option value="http-action-flow.workflow.json">HTTP Action + Typed Input</option>
+            <option value="http-operation-retry.workflow.json">POST With One Retry</option>
+            <option value="two-stage-http.workflow.json">Two Approvals</option>
           </select>
           <button id="load-sample" type="button" aria-describedby="skill-compile-feedback">Load Example</button>
           <label class="file-action">
@@ -63,8 +65,14 @@
               <label for="draft-input-json">Test input JSON</label>
               <textarea id="draft-input-json" rows="5" placeholder="{}" spellcheck="false" aria-describedby="input-check-boundary"></textarea>
               <p id="input-check-boundary">Non-secret data only. Kept in this tab, not in exports; cleared when another workflow loads. A check does not run or publish the workflow, resolve credentials, or prove provider availability.</p>
+              <label class="input-http-checks">
+                <input type="checkbox" id="check-http-mappings" aria-describedby="http-mapping-check-hint" />
+                Also check HTTP mapping details
+              </label>
+              <p id="http-mapping-check-hint">Adds query types, body mappings and size limits to Check input. Check HTTP requests includes these checks and reviews configuration without contacting endpoints.</p>
               <div class="input-review-actions">
                 <button id="check-draft-input" type="button">Check input</button>
+                <button id="check-draft-requests" type="button" aria-describedby="http-mapping-check-hint">Check HTTP requests</button>
                 <button id="clear-draft-input" type="button">Clear input</button>
               </div>
               <p id="input-preflight-status" role="status" aria-live="polite" data-state="unchecked">Not checked.</p>
@@ -82,7 +90,7 @@
               <p class="assertion-method"><span id="node-assertion-method"></span> request</p>
               <label>
                 Endpoint
-                <textarea id="node-assertion-url" rows="2" readonly></textarea>
+                <textarea id="node-assertion-url" rows="2" readonly aria-describedby="assertion-edit-hint"></textarea>
               </label>
               <ol id="node-assertion-rules" class="assertion-rules" aria-label="Required comparisons"></ol>
               <dl class="assertion-transitions" aria-label="Source DSL destinations">
@@ -96,7 +104,7 @@
                   <textarea id="node-assertion-config" rows="8" readonly></textarea>
                 </label>
               </details>
-              <p class="inspector-note">Read-only. Update the Skill or source DSL to change this check. No request is made here.</p>
+              <p class="inspector-note" id="assertion-edit-hint">Read-only. Update the Skill or source DSL to change this check, then reload. No request is made here.</p>
             </section>
             <label>
               Workflow ID
@@ -104,8 +112,9 @@
             </label>
             <label>
               Type
-              <input id="node-type" type="text" readonly />
+              <input id="node-type" type="text" readonly aria-describedby="node-execution-note" />
             </label>
+            <p id="node-execution-note" class="node-execution-note" role="status" aria-live="polite" aria-atomic="true" hidden></p>
             <label>
               Run Status
               <input id="node-status" type="text" readonly />
@@ -124,20 +133,21 @@
             </label>
             <label>
               Node Timeout (ms)
-              <input id="node-timeout" type="number" min="0" max="86400000" step="1" />
+              <input id="node-timeout" type="text" inputmode="numeric" />
             </label>
             <label>
               Action
               <textarea id="node-action" rows="4"></textarea>
             </label>
             <label>
-              Retry Attempts
-              <input id="node-retry-max" type="number" min="0" step="1" />
+              Retries after first attempt
+              <input id="node-retry-max" type="text" inputmode="numeric" placeholder="Use workflow default" aria-describedby="retry-hint" />
             </label>
             <label>
               Retry Backoff (ms)
-              <input id="node-retry-backoff" type="number" min="0" max="60000" step="1" />
+              <input id="node-retry-backoff" type="text" inputmode="numeric" placeholder="Use workflow default" aria-describedby="retry-hint" />
             </label>
+            <p class="node-execution-note" id="retry-hint" hidden>Clear either field to use its workflow default. Enter 0 for no retries or no delay.</p>
             <div id="connector-section" class="form-section">
               <p>Connector</p>
               <label>
@@ -150,15 +160,20 @@
               </label>
               <div id="http-section" class="form-section nested">
                 <p>HTTP Request</p>
+                <p id="request-omissions-hint" class="http-edit-hint" hidden></p>
+                <button id="restore-request-fields" class="http-notice-action" type="button" aria-describedby="request-omissions-hint" hidden>Restore missing fields from DSL</button>
                 <p id="http-request-hint" class="http-edit-hint">Only changed fields are applied. Reset declared values with GET, {} for literal headers, null for no body, or 0 for the default timeout.</p>
                 <label>
                   Method
                   <input id="node-http-method" type="text" placeholder="GET (default)" aria-describedby="http-request-hint" />
                 </label>
-                <label>
-                  URL
-                  <input id="node-http-url" type="text" />
-                </label>
+                <div class="http-url-field">
+                  <label>
+                    URL
+                    <input id="node-http-url" type="text" />
+                  </label>
+                  <span id="http-url-feedback" class="http-url-feedback" hidden>Enter an HTTP(S) URL with a host.</span>
+                </div>
                 <label>
                   Headers JSON
                   <textarea id="node-http-headers" rows="4" placeholder="Not declared" aria-describedby="http-request-hint"></textarea>
@@ -169,21 +184,33 @@
                 </label>
                 <label>
                   Timeout MS
-                  <input id="node-http-timeout" type="number" min="0" step="1" placeholder="5000 (default)" aria-describedby="http-request-hint" />
+                  <input id="node-http-timeout" type="text" inputmode="numeric" placeholder="5000 (default)" aria-describedby="http-request-hint" />
                 </label>
+                <details>
+                  <summary>Review complete connector configuration</summary>
+                  <p class="http-edit-hint">Read-only graph configuration; pending invalid edits are not included. Imported response retention and allowed origins are applied when saving DSL. If omitted, retention defaults to full and no workflow origin allowlist applies; service policy still applies. Review before exporting.</p>
+                  <label>
+                    Connector configuration JSON
+                    <textarea id="node-http-config" rows="8" readonly></textarea>
+                  </label>
+                </details>
               </div>
             </div>
             <label>
               Source
               <textarea id="node-source" rows="4" readonly></textarea>
             </label>
+            <span id="inspector-edit-error" class="http-url-feedback" hidden></span>
           </form>
           <div class="validation-panel">
             <p>Validation</p>
-            <ul id="validation-list"></ul>
+            <ul id="validation-list" aria-live="polite" aria-atomic="true"></ul>
+            <button id="review-pending-edit" class="http-notice-action" type="button" aria-describedby="validation-list" aria-controls="node-form" hidden>Go to unfinished field</button>
+            <button id="review-request-omissions" class="http-notice-action" type="button" aria-describedby="validation-list" aria-controls="node-form" hidden>Review incomplete HTTP request</button>
             <ul aria-label="HTTP request status">
               <li id="http-draft-notice" role="status" aria-live="polite" aria-atomic="true" hidden></li>
             </ul>
+            <button id="find-http-request" class="http-notice-action" type="button" aria-describedby="http-draft-notice" aria-controls="node-form" hidden>Find missing HTTP request</button>
           </div>
           <div id="skill-review-panel" class="validation-panel skill-review-panel" hidden>
             <p>SKILL Compile Review</p>

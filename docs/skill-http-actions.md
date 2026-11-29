@@ -25,14 +25,26 @@ mapping and credential handles, start from the complete
 
 Append one single-line declaration to a nonempty selected Checklist, Workflow,
 or Steps item. The existing section precedence, fence rules, and one-marker
-limit apply. Configuration has exactly `request` plus optional `credentials`;
+limit apply. Configuration has `request` plus optional `credentials` and `retry`;
 unknown fields and malformed, duplicate-key, or nonfinite JSON are rejected
 with `Invalid Skill step annotation`. Literal nested HTML comment delimiters
 are rejected; use JSON Unicode escapes when those characters are data.
 
+Numeric literals must retain their decimal value in the compiled JSON. Ordinary
+round-trippable decimals such as `0.1` are unchanged. An integer-valued decimal
+such as `9007199254740993.0` becomes the exact integer `9007199254740993` rather
+than a rounded float. Other decimals that would round or underflow, such as
+`0.10000000000000001` or `1e-9999`, are refused with the same fixed declaration
+error before output or workspace creation. The CLI adds a source-free line and
+correction; do not reduce a business value's precision unless intended. The
+existing 128-character number-token and nonfinite/overflow boundaries remain.
+This applies to HTTP bodies, assertion expectations and input-schema numbers;
+it does not modify existing Workflow DSL or expand browser numeric support.
+
 The request supports existing HTTP fields:
 
-- `url`: required reviewed HTTP/HTTPS endpoint without embedded credentials;
+- `url`: required reviewed endpoint beginning with lowercase `http://` or
+  `https://`, without embedded credentials, matching the runtime contract;
 - `method`: optional ASCII HTTP token, at most 32 bytes; runtime defaults to
   GET and uppercases the method;
 - `headers`: string names and values, at most 64 entries / 65,536 UTF-8 bytes;
@@ -54,10 +66,51 @@ descriptors and 1,024 UTF-8 bytes per handle. Credential header names count
 toward the request metadata bounds. Body mappings require an object body or
 the omitted/null body that runtime initializes as an object.
 
+Uppercase or mixed-case URL schemes are now refused in Skill declarations:
+earlier versions could compile them, but the existing runtime rejected them.
+This does not change Workflow DSL validation or runtime behavior.
+
+Path text must be percent-encoded when it contains spaces, controls or
+non-ASCII characters. A query without query mappings has the same requirement;
+query mappings normalize and encode the existing query at execution. Explicit
+declarations with an unescaped request target are refused during Skill
+compilation. Existing Workflow DSL validation remains unchanged; execution
+rejects an unescaped final target before resolving credentials.
+Raw tabs in the URL before its fragment are rejected even when query mappings
+are present, because URL parsing would silently remove them; use `%09` for
+an intentional tab in a path or query.
+
 Compilation copies bindings, preserves original source lines, and removes
 the marker from node title/description/ID. Parsed configuration values do not
 become inferred rules or tool/approval/verification hints. Ordinary HTTP actions
 do not count as verification nodes merely because a request completed.
+
+## Declare a retry
+
+Place `"retry":{"max_attempts":1,"backoff_ms":25}` **beside** `request` in
+an explicit `http` or `http_assert` step. It compiles to the existing
+`node.retry` policy, not a request field. The required `max_attempts` is
+an integer from 0 to 3 and counts **retries after the first attempt**.
+Optional `backoff_ms` is a fixed integer delay from 0 to 60,000 ms. Booleans,
+nulls, unknown keys, and out-of-range values are rejected, not clamped.
+Omitting `retry` keeps the compiled default of zero retries. This authoring
+limit does not change the range of hand-authored Workflow DSL.
+
+One approval covers the whole node visit. The executor can retry any failed
+connector result, including a 4xx or mismatching JSON assertion: there is no
+new status filter, second approval, or promise of exactly-once writes. Before
+enabling retries on writes, verify how the provider handles duplicate requests.
+The [bundled example](../examples/skills/http-operation-retry/SKILL.md) uses
+a caller-issued `operation_id` mapped to the body. The provider must record
+the key and effect atomically, recognize the same payload on retry, reject
+changed payloads for an existing key, and retain keys for the replay window.
+A trigger idempotency key deduplicates run admission, not provider effects.
+If your API requires a per-operation **header** instead, this body mapping
+does not implement its contract; do not enable retries on that basis.
+
+Run [the local rehearsal](examples.md#rehearse-a-post-after-an-ambiguous-response)
+to observe the receiver's effect count. Inspect the compiled policy before
+publishing with `skill2workflow explain workflow.json --format text --execution-notes`.
 
 ## Review, Publish, And Run
 

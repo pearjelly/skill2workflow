@@ -7,7 +7,6 @@ import argparse
 import hashlib
 import json
 import os
-import shutil
 import socket
 import stat
 import subprocess
@@ -20,6 +19,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from skill2workflow.service_bootstrap import initialize_service_workspace
+from skill2workflow._smoke_workspace import run_smoke_workspace_cli
 
 
 DEFAULT_WORK_DIR = Path("/tmp/skill2workflow-service-doctor-loop53")
@@ -31,9 +31,12 @@ def main(argv=None) -> int:
     parser.add_argument("--no-reset", action="store_true")
     args = parser.parse_args(argv)
 
+    return run_smoke_workspace_cli(REPO_ROOT, args.work_dir, kind='service-doctor', exercise=_run_in_workspace,
+                                   reset=not args.no_reset, require_new=args.no_reset)
+
+
+def _run_in_workspace(work_dir: Path) -> dict:
     repo_root = REPO_ROOT
-    work_dir = args.work_dir.resolve()
-    _prepare_work_dir(repo_root, work_dir, reset=not args.no_reset)
     port = _available_port()
     workspace = work_dir / "runtime"
     initialized = initialize_service_workspace(workspace, port=port)
@@ -90,18 +93,11 @@ def main(argv=None) -> int:
     }
     if not all(checks.values()):
         raise RuntimeError("service Doctor evidence checks failed")
-    print(
-        json.dumps(
-            {
-                "schema_version": "skill2workflow-service-doctor-evidence-0.1.0",
-                "status": "passed",
-                "checks": checks,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
-    return 0
+    return {
+        "schema_version": "skill2workflow-service-doctor-evidence-0.1.0",
+        "status": "passed",
+        "checks": checks,
+    }
 
 
 def _run_doctor(repo_root: Path, config_file: Path):
@@ -153,16 +149,6 @@ def _available_port() -> int:
         return int(listener.getsockname()[1])
     finally:
         listener.close()
-
-
-def _prepare_work_dir(repo_root: Path, work_dir: Path, *, reset: bool) -> None:
-    if work_dir == Path(work_dir.anchor) or work_dir == repo_root or repo_root in work_dir.parents:
-        raise ValueError("service Doctor work directory must be outside the repository")
-    if work_dir.exists():
-        if not reset:
-            raise ValueError("service Doctor work directory already exists")
-        shutil.rmtree(work_dir)
-    work_dir.mkdir(mode=0o700, parents=True)
 
 
 if __name__ == "__main__":

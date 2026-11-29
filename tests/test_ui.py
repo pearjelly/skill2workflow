@@ -1,15 +1,20 @@
 import hashlib
+import http.client
 import json
 import os
+import socket
 import threading
 import tempfile
 from http.server import BaseHTTPRequestHandler
+from contextlib import closing
 from tests.http_fixtures import HTTPServer
 import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import TestCase
+from unittest.mock import patch
 
+from skill2workflow.artifact_io import publication_candidate_checksum
 from skill2workflow.cli import main
 from skill2workflow.compiler import validate_workflow
 from skill2workflow.ui import (
@@ -29,6 +34,85 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class UiTests(TestCase):
+    def test_localhost_binds_numeric_loopback_without_name_resolution(self):
+        class Ready(Exception):
+            pass
+
+        real_bind, observed = socket.socket.bind, []
+
+        def bind(sock, address):
+            observed.append(address)
+            return real_bind(sock, address)
+
+        with patch.object(socket.socket, 'bind', new=bind):
+            with self.assertRaises(Ready):
+                serve_ui(host='LOCALHOST', port=0, once=True,
+                         ready_callback=lambda _server: (_ for _ in ()).throw(Ready()))
+        self.assertEqual(observed[0][0], '127.0.0.1')
+
+    def test_ui_serves_ipv6_loopback_in_single_and_threaded_modes(self):
+        if not socket.has_ipv6:
+            self.skipTest('IPv6 unavailable')
+        try:
+            with closing(socket.socket(socket.AF_INET6, socket.SOCK_STREAM)) as probe:
+                probe.bind(('::1', 0))
+        except OSError:
+            self.skipTest('IPv6 loopback unavailable')
+
+        for once in (True, False):
+            with self.subTest(once=once):
+                ready = threading.Event()
+                observed = {}
+
+                def on_ready(server):
+                    observed['server'] = server
+                    server.timeout = 2
+                    ready.set()
+
+                def run():
+                    try:
+                        serve_ui(host='::1', port=0, once=once, ready_callback=on_ready)
+                    except Exception as error:
+                        observed['error'] = error
+                        ready.set()
+
+                with patch('socket.getfqdn', side_effect=AssertionError('unexpected reverse DNS')):
+                    thread = threading.Thread(target=run, daemon=True)
+                    thread.start()
+                    self.assertTrue(ready.wait(3))
+                    self.assertNotIn('error', observed)
+                    server = observed['server']
+                    try:
+                        with closing(http.client.HTTPConnection('::1', server.server_port, timeout=3)) as connection:
+                            connection.request('GET', '/web/index.html')
+                            response = connection.getresponse()
+                            self.assertEqual(response.status, 200)
+                            self.assertIn(b'Workflow DSL Visual Editor', response.read())
+                    finally:
+                        if not once:
+                            server.shutdown()
+                        thread.join(timeout=3)
+                    self.assertFalse(thread.is_alive())
+                    self.assertNotIn('error', observed)
+
+    def test_ui_binds_both_server_modes_without_reverse_dns(self):
+        class Ready(Exception):
+            pass
+
+        for once in (True, False):
+            with self.subTest(once=once):
+                seen = []
+
+                def ready(server):
+                    seen.append((server.server_name, server.server_port))
+                    raise Ready()
+
+                with patch('socket.getfqdn', side_effect=AssertionError('unexpected reverse DNS')):
+                    with self.assertRaises(Ready):
+                        serve_ui(host='127.0.0.1', port=0, once=once, ready_callback=ready)
+                self.assertEqual(seen[0][0], '127.0.0.1')
+                self.assertGreater(seen[0][1], 0)
+
     def test_ui_compile_excludes_indented_fenced_checklist_examples(self):
         markdown = ('## Checklist\n1. Prepare output\n    ~~~~markdown\n'
                     '    2. Run private nested example\n    ~~~~\n'
@@ -53,6 +137,18 @@ class UiTests(TestCase):
         self.assertEqual(compiled['review']['ordered_step_count'], 3)
         self.assertEqual(compiled['review']['hard_gate_count'], 0)
         self.assertNotIn(b'private example', raw)
+
+    def test_ui_compile_utf8_signature_matches_unmarked_and_keeps_frontmatter_refusals(self):
+        skill = '---\nname: dispatch-review\n---\n## Steps\n1. Ask for approval\n'
+        code, plain = self._post_local_skill_compile(skill)
+        self.assertEqual(code, 200)
+        self.assertEqual(self._post_local_skill_compile('\ufeff' + skill), (200, plain))
+        malformed = '\ufeff---\nname: reviewed\nname: private-canary\n---\n'
+        status, error = self._post_local_skill_compile(malformed, diagnostics=True)
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(error)['diagnostic']['line'], 3)
+        self.assertNotIn(b'private-canary', error)
+        self.assertEqual(self._post_local_skill_compile('\ufeff\ufeff' + skill)[0], 400)
 
     def test_ui_compile_preserves_frontmatter_scope_and_refuses_duplicate_identity(self):
         status, raw = self._post_local_skill_compile('---\nname: intended-name\ndescription: >-\n  First sentence.\n  Next sentence.\nmetadata:\n  name: private-metadata-canary\n---\n## Steps\n1. Review\n')
@@ -97,10 +193,24 @@ class UiTests(TestCase):
         self.assertIn('id="node-assertion-config" rows="8" readonly', page)
         self.assertIn('aria-label="Required comparisons"', page)
         self.assertIn('aria-label="Source DSL destinations"', page)
-        self.assertIn('renderHttpAssertionReview(node, connector);', app)
+        self.assertIn('readonly aria-describedby="assertion-edit-hint"', page)
+        self.assertIn('id="assertion-edit-hint"', page)
         self.assertIn('els.httpSection.hidden = !connector || connector.id !== "http";', app)
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn('node --test tests/test_*.cjs', workflow)
+
+    def test_selected_node_execution_note_is_read_only_adjacent_and_accessible(self):
+        page = (ROOT / 'web/index.html').read_text(encoding='utf-8')
+        app = (ROOT / 'web/app.js').read_text(encoding='utf-8')
+        styles = (ROOT / 'web/styles.css').read_text(encoding='utf-8')
+        self.assertLess(page.index('id="node-type"'), page.index('id="node-execution-note"'))
+        self.assertLess(page.index('id="node-execution-note"'), page.index('id="node-status"'))
+        self.assertIn('readonly aria-describedby="node-execution-note"', page)
+        self.assertIn('role="status" aria-live="polite" aria-atomic="true" hidden', page)
+        self.assertIn('renderNodeExecutionNote(selectedNode);', app)
+        self.assertIn('renderNodeExecutionNote(node);', app)
+        self.assertIn('Execution behavior requires the source Workflow DSL.', app)
+        self.assertIn('.node-execution-note {', styles)
 
     def test_graph_export_materializes_live_titles_and_announces_completion(self):
         app = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
@@ -108,8 +218,8 @@ class UiTests(TestCase):
         end = app.index("  async function saveWorkflow()", start)
         save_source = app[start:end]
         self.assertIn("node.title = liveNode.title", save_source)
-        self.assertLess(save_source.index("workflowDslFromGraph()"), save_source.index("graph.serialize()"))
-        self.assertLess(save_source.index("syncInspectorToSelectedNode(true)"), save_source.index("graph.serialize()"))
+        self.assertLess(save_source.index("workflowDslFromGraph("), save_source.index("graph.serialize()"))
+        self.assertLess(save_source.index("syncInspectorToSelectedNode()"), save_source.index("graph.serialize()"))
         self.assertLess(save_source.index("node.title = liveNode.title"), save_source.index("downloadJson("))
         self.assertGreater(save_source.index('setStatus("Graph saved", "valid")'), save_source.index("downloadJson("))
 
@@ -134,6 +244,18 @@ class UiTests(TestCase):
         status, raw = self._post_local_skill_compile('## Steps\n1. private-source <!-- skill2workflow: http_assert {} -->\n')
         self.assertEqual(status, 400)
         self.assertEqual(json.loads(raw), {'error': 'skill compile rejected'})
+
+    def test_http_skill_compile_refuses_non_executable_scheme_without_disclosure(self):
+        for connector in ('http', 'http_assert'):
+            config = {'request': {'url': 'HTTPS://private-canary.invalid/path'}}
+            if connector == 'http_assert':
+                config['assertions'] = [{'path': '/ready', 'equals': True}]
+            skill = '## Steps\n1. Check <!-- skill2workflow: ' + connector + ' ' + json.dumps(config) + ' -->\n'
+            with self.subTest(connector=connector):
+                status, raw = self._post_local_skill_compile(skill)
+                self.assertEqual(status, 400)
+                self.assertEqual(json.loads(raw), {'error': 'skill compile rejected'})
+                self.assertNotIn('private-canary', raw.decode('utf-8'))
 
     def test_explicit_chinese_approval_and_fixed_annotation_errors(self):
         status, raw = self._post_local_skill_compile(
@@ -178,7 +300,7 @@ class UiTests(TestCase):
         stage_source = app[start:end]
 
         self.assertIn('new TextDecoder("utf-8", { fatal: true })', stage_source)
-        self.assertIn("await file.arrayBuffer()", stage_source)
+        self.assertIn("await deadline.wait(file.arrayBuffer())", stage_source)
         self.assertNotIn("file.text()", stage_source)
         self.assertIn("cannot verify UTF-8 SKILL.md input", stage_source)
 
@@ -271,6 +393,67 @@ class UiTests(TestCase):
         for query in ("status=waiting", "cursor=", "cursor=abc&cursor=def", "cursor=abc%2Fdef"):
             with self.subTest(query=query), self.assertRaises(ValueError):
                 _parse_live_run_page_cursor(query)
+
+    def test_live_run_page_cursor_matches_service_length_without_relaxing_audit(self):
+        from skill2workflow.dashboard import _encode_run_page_cursor, _decode_run_page_cursor
+
+        identity = {"updated_at": "2026-10-28T00:00:00+00:00", "run_id": "run_" + "x" * 124}
+        cursor = _encode_run_page_cursor(identity)
+        self.assertGreater(len(cursor), 128)
+        self.assertLessEqual(len(cursor), 512)
+        self.assertEqual(_decode_run_page_cursor(cursor), (identity["updated_at"], identity["run_id"]))
+        for value in (cursor, "a" * 129, "a" * 512):
+            self.assertEqual(_parse_live_run_page_cursor("cursor=" + value), value)
+        for query in ("cursor=" + "a" * 513, "cursor=" + cursor + "&status=waiting",
+                      "cursor=" + cursor + "&cursor=" + cursor, "cursor=abc%2Fdef", "cursor=abc%00def"):
+            with self.subTest(query=query), self.assertRaises(ValueError):
+                _parse_live_run_page_cursor(query)
+        self.assertEqual(_parse_live_audit_page_cursor("cursor=" + "a" * 128), "a" * 128)
+        for value in (cursor, "a" * 129, "a" * 512):
+            with self.subTest(audit_length=len(value)), self.assertRaises(ValueError):
+                _parse_live_audit_page_cursor("cursor=" + value)
+
+    def test_live_run_page_proxy_forwards_service_generated_long_cursor_unchanged(self):
+        from skill2workflow.dashboard import _encode_run_page_cursor
+
+        cursor = _encode_run_page_cursor({"updated_at": "2026-10-28T00:00:00+00:00", "run_id": "run_" + "x" * 124})
+        page = {"schema_version": "skill2workflow-run-list-0.2.0", "filters": {"status": "", "workflow_id": ""}, "runs": [],
+                "summary": {"total": 0, "status_counts": dict.fromkeys(("created", "running", "waiting", "completed", "failed", "cancelled", "interrupted", "other"), 0)},
+                "window": {"max_items": 100, "total": 0, "returned": 0, "has_more": False, "next_cursor": None}}
+        with tempfile.TemporaryDirectory() as directory:
+            token_file = Path(directory) / "ingress.token"
+            token_file.write_text("ui-long-cursor-test-token-01234567890123456789\n", encoding="utf-8")
+            os.chmod(token_file, 0o600)
+            for value, status in ((cursor, 200), ("a" * 512, 200), ("a" * 513, 404)):
+                with self.subTest(cursor_length=len(value)), patch("skill2workflow.ui.fetch_run_page", return_value=page) as fetch:
+                    ready, observed = threading.Event(), {}
+
+                    def on_ready(server):
+                        server.timeout = 2
+                        observed["server"] = server
+                        ready.set()
+
+                    thread = threading.Thread(target=serve_ui, kwargs={"host": "127.0.0.1", "port": 0, "once": True,
+                        "service_url": "http://127.0.0.1:1", "auth_token_file": token_file, "ready_callback": on_ready}, daemon=True)
+                    thread.start()
+                    self.assertTrue(ready.wait(3))
+                    try:
+                        with closing(http.client.HTTPConnection("127.0.0.1", observed["server"].server_port, timeout=3)) as connection:
+                            connection.request("GET", "/api/v1/run-page?cursor=" + value)
+                            result = connection.getresponse()
+                            self.assertEqual(result.status, status)
+                            body = result.read()
+                            self.assertNotIn(b"ui-long-cursor-test-token", body)
+                            if status == 200:
+                                self.assertEqual(json.loads(body), page)
+                                self.assertEqual(result.getheader("Cache-Control"), "no-store")
+                    finally:
+                        thread.join(3)
+                    self.assertFalse(thread.is_alive())
+                    if status == 200:
+                        fetch.assert_called_once_with("http://127.0.0.1:1", token_file, max_items=100, cursor=value)
+                    else:
+                        fetch.assert_not_called()
 
     def test_live_audit_page_cursor_parser_accepts_only_one_opaque_cursor(self):
         self.assertEqual(_parse_live_audit_page_cursor(""), "")
@@ -2273,18 +2456,18 @@ class UiTests(TestCase):
 
     def test_live_proxy_publishes_workflow_without_browser_token(self):
         observed = {}
-        release = {
-            "schema_version": "skill2workflow-workflow-release-0.1.0",
-            "workflow_id": "workflow_demo",
-            "version": "0.3.0",
-            "status": "published",
-            "checksum": "c" * 64,
-        }
         workflow = {
             "schema_version": "0.1.0",
             "workflow": {"id": "workflow_demo", "version": "0.3.0"},
             "entry": "start",
             "nodes": [],
+        }
+        release = {
+            "schema_version": "skill2workflow-workflow-release-0.1.0",
+            "workflow_id": "workflow_demo",
+            "version": "0.3.0",
+            "status": "published",
+            "checksum": publication_candidate_checksum(workflow),
         }
 
         class UpstreamHandler(BaseHTTPRequestHandler):
@@ -2544,10 +2727,16 @@ class UiTests(TestCase):
 
     def test_live_proxy_reviews_staged_workflow_target_without_browser_token(self):
         observed = {}
+        workflow = {
+            "schema_version": "0.1.0",
+            "workflow": {"id": "workflow_demo", "version": "0.3.0"},
+            "entry": "start",
+            "nodes": [],
+        }
         review = {
             "schema_version": "skill2workflow-workflow-release-target-review-0.1.0",
             "workflow": {"id": "workflow_demo", "version": "0.3.0"},
-            "candidate_checksum": "a" * 64,
+            "candidate_checksum": publication_candidate_checksum(workflow),
             "target": {"state": "conflict", "published_checksum": "b" * 64},
             "publication_ready": False,
             "empty_trigger_ready": False,
@@ -2568,12 +2757,6 @@ class UiTests(TestCase):
                 "credentials_resolved": False,
                 "raw_values_included": False,
             },
-        }
-        workflow = {
-            "schema_version": "0.1.0",
-            "workflow": {"id": "workflow_demo", "version": "0.3.0"},
-            "entry": "start",
-            "nodes": [],
         }
 
         class UpstreamHandler(BaseHTTPRequestHandler):

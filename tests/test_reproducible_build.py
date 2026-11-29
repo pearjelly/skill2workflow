@@ -22,10 +22,11 @@ class ReproducibleBuildTests(TestCase):
             repo = root / "repo"
             work = root / "work"
             repo.mkdir()
+            builders = []
 
             class FakeEnvBuilder:
-                def __init__(self, **_kwargs):
-                    pass
+                def __init__(self, **kwargs):
+                    builders.append(kwargs)
 
                 def create(self, target):
                     binary_dir = Path(target) / ("Scripts" if os.name == "nt" else "bin")
@@ -48,6 +49,7 @@ class ReproducibleBuildTests(TestCase):
             ):
                 result = run_reproducible_build(repo, work)
 
+            self.assertEqual(builders, [dict(with_pip=True, clear=True, symlinks=os.name != 'nt')])
             self.assertTrue(result["ok"])
             self.assertTrue(result["builds_equal"])
             self.assertEqual(result["builds_compared"], 2)

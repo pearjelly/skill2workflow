@@ -49,6 +49,7 @@ skill2workflow = "skill2workflow.cli:main"
 where = ["src"]
 
 [tool.setuptools.data-files]
+"share/skill2workflow/schemas" = ["schemas/service-config-0.2.0.schema.json"]
 "share/skill2workflow/web" = [
   "web/app.js",
   "web/control.css",
@@ -70,3 +71,11 @@ where = ["src"]
 "share/skill2workflow/examples/workflows" = [
   "examples/workflows/*.json",
 ]
+"share/skill2workflow/examples/skills/approval-flow" = ["examples/skills/approval-flow/SKILL.md"]
+"share/skill2workflow/examples/skills/customer-service-escalation" = ["examples/skills/customer-service-escalation/SKILL.md"]
+"share/skill2workflow/examples/skills/http-action-flow" = ["examples/skills/http-action-flow/SKILL.md"]
+"share/skill2workflow/examples/skills/http-operation-retry" = ["examples/skills/http-operation-retry/SKILL.md"]
+"share/skill2workflow/examples/skills/operations-analysis" = ["examples/skills/operations-analysis/SKILL.md"]
+"share/skill2workflow/examples/skills/risk-review" = ["examples/skills/risk-review/SKILL.md"]
+"share/skill2workflow/examples/skills/sales-follow-up" = ["examples/skills/sales-follow-up/SKILL.md"]
+"share/skill2workflow/examples/skills/two-stage-http" = ["examples/skills/two-stage-http/SKILL.md"]

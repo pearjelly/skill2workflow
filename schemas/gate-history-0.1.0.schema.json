@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/gate-history-0.1.0.json",
+  "title": "A page of visits to human gates in one saved run",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "run_status", "total_visits", "visits", "next_before_waiting_sequence"],
+  "$defs": {
+    "seq": {"type": "integer", "minimum": 1, "maximum": 100000},
+    "maybeSeq": {"anyOf": [{"$ref": "#/$defs/seq"}, {"type": "null"}]}
+  },
+  "properties": {
+    "schema_version": {"const": "skill2workflow-gate-history-0.1.0"},
+    "run_id": {"type": "string", "pattern": "^run_[A-Za-z0-9_-]{1,123}$"},
+    "run_status": {"enum": ["created", "running", "waiting", "completed", "failed", "cancelled", "interrupted"]},
+    "total_visits": {"type": "integer", "minimum": 0, "maximum": 100000},
+    "next_before_waiting_sequence": {"$ref": "#/$defs/maybeSeq"},
+    "visits": {
+      "type": "array", "maxItems": 10,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["gate_node", "waiting_event_sequence", "status", "decision_event_sequence"],
+        "properties": {
+          "gate_node": {"type": "string", "minLength": 1, "maxLength": 512},
+          "waiting_event_sequence": {"$ref": "#/$defs/seq"},
+          "decision_event_sequence": {"$ref": "#/$defs/maybeSeq"},
+          "status": {"enum": ["approved", "rejected", "waiting", "stopped_without_decision"]}
+        },
+        "if": {"properties": {"status": {"enum": ["approved", "rejected"]}}},
+        "then": {"properties": {"decision_event_sequence": {"$ref": "#/$defs/seq"}}},
+        "else": {"properties": {"decision_event_sequence": {"type": "null"}}}
+      }
+    }
+  },
+  "allOf": [
+    {"if": {"properties": {"total_visits": {"const": 0}}},
+     "then": {"properties": {"visits": {"maxItems": 0}, "next_before_waiting_sequence": {"type": "null"}}}},
+    {"if": {"properties": {"next_before_waiting_sequence": {"type": "integer"}}},
+     "then": {"properties": {"visits": {"minItems": 10}, "total_visits": {"minimum": 11}}}}
+  ]
+}

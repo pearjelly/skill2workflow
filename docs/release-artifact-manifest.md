@@ -43,6 +43,11 @@ private/state-like paths, unexpected top-level trees, mismatched `dist-info`
 identity, and runtime dependencies outside the package's zero-dependency
 contract.
 
+For provenance, an earlier complete UI/example inventory without the service
+configuration schema remains recognizable. Qualifying a **new build** also
+requires that schema to match the checkout. Neither check allows extra schema
+files or a partial UI/example inventory in a populated data area.
+
 ## Verification boundary
 
 A user can hash the downloaded wheel with any standard SHA-256 tool and compare

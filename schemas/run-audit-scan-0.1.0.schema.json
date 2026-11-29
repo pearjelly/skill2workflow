@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/run-audit-scan-0.1.0.json",
+  "title": "skill2workflow bounded run audit scan",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "status", "summary", "first_attention_run_id", "window"],
+  "properties": {
+    "schema_version": {"const": "skill2workflow-run-audit-scan-0.1.0"},
+    "status": {"enum": ["clean", "attention", "incomplete"]},
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["checked_runs", "attention_runs", "missing_events", "duplicate_events", "unexpected_events"],
+      "properties": {
+        "checked_runs": {"type": "integer", "minimum": 0, "maximum": 3200},
+        "attention_runs": {"type": "integer", "minimum": 0, "maximum": 3200},
+        "missing_events": {"type": "integer", "minimum": 0},
+        "duplicate_events": {"type": "integer", "minimum": 0},
+        "unexpected_events": {"type": "integer", "minimum": 0}
+      }
+    },
+    "first_attention_run_id": {"type": ["string", "null"], "pattern": "^run_[A-Za-z0-9_-]{1,124}$"},
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_pages", "pages_checked", "started_from_cursor", "stop_reason", "next_cursor"],
+      "properties": {
+        "max_pages": {"type": "integer", "minimum": 1, "maximum": 100},
+        "pages_checked": {"type": "integer", "minimum": 0, "maximum": 100},
+        "started_from_cursor": {"type": "boolean"},
+        "stop_reason": {"enum": ["end", "page_limit", "page_unavailable", "interrupted"]},
+        "next_cursor": {"type": ["string", "null"], "pattern": "^audit1_run_[A-Za-z0-9_-]{1,124}$"}
+      }
+    }
+  },
+  "if": {"properties": {"window": {"properties": {"stop_reason": {"const": "end"}}}}},
+  "then": {"properties": {"status": {"enum": ["clean", "attention"]}, "window": {"properties": {"next_cursor": {"type": "null"}}}}},
+  "else": {"properties": {"status": {"const": "incomplete"}}}
+}

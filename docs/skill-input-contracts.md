@@ -54,6 +54,14 @@ No invalid declaration is partially compiled, and CLI refusal leaves an existing
 output artifact unchanged. The local editor compile endpoint retains its fixed
 `skill compile rejected` response without source values.
 
+Numeric bounds and enum literals must preserve their decimal value in compiled
+JSON. Ordinary canonical decimals retain their types; an integer-valued
+decimal that would round as a float is preserved as an exact integer. Other
+precision-losing or underflowing values are refused with the fixed declaration
+error, and the CLI adds a source-free original line and correction. This
+compilation boundary does not coerce trigger input or recover precision in
+already-loaded DSL; see [numeric declaration rules](skill-http-actions.md#declaration-contract).
+
 The active declaration is removed before guidance inference, not interpreted
 as approval, verification, a hard gate or a tool hint. Its strings remain data.
 Node source lines are preserved. The compiler revalidates explicit IR and copies

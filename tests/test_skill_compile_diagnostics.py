@@ -1,4 +1,6 @@
+import ast
 import json
+import re
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -13,10 +15,373 @@ from tests import test_ui as ui_tests
 
 VERSION = 'skill2workflow-skill-compile-diagnostic-0.1.0'
 EXTENDED_VERSION = 'skill2workflow-skill-compile-diagnostic-0.2.0'
+HTTP_VERSION = 'skill2workflow-skill-compile-diagnostic-0.3.0'
 DUPLICATE = '---\nname: reviewed\ndescription: Synthetic example.\nname: private-value-canary\n---\n## Steps\n1. Review\n'
 
 
 class SkillCompileDiagnosticTests(TestCase):
+    def test_number_precision_diagnostic_is_opt_in_and_source_free(self):
+        from tests.test_skill_number_precision import source
+        for kind in ('http_assert', 'http', 'input_schema'):
+            for version in (None, '0.2.0', '0.3.0', '0.4.0', '0.5.0', '0.6.0'):
+                with self.subTest(kind=kind, version=version):
+                    status, raw = self.post(source(kind, '0.10000000000000001'), True, version)
+                    self.assertEqual(status, 400)
+                    self.assertEqual(json.loads(raw), {'error': 'skill compile rejected', 'diagnostic': {
+                        'schema_version': 'skill2workflow-skill-compile-diagnostic-' + (version or '0.1.0'),
+                        'code': 'number_precision_loss' if version == '0.6.0' else 'skill_invalid',
+                        'line': (4 if kind == 'input_schema' else 5) if version == '0.6.0' else None}})
+                    self.assertNotIn(b'private-', raw)
+                    self.assertNotIn(b'0.10000000000000001', raw)
+        self.assertEqual(self.post(source('http_assert', '0.1'), True, '0.6.0'),
+                         self.post(source('http_assert', '0.1')))
+
+    def test_number_diagnostic_schema_adds_only_one_reason(self):
+        root = Path(__file__).resolve().parent.parent / 'schemas'
+        old = json.loads((root / 'skill-compile-diagnostic-0.5.0.schema.json').read_text())
+        new = json.loads((root / 'skill-compile-diagnostic-0.6.0.schema.json').read_text())
+        self.assertEqual(set(new['properties']['code']['enum']) - set(old['properties']['code']['enum']), {'number_precision_loss'})
+        self.assertEqual(new['properties']['line'], old['properties']['line'])
+        self.assertEqual(new['required'], old['required'])
+        self.assertFalse(new['additionalProperties'])
+
+    def test_number_diagnostic_preserves_prior_reasons_and_checks_evidence(self):
+        from skill2workflow.frontmatter import (SkillNumberPrecisionError, SkillCommentError, SkillFenceError,
+                                               SkillHttpSchemeError, SkillHttpTargetError, skill_compile_diagnostic)
+        version = 'skill2workflow-skill-compile-diagnostic-0.6.0'
+        for error, code in ((SkillNumberPrecisionError(2), 'number_precision_loss'),
+                            (SkillCommentError('private-canary', 'unclosed_html_comment', 2), 'unclosed_html_comment'),
+                            (SkillFenceError(2), 'unclosed_fence'), (SkillHttpSchemeError(2), 'http_scheme_case'),
+                            (SkillHttpTargetError(2), 'http_target_unescaped')):
+            self.assertEqual(skill_compile_diagnostic(error, number_extended=True),
+                             {'schema_version': version, 'code': code, 'line': 2})
+        for line in (None, True, 0, -1, 2097154, 'private-canary', []):
+            error = SkillNumberPrecisionError(line)
+            error.args = ('private-exception-canary',)
+            self.assertEqual(skill_compile_diagnostic(error, number_extended=True),
+                             {'schema_version': version, 'code': 'skill_invalid', 'line': None})
+
+    def test_comment_diagnostics_are_opt_in_bounded_and_source_free(self):
+        cases = (
+            ('## Steps\n1. Prepare\n<!-- private-canary\n', 'unclosed_html_comment', 3),
+            ('## Steps\n1. Prepare <!-- private-canary\n', 'unclosed_html_comment', 2),
+            ('## Steps\n1. Prepare\n<!-- one\n--> <!-- private-canary\n', 'unclosed_html_comment', 4),
+            ('## Steps\n1. Prepare\n<!-- private-canary --> visible\n', 'ambiguous_html_comment', 3),
+            ('## Steps\n1. <!-- private-canary\n--> visible\n', 'ambiguous_html_comment', 3),
+            ('## Steps\n1. Prepare <!-- private-canary\n--> visible\n', 'ambiguous_html_comment', 3),
+        )
+        for source, code, line in cases:
+            for version in (None, '0.2.0', '0.3.0', '0.4.0', '0.5.0'):
+                with self.subTest(code=code, version=version, line=line):
+                    status, raw = self.post(source, True, version)
+                    self.assertEqual(status, 400)
+                    self.assertEqual(json.loads(raw)['diagnostic'], {
+                        'schema_version': 'skill2workflow-skill-compile-diagnostic-' + (version or '0.1.0'),
+                        'code': code if version == '0.5.0' else 'skill_invalid',
+                        'line': line if version == '0.5.0' else None})
+                    self.assertNotIn(b'private-canary', raw)
+        source = '## Steps\n1. Review\n'
+        self.assertEqual(self.post(source, True, '0.5.0'), self.post(source))
+
+    def test_comment_diagnostic_schema_is_an_additive_extension(self):
+        root = Path(__file__).resolve().parent.parent / 'schemas'
+        old = json.loads((root / 'skill-compile-diagnostic-0.4.0.schema.json').read_text())
+        new = json.loads((root / 'skill-compile-diagnostic-0.5.0.schema.json').read_text())
+        self.assertEqual(new['properties']['schema_version']['const'], 'skill2workflow-skill-compile-diagnostic-0.5.0')
+        self.assertEqual(set(new['properties']['code']['enum']) - set(old['properties']['code']['enum']),
+                         {'unclosed_html_comment', 'ambiguous_html_comment'})
+        self.assertEqual(new['properties']['line'], old['properties']['line'])
+        self.assertEqual(new['required'], old['required'])
+        self.assertFalse(new['additionalProperties'])
+
+    def test_comment_diagnostic_keeps_prior_reasons_and_rejects_invalid_evidence(self):
+        from skill2workflow.frontmatter import SkillCommentError, SkillFenceError, SkillHttpSchemeError, SkillHttpTargetError, skill_compile_diagnostic
+        version = 'skill2workflow-skill-compile-diagnostic-0.5.0'
+        for error, code in ((SkillFenceError(2), 'unclosed_fence'),
+                            (SkillHttpSchemeError(2), 'http_scheme_case'),
+                            (SkillHttpTargetError(2), 'http_target_unescaped')):
+            self.assertEqual(skill_compile_diagnostic(error, comment_extended=True),
+                             {'schema_version': version, 'code': code, 'line': 2})
+        for code, line in (('unclosed_html_comment', True), ('unclosed_html_comment', 0),
+                           ('unclosed_html_comment', 2097154), ('private-canary', 2),
+                           (None, 2)):
+            result = skill_compile_diagnostic(SkillCommentError('private-message', code, line), comment_extended=True)
+            self.assertEqual(result, {'schema_version': version, 'code': 'skill_invalid', 'line': None})
+
+    def test_inline_comment_compile_boundary_is_value_free(self):
+        text = ('---\nname: reviewed\n---\n## Steps\n1. Prepare <!-- private-hidden\n'
+                '2. private-canary approve\n-->\n2. Deliver\n')
+        status, raw = self.post(text, True)
+        self.assertEqual(status, 200)
+        workflow = json.loads(raw)['workflow']
+        self.assertEqual([node['title'] for node in workflow['nodes'] if node['type'] == 'step'],
+                         ['Prepare', 'Deliver'])
+        self.assertNotIn(b'private-', raw)
+        for suffix in ('', '--> private-visible-canary\n'):
+            invalid = '## Steps\n1. Prepare <!-- private-hidden-canary\n' + suffix
+            for diagnostic in (None, True):
+                status, raw = self.post(invalid, diagnostic)
+                self.assertEqual(status, 400)
+                result = json.loads(raw)
+                self.assertEqual(result['error'], 'skill compile rejected')
+                if diagnostic:
+                    self.assertEqual(result['diagnostic'], {'schema_version': VERSION, 'code': 'skill_invalid', 'line': None})
+                self.assertNotIn(b'private-', raw)
+        with TemporaryDirectory(prefix='private-path-canary-') as tmp:
+            source, output = Path(tmp) / 'SKILL.md', Path(tmp) / 'workflow.json'
+            source.write_text(text, encoding='utf-8')
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(main(['compile', str(source), '-o', str(output)]), 0)
+            compiled = output.read_text(encoding='utf-8')
+            self.assertNotIn('private-hidden', compiled)
+            self.assertNotIn('private-canary', compiled)
+            output.unlink()
+            source.write_text('## Steps\n1. Prepare <!-- private-hidden\n--> private-visible\n', encoding='utf-8')
+            stderr = StringIO()
+            with redirect_stdout(StringIO()), redirect_stderr(stderr):
+                self.assertEqual(main(['compile', str(source), '-o', str(output)]), 1)
+            self.assertEqual(stderr.getvalue().strip(),
+                             'SKILL.md inline comment closing line must not contain visible text or declarations')
+            self.assertFalse(output.exists())
+            self.assertNotIn('private-', stderr.getvalue())
+
+    def test_standalone_comment_trailing_text_is_refused_without_disclosure(self):
+        text = ('---\nname: reviewed\n---\n## Steps\n1. Prepare\n'
+                '<!-- private-hidden-canary --> <!-- skill2workflow: workflow_version 1.0.0 -->\n')
+        for version in (None, '0.2.0', '0.3.0', '0.4.0'):
+            status, raw = self.post(text, True, version)
+            self.assertEqual(status, 400)
+            self.assertEqual(json.loads(raw)['diagnostic'], {
+                'schema_version': 'skill2workflow-skill-compile-diagnostic-' + (version or '0.1.0'),
+                'code': 'skill_invalid', 'line': None})
+            self.assertNotIn(b'private-hidden-canary', raw)
+        with TemporaryDirectory(prefix='private-path-canary-') as tmp:
+            source, output = Path(tmp) / 'SKILL.md', Path(tmp) / 'workflow.json'
+            source.write_text(text, encoding='utf-8')
+            stdout, stderr = StringIO(), StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                self.assertEqual(main(['compile', str(source), '-o', str(output)]), 1)
+            self.assertEqual(stdout.getvalue(), '')
+            self.assertEqual(stderr.getvalue().strip(),
+                             'SKILL.md standalone comment must not share a line with visible text or declarations')
+            self.assertNotIn('private-', stderr.getvalue())
+            self.assertFalse(output.exists())
+
+    def test_list_comment_compile_boundary_is_value_free_and_compatible(self):
+        text = ('---\nname: reviewed\n---\n## Steps\n1. Prepare\n'
+                '2. <!-- private-hidden-canary\n3. approve\n-->\n'
+                '2. <!-- note --> Deliver <!-- skill2workflow: human_gate -->\n')
+        status, raw = self.post(text, True)
+        self.assertEqual(status, 200)
+        nodes = json.loads(raw)['workflow']['nodes']
+        self.assertEqual([(node['title'], node['type']) for node in nodes if node['title'] in ('Prepare', 'Deliver')],
+                         [('Prepare', 'step'), ('Deliver', 'human_gate')])
+        self.assertNotIn(b'private-hidden-canary', raw)
+        for suffix in ('', '--> private-visible-canary\n'):
+            invalid = '## Steps\n1. <!-- private-hidden-canary\n' + suffix
+            for diagnostic in (None, True):
+                status, raw = self.post(invalid, diagnostic)
+                self.assertEqual(status, 400)
+                result = json.loads(raw)
+                self.assertEqual(result['error'], 'skill compile rejected')
+                if diagnostic:
+                    self.assertEqual(result['diagnostic'], {'schema_version': VERSION, 'code': 'skill_invalid', 'line': None})
+                else:
+                    self.assertEqual(set(result), {'error'})
+                self.assertNotIn(b'private-', raw)
+        with TemporaryDirectory(prefix='private-path-canary-') as tmp:
+            source, output = Path(tmp) / 'SKILL.md', Path(tmp) / 'workflow.json'
+            source.write_text(text, encoding='utf-8')
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(main(['compile', str(source), '-o', str(output)]), 0)
+            compiled = output.read_text(encoding='utf-8')
+            self.assertNotIn('private-hidden-canary', compiled)
+            self.assertTrue(any(node['title'] == 'Deliver' and node['type'] == 'human_gate'
+                                for node in json.loads(compiled)['nodes']))
+            output.unlink()
+            source.write_text('## Steps\n1. <!-- private-hidden-canary\n--> private-visible-canary\n', encoding='utf-8')
+            stdout, stderr = StringIO(), StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                self.assertEqual(main(['compile', str(source), '-o', str(output)]), 1)
+            self.assertEqual(stdout.getvalue(), '')
+            self.assertEqual(stderr.getvalue().strip(), 'SKILL.md list comment closing line must not contain visible text')
+            self.assertFalse(output.exists())
+            self.assertNotIn('private-', stderr.getvalue())
+
+    def test_html_comment_compile_boundary_is_value_free_and_compatible(self):
+        hidden = ('---\nname: reviewed\n---\n## Steps\n1. Prepare\n'
+                  '<!--\n2. private-hidden-canary approve\n-->\n2. Deliver\n')
+        status, raw = self.post(hidden)
+        self.assertEqual(status, 200)
+        response = json.loads(raw)
+        self.assertEqual([node['title'] for node in response['workflow']['nodes'] if node['type'] == 'step'],
+                         ['Prepare', 'Deliver'])
+        self.assertNotIn(b'private-hidden-canary', raw)
+        unclosed = hidden.replace('-->\n2. Deliver\n', '')
+        for diagnostic in (None, True):
+            status, raw = self.post(unclosed, diagnostic)
+            self.assertEqual(status, 400)
+            result = json.loads(raw)
+            self.assertEqual(result['error'], 'skill compile rejected')
+            if diagnostic:
+                self.assertEqual(result['diagnostic'], {'schema_version': VERSION, 'code': 'skill_invalid', 'line': None})
+            else:
+                self.assertEqual(set(result), {'error'})
+            self.assertNotIn(b'private-hidden-canary', raw)
+        with TemporaryDirectory(prefix='private-path-canary-') as tmp:
+            source, output = Path(tmp) / 'SKILL.md', Path(tmp) / 'workflow.json'
+            source.write_text(unclosed, encoding='utf-8')
+            stdout, stderr = StringIO(), StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                self.assertEqual(main(['compile', str(source), '-o', str(output)]), 1)
+            self.assertEqual(stdout.getvalue(), '')
+            self.assertEqual(stderr.getvalue().strip(), 'Unclosed SKILL.md HTML comment')
+            self.assertFalse(output.exists())
+            self.assertNotIn('private-', stderr.getvalue())
+
+    def test_http_target_diagnostic_reports_raw_tabs_even_with_query_mapping(self):
+        for kind in ('http', 'http_assert'):
+            config = {'request': {'url': 'https://example.invalid/path?q=private-canary\tvalue',
+                                  'input_mapping': [{'from': '/input/q', 'to': '/query/q'}]}}
+            if kind == 'http_assert':
+                config['assertions'] = [{'path': '/ok', 'equals': True}]
+            text = '## Steps\n1. Check <!-- skill2workflow: ' + kind + ' ' + json.dumps(config) + ' -->\n'
+            with self.subTest(kind=kind):
+                status, raw = self.post(text, True, '0.4.0')
+                self.assertEqual(status, 400)
+                self.assertEqual(json.loads(raw)['diagnostic'], {
+                    'schema_version': 'skill2workflow-skill-compile-diagnostic-0.4.0',
+                    'code': 'http_target_unescaped', 'line': 2})
+                self.assertNotIn(b'private-canary', raw)
+
+    def test_http_target_diagnostic_is_opt_in_and_preserves_older_responses(self):
+        for kind in ('http', 'http_assert'):
+            config = {'request': {'url': 'https://example.invalid/private-path-canary space'}}
+            if kind == 'http_assert':
+                config['assertions'] = [{'path': '/ok', 'equals': True}]
+            text = '---\nname: example\n---\n## Steps\n1. Check <!-- skill2workflow: ' + kind + ' ' + json.dumps(config) + ' -->\n'
+            for version in (None, '0.2.0', '0.3.0', '0.4.0'):
+                with self.subTest(kind=kind, version=version):
+                    status, raw = self.post(text, True, version)
+                    self.assertEqual(status, 400)
+                    diagnostic = json.loads(raw)['diagnostic']
+                    self.assertEqual(diagnostic, {
+                        'schema_version': 'skill2workflow-skill-compile-diagnostic-' + (version or '0.1.0'),
+                        'code': 'http_target_unescaped' if version == '0.4.0' else 'skill_invalid',
+                        'line': 5 if version == '0.4.0' else None})
+                    self.assertNotIn(b'private-path-canary', raw)
+
+    def test_http_target_cli_recovery_is_source_free(self):
+        with TemporaryDirectory(prefix='private-path-canary-') as temporary:
+            root = Path(temporary)
+            source = root / 'SKILL.md'
+            source.write_text('## Steps\n1. Send <!-- skill2workflow: http '
+                              '{"request":{"url":"https://example.invalid/private-value-canary space"}} -->\n')
+            for arguments in (['compile', str(source)],
+                              ['quickstart', '--skill', str(source), '--root', str(root / 'workspace'), '--dry-run']):
+                stdout, stderr = StringIO(), StringIO()
+                with self.subTest(command=arguments[0]), redirect_stdout(stdout), redirect_stderr(stderr):
+                    self.assertEqual(main(arguments), 1)
+                self.assertEqual(stdout.getvalue(), '')
+                self.assertIn('line 2', stderr.getvalue())
+                self.assertIn('percent-encode', stderr.getvalue().lower())
+                self.assertIn('remove tabs', stderr.getvalue().lower())
+                self.assertNotIn('private-value-canary', stderr.getvalue())
+                self.assertNotIn(temporary, stderr.getvalue())
+                self.assertFalse((root / 'workspace').exists())
+
+    def test_target_diagnostic_schema_preserves_previous_codes_and_bounds(self):
+        from skill2workflow.frontmatter import SkillHttpTargetError, skill_compile_diagnostic
+        root = Path(__file__).resolve().parents[1] / 'schemas'
+        previous = json.loads((root / 'skill-compile-diagnostic-0.3.0.schema.json').read_text())
+        current = json.loads((root / 'skill-compile-diagnostic-0.4.0.schema.json').read_text())
+        self.assertEqual(current['properties']['schema_version']['const'],
+                         'skill2workflow-skill-compile-diagnostic-0.4.0')
+        self.assertEqual(set(current['properties']['code']['enum']),
+                         set(previous['properties']['code']['enum']) | {'http_target_unescaped'})
+        self.assertEqual(current['required'], previous['required'])
+        self.assertEqual(current['properties']['line'], previous['properties']['line'])
+        self.assertFalse(current['additionalProperties'])
+        for line in (None, True, -1, 2097154, 'private-canary'):
+            self.assertEqual(skill_compile_diagnostic(SkillHttpTargetError(line), target_extended=True),
+                             {'schema_version': 'skill2workflow-skill-compile-diagnostic-0.4.0',
+                              'code': 'skill_invalid', 'line': None})
+        status, raw = self.post(DUPLICATE, True, '0.4.0')
+        self.assertEqual(json.loads(raw)['diagnostic']['code'], 'frontmatter_duplicate_key')
+        status, raw = self.post('## Steps\n1. Review\n~~~\nprivate-source-canary\n', True, '0.4.0')
+        self.assertEqual(json.loads(raw)['diagnostic']['code'], 'unclosed_fence')
+        text = '## Steps\n1. Check <!-- skill2workflow: http {"request":{"url":"HTTPS://example.invalid"}} -->\n'
+        status, raw = self.post(text, True, '0.4.0')
+        self.assertEqual(json.loads(raw)['diagnostic']['code'], 'http_scheme_case')
+
+    def test_http_scheme_diagnostic_is_opt_in_source_free_and_actionable(self):
+        for kind in ('http', 'http_assert'):
+            config = {'request': {'url': 'HTTPS://private-url-canary.invalid'}}
+            if kind == 'http_assert':
+                config['assertions'] = [{'path': '/ok', 'equals': True}]
+            text = '---\r\nname: example\r\n---\r\n## Steps\r\n1. Check <!-- skill2workflow: ' + kind + ' ' + json.dumps(config) + ' -->\r\n'
+            for version in (None, '0.2.0', '0.3.0'):
+                with self.subTest(kind=kind, version=version):
+                    status, raw = self.post(text, True, version)
+                    self.assertEqual(status, 400)
+                    diagnostic = json.loads(raw)['diagnostic']
+                    expected = ({'schema_version': HTTP_VERSION, 'code': 'http_scheme_case', 'line': 5}
+                                if version == '0.3.0' else
+                                {'schema_version': EXTENDED_VERSION if version else VERSION,
+                                 'code': 'skill_invalid', 'line': None})
+                    self.assertEqual(diagnostic, expected)
+                    self.assertNotIn(b'private-url-canary', raw)
+            with TemporaryDirectory() as temporary:
+                source = Path(temporary) / 'SKILL.md'
+                source.write_text(text, encoding='utf-8')
+                stderr = StringIO()
+                with redirect_stdout(StringIO()), redirect_stderr(stderr):
+                    self.assertEqual(main(['compile', str(source)]), 1)
+                self.assertIn('line 5', stderr.getvalue())
+                self.assertIn('lowercase', stderr.getvalue())
+                self.assertNotIn('private-url-canary', stderr.getvalue())
+
+    def test_http_scheme_diagnostic_schema_extends_without_changing_earlier_versions(self):
+        root = Path(__file__).resolve().parents[1] / 'schemas'
+        old = json.loads((root / 'skill-compile-diagnostic-0.2.0.schema.json').read_text())
+        new = json.loads((root / 'skill-compile-diagnostic-0.3.0.schema.json').read_text())
+        self.assertEqual(new['properties']['schema_version']['const'], HTTP_VERSION)
+        self.assertEqual(set(new['properties']['code']['enum']), set(old['properties']['code']['enum']) | {'http_scheme_case'})
+        self.assertEqual(new['required'], old['required'])
+        self.assertFalse(new['additionalProperties'])
+
+    def test_http_diagnostic_version_preserves_prior_reasons_and_bounds_lines(self):
+        status, raw = self.post(DUPLICATE, True, '0.3.0')
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(raw)['diagnostic'], {
+            'schema_version': HTTP_VERSION, 'code': 'frontmatter_duplicate_key', 'line': 4})
+        status, raw = self.post('## Steps\n1. Review\n~~~\nsecret\n', True, '0.3.0')
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(raw)['diagnostic'], {
+            'schema_version': HTTP_VERSION, 'code': 'unclosed_fence', 'line': 3})
+        from skill2workflow.frontmatter import SkillHttpSchemeError, skill_compile_diagnostic
+        for line in (None, True, -1, 2097154, 'private-canary'):
+            error = SkillHttpSchemeError(line)
+            self.assertEqual(skill_compile_diagnostic(error, http_extended=True), {
+                'schema_version': HTTP_VERSION, 'code': 'skill_invalid', 'line': None})
+
+    def test_editor_validation_code_allowlist_covers_current_compiler_contract(self):
+        root = Path(__file__).resolve().parents[1]
+        source = (root / 'web' / 'app.js').read_text(encoding='utf-8')
+        match = re.search(r'const KNOWN_WORKFLOW_VALIDATION_CODES = new Set\(\[(.*?)\]\);', source, re.S)
+        self.assertIsNotNone(match)
+        displayed = set(re.findall(r'"([a-z0-9_]+)"', match.group(1)))
+        codes = {'workflow_invalid'}
+        for filename, function in [('compiler.py', '_validation_error'), ('input_schema.py', '_error')]:
+            tree = ast.parse((root / 'src' / 'skill2workflow' / filename).read_text(encoding='utf-8'))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == function:
+                    self.assertTrue(node.args and isinstance(node.args[0], ast.Constant), filename)
+                    code = node.args[0].value
+                    if filename == 'compiler.py' or code.startswith('input_schema_'):
+                        codes.add(code)
+        self.assertEqual(displayed, codes)
+
     def test_extended_schema_keeps_legacy_codes_and_adds_only_the_fence_reason(self):
         root = Path(__file__).resolve().parents[1] / 'schemas'
         old = json.loads((root / 'skill-compile-diagnostic-0.1.0.schema.json').read_text())
@@ -69,7 +434,14 @@ class SkillCompileDiagnosticTests(TestCase):
         source = '## Steps\n1. Review\n'
         baseline = self.post(source)
         self.assertEqual(self.post(source, True, '0.2.0'), baseline)
-        for flag, version in ((False, '0.2.0'), (None, '0.2.0'), (True, '0.3.0'),
+        self.assertEqual(self.post(source, True, '0.3.0'), baseline)
+        self.assertEqual(self.post(source, True, '0.4.0'), baseline)
+        self.assertEqual(self.post(source, True, '0.5.0'), baseline)
+        self.assertEqual(self.post(source, True, '0.6.0'), baseline)
+        for flag, version in ((False, '0.2.0'), (None, '0.2.0'), (False, '0.3.0'),
+                              (False, '0.4.0'), (None, '0.4.0'), (True, '0.7.0'),
+                              (False, '0.5.0'), (None, '0.5.0'),
+                              (False, '0.6.0'), (None, '0.6.0'),
                               (True, ['private-version-canary']), (True, True)):
             with self.subTest(flag=flag, version=version):
                 status, raw = self.post(source, flag, version)
@@ -93,6 +465,14 @@ class SkillCompileDiagnosticTests(TestCase):
 
         def selected_run(command, **kwargs):
             if command[0] == 'node':
+                module = Path(kwargs['env']['S2W_INPUT_REVIEW_MODULE'])
+                self.assertEqual(module.name, 'input-review.js')
+                self.assertTrue(module.is_file())
+                numeric = Path(kwargs['env']['S2W_NUMBER_DIAGNOSTICS'])
+                rows = json.loads(numeric.read_text(encoding='utf-8'))
+                self.assertEqual(len(rows), 3)
+                self.assertEqual([row['reply']['diagnostic']['line'] for row in rows], [2, 2, 1])
+                self.assertTrue(all(row['reply']['diagnostic']['code'] == 'number_precision_loss' for row in rows))
                 commands.append(command)
                 return subprocess.CompletedProcess(command, 0, stdout=b'', stderr=b'')
             return original(command, **kwargs)
@@ -102,13 +482,16 @@ class SkillCompileDiagnosticTests(TestCase):
         self.assertEqual(len(commands), 1)
         self.assertIn(str(Path(__file__).resolve().parent / 'test_skill_compile_recovery.cjs'), commands[0])
         self.assertIn(str(Path(__file__).resolve().parent / 'test_draft_load_ownership.cjs'), commands[0])
+        self.assertIn(str(Path(__file__).resolve().parent / 'test_node_execution_note.cjs'), commands[0])
+        self.assertIn(str(Path(__file__).resolve().parent / 'test_http_inspector.cjs'), commands[0])
 
     def test_installed_gate_requires_complete_diagnostic_legacy_cli_and_module_evidence(self):
         from scripts import package_smoke
-        complete = {'ok': True, 'installed': True, 'cases_verified': 15,
-                    'diagnostic_cases_verified': 6, 'legacy_cases_verified': 2,
-                    'cli_cases_verified': 3, 'module_served': True}
-        for result in (complete, {}, dict(complete, cases_verified=14), dict(complete, diagnostic_cases_verified=5),
+        complete = {'ok': True, 'installed': True, 'cases_verified': 30,
+                    'diagnostic_cases_verified': 12, 'legacy_cases_verified': 2,
+                    'cli_cases_verified': 11, 'module_served': True}
+        for result in (complete, {}, dict(complete, cases_verified=29), dict(complete, diagnostic_cases_verified=11),
+                       dict(complete, cases_verified=26, diagnostic_cases_verified=9),
                        dict(complete, legacy_cases_verified=0), dict(complete, cli_cases_verified=0), dict(complete, module_served=False),
                        dict(complete, module_served=1), dict(complete, installed=1), dict(complete, ok=1)):
             with patch('scripts.package_smoke._run', return_value=json.dumps(result)):

@@ -1,9 +1,79 @@
 from unittest import TestCase
+import copy
 
+from skill2workflow.compiler import validate_workflow
 from skill2workflow.visualizer import apply_litegraph_edits_to_workflow, run_overlay_for_nodes, workflow_to_litegraph
 
 
 class VisualizerTests(TestCase):
+    def test_unchanged_legacy_http_metadata_survives_other_edits_without_coercion(self):
+        for value in (None, False, 0, 1.0, ["private-canary"], {"b": [True, 1], "a": 0}):
+            workflow = _authoring_workflow()
+            request = workflow["nodes"][2]["connector"]["request"]
+            request.update(method=value, url=value, headers=value)
+            self.assertEqual(validate_workflow(workflow), [])
+            graph = workflow_to_litegraph(workflow)
+            graph["nodes"][2]["properties"]["connector"]["request"]["body"] = {"reviewed": True}
+            actual = apply_litegraph_edits_to_workflow(workflow, graph)["nodes"][2]["connector"]["request"]
+            for key in ("method", "url", "headers"):
+                self.assertIs(type(actual[key]), type(value))
+                self.assertEqual(actual[key], value)
+            self.assertEqual(actual["body"], {"reviewed": True})
+
+    def test_new_ill_typed_http_graph_edits_are_not_coerced_or_mistaken_for_the_original(self):
+        for key in ("url", "method", "headers"):
+            for old, changed in ((False, 0), ([1], [True]), ([1], [1.0]), ("ok", ["private-canary"])):
+                with self.subTest(key=key, old=old, changed=changed):
+                    workflow = _authoring_workflow()
+                    workflow["nodes"][2]["connector"]["request"][key] = old
+                    graph = workflow_to_litegraph(workflow)
+                    graph["nodes"][2]["properties"]["connector"]["request"][key] = changed
+                    with self.assertRaisesRegex(ValueError, "connector.request." + key) as error:
+                        apply_litegraph_edits_to_workflow(workflow, graph)
+                    self.assertNotIn("private-canary", str(error.exception))
+            workflow = _authoring_workflow()
+            request = workflow["nodes"][2]["connector"]["request"]
+            request.pop(key, None)
+            graph = workflow_to_litegraph(workflow)
+            graph["nodes"][2]["properties"]["connector"]["request"][key] = None
+            with self.assertRaisesRegex(ValueError, "connector.request." + key):
+                apply_litegraph_edits_to_workflow(workflow, graph)
+
+    def test_layout_only_edits_preserve_source_http_timeout_value_and_type(self):
+        for value in (0.5, 1.0, "3000", True, False, None, 0, 125):
+            with self.subTest(value=value):
+                workflow = _authoring_workflow()
+                request = next(n["connector"]["request"] for n in workflow["nodes"] if n["type"] == "tool_call")
+                request["timeout_ms"] = value
+                graph = workflow_to_litegraph(workflow)
+                graph["nodes"][0]["pos"] = [100, 120]
+                result = apply_litegraph_edits_to_workflow(workflow, graph)
+                actual = next(n["connector"]["request"] for n in result["nodes"] if n["type"] == "tool_call")
+                self.assertIs(type(actual["timeout_ms"]), type(value))
+                self.assertEqual(actual["timeout_ms"], value)
+
+    def test_http_timeout_edits_require_exact_integers_without_confusing_bool_with_one(self):
+        for value, expected in ((True, None), (False, None), (0.5, None), (-0.5, None), (None, None),
+                                ("3000", 3000), (25, 25), (2.0, 2), (0, 0)):
+            with self.subTest(value=value):
+                workflow = _authoring_workflow()
+                request = next(n["connector"]["request"] for n in workflow["nodes"] if n["type"] == "tool_call")
+                request["timeout_ms"] = 1
+                graph = workflow_to_litegraph(workflow)
+                graph_request = next(n["properties"]["connector"]["request"] for n in graph["nodes"]
+                                     if n["properties"]["node_type"] == "tool_call")
+                graph_request["timeout_ms"] = value
+                if expected is None:
+                    with self.assertRaisesRegex(ValueError, r"connector\.request\.timeout_ms"):
+                        apply_litegraph_edits_to_workflow(workflow, graph)
+                else:
+                    updated = apply_litegraph_edits_to_workflow(workflow, graph)
+                    actual = next(n["connector"]["request"]["timeout_ms"] for n in updated["nodes"] if n["type"] == "tool_call")
+                    self.assertIs(type(actual), int)
+                    self.assertEqual(actual, expected)
+                self.assertIs(type(request["timeout_ms"]), int)
+                self.assertEqual(request["timeout_ms"], 1)
+
     def test_workflow_to_litegraph_preserves_nodes_edges_and_properties(self):
         workflow = _approval_workflow()
 
@@ -198,6 +268,95 @@ class VisualizerTests(TestCase):
 
         self.assertEqual([output["name"] for output in api["outputs"]], ["success", "fallback"])
         self.assertEqual(graph["links"][-1], [5, 3, 1, 5, 1, "flow"])
+
+    def test_unlabeled_failure_and_fallback_edges_round_trip_without_changing_dsl(self):
+        for branch in ("failure", "fallback"):
+            for label in (None, "next", "legacy_hint"):
+                with self.subTest(branch=branch, label=label):
+                    workflow = _authoring_workflow()
+                    if branch == "fallback":
+                        workflow["nodes"][2]["on_fallback"] = "review"
+                        edge = {"id": "edge_api_fallback", "from": "call_api", "to": "review"}
+                        workflow["edges"].append(edge)
+                    else:
+                        edge = workflow["edges"][-1]
+                        edge.pop("label")
+                    if label is not None:
+                        edge["label"] = label
+                    self.assertEqual(validate_workflow(workflow), [])
+                    original = copy.deepcopy(workflow)
+                    graph = workflow_to_litegraph(workflow)
+                    self.assertEqual(apply_litegraph_edits_to_workflow(workflow, graph), original)
+                    self.assertEqual(workflow, original)
+                    graph["links"][-1][2] = 0
+                    with self.assertRaisesRegex(ValueError, "graph topology does not match"):
+                        apply_litegraph_edits_to_workflow(workflow, graph)
+
+    def test_shared_transition_target_prefers_fallback_unless_branch_label_is_explicit(self):
+        for label, expected in ((None, "fallback"), ("next", "fallback"), ("failure", "failure")):
+            with self.subTest(label=label):
+                workflow = _authoring_workflow()
+                workflow["nodes"][2]["on_fallback"] = "failure"
+                edge = workflow["edges"][-1]
+                edge.pop("label")
+                if label is not None:
+                    edge["label"] = label
+                self.assertEqual(validate_workflow(workflow), [])
+                graph = workflow_to_litegraph(workflow)
+                api = next(node for node in graph["nodes"] if node["properties"]["workflow_node_id"] == "call_api")
+                self.assertEqual(api["outputs"][graph["links"][-1][2]]["name"], expected)
+                self.assertEqual(apply_litegraph_edits_to_workflow(workflow, graph), workflow)
+                graph["links"][-1][2] = 0
+                with self.assertRaisesRegex(ValueError, "graph topology does not match"):
+                    apply_litegraph_edits_to_workflow(workflow, graph)
+
+    def test_write_back_rejects_conflicting_node_types_but_accepts_omitted_legacy_metadata(self):
+        workflow = _authoring_workflow()
+        for change in ("graph_type", "property_type", "both"):
+            with self.subTest(change=change):
+                graph = workflow_to_litegraph(workflow)
+                node = graph["nodes"][2]
+                if change in ("graph_type", "both"):
+                    node["type"] = "skill2workflow/step"
+                if change in ("property_type", "both"):
+                    node["properties"]["node_type"] = "step"
+                with self.assertRaisesRegex(ValueError, "node type.*workflow DSL"):
+                    apply_litegraph_edits_to_workflow(workflow, graph)
+        for omission in ("graph_type", "property_type", "both"):
+            with self.subTest(omission=omission):
+                graph = workflow_to_litegraph(workflow)
+                node = graph["nodes"][2]
+                if omission in ("graph_type", "both"):
+                    node.pop("type")
+                if omission in ("property_type", "both"):
+                    node["properties"].pop("node_type")
+                self.assertEqual(apply_litegraph_edits_to_workflow(workflow, graph), workflow)
+
+    def test_write_back_keeps_source_connector_when_legacy_graph_omits_it(self):
+        workflow = _authoring_workflow()
+        for omission in ("missing", "null"):
+            with self.subTest(omission=omission):
+                graph = workflow_to_litegraph(workflow)
+                props = graph["nodes"][2]["properties"]
+                if omission == "missing":
+                    props.pop("connector")
+                else:
+                    props["connector"] = None
+                self.assertEqual(apply_litegraph_edits_to_workflow(workflow, graph), workflow)
+
+    def test_write_back_preserves_source_http_request_when_graph_omits_it_or_its_url(self):
+        workflow = _authoring_workflow()
+        for omission in ("missing", "null", "url"):
+            with self.subTest(omission=omission):
+                graph = workflow_to_litegraph(workflow)
+                connector = graph["nodes"][2]["properties"]["connector"]
+                if omission == "missing":
+                    connector.pop("request")
+                elif omission == "null":
+                    connector["request"] = None
+                else:
+                    connector["request"].pop("url")
+                self.assertEqual(apply_litegraph_edits_to_workflow(workflow, graph), workflow)
 
     def test_apply_litegraph_edits_to_workflow_updates_parameters_only(self):
         workflow = _approval_workflow()

@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Dict, Optional
 
+from ._json_values import unique_json_object
 from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from .compiler import (
     SKILL_COMPILE_REVIEW_SCHEMA_VERSION,
@@ -476,7 +477,8 @@ def _read_private_member(directory_fd: int, name: str) -> bytes:
 
 
 def _parse_json_object(payload: bytes) -> Dict[str, object]:
-    value = json.loads(payload.decode("utf-8"), parse_constant=_reject_json_constant)
+    value = json.loads(payload.decode("utf-8"), parse_constant=_reject_json_constant,
+                       object_pairs_hook=unique_json_object)
     if not isinstance(value, dict):
         raise ValueError("artifact JSON must be an object")
     return value

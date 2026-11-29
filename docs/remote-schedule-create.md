@@ -60,6 +60,8 @@ The request is bounded by the shared 1 MiB body/input limits and the response
 is capped at 16 KiB. Invalid JSON or a wrong wrapper returns `400`; a changed definition
 for an existing `schedule_id` returns fixed `409`; authentication,
 readiness, or storage failures do not disclose scheduler state.
+Unusable explicit or default key prefixes are rejected with `400` before
+writing. See [the 102-byte prefix rule](recurring-scheduling.md#schedule-contract).
 
 Creation is retry-safe. An identical definition returns `200` with
 `created: false`. A changed retry never resets `next_run_at` or other durable

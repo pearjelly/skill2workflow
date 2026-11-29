@@ -42,10 +42,12 @@ operator signal, not permission to replay the workflow or a connector.
 
 The current `waiting` and `interrupted` states are each represented by their
 durable lifecycle event (`human_gate_waiting` or `run_interrupted`); the report
-does not count the status field a second time. A waiting run and a recovered
-interrupted run therefore report `clean` when their single terminal projection
-is present. This diagnostic remains read-only and does not infer provider
-outcomes.
+does not count the status field a second time. The terminal projection can be
+present while earlier expected audit events are missing. For example, a crash
+after the provider receives an HTTP request but before its response is saved
+can leave `run_started` and connector audit events missing even after takeover
+records `run_interrupted`. The scan reports `attention` in that case; it
+remains read-only and does not infer provider outcomes.
 
 Loop 75 also emits each run lifecycle/runtime audit batch in one control-store
 transaction. SQLite therefore cannot commit `run_started` while losing the
@@ -53,6 +55,33 @@ terminal event because a later append failed. The cross-database boundary
 still exists: the diagnostic must be run after restart or before incident
 closure when a process may have stopped after run-state persistence. It never
 repairs, deletes, or rewrites audit history.
+
+## Scan a stopped restored copy
+
+To check a [restored SQLite workspace](backup-restore.md#restore) before
+starting the service or mounting credentials, use the bounded offline scan:
+
+```bash
+skill2workflow audit-consistency --scan --storage sqlite \
+  --state-dir /var/lib/skill2workflow-restored
+```
+
+This mode requires an existing current-layout directory with all three SQLite
+databases. It opens them read-only, does not initialize or repair state, does
+not acquire a lease, and uses no network or credentials. It refuses an active
+scheduler lease. The run and audit connections each hold a read snapshot; an
+observed database commit or path replacement during the invocation invalidates
+the result, including its continuation cursor. Keep the service and all
+mutating commands stopped, and keep the directory stable. These checks are
+not a writer lock or protection against hostile filesystem changes. SQLite
+may use its usual WAL coordination sidecars; the scan makes no database writes.
+
+The command uses the same [scan report and exit codes](remote-audit-consistency.md#scan-a-bounded-range-automatically)
+as remote scanning. If the page budget is exhausted, resume with `--cursor`
+against the same unchanged copy and retain the earlier reports. A refusal
+because the state changed produces no report; restart from the beginning on a
+stable copy. A clean scan compares retained run and audit projections; it does
+not replace backup verification or prove an external operation succeeded.
 
 ## Evidence
 
