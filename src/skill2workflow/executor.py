@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from ._deadlines import DEADLINES, MAX_ACTIVE_TIMEOUT_MS, MAX_NODE_TIMEOUT_MS, MAX_WORKFLOW_TIMEOUT_MS
 from ._visit_limit import VISIT_LIMIT_CODE
 from .connectors import (
     BUILTIN_CONNECTOR_IDS,
@@ -24,9 +25,6 @@ from .retry_policy import MAX_RETRY_BACKOFF_MS, effective_retry_policy
 
 
 RunState = Dict[str, object]
-MAX_ACTIVE_TIMEOUT_MS = 86_400_000
-MAX_NODE_TIMEOUT_MS = 86_400_000
-MAX_WORKFLOW_TIMEOUT_MS = 2_592_000_000
 
 # External connector results keep their immediate runtime contract, but the
 # executor must not persist arbitrary provider/business strings.  This is a
@@ -348,7 +346,7 @@ class LocalExecutor:
             )
             state["status"] = "running"
             self._start_workflow_window(state)
-            timed_out = self._workflow_timeout_if_exceeded(state)
+            timed_out = self._fail_if_expired(state, ("workflow_timeout",))
             if timed_out is not None:
                 return timed_out
             state["current_node"] = next_node
@@ -516,10 +514,7 @@ class LocalExecutor:
             cancelled = self._cancel_if_requested(state)
             if cancelled is not None:
                 return cancelled
-            timed_out = self._workflow_timeout_if_exceeded(state)
-            if timed_out is not None:
-                return timed_out
-            timed_out = self._timeout_if_exceeded(state)
+            timed_out = self._fail_if_expired(state, ("workflow_timeout", "execution_timeout"))
             if timed_out is not None:
                 return timed_out
             self._ensure_execution_active(state)
@@ -527,19 +522,10 @@ class LocalExecutor:
             node = node_map[current_id]
             node_type = node.get("type")
             self._start_node_window(state, node)
-            timed_out = self._node_timeout_if_exceeded(state)
+            # No new visit has started yet. Keep the result of a previous visit, if any.
+            unstarted = None if current_id in state["node_results"] else {"title": node.get("title", current_id)}
+            timed_out = self._fail_if_expired(state, ("node_timeout",), node_result=unstarted)
             if timed_out is not None:
-                timed_out.setdefault("node_results", {})
-                timed_out["node_results"].setdefault(
-                    current_id,
-                    {
-                        "status": "failed",
-                        "title": node.get("title", current_id),
-                        "error_code": timed_out.get("error_code", "node_timeout"),
-                        "timestamp": self._now(),
-                    },
-                )
-                self._save(timed_out)
                 return timed_out
 
             if node_type == "end":
@@ -694,22 +680,10 @@ class LocalExecutor:
                     "output": {},
                 }
 
-            timed_out = self._workflow_timeout_if_exceeded(state)
-            if timed_out is None:
-                timed_out = self._node_timeout_if_exceeded(state)
-            if timed_out is None:
-                timed_out = self._timeout_if_exceeded(state)
+            attempt_result = {"title": node.get("title", current_id), "connector": ref,
+                              "attempts": attempts, "max_attempts": max_attempts}
+            timed_out = self._fail_if_expired(state, node_result=attempt_result)
             if timed_out is not None:
-                timed_out["node_results"][current_id] = {
-                    "status": "failed",
-                    "title": node.get("title", current_id),
-                    "connector": ref,
-                    "attempts": attempts,
-                    "max_attempts": max_attempts,
-                    "error_code": timed_out.get("error_code", "execution_timeout"),
-                    "timestamp": self._now(),
-                }
-                self._save(timed_out)
                 return timed_out
 
             result_status = str(connector_result.get("status", "failed"))
@@ -755,23 +729,8 @@ class LocalExecutor:
                 cancelled = self._cancel_if_requested(state)
                 if cancelled is not None:
                     return cancelled
-                timed_out = self._workflow_timeout_if_exceeded(state)
-                if timed_out is None:
-                    timed_out = self._node_timeout_if_exceeded(state)
-                if timed_out is None:
-                    timed_out = self._timeout_if_exceeded(state)
+                timed_out = self._fail_if_expired(state, node_result={**attempt_result, "backoff_ms": backoff_ms})
                 if timed_out is not None:
-                    timed_out["node_results"][current_id] = {
-                        "status": "failed",
-                        "title": node.get("title", current_id),
-                        "connector": ref,
-                        "attempts": attempts,
-                        "max_attempts": max_attempts,
-                        "backoff_ms": backoff_ms,
-                        "error_code": timed_out.get("error_code", "execution_timeout"),
-                        "timestamp": self._now(),
-                    }
-                    self._save(timed_out)
                     return timed_out
 
         result_status = str(connector_result.get("status", "failed"))
@@ -1027,94 +986,34 @@ class LocalExecutor:
         execution["node_started_at"] = started_at
         execution["node_deadline_at"] = _deadline_after(started_at, timeout_ms)
 
-    def _workflow_timeout_if_exceeded(self, state: RunState):
+    def _fail_if_expired(self, state: RunState, codes=DEADLINES, *, node_result=None):
+        """Commit the first expired deadline and its node evidence before releasing ownership."""
         execution = state.get("execution")
         if not isinstance(execution, dict):
             return None
-        deadline_at = str(execution.get("workflow_deadline_at", ""))
-        if not deadline_at:
-            return None
-        try:
-            expired = _parse_timestamp(self._now()) >= _parse_timestamp(deadline_at)
-        except ValueError:
-            expired = True
-        if not expired:
-            return None
-        current_id = str(state.get("current_node", ""))
-        timeout_ms = _non_negative_int(execution.get("workflow_timeout_ms"))
-        state["status"] = "failed"
-        state["error_code"] = "workflow_timeout"
-        state["error"] = "workflow wall-clock deadline exceeded"
-        self._clear_execution_window(state)
-        self._clear_node_window(state)
-        self._clear_workflow_window(state)
-        self._event(
-            state,
-            "run_failed",
-            current_id,
-            {"error_code": "workflow_timeout", "timeout_ms": timeout_ms},
-        )
-        self._save(state)
-        return state
-
-    def _timeout_if_exceeded(self, state: RunState):
-        execution = state.get("execution")
-        if not isinstance(execution, dict):
-            return None
-        deadline_at = str(execution.get("deadline_at", ""))
-        if not deadline_at:
-            return None
-        try:
-            expired = _parse_timestamp(self._now()) >= _parse_timestamp(deadline_at)
-        except ValueError:
-            expired = True
-        if not expired:
-            return None
-        current_id = str(state.get("current_node", ""))
-        timeout_ms = _non_negative_int(execution.get("timeout_ms"))
-        state["status"] = "failed"
-        state["error_code"] = "execution_timeout"
-        state["error"] = "workflow active execution exceeded default_timeout_ms"
-        self._clear_execution_window(state)
-        self._clear_node_window(state)
-        self._event(
-            state,
-            "run_failed",
-            current_id,
-            {"error_code": "execution_timeout", "timeout_ms": timeout_ms},
-        )
-        self._save(state)
-        return state
-
-    def _node_timeout_if_exceeded(self, state: RunState):
-        execution = state.get("execution")
-        if not isinstance(execution, dict):
-            return None
-        deadline_at = str(execution.get("node_deadline_at", ""))
-        if not deadline_at:
-            return None
-        try:
-            expired = _parse_timestamp(self._now()) >= _parse_timestamp(deadline_at)
-        except ValueError:
-            expired = True
-        if not expired:
-            return None
-        current_id = str(state.get("current_node", ""))
-        timeout_ms = _non_negative_int(execution.get("node_timeout_ms"))
-        state["status"] = "failed"
-        state["error_code"] = "node_timeout"
-        state["error"] = "workflow node active execution exceeded timeout_ms"
-        self._clear_execution_window(state)
-        self._clear_node_window(state)
-        self._clear_workflow_window(state)
-        self._event(
-            state,
-            "run_failed",
-            current_id,
-            {"error_code": "node_timeout", "timeout_ms": timeout_ms},
-        )
-        self._save(state)
-        return state
+        for code in codes:
+            deadline_key, budget_key, reason = DEADLINES[code]
+            deadline = str(execution.get(deadline_key, ""))
+            if not deadline:
+                continue
+            try:
+                if _parse_timestamp(self._now()) < _parse_timestamp(deadline):
+                    continue
+            except ValueError:
+                pass  # A malformed active deadline fails closed.
+            current_id = str(state.get("current_node", ""))
+            budget = _non_negative_int(execution.get(budget_key))
+            state.update(status="failed", error_code=code, error=reason)
+            self._clear_execution_window(state)
+            self._clear_workflow_window(state)
+            self._event(state, "run_failed", current_id, {"error_code": code, "timeout_ms": budget})
+            if node_result is not None:
+                state["node_results"][current_id] = {
+                    **node_result, "status": "failed", "error_code": code, "timestamp": state["events"][-1]["timestamp"],
+                }
+            self._save(state)
+            return state
+        return None
 
     def _save(self, state: RunState) -> None:
         run_id = str(state.get("run_id", ""))

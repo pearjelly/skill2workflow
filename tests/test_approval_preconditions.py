@@ -1,6 +1,7 @@
 import inspect
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -9,9 +10,12 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.cli import main
+from skill2workflow.approval_review import fetch_service_approval_outcome
+from skill2workflow.connectors import ConnectorRuntime
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.dashboard import build_run_detail_from_control
 from skill2workflow.service import serve_runtime_service
+from skill2workflow.rehearsal import _FixtureHandler, _serving
 from skill2workflow.service_client import ServiceActionError, fetch_run_detail, post_run_resume
 from skill2workflow.sqlite_lock_probe import _wal_writer
 from skill2workflow.storage import ExecutionFencedError
@@ -69,6 +73,117 @@ def _service(root):
 class ApprovalPreconditionTests(TestCase):
     def require_guard(self, method):
         self.assertIn('expected_waiting_sequence', inspect.signature(method).parameters)
+
+    def test_repeat_decisions_during_a_provider_write_do_not_project_a_finished_batch(self):
+        received, release, posts = threading.Event(), threading.Event(), []
+
+        class Receiver(_FixtureHandler):
+            def do_POST(self):
+                posts.append(self.path)
+                received.set()
+                self.reply(201 if release.wait(3) else 503)
+
+        with TemporaryDirectory() as root, _service(Path(root)) as (service, _, _, config), _serving(Receiver) as origin:
+            control = service.control_plane
+            workflow = _workflow()
+            workflow['workflow']['id'] = 'inflight_http'
+            workflow['nodes'][2]['connector'] = {'id': 'http', 'kind': 'http', 'request': {
+                'method': 'POST', 'url': origin + '/work', 'allowed_origins': [origin]}}
+            control.executor.connector_runtime = ConnectorRuntime(http_allowed_origins=[origin])
+            control.publish_workflow(workflow)
+            first = control.run_published_workflow('inflight_http', '0.1.0')
+            rid, sequence = first['run_id'], _sequence(first)
+            def decide(approved, guarded):
+                body = {'approved': approved}
+                if guarded:
+                    body['expected_waiting_sequence'] = sequence
+                return _post(service.server_address, f'/runs/{rid}/resume', json.dumps(body), token=AUTH_TOKEN)
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                original = pool.submit(decide, True, True)
+                try:
+                    self.assertTrue(received.wait(2))
+                    active = control.get_run(rid)
+                    self.assertEqual((active['status'], active['events'][-1]['type']), ('running', 'connector_started'))
+                    before = control.list_audit_events(run_id=rid)
+                    for choice, guarded in ((True, True), (True, False), (False, True), (False, False)):
+                        self.assertEqual(decide(choice, guarded), (409, {'error': 'run is not waiting'}))
+                    url = f'http://127.0.0.1:{service.server_address[1]}'
+                    outcome = fetch_service_approval_outcome(url, config.auth_token_file, rid, sequence, approved=True)
+                    self.assertEqual((outcome['status'], outcome['recorded_approved']), ('recorded', True))
+                    self.assertEqual(control.get_run(rid), active)
+                    self.assertEqual(control.list_audit_events(run_id=rid), before)
+                finally:
+                    release.set()
+                self.assertEqual(original.result(), (200, {'run_id': rid, 'status': 'waiting', 'approved': True}))
+            self.assertEqual(posts, ['/work'])
+            self.assertEqual(control.get_run(rid)['current_node'], 'gate_two')
+            self.assertEqual(control.inspect_run_audit(rid)['status'], 'clean')
+            rows = control.list_audit_events(run_id=rid)
+            self.assertNotIn('run_running', [row['type'] for row in rows])
+            self.assertEqual([row['approved'] for row in rows if row['type'] == 'run_resumed'], [True])
+
+    def test_opposite_unguarded_choice_cannot_claim_a_terminal_decision_with_missing_audit(self):
+        for storage in ('sqlite', 'json'):
+            for choice in (False, True):
+                with self.subTest(storage=storage, choice=choice), TemporaryDirectory() as root:
+                    control, runtime, first = _control(Path(root), storage)
+                    rid = first['run_id']
+                    second = control.resume_published_run(rid, expected_waiting_sequence=_sequence(first))
+                    before = control.list_audit_events(run_id=rid)
+                    with patch.object(control, '_append_missing_audit_events', side_effect=OSError('lost audit')), self.assertRaises(OSError):
+                        control.resume_published_run(rid, approved=choice, expected_waiting_sequence=_sequence(second))
+                    final = control.get_run(rid)
+                    self.assertEqual(final['status'], 'completed' if choice else 'failed')
+                    calls = list(runtime.calls)
+                    with self.assertRaisesRegex(ValueError, 'not waiting'):
+                        control.resume_published_run(rid, approved=not choice)
+                    self.assertEqual(control.list_audit_events(run_id=rid), before)
+                    self.assertEqual(control.resume_published_run(rid, approved=choice), final)
+                    with self.assertRaisesRegex(ValueError, 'not waiting'):
+                        control.resume_published_run(rid, approved=choice)
+                    self.assertEqual([r['approved'] for r in control.list_audit_events(run_id=rid, event_type='run_resumed')],
+                                     [True, choice])
+                    self.assertEqual(runtime.calls, calls)
+
+    def test_service_does_not_acknowledge_an_opposite_choice_after_a_repair_only_return(self):
+        with TemporaryDirectory() as root, _service(Path(root)) as (service, runtime, first, config):
+            control, rid = service.control_plane, first['run_id']
+            with patch.object(control, '_append_missing_audit_events', side_effect=OSError('lost audit')), self.assertRaises(OSError):
+                control.resume_published_run(rid, approved=True)
+            second = control.get_run(rid)
+            route = f'/runs/{rid}/resume'
+            # Legacy repair still fills the old batch, without deciding the next gate.
+            self.assertEqual(_post(service.server_address, route, '{"approved":false}', token=AUTH_TOKEN)[0], 409)
+            self.assertEqual(control.get_run(rid), second)
+            self.assertEqual([e['approved'] for e in control.list_audit_events(run_id=rid, event_type='run_resumed')], [True])
+            self.assertEqual(control.inspect_run_audit(rid)['status'], 'clean')
+            reviewed = {'approved': False, 'expected_waiting_sequence': _sequence(second)}
+            self.assertEqual(_post(service.server_address, route, json.dumps(reviewed), token=AUTH_TOKEN),
+                             (200, {'run_id': rid, 'approved': False, 'status': 'failed'}))
+            self.assertEqual(runtime.calls, ['effect_one'])
+
+    def test_no_wall_clock_substitution_for_incomplete_decision_or_stop_evidence(self):
+        with TemporaryDirectory() as root:
+            control, _, first = _control(Path(root))
+            rid = first['run_id']
+            second = control.resume_published_run(rid)
+            seq = _sequence(second)
+            final = control.resume_published_run(rid, expected_waiting_sequence=seq)
+            audit = control.list_audit_events(run_id=rid)
+            started = next(i for i in range(seq, len(final['events'])) if final['events'][i]['type'] == 'connector_started')
+            missing_time = {k: v for k, v in final['events'][started].items() if k != 'timestamp'}
+            for events in (final['events'][:-1],
+                           [*final['events'][:-1], dict(final['events'][-1], node_id='gate_one')],
+                           [*final['events'][:-1], dict(final['events'][-1], timestamp=True)],
+                           [*final['events'][:started], missing_time, *final['events'][started+1:]],
+                           [*final['events'][:seq], dict(final['events'][seq], timestamp=''), *final['events'][seq+1:]]):
+                with self.subTest(last=events[-1]['type']):
+                    control.executor.store.save(dict(final, events=events))
+                    with self.assertRaisesRegex(ValueError, 'not waiting'):
+                        control.resume_published_run(rid, expected_waiting_sequence=seq)
+                    self.assertEqual(control.list_audit_events(run_id=rid), audit)
+                    self.assertEqual(control.get_run(rid)['events'], events)
 
     def test_run_detail_reads_status_and_waiting_sequence_from_one_sqlite_snapshot(self):
         with TemporaryDirectory() as directory:
@@ -202,6 +317,10 @@ class ApprovalPreconditionTests(TestCase):
                     with self.subTest(kind=type(value).__name__), self.assertRaises(ValueError) as error:
                         control.resume_published_run('run_precondition', expected_waiting_sequence=value)
                     self.assertNotIn('private-', str(error.exception))
+                load.assert_not_called()
+                for options in ({}, {'expected_waiting_sequence': 7}):
+                    with self.assertRaisesRegex(ValueError, 'approved must be a boolean'):
+                        control.resume_published_run('run_precondition', approved=1, **options)
                 load.assert_not_called()
 
     def test_cli_guard_is_opt_in_and_invalid_arguments_do_not_echo_values(self):

@@ -16,6 +16,9 @@ every change will alter the business outcome.
 
 For unpublished DSL files, use [`diff BEFORE AFTER`](authoring.md#compare-two-local-drafts)
 instead. It does not require a version bump or a registry.
+For two Markdown revisions, `diff --skills BEFORE AFTER` returns those same
+checksums without writing either DSL file. Compile from the same candidate
+path before using its reviewed checksum below.
 
 ### Publish a reviewed local draft
 

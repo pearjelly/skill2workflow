@@ -20,6 +20,87 @@ PRIVATE = "private-operation-input"
 
 
 class ApprovalEffectsTests(TestCase):
+    def test_http_checks_use_saved_input_on_both_branches_without_deciding(self):
+        with TemporaryDirectory() as temp:
+            origin = "http://127.0.0.1:1"
+            workflow = _routes(cycle=True)
+            nodes = {node["id"]: node for node in workflow["nodes"]}
+            def request(source):
+                return {"id": "http", "request": {"url": origin + "/" + PRIVATE, "input_mapping": [
+                    {"from": "/input/" + source, "to": "/query/private"}]}}
+            nodes["prepare"]["connector"] = request(PRIVATE)  # Would fail if checked with empty input.
+            nodes["notify"]["connector"] = {**request("absent"), "id": "http_assert", "assertions": [
+                {"path": "/private", "equals": PRIVATE}]}
+            nodes["decoy"]["connector"] = request("unreachable")
+            control, run = _start(workflow, temp, origin, {PRIVATE: PRIVATE}, "routes", StringIO())
+            reader = SqliteRunStore(Path(temp), read_only=True)
+            self.assertNotIn("saved_input", reader.get_approval_effects_projection(run["run_id"], 10))
+            self.assertNotIn("saved_input", reader.get_run_detail_projection(run["run_id"], 10))
+            args = ["approval-review", run["run_id"], "--state-dir", temp]
+            previous = [_invoke([*args, *mode, "--format", "json"]) for mode in ([], ["--show-effects"])]
+            audit = control.list_audit_events(run_id=run["run_id"])
+            with patch("skill2workflow.connectors._open_http_request", side_effect=AssertionError), \
+                    patch("skill2workflow.connectors._apply_http_credentials", side_effect=AssertionError):
+                code, raw, err = _invoke([*args, "--http-request-checks", "--format", "json"])
+                self.assertEqual((code, err), (0, ""))
+                report = json.loads(raw)
+                schema = json.loads((Path(__file__).resolve().parents[1] /
+                                     "schemas/approval-review-0.3.0.schema.json").read_bytes())
+                self.assertEqual(report["schema_version"], schema["properties"]["schema_version"]["const"])
+                self.assertEqual(set(report), set(schema["required"]))
+                effects = json.loads(previous[1][1])
+                for key in ("run", "waiting_event_sequence", "effects", "operator_commands"):
+                    self.assertEqual(report[key], effects[key])
+                self.assertEqual(report["http_request_checks"], [
+                    {"node_id": "prepare", "status": "passed", "issue": None},
+                    {"node_id": "notify", "status": "blocked", "issue": "required_mapping_input_missing"},
+                ])
+                code, text, err = _invoke([*args, "--show-effects", "--http-request-checks"])
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("HTTP request check (saved input): passed", text.split("Reject: start at")[0])
+                self.assertIn("missing a required mapping source", text.split("Reject: start at")[1])
+                for sensitive in (origin, PRIVATE, "/query/private", "/input/absent", "unreachable"):
+                    self.assertNotIn(sensitive, raw + text)
+            for result, mode in zip(previous, ([], ["--show-effects"])):
+                self.assertNotIn("http_request_checks", json.loads(result[1]))
+                self.assertEqual(_invoke([*args, *mode, "--format", "json"]), result)
+            self.assertEqual(control.get_run(run["run_id"]), run)
+            self.assertEqual(control.list_audit_events(run_id=run["run_id"]), audit)
+
+    def test_http_checks_fail_closed_on_invalid_saved_input_without_affecting_old_reviews(self):
+        with TemporaryDirectory() as temp:
+            _, run = _start(_routes(), temp, "http://127.0.0.1:1", {}, "routes", StringIO())
+            args = ["approval-review", run["run_id"], "--state-dir", temp]
+            store = SqliteRunStore(Path(temp))
+            for context in (None, {"input": PRIVATE}, {"input": {"large": PRIVATE * 65536}}):
+                with self.subTest(context_type=type(context)), store._connection() as db:
+                    db.execute("update runs set state_json=? where run_id=?",
+                               (json.dumps({**run, "context": context}), run["run_id"]))
+                self.assertEqual(_invoke([*args, "--show-effects"])[0], 0)
+                code, out, err = _invoke([*args, "--http-request-checks"])
+                self.assertEqual((code, out), (1, ""))
+                self.assertNotIn(PRIVATE, err)
+
+    def test_explicit_preview_distinguishes_no_http_from_unchecked_and_refuses_over_budget(self):
+        with TemporaryDirectory() as temp:
+            workflow = _routes()
+            nodes = {node["id"]: node for node in workflow["nodes"]}
+            nodes["prepare"]["connector"] = {"id": "manual"}
+            control, run = _start(workflow, temp, "http://127.0.0.1:1", {}, "routes", StringIO())
+            args = ["approval-review", run["run_id"], "--state-dir", temp, "--http-request-checks"]
+            code, raw, err = _invoke([*args, "--format", "json"])
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(json.loads(raw)["http_request_checks"], [])
+            self.assertIn("No reachable HTTP requests", _invoke(args)[1])
+            nodes = {node["id"]: node for node in run["workflow"]["nodes"]}
+            nodes["prepare"]["connector"] = {"id": "http", "request": {"url": "http://127.0.0.1:1",
+                "input_mapping": [{"from": "/input/source", "to": "/query/target"}]}}
+            control.executor.store.save(run)
+            with patch("skill2workflow.preflight.MAX_HTTP_MAPPING_PREFLIGHT_WORK_BYTES", 1):
+                for fmt in ("text", "json"):
+                    self.assertEqual(_invoke([*args, "--format", fmt]), (
+                        1, "", "approval effects unavailable; no decision commands generated\n"))
+
     def test_guard_and_effects_follow_real_published_run_only_to_next_gate(self):
         with TemporaryDirectory() as temp, _receiver(PRIVATE) as (origin, received):
             workflow, (gate, prepare, next_gate, commit) = _bound_plan("two-stage-http", origin, (
@@ -62,6 +143,9 @@ class ApprovalEffectsTests(TestCase):
             done = json.loads(_invoke([*args, "--show-effects", "--format", "json"])[1])
             self.assertEqual((done["status"], done["effects"], set(done["operator_commands"])),
                              ("not_waiting", None, {"inspect_run"}))
+            checked = json.loads(_invoke([*args, "--http-request-checks", "--format", "json"])[1])
+            self.assertEqual((checked["effects"], checked["http_request_checks"], checked["operator_commands"]),
+                             (None, None, done["operator_commands"]))
             self.assertEqual(received, ["prepare"])
 
     def test_rejection_can_dispatch_and_fallback_and_cycle_are_not_summed(self):
@@ -83,7 +167,7 @@ class ApprovalEffectsTests(TestCase):
         with TemporaryDirectory() as temp:
             root = Path(temp)
             control, _, waiting = _control(root)
-            args = ["approval-review", waiting["run_id"], "--state-dir", temp, "--show-effects", "--format", "json"]
+            args = ["approval-review", waiting["run_id"], "--state-dir", temp, "--http-request-checks", "--format", "json"]
             original, changed = SqliteRunStore._connection, []
             @contextmanager
             def during_read(store):
@@ -118,6 +202,9 @@ class ApprovalEffectsTests(TestCase):
             report = json.loads(_invoke([*args, "--show-effects", "--format", "json"])[1])
             self.assertEqual((report["status"], report["effects"], list(report["operator_commands"])),
                              ("waiting_evidence_unavailable", None, ["inspect_run"]))
+            checked = json.loads(_invoke([*args, "--http-request-checks", "--format", "json"])[1])
+            self.assertEqual((checked["effects"], checked["http_request_checks"], checked["operator_commands"]),
+                             (None, None, report["operator_commands"]))
             graph = saved["workflow"]
             graph["nodes"].extend({"id": f"unused_{i}", "type": "end"} for i in range(1000))
             store.save(saved)

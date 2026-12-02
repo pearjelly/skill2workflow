@@ -179,14 +179,15 @@ def resume_reviewed_bundle(state_dir, storage, run_id, review, *, approved, cred
         return bundle_run_summary(result)
 
 
-def preview_reviewed_bundle(state_dir, storage, run_id, review, *, approved, http_request_checks=False):
+def preview_reviewed_bundle(state_dir, storage, run_id, review, *, approved, http_request_checks=False, source_hints=None):
     """Use the exact same waiting observation without taking the decision lock."""
     from .gate_preview import build_gate_preview
 
     reviewed = _waiting_review_bytes(review, run_id)
     state = _reviewed_gate(read_existing_run_state(state_dir, storage, run_id), reviewed)
     return build_gate_preview(state["workflow"], review, approved=approved, http_request_checks=http_request_checks,
-                              saved_input=state["context"].get("input", {}) if http_request_checks else None)
+                              saved_input=state["context"].get("input", {}) if http_request_checks else None,
+                              source_hints=source_hints)
 
 
 def _recorded_gate_decision(state, review):

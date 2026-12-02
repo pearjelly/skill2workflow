@@ -6,6 +6,22 @@ from skill2workflow.visualizer import apply_litegraph_edits_to_workflow, run_ove
 
 
 class VisualizerTests(TestCase):
+    def test_http_repair_preserves_literal_title_and_unedited_action_fields(self):
+        workflow = _authoring_workflow()
+        node = workflow["nodes"][2]
+        node.update(title=" Send\r\nsummary ", description="First\r\nSecond\rThird")
+        node["action"].update(instruction="Review\r\nWrite", prompt=None)
+        graph = workflow_to_litegraph(workflow)
+        graph["nodes"][2]["properties"]["connector"]["request"]["url"] = "https://example.invalid/work"
+        expected = copy.deepcopy(workflow)
+        expected["nodes"][2]["connector"]["request"]["url"] = "https://example.invalid/work"
+        self.assertEqual(apply_litegraph_edits_to_workflow(workflow, graph), expected)
+        graph["nodes"][2]["title"] = "  New title  "
+        self.assertEqual(apply_litegraph_edits_to_workflow(workflow, graph)["nodes"][2]["title"], "New title")
+        graph["nodes"][2]["title"] = "  "
+        with self.assertRaisesRegex(ValueError, "title must not be empty"):
+            apply_litegraph_edits_to_workflow(workflow, graph)
+
     def test_unchanged_legacy_http_metadata_survives_other_edits_without_coercion(self):
         for value in (None, False, 0, 1.0, ["private-canary"], {"b": [True, 1], "a": 0}):
             workflow = _authoring_workflow()

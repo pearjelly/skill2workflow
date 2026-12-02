@@ -104,6 +104,7 @@ class DraftReleasePreflightTests(TestCase):
                                               '--service-url', 'https://service.invalid', '--auth-token-file', 'unused'])
             self.assertEqual((status, err), (1, ''))
             self.assertIn('Provide the input required by mapping #1 at "/customer_id". Expected: a JSON string.', text)
+            self.assertIn(f'Source field: /nodes/{workflow["nodes"].index(_call(workflow))}/connector/request/input_mapping/0/from', text)
             self.assertNotIn('private-', text)
             self.assertNotIn('other', text)
             network.assert_called_once()
@@ -119,18 +120,32 @@ class DraftReleasePreflightTests(TestCase):
         self.assertEqual(blocked['preflight']['issues'][0]['code'], 'http_query_value_invalid')
         self.assertEqual(valid['preflight']['input'], blocked['preflight']['input'])
         for supplied, stale in ((scalar, blocked), (nested, valid)):
+            hints = {'previous': 'obsolete'}
             with patch('skill2workflow.service_client._post_json', return_value=stale) as network:
                 with self.assertRaisesRegex(ServiceActionError, 'do not match the submitted draft and input'):
                     post_workflow_release_preflight('https://service.invalid', Path('unused'), workflow,
-                                                    http_request_checks=True, input_value=supplied, input_present=True)
+                                                    http_request_checks=True, input_value=supplied, input_present=True,
+                                                    mapping_hints=hints)
+                self.assertEqual(hints, {})
                 network.assert_called_once()
+        with patch('skill2workflow.service_client._post_json', return_value=blocked) as network:
+            result = post_workflow_release_preflight('https://service.invalid', Path('unused'), workflow,
+                                                     http_request_checks=True, input_value=nested, input_present=True,
+                                                     mapping_hints=hints)
+            self.assertEqual(result, blocked)
+            self.assertEqual(len(hints), 1)
+            self.assertIn('/connector/request/input_mapping/0/from', next(iter(hints.values())))
+            self.assertNotIn('declared as', next(iter(hints.values())))  # No declared source type.
+            self.assertEqual(set(network.call_args.args[3]), {'workflow', 'report_version', 'input'})
         with TemporaryDirectory() as tmp:
             config = _service_config(Path(tmp), http_allowed_origins=['https://elsewhere.invalid'])
             control = LocalControlPlane(config.state_dir, storage='sqlite')
             with _runtime(config) as (host, port), patch('skill2workflow.connectors._open_http_request') as transport, \
                     patch('skill2workflow.connectors._apply_http_credentials') as credentials:
                 report = post_workflow_release_preflight(f'http://{host}:{port}', config.auth_token_file, workflow,
-                                                         http_request_checks=True, input_value=nested, input_present=True)
+                                                         http_request_checks=True, input_value=nested, input_present=True,
+                                                         mapping_hints=hints)
+                self.assertEqual(hints, {})  # A blocked origin did not run the mapping.
                 self.assertEqual([i['code'] for i in report['preflight']['issues']], ['http_service_origin_blocked'])
                 self.assertNotIn('private-', json.dumps(report))
                 self.assertEqual(control.list_workflows(), [])
@@ -226,6 +241,8 @@ class DraftReleasePreflightTests(TestCase):
                 self.assertEqual((code, errors), (1, ''))
                 self.assertIn('BLOCKED', text)
                 self.assertIn('Configure an explicit HTTP request', text)
+                index = blocked['nodes'].index(_call(blocked))
+                self.assertIn(f'(DSL /nodes/{index}/connector/request)', text)
                 (authoring / 'workflow.json').write_text('{}', encoding='utf-8')
                 with patch('skill2workflow.service_client._post_json') as network:
                     code, out, _ = _invoke(['authoring-service-release-preflight', str(authoring), *options])

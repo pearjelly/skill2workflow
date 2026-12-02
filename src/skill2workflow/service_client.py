@@ -86,6 +86,7 @@ from .explain import (
 )
 from .preflight import (
     HTTP_REQUEST_PREFLIGHT_ISSUES,
+    MappingHints,
     normalize_preflight_input,
     release_preflight_matches_input,
     MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS,
@@ -436,6 +437,9 @@ def post_run_resume(
         or payload.get("run_id") != normalized_run_id
         or not isinstance(payload.get("status"), str)
         or not payload.get("status")
+        # An older service could return 200/running for a concurrent retry.
+        # Its durable choice can be inspected, but this isn't a settled reply.
+        or (guarded and payload["status"] not in ("waiting", "completed", "failed", "cancelled", "interrupted"))
         or not isinstance(payload.get("approved"), bool)
         or payload.get("approved") != approved
     ):
@@ -487,6 +491,33 @@ def fetch_run_detail(
     )
     _validate_run_detail(payload, normalized_run_id)
     return payload
+
+
+def fetch_run_event_page(service_url: str, token_file: Path, run_id: str, *, limit=25, before_sequence=None, explain_stop=False):
+    """Read exactly one bounded event window. Never fall back to a newer tail."""
+    from .run_event_page import MAX_BYTES, SCHEMA, checked_options, validate_event_page
+
+    run_id = _validate_run_id(run_id)
+    checked_options(limit, before_sequence)
+    path = f"/runs/{run_id}?event_page={2 if explain_stop else 1}&limit={limit}"
+    if before_sequence is not None:
+        path += f"&before_sequence={before_sequence}"
+    try:
+        page = _get_json(service_url, token_file, path, conflict_message="event cursor outside current run",
+                         max_response_bytes=MAX_BYTES, reject_duplicate_keys=True)
+    except ServiceActionError as error:
+        if explain_stop and error.status_code == 400:
+            raise ServiceActionError("service refused the explained event page; check the service version", status_code=400) from None
+        raise
+    if page.get("schema_version") == RUN_DETAIL_SCHEMA_VERSION:
+        raise ServiceActionError("service returned run detail instead of event history; check the service version")
+    if explain_stop and page.get("schema_version") == SCHEMA:
+        raise ServiceActionError("service returned ordinary event history instead of the explained page; check the service version")
+    try:
+        validate_event_page(page, run_id, limit=limit, before_sequence=before_sequence, explain_stop=explain_stop)
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        raise ServiceActionError("run event page unavailable") from None
+    return page
 
 
 def fetch_run_approval_evidence(service_url: str, token_file: Path, run_id: str,
@@ -1208,9 +1239,12 @@ def post_workflow_release_preflight(
     http_request_checks: bool = False,
     input_value: Optional[Dict[str, object]] = None,
     input_present: bool = False,
+    mapping_hints: Optional[MappingHints] = None,
 ) -> Dict[str, object]:
     """Validate one unpublished Workflow DSL document without storing it."""
 
+    if mapping_hints is not None:
+        mapping_hints.clear()
     if not isinstance(workflow, dict):
         raise ValueError("workflow release preflight must be a JSON object")
     if not isinstance(http_request_checks, bool) or not isinstance(input_present, bool):
@@ -1255,7 +1289,7 @@ def post_workflow_release_preflight(
         )
         try:
             matches = release_preflight_matches_input(
-                workflow, body.get("input"), input_present=input_present, report=report,
+                workflow, body.get("input"), input_present=input_present, report=report, mapping_hints=mapping_hints,
             )
         except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
             matches = False

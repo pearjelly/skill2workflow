@@ -1,5 +1,7 @@
 [
   ["https://example.invalid/review", null],
+  ["HTTPS://example.invalid/Review", "scheme_case"],
+  ["hTtP://[::1]:8080/Review", "scheme_case"],
   ["https://example.invalid:/review", null],
   ["https://example.invalid:0/review", null],
   ["https://example.invalid:65535/review", null],

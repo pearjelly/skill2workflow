@@ -65,8 +65,9 @@ the event has no error text. The flag does not identify which deadline expired
 or prove an external request was stopped. A recorded human rejection
 (`human_gate_resumed` with `approved: false`) can lead to a failed run without
 itself being an execution error. Use the event sequence and node context to
-interpret the result; inspect raw state or audit only in a protected local
-environment if you need the exact failure code.
+interpret the result. For a recorded deadline or visit limit, use
+[`service-run-events --explain-stop`](#read-earlier-run-events-from-the-service)
+without exporting raw state.
 
 A recorded [node-visit limit](runtime-policy.md#node-visit-limit) sets
 `has_error` on the terminal event, **not** on the next node's overlay. The
@@ -84,6 +85,8 @@ plane audit events, or LiteGraph overlay without changing this 0.1.0 response
 shape.
 
 ## Local SQLite review
+
+For **older events on a live service**, use the [paged event history](#read-earlier-run-events-from-the-service).
 
 The local CLI can read the same fixed redacted contract without a service or
 token. Use existing current-layout SQLite state:
@@ -122,6 +125,72 @@ output, including business data and unnumbered raw events. Existing raw
 commands and the remote contract are unchanged. Newly generated Quickstart
 `inspect_run` argv uses the redacted reader; old saved results are not rewritten
 and an older binary refuses the new option without automatic downgrade.
+
+## Read earlier run events from the service
+
+`service-show` shows the latest 50 events. A connector that ran before that
+window will not appear there. With just the service and run ID you can read
+backwards without exporting the workflow, opening the database, or replaying:
+
+```bash
+skill2workflow service-run-events "$RUN_ID" --service-url "$SERVICE_URL" \
+  --auth-token-file "$TOKEN_FILE" --format text
+```
+
+Each page is printed oldest first. If it starts at **#45**, repeat the same
+command with `--before-sequence 45` to read up to **#44**. Use the actual
+number printed. These are per-run event positions, not audit sequence numbers,
+attempt numbers, or time offsets. `--limit` accepts 1–50 (default 25). In
+[JSON](../schemas/run-event-page-0.1.0.schema.json), continue with
+`window.next_before_sequence`; `null` means there are no earlier positions.
+One command fetches one page. Each page has its **current** run status and
+event total; new events can arrive between reads without moving the earlier
+positions. Do not reuse cursors across runs or restored workspaces.
+
+A connector start records admission, not a provider receipt. A scheduled
+retry is not another start. If one page ends with a start, check the **later**
+page for a finish. If the start is followed by a failure, cancellation, or
+interruption with no connector finish, check the provider's operation record
+before any follow-up. A failed run does not mean the provider rejected a
+write. Exit 0 means the page was available, **not** that the run succeeded.
+
+To see **which runtime limit stopped the run**, request the latest page:
+
+```bash
+skill2workflow service-run-events "$RUN_ID" --service-url "$SERVICE_URL" \
+  --auth-token-file "$TOKEN_FILE" --explain-stop --format text
+```
+
+For example, `node execution deadline (node.timeout_ms), 500 ms` means
+the node budget expired. **500 ms is the configured budget**, not an elapsed
+time or an HTTP request timeout. A workflow wall-clock deadline includes
+time waiting for approval; an active execution deadline does not. A node-visit
+limit counts visits instead of time. The adjacent numbered events show
+whether an attempt started or a retry was merely scheduled.
+
+The [explained JSON page](../schemas/run-event-page-0.2.0.schema.json) adds
+`runtime_limit`: the final event number, a fixed code, and `timeout_ms` or
+`visit_limit`. It is `null` if this page does not contain the final failure
+or the saved marker has no recognized, valid limit. This does not rule out a
+timeout in older or incomplete data. It never derives a cause from an error
+message, an HTTP status, or today's workflow settings.
+
+The service reads the summary and only the selected SQLite event rows in
+one read-only transaction, even on a standby. It does not load raw run state,
+overlays, or control audit. Event fields use the same redaction as run detail
+(including 256-character display strings). Node IDs may be shortened; use
+ordinals, not a displayed ID prefix, to identify events. A missing or
+inconsistent selected row is an error, never silently skipped. Each raw
+event payload is bounded at 64 KiB and the report is bounded at 64 KiB.
+For an oversized page try a smaller limit; a single oversized source row
+remains unavailable. This is not an integrity scan of unselected rows.
+The command makes a single authenticated `GET /runs/{run_id}?event_page=1`
+with the selected bounds, or `event_page=2` for `--explain-stop`. The
+explained page also checks that the terminal failure names the current node
+in both SQLite indexes. Older services may reject the new profile or return
+ordinary detail. The client reports the mismatch; it does not retry, repair
+anything, or substitute an unexplained page. Omit the flag to request the
+original contract.
 
 ## Find gate visits by run ID
 
@@ -198,6 +267,8 @@ stop when the saved limit matches the recorded visit count. The JSON stop
 keeps its existing `failed` shape. Older runs that stopped at the limit
 without a terminal event have no exact stop ordinal to trace; use gate
 history, saved results and audit. Reading does not invent missing events.
+If the segment instead ended at a recorded workflow, execution, or node
+deadline, the text trace names the budget from that final event.
 
 Omit `--format text` for [versioned JSON](../schemas/gate-trace-0.1.0.schema.json).
 Both local stores work (use `--storage json` for standalone JSON state).

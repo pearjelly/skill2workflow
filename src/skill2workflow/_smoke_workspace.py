@@ -27,7 +27,7 @@ WORKSPACE_MARKERS = {
         for kind in (
             'backup-restore', 'state-upgrade', 'recurring-scheduler', 'service-boundary',
             'service-doctor', 'systemd-service', 'retention', 'cancellation',
-            'security-boundary', 'observability', 'schedule',
+            'security-boundary', 'observability', 'schedule', 'reproducible-build',
         )
     },
 }

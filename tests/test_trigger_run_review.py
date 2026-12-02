@@ -52,6 +52,7 @@ class TriggerRunReviewTests(TestCase):
                 self.assertIn('Workflow: 流程\\u202e@0.1.0', out)
                 self.assertIn(guidance, out)
                 self.assertIn('service-show run_existing', out)
+                self.assertEqual('service-run-events run_existing --format text' in out, status == 'interrupted')
                 self.assertIn('No trigger was submitted by this lookup.', out)
                 self.assertIn('Do not resubmit the trigger or use a new key', out)
                 self.assertNotIn('private-', out)

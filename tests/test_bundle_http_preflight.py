@@ -88,6 +88,8 @@ class BundleHttpPreflightTests(TestCase):
                         report = json.loads(expected[1])
                         self.assertEqual(report["schema_version"], "skill2workflow-workflow-preflight-0.3.0")
                         self.assertIn((second["id"], code), [(i["node_id"], i["code"]) for i in report["issues"]])
+                    elif code == "http_query_value_invalid":
+                        self.assertIn(f'Source field: /nodes/{draft["nodes"].index(second)}/connector/request/input_mapping/0/from', expected[1])
                     self.assertNotIn("private-case", expected[1])
                     for consent in ([], ["--allow-side-effects"]):
                         with self.subTest(problem=problem, fmt=fmt, consent=consent), \
@@ -208,7 +210,8 @@ class BundleHttpPreflightTests(TestCase):
             with patch("skill2workflow.connectors._open_http_request") as network:
                 code, text, err = invoke([*args, "--http-request-checks", "--format", "text"])
                 self.assertEqual((code, err), (1, ""))
-                self.assertIn("http_request=missing_request; recorded Skill line 16; review connector.request", text)
+                self.assertIn("http_request=missing_request; recorded Skill line 16; review connector.request "
+                              "(DSL /nodes/1/connector/request)", text)
                 network.assert_not_called()
             self.assertEqual(list(bundle.parent.iterdir()), [bundle])
 

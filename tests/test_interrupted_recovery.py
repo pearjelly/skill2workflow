@@ -72,6 +72,7 @@ class InterruptedRunRecoveryTests(TestCase):
         self.assertEqual(evidence["status"], "passed")
         self.assertTrue(all(evidence["checks"].values()))
         for check in ("trigger_reply_unconfirmed", "receipt_remains_unconfirmed", "find_run_reports_interrupted",
+                      "event_page_explains_unconfirmed_attempt",
                       "find_run_text_guides_recovery", "read_only_lookups_preserve_state", "original_key_replay_refused"):
             self.assertIs(evidence["checks"][check], True)
         for check in ("scheduled_dispatch_was_claimed", "scheduled_dispatch_remains_uncertain",

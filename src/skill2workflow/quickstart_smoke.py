@@ -645,8 +645,18 @@ def _qualify_input_quickstart(console: Path, isolated: Path, environment: Dict[s
                                          for event in inspected.get('events', []))
                                  and not requests)
         accepted_root = directory / 'accepted'
-        initialized, raw = _run_json([str(console), 'quickstart', '--root', str(accepted_root),
-                                      '--skill', str(source), '--input', str(input_file), '--port', '0'], isolated, environment)
+        launch = [str(console), 'quickstart', '--root', str(accepted_root), '--skill', str(source), '--port', '0']
+        receipt, receipt_raw = _run_json(launch + ['--input', str(input_file), '--dry-run', '--show-preview-checksum'],
+                                         isolated, environment)
+        pin = receipt['preview_checksum']
+        if not isinstance(pin, str) or len(pin) != 64 or not receipt['preflight']['ready'] or accepted_root.exists():
+            raise RuntimeError('installed quickstart did not return a ready no-write preview checksum')
+        guarded = launch + ['--expected-preview-checksum', pin]
+        stale = subprocess.run(guarded + ['--input-stdin'], input=json.dumps(dict(payload, count=3)),
+                               cwd=str(isolated), env=environment, capture_output=True, text=True, timeout=10)
+        reviewed_first_run = (stale.returncode == 1 and not stale.stdout and 'does not match the reviewed preview' in stale.stderr
+                              and payload['customer_id'] not in receipt_raw + stale.stderr and not accepted_root.exists() and not requests)
+        initialized, raw = _run_json(guarded + ['--input', str(input_file)], isolated, environment)
         common = ['--state-dir', str(initialized['state_dir']), '--storage', 'sqlite']
         waiting, _ = _run_json([str(console), 'control-run', initialized['run_id']] + common, isolated, environment)
         reviewed, raw_review = _run_json(
@@ -672,6 +682,7 @@ def _qualify_input_quickstart(console: Path, isolated: Path, environment: Dict[s
                 and payload['customer_id'] not in raw_resume and 'quickstart-response-canary' not in raw_resume),
             'custom_input_compact_result': compact,
             'quickstart_preview_no_workspace': preview_ok,
+            'reviewed_first_run': reviewed_first_run and waiting_ok,
             'required_mapping_no_workspace': mapping_refused,
             'custom_input_rejected_without_http': rejected_without_http,
         }

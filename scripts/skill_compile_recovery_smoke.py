@@ -180,7 +180,9 @@ def qualify(executable=None, browser_module_tests=False):
         if list(directory.iterdir()):
             raise RuntimeError('Skill compile requests created unexpected state')
         modules = {}
-        for name, url in [('app.js', '/web/app.js'), ('input-review.js', '/web/input-review.js'), ('index.html', '/web/'),
+        for name, url in [('app.js', '/web/app.js'), ('input-review.js', '/web/input-review.js'),
+                          ('editor-helper.js', '/web/editor-helper.js'), ('editor-json.js', '/web/editor-json.js'),
+                          ('index.html', '/web/'),
                           ('litegraph.js', '/web/vendor/litegraph-0.7.18/litegraph.min.js')]:
             status, _, raw = request(command, environment, directory, 'GET', url)
             if status != 200 or not raw:
@@ -231,11 +233,13 @@ def qualify(executable=None, browser_module_tests=False):
             number_report = directory / 'number-diagnostics.json'
             number_report.write_text(json.dumps(numeric_fixtures), encoding='utf-8')
             node_environment = dict(environment, S2W_EDITOR_MODULE=str(directory / 'app.js'),
+                                    S2W_EDITOR_TRANSPORT=str(directory / 'editor-helper.js'),
                                     S2W_INPUT_REVIEW_MODULE=str(directory / 'input-review.js'),
                                     S2W_EDITOR_VENDOR=str(directory / 'litegraph.js'), S2W_COMPILE_DIAGNOSTICS=str(reports),
                                     S2W_COMPILE_ACTION=str(action_report), S2W_EDITOR_INDEX=str(directory / 'index.html'),
                                     S2W_COMMENT_DIAGNOSTIC=str(comment_report), S2W_NUMBER_DIAGNOSTICS=str(number_report))
             subprocess.run(['node', '--test', str(root / 'tests/test_skill_compile_recovery.cjs'),
+                            str(root / 'tests/test_editor_helper_transport.cjs'),
                             str(root / 'tests/test_draft_load_ownership.cjs'),
                             str(root / 'tests/test_node_execution_note.cjs'),
                             str(root / 'tests/test_http_notice_navigation.cjs'),

@@ -16,6 +16,23 @@ The command creates an isolated build environment, installs the minimum
 packaging toolchain, and invokes `pip wheel --no-deps --no-build-isolation`
 twice.
 
+Each invocation uses a fresh setuptools build directory and a fresh output
+directory. You need not delete `build/lib` from your checkout. Two matching
+wheels are not sufficient on their own: the runtime module names must match
+`src/skill2workflow`, and each module and shipped UI, schema or example file
+must match its current source. A deleted module left over in an old build,
+a missing new module, or stale asset bytes cannot earn new evidence. Both
+builds still use the real checkout; setuptools may refresh its package metadata.
+Keep the source stable while the command runs.
+
+For an offline build, [prepare and check the build tools](release-artifact-qualification.md#check-build-tools-before-an-offline-run)
+and keep `SKILL2WORKFLOW_BUILD_WHEELHOUSE` exported for this command. Both
+release gates then select pip and setuptools from the same trusted local
+wheels. Neither wheel build consults an index, the pip cache, or user pip
+configuration. The fixed seed, timestamp and locale still apply. The evidence
+file does not disclose the wheelhouse path or make a toolchain authenticity
+claim.
+
 The temporary environment follows `python -m venv` platform defaults: POSIX
 uses links to preserve standalone Python loader-relative library paths;
 Windows keeps copies. It does not enable system site packages. Keep the base
@@ -31,8 +48,24 @@ Each build receives the same value-free environment:
 - `LC_ALL=C` and `LANG=C`
 
 Use `--source-date-epoch` to review another Unix timestamp between 1970 and
-2100. The work directory must be outside the repository; it is reset by
-default so stale wheels cannot be mistaken for fresh evidence.
+2100.
+
+Choose a new or empty dedicated directory outside the checkout. A default
+rerun resets it only if it still has this gate's exact
+`.skill2workflow-reproducible-build-smoke` marker. An unmarked directory
+from an older version, a package-smoke directory, a symlink, and a repository
+or home ancestor are refused. Keep old results and choose a fresh path
+instead of adding a marker manually.
+
+The gate holds an exclusive local lease through both builds, comparison and
+the evidence write. If another run owns it, wait or choose a different
+directory; do not remove the lock. With `--no-reset`, existing files are
+kept and the run refuses to start if a managed output (`build-1`, `build-2`,
+`build-venv`, `isolated` or `reproducible-build.json`) already exists.
+Refusal leaves earlier results intact. Treat a successful command exit, not
+the presence of an evidence file, as confirmation that this run finished.
+As with package smoke, keep the directory and its parent stable; the lease
+coordinates participating local runners, not untrusted writers.
 
 ## Public evidence
 

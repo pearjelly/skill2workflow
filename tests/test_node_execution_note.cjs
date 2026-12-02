@@ -29,6 +29,7 @@ function setup(type='step', connector) {
   const expose=`window.executionNoteTest={cacheElements,renderInspector,renderNodeExecutionNote,validateGraph,updateSelectedNode,workflowDslFromGraph,
     setContext(workflow,nodes){currentWorkflowDsl=workflow;graph={_nodes:nodes,links:{}};},
     get source(){return currentWorkflowDsl;}};`;
+  require('./load_editor_json.js')(context);
   vm.runInContext(source.replace(/\}\)\(\);\s*$/, expose+'\n})();'),context);
   const api=context.window.executionNoteTest;
   const nodeSource={id:'node',type,title:'Review',action:{instruction:'private-action-value-canary'}};
@@ -135,4 +136,66 @@ test('unsupported node types and ignored connector metadata have honest descript
   assert.match(unsupported.note.textContent,/not supported by the editor/);
   const ignored=setup('verification',{id:'http',kind:'http'}); ignored.api.renderInspector(ignored.node);
   assert.match(ignored.note.textContent,/not dispatched/);
+});
+
+test('the HTTP retry description is accessible from both fields and hidden before selection',()=>{
+  const note=html.match(/<p\b[^>]*id="retry-preview"[^>]*>/);
+  assert.ok(note);assert.match(note[0],/aria-live="polite"/);assert.match(note[0],/aria-atomic="true"/);
+  assert.match(note[0],/\bhidden\b/);
+  for(const field of ['node-retry-max','node-retry-backoff']){
+    const input=html.match(new RegExp('<input\\b[^>]*id="'+field+'"[^>]*>'))[0];
+    assert.match(input,/aria-describedby="[^"]*retry-hint[^"]*retry-preview[^"]*"/);
+  }
+});
+
+test('HTTP retry limits follow independent node and workflow settings without writing to the draft',()=>{
+  for(const connector of ['http','http_assert']){
+    const ui=setup('tool_call',{id:connector,kind:connector,request:{url:'https://private-canary.invalid/'}});
+    const source=ui.workflow.nodes[0],props=ui.node.properties;
+    ui.workflow.policies={default_retry:{max_attempts:2,backoff_ms:125}};
+    // With no source retry or first-declaration marker these graph values are dormant.
+    props.retry={max_attempts:0,backoff_ms:0};
+    const before=JSON.stringify([ui.workflow,props]);ui.api.renderInspector(ui.node);
+    const note=ui.elements.get('retry-preview');assert.equal(note.hidden,false);
+    assert.match(note.textContent,/up to 2 retries \(workflow default\)/);
+    assert.match(note.textContent,/125 ms \(workflow default\)/);
+    assert.match(note.textContent,connector==='http'?/request again/:/GET and its checks/);
+    assert.equal(JSON.stringify([ui.workflow,props]),before);
+    const writes=note.writes;ui.api.renderInspector(ui.node);assert.equal(note.writes,writes);
+    source.retry={max_attempts:1};props.retry={backoff_ms:'2.5e2'};
+    ui.api.renderInspector(ui.node);
+    assert.match(note.textContent,/up to 1 retry \(node override\)/);
+    assert.match(note.textContent,/250 ms \(node override\)/);
+    props.retry={max_attempts:null,backoff_ms:0};ui.api.renderInspector(ui.node);
+    assert.match(note.textContent,/up to 2 retries \(workflow default\)/);
+    assert.match(note.textContent,/0 ms \(node override\)/);
+    assert.doesNotMatch(note.textContent,/private-canary/);
+    delete ui.workflow.policies;ui.api.renderInspector(ui.node);
+    assert.match(note.textContent,/no retries \(runtime default\)/i);
+    assert.match(note.textContent,/unused/i);
+    // A retained DSL integer can be exact even when adding one would round.
+    source.retry={max_attempts:2**53};props.retry=null;ui.api.renderInspector(ui.node);
+    assert.match(note.textContent,/1 initial attempt \+ up to 9007199254740992 retries \(node override\)/);
+  }
+});
+
+test('invalid, unmatched and graph-only policies never advertise a numeric dispatch limit',()=>{
+  const ui=setup('tool_call',{id:'http',kind:'http',request:{url:'https://example.invalid/'}});
+  ui.workflow.policies={default_retry:{max_attempts:true}};
+  ui.api.renderInspector(ui.node);const note=ui.elements.get('retry-preview');
+  assert.match(note.textContent,/check.*retry/i);assert.doesNotMatch(note.textContent,/per visit/i);
+  ui.workflow.policies.default_retry={max_attempts:2};
+  ui.node.properties.declare_retry=true;ui.node.properties.retry={max_attempts:'private-canary'};
+  ui.api.renderInspector(ui.node);
+  assert.match(note.textContent,/check.*retry/i);assert.doesNotMatch(note.textContent,/private-canary|per visit/i);
+  delete ui.node.properties.retry;
+  delete ui.node.properties.connector.request;ui.api.renderInspector(ui.node);
+  assert.match(note.textContent,/request differences/);assert.doesNotMatch(note.textContent,/per visit/);
+  ui.node.properties.connector.request=clone(ui.workflow.nodes[0].connector.request);
+  ui.api.setContext(ui.workflow,[ui.node,{...ui.node,id:2}]);ui.api.renderInspector(ui.node);
+  assert.match(note.textContent,/matching.*DSL/i);
+  ui.api.setContext(null,[ui.node]);ui.api.renderInspector(ui.node);assert.match(note.textContent,/matching.*DSL/i);
+  ui.api.renderInspector(null);assert.equal(note.hidden,true);assert.equal(note.textContent,'');
+  const gate=setup('human_gate',{id:'manual',kind:'manual'});gate.api.renderInspector(gate.node);
+  assert.equal(gate.elements.get('retry-preview').hidden,true);
 });

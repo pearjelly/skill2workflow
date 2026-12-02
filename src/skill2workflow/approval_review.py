@@ -17,6 +17,7 @@ from .storage import SqliteRunStore
 
 APPROVAL_REVIEW_SCHEMA_VERSION = "skill2workflow-approval-review-0.1.0"
 APPROVAL_EFFECTS_SCHEMA_VERSION = "skill2workflow-approval-review-0.2.0"
+APPROVAL_HTTP_CHECKS_SCHEMA_VERSION = "skill2workflow-approval-review-0.3.0"
 SERVICE_APPROVAL_REVIEW_SCHEMA_VERSION = "skill2workflow-service-approval-review-0.1.0"
 APPROVAL_OUTCOME_SCHEMA_VERSION = "skill2workflow-approval-outcome-0.1.0"
 _RUN_ID = re.compile(r"run_[A-Za-z0-9_-]{1,123}")
@@ -38,7 +39,8 @@ def local_approval_decision_argv(run_id: str, state_dir: str, waiting_sequence: 
             "--storage", "sqlite", "--summary", "--expected-waiting-sequence", str(sequence)]
 
 
-def build_approval_review(state_dir: Path, run_id: str, *, show_effects: bool = False) -> Dict[str, object]:
+def build_approval_review(state_dir: Path, run_id: str, *, show_effects: bool = False,
+                          http_request_checks: bool = False, source_hints=None) -> Dict[str, object]:
     """Return commands for an observed gate, without initializing state or deciding."""
     if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
         raise ValueError("approval review requires a valid run ID")
@@ -51,8 +53,11 @@ def build_approval_review(state_dir: Path, run_id: str, *, show_effects: bool = 
     except (OSError, ValueError, sqlite3.Error):
         raise ValueError("approval review unavailable") from None
     try:
-        read = reader.get_approval_effects_projection if show_effects else reader.get_run_detail_projection
-        snapshot = read(run_id, MAX_RUN_DETAIL_EVENTS)
+        if http_request_checks or show_effects:
+            snapshot = reader.get_approval_effects_projection(run_id, MAX_RUN_DETAIL_EVENTS,
+                                                              include_input=http_request_checks)
+        else:
+            snapshot = reader.get_run_detail_projection(run_id, MAX_RUN_DETAIL_EVENTS)
         run = _review_run_fields(snapshot, run_id)
     except FileNotFoundError:
         raise FileNotFoundError("run not found") from None
@@ -60,16 +65,22 @@ def build_approval_review(state_dir: Path, run_id: str, *, show_effects: bool = 
         raise ValueError("approval review unavailable") from None
 
     sequence = _observed_waiting_sequence(snapshot)
+    version = APPROVAL_EFFECTS_SCHEMA_VERSION if show_effects else APPROVAL_REVIEW_SCHEMA_VERSION
     report = _approval_report(
-        APPROVAL_EFFECTS_SCHEMA_VERSION if show_effects else APPROVAL_REVIEW_SCHEMA_VERSION, run, sequence,
+        APPROVAL_HTTP_CHECKS_SCHEMA_VERSION if http_request_checks else version, run, sequence,
         local_run_inspection_argv(run_id, path_arg),
         local_approval_decision_argv(run_id, path_arg, sequence) if sequence is not None else None,
     )
-    if show_effects:
-        from .gate_preview import gate_effects
+    if show_effects or http_request_checks:
+        from .gate_preview import gate_effects, gate_effects_with_http_checks
 
         try:
-            report["effects"] = gate_effects(snapshot.get("workflow"), run) if sequence is not None else None
+            if http_request_checks:
+                report["effects"], report["http_request_checks"] = (gate_effects_with_http_checks(
+                    snapshot["workflow"], run, snapshot["saved_input"], source_hints=source_hints
+                ) if sequence is not None else (None, None))
+            else:
+                report["effects"] = gate_effects(snapshot.get("workflow"), run) if sequence is not None else None
             _bound_effects_output(json.dumps(report, ensure_ascii=False, indent=2))
         except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
             raise ValueError("approval effects unavailable; no decision commands generated") from None
@@ -265,7 +276,7 @@ def _local_show_command(report, *options):
                        "--storage", "sqlite", *options, "--format", "text"])
 
 
-def render_approval_review_text(report: Dict[str, object]) -> str:
+def render_approval_review_text(report: Dict[str, object], *, source_hints=None) -> str:
     """Render copyable POSIX-shell commands without writing terminal controls."""
     run = report["run"]
     commands = report["operator_commands"]
@@ -288,7 +299,14 @@ def render_approval_review_text(report: Dict[str, object]) -> str:
             from .gate_preview import render_gate_effect_lines
 
             lines.extend(["", "Possible effects before the next approval or stop:"])
-            lines.extend(render_gate_effect_lines(report["effects"]))
+            lines.extend(render_gate_effect_lines(report["effects"], http_checks=report.get("http_request_checks", ()),
+                                                 source_hints=source_hints))
+            if "http_request_checks" in report:
+                if not report["http_request_checks"]:
+                    lines.append("\nNo reachable HTTP requests before the next gate or stop.")
+                lines.append("Checks use saved input and workflow policy only; deployment policy, credentials and "
+                             "provider availability are unverified. To enforce these checks for your chosen branch, "
+                             "append --require-ready-http-request to its decision command.")
             lines.extend(["", "Static paths only. Attempts are not confirmed requests or provider effects.",
                           "Review destinations and payloads separately; no decision or request was sent.", ""])
         lines.extend([

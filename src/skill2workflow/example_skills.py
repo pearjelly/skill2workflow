@@ -8,6 +8,15 @@ EXAMPLE_SKILL_NAMES = (
     "http-operation-retry", "operations-analysis", "risk-review", "sales-follow-up", "two-stage-http",
 )
 
+# Offline preflight inputs, not execution defaults. http-connector is a
+# DSL-only example: its required customer_id comes from a request mapping.
+EXAMPLE_INPUTS = {
+    "http-action-flow": {"record_id": "demo-001", "title": "Review a demo task"},
+    "http-connector": {"customer_id": "demo-customer-001"},
+    "http-operation-retry": {"operation_id": "demo-operation-001", "title": "Review a demo operation"},
+    "two-stage-http": {"case_id": "demo-001"},
+}
+
 
 def read_example_skill(name: str) -> str:
     if name not in EXAMPLE_SKILL_NAMES:

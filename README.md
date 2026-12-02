@@ -139,13 +139,21 @@ skill2workflow ui --port 4173
 Open [the editor](http://127.0.0.1:4173/web/) or
 [the control-plane inspector](http://127.0.0.1:4173/web/control.html).
 The loopback UI bundles its LiteGraph assets locally and needs no CDN.
+Received a `.s2w` file? [Open its verified workflow in the editor](docs/workflow-bundles.md#open-a-received-bundle-in-the-editor).
 
 Choose a local Skill and select **Compile SKILL**, inspect the draft and
 validate before publication. Compilation is not execution. The editor can
 check ephemeral, non-secret input, preserve newer drafts during imports and
 export allowlisted edits back through Workflow DSL validation.
-You can [compare two saved DSL drafts](docs/authoring.md#compare-two-local-drafts)
-before publishing either. See [authoring](docs/authoring.md) and [installed UI](docs/installed-ui.md).
+To see [which Skill lines record progress, wait for approval or attempt a
+request](docs/workflow-explanation.md#review-a-skill-before-saving-a-workflow),
+run `skill2workflow explain --skill SKILL.md --format text --execution-notes`.
+Then use `skill2workflow preflight --skill SKILL.md --http-request-checks --format text`
+to check HTTP readiness; neither command needs an intermediate file.
+Try the [repair walkthrough](docs/workflow-preflight.md#check-a-skill-before-saving-a-workflow) with a bundled example.
+Before publishing, [compare two Skill revisions or saved DSL drafts](docs/authoring.md#compare-two-local-drafts).
+For Markdown, `skill2workflow diff --skills before.md after.md --format text`
+shows the affected source lines and their dispatch behavior. See [authoring](docs/authoring.md) and [installed UI](docs/installed-ui.md).
 Live operational views require an explicit service origin and protected token
 file; the token is not sent to the browser.
 

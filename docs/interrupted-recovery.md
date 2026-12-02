@@ -119,6 +119,17 @@ interval between sending an external request and durably saving its response.
 
 ## Operator workflow
 
+On a running or standby service, start with the redacted history:
+
+```bash
+skill2workflow service-run-events "$RUN_ID" --service-url "$SERVICE_URL" \
+  --auth-token-file "$TOKEN_FILE" --format text
+```
+
+Follow the printed `--before-sequence` back to the connector start if
+necessary. A start without a finish does not tell you whether the provider
+committed. See [how to read the pages](run-detail.md#read-earlier-run-events-from-the-service).
+
 Inspect affected runs and compact audit evidence:
 
 ```bash

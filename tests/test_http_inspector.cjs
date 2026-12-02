@@ -27,6 +27,7 @@ function setup(connector) {
   const exposure = `window.inspectorTest = {cacheElements, renderInspector, syncInspectorToSelectedNode,
     workflowDslFromGraph, setContext(workflow, nodes) { currentWorkflowDsl = workflow; graph = {_nodes:nodes}; }};`;
   assert.match(source, /\}\)\(\);\s*$/);
+  require('./load_editor_json.js')(context);
   vm.runInContext(source.replace(/\}\)\(\);\s*$/, exposure + '\n})();'), context);
   const api = context.window.inspectorTest;
   const workflow = {nodes:[{id:'api', type:'tool_call', title:'API', connector:clone(connector)}], edges:[]};

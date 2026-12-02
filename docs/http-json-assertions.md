@@ -69,10 +69,23 @@ to inspect the complete stored binding, including request mappings and
 credential handle descriptors.
 
 The panel is read-only: selection makes no request and resolves no credentials.
-If the assertion lacks an HTTP(S) endpoint, **Find missing HTTP request**
-focuses the **Endpoint** field. For a graph with embedded source DSL, the
-panel shows the source binding, even when the visual copy differs. A graph
-without embedded DSL can show its visual binding for inspection only.
+If the imported graph's criteria, endpoint or credential binding differs
+from the source, the inspector still shows the source that will execute.
+**Review connector difference** lets you reconcile the visual copy before
+sharing it; it does not edit the assertion in the DSL. See the
+[editor export-pair check](authoring.md#browser-graph-export).
+If the assertion lacks an HTTP(S) endpoint or its URL needs correction,
+**Inspect HTTP assertion** focuses the **Endpoint** field. Beside the field,
+the editor gives the reason and the source DSL pointer to correct. When a
+compiled Skill step has a recorded line number, the hint includes it. This
+text is also the field's accessible description. Previewing a different node
+in **Request to inspect** changes the draft-wide notice, not the open field.
+
+For a graph with embedded source DSL, the panel shows the source binding,
+even when the visual copy has a different URL. The editor does not attribute
+a correction to a source node it cannot uniquely match. Without embedded DSL,
+it labels an invalid displayed endpoint **Graph preview only** and gives no
+source pointer or Skill line.
 To change a check, update the Skill declaration or source DSL and reload it.
 Configured values remain visible; never embed secrets in expected values or
 literal headers. Existing allowlisted node edits and ordinary HTTP connector

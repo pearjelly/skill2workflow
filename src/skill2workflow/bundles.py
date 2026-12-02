@@ -14,21 +14,22 @@ import io
 import json
 import os
 import stat
-import tempfile
 import zipfile
 from pathlib import Path, PureWindowsPath
 from typing import Dict, Optional, Tuple
 
+from ._atomic_publish import publish_new_file, staged_file
 from ._json_values import unique_json_object
 from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from .compiler import validate_workflow_structured
 from .secret_hygiene import scan_json_value
-from .workflow_diff import workflow_diff_changes
+from .workflow_diff import render_bundle_diff_text, workflow_diff_changes
 
 
 BUNDLE_SCHEMA_VERSION = "skill2workflow-workflow-bundle-0.1.0"
 BUNDLE_VERIFICATION_SCHEMA_VERSION = "skill2workflow-workflow-bundle-verification-0.1.0"
 BUNDLE_DIFF_SCHEMA_VERSION = "skill2workflow-workflow-bundle-diff-0.1.0"
+BUNDLE_ARCHIVE_DIFF_SCHEMA_VERSION = "skill2workflow-workflow-bundle-diff-0.2.0"
 MAX_BUNDLE_ARCHIVE_BYTES = 8 * 1024 * 1024
 MAX_BUNDLE_MEMBER_BYTES = MAX_WORKFLOW_ARTIFACT_BYTES
 MAX_BUNDLE_TOTAL_MEMBER_BYTES = 4 * 1024 * 1024
@@ -46,8 +47,8 @@ def create_workflow_bundle(
     """Create one deterministic bundle and return a redacted summary.
 
     The operation validates the Workflow DSL and rejects obvious secret-like
-    values before writing.  Output is assembled beside the destination and
-    atomically replaced, so a failed build cannot leave a partial bundle.
+    values before writing. Output is staged beside the destination and
+    published atomically; replacement is only allowed on explicit overwrite.
     """
 
     _validate_bundle_workflow(workflow)
@@ -85,29 +86,15 @@ def create_workflow_bundle(
     destination = Path(output)
     _check_output_path(destination, overwrite=overwrite)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary_fd, temporary_name = tempfile.mkstemp(
-        prefix=".{}.".format(destination.name),
-        suffix=".tmp",
-        dir=str(destination.parent),
-    )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(temporary_fd, "wb") as handle:
-            handle.write(archive_bytes)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, 0o644)
-        os.replace(temporary, destination)
-    except Exception:
-        try:
-            temporary.unlink()
-        except OSError:
-            pass
-        try:
-            os.close(temporary_fd)
-        except OSError:
-            pass
-        raise
+    with staged_file(destination, archive_bytes, mode=0o644) as staged:
+        if overwrite:
+            _check_output_path(destination, overwrite=True)
+            os.replace(staged, destination)
+        else:
+            try:
+                publish_new_file(staged, destination)
+            except FileExistsError:
+                raise ValueError(f"bundle output already exists: {destination}") from None
 
     return {
         "schema_version": BUNDLE_VERIFICATION_SCHEMA_VERSION,
@@ -175,7 +162,7 @@ def verify_workflow_bundle(bundle: Path) -> Dict[str, object]:
         return report
 
     try:
-        workflow = _inspect_bundle(raw, report)
+        inspected = _inspect_bundle(raw, report)
     except (
         OSError,
         ValueError,
@@ -193,9 +180,10 @@ def verify_workflow_bundle(bundle: Path) -> Dict[str, object]:
         _invalid(report, "invalid_archive", "$")
         return report
 
-    if workflow is None:
+    if inspected is None:
         return report
 
+    workflow, _ = inspected
     return _finalize_verification_report(report, workflow)
 
 
@@ -226,17 +214,27 @@ def load_verified_workflow_bundle_with_report(
     without reopening the path. It is not a signature or execution approval.
     """
 
-    if expected_bundle_sha256 is not None and (
-        not isinstance(expected_bundle_sha256, str) or len(expected_bundle_sha256) != 64
-        or any(c not in "0123456789abcdef" for c in expected_bundle_sha256)
+    workflow, _, report = _load_verified_contents(bundle, expected_bundle_sha256)
+    return workflow, report
+
+
+def _validate_bundle_pin(pin: Optional[str], prefix: str = "") -> None:
+    if pin is not None and (
+        not isinstance(pin, str) or len(pin) != 64 or any(c not in "0123456789abcdef" for c in pin)
     ):
-        raise ValueError("expected bundle SHA-256 must be 64 lowercase hexadecimal characters")
+        raise ValueError(prefix + "expected bundle SHA-256 must be 64 lowercase hexadecimal characters")
+
+
+def _load_verified_contents(
+    bundle: Path, expected_bundle_sha256: Optional[str],
+) -> Tuple[Dict[str, object], bytes, Dict[str, object]]:
+    _validate_bundle_pin(expected_bundle_sha256)
     report = _new_verification_report()
     try:
         raw = _read_bundle_bytes(Path(bundle))
         report["bundle_bytes"] = len(raw)
         report["bundle_sha256"] = _sha256(raw)
-        workflow = _inspect_bundle(raw, report)
+        inspected = _inspect_bundle(raw, report)
     except (
         OSError,
         ValueError,
@@ -252,31 +250,83 @@ def load_verified_workflow_bundle_with_report(
         RecursionError,
     ) as error:
         raise ValueError("workflow bundle verification failed") from error
-    if workflow is None:
+    if inspected is None:
         raise ValueError("workflow bundle verification failed")
     if expected_bundle_sha256 is not None and report["bundle_sha256"] != expected_bundle_sha256:
         raise ValueError("workflow bundle does not match the reviewed archive SHA-256")
-    return workflow, _finalize_verification_report(report, workflow)
+    workflow, payload = inspected
+    return workflow, payload, _finalize_verification_report(report, workflow)
 
 
-def diff_workflow_bundles(from_bundle: Path, to_bundle: Path) -> Dict[str, object]:
+def export_bundle_dsl(
+    bundle: Path, output: Path, *, expected_bundle_sha256: Optional[str] = None,
+) -> Dict[str, object]:
+    """Publish only the verified workflow.json bytes to a new, explicit file."""
+    _, payload, report = _load_verified_contents(bundle, expected_bundle_sha256)
+    destination = Path(output)
+    try:
+        with staged_file(destination, payload) as staged:
+            publish_new_file(staged, destination)
+    except FileExistsError:
+        raise ValueError("bundle DSL output already exists; choose a new file") from None
+    except OSError:
+        raise ValueError("bundle DSL export could not finish; check the output directory") from None
+    return report
+
+
+def diff_workflow_bundles(
+    from_bundle: Path, to_bundle: Path, *, expected_from_bundle_sha256: Optional[str] = None,
+    expected_to_bundle_sha256: Optional[str] = None, include_archive_digests: bool = False,
+) -> Dict[str, object]:
     """Compare two verified bundles using the published diff semantics.
 
-    Only workflow identity, versions, digests, changed sections, and item IDs
-    are returned.  The command is read-only and never publishes or executes a
-    workflow.
+    A pin binds the corresponding operand to reviewed archive bytes. The
+    optional digest profile also identifies those bytes in the result; it
+    never changes what counts as a structural workflow change.
     """
+    report, _, _ = _compare_verified_bundles(
+        from_bundle, to_bundle, expected_from_bundle_sha256, expected_to_bundle_sha256, include_archive_digests)
+    return report
 
-    from_workflow, from_report = load_verified_workflow_bundle_with_report(from_bundle)
-    to_workflow, to_report = load_verified_workflow_bundle_with_report(to_bundle)
+
+def diff_workflow_bundles_text(
+    from_bundle: Path, to_bundle: Path, *, expected_from_bundle_sha256: Optional[str] = None,
+    expected_to_bundle_sha256: Optional[str] = None, include_archive_digests: bool = False,
+) -> str:
+    report, before, after = _compare_verified_bundles(
+        from_bundle, to_bundle, expected_from_bundle_sha256, expected_to_bundle_sha256, include_archive_digests)
+    return render_bundle_diff_text(report, before, after)
+
+
+def _compare_verified_bundles(from_bundle, to_bundle, expected_from_bundle_sha256,
+                              expected_to_bundle_sha256, include_archive_digests):
+    # Check both expectations before opening either operand. Pins constrain
+    # admission, not the output schema; only the explicit profile changes it.
+    if not isinstance(include_archive_digests, bool):
+        raise ValueError("include_archive_digests must be a boolean")
+    _validate_bundle_pin(expected_from_bundle_sha256, "from: ")
+    _validate_bundle_pin(expected_to_bundle_sha256, "to: ")
+    contextual_errors = (include_archive_digests or expected_from_bundle_sha256 is not None
+                         or expected_to_bundle_sha256 is not None)
+
+    def load_side(side, path, pin):
+        try:
+            return load_verified_workflow_bundle_with_report(path, expected_bundle_sha256=pin)
+        except ValueError as error:
+            if contextual_errors:
+                raise ValueError(f"{side}: {error}") from None
+            raise
+
+    from_workflow, from_report = load_side("from", from_bundle, expected_from_bundle_sha256)
+    to_workflow, to_report = load_side("to", to_bundle, expected_to_bundle_sha256)
     from_meta = from_report.get("workflow") or {}
     to_meta = to_report.get("workflow") or {}
     workflow_id = str(from_meta.get("id") or "")
     if not workflow_id or workflow_id != str(to_meta.get("id") or ""):
         raise ValueError("workflow bundle IDs must match")
     changes = workflow_diff_changes(from_workflow, to_workflow)
-    return {
-        "schema_version": BUNDLE_DIFF_SCHEMA_VERSION,
+    result = {
+        "schema_version": BUNDLE_ARCHIVE_DIFF_SCHEMA_VERSION if include_archive_digests else BUNDLE_DIFF_SCHEMA_VERSION,
         "workflow_id": workflow_id,
         "from": {
             "version": str(from_meta.get("version") or ""),
@@ -291,9 +341,14 @@ def diff_workflow_bundles(from_bundle: Path, to_bundle: Path) -> Dict[str, objec
         "changed": bool(changes["sections"]),
         "changes": changes,
     }
+    if include_archive_digests:
+        result["from"]["bundle_sha256"] = from_report["bundle_sha256"]
+        result["to"]["bundle_sha256"] = to_report["bundle_sha256"]
+        result["archive_changed"] = from_report["bundle_sha256"] != to_report["bundle_sha256"]
+    return result, from_workflow, to_workflow
 
 
-def _inspect_bundle(raw: bytes, report: Dict[str, object]):
+def _inspect_bundle(raw: bytes, report: Dict[str, object]) -> Optional[Tuple[Dict[str, object], bytes]]:
     archive = zipfile.ZipFile(io.BytesIO(raw), "r")
 
     try:
@@ -343,7 +398,7 @@ def _inspect_bundle(raw: bytes, report: Dict[str, object]):
 
         report["_workflow_bytes"] = len(member_data["workflow.json"])
         report["_workflow_sha256"] = _sha256(member_data["workflow.json"])
-        return workflow
+        return workflow, member_data["workflow.json"]
     finally:
         archive.close()
 

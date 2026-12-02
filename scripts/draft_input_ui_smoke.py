@@ -158,15 +158,22 @@ def qualify(executable=None, browser_module_tests=False):
         if status != 400 or json.loads(raw) != {'error': 'draft input preflight rejected'}:
             raise RuntimeError('draft input UI refusal failed')
         status, _, raw = request(command, environment, directory, 'GET', '/web/input-review.js')
-        if status != 200 or b'draft-input-preflights' not in raw or b'credentials: "omit"' not in raw:
+        if status != 200 or b'draft-input-preflights' not in raw or b'skill2workflowEditorHelper.post' not in raw:
             raise RuntimeError('draft input UI module missing')
         module_raw = raw
+        status, headers, raw = request(command, environment, directory, 'HEAD', '/web/index.html')
+        if status != 200 or raw or headers.get('X-Skill2workflow-Editor-Helpers') != 'local-v1':
+            raise RuntimeError('installed draft helper discovery unavailable')
         status, _, index_raw = request(command, environment, directory, 'GET', '/web/')
         if status != 200 or not all(field in index_raw for field in (b'id="check-http-mappings"', b'id="check-draft-requests"')):
             raise RuntimeError('draft HTTP review controls missing')
         if set(directory.iterdir()) != {skill}:
             raise RuntimeError('draft input UI created unexpected state')
         if browser_module_tests:
+            status, _, json_reader = request(command, environment, directory, 'GET', '/web/editor-json.js')
+            if status != 200:
+                raise RuntimeError('editor JSON reader missing')
+            (directory / 'editor-json.js').write_bytes(json_reader)
             module = directory / 'input-review.js'
             fixture = directory / 'diagnostics.json'
             module.write_bytes(module_raw)

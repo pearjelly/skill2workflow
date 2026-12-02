@@ -1238,21 +1238,16 @@ def build_run_detail_from_control(
     for index, event in enumerate(returned_events):
         if not isinstance(event, dict):
             continue
-        safe_event = _safe_run_event(event, sequence=start_index + index + 1)
+        safe_event = redacted_run_event(event, sequence=start_index + index + 1)
         # Deadline events carry a fixed code rather than error text. Use
         # the bounded event tail even for legacy SQLite overlays, without
         # publishing the code or treating a declared rejection as an error.
         if event.get("type") == "run_failed" and event.get("error_code") in (
             "workflow_timeout", "execution_timeout", "node_timeout",
         ):
-            safe_event["has_error"] = True
             node_id = event.get("node_id")
             if isinstance(node_id, str) and node_id in safe_overlays:
                 safe_overlays[node_id]["has_error"] = True
-        elif recorded_visit_limit(event) is not None:
-            # The next visit was not started. Don't mark a previous, successful
-            # visit to that node as a failed operation.
-            safe_event["has_error"] = True
         safe_events.append(safe_event)
     return {
         "schema_version": RUN_DETAIL_SCHEMA_VERSION,
@@ -1423,13 +1418,16 @@ def _safe_compact_run_overlays(
     return projected
 
 
-def _safe_run_event(event: Dict[str, object], sequence: int) -> Dict[str, object]:
+def redacted_run_event(event: Dict[str, object], sequence: int) -> Dict[str, object]:
     """Project one event using a fixed allowlist; never copy arbitrary payloads."""
 
     safe: Dict[str, object] = {"sequence": _safe_non_negative_int(sequence)}
     for field in _RUN_EVENT_FIELDS[1:]:
         if field == "has_error":
-            safe[field] = bool(event.get("error") or event.get("last_error"))
+            safe[field] = bool(event.get("error") or event.get("last_error")
+                               or (event.get("type") == "run_failed" and event.get("error_code") in
+                                   ("workflow_timeout", "execution_timeout", "node_timeout"))
+                               or recorded_visit_limit(event) is not None)
         elif field in event:
             value = event.get(field)
             if field in {"approved"}:

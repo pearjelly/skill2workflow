@@ -114,6 +114,11 @@ For example, when the HTTP Action example is missing both `record_id` and
 required HTTP mappings it can also name the schema-declared source and type.
 The CLI uses the actual input it sent (or `{}` for omitted input); it does
 not print input values, unknown field names or enum choices.
+If an input mapping fails, text mode points to its declaration in the
+submitted candidate, with the recorded Skill step line when present.
+The client uses the mapping check it already performs to verify the returned
+findings; it sends no second request. If the service's origin policy
+blocked that node before mapping, no mapping location is shown.
 
 Before reporting ready or blocked, the client checks the returned schema and
 mapping findings against that draft and input. It uses the service's HTTP

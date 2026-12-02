@@ -6,9 +6,23 @@ import sqlite3
 from pathlib import Path
 from typing import Callable
 
-from .control_plane import LocalControlPlane, normalize_expected_waiting_sequence
+from .control_plane import LocalControlPlane, _current_waiting_sequence, normalize_expected_waiting_sequence
 from .schedules import SchedulerLeaseError, _ManualSchedulerLease, _SchedulerLease
-from .storage import SqliteRunStore
+from .storage import SqliteRunStore, read_existing_run_state
+
+
+def _check_selected_requests(state, approved):
+    from .gate_preview import GateHttpRequestBlocked, require_gate_http_ready
+
+    try:
+        context = state["context"]
+        if not isinstance(context, dict):
+            raise ValueError("invalid saved context")
+        require_gate_http_ready(state["workflow"], state, approved=approved, saved_input=context.get("input", {}))
+    except GateHttpRequestBlocked as error:
+        raise ValueError(f"Decision not submitted: {error}") from None
+    except (KeyError, TypeError, ValueError, RecursionError, OverflowError):
+        raise ValueError("Decision not submitted: cannot check the selected branch from the saved run") from None
 
 
 def resume_reviewed_sqlite_run(
@@ -18,9 +32,12 @@ def resume_reviewed_sqlite_run(
     approved: bool,
     expected_waiting_sequence: int,
     credential_provider_factory: Callable[[], object],
+    require_ready_http_request: bool = False,
 ):
     """Arbitrate with the service and other cooperating local decisions."""
     sequence = normalize_expected_waiting_sequence(expected_waiting_sequence)
+    if not isinstance(approved, bool):
+        raise ValueError("approved must be a boolean")
     try:
         # Guarded approval is an operation on an existing database. Do not
         # initialize state or touch credentials when the state path is wrong.
@@ -41,13 +58,29 @@ def resume_reviewed_sqlite_run(
     try:
         keeper.start()
         keeper.ensure_owned()
+        checked_state = None
+        if require_ready_http_request:
+            checked_state = read_existing_run_state(state_dir, "sqlite", run_id, reject_duplicates=True)
+            # An old gate may repair an already committed audit batch, never
+            # recheck another gate, load credentials for it, or decide it.
+            if _current_waiting_sequence(checked_state) == sequence:
+                _check_selected_requests(checked_state, approved)
+                keeper.ensure_owned()
+                credentials = credential_provider_factory()
+            else:
+                credentials = None
+        else:
+            credentials = credential_provider_factory()
         control = LocalControlPlane(
-            state_dir, storage="sqlite", credential_provider=credential_provider_factory(),
+            state_dir, storage="sqlite", credential_provider=credentials,
             execution_owner=lease.owner_id, execution_guard=keeper.ensure_owned,
         )
         keeper.ensure_owned()
         decision_started = True
-        result = control.resume_published_run(run_id, approved=approved, expected_waiting_sequence=sequence)
+        if checked_state is None:
+            result = control.resume_published_run(run_id, approved=approved, expected_waiting_sequence=sequence)
+        else:
+            result = control._resume_published_snapshot(run_id, checked_state, approved, sequence)
         keeper.ensure_owned()
         complete = True
         return result

@@ -50,6 +50,56 @@ def post(payload, path=PATH, headers=None, raw=None):
 
 
 class DraftInputPreflightTests(TestCase):
+    def test_editor_can_request_the_checked_mapping_index_without_changing_the_wire_report(self):
+        from skill2workflow.connectors import _mapped_http_request
+
+        draft = workflow()
+        assertion = next(n for n in draft['nodes'] if (n.get('connector') or {}).get('id') == 'http_assert')
+        request = assertion['connector']['request']
+        draft['input_schema']['properties']['lookup'] = {'type': 'object', 'properties': {'id': {'type': 'string'}}}
+        request['input_mapping'].append({'from': '/input/lookup', 'to': '/query/private-target'})
+        supplied = {'record_id': 'one', 'title': 'demo', 'lookup': {'id': 'private-value'}}
+        media = 'application/vnd.skill2workflow.draft-mapping-review.v1+json'
+        for version in ('0.2.0', '0.3.0'):
+            payload = {'workflow': draft, 'input': supplied, 'report_version': version}
+            status, headers, plain = post(payload)
+            self.assertEqual(status, 200)
+            self.assertTrue(headers['Content-Type'].startswith('application/json'))
+            with patch('skill2workflow.preflight._mapped_http_request', wraps=_mapped_http_request) as mapped, \
+                    patch('skill2workflow.connectors._open_http_request') as transport:
+                status, headers, raw = post(payload, headers={'Accept': media + ', application/json'})
+                self.assertEqual(mapped.call_count, 2)  # One pass on each of the two HTTP nodes.
+                transport.assert_not_called()
+            self.assertEqual(status, 200)
+            self.assertEqual(headers['Content-Type'].split(';')[0], media)
+            self.assertEqual(json.loads(raw), {'report': json.loads(plain), 'mapping_indices': [1]})
+            self.assertNotIn(b'private-', raw)
+            self.assertEqual(post(payload, headers={'Accept': media + ';q=0, application/json'})[2], plain)
+        request['input_mapping'][1]['from'] += '/id'
+        result = json.loads(post(payload, headers={'Accept': media})[2])
+        self.assertTrue(result['report']['ready'])
+        self.assertEqual(result['mapping_indices'], [])
+
+    def test_editor_mapping_indices_follow_the_capped_display_order(self):
+        draft = workflow()
+        draft.pop('input_schema')
+        action = next(n for n in draft['nodes'] if (n.get('connector') or {}).get('id') == 'http')
+        del action['connector']['request']  # Static issue is displayed first.
+        gate = next(n for n in draft['nodes'] if n['type'] == 'human_gate')
+        gate['connector']['request'] = {'input_mapping': [{'from': '/input/custom', 'to': '/custom'}]}
+        assertion = next(n for n in draft['nodes'] if (n.get('connector') or {}).get('id') == 'http_assert')
+        assertion['connector']['request']['input_mapping'] = [
+            {'from': '/input/missing', 'to': f'/query/q{i}'} for i in range(70)]
+        payload = {'workflow': draft, 'report_version': '0.3.0'}
+        media = 'application/vnd.skill2workflow.draft-mapping-review.v1+json'
+        raw = post(payload, headers={'Accept': media})[2]
+        result = json.loads(raw)
+        self.assertEqual(result['report'], json.loads(post(payload)[2]))
+        issues = result['report']['issues']
+        self.assertEqual([issue['node_id'] for issue in issues[:2]], [action['id'], gate['id']])
+        self.assertEqual(result['mapping_indices'], [None, None] + list(range(62)))
+        self.assertEqual([issue['path'][-2] for issue in issues[2:]], list(range(62)))
+
     def test_array_mapping_indices_match_preflight_without_exposing_input(self):
         cases = [('²', True, False), ('9' * 5000, True, False),
                  ('0' * 5000, True, True), ('²', False, True)]

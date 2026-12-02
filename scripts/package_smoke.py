@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 import shutil
@@ -28,30 +27,25 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Callable, Dict, List, Optional
 
 
-# Load only this checkout's stdlib-only directory guard. Do not import product
-# runtime modules into the wheel qualifier or prefer a globally installed copy.
-_guard_path = Path(__file__).resolve().parents[1] / 'src/skill2workflow/_smoke_workspace.py'
-_guard_spec = importlib.util.spec_from_file_location('_skill2workflow_smoke_workspace_guard', _guard_path)
-if _guard_spec is None or _guard_spec.loader is None:
-    raise RuntimeError('package smoke workspace guard unavailable')
-_guard_module = importlib.util.module_from_spec(_guard_spec)
-_guard_spec.loader.exec_module(_guard_module)
-prepare_smoke_workspace = _guard_module.prepare_smoke_workspace
-smoke_workspace_session = _guard_module.smoke_workspace_session
+if __package__:
+    from . import _wheel_build as wheel_build
+else:  # Direct checkout script.
+    import _wheel_build as wheel_build
+
+_run = wheel_build.run_command
+_run_offline_pip = wheel_build.run_offline_pip
 
 try:
     from release_manifest import (
-        PACKAGED_DATA_FILES,
-        PACKAGED_SERVICE_CONFIG_SCHEMA,
         build_release_manifest,
+        verify_current_wheel_sources,
         write_release_manifest,
     )
     from release_sbom import build_release_sbom, write_release_sbom
 except ImportError:  # pragma: no cover - exercised when imported as scripts.package_smoke
     from scripts.release_manifest import (
-        PACKAGED_DATA_FILES,
-        PACKAGED_SERVICE_CONFIG_SCHEMA,
         build_release_manifest,
+        verify_current_wheel_sources,
         write_release_manifest,
     )
     from scripts.release_sbom import build_release_sbom, write_release_sbom
@@ -65,6 +59,7 @@ APACHE_2_0_LICENSE_SHA256 = (
 )
 REQUIRED_CONSOLE_COMMANDS = (
     "example-skill",
+    "example-input",
     "validate",
     "diff",
     "authoring-export",
@@ -77,6 +72,7 @@ REQUIRED_CONSOLE_COMMANDS = (
     "authoring-service-publish",
     "bundle-create",
     "bundle-verify",
+    "bundle-export-dsl",
     "bundle-explain",
     "bundle-publish",
     "bundle-diff",
@@ -120,6 +116,7 @@ REQUIRED_CONSOLE_COMMANDS = (
     "service-resume",
     "service-cancel",
     "service-show",
+    "service-run-events",
     "service-runs",
     "service-run-page",
     "control-run-page",
@@ -169,7 +166,7 @@ REQUIRED_CONSOLE_COMMANDS = (
 
 
 def run_package_smoke(repo_root: Path, work_dir: Path = DEFAULT_WORK_DIR, reset: bool = True, *,
-                      stage_progress: bool = False) -> Dict[str, object]:
+                      stage_progress: bool = False, build_wheelhouse: Optional[Path] = None) -> Dict[str, object]:
     started = time.monotonic()
 
     def mark(stage: str) -> None:
@@ -178,8 +175,9 @@ def run_package_smoke(repo_root: Path, work_dir: Path = DEFAULT_WORK_DIR, reset:
 
     mark("workspace")
     repo_root = Path(repo_root).resolve()
-    with smoke_workspace_session(repo_root, work_dir, kind='package', reset=reset) as workspace:
-        result = _run_package_in_workspace(repo_root, workspace, mark)
+    wheel_links = wheel_build.build_wheel_links(build_wheelhouse, work_dir) if build_wheelhouse is not None else None
+    with wheel_build.smoke_workspace_session(repo_root, work_dir, kind='package', reset=reset) as workspace:
+        result = _run_package_in_workspace(repo_root, workspace, mark, wheel_links)
     mark("report-ready")
     return result
 
@@ -195,7 +193,28 @@ def _create_package_venvs(build_dir: Path, runtime_dir: Path) -> None:
             create.result()
 
 
-def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[str], None]) -> Dict[str, object]:
+def _install_build_tools(python: Path, cwd: Path, wheel_links: Optional[List[str]]) -> str:
+    run_pip = _run if wheel_links is None else _run_offline_pip
+    return run_pip(wheel_build.install_command(python, wheel_links), cwd=cwd)
+
+
+def _check_build_tools(source: Path) -> Dict[str, str]:
+    links = wheel_build.build_wheel_links(source)
+    with tempfile.TemporaryDirectory(prefix="skill2workflow-build-tools-") as tmp:
+        root = Path(tmp)
+        env = root / "venv"
+        venv.EnvBuilder(with_pip=True, symlinks=os.name != "nt").create(env)
+        python = _venv_executable(env, "python")
+        _install_build_tools(python, root, links)
+        _run_offline_pip([str(python), "-m", "pip", "check"], cwd=root)
+        return json.loads(_run([str(python), "-I", "-c",
+                                "import json, setuptools.build_meta; from importlib.metadata import version; "
+                                "print(json.dumps({name: version(name) for name in ('pip', 'setuptools')}))"],
+                               cwd=root))
+
+
+def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[str], None],
+                              wheel_links: Optional[List[str]]) -> Dict[str, object]:
     build_venv_dir = work_dir / "build-venv"
     venv_dir = work_dir / "venv"
     wheel_dir = work_dir / "wheelhouse"
@@ -227,45 +246,21 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
     console_script = _venv_executable(venv_dir, "skill2workflow")
 
     mark("build-tools")
-    tooling = _run(
-        [
-            str(build_python),
-            "-m",
-            "pip",
-            "install",
-            "--upgrade",
-            "pip",
-            "setuptools>=77.0.1",
-        ],
-        cwd=isolated_dir,
-    )
+    tooling = _install_build_tools(build_python, isolated_dir, wheel_links)
+    run_pip = _run if wheel_links is None else _run_offline_pip
     mark("wheel-build")
-    build = _run(
-        [
-            str(build_python),
-            "-m",
-            "pip",
-            "wheel",
-            "--no-deps",
-            "--no-build-isolation",
-            "--wheel-dir",
-            str(wheel_dir),
-            str(repo_root),
-        ],
-        cwd=isolated_dir,
-    )
+    wheel, build = wheel_build.build_checkout_wheel(build_python, repo_root, wheel_dir, cwd=isolated_dir, run_pip=run_pip)
     mark("wheel-inspection")
-    wheel = _built_wheel(wheel_dir)
     wheel_contents = _inspect_wheel(wheel)
-    _verify_packaged_data_assets(wheel, repo_root)
     release_manifest = build_release_manifest(wheel)
+    verify_current_wheel_sources(release_manifest, repo_root)
     release_manifest_path = work_dir / "release-artifact-manifest.json"
     write_release_manifest(release_manifest_path, release_manifest)
     release_sbom = build_release_sbom(wheel)
     release_sbom_path = work_dir / "release-artifact-sbom.json"
     write_release_sbom(release_sbom_path, release_sbom)
     mark("wheel-install")
-    install = _run(
+    install = run_pip(
         [
             str(python_bin),
             "-m",
@@ -894,34 +889,19 @@ def main(argv=None) -> int:
     parser.add_argument("--no-reset", action="store_true", help="Keep existing package smoke work directory contents.")
     parser.add_argument("--stage-progress", action="store_true",
                         help="Print fixed stage names and elapsed milliseconds to stderr; stdout remains the final JSON.")
+    parser.add_argument("--check-build-tools", type=Path, metavar="DIR",
+                        help=f"Check trusted local pip/setuptools wheels without building. Set {wheel_build.BUILD_WHEELHOUSE_ENV} "
+                             "to the same directory for offline package qualification.")
     args = parser.parse_args(argv)
 
-    result = run_package_smoke(args.repo_root, args.work_dir, reset=not args.no_reset, stage_progress=args.stage_progress)
+    if args.check_build_tools is not None:
+        result = _check_build_tools(args.check_build_tools)
+    else:
+        result = run_package_smoke(args.repo_root, args.work_dir, reset=not args.no_reset,
+                                   stage_progress=args.stage_progress,
+                                   build_wheelhouse=wheel_build.configured_wheelhouse())
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
-
-
-def _run(command: List[str], cwd: Path) -> str:
-    environment = os.environ.copy()
-    environment.pop("PYTHONPATH", None)
-    environment["PYTHONNOUSERSITE"] = "1"
-    completed = subprocess.run(
-        command,
-        cwd=str(cwd),
-        env=environment,
-        text=True,
-        capture_output=True,
-    )
-    if completed.returncode != 0:
-        raise RuntimeError(
-            "command failed: {command}\nexit: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}".format(
-                command=" ".join(command),
-                code=completed.returncode,
-                stdout=completed.stdout,
-                stderr=completed.stderr,
-            )
-        )
-    return completed.stdout
 
 
 def _qualify_installed_command_help(console_script: Path, isolated_dir: Path) -> bool:
@@ -1302,15 +1282,23 @@ def _qualify_installed_http_execution_boundary(repo_root: Path, python_bin: Path
         "from tests.test_draft_diff import DraftDiffTests; "
         "from tests.test_bundle_http_preflight import BundleHttpPreflightTests; "
         "from tests.test_reviewed_bundle import ReviewedBundleTests; "
+        "from tests.test_reviewed_bundle_diff import ReviewedBundleDiffTests; "
         "from tests.test_reviewed_bundle_resume import ReviewedBundleResumeTests; "
         "from tests.test_bundle_gate_preview import BundleGatePreviewTests; "
         "from tests.test_bundle_gate_guard import BundleGateGuardTests; "
         "from tests.test_bundle_service_release import BundleServiceReleaseTests; "
         "from tests.test_bundle_explain import BundleExplainTests; "
+        "from tests.test_bundle_export_dsl import BundleDslExportTests; "
+        "from tests.test_bundle_publication import BundlePublicationTests; "
         "from tests.test_workflow_diff_values import WorkflowDiffValueTests; "
         "from tests.test_retry_inheritance import RetryInheritanceTests; "
         "from tests.test_visualizer import VisualizerTests; "
+        "from tests.test_authoring_scale import AuthoringScaleTests; "
         "from tests.test_example_skill_cli import ExampleSkillTests; "
+        "from tests.test_skill_preflight import SkillPreflightTests; "
+        "from tests.test_skill_explanation import SkillExplanationTests; "
+        "from tests.test_required_skill_steps import RequiredSkillStepsTests; "
+        "from tests.test_explanation_page import ExplanationPageTests; "
         "from tests.test_draft_release_preflight import DraftReleasePreflightTests; "
         "from tests.test_guarded_workflow_publication import GuardedWorkflowPublicationTests; "
         "from tests.test_configured_go_live import ConfiguredGoLiveTests; "
@@ -1322,6 +1310,8 @@ def _qualify_installed_http_execution_boundary(repo_root: Path, python_bin: Path
         "from tests.test_cli_publication_admission import CliPublicationAdmissionTests; "
         "from tests.test_cli_json_files import CliJsonFileTests; "
         "from tests.test_authoring_outputs import AuthoringOutputTests; "
+        "from tests.test_atomic_authoring_output import AtomicAuthoringOutputTests; "
+        "from tests.test_editor_export_check import EditorExportCheckTests; "
         "from tests.test_json_value_boundaries import JsonValueBoundaryTests; "
         "from tests.test_json_duplicate_admission import JsonDuplicateAdmissionTests; "
         "from tests.test_http_json_admission import HttpJsonAdmissionTests; "
@@ -1337,6 +1327,8 @@ def _qualify_installed_http_execution_boundary(repo_root: Path, python_bin: Path
         "from tests.test_gate_trace import GateTraceTests; "
         "from tests.test_gate_history import GateHistoryTests; "
         "from tests.test_execution_visit_limit import ExecutionVisitLimitTests; "
+        "from tests.test_deadline_checkpoint import DeadlineCheckpointTests; "
+        "from tests.test_run_event_page import RunEventPageTests; "
         "from tests.test_approval_outcome import ApprovalOutcomeTests; "
         "from tests.test_audit_consistency_summary import AuditConsistencySummaryTests; "
         "from tests.test_run_audit_pages import RunAuditPageTests; "
@@ -1451,13 +1443,16 @@ def _qualify_installed_http_execution_boundary(repo_root: Path, python_bin: Path
         "(WorkflowPreflightTests,'test_preflight_text_escapes_controls_and_preserves_unicode_metadata'),"
         "(WorkflowExplanationTests,'test_text_preserves_existing_plain_output_exactly'),"
         "(VisualizerTests,'test_layout_only_edits_preserve_source_http_timeout_value_and_type'),"
+        "(VisualizerTests,'test_http_repair_preserves_literal_title_and_unedited_action_fields'),"
         "(VisualizerTests,'test_unchanged_legacy_http_metadata_survives_other_edits_without_coercion'),"
         "(VisualizerTests,'test_new_ill_typed_http_graph_edits_are_not_coerced_or_mistaken_for_the_original'),"
         "(VisualizerTests,'test_http_timeout_edits_require_exact_integers_without_confusing_bool_with_one'),"
         "(WorkflowExplanationTests,'test_text_escapes_every_displayed_identifier_without_mutating_report'),"
         "(WorkflowExplanationTests,'test_cli_text_escapes_valid_dsl_metadata_but_json_and_source_stay_literal'),"
         "(CliStartupTests,'test_execution_notes_require_text_before_loading_runtime_or_workflow'),"
-        "(CliStartupTests,'test_bundle_explanation_leaves_service_execution_and_state_modules_unloaded'),"
+        "(CliStartupTests,'test_skill_explanation_stays_offline_without_input_or_a_workspace'),"
+        "(CliStartupTests,'test_fresh_skill_diff_does_not_load_service_execution_or_storage'),"
+        "(CliStartupTests,'test_bundle_explanation_and_dsl_export_leave_service_execution_and_state_modules_unloaded'),"
         "(CliStartupTests,'test_offline_authoring_commands_do_not_load_service_execution_or_state_modules'),"
         "(CliStartupTests,'test_offline_authoring_file_refusals_remain_light_and_create_no_state'),"
         "(CliStartupTests,'test_real_execution_after_offline_authoring_loads_the_runtime_and_still_waits'),"
@@ -1555,6 +1550,8 @@ def _qualify_installed_http_execution_boundary(repo_root: Path, python_bin: Path
         "publication=unittest.defaultTestLoader.loadTestsFromTestCase(CliPublicationAdmissionTests); "
         "json_files=unittest.defaultTestLoader.loadTestsFromTestCase(CliJsonFileTests); "
         "json_files.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(AuthoringOutputTests)); "
+        "json_files.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(AtomicAuthoringOutputTests)); "
+        "json_files.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(EditorExportCheckTests)); "
         "json_values=unittest.defaultTestLoader.loadTestsFromTestCase(JsonValueBoundaryTests); "
         "json_duplicates=unittest.defaultTestLoader.loadTestsFromTestCase(JsonDuplicateAdmissionTests); "
         "http_json=unittest.defaultTestLoader.loadTestsFromTestCase(HttpJsonAdmissionTests); "
@@ -1563,14 +1560,22 @@ def _qualify_installed_http_execution_boundary(repo_root: Path, python_bin: Path
         "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(DraftDiffTests)); "
         "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(BundleHttpPreflightTests)); "
         "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ReviewedBundleTests)); "
+        "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ReviewedBundleDiffTests)); "
         "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ReviewedBundleResumeTests)); "
         "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(BundleGatePreviewTests)); "
         "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(BundleGateGuardTests)); "
         "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(BundleServiceReleaseTests)); "
         "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(BundleExplainTests)); "
+        "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(BundleDslExportTests)); "
+        "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(BundlePublicationTests)); "
         "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(WorkflowDiffValueTests)); "
         "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RetryInheritanceTests)); "
         "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ExampleSkillTests)); "
+        "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(SkillPreflightTests)); "
+        "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(SkillExplanationTests)); "
+        "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RequiredSkillStepsTests)); "
+        "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ExplanationPageTests)); "
+        "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(AuthoringScaleTests)); "
         "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(DraftReleasePreflightTests)); "
         "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(GuardedWorkflowPublicationTests)); "
         "http_json.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ConfiguredGoLiveTests)); "
@@ -1588,6 +1593,8 @@ def _qualify_installed_http_execution_boundary(repo_root: Path, python_bin: Path
         "approval_review.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(GateTraceTests)); "
         "approval_review.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(GateHistoryTests)); "
         "approval_review.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ExecutionVisitLimitTests)); "
+        "approval_review.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(DeadlineCheckpointTests)); "
+        "approval_review.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RunEventPageTests)); "
         "approval_review.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ServiceApprovalReviewTests)); "
         "approval_review.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ApprovalOutcomeTests)); "
         "approval_review.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LocalApprovalLeaseTests)); "
@@ -1980,7 +1987,7 @@ def _qualify_installed_quickstart_inputs(python_bin: Path, console_script: Path,
     expected = {name: True for name in ('custom_input_waiting', 'invalid_input_no_workspace',
                 'network_prefix_refused', 'custom_input_approved_http', 'custom_input_compact_result',
                 'quickstart_preview_no_workspace', 'required_mapping_no_workspace',
-                'custom_input_rejected_without_http', 'unconfigured_action_refused')}
+                'custom_input_rejected_without_http', 'unconfigured_action_refused', 'reviewed_first_run')}
     if result != expected:
         raise RuntimeError('installed input-aware quickstart qualification failed')
     return True
@@ -2390,39 +2397,10 @@ def _qualify_installed_ui(console_script: Path, isolated_dir: Path) -> bool:
     return True
 
 
-def _verify_packaged_data_assets(wheel: Path, repo_root: Path) -> None:
-    """Require all current assets, including the exact public service config schema."""
-
-    with zipfile.ZipFile(Path(wheel)) as archive:
-        names = set(archive.namelist())
-        dist_info = sorted({name.split("/", 1)[0] for name in names
-                            if name.split("/", 1)[0].endswith(".dist-info")})
-        if len(dist_info) != 1:
-            raise RuntimeError("wheel must contain exactly one dist-info directory")
-        data_root = f"{dist_info[0][:-len('.dist-info')]}.data"
-        required = {f"{data_root}/{relative}" for relative in PACKAGED_DATA_FILES}
-        if not required.issubset(names):
-            raise RuntimeError("wheel is missing packaged UI, example, or schema assets")
-        source = repo_root / PACKAGED_SERVICE_CONFIG_SCHEMA.removeprefix("data/share/skill2workflow/")
-        expected = source.read_bytes()
-        member = archive.getinfo(f"{data_root}/{PACKAGED_SERVICE_CONFIG_SCHEMA}")
-        if member.file_size != len(expected) or archive.read(member) != expected:
-            raise RuntimeError("wheel service config schema differs from source")
-
-
 def _venv_executable(venv_dir: Path, name: str) -> Path:
     scripts_dir = "Scripts" if os.name == "nt" else "bin"
     suffix = ".exe" if os.name == "nt" else ""
     return venv_dir / scripts_dir / f"{name}{suffix}"
-
-
-def _built_wheel(wheel_dir: Path) -> Path:
-    wheels = sorted(wheel_dir.glob("skill2workflow-*.whl"))
-    if len(wheels) != 1:
-        raise RuntimeError(
-            f"package build must produce exactly one skill2workflow wheel, found {len(wheels)}"
-        )
-    return wheels[0]
 
 
 def _inspect_wheel(wheel: Path) -> Dict[str, object]:
@@ -2539,7 +2517,7 @@ def _inspect_wheel(wheel: Path) -> Dict[str, object]:
 
 
 def _reset_work_dir(repo_root: Path, work_dir: Path) -> Path:
-    return prepare_smoke_workspace(repo_root, work_dir, kind='package', reset=True)
+    return wheel_build.prepare_smoke_workspace(repo_root, work_dir, kind='package', reset=True)
 
 
 if __name__ == "__main__":

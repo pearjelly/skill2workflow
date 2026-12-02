@@ -7,20 +7,23 @@ import argparse
 import hashlib
 import json
 import os
-import shutil
-import subprocess
 import sys
 import tempfile
 import venv
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional
+
+if __package__:
+    from . import _wheel_build as wheel_build
+else:
+    import _wheel_build as wheel_build
 
 try:
-    from release_manifest import build_release_manifest
+    from release_manifest import build_release_manifest, verify_current_wheel_sources
 except ImportError:  # pragma: no cover - exercised when imported as scripts.reproducible_build
-    from scripts.release_manifest import build_release_manifest
+    from scripts.release_manifest import build_release_manifest, verify_current_wheel_sources
 
 
 REPRODUCIBLE_BUILD_SCHEMA_VERSION = "skill2workflow-reproducible-build-0.1.0"
@@ -35,17 +38,24 @@ def run_reproducible_build(
     *,
     source_date_epoch: int = DEFAULT_SOURCE_DATE_EPOCH,
     reset: bool = True,
+    build_wheelhouse: Optional[Path] = None,
 ) -> Dict[str, object]:
     """Build the checkout twice under one fixed, value-free environment."""
 
     repo_root = Path(repo_root).resolve()
-    work_dir = Path(work_dir).resolve()
     _validate_epoch(source_date_epoch)
     if not repo_root.is_dir():
         raise ValueError("repo_root must be a directory")
-    if reset:
-        _reset_work_dir(repo_root, work_dir)
-    work_dir.mkdir(parents=True, exist_ok=True)
+    links = wheel_build.build_wheel_links(build_wheelhouse, work_dir) if build_wheelhouse is not None else None
+    with wheel_build.smoke_workspace_session(repo_root, work_dir, kind="reproducible-build", reset=reset) as work:
+        if not reset and any(os.path.lexists(work / name) for name in
+                             ("isolated", "build-venv", "build-1", "build-2", "reproducible-build.json")):
+            raise ValueError("--no-reset would reuse build outputs; choose a new dedicated directory")
+        return _build_in_workspace(repo_root, work, source_date_epoch, links)
+
+
+def _build_in_workspace(repo_root: Path, work_dir: Path, source_date_epoch: int,
+                        links: Optional[List[str]]) -> Dict[str, object]:
     isolated_dir = work_dir / "isolated"
     build_venv_dir = work_dir / "build-venv"
     first_wheel_dir = work_dir / "build-1"
@@ -57,27 +67,8 @@ def run_reproducible_build(
     # Use the platform CLI default, preserving standalone Python library paths.
     venv.EnvBuilder(with_pip=True, clear=True, symlinks=os.name != "nt").create(build_venv_dir)
     build_python = _venv_executable(build_venv_dir, "python")
-    _run(
-        [
-            str(build_python),
-            "-m",
-            "pip",
-            "install",
-            "--upgrade",
-            "pip",
-            "setuptools>=77.0.1",
-        ],
-        cwd=isolated_dir,
-    )
-    build_command = [
-        str(build_python),
-        "-m",
-        "pip",
-        "wheel",
-        "--no-deps",
-        "--no-build-isolation",
-        "--wheel-dir",
-    ]
+    run_pip = wheel_build.run_command if links is None else wheel_build.run_offline_pip
+    run_pip(wheel_build.install_command(build_python, links), cwd=isolated_dir)
     build_environment = {
         "SOURCE_DATE_EPOCH": str(source_date_epoch),
         "PYTHONHASHSEED": "0",
@@ -85,25 +76,18 @@ def run_reproducible_build(
         "LC_ALL": "C",
         "LANG": "C",
     }
-    _run(
-        [*build_command, str(first_wheel_dir), str(repo_root)],
-        cwd=isolated_dir,
-        extra_environment=build_environment,
-    )
-    _run(
-        [*build_command, str(second_wheel_dir), str(repo_root)],
-        cwd=isolated_dir,
-        extra_environment=build_environment,
-    )
-
-    first_wheel = _built_wheel(first_wheel_dir)
-    second_wheel = _built_wheel(second_wheel_dir)
+    first_wheel, _ = wheel_build.build_checkout_wheel(
+        build_python, repo_root, first_wheel_dir, cwd=isolated_dir, run_pip=run_pip, extra_environment=build_environment)
+    second_wheel, _ = wheel_build.build_checkout_wheel(
+        build_python, repo_root, second_wheel_dir, cwd=isolated_dir, run_pip=run_pip, extra_environment=build_environment)
     first_bytes = first_wheel.read_bytes()
     second_bytes = second_wheel.read_bytes()
     first_manifest = build_release_manifest(first_wheel)
     second_manifest = build_release_manifest(second_wheel)
     if first_bytes != second_bytes or first_manifest != second_manifest:
         raise RuntimeError("fixed-epoch wheel builds are not reproducible")
+    # Equal manifests have the same complete inventory and member hashes.
+    verify_current_wheel_sources(first_manifest, repo_root)
 
     artifact_sha256 = hashlib.sha256(first_bytes).hexdigest()
     created = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -174,6 +158,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="reproducible_build",
         description="Prove two fixed-epoch wheel builds are byte-identical.",
+        epilog=f"For offline builds set {wheel_build.BUILD_WHEELHOUSE_ENV} to the prechecked wheel directory.",
     )
     parser.add_argument(
         "--repo-root", type=Path, default=Path(__file__).resolve().parents[1]
@@ -181,7 +166,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--work-dir", type=Path, default=DEFAULT_WORK_DIR)
     parser.add_argument("--source-date-epoch", type=int, default=DEFAULT_SOURCE_DATE_EPOCH)
     parser.add_argument(
-        "--no-reset", action="store_true", help="Keep existing work directory contents."
+        "--no-reset", action="store_true", help="Keep contents; refuse existing managed build outputs."
     )
     parser.add_argument("--format", choices=["text", "json"], default="json")
     args = parser.parse_args(argv)
@@ -191,51 +176,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.work_dir,
             source_date_epoch=args.source_date_epoch,
             reset=not args.no_reset,
+            build_wheelhouse=wheel_build.configured_wheelhouse(),
         )
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         return 0
     except (OSError, OverflowError, RuntimeError, ValueError, zipfile.BadZipFile) as error:
         print(str(error), file=sys.stderr)
         return 1
-
-
-def _run(
-    command: Sequence[str],
-    *,
-    cwd: Path,
-    extra_environment: Optional[Dict[str, str]] = None,
-) -> str:
-    environment = os.environ.copy()
-    environment.pop("PYTHONPATH", None)
-    environment["PYTHONNOUSERSITE"] = "1"
-    if extra_environment:
-        environment.update(extra_environment)
-    completed = subprocess.run(
-        list(command),
-        cwd=str(cwd),
-        env=environment,
-        text=True,
-        capture_output=True,
-    )
-    if completed.returncode != 0:
-        raise RuntimeError(
-            "command failed: {command}\nexit: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}".format(
-                command=" ".join(command),
-                code=completed.returncode,
-                stdout=completed.stdout,
-                stderr=completed.stderr,
-            )
-        )
-    return completed.stdout
-
-
-def _built_wheel(wheel_dir: Path) -> Path:
-    wheels = sorted(Path(wheel_dir).glob("skill2workflow-*.whl"))
-    if len(wheels) != 1:
-        raise RuntimeError(
-            f"reproducible build must produce exactly one wheel, found {len(wheels)}"
-        )
-    return wheels[0]
 
 
 def _venv_executable(venv_dir: Path, name: str) -> Path:
@@ -255,15 +202,6 @@ def _validate_epoch(value: int) -> None:
             "source_date_epoch must be an integer between 0 and "
             f"{MAX_SOURCE_DATE_EPOCH}"
         )
-
-
-def _reset_work_dir(repo_root: Path, work_dir: Path) -> None:
-    if work_dir == repo_root or repo_root in work_dir.parents:
-        raise ValueError("reproducible build work_dir must be outside the repository")
-    if work_dir == Path(work_dir.anchor):
-        raise ValueError("reproducible build work_dir cannot be a filesystem root")
-    if work_dir.exists():
-        shutil.rmtree(work_dir)
 
 
 if __name__ == "__main__":

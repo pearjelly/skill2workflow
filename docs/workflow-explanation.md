@@ -37,6 +37,97 @@ sharing it. JSON reports, source DSL values, validation, execution and remote
 service responses remain unchanged. Existing preflight text uses the same
 presentation rule.
 
+### Review a Skill before saving a workflow
+
+Start with the file you are editing. No input JSON, service, workspace or
+intermediate workflow file is needed:
+
+```bash
+skill2workflow explain --skill SKILL.md --format text --execution-notes
+```
+
+In the execution notes, each compiled ordered step names its Skill line and
+says whether the node type came from an **explicit annotation** or was
+**inferred from text**. For example, a step inferred as an HTTP action can
+still lack a request; a text-only verification records progress but does not
+check a result. If no supported ordered steps were found, the notes identify
+the generated review step and suggest where to add a numbered list. They do
+not treat other prose or code examples as executable steps.
+
+Try the distinction without a checkout:
+
+```bash
+skill2workflow explain --example sales-follow-up --format text --execution-notes
+skill2workflow preflight --example sales-follow-up --http-request-checks --format text
+```
+
+The explanation succeeds: line 19 is an inferred action with no HTTP
+request. The second command reports `BLOCKED`. Explaining a draft is not
+certifying it as ready. To change the action, [edit the Skill and recheck
+your copy](workflow-preflight.md#check-a-skill-before-saving-a-workflow).
+
+Use exactly one source: a positional DSL file, `--skill FILE`, or
+`--example NAME` from `example-skill`. Without execution notes, JSON and
+plain-text plans match explaining the compiled DSL. Saved DSL and bundles
+can carry recorded locations, but do not establish whether a source
+annotation is present in the author's current file.
+
+### Review a workflow too large for the canvas or a full plan
+
+Start with page 1. You do not need a node ID or a running service:
+
+```bash
+skill2workflow explain --skill SKILL.md --node-page 1 --format text
+# Or open the saved DSL directly:
+skill2workflow explain workflow.json --node-page 1 --format text
+```
+
+The first lines tell you where to look. **HTTP targets to repair** counts
+HTTP actions and assertions with a missing request, missing URL or invalid
+target. **Approval waits** and **Tool calls with retries enabled** have
+separate counts. Each count covers the entire validated DSL, not just the
+current page or a predicted execution path. The first matching node and
+the next match after this page include page numbers: for example,
+`/nodes/1000 (page 51)`. To jump directly there on the same draft, use
+the checksum from page 1:
+
+```bash
+skill2workflow explain workflow.json --node-page 51 --format text \
+  --expected-workflow-checksum "$WORKFLOW_CHECKSUM"
+```
+
+Each page shows up to 20 nodes in **DSL array order**, not run order.
+Follow the entry and success/failure/fallback indices to trace control flow.
+Pages start at 1; DSL indices start at 0. A fresh Skill identifies inferred
+versus explicitly annotated steps, or the generated review step if there was
+no supported checklist. A saved DSL line is recorded provenance.
+No titles, identifiers, file paths, URLs, request values or credentials are printed
+in the report. Pointers such as `/nodes/1000/connector/request` locate the
+repair in the source DSL. A zero HTTP issue count is not a readiness result:
+input mappings, credentials, service policy and provider availability still
+need their own checks.
+
+Omit `--format text` to get the separate
+[node page JSON contract](../schemas/workflow-explanation-page-0.1.0.schema.json).
+`next_page` is null on the last page. In each `review_index` group,
+`first_index` is the first match in the workflow and `next_index` is the
+first match **after** this page; either is null when absent. The checksum
+covers the entire canonical DSL, including status, fields the report omits
+and recorded source locations. Formatting the JSON does not change it.
+It is not a publication candidate checksum, bundle digest or an approval.
+Reuse the same Skill path, or the DSL compiled from that path. If a pin no
+longer matches, start a new review; no partial page is printed.
+
+The local page mode admits up to 10,000 nodes and 20,000 edges. The source
+limits are 8 MiB for DSL JSON and 2 MiB for Markdown; the DSL that the Skill
+would write must also fit 8 MiB. Each output is at most 64 KiB. These are
+review limits, not changes to the DSL, runtime, complete explanation or
+remote service. The source is reread and the whole graph validated on each
+invocation. No cursor, intermediate file or execution state is created.
+For a large `.s2w`, first [export its verified DSL](workflow-bundles.md#open-a-received-bundle-in-the-editor)
+to a new file, then page that file. Use the archive digest for the export
+and the workflow checksum for subsequent pages.
+
 ## Explain What Actually Runs
 
 For an explicit, static review of the built-in executor's behavior, add the

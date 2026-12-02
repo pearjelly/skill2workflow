@@ -180,6 +180,9 @@ def _render_saved_run_text(report: Dict[str, object], *, dispatch_id: Optional[s
         f"Run: {run_id}", f"Workflow: {workflow}", guidance,
         f"Inspect the run with service-show {run_id}, using the same service address and token file.",
     ])
+    if status == "interrupted":
+        lines.append(f"Read its recorded attempts with service-run-events {run_id} --format text "
+                     "using that same service address and token file.")
     if dispatch_id is None:
         lines.extend(["Do not resubmit the trigger or use a new key based on this lookup.",
                       "No trigger was submitted by this lookup."])

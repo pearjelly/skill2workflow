@@ -8,6 +8,153 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ### Added
 
+- Quickstart can bind a reviewed preview to the exact Skill, compiled workflow,
+  business input and workspace settings. A changed preview is refused before
+  the workspace is created; matching runs still wait for human approval.
+
+- Local Skill preflight can now require authored steps with
+  `preflight --skill SKILL.md --require-ordered-steps`. Without the flag,
+  text output identifies a generated fallback; JSON reports are unchanged.
+
+- The editor keeps the current draft when Skill compilation finds no authored
+  steps. Keep unfinished HTTP edits and test input, or explicitly open the
+  generated review step. Existing Skill compilation and Workflow DSL are unchanged.
+
+- Local `compile`, `visualize` and `write-back` accept `--atomic-output FILE`
+  to install a complete private artifact without truncating an earlier
+  candidate on a staging failure. Existing `-o` semantics are unchanged.
+
+- `compile --require-ordered-steps` lets a build refuse the generated
+  fallback when no Skill steps were selected. The refusal leaves existing
+  output untouched and points to the relevant heading when present.
+
+- `explain --node-page 1` reviews a long Skill or saved DSL in pages of 20
+  nodes. Jump to HTTP targets to repair, approval waits or retrying tool
+  calls, and pin subsequent pages to the same workflow. The complete
+  explanation and the remote service keep their existing contracts.
+
+- `diff --skills BEFORE AFTER` compares two Markdown Skills in memory.
+  Text shows source lines, approval and HTTP dispatch behavior, and groups
+  changes that only move a step. JSON and publication checksums match the
+  exact compiled DSL for both paths.
+
+- `explain --skill FILE` and `explain --example NAME` review a Skill
+  without saving or executing a workflow. Text execution notes locate
+  ordered steps by line, distinguish explicit annotations from inference,
+  and identify the fallback when the compiler found no supported steps.
+
+- Check a downloaded wheel against a trusted receipt with
+  `python3 scripts/release_manifest.py --wheel WHEEL --verify MANIFEST`.
+  Complete historical editor layouts are recognized again; new builds still
+  require the current files and their checkout hashes.
+
+- `skill2workflow example-input [NAME]` lists or prints synthetic JSON inputs
+  for the four HTTP examples. Use the same object with the editor's **Load
+  input file** or CLI preflight; no workflow is executed.
+
+- **Load input file** fills the editor's test input from a local JSON file.
+  It does not send or check the file, and an invalid file leaves the current
+  text intact. The same file can be used with CLI `preflight --input`.
+
+- Editor input checks now accept the same large integer literals as local
+  preflight, without rounding them. Repeated fields identify their line;
+  invalid Unicode or non-JSON whitespace no longer reaches the helper.
+
+- Static editor previews no longer submit Skill files, workflow drafts or
+  test input to discover that no helper is installed. Local-only downloads
+  still work; the installed editor still provides compiler and HTTP checks.
+
+- After validating or saving a draft with HTTP nodes, **Open HTTP checks**
+  leads to the separate readiness check without submitting test input.
+  The standard Python static preview can also download a locally checked DSL
+  and points to the CLI commands to verify that file.
+
+- The HTTP action and assertion inspectors show how many retries a node may
+  make per visit and the delay between attempts. Each value identifies its
+  source, so clearing an override is visibly different from setting it to zero.
+
+- Editor and CLI now agree on exact decimal and exponent text in graph retry
+  and timeout edits. An export check identifies CLI-only integer spellings;
+  ordinary write-back remains compatible. Selecting a malformed retry or node
+  timeout no longer turns an array or line break into an unintended number.
+
+- A legacy graph can show zero retries while the executable DSL inherits a
+  positive retry count. The export-pair check now flags unused visual retry
+  fields. **Save Graph** preserves the recovery download and offers a separate
+  copy without those fields, keeping the layout and DSL intact.
+
+- **Save Graph** flags a connector that differs from the DSL it embeds,
+  including a conflicting assertion or credential binding. Keep the recovery
+  download, then use **Match graph connector to DSL** on the affected node
+  to prepare a matching pair without losing exportable HTTP edits or layout.
+
+- When editor downloads fail `write-back --check-export`, add
+  `--explain-mismatch` for locations in the graph and saved DSL, or the
+  wiring being checked. The explanation does not print workflow values,
+  change the verdict or write a file.
+
+- Imported HTTP graphs can now be reconciled with their executable source
+  before sharing. **Save Graph** flags conflicting input mappings; **Use DSL
+  mappings in graph** restores just those mappings without discarding URL
+  edits or changing the workflow.
+
+- The editor's detailed HTTP checks now point to the failed mapping in the
+  current draft. **Inspect** selects its source or target in the read-only
+  connector JSON; editing the draft or test input clears the old finding.
+  Existing Workflow DSL and default preflight reports are unchanged.
+
+- Detailed HTTP preflight text points to the failed mapping in a Skill,
+  saved DSL, verified Bundle or submitted release candidate. If the input
+  schema requires an object but the query needs a scalar, it explains why
+  changing the input alone will not fix the request. No JSON format changed.
+
+- Check a Skill directly with `preflight --skill SKILL.md` or try a bundled
+  source with `preflight --example NAME`. Add `--http-request-checks --format text`
+  to locate missing endpoints before saving a compiled workflow. Existing
+  JSON reports, saved workflows and execution behavior are unchanged.
+
+- Add a missing approval prompt or step instruction in the node inspector.
+  Older actions that already contain a separate note keep it, and saving
+  without typing does not add an empty field.
+
+- Verify a pair of editor downloads without writing or running anything:
+  `write-back ORIGINAL GRAPH --check-export SAVED_DSL` checks the embedded
+  DSL, the graph's connector configuration and wiring, and replay against the
+  original. Dangling links, inconsistent ports and unmatched parallel edges
+  no longer count as matching exports. The editor reports wiring problems
+  before DSL validation, input checks or download; **Save Graph** preserves a
+  draft with a disconnected port for repair. When the DSL confirms the
+  existing wires, **Reconnect missing ports** restores their missing port
+  references without discarding HTTP edits or changing the workflow.
+  When reopening a sparse graph with a matching embedded DSL, the editor
+  shows inherited approval prompts, instructions and node timeouts. The
+  export check refuses a graph that still hides them.
+  It also checks the graph's workflow label against the saved DSL. The
+  editor fills missing legacy header fields but keeps the current draft if
+  an incoming graph explicitly names a different version or entry point.
+
+- Review an editor HTTP correction in `diff --format text` or
+  `bundle-diff --format text`. Both name the changed request fields without
+  printing URLs, header names, body keys or values. JSON reports are unchanged.
+
+- Compare the precise baseline and candidate Bundles with optional per-side
+  archive SHA-256 checks in `bundle-diff`. Use `--include-archive-digests`
+  to distinguish repackaging from a structural workflow change and identify
+  the exact candidate for the next review step.
+
+- Open a received Bundle in the editor with `bundle-export-dsl FILE -o NEW.json`
+  and **Load JSON**. Export copies the exact verified DSL bytes, supports a
+  reviewed archive digest, and never overwrites a local draft.
+
+- Find the recorded cause of a runtime limit with
+  `service-run-events RUN_ID --explain-stop --format text`. It distinguishes
+  workflow, active execution and node deadlines from a node-visit limit
+  without returning raw errors or replaying the request.
+
+- Inspect earlier connector attempts on a live or standby service using
+  `service-run-events RUN_ID --format text`. Page backwards by saved event
+  number without loading the full run, submitting a decision or replaying a request.
+
 - Find past approval and rejection visits by run ID with `show --list-gates`,
   including visits older than the compact event tail. Each recorded decision
   has its own waiting-event number for `--gate-trace`; a cancelled wait is
@@ -20,8 +167,13 @@ release; Roadmap loop completion alone does not publish a new version.
 
 - Preview both branches of a local SQLite approval with
   `approval-review RUN_ID --show-effects`. See connector attempts and possible
-  next gates before using the guarded decision commands. Quickstart's terminal
-  handoff now offers this comparison; the default JSON review remains unchanged.
+  next gates before using the guarded decision commands. Use `--http-request-checks`
+  to check those requests against the run's saved input offline. Add
+  `--require-ready-http-request` to a sequence-guarded SQLite decision to
+  enforce that check on the chosen branch before leaving its gate. Text previews
+  and checked refusals point to the blocked declaration in the saved DSL,
+  including a recorded Skill line when available. Quickstart's terminal handoff
+  offers the branch comparison; JSON reports are unchanged.
 
 - Declare bounded retries on explicit HTTP actions and assertions in a Skill,
   without editing compiled DSL. Run `skill2workflow rehearse http-operation-retry`
@@ -88,7 +240,9 @@ release; Roadmap loop completion alone does not publish a new version.
 
 - Jump from editor validation to the unfinished field blocking a download.
   Its original input is preserved across node selection; the jump itself
-  does not apply edits or change Workflow DSL.
+  does not apply edits or change Workflow DSL. You can also discard just
+  that node's unfinished inputs and return to its last applied draft,
+  without resetting other nodes.
 
 - A received `.s2w` bundle can now be checked against a service's HTTP policy,
   reviewed against its immutable target, and explicitly published with the
@@ -117,6 +271,22 @@ release; Roadmap loop completion alone does not publish a new version.
 - Open a blocked HTTP request directly from its editor preflight finding.
   Same-title nodes are distinguished by ID, and HTTP assertions remain read-only.
 
+- Moving to the next incomplete HTTP request keeps late form edits and
+  continues from the current node, even after its URL has been repaired.
+
+- Loading another draft or leaving the editor now recognizes autofilled
+  fields before their input events arrive. An edit made while an import,
+  compilation or DSL save is in flight prevents it from replacing the draft
+  or downloading a stale workflow.
+
+- Missing mapping hints in the editor name the field to add to **Test input
+  JSON**, or its nested path within that object, without the DSL's `/input`
+  prefix. Existing mappings and preflight reports are unchanged.
+
+- Input and HTTP request checks recognize a corrected inspector field on
+  the first click, including autofill. A late response cannot mark a newer
+  draft as checked, even when the two serialize to identical DSL.
+
 - Browser and CLI graph write-back preserve the types of untouched HTTP
   method, URL and header fields. Changed fields must have the expected JSON
   type rather than being silently converted to text.
@@ -124,6 +294,22 @@ release; Roadmap loop completion alone does not publish a new version.
 - Review an imported graph's incomplete HTTP request and explicitly restore
   omitted fields from its embedded DSL without overwriting existing draft
   values. Validation and export still refuse unresolved omissions.
+
+- When several HTTP nodes need a URL or a correction, choose one by name
+  in the editor's Validation panel instead of cycling through them all.
+  The list follows the current draft and marks read-only assertions.
+  Editing one URL no longer rebuilds unrelated choices or repeats unchanged
+  validation messages in the live region.
+
+- The editor distinguishes a missing HTTP URL from an uppercase scheme or
+  an address over 16,384 UTF-8 bytes. Local request preflight shows the
+  matching correction without rewriting or truncating the draft.
+  Imported non-text URLs are reported as type errors, including on read-only
+  assertions; inspection preserves their original JSON values.
+
+- Local text preflight now gives a DSL JSON Pointer for each blocked HTTP
+  request and a value-free correction for recognizable URL errors. Published
+  reports without local source do not guess a position in a file.
 
 - The editor now identifies an unescaped HTTP path or query while you type.
   It distinguishes literal queries from ones the runtime encodes and leaves
@@ -346,6 +532,33 @@ release; Roadmap loop completion alone does not publish a new version.
   approve and reject commands for a matching SQLite waiting event.
 
 ### Changed
+
+- Long ordered Skills compile and convert to LiteGraph without scanning
+  earlier nodes or links for each edge. Port numbering, graph exports and
+  DSL output are unchanged. The editor reports its 1,000-node canvas limit
+  before replacing the draft.
+
+- A read-only HTTP assertion's Endpoint now describes its own URL correction
+  and source field to keyboard and screen reader users. Graph-only previews
+  are identified without guessing a source location.
+
+- Choosing an HTTP request in the editor's review list now previews that
+  node's correction and source location without changing the open form. The
+  navigation button distinguishes editable requests from read-only assertions.
+
+- Wheel release checks build into fresh setuptools directories and compare the
+  shipped Python modules and data assets to the checkout before accepting a
+  build. This prevents a cached deleted module from passing two identical builds.
+  The gates need pip 23.1 or later; the installed product has no new dependency.
+
+- Package qualification and reproducible builds can use one prechecked offline
+  wheelhouse. Reproducible builds now refuse to clear unmarked directories or
+  reuse old outputs with `--no-reset`. Keep old evidence and select a fresh
+  directory for the first run after upgrading.
+
+- Concurrent `bundle-create` and `authoring-bundle` commands no longer
+  overwrite one another when they target the same new filename. One default
+  writer succeeds; replacing a delivered Bundle still requires `--force`.
 
 - Starting a named CLI command no longer builds the options for every other
   command. Repeated calls in the same Python thread reuse the argument
@@ -1065,6 +1278,24 @@ release; Roadmap loop completion alone does not publish a new version.
   existing immutable publication transaction remains authoritative.
 
 ### Fixed
+
+- The editor now shows line breaks in imported HTTP URLs instead of displaying
+  a different, apparently valid address. Removing the break updates the draft
+  and both exports; a newly pasted multiline URL is not silently joined or saved.
+
+- Repairing an HTTP URL in the editor no longer removes line breaks from an
+  untouched node title or normalizes the description and action text. Graph
+  write-back also preserves an unchanged title's surrounding whitespace.
+
+- A deadline reached after a connector call or retry delay now commits the
+  node result with the failed run. An accepted approval no longer returns a
+  misleading conflict or loses its failure audit after the provider was called.
+
+- Repeating an approval while its provider request is in flight now returns
+  a conflict instead of acknowledging a second request or writing a spurious
+  `run_running` audit row. Audit repair uses the most recent decision, even
+  on a third visit to the same gate, and the service no longer confirms the
+  opposite choice when it only repaired an earlier decision.
 
 - When a transition cycle exhausts the existing node-visit limit, save a
   terminal failure that ties the gate trace and published audit to the same

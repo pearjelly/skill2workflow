@@ -33,6 +33,7 @@ class WorkflowBundleDocumentationTests(TestCase):
         for phrase in (
             "bundle-create",
             "bundle-verify",
+            "bundle-export-dsl",
             "bundle-publish",
             "bundle-diff",
             "bundle-preflight",

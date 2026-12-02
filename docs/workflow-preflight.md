@@ -10,6 +10,71 @@ values in its result.
 The default result is `skill2workflow-workflow-preflight-0.1.0`, documented by
 [`schemas/workflow-preflight-0.1.0.schema.json`](../schemas/workflow-preflight-0.1.0.schema.json).
 
+## Check a Skill before saving a workflow
+
+You can check the Skill you are editing directly. To see a real missing
+request without a checkout or a workspace, try:
+
+```bash
+skill2workflow preflight --example sales-follow-up --http-request-checks --format text
+```
+
+Expect `BLOCKED` (exit 1). The CRM step is a placeholder: its text describes
+an update but supplies no HTTP request. The report identifies the ordered
+step at recorded Skill line 19 and the corresponding field in the compiled
+DSL. It does not execute the command described by the step.
+To see why that step became an HTTP action, run
+`skill2workflow explain --example sales-follow-up --format text --execution-notes`.
+Its [source explanation](workflow-explanation.md#review-a-skill-before-saving-a-workflow)
+distinguishes an annotation from a type inferred from text.
+
+In a new directory, copy the example with
+`skill2workflow example-skill sales-follow-up > SKILL.md`. For an offline
+exercise, append this annotation to the end of the CRM update step:
+
+```markdown
+<!-- skill2workflow: http {"request":{"method":"POST","url":"https://example.invalid/follow-ups"}} -->
+```
+
+Now check **your copy**, not the unchanged bundled example:
+
+```bash
+skill2workflow preflight --skill SKILL.md --http-request-checks --format text
+```
+
+Expect `READY` (exit 0) with one configured request. No request was sent;
+the reserved address illustrates a declaration, not a real CRM integration.
+Choose a reviewed endpoint, method, input and credential contract before
+running a workflow. For a more complete annotation, print
+`skill2workflow example-skill http-action-flow`.
+
+Choose exactly one source: a positional Workflow DSL JSON file, `--skill`,
+or `--example`. The latter two compile the current Skill in memory each
+time. All three accept the same input and report options; JSON matches
+compiling that source and checking its DSL. Without `--http-request-checks`,
+the default report does **not** check for missing endpoints. To check a
+browser edit, pass the **Save DSL** file as the positional operand; selecting
+the original Skill again does not include unsaved or exported browser edits.
+Preflight does not enforce quickstart's requirement that a human gate precede
+the first non-manual connector.
+
+`READY` can also describe a generated fallback with **no authored steps**.
+When checking Skill source, the text report identifies that case directly
+under the verdict. To require real list items before checking the input and
+HTTP requests, use:
+
+```bash
+skill2workflow preflight --skill SKILL.md --require-ordered-steps --http-request-checks --format text
+```
+
+If the parser selected no items, this exits 1 with a source correction on
+stderr (including the relevant heading line when available). It prints no
+report, does not read test input, and needs no intermediate file. Once the
+Skill has an authored step, the usual input and HTTP checks determine the
+verdict. The flag also works with `--example`; a saved DSL or Bundle cannot
+establish which items were authored. To retain an artifact for publication,
+[compile a candidate and preflight that same file](authoring.md#stop-a-build-when-the-skill-has-no-selected-steps).
+
 ## Detailed HTTP mapping check
 
 For a local Workflow DSL file, explicitly opt into additional deterministic
@@ -38,6 +103,22 @@ action or assertion with mappings, the detailed reports add
 `http_mapping_check=passed`, `blocked`, or `not_run` with a reason. A pass is
 for the supplied input; absent optional sources are still optional. The basic
 report shows source presence only and does not report a value-check result.
+
+When a detailed local check fails, `Source field:` points into the **compiled
+DSL**. For example, `/nodes/2/connector/request/input_mapping/1/from` means
+the second mapping on the third node. If the node came from an ordered Skill
+step, the same line gives its recorded line number. A missing required source
+or non-scalar query value points to `from`; a body target with a non-object
+parent points to `to`. A non-object root body points to `request/body`.
+If the final URL or body is too large, the pointer names the whole request:
+the limit applies to the combined result, not necessarily the last mapping.
+
+For example, an input of `{"customer":{"id":"demo"}}` can satisfy the schema
+yet fail a query mapping from `/input/customer`. If the schema declares
+`customer` as an object, replacing it with a string would break input
+validation. If the API expects the ID, change the indicated `from` to
+`/input/customer/id` and rerun with the **same input**. These locations are
+captured during the check, not inferred from runtime values or added to JSON.
 
 When an input object contains an undeclared property, the 0.2.0 report omits
 that property name from both error paths and identifies its declared parent
@@ -75,7 +156,12 @@ PYTHONPATH=src python3 -m skill2workflow.cli preflight \
   --input /path/to/trigger-input.json --format text
 ```
 
-To reuse the editor's **Test input JSON** without creating an input file,
+For a bundled example, `skill2workflow example-input` lists the available
+[sample inputs](examples.md#use-the-same-input-in-the-editor-and-cli).
+If you already have an input file, use **Load input file** beside the editor's
+**Test input JSON**, then select **Check HTTP requests**. Use the same file
+with `--input input.json` when checking the **Save DSL** download.
+To reuse typed input without creating an input file,
 save the workflow using **Save DSL**, then pipe the same JSON to the local
 command. For the **Two Approvals** example, run this from the export directory:
 
@@ -91,10 +177,15 @@ repeated fields, or nonfinite values produce no report. A terminal is not
 read interactively. Interrupting the read exits 130 without running the
 check. File input retains its existing limits and handling: `--input -`
 still names a regular file called `-`. Choose only one input source.
+For the same review as a blank editor input, omit both input options. For
+supplied input, pipe the original object text: even large integer literals
+keep their digits. Reformatting it through a floating-point JSON tool first
+can change the result.
 Both `preflight` and [`bundle-preflight`](workflow-bundles.md#review-http-requests-in-a-received-bundle)
 accept this input locally; neither sends it to a service.
-To check a source Skill before compiling a DSL file yourself,
-[`quickstart --dry-run --input-stdin`](quickstart.md#provide-business-input) accepts the same stream.
+To check a source Skill, use `preflight --skill SKILL.md --input-stdin`.
+The [controlled quickstart preview](quickstart.md#provide-business-input)
+also accepts the same stream.
 The example above uses synthetic data. For private business data, pipe from
 a trusted producer instead of typing the values into shell history.
 
@@ -190,7 +281,9 @@ skill2workflow preflight workflow.json --input input.json \
 This selects the
 [`skill2workflow-workflow-preflight-0.3.0` report](../schemas/workflow-preflight-0.3.0.schema.json).
 The [installed editor's **Check HTTP requests** action](authoring.md) uses
-the same local report. It includes the 0.2.0 input and mapping checks and reviews each
+the same local report. The editor can also use the checked mapping index to
+select its failing field in the inspector without running the check again.
+The report includes the 0.2.0 input and mapping checks and reviews each
 `http` or `http_assert` tool node, including nodes in alternate branches.
 It detects a missing request, missing URL, invalid HTTP(S) URL or request
 target, and invalid method or headers. A Skill may compile to a placeholder
@@ -240,6 +333,17 @@ local draft or an unpublished candidate with
 compiler source metadata, the same row shows the recorded Skill step line.
 This is the line at compile time: preflight does not reopen the source file,
 print its path, or infer a line for hand-written DSL or published versions.
+
+When the CLI has the reviewed DSL, a blocked row also gives a JSON Pointer
+into that document. For example, the bundled Sales Follow-Up draft reports
+`missing_request` at `/nodes/4/connector/request`. That field does not exist
+yet: add a `request` object to that connector and set its `url` to the
+intended endpoint. If the field exists but the address was rejected, the
+text gives a specific correction when it can, such as using a lowercase
+scheme or percent-encoding spaces in the path. It never prints the address.
+Run the same check again after editing. A published-version report without
+local DSL keeps the node ID and relative field; it does not guess a file
+position. JSON reports and exit codes are unchanged.
 
 Add the same option to `service-workflow-preflight` to check an already
 published version. It is an alternative to `--http-mapping-checks`, not a

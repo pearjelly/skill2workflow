@@ -46,6 +46,13 @@
         </div>
         <div id="status-pill" class="status-pill status-idle">Idle</div>
         <p id="skill-compile-feedback" class="skill-compile-feedback" role="alert" aria-atomic="true" hidden></p>
+        <div id="compile-fallback-choice" class="compile-fallback-choice" hidden>
+          <p id="compile-fallback-message" role="status" aria-live="polite" aria-atomic="true"></p>
+          <div class="compile-fallback-actions">
+            <button id="keep-compile-draft" class="http-notice-action" type="button" aria-describedby="compile-fallback-message">Keep current draft</button>
+            <button id="use-compile-fallback" class="http-notice-action" type="button" aria-describedby="compile-fallback-message">Replace with generated step</button>
+          </div>
+        </div>
       </header>
 
       <section class="workspace" aria-label="Workflow graph editor">
@@ -62,9 +69,13 @@
                 <label for="input-schema-json">Read-only source contract</label>
                 <textarea id="input-schema-json" rows="6" readonly></textarea>
               </details>
-              <label for="draft-input-json">Test input JSON</label>
+              <div class="input-source-row">
+                <label for="draft-input-json">Test input JSON</label>
+                <button id="load-test-input" type="button" aria-controls="draft-input-json" aria-describedby="input-check-boundary" disabled>Load input file</button>
+                <input id="test-input-file" type="file" accept=".json,application/json" hidden disabled />
+              </div>
               <textarea id="draft-input-json" rows="5" placeholder="{}" spellcheck="false" aria-describedby="input-check-boundary"></textarea>
-              <p id="input-check-boundary">Non-secret data only. Kept in this tab, not in exports; cleared when another workflow loads. A check does not run or publish the workflow, resolve credentials, or prove provider availability.</p>
+              <p id="input-check-boundary">Use a non-secret JSON object, without an extra "input" wrapper. Loading a UTF-8 file (up to 1 MiB) only replaces this text. A check sends it to the local helper. It is not in exports and clears when another workflow loads. Checks do not run or publish workflows, resolve credentials, or prove provider availability.</p>
               <label class="input-http-checks">
                 <input type="checkbox" id="check-http-mappings" aria-describedby="http-mapping-check-hint" />
                 Also check HTTP mapping details
@@ -88,10 +99,14 @@
               <h2 id="assertion-heading">HTTP assertion</h2>
               <p class="inspector-note">All comparisons must match to follow the success path.</p>
               <p class="assertion-method"><span id="node-assertion-method"></span> request</p>
-              <label>
-                Endpoint
-                <textarea id="node-assertion-url" rows="2" readonly aria-describedby="assertion-edit-hint"></textarea>
-              </label>
+              <div class="http-url-field">
+                <label>
+                  Endpoint
+                  <textarea id="node-assertion-url" rows="2" readonly aria-describedby="assertion-edit-hint"></textarea>
+                </label>
+                <span id="assertion-url-feedback" class="http-url-feedback" hidden></span>
+              </div>
+              <p class="inspector-note" id="assertion-edit-hint">Read-only. Update the Skill or source DSL to change this check, then reload. No request is made here.</p>
               <ol id="node-assertion-rules" class="assertion-rules" aria-label="Required comparisons"></ol>
               <dl class="assertion-transitions" aria-label="Source DSL destinations">
                 <div><dt>On match</dt><dd id="node-assertion-success"></dd></div>
@@ -104,7 +119,6 @@
                   <textarea id="node-assertion-config" rows="8" readonly></textarea>
                 </label>
               </details>
-              <p class="inspector-note" id="assertion-edit-hint">Read-only. Update the Skill or source DSL to change this check, then reload. No request is made here.</p>
             </section>
             <label>
               Workflow ID
@@ -136,18 +150,23 @@
               <input id="node-timeout" type="text" inputmode="numeric" />
             </label>
             <label>
-              Action
+              <span id="node-action-label">Action</span>
               <textarea id="node-action" rows="4"></textarea>
+            </label>
+            <label id="node-action-other-field" hidden>
+              <span id="node-action-other-label">Additional action text</span>
+              <textarea id="node-action-other" rows="3" disabled></textarea>
             </label>
             <label>
               Retries after first attempt
-              <input id="node-retry-max" type="text" inputmode="numeric" placeholder="Use workflow default" aria-describedby="retry-hint" />
+              <input id="node-retry-max" type="text" inputmode="numeric" placeholder="Use workflow default" aria-describedby="retry-hint retry-preview" />
             </label>
             <label>
               Retry Backoff (ms)
-              <input id="node-retry-backoff" type="text" inputmode="numeric" placeholder="Use workflow default" aria-describedby="retry-hint" />
+              <input id="node-retry-backoff" type="text" inputmode="numeric" placeholder="Use workflow default" aria-describedby="retry-hint retry-preview" />
             </label>
             <p class="node-execution-note" id="retry-hint" hidden>Clear either field to use its workflow default. Enter 0 for no retries or no delay.</p>
+            <p class="node-execution-note" id="retry-preview" role="status" aria-live="polite" aria-atomic="true" hidden></p>
             <div id="connector-section" class="form-section">
               <p>Connector</p>
               <label>
@@ -158,10 +177,10 @@
                 Connector Kind
                 <input id="node-connector-kind" type="text" readonly />
               </label>
+              <p id="request-omissions-hint" class="http-edit-hint" hidden></p>
+              <button id="restore-request-fields" class="http-notice-action" type="button" aria-describedby="request-omissions-hint" hidden>Restore missing fields from DSL</button>
               <div id="http-section" class="form-section nested">
                 <p>HTTP Request</p>
-                <p id="request-omissions-hint" class="http-edit-hint" hidden></p>
-                <button id="restore-request-fields" class="http-notice-action" type="button" aria-describedby="request-omissions-hint" hidden>Restore missing fields from DSL</button>
                 <p id="http-request-hint" class="http-edit-hint">Only changed fields are applied. Reset declared values with GET, {} for literal headers, null for no body, or 0 for the default timeout.</p>
                 <label>
                   Method
@@ -170,7 +189,7 @@
                 <div class="http-url-field">
                   <label>
                     URL
-                    <input id="node-http-url" type="text" />
+                    <textarea id="node-http-url" rows="2" inputmode="url" spellcheck="false" autocapitalize="none"></textarea>
                   </label>
                   <span id="http-url-feedback" class="http-url-feedback" hidden>Enter an HTTP(S) URL with a host.</span>
                 </div>
@@ -204,12 +223,21 @@
           </form>
           <div class="validation-panel">
             <p>Validation</p>
-            <ul id="validation-list" aria-live="polite" aria-atomic="true"></ul>
+            <ul id="validation-list" aria-live="polite" aria-atomic="true" tabindex="-1"></ul>
+            <div id="http-validation-handoff" class="node-execution-note" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+            <button id="open-http-checks" class="http-notice-action" type="button" aria-describedby="http-validation-handoff" aria-controls="workflow-input-panel" hidden>Open HTTP checks</button>
+            <button id="download-retry-copy" class="http-notice-action" type="button" aria-describedby="validation-list" hidden>Download graph without unused retries</button>
+            <button id="reconnect-ports" class="http-notice-action" type="button" aria-describedby="validation-list" aria-controls="graph-canvas" hidden>Reconnect missing ports</button>
             <button id="review-pending-edit" class="http-notice-action" type="button" aria-describedby="validation-list" aria-controls="node-form" hidden>Go to unfinished field</button>
+            <button id="discard-pending-edit" class="http-notice-action" type="button" aria-describedby="validation-list" aria-controls="node-form" hidden>Discard this node’s unfinished edits</button>
             <button id="review-request-omissions" class="http-notice-action" type="button" aria-describedby="validation-list" aria-controls="node-form" hidden>Review incomplete HTTP request</button>
             <ul aria-label="HTTP request status">
               <li id="http-draft-notice" role="status" aria-live="polite" aria-atomic="true" hidden></li>
             </ul>
+            <label id="http-request-picker" hidden>
+              Request to inspect
+              <select id="http-request-choice" aria-controls="node-form"></select>
+            </label>
             <button id="find-http-request" class="http-notice-action" type="button" aria-describedby="http-draft-notice" aria-controls="node-form" hidden>Find missing HTTP request</button>
           </div>
           <div id="skill-review-panel" class="validation-panel skill-review-panel" hidden>
@@ -221,6 +249,8 @@
     </main>
 
     <script src="./vendor/litegraph-0.7.18/litegraph.min.js"></script>
+    <script src="./editor-helper.js"></script>
+    <script src="./editor-json.js"></script>
     <script src="./input-review.js"></script>
     <script src="./app.js"></script>
   </body>

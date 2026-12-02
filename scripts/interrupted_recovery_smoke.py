@@ -165,6 +165,8 @@ def _run_recovery_smoke(work_dir: Path) -> dict:
         found = _run_cli(*trigger_args, "--find-run")
         text = _run_cli(*trigger_args, "--find-run", "--format", "text")
         found_review = _cli_json(found)
+        history = _run_cli("service-run-events", run_id, "--service-url", service_url,
+                           "--auth-token-file", str(token_file), "--format", "text")
         private_parts = (AUTH_TOKEN, str(token_file), str(input_file), CRASH_SOURCE, CRASH_KEY, CRASH_INPUT["record"])
         lookup_read_only = (recovered.list_audit_events() == audit_before
                             and recovered.get_run(run_id) == run and len(recovered.list_runs()) == 3)
@@ -197,6 +199,13 @@ def _run_recovery_smoke(work_dir: Path) -> dict:
             "provider_side_effect_committed_once": provider.primary_calls == 1,
             "successor_not_called": provider.successor_calls == 0,
             "run_marked_interrupted": run["status"] == "interrupted",
+            "event_page_explains_unconfirmed_attempt": (
+                history.returncode == 0 and not history.stderr
+                and "http attempt 1 started" in history.stdout
+                and "No connector finish recorded between start #" in history.stdout
+                and "provider's operation record" in history.stdout
+                and not any(value in history.stdout for value in (*private_parts, provider.url))
+            ),
             "interruption_recorded_once": (
                 [event.get("type") for event in run.get("events", [])].count(
                     "run_interrupted"

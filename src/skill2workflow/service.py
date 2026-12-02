@@ -39,7 +39,7 @@ from .approval_review import _approval_outcome_report
 from .control_plane import (
     LocalControlPlane, MAX_RUN_AUDIT_PAGE_ITEMS, MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES,
     MAX_RUN_AUDIT_SUMMARY_RESPONSE_BYTES, RUN_AUDIT_SUMMARY_SCHEMA_VERSION,
-    WaitingAuditConflict, normalize_expected_waiting_sequence, run_audit_page_position,
+    WaitingAuditConflict, last_recorded_approval, normalize_expected_waiting_sequence, run_audit_page_position,
 )
 from .connectors import ConnectorRuntime, normalize_http_allowed_origins
 from .credentials import (
@@ -1349,6 +1349,24 @@ def _handler_for(service: RuntimeService):
                     400,
                     {"error": "run detail request must not include a body"},
                 )
+                return
+            from .run_event_page import EventCursorError, build_event_page, parse_event_query
+            try:
+                options = parse_event_query(urlsplit(self.path).query)
+            except ValueError:
+                self._send_json(400, {"error": "invalid run event page query"})
+                return
+            if options is not None:
+                try:
+                    page = build_event_page(service.control_plane.executor.store, run_id, **options)
+                except FileNotFoundError:
+                    self._send_json(404, {"error": "run not found"})
+                except EventCursorError:
+                    self._send_json(409, {"error": "event cursor outside current run"})
+                except (ValueError, OSError, sqlite3.Error, RecursionError):
+                    self._send_json(503, {"error": "run event page unavailable"})
+                else:
+                    self._send_json(200, page, compact=True)
                 return
             try:
                 sequence = _approval_outcome_query(self.path)
@@ -3864,6 +3882,12 @@ def _handler_for(service: RuntimeService):
                         **resume_options,
                     )
                     execution_guard()
+                # A legacy unbound call can return after repairing the previous
+                # gate's audit, without consuming the current gate. Never echo
+                # its requested choice as though that choice was recorded.
+                if last_recorded_approval(state) is not payload["approved"]:
+                    self._send_json(409, {"error": "requested decision not recorded; review the current gate"})
+                    return
                 self._send_json(
                     200,
                     {

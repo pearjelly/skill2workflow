@@ -13,8 +13,14 @@
   const MAX_WORKFLOW_VALIDATION_ERROR_COUNT = 100000;
   const MAX_WORKFLOW_VALIDATION_ERRORS = 100;
   const MAX_WORKFLOW_VALIDATION_NODE_INDEX = 100000;
+  const HTTP_URL_LINE_BREAK = /[\r\n]/;
+  const MAX_HTTP_URL_BYTES = 16384;
   const HTTP_URL_HINTS = {
     incomplete: "Enter an HTTP(S) URL with a host.",
+    non_text: "The URL is not text. Replace it with an http:// or https:// address.",
+    scheme_case: "Use lowercase http:// or https:// at the start of the URL. Keep the rest of the address unchanged.",
+    url_too_long: "Shorten the URL to at most 16,384 UTF-8 bytes, including its query and fragment.",
+    line_break: "Remove the line break from the URL. The address must be a single line.",
     port_range: "Use a numeric port from 0 to 65535, or omit the port.",
     port_syntax: "For compatibility across Python versions, use only digits 0–9 for a port from 0 to 65535, or omit it.",
     userinfo: "Remove the username or password from the URL; configure credentials separately.",
@@ -87,17 +93,23 @@
   let canvas;
   let selectedNode = null;
   let httpInspectorSnapshot = null;
+  const connectorComparisons = new WeakMap();
+  let inspectorTextSnapshot = null;
   let appliedInspectorFields = null;
   const pendingInspectorEdits = new Map();
   let pendingErrorControl = null;
   const PENDING_EDIT_MESSAGE = "A node has pending invalid input. Correct the unfinished field before saving.";
-  const INSPECTOR_EDIT_FIELDS = ["nodeTitle", "nodeDescription", "nodeTimeout", "nodeAction", "nodeRetryMax", "nodeRetryBackoff", "nodeHttpMethod", "nodeHttpUrl", "nodeHttpHeaders", "nodeHttpBody", "nodeHttpTimeout"];
+  const PORT_MISMATCH = "A graph link does not match its ports. Reconnect the link or reload the original DSL.";
+  const BRANCH_MISMATCH = "Graph topology does not match Workflow DSL. Restore the original branch connections.";
+  let scheduledConnectionGraph = null;
+  const INSPECTOR_EDIT_FIELDS = ["nodeTitle", "nodeDescription", "nodeTimeout", "nodeAction", "nodeActionOther", "nodeRetryMax", "nodeRetryBackoff", "nodeHttpMethod", "nodeHttpUrl", "nodeHttpHeaders", "nodeHttpBody", "nodeHttpTimeout"];
   let currentWorkflow = {};
   let currentWorkflowDsl = null;
   let validationErrors = [];
   let stagedSkillMarkdown = null;
   let skillReadPending = false;
   let skillCompileLoading = false;
+  let pendingCompileFallback = null;
   let workflowValidationRevision = 0;
   let workflowValidationController = null;
   let skillSelectionRevision = 0;
@@ -109,6 +121,9 @@
   let fileLoadController = null;
   let inputReview = null;
   let httpDraftNoticeWasShown = false;
+  let httpRequestChoices = [];
+  let renderedValidationErrors = null;
+  let retryReviewCopy = null;
   let replacingDraft = false;
   let savedGraphDraftSnapshot = null;
   let draftNeedsGraphDownload = false;
@@ -117,11 +132,12 @@
   const PRECISION_WARNING = "This draft contains a number whose precision or integer/decimal type cannot be preserved by the browser. Use a lossless editor and CLI validation instead.";
   const DUPLICATE_JSON_WARNING = "This JSON repeats a field name within an object. Keep one declaration per field.";
   class DraftPrecisionError extends Error {}
-  class DraftDuplicateKeyError extends Error {}
+  const {parseUniqueJson, DuplicateKeyError: DraftDuplicateKeyError} = window.skill2workflowEditorJson;
   class InvalidUtf8Error extends Error {}
   class FileBytesUnavailableError extends Error {}
   class MultipleSkillSignaturesError extends Error {}
   class UnsafeGraphAssignmentError extends Error {}
+  class GraphHandoffError extends Error {}
 
   window.addEventListener("DOMContentLoaded", init);
 
@@ -153,6 +169,8 @@
       },
       validateGraph: validateGraph,
       toWorkflowDsl: function () {
+        const issue = currentWorkflowDsl && graphWiringIssue(currentWorkflowDsl, currentLinks());
+        if (issue) throw new Error(issue);
         return currentWorkflowDsl ? workflowDslFromGraph() : null;
       },
     };
@@ -160,14 +178,15 @@
     bindEvents();
     inputReview = window.skill2workflowInputReview.create({
       elements: {
-        panel: document.getElementById("workflow-input-panel"), summary: document.getElementById("input-contract-summary"),
+        panel: els.workflowInputPanel, summary: document.getElementById("input-contract-summary"),
         fields: document.getElementById("input-contract-fields"), schema: document.getElementById("input-schema-json"),
-        schemaDetails: document.getElementById("input-schema-details"), input: document.getElementById("draft-input-json"),
-        httpChecks: document.getElementById("check-http-mappings"),
-        requests: document.getElementById("check-draft-requests"),
-        check: document.getElementById("check-draft-input"), clear: document.getElementById("clear-draft-input"),
+        schemaDetails: document.getElementById("input-schema-details"), input: els.testInput,
+        file: document.getElementById("test-input-file"), loadFile: document.getElementById("load-test-input"),
+        httpChecks: els.mappingChecks,
+        requests: els.checkDraftRequests,
+        check: document.getElementById("check-draft-input"), clear: els.clearTestInput,
         status: document.getElementById("input-preflight-status"), issues: document.getElementById("input-preflight-issues"),
-      }, getWorkflow: workflowFromEditor, requestNavigator,
+      }, getWorkflow: workflowFromEditor, requestNavigator, requestUrlCorrection,
     });
     resizeCanvas();
     graph.start();
@@ -182,6 +201,13 @@
     els.fileInput = document.getElementById("file-input");
     els.skillInput = document.getElementById("skill-input");
     els.compileSkill = document.getElementById("compile-skill");
+    els.fallbackChoice = document.getElementById("compile-fallback-choice");
+    els.fallbackMessage = document.getElementById("compile-fallback-message");
+    els.keepCompileDraft = document.getElementById("keep-compile-draft");
+    els.useCompileFallback = document.getElementById("use-compile-fallback");
+    els.testInput = document.getElementById("draft-input-json");
+    els.mappingChecks = document.getElementById("check-http-mappings");
+    els.clearTestInput = document.getElementById("clear-draft-input");
     els.skillCompileFeedback = document.getElementById("skill-compile-feedback");
     els.nodeForm = document.getElementById("node-form");
     els.fitView = document.getElementById("fit-view");
@@ -199,9 +225,14 @@
     els.nodeDescription = document.getElementById("node-description");
     els.nodeTimeout = document.getElementById("node-timeout");
     els.nodeAction = document.getElementById("node-action");
+    els.nodeActionLabel = document.getElementById("node-action-label");
+    els.nodeActionOther = document.getElementById("node-action-other");
+    els.nodeActionOtherLabel = document.getElementById("node-action-other-label");
+    els.nodeActionOtherField = document.getElementById("node-action-other-field");
     els.nodeRetryMax = document.getElementById("node-retry-max");
     els.nodeRetryBackoff = document.getElementById("node-retry-backoff");
     els.retryHint = document.getElementById("retry-hint");
+    els.retryPreview = document.getElementById("retry-preview");
     els.connectorSection = document.getElementById("connector-section");
     els.nodeConnectorId = document.getElementById("node-connector-id");
     els.nodeConnectorKind = document.getElementById("node-connector-kind");
@@ -217,14 +248,24 @@
     els.assertionSection = document.getElementById("assertion-section");
     els.nodeAssertionMethod = document.getElementById("node-assertion-method");
     els.nodeAssertionUrl = document.getElementById("node-assertion-url");
+    els.assertionUrlFeedback = document.getElementById("assertion-url-feedback");
     els.nodeAssertionRules = document.getElementById("node-assertion-rules");
     els.nodeAssertionSuccess = document.getElementById("node-assertion-success");
     els.nodeAssertionFailure = document.getElementById("node-assertion-failure");
     els.nodeAssertionConfig = document.getElementById("node-assertion-config");
     els.validationList = document.getElementById("validation-list");
+    els.httpValidationHandoff = document.getElementById("http-validation-handoff");
+    els.openHttpChecks = document.getElementById("open-http-checks");
+    els.workflowInputPanel = document.getElementById("workflow-input-panel");
+    els.checkDraftRequests = document.getElementById("check-draft-requests");
+    els.downloadRetryCopy = document.getElementById("download-retry-copy");
     els.inspectorEditError = document.getElementById("inspector-edit-error");
     els.reviewPendingEdit = document.getElementById("review-pending-edit");
+    els.discardPendingEdit = document.getElementById("discard-pending-edit");
+    els.reconnectPorts = document.getElementById("reconnect-ports");
     els.httpDraftNotice = document.getElementById("http-draft-notice");
+    els.httpRequestPicker = document.getElementById("http-request-picker");
+    els.httpRequestChoice = document.getElementById("http-request-choice");
     els.findHttpRequest = document.getElementById("find-http-request");
     els.reviewRequestOmissions = document.getElementById("review-request-omissions");
     els.restoreRequestFields = document.getElementById("restore-request-fields");
@@ -236,6 +277,7 @@
   function bindEvents() {
     window.addEventListener("resize", resizeCanvas);
     window.addEventListener("beforeunload", function (event) {
+      captureLateInspectorEdit();
       if (!pendingInspectorEdits.size && !hasUnsavedGraphDraft()) return;
       event.preventDefault();
       event.returnValue = "";
@@ -245,24 +287,40 @@
     els.validateGraph.addEventListener("click", validateCurrentWorkflow);
     els.saveWorkflow.addEventListener("click", saveWorkflow);
     els.saveGraph.addEventListener("click", saveGraph);
+    if (els.openHttpChecks) els.openHttpChecks.addEventListener("click", function () {
+      if (els.openHttpChecks.hidden) return;
+      els.workflowInputPanel.open = true;
+      const target = els.checkDraftRequests.disabled ? els.workflowInputPanel.querySelector("summary") : els.checkDraftRequests;
+      target.focus();
+    });
+    if (els.downloadRetryCopy) els.downloadRetryCopy.addEventListener("click", function () {
+      if (!retryReviewCopy) return;
+      downloadJson(retryReviewCopy, (retryReviewCopy.workflow.name || "workflow") + ".review.litegraph.json");
+      setStatus("Graph copy saved", "valid");
+    });
     if (els.reviewPendingEdit) els.reviewPendingEdit.addEventListener("click", reviewPendingEdit);
+    if (els.discardPendingEdit) els.discardPendingEdit.addEventListener("click", discardPendingEdit);
+    if (els.reconnectPorts) els.reconnectPorts.addEventListener("click", reconnectMissingPorts);
     if (els.findHttpRequest) els.findHttpRequest.addEventListener("click", focusMissingHttpRequest);
-    if (els.reviewRequestOmissions) els.reviewRequestOmissions.addEventListener("click", reviewRequestOmissions);
-    if (els.restoreRequestFields) els.restoreRequestFields.addEventListener("click", restoreMissingRequestFields);
+    if (els.httpRequestChoice) els.httpRequestChoice.addEventListener("change", refreshHttpDraftNotice);
+    if (els.reviewRequestOmissions) els.reviewRequestOmissions.addEventListener("click", reviewRequestRepair);
+    if (els.restoreRequestFields) els.restoreRequestFields.addEventListener("click", restoreRequestFields);
     els.fileInput.addEventListener("change", loadSelectedFile);
     els.skillInput.addEventListener("change", stageSelectedSkill);
     els.compileSkill.addEventListener("click", compileStagedSkill);
-    els.nodeForm.addEventListener("input", function () {
-      if (inputReview) inputReview.invalidate();
-      invalidateWorkflowValidation();
-      const wasPending = invalidateDraftLoadsForEdit();
-      if (wasPending) setStatus("Draft changed", "idle");
-      refreshHttpDraftNotice();
-    });
+    els.keepCompileDraft?.addEventListener("click", keepCompileDraft);
+    els.useCompileFallback?.addEventListener("click", useCompileFallback);
+    els.workflowInputPanel?.addEventListener("input", discardChangedFallback);
+    els.workflowInputPanel?.addEventListener("change", discardChangedFallback);
+    els.clearTestInput?.addEventListener("click", discardChangedFallback);
+    // Each editable control synchronously refreshes its draft notice. The
+    // bubbling event retires outstanding checks, without scanning it again.
+    els.nodeForm.addEventListener("input", invalidateInspectorReviews);
     els.nodeTitle.addEventListener("input", updateSelectedNode);
     els.nodeDescription.addEventListener("input", updateSelectedNode);
     els.nodeTimeout.addEventListener("input", updateSelectedNode);
     els.nodeAction.addEventListener("input", updateSelectedNode);
+    els.nodeActionOther.addEventListener("input", updateSelectedNode);
     els.nodeRetryMax.addEventListener("input", updateSelectedNode);
     els.nodeRetryBackoff.addEventListener("input", updateSelectedNode);
     els.nodeHttpMethod.addEventListener("input", updateSelectedNode);
@@ -298,12 +356,21 @@
       WorkflowNode.desc = "skill2workflow " + nodeType;
       WorkflowNode.prototype.onDrawForeground = drawNodeOverlay;
       WorkflowNode.prototype.onConnectionsChange = function () {
+        const owner = this.graph;
+        if (!owner || owner !== graph || replacingDraft) return;
         if (inputReview) inputReview.invalidate();
         invalidateWorkflowValidation();
         const wasPending = invalidateDraftLoadsForEdit();
         if (wasPending) setStatus("Draft changed", "idle");
         refreshHttpDraftNotice();
-        window.requestAnimationFrame(validateGraph);
+        if (scheduledConnectionGraph !== owner) {
+          scheduledConnectionGraph = owner;
+          window.requestAnimationFrame(function () {
+            if (scheduledConnectionGraph !== owner) return;
+            scheduledConnectionGraph = null;
+            if (owner === graph) validateGraph();
+          });
+        }
       };
       WorkflowNode.prototype.onConnectOutput = function (slot, type, input, targetNode) {
         return connectionAllowed(this, slot, targetNode);
@@ -393,7 +460,7 @@
 
   function invalidateDraftLoadsForEdit() {
     const wasReadingSkill = skillReadPending;
-    const wasPending = pendingDraftLoad !== null || skillCompileLoading || wasReadingSkill;
+    const wasPending = pendingDraftLoad !== null || skillCompileLoading || wasReadingSkill || pendingCompileFallback !== null;
     if (!wasPending) return false;
     invalidateDraftLoads(false);
     if (wasReadingSkill) {
@@ -412,6 +479,7 @@
 
   function ownsDraftLoad(operation) {
     if (pendingDraftLoad !== operation || operation.revision !== draftLoadRevision) return false;
+    if (captureLateInspectorEdit()) return false;
     if (compileDraftSnapshot() !== operation.snapshot) {
       invalidateDraftLoadsForEdit();
       setStatus("Draft changed", "idle");
@@ -421,6 +489,7 @@
   }
 
   function confirmDiscardPendingInspectorEdits() {
+    captureLateInspectorEdit();
     if (!pendingInspectorEdits.size && !hasUnsavedGraphDraft()) return true;
     const message = pendingInspectorEdits.size
       ? "Replacing the draft will discard unfinished invalid node edits and may discard other graph changes. Correct them and use Save Graph to keep the draft. Continue?"
@@ -561,6 +630,9 @@
   async function stageSelectedSkill(event) {
     const file = event.target.files && event.target.files[0];
     if (!file) return;
+    // Staging doesn't replace the graph. Capture edits that predate this read
+    // without asking for discard permission or cancelling the new selection.
+    captureLateInspectorEdit();
     const operation = beginDraftLoad(false);
     const controller = localCancellationController();
     fileLoadController = controller;
@@ -611,6 +683,7 @@
     if (skillCompileController) skillCompileController.abort();
     skillCompileController = null;
     skillCompileLoading = false;
+    clearCompileFallback();
     setSkillCompileFeedback("");
     updateSkillCompileControls();
   }
@@ -714,9 +787,13 @@
     return JSON.stringify({ workflow: currentWorkflowDsl, graph: graph ? graph.serialize() : null });
   }
 
+  function helperRouteUnsupported(status) {
+    return status === 404 || status === 405 || status === 501;
+  }
+
   async function skillCompileFailure(response, markdown, evidence, extended, signal) {
     const fallback = "SKILL.md was rejected. Review its frontmatter, process sections and step declarations; choose the corrected file and compile again.";
-    if (response.status === 404 || response.status === 405 || response.status === 501) {
+    if (helperRouteUnsupported(response.status)) {
       return "Use skill2workflow ui instead of a static HTTP server to compile SKILL.md.";
     }
     if (response.status === 413) return "The local compile request exceeds its size limit. Shorten the Skill or use the CLI compile command.";
@@ -774,12 +851,16 @@
   }
 
   async function compileStagedSkill() {
-    if (!stagedSkillMarkdown || skillCompileLoading || skillReadPending) return;
+    if (!stagedSkillMarkdown || skillCompileLoading || skillReadPending || pendingCompileFallback) return;
     if (!confirmDiscardPendingInspectorEdits()) return;
+    const startedAtButton = document.activeElement === els.compileSkill;
     const markdown = stagedSkillMarkdown;
+    const input = els.testInput?.value, mappings = els.mappingChecks?.checked;
     invalidateDraftLoads(false);
     const selection = skillSelectionRevision;
     const revision = ++skillCompileRevision;
+    const ownsCompile = () => revision === skillCompileRevision && selection === skillSelectionRevision
+      && !captureLateInspectorEdit();
     let snapshot;
     let deadline, controller, knownRejected = false;
     let failure = "Could not compile SKILL.md. Check the local helper and retry, or use the CLI compile command.";
@@ -793,85 +874,83 @@
       controller = skillCompileController;
       deadline = localRequestDeadline(controller);
       const waitForCompile = deadline.wait;
-      const response = await waitForCompile(fetch(SKILL_COMPILE_URL, {
-        method: "POST",
-        cache: "no-store",
-        credentials: "omit",
+      const postCompile = (options) => window.skill2workflowEditorHelper.post(SKILL_COMPILE_URL, options);
+      const response = await waitForCompile(postCompile({
         signal: skillCompileController.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ skill_markdown: markdown, diagnostics: true }),
       }));
-      if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
+      if (!ownsCompile()) return;
+      if (!response) {
+        setSkillCompileFeedback("Use skill2workflow ui to compile SKILL.md. Static preview kept the file in your browser.");
+        setStatus("Local compiler unavailable", "idle");
+        return;
+      }
       if (!response.ok) {
         const evidence = {};
         failure = await waitForCompile(skillCompileFailure(response, markdown, evidence, false, controller.signal));
-        if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
+        if (!ownsCompile()) return;
         if (evidence.generic) {
           knownRejected = true;
           try {
-            const extended = await waitForCompile(fetch(SKILL_COMPILE_URL, {
-              method: "POST", cache: "no-store", credentials: "omit",
+            const extended = await waitForCompile(postCompile({
               signal: skillCompileController.signal,
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ skill_markdown: markdown, diagnostics: true, diagnostic_version: "0.2.0" }),
             }));
-            if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
-            if (!extended.ok) {
+            if (!ownsCompile()) return;
+            if (extended && !extended.ok) {
               const extra = {};
               const message = await waitForCompile(skillCompileFailure(extended, markdown, extra, true, controller.signal));
-              if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
+              if (!ownsCompile()) return;
               if (extra.unclosed) failure = message;
               if (extra.generic) {
-                const httpDiagnostic = await waitForCompile(fetch(SKILL_COMPILE_URL, {
-                  method: "POST", cache: "no-store", credentials: "omit",
+                const httpDiagnostic = await waitForCompile(postCompile({
                   signal: skillCompileController.signal,
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({ skill_markdown: markdown, diagnostics: true, diagnostic_version: "0.3.0" }),
                 }));
-                if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
-                if (!httpDiagnostic.ok) {
+                if (!ownsCompile()) return;
+                if (httpDiagnostic && !httpDiagnostic.ok) {
                   const httpEvidence = {};
                   const httpMessage = await waitForCompile(skillCompileFailure(httpDiagnostic, markdown, httpEvidence, "0.3.0", controller.signal));
-                  if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
+                  if (!ownsCompile()) return;
                   if (httpEvidence.httpScheme) failure = httpMessage;
                   if (httpEvidence.generic) {
-                    const targetDiagnostic = await waitForCompile(fetch(SKILL_COMPILE_URL, {
-                      method: "POST", cache: "no-store", credentials: "omit",
+                    const targetDiagnostic = await waitForCompile(postCompile({
                       signal: skillCompileController.signal,
                       headers: { "Content-Type": "application/json" },
                       body: JSON.stringify({ skill_markdown: markdown, diagnostics: true, diagnostic_version: "0.4.0" }),
                     }));
-                    if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
-                    if (!targetDiagnostic.ok) {
+                    if (!ownsCompile()) return;
+                    if (targetDiagnostic && !targetDiagnostic.ok) {
                       const targetEvidence = {};
                       const targetMessage = await waitForCompile(skillCompileFailure(targetDiagnostic, markdown, targetEvidence, "0.4.0", controller.signal));
-                      if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
+                      if (!ownsCompile()) return;
                       if (targetEvidence.httpTarget) failure = targetMessage;
                       if (targetEvidence.generic) {
-                        const commentDiagnostic = await waitForCompile(fetch(SKILL_COMPILE_URL, {
-                          method: "POST", cache: "no-store", credentials: "omit",
+                        const commentDiagnostic = await waitForCompile(postCompile({
                           signal: skillCompileController.signal,
                           headers: { "Content-Type": "application/json" },
                           body: JSON.stringify({ skill_markdown: markdown, diagnostics: true, diagnostic_version: "0.5.0" }),
                         }));
-                        if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
-                        if (!commentDiagnostic.ok) {
+                        if (!ownsCompile()) return;
+                        if (commentDiagnostic && !commentDiagnostic.ok) {
                           const commentEvidence = {};
                           const commentMessage = await waitForCompile(skillCompileFailure(commentDiagnostic, markdown, commentEvidence, "0.5.0", controller.signal));
-                          if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
+                          if (!ownsCompile()) return;
                           if (commentEvidence.comment) failure = commentMessage;
                           if (commentEvidence.generic) {
-                            const numberDiagnostic = await waitForCompile(fetch(SKILL_COMPILE_URL, {
-                              method: "POST", cache: "no-store", credentials: "omit",
+                            const numberDiagnostic = await waitForCompile(postCompile({
                               signal: skillCompileController.signal,
                               headers: { "Content-Type": "application/json" },
                               body: JSON.stringify({ skill_markdown: markdown, diagnostics: true, diagnostic_version: "0.6.0" }),
                             }));
-                            if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
-                            if (!numberDiagnostic.ok) {
+                            if (!ownsCompile()) return;
+                            if (numberDiagnostic && !numberDiagnostic.ok) {
                               const numberEvidence = {};
                               const numberMessage = await waitForCompile(skillCompileFailure(numberDiagnostic, markdown, numberEvidence, "0.6.0", controller.signal));
-                              if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
+                              if (!ownsCompile()) return;
                               if (numberEvidence.number) failure = numberMessage;
                             }
                           }
@@ -889,11 +968,31 @@
       failure = "The helper returned an invalid compiled draft. Retry with skill2workflow ui or use the CLI compile command.";
       const compiledPayload = parseDraftJson(await waitForCompile(readBoundedUtf8Response(response, MAX_SKILL_COMPILE_RESPONSE_BYTES, controller.signal)));
       const compiled = parseSkillCompileResponse(compiledPayload);
-      if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
+      if (!ownsCompile()) return;
       if (compileDraftSnapshot() !== snapshot) { setStatus("Draft changed; compile again", "idle"); return; }
+      if (compiled.review.ordered_step_count === 0) {
+        if (els.testInput?.value !== input || els.mappingChecks?.checked !== mappings) {
+          setStatus("Draft changed; compile again", "idle");
+          return;
+        }
+        const message = "No authored steps were found. Your draft is unchanged. Add a list under ## Checklist and choose the Skill again.";
+        setStatus("No authored steps", "idle");
+        if (!els.fallbackChoice || !els.fallbackMessage || !els.keepCompileDraft || !els.useCompileFallback) {
+          setSkillCompileFeedback(message);
+          return;
+        }
+        pendingCompileFallback = {compiled, snapshot, input, mappings};
+        els.fallbackChoice.hidden = false;
+        els.fallbackMessage.textContent = message + " Replacing the draft clears its test input and loads one step that only records progress.";
+        if (startedAtButton && (document.activeElement === els.compileSkill || document.activeElement === document.body)) {
+          els.keepCompileDraft.focus?.();
+        }
+        resizeCanvas();
+        return;
+      }
       loadDocument(compiled.workflow, "Compiled SKILL.md", compiled.review);
     } catch (error) {
-      if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
+      if (!ownsCompile()) return;
       if (snapshot !== undefined && compileDraftSnapshot() !== snapshot) { setStatus("Draft changed; compile again", "idle"); return; }
       setSkillCompileFeedback(deadline && deadline.timedOut ? (knownRejected
         ? "SKILL.md was rejected, but additional diagnostics timed out. The draft and staged Skill are unchanged; check the local helper and retry."
@@ -912,8 +1011,50 @@
     }
   }
 
+  function clearCompileFallback() {
+    pendingCompileFallback = null;
+    if (els.fallbackChoice) els.fallbackChoice.hidden = true;
+    if (els.fallbackMessage) els.fallbackMessage.textContent = "";
+  }
+
+  function keepCompileDraft() {
+    if (!pendingCompileFallback) return;
+    clearCompileFallback();
+    updateSkillCompileControls();
+    setStatus("Draft kept", "idle");
+    els.compileSkill.focus?.();
+    resizeCanvas();
+  }
+
+  function discardChangedFallback() {
+    if (!pendingCompileFallback) return;
+    clearCompileFallback();
+    updateSkillCompileControls();
+    setStatus("Draft changed; compile again", "idle");
+    resizeCanvas();
+  }
+
+  function useCompileFallback() {
+    const pending = pendingCompileFallback;
+    if (!pending) return;
+    let unchanged = false;
+    try {
+      unchanged = !captureLateInspectorEdit() && pendingCompileFallback === pending &&
+        compileDraftSnapshot() === pending.snapshot && els.testInput?.value === pending.input &&
+        els.mappingChecks?.checked === pending.mappings;
+    } catch (_error) { /* If the current draft cannot be compared, keep it. */ }
+    if (!unchanged) {
+      discardChangedFallback();
+      els.compileSkill.focus?.();
+      return;
+    }
+    // This is the very reply reviewed above, not a second compilation.
+    loadDocument(pending.compiled.workflow, "Compiled SKILL.md", pending.compiled.review);
+    els.fitView.focus?.();
+  }
+
   function updateSkillCompileControls() {
-    els.compileSkill.disabled = !stagedSkillMarkdown || skillCompileLoading || skillReadPending;
+    els.compileSkill.disabled = !stagedSkillMarkdown || skillCompileLoading || skillReadPending || Boolean(pendingCompileFallback);
     els.compileSkill.textContent = skillCompileLoading ? "Compiling SKILL…" : "Compile SKILL";
   }
 
@@ -928,7 +1069,12 @@
       // already cleared a graph when serialized nodes or groups are malformed.
       assertGraphIdentities(graphJson);
       const nextGraph = new LGraph();
-      nextGraph.configure(deepClone(graphJson));
+      const canvasDocument = deepClone(graphJson);
+      if (graphJson === documentJson && normalized.workflowDsl) {
+        reconcileGraphHeader(canvasDocument, normalized.workflowDsl);
+        restoreInheritedInspectorFields(canvasDocument, normalized.workflowDsl);
+      }
+      nextGraph.configure(canvasDocument);
       assertGraphIdentitiesPreserved(graphJson, nextGraph);
       const nextWorkflowDsl = normalized.workflowDsl ? deepClone(normalized.workflowDsl) : null;
       invalidateDraftLoads(true);
@@ -944,13 +1090,14 @@
         graph.start();
       }
       pendingInspectorEdits.clear();
+      renderedValidationErrors = null;
       httpDraftNoticeWasShown = false;
       if (els.httpDraftNotice) {
         els.httpDraftNotice.hidden = true;
         els.httpDraftNotice.textContent = "";
       }
       renderSkillCompileReview(null);
-      currentWorkflow = graphJson.workflow || {};
+      currentWorkflow = canvasDocument.workflow || {};
       currentWorkflowDsl = nextWorkflowDsl;
       if (inputReview) inputReview.reset(currentWorkflowDsl);
       applyNodeTheme(new Set());
@@ -961,7 +1108,9 @@
       setStatus(label || "Loaded", validationErrors.length ? "invalid" : "valid");
       markGraphDraftReference(Boolean(skillCompileReview));
     } catch (error) {
-      setSkillCompileFeedback(error instanceof UnsafeGraphAssignmentError
+      setSkillCompileFeedback(error instanceof GraphHandoffError
+        ? error.message + " Your current draft was kept."
+        : error instanceof UnsafeGraphAssignmentError
         ? "This graph contains prototype or runtime override fields. Remove those structural fields before importing it. Your current draft was kept."
         : replacingLiveGraph
         ? "Could not finish loading this workflow or graph. Check the current graph before saving or retrying."
@@ -1003,11 +1152,28 @@
       }
       seenNotices.add(notice);
     });
+    const fallback = review.ordered_step_count === 0;
+    if (fallback !== seenNotices.has("checklist_not_found") || (fallback && (
+        review.executable_node_count !== 1 || review.human_gate_count !== 0 || review.verification_node_count !== 0 ||
+        !Array.isArray(payload.workflow.nodes) || payload.workflow.nodes.length !== 4 ||
+        payload.workflow.nodes.map(node => node?.type).sort().join(",") !== "end,failure,start,step"))) {
+      throw new Error("local SKILL compilation returned an inconsistent fallback review");
+    }
     return { workflow: payload.workflow, review: review };
+  }
+
+  function checkCanvasCapacity(nodes) {
+    const limit = typeof LiteGraph !== "undefined" && LiteGraph.MAX_NUMBER_OF_NODES;
+    if (Number.isInteger(limit) && nodes.length > limit) {
+      throw new GraphHandoffError("This draft has " + nodes.length + " nodes; the canvas limit is " + limit
+        + ". Review the source with the CLI: skill2workflow explain workflow.json --node-page 1 --format text."
+        + " For a Skill, replace workflow.json with --skill SKILL.md.");
+    }
   }
 
   function normalizeDocument(documentJson) {
     if (documentJson.version === GRAPH_VERSION && Array.isArray(documentJson.nodes) && Array.isArray(documentJson.links)) {
+      checkCanvasCapacity(documentJson.nodes);
       const sourceWorkflow = documentJson.extra && documentJson.extra.source_workflow;
       return {
         graphJson: documentJson,
@@ -1015,12 +1181,69 @@
       };
     }
     if (Array.isArray(documentJson.nodes) && Array.isArray(documentJson.edges) && documentJson.workflow) {
+      checkCanvasCapacity(documentJson.nodes);
       return {
         graphJson: workflowDslToLiteGraph(documentJson),
         workflowDsl: documentJson,
       };
     }
+    if (Array.isArray(documentJson.nodes) && Array.isArray(documentJson.links)) {
+      throw new GraphHandoffError("Graph format version is missing or unsupported. Open the source DSL or re-export with a compatible editor.");
+    }
     throw new Error("Expected Workflow DSL JSON or skill2workflow LiteGraph JSON.");
+  }
+
+  function reconcileGraphHeader(view, source) {
+    if (view.workflow != null && !plainObject(view.workflow)) {
+      throw new GraphHandoffError("The graph workflow header must be an object. Check the file against the intended source.");
+    }
+    const header = view.workflow ?? (view.workflow = {});
+    const meta = plainObject(source.workflow) ? source.workflow : {};
+    for (const key of ["id", "name", "version", "status", "description", "entry"]) {
+      const value = key === "entry" ? source.entry
+        : key === "description" && meta.description === undefined ? "" : meta[key];
+      // Invalid or absent source fields aren't evidence for a conflicting label.
+      // Allow the existing DSL validator to explain malformed drafts.
+      if (typeof value !== "string" || (!value && key !== "description")) continue;
+      if (Object.prototype.hasOwnProperty.call(header, key) && header[key] !== value) {
+        throw new GraphHandoffError("Graph header workflow." + key + " differs from the embedded Workflow DSL. Check the intended source and choose the matching file.");
+      }
+      header[key] = value;
+    }
+  }
+
+  // Sparse legacy graph properties are patches. Make the values that write-back
+  // retains visible before the first selection and in both downloads.
+  function restoreInheritedInspectorFields(view, workflow) {
+    const meta = workflow.workflow;
+    if (!meta || !view.workflow || typeof meta.id !== "string" || !meta.id
+        || typeof meta.version !== "string" || !meta.version
+        || meta.id !== view.workflow.id || meta.version !== view.workflow.version
+        || !Array.isArray(workflow.nodes) || workflow.nodes.length !== view.nodes.length) return;
+    const sources = new Map(), matched = new Set();
+    for (const node of workflow.nodes) {
+      if (!node || typeof node.id !== "string" || !node.id || sources.has(node.id)) return;
+      sources.set(node.id, node);
+    }
+    for (const visual of view.nodes) {
+      const id = visual.properties && visual.properties.workflow_node_id;
+      if (!sources.has(id) || matched.has(id) || !graphNodeTypeMatches(sources.get(id), visual)) return;
+      matched.add(id);
+    }
+    const owns = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+    for (const visual of view.nodes) {
+      const props = visual.properties, source = sources.get(props.workflow_node_id);
+      if (!owns(props, "timeout_ms") && Number.isInteger(source.timeout_ms)
+          && source.timeout_ms >= 0 && source.timeout_ms <= 86400000) props.timeout_ms = source.timeout_ms;
+      if (!plainObject(source.action)) continue;
+      if (props.action == null) {
+        props.action = deepClone(source.action);
+      } else if (plainObject(props.action) && (!owns(props.action, "kind") || props.action.kind === source.action.kind)) {
+        for (const key of ["kind", "prompt", "instruction"]) {
+          if (!owns(props.action, key) && owns(source.action, key)) props.action[key] = deepClone(source.action[key]);
+        }
+      }
+    }
   }
 
   function graphIdentityKey(value) {
@@ -1095,9 +1318,13 @@
 
   function workflowDslToLiteGraph(workflow) {
     const nodes = workflow.nodes || [];
-    const nodeIdMap = new Map();
+    const nodesById = new Map();
     nodes.forEach(function (node, index) {
-      nodeIdMap.set(node.id, index + 1);
+      // Keep the first source definition and last graph index, as before,
+      // while projecting an invalid draft with duplicate IDs for review.
+      const existing = nodesById.get(node.id);
+      if (existing) existing.graphId = index + 1;
+      else nodesById.set(node.id, {node: node, graphId: index + 1});
     });
 
     const graphNodes = nodes.map(function (node, index) {
@@ -1132,21 +1359,15 @@
     });
 
     const graphLinks = [];
+    const incomingCounts = new Array(nodes.length).fill(0);
     const edges = workflow.edges && workflow.edges.length ? workflow.edges : derivedEdges(nodes);
     edges.forEach(function (edge) {
-      if (!nodeIdMap.has(edge.from) || !nodeIdMap.has(edge.to)) {
-        return;
-      }
-      const sourceNode = nodes.find(function (node) {
-        return node.id === edge.from;
-      });
+      const source = nodesById.get(edge.from), target = nodesById.get(edge.to);
+      if (!source || !target) return;
       const linkId = graphLinks.length + 1;
-      const sourceGraphId = nodeIdMap.get(edge.from);
-      const targetGraphId = nodeIdMap.get(edge.to);
-      const sourceSlot = sourceSlotFor(edge, sourceNode || {});
-      const targetSlot = graphLinks.filter(function (link) {
-        return link[3] === targetGraphId;
-      }).length;
+      const sourceGraphId = source.graphId, targetGraphId = target.graphId;
+      const sourceSlot = sourceSlotFor(edge, source.node);
+      const targetSlot = incomingCounts[targetGraphId - 1]++;
       graphLinks.push([linkId, sourceGraphId, sourceSlot, targetGraphId, targetSlot, "flow"]);
       attachOutputLink(graphNodes[sourceGraphId - 1], sourceSlot, linkId);
       attachInputLink(graphNodes[targetGraphId - 1], targetSlot, linkId);
@@ -1303,7 +1524,8 @@
       }
     }
 
-    currentLinks().forEach(function (link) {
+    const links = currentLinks();
+    links.forEach(function (link) {
       const source = getNodeByGraphId(link.origin_id);
       const target = getNodeByGraphId(link.target_id);
       if (!source || !target) {
@@ -1319,6 +1541,13 @@
         invalidNodeIds.add(source.id);
       }
     });
+    const portEdits = missingPortEdits(links);
+    const repairable = canReconnectPorts(currentWorkflowDsl, links, portEdits);
+    if (els.reconnectPorts) els.reconnectPorts.hidden = !repairable;
+    if (!(options && options.allowSourceIdentityMismatch)) {
+      const issue = graphWiringIssue(currentWorkflowDsl, links, portEdits);
+      if (issue) errors.push(repairable ? "A graph link does not match its ports. Reconnect the missing ports to keep your draft edits." : issue);
+    }
 
     validationErrors = errors;
     applyNodeTheme(invalidNodeIds);
@@ -1409,8 +1638,18 @@
   }
 
   function renderValidation(errors) {
+    setInspectorNote(els.httpValidationHandoff, "");
+    if (els.openHttpChecks) els.openHttpChecks.hidden = true;
+    retryReviewCopy = null;
+    if (els.downloadRetryCopy) els.downloadRetryCopy.hidden = true;
     if (els.reviewPendingEdit) els.reviewPendingEdit.hidden = !pendingInspectorEdits.size;
+    if (els.discardPendingEdit) els.discardPendingEdit.hidden = !pendingInspectorEdits.has(selectedNode);
     renderPendingFieldError();
+    // This list is a live region: unchanged messages need no DOM mutation
+    // or repeat announcement while someone is typing.
+    if (renderedValidationErrors && errors.length === renderedValidationErrors.length
+        && errors.every((message, i) => message === renderedValidationErrors[i])) return;
+    renderedValidationErrors = errors.slice();
     els.validationList.innerHTML = "";
     if (!errors.length) {
       const item = document.createElement("li");
@@ -1454,11 +1693,11 @@
     });
   }
 
-  function refreshHttpDraftNotice() {
+  function refreshHttpDraftNotice(formEdit = false) {
     const notice = els.httpDraftNotice;
     if (replacingDraft || !graph || !Array.isArray(graph._nodes)) return;
     const sources = httpSourceNodes();
-    refreshRequestOmissions(sources);
+    refreshRequestRepairs(requestRepairs(sources, formEdit === true));
     if (els.httpUrlFeedback && els.nodeHttpUrl) {
       const props = selectedNode && selectedNode.properties;
       const connector = props && props.connector;
@@ -1467,8 +1706,10 @@
       const value = els.nodeHttpUrl.value;
       const unchanged = httpInspectorSnapshot && httpInspectorSnapshot.node === selectedNode
         && value === httpInspectorSnapshot.values.url;
-      const issue = selectedHttp && httpUrlIssue(unchanged ? value : value.trim(),
+      const issue = selectedHttp && httpUrlIssue(httpUrlFromField(value, connector.request?.url, unchanged),
         retainedHttpRequest(sources.get(props.workflow_node_id), connector));
+      const placeholder = issue === "non_text" ? "Non-text value; enter a URL" : "";
+      if (els.nodeHttpUrl.placeholder !== placeholder) els.nodeHttpUrl.placeholder = placeholder;
       if (issue && els.httpUrlFeedback.textContent !== HTTP_URL_HINTS[issue]) els.httpUrlFeedback.textContent = HTTP_URL_HINTS[issue];
       els.httpUrlFeedback.hidden = !issue;
       if (typeof els.nodeHttpUrl.setAttribute === "function") {
@@ -1480,8 +1721,15 @@
         }
       }
     }
-    if (!notice) return;
     const missing = missingHttpDraftRequests(sources);
+    const inspected = selectedNode && !els.assertionSection.hidden
+      && missing.find(item => item.node === selectedNode && item.kind === "http_assert");
+    const inspectedLocation = inspected ? httpSourceCorrection(inspected.node) : "";
+    renderAssertionUrlFeedback(inspected, inspectedLocation);
+    if (!notice) return;
+    updateHttpRequestChoices(missing);
+    const chosen = chosenHttpNode();
+    const next = httpReviewTarget(missing, chosen);
     const pendingUrlReady = missing.some(function ({node, kind}) {
       if (kind !== "http") return false;
       const props = node && node.properties;
@@ -1491,11 +1739,11 @@
           || !plainObject(connector) || connector.id !== "http") return false;
       const retained = retainedHttpRequest(sources.get(props.workflow_node_id), connector);
       return (!plainObject(connector.request) || httpUrlIssue(connector.request.url, retained))
-        && !httpUrlIssue(pending.nodeHttpUrl.trim(), retained);
+        && !httpUrlIssue(editedHttpUrl(pending.nodeHttpUrl), retained);
     });
     if (els.findHttpRequest) {
       els.findHttpRequest.hidden = !missing.length;
-      const label = missing.some(item => item.issue !== "incomplete")
+      const label = next?.kind === "http_assert" ? "Inspect HTTP assertion" : next && next.issue !== "incomplete"
         ? "Find HTTP request to correct" : "Find missing HTTP request";
       if (els.findHttpRequest.textContent !== label) els.findHttpRequest.textContent = label;
     }
@@ -1519,11 +1767,17 @@
         }
       }
       if (pendingUrlReady) messages.push("An entered URL is still pending because inspector edits are invalid; correct them before saving.");
-      // A shared notice must not attribute one node's source line to another.
-      const target = missing.length === 1 ? missing[0] : missing.find(item => item.node === selectedNode);
-      const issues = new Set(target ? [target.issue] : missing.map(item => item.issue));
-      for (const issue of issues) if (issue !== "incomplete") messages.push(HTTP_URL_HINTS[issue]);
-      const location = target && httpSourceCorrection(target.node);
+      // Counts describe the draft; a chosen node owns its hint and source
+      // pointer even while another node's form stays open.
+      const preview = chosen && next;
+      const target = preview || (missing.length === 1 ? missing[0] : missing.find(item => item.node === selectedNode));
+      if (preview) {
+        messages.push((preview.kind === "http_assert" ? "Chosen assertion: " : "Chosen HTTP action: ") + HTTP_URL_HINTS[preview.issue]);
+      } else {
+        const issues = new Set(target ? [target.issue] : missing.map(item => item.issue));
+        for (const issue of issues) if (issue !== "incomplete") messages.push(HTTP_URL_HINTS[issue]);
+      }
+      const location = target && (target === inspected ? inspectedLocation : httpSourceCorrection(target.node));
       if (location) messages.push(location);
       const message = messages.join(" ");
       if (notice.textContent !== message) notice.textContent = message;
@@ -1547,6 +1801,22 @@
       ? currentWorkflowDsl.nodes.map(function (node) { return [node.id, node]; }) : []);
   }
 
+  function renderAssertionUrlFeedback(inspected, location) {
+    const feedback = els.assertionUrlFeedback, endpoint = els.nodeAssertionUrl;
+    if (!feedback || !endpoint) return;
+    // Only an unambiguous source binding can tell the author where to edit.
+    // A graph by itself may describe the displayed URL, never a source field.
+    let message = "";
+    if (inspected && location) message = HTTP_URL_HINTS[inspected.issue] + " " + location;
+    else if (inspected && !currentWorkflowDsl) message = "Graph preview only. " + HTTP_URL_HINTS[inspected.issue];
+    if (feedback.textContent !== message) feedback.textContent = message;
+    feedback.hidden = !message;
+    const description = message ? "assertion-url-feedback assertion-edit-hint" : "assertion-edit-hint";
+    if (endpoint.getAttribute?.("aria-describedby") !== description) endpoint.setAttribute?.("aria-describedby", description);
+    const invalid = message ? "true" : "false";
+    if (endpoint.getAttribute?.("aria-invalid") !== invalid) endpoint.setAttribute?.("aria-invalid", invalid);
+  }
+
   function retainedHttpRequest(source, visualConnector) {
     // URL edits are writable, but input mappings are retained from the DSL.
     const connector = source ? source.connector : visualConnector;
@@ -1556,7 +1826,7 @@
   function missingHttpDraftRequests(sourceNodes = httpSourceNodes()) {
     if (!graph || !Array.isArray(graph._nodes)) return [];
     const missing = [];
-    graph._nodes.forEach(function (node) {
+    graph._nodes.forEach(function (node, order) {
       const props = node && node.properties;
       const connector = props && props.connector;
       const source = props && sourceNodes.get(props.workflow_node_id);
@@ -1570,31 +1840,105 @@
       // source also remains the only evidence of what would actually execute.
       if (kind === "http_assert" || (source && (!graphNodeTypeMatches(source, node) || !graphConnectorMatches(source, node)
           || !graphHttpRequestVisible(source, node) || !graphHttpPolicyValid(source, node)))) {
-        const issue = httpUrlIssue(retained && retained.url, retained);
-        if (issue) missing.push({node, kind, issue});
+        const issue = httpUrlIssue(retained?.url, retained);
+        if (issue) missing.push({node, order, kind, issue});
         return;
       }
       const pending = pendingInspectorEdits.get(node);
       // Returning to the original empty field can still be pending after a
       // request was configured. Inspect its current value, not snapshot dirtiness.
-      const issue = (pending && httpUrlIssue(pending.nodeHttpUrl.trim(), retained))
+      const storedUrl = connector.request?.url;
+      const issue = (pending && httpUrlIssue(httpUrlFromField(pending.nodeHttpUrl, storedUrl), retained))
           || (node === selectedNode && httpInspectorSnapshot && httpInspectorSnapshot.node === node
-              && httpUrlIssue(els.nodeHttpUrl.value.trim(), retained))
-          || httpUrlIssue(connector.request && connector.request.url, retained);
-      if (issue) missing.push({node, kind, issue});
+              && httpUrlIssue(httpUrlFromField(els.nodeHttpUrl.value, storedUrl,
+                els.nodeHttpUrl.value === httpInspectorSnapshot.values.url), retained))
+          || httpUrlIssue(storedUrl, retained);
+      if (issue) missing.push({node, order, kind, issue});
     });
     return missing;
   }
 
+  function nextHttpReviewItem(items) {
+    const position = graph._nodes.indexOf(selectedNode);
+    return items.find(item => item.order > position) || items[0];
+  }
+
+  function httpReviewTarget(items, chosen) {
+    // A stale explicit choice must never silently navigate to a different node.
+    if (chosen) return items.find(item => item.node === chosen);
+    return items.length ? nextHttpReviewItem(items) : null;
+  }
+
+  function chosenHttpNode() {
+    const value = els.httpRequestChoice?.value;
+    return value ? httpRequestChoices.find(choice => choice.option.value === value)?.node : null;
+  }
+
+  function httpRequestOption(value, label) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    return option;
+  }
+
+  function updateHttpRequestChoices(missing) {
+    const select = els.httpRequestChoice;
+    if (!select || !els.httpRequestPicker) return;
+    els.httpRequestPicker.hidden = missing.length < 2;
+    const choices = missing.length < 2 ? [] : missing.map(({node, issue, kind}) => {
+      const id = node.properties.workflow_node_id;
+      const title = node.title || id || "Graph node " + node.id;
+      const name = id && title !== id ? title + " (" + id + ")" : title;
+      return { node, label: name + " — " + (issue === "incomplete" ? "missing URL" : "correct URL")
+        + (kind === "http_assert" ? " (read-only)" : "") };
+    });
+    // Keep the open native picker and its keyboard selection intact on
+    // unrelated keystrokes. Transfer a choice by graph object, never by ID.
+    if (choices.length === httpRequestChoices.length && choices.every((c, i) =>
+      c.node === httpRequestChoices[i].node && c.label === httpRequestChoices[i].label)) return;
+    const chosen = chosenHttpNode();
+    const previous = new Map(httpRequestChoices.map(choice => [choice.node, choice]));
+    for (const choice of choices) {
+      const old = previous.get(choice.node);
+      if (old) {
+        choice.option = old.option;
+        if (choice.label !== old.label) choice.option.textContent = choice.label;
+        previous.delete(choice.node);
+      } else {
+        choice.option = httpRequestOption(String(choice.node.id), choice.label);
+      }
+    }
+    if (previous.size === httpRequestChoices.length) {
+      select.replaceChildren(httpRequestOption("", "Next affected node"));
+    } else {
+      for (const old of previous.values()) select.removeChild(old.option);
+    }
+    // Drop obsolete options before ordering the survivors: fixing the first
+    // URL shouldn't detach every option after it. Graph IDs, unlike list
+    // positions, stay stable when an earlier option disappears.
+    choices.forEach(({option}, i) => {
+      const at = select.children[i + 1];
+      if (at && at !== option) select.insertBefore(option, at);
+      else if (!at) select.appendChild(option);
+    });
+    httpRequestChoices = choices;
+    const retained = chosen && choices.find(choice => choice.node === chosen);
+    const value = retained ? retained.option.value : "";
+    if (select.value !== value) select.value = value;
+  }
+
   function focusMissingHttpRequest() {
     if (replacingDraft) return;
+    const chosen = chosenHttpNode();
+    captureLateInspectorEdit();
     const missing = missingHttpDraftRequests();
-    if (!missing.length) {
+    const target = httpReviewTarget(missing, chosen);
+    if (!target) {
       refreshHttpDraftNotice();
       return;
     }
-    const index = missing.findIndex(item => item.node === selectedNode);
-    const {node, kind} = missing[(index + 1) % missing.length];
+    if (els.httpRequestChoice) els.httpRequestChoice.value = "";
+    const {node, kind} = target;
     selectInspectorNode(node);
     const sourceNode = currentWorkflowDsl && Array.isArray(currentWorkflowDsl.nodes)
       && currentWorkflowDsl.nodes.find(function (item) { return item.id === node.properties.workflow_node_id; });
@@ -1630,6 +1974,19 @@
     if (field && !field.disabled) field.focus();
   }
 
+  function discardPendingEdit() {
+    const pending = pendingInspectorEdits.get(selectedNode);
+    if (!pending || replacingDraft || !graph._nodes.includes(selectedNode)) return;
+    // The graph still holds the last applied form. Do not sync the inputs
+    // being discarded (including autofill that hasn't fired an input event).
+    pendingInspectorEdits.delete(selectedNode);
+    invalidateInspectorReviews();
+    renderInspector(selectedNode);
+    if (!pendingInspectorEdits.size) validateGraph();
+    const field = els[pending.field];
+    if (field && !field.disabled) field.focus();
+  }
+
   function renderPendingFieldError() {
     const hint = els.inspectorEditError;
     if (!hint) return;
@@ -1661,62 +2018,173 @@
     const reviewedGraph = graph;
     let snapshot;
     try { snapshot = compileDraftSnapshot(); } catch (_error) { return null; }
-    return function (id, code) {
+    return function (id, code, mappingIndex) {
       if (graph !== reviewedGraph || replacingDraft || pendingInspectorEdits.size || hasUnappliedInspectorFields()) return false;
       try { if (compileDraftSnapshot() !== snapshot) return false; } catch (_error) { return false; }
       const node = graph._nodes.find(n => n.properties?.workflow_node_id === id);
-      if (!node || matchedSourceIndex(node) < 0 || node.properties.node_type !== "tool_call") return false;
+      const sourceIndex = node ? matchedSourceIndex(node) : -1;
+      if (sourceIndex < 0 || node.properties.node_type !== "tool_call") return false;
       const kind = node.properties.connector?.id;
       if (kind !== "http" && kind !== "http_assert") return false;
-      let field;
+      const sourceRequest = currentWorkflowDsl.nodes[sourceIndex].connector?.request;
+      const config = kind === "http" ? els.nodeHttpConfig : els.nodeAssertionConfig;
+      let field, mappingKey;
       switch (code) {
         case "http_request_missing": case "http_url_missing": case "http_url_invalid": case "http_workflow_origin_blocked":
           field = kind === "http" ? els.nodeHttpUrl : els.nodeAssertionUrl; break;
         case "http_request_body_too_large":
           field = kind === "http" ? els.nodeHttpBody : els.nodeAssertionConfig; break;
         case "http_request_metadata_invalid":
-          field = kind === "http" ? els.nodeHttpConfig : els.nodeAssertionConfig; break;
+          field = config; break;
+        case "required_mapping_input_missing": case "http_query_value_invalid":
+          mappingKey = "from"; field = config; break;
+        case "http_body_parent_invalid":
+          if (mappingIndex !== null) mappingKey = "to";
+          field = mappingIndex === null && kind === "http" ? els.nodeHttpBody : config; break;
+        case "http_url_too_large": case "http_body_too_large": case "http_mapping_invalid":
+          field = config; break;
         default: return false;
       }
+      if (mappingIndex !== undefined && kind === "http" &&
+          !sameJsonField(sourceRequest?.input_mapping, node.properties.connector.request?.input_mapping)) {
+        const repair = requestRepairs().find(item => item.node === node && item.kind === "mappings");
+        if (!repair) return "source-only";
+        selectInspectorNode(node);
+        els.restoreRequestFields.focus();
+        return "review-mappings";
+      }
+      if (mappingKey && typeof sourceRequest?.input_mapping?.[mappingIndex]?.[mappingKey] !== "string") return false;
       selectInspectorNode(node);
       const details = field.closest("details");
       if (details) details.open = true;
       field.focus();
+      if (mappingKey) selectMappingLiteral(field, mappingIndex, mappingKey);
       return true;
     };
   }
 
-  function hasUnappliedInspectorFields() {
-    return appliedInspectorFields && INSPECTOR_EDIT_FIELDS.some((key, i) => els[key].value !== appliedInspectorFields[i]);
+  function selectMappingLiteral(field, index, key) {
+    // The inspector renders canonical pretty JSON. Replacing just this
+    // string in a detached copy locates it even when other entries repeat it.
+    const text = field.value, copy = JSON.parse(text);
+    const entry = copy.request.input_mapping[index], literal = JSON.stringify(entry[key]);
+    entry[key] = null;
+    const changed = JSON.stringify(copy, null, 2);
+    let start = 0;
+    while (start < text.length && text[start] === changed[start]) start++;
+    if (text.slice(start, start + literal.length) === literal &&
+        changed === text.slice(0, start) + "null" + text.slice(start + literal.length)) {
+      field.setSelectionRange(start, start + literal.length);
+    }
   }
 
-  function requestOmissions(sources = httpSourceNodes()) {
+  function hasUnappliedInspectorFields(baseline = appliedInspectorFields) {
+    return baseline && INSPECTOR_EDIT_FIELDS.some(key => els[key].value !== baseline[key]);
+  }
+
+  function invalidateInspectorReviews() {
+    if (inputReview) inputReview.invalidate();
+    invalidateWorkflowValidation();
+    if (invalidateDraftLoadsForEdit()) setStatus("Draft changed", "idle");
+  }
+
+  function captureLateInspectorEdit() {
+    if (replacingDraft || !selectedNode || !graph._nodes.includes(selectedNode)) return false;
+    // Autofill may change the visible controls before an input event arrives.
+    // Compare with the pending form too: a late undo can make it valid again.
+    if (!hasUnappliedInspectorFields(pendingInspectorEdits.get(selectedNode) || appliedInspectorFields)) return false;
+    updateSelectedNode();
+    invalidateInspectorReviews();
+    return true;
+  }
+
+  function connectorRepair(source, node) {
+    const binding = source.connector, shown = node.properties.connector;
+    const original = binding.request, visual = shown.request;
+    const http = binding.id === "http", assertion = binding.id === "http_assert";
+    // Omitted fields and mapping conflicts have narrower, explicit repairs.
+    // Do not turn a malformed mutable HTTP request into a usable one here.
+    if (http && ((original !== undefined && !plainObject(original)) || (visual !== undefined && !plainObject(visual)))) return null;
+    if (http && original && source.type === "tool_call") {
+      const fields = Object.keys(original).filter(key => !hasRequestField(visual, key));
+      if (!visual || fields.length) return {original, fields, kind:"missing"};
+    }
+    const mappingRepair = () => (http || assertion) && source.type === "tool_call" && plainObject(visual)
+      && !sameJsonField(original?.input_mapping, visual.input_mapping) ? {original, kind:"mappings"} : null;
+
+    let expected = binding;
+    if (http) {
+      if (!graphHttpRequestVisible(source, node) || httpMetadataIssue(source, node) || !graphHttpPolicyValid(source, node)) return mappingRepair();
+      // Write back into detached top-level objects. Nested values are only
+      // compared here; copying an accepted body or header list can wait until
+      // the author explicitly applies the repair.
+      expected = Object.assign(Object.create(null), binding);
+      if (original) expected.request = Object.assign(Object.create(null), original);
+      try { applyConnectorProperties({id:source.id, connector:expected}, shown, value => value); }
+      catch (_error) { return mappingRepair(); } // Never replace a connector whose mutable edit failed validation.
+    }
+    const differences = new Set();
+    for (const key of new Set([...Object.keys(expected), ...Object.keys(shown)])) {
+      if (Object.prototype.hasOwnProperty.call(expected, key) && Object.prototype.hasOwnProperty.call(shown, key)
+          && sameJsonField(expected[key], shown[key])) continue;
+      differences.add(key === "assertions" ? "assertion criteria" : key === "credentials" ? "credential bindings"
+        : key === "request" ? "request configuration" : "other connector fields");
+    }
+    if (!differences.size) return null;
+    // A matching request already compared its mappings. Only drill down on
+    // a differing request, where the narrower repair may be sufficient.
+    return (differences.has("request configuration") && mappingRepair())
+      || {kind:"connector", expected, fields:[...differences]};
+  }
+
+  function requestRepairs(sources = httpSourceNodes(), formEdit = false) {
     if (replacingDraft || !graph || !sources.size) return [];
     const repairs = [];
-    for (const node of graph._nodes) {
+    for (const [order, node] of graph._nodes.entries()) {
       const id = node.properties && node.properties.workflow_node_id;
       if (typeof id !== "string" || !id) continue;
       const source = sources.get(id);
-      if (!source || source.type !== "tool_call" || !plainObject(source.connector) || source.connector.id !== "http"
+      if (!source || !plainObject(source.connector) || typeof source.connector.id !== "string" || !source.connector.id
           || !graphNodeTypeMatches(source, node) || !graphConnectorMatches(source, node)) continue;
-      const original = source.connector.request, visual = node.properties.connector.request;
-      // A present null, array or scalar is a conflict, not permission to replace it.
-      if (!plainObject(original) || (visual !== undefined && !plainObject(visual))) continue;
-      const fields = Object.keys(original).filter(key => !hasRequestField(visual, key));
-      if (!visual || fields.length) repairs.push({node, original, fields});
+      // Form edits replace the selected connector. Other nodes need not
+      // rescan their declarations on each keystroke. Always reread on
+      // import, selection, save, and explicit review/repair.
+      let entry = formEdit && connectorComparisons.get(node);
+      if (!entry || entry.source !== source || entry.shown !== node.properties.connector) {
+        entry = {source, shown:node.properties.connector, repair:connectorRepair(source, node)};
+        connectorComparisons.set(node, entry);
+      }
+      if (entry.repair) repairs.push({...entry.repair, node, order});
     }
     // Do not guess a binding in an incomplete or ambiguous node set.
     return repairs.length && graphNodeSetMatches(currentWorkflowDsl) ? repairs : [];
   }
 
-  function refreshRequestOmissions(sources) {
+  function refreshRequestRepairs(repairs) {
     const review = els.reviewRequestOmissions, restore = els.restoreRequestFields, hint = els.requestOmissionsHint;
     if (!review || !restore || !hint) return;
-    const repairs = requestOmissions(sources), selected = repairs.find(item => item.node === selectedNode);
+    const selected = repairs.find(item => item.node === selectedNode);
     review.hidden = !repairs.some(item => item.node !== selectedNode);
+    if (!review.hidden) review.textContent = {missing:"Review incomplete HTTP request", mappings:"Review HTTP mapping difference",
+      connector:"Review connector difference"}[nextHttpReviewItem(repairs).kind];
     hint.hidden = restore.hidden = !selected;
     restore.disabled = !selected || pendingInspectorEdits.has(selectedNode);
     if (!selected) return;
+    if (selected.kind === "connector") {
+      restore.textContent = "Match graph connector to DSL";
+      hint.textContent = "Different in this graph: " + selected.fields.join(", ") + ". "
+        + (selected.expected.id === "http_assert" ? "The assertion inspector shows the source DSL. " : "")
+        + (restore.disabled ? "Correct this node’s unfinished edits first."
+          : "Replace only this graph connector with the configuration Save DSL exports. Save Graph first to keep the graph-only values.");
+      return;
+    }
+    if (selected.kind === "mappings") {
+      restore.textContent = hasRequestField(selected.original, "input_mapping") ? "Use DSL mappings in graph" : "Remove graph-only mappings";
+      hint.textContent = "The graph and source DSL have different HTTP input mappings. Checks and Save DSL use the source. "
+        + (restore.disabled ? "Correct this node’s unfinished edits first." : "Only the graph’s input_mapping field will change.");
+      return;
+    }
+    restore.textContent = "Restore missing fields from DSL";
     const known = ["method", "url", "headers", "body", "timeout_ms", "input_mapping", "response_mode", "allowed_origins"];
     const names = selected.fields.filter(key => known.includes(key));
     const other = selected.fields.length - names.length;
@@ -1725,30 +2193,41 @@
       + (restore.disabled ? "Correct this node’s unfinished edits before restoring." : "Existing draft values will be kept.");
   }
 
-  function reviewRequestOmissions() {
-    const repairs = requestOmissions();
+  function reviewRequestRepair() {
+    if (replacingDraft) return;
+    captureLateInspectorEdit();
+    const repairs = requestRepairs();
     if (!repairs.length) return;
-    const index = repairs.findIndex(item => item.node === selectedNode);
-    selectInspectorNode(repairs[(index + 1) % repairs.length].node);
-    const target = els.restoreRequestFields.disabled ? els.nodeHttpUrl : els.restoreRequestFields;
+    selectInspectorNode(nextHttpReviewItem(repairs).node);
+    const target = els.restoreRequestFields.disabled ? els[pendingInspectorEdits.get(selectedNode).field] : els.restoreRequestFields;
     if (typeof target.focus === "function") target.focus();
   }
 
-  function restoreMissingRequestFields() {
-    let repair = requestOmissions().find(item => item.node === selectedNode);
-    if (!repair || pendingInspectorEdits.has(selectedNode) || !httpInspectorSnapshot
-        || httpInspectorSnapshot.node !== selectedNode) return;
+  function restoreRequestFields() {
+    let repair = requestRepairs().find(item => item.node === selectedNode);
+    if (!repair || pendingInspectorEdits.has(selectedNode) || !appliedInspectorFields) return;
+    const kind = repair.kind;
     // Autofill can leave new text in a control before its input event. Admit
     // those edits first; don't replace them with the restored source values.
     if (hasUnappliedInspectorFields()) {
       updateSelectedNode();
       if (pendingInspectorEdits.has(selectedNode)) return;
-      repair = requestOmissions().find(item => item.node === selectedNode);
+      repair = requestRepairs().find(item => item.node === selectedNode);
     }
-    if (repair) {
+    // A late edit may already have completed the requested repair. Do not
+    // apply a different operation just because it now occupies the same button.
+    if (repair && repair.kind === kind && kind === "connector") {
+      repair.node.properties.connector = deepClone(repair.expected);
+    } else if (repair && repair.kind === kind) {
       const connector = repair.node.properties.connector;
       const request = Object.assign(Object.create(null), connector.request);
-      for (const key of repair.fields) request[key] = deepClone(repair.original[key]);
+      if (kind === "missing") {
+        for (const key of repair.fields) request[key] = deepClone(repair.original[key]);
+      } else if (hasRequestField(repair.original, "input_mapping")) {
+        request.input_mapping = deepClone(repair.original.input_mapping);
+      } else {
+        delete request.input_mapping;
+      }
       connector.request = request;
     }
     if (inputReview) inputReview.invalidate();
@@ -1756,16 +2235,39 @@
     invalidateDraftLoadsForEdit();
     renderInspector(selectedNode);
     validateGraph();
-    if (typeof els.nodeHttpUrl.focus === "function") els.nodeHttpUrl.focus();
+    const focus = !els.restoreRequestFields.hidden ? els.restoreRequestFields
+      : selectedNode.properties.connector.id === "http_assert" ? els.nodeAssertionUrl
+      : selectedNode.properties.connector.id === "http" ? els.nodeHttpUrl : els.nodeConnectorId;
+    if (typeof focus.focus === "function") focus.focus();
+  }
+
+  function editedHttpUrl(value) {
+    // Keep literal line breaks for validation, including at either end of
+    // a paste. Never silently join two lines or trim one off a destination.
+    return HTTP_URL_LINE_BREAK.test(value) ? value : value.trim();
+  }
+
+  function httpUrlFromField(text, storedUrl, unchanged = false) {
+    // A text control displays an imported JSON value as blank. Don't
+    // interpret that blank as a deletion or coerce the value to a string.
+    if (text === "" && typeof storedUrl !== "string") return storedUrl;
+    return unchanged ? text : editedHttpUrl(text);
   }
 
   function httpUrlIssue(value, request) {
-    if (typeof value !== "string" || /[\r\n\u0000]/.test(value)) return "incomplete";
+    if (typeof value !== "string") return value == null ? "incomplete" : "non_text";
+    if (value.includes("\u0000")) return "incomplete";
+    if (HTTP_URL_LINE_BREAK.test(value)) return "line_break";
+    // A UTF-16 code unit occupies at most three UTF-8 bytes (four per surrogate pair).
+    // Only near-limit strings need an encoding pass during live edits.
+    if (value.length > MAX_HTTP_URL_BYTES || (value.length * 3 > MAX_HTTP_URL_BYTES
+        && new TextEncoder().encode(value).byteLength > MAX_HTTP_URL_BYTES)) return "url_too_long";
     // Inspect literal components: a browser URL parser would silently encode
     // the very path/query the Python HTTP client will refuse.
     const target = value.split("#", 1)[0];
-    const match = /^https?:\/\/([^/?#]+)/.exec(target);
+    const match = /^https?:\/\/([^/?#]+)/i.exec(target);
     if (!match || /\s/.test(match[1])) return "incomplete";
+    if (!target.startsWith("http://") && !target.startsWith("https://")) return "scheme_case";
     const authority = match[1];
     const host = authority.slice(authority.lastIndexOf("@") + 1);
     if (!host || host[0] === ":") return "incomplete";
@@ -1797,6 +2299,13 @@
     return null;
   }
 
+  function requestUrlCorrection(request) {
+    const issue = httpUrlIssue(request.url, request);
+    // Not every invalid target has a known cause; unusual port spellings
+    // in particular depend on the installed Python version.
+    return issue && issue !== "incomplete" && issue !== "port_syntax" ? HTTP_URL_HINTS[issue] : null;
+  }
+
   function matchedSourceIndex(node) {
     const id = node.properties && node.properties.workflow_node_id;
     const nodes = currentWorkflowDsl && currentWorkflowDsl.nodes;
@@ -1818,16 +2327,13 @@
     return "Source field: /nodes/" + index + "/connector/" + field + line + ".";
   }
 
-  function nodeExecutionMessage(node) {
-    if (!node || replacingDraft || !graph || !Array.isArray(graph._nodes) || !graph._nodes.includes(node)) return "";
+  function nodeExecutionMessage(node, source) {
+    if (!node) return "";
     if (!currentWorkflowDsl || !Array.isArray(currentWorkflowDsl.nodes)) {
       return "Execution behavior requires the source Workflow DSL. Load the DSL to review this node.";
     }
-    const unavailable = "Execution behavior cannot be determined: this node does not match the source Workflow DSL. Load matching DSL to review it.";
-    const index = matchedSourceIndex(node);
-    if (index < 0) return unavailable;
+    if (!source) return "Execution behavior cannot be determined: this node does not match the source Workflow DSL. Load matching DSL to review it.";
     const props = node.properties || {};
-    const source = currentWorkflowDsl.nodes[index];
     const type = source.type || "step";
     const connector = plainObject(props.connector) ? props.connector : null;
     let message;
@@ -1845,7 +2351,7 @@
           message = "Attempts an HTTP request during execution, not the shell/code instruction text. No request is made here.";
         } else if (connector.id === "http_assert") {
           const request = source.connector.request;
-          const issue = httpUrlIssue(request && request.url, request);
+          const issue = httpUrlIssue(request?.url, request);
           message = !issue ? "Checks the declared JSON assertions against an HTTP response during execution. No request is made here."
             : (issue === "incomplete" ? "The HTTP assertion needs an HTTP(S) URL before it can check a response." : HTTP_URL_HINTS[issue])
               + " Update the Skill or source DSL and reload.";
@@ -1864,10 +2370,50 @@
   }
 
   function renderNodeExecutionNote(node) {
-    if (!els.nodeExecutionNote) return;
-    const message = nodeExecutionMessage(node);
-    if (els.nodeExecutionNote.textContent !== message) els.nodeExecutionNote.textContent = message;
-    els.nodeExecutionNote.hidden = !message;
+    if (!node || replacingDraft || !graph || !Array.isArray(graph._nodes) || !graph._nodes.includes(node)) node = null;
+    const index = node ? matchedSourceIndex(node) : -1;
+    const source = index < 0 ? null : currentWorkflowDsl.nodes[index];
+    setInspectorNote(els.nodeExecutionNote, nodeExecutionMessage(node, source));
+    setInspectorNote(els.retryPreview, httpRetryMessage(node, source));
+  }
+
+  function setInspectorNote(element, message) {
+    if (!element) return;
+    if (element.textContent !== message) element.textContent = message;
+    element.hidden = !message;
+  }
+
+  function httpRetryMessage(node, source) {
+    const props = node?.properties, id = props?.connector?.id;
+    if (props?.node_type !== "tool_call" || (id !== "http" && id !== "http_assert")) return "";
+    if (!source) return "Load the matching Workflow DSL to preview this request’s retries.";
+    if (pendingInspectorEdits.has(node)) return "Finish or discard this node’s unfinished edits to preview retries.";
+    if (!graphHttpRequestVisible(source, node) || !graphHttpPolicyValid(source, node) || httpMetadataIssue(source, node)) {
+      return "Resolve the graph’s HTTP request differences before previewing retries.";
+    }
+
+    // Project just these fields through the same allowlist as Save DSL. Do
+    // not promote dormant legacy values, mutate the source, or clone a request.
+    const projected = {id:source.id, type:source.type, retry:plainObject(source.retry)
+      ? {max_attempts:source.retry.max_attempts, backoff_ms:source.retry.backoff_ms} : source.retry};
+    const invalid = "Check this node’s retry settings and the workflow defaults before relying on a retry limit.";
+    try { applyRetryProperties(projected, props.retry, props.declare_retry === true); }
+    catch (_error) { return invalid; }
+    const policies = currentWorkflowDsl.policies, defaults = policies?.default_retry;
+    if ((policies != null && !plainObject(policies)) || (defaults != null && !plainObject(defaults))
+        || (projected.retry != null && !plainObject(projected.retry))) return invalid;
+    const setting = key => {
+      const local = projected.retry?.[key], fallback = defaults?.[key];
+      return {value:local ?? fallback ?? 0, origin:local != null ? "node override" : fallback != null ? "workflow default" : "runtime default"};
+    };
+    const count = setting("max_attempts"), delay = setting("backoff_ms");
+    if (!Number.isInteger(count.value) || count.value < 0 || !Number.isInteger(delay.value)
+        || delay.value < 0 || delay.value > 60000) return invalid;
+    if (count.value === 0) return "At most 1 attempt per visit; no retries (" + count.origin + ")."
+      + (delay.origin === "runtime default" ? "" : " Delay: " + delay.value + " ms (" + delay.origin + "; unused).");
+    return "Limit per visit: 1 initial attempt + up to " + count.value + (count.value === 1 ? " retry" : " retries")
+      + " (" + count.origin + "). Delay before each retry: " + delay.value + " ms (" + delay.origin + "). "
+      + (id === "http_assert" ? "A failed assertion can repeat the GET and its checks." : "A retry may send the HTTP request again.");
   }
 
   function renderHttpAssertionReview(node, connector) {
@@ -1884,7 +2430,8 @@
     const request = connector.request && typeof connector.request === "object" ? connector.request : {};
     els.nodeAssertionMethod.textContent = request.method === undefined ? "GET"
       : typeof request.method === "string" && request.method ? request.method : "Invalid method";
-    els.nodeAssertionUrl.value = typeof request.url === "string" ? request.url : "Not declared";
+    els.nodeAssertionUrl.value = request.url == null || request.url === "" ? "Not declared"
+      : typeof request.url === "string" ? request.url : "URL is not text";
     els.nodeAssertionConfig.value = JSON.stringify(connector, null, 2);
     const assertions = Array.isArray(connector.assertions) ? connector.assertions : [];
     if (!assertions.length) {
@@ -1940,11 +2487,42 @@
     return retry && retry[key] !== undefined ? retry[key] : source && source[key];
   }
 
+  function integerFieldText(value) {
+    if (value == null) return "";
+    if (typeof value === "number" || (typeof value === "string" && value && !/[\r\n]/.test(value))) return String(value);
+    // A native textbox would display [1] as "1", [] as blank, or "1\n2"
+    // as "12". Keep invalid graph values distinct from both numbers and clears.
+    return "Invalid numeric value";
+  }
+
+  // The same first declarations as CLI write-back. An unrecognized kind can
+  // still edit text it already owns, but is never assigned a new action field.
+  function canonicalActionTextKey(kind) {
+    if (kind === "human_approval") return "prompt";
+    return ["tool_call", "verification", "agent_instruction"].includes(kind) ? "instruction" : null;
+  }
+
+  function actionTextKey(action) {
+    if (!action) return null;
+    const canonical = canonicalActionTextKey(action.kind);
+    if (canonical) return canonical;
+    const owns = key => Object.prototype.hasOwnProperty.call(action, key);
+    // Pick by declaration, not by content: clearing one control must not
+    // swap the two keys when a pending form is restored on re-selection.
+    if (owns("prompt")) return "prompt";
+    return owns("instruction") ? "instruction" : null;
+  }
+
+  function inspectorValues() {
+    return Object.fromEntries(INSPECTOR_EDIT_FIELDS.map(key => [key, els[key].value]));
+  }
+
   function renderInspector(node) {
+    if (node !== selectedNode) captureLateInspectorEdit();
     selectedNode = node;
     const hasNode = Boolean(node);
     const props = hasNode ? node.properties || {} : {};
-    const action = props.action && typeof props.action === "object" ? props.action : null;
+    const action = plainObject(props.action) ? props.action : null;
     const sourceNode = hasNode && inspectorSourceNode(props);
     const retryState = retryInspectorState(props, sourceNode);
     const connector = props.connector && typeof props.connector === "object" ? props.connector : null;
@@ -1954,22 +2532,35 @@
     els.nodeType.value = hasNode ? props.node_type || "" : "";
     els.nodeStatus.value = hasNode ? props.run_status || "" : "";
     els.nodeOverlay.value = hasNode ? JSON.stringify(props.run_overlay || {}, null, 2) : "";
-    els.nodeTitle.value = hasNode ? node.title || "" : "";
-    els.nodeDescription.value = hasNode ? props.description || "" : "";
-    els.nodeTimeout.value = hasNode && props.timeout_ms !== undefined ? props.timeout_ms : "";
-    els.nodeAction.value = action ? action.prompt || action.instruction || "" : "";
+    const actionKey = actionTextKey(action);
+    const alternate = actionKey === "prompt" ? "instruction" : "prompt";
+    const otherKey = actionKey && Object.prototype.hasOwnProperty.call(action, alternate) ? alternate : null;
+    const actionLabel = key => key === "instruction" ? "Action instruction"
+      : key === "prompt" ? (action.kind === "human_approval" ? "Approval prompt" : "Action prompt") : "Action";
+    els.nodeActionLabel.textContent = actionLabel(actionKey);
+    els.nodeActionOtherLabel.textContent = actionLabel(otherKey);
+    els.nodeActionOtherField.hidden = !otherKey;
+    els.nodeActionOther.disabled = !otherKey;
+    const text = {nodeTitle: node?.title, nodeDescription: props.description,
+      nodeAction: actionKey ? action[actionKey] : undefined, nodeActionOther: otherKey ? action[otherKey] : undefined};
+    // Native controls normalize newlines. Keep the literal and the displayed
+    // value separate so editing a different field cannot rewrite authored text.
+    inspectorTextSnapshot = {actionKey, otherKey, text, displayed: {}};
+    for (const [key, literal] of Object.entries(text)) {
+      els[key].value = literal ?? "";
+      inspectorTextSnapshot.displayed[key] = els[key].value;
+    }
+    els.nodeTimeout.value = integerFieldText(props.timeout_ms);
     const count = retryInspectorValue(retryState.visual, retryState.source, "max_attempts");
     const delay = retryInspectorValue(retryState.visual, retryState.source, "backoff_ms");
-    els.nodeRetryMax.value = count == null ? "" : count;
-    els.nodeRetryBackoff.value = delay == null ? "" : delay;
+    els.nodeRetryMax.value = integerFieldText(count);
+    els.nodeRetryBackoff.value = integerFieldText(delay);
     els.nodeConnectorId.value = connector ? connector.id || "" : "";
     els.nodeConnectorKind.value = connector ? connector.kind || "" : "";
     els.nodeHttpMethod.value = typeof request.method === "string" ? request.method : "";
     els.nodeHttpMethod.placeholder = request.method !== undefined && typeof request.method !== "string"
       ? "Non-text value; see configuration" : "GET (default)";
     els.nodeHttpUrl.value = typeof request.url === "string" ? request.url : "";
-    els.nodeHttpUrl.placeholder = request.url !== undefined && typeof request.url !== "string"
-      ? "Non-text value; enter a URL" : "";
     els.nodeHttpHeaders.value = request.headers === undefined ? "" : stringifyJsonInput(request.headers);
     els.nodeHttpBody.value = request.body === undefined ? "" : stringifyJsonInput(request.body);
     els.nodeHttpTimeout.value = request.timeout_ms !== undefined ? request.timeout_ms : "";
@@ -1985,7 +2576,7 @@
     els.nodeTitle.disabled = !hasNode;
     els.nodeDescription.disabled = !hasNode;
     els.nodeTimeout.disabled = !hasNode;
-    els.nodeAction.disabled = !hasNode || !action;
+    els.nodeAction.disabled = !actionKey;
     els.nodeRetryMax.disabled = !retryState.editable;
     els.nodeRetryBackoff.disabled = !retryState.editable;
     if (els.retryHint) els.retryHint.hidden = !retryState.editable;
@@ -2000,7 +2591,7 @@
       request: connector.request === undefined ? undefined : deepClone(connector.request),
       values: httpInspectorValues(),
     } : null;
-    appliedInspectorFields = hasNode ? INSPECTOR_EDIT_FIELDS.map(key => els[key].value) : null;
+    appliedInspectorFields = hasNode ? inspectorValues() : null;
     const pending = pendingInspectorEdits.get(node);
     if (pending) {
       INSPECTOR_EDIT_FIELDS.forEach(function (key) { els[key].value = pending[key]; });
@@ -2027,32 +2618,28 @@
       rememberInvalidInspectorEdits(syncResult);
       renderValidation([syncResult.error]);
       setStatus("Invalid input", "invalid");
-      refreshHttpDraftNotice();
       return;
     }
     pendingInspectorEdits.delete(selectedNode);
-    appliedInspectorFields = INSPECTOR_EDIT_FIELDS.map(key => els[key].value);
-    selectedNode.title = els.nodeTitle.value;
-    selectedNode.properties.description = els.nodeDescription.value;
     selectedNode.setDirtyCanvas(true, true);
     els.nodeHeading.textContent = selectedNode.title;
     validateGraph();
-    refreshHttpDraftNotice();
+    refreshHttpDraftNotice(true);
   }
 
   function rememberInvalidInspectorEdits({field, error}) {
     if (!selectedNode) return;
-    const pending = {};
-    INSPECTOR_EDIT_FIELDS.forEach(function (key) { pending[key] = els[key].value; });
+    const pending = inspectorValues();
     pending.httpUrlChanged = Boolean(httpInspectorSnapshot && httpInspectorSnapshot.node === selectedNode
       && els.nodeHttpUrl.value !== httpInspectorSnapshot.values.url);
     pending.error = error;
     pending.field = field;
     pendingInspectorEdits.set(selectedNode, pending);
+    renderNodeExecutionNote(selectedNode);
     if (inputReview) inputReview.invalidate();
     invalidateWorkflowValidation();
     invalidateDraftLoadsForEdit();
-    refreshHttpDraftNotice();
+    refreshHttpDraftNotice(true);
   }
 
   function syncInspectorToSelectedNode() {
@@ -2071,9 +2658,23 @@
     });
     const result = syncInspectorProperties(props);
     if (!result.ok) return result;
+    // Commit text only after the whole form passed validation, including on
+    // export before an input event. An untouched control is not a graph edit.
+    const writeText = (field, target, key) => {
+      const shown = els[field].value;
+      if (shown === appliedInspectorFields[field]) return;
+      if (shown !== inspectorTextSnapshot.displayed[field]) target[key] = shown;
+      else if (inspectorTextSnapshot.text[field] === undefined) delete target[key];
+      else target[key] = inspectorTextSnapshot.text[field];
+    };
+    writeText("nodeTitle", selectedNode, "title");
+    writeText("nodeDescription", original, "description");
+    if (props.action && inspectorTextSnapshot.actionKey) writeText("nodeAction", props.action, inspectorTextSnapshot.actionKey);
+    if (props.action && inspectorTextSnapshot.otherKey) writeText("nodeActionOther", props.action, inspectorTextSnapshot.otherKey);
     ["action", "retry", "declare_retry", "connector", "timeout_ms"].forEach(function (key) {
       if (Object.prototype.hasOwnProperty.call(props, key)) original[key] = props[key];
     });
+    appliedInspectorFields = inspectorValues();
     if (els.nodeHttpConfig && original.connector && original.connector.id === "http") {
       els.nodeHttpConfig.value = JSON.stringify(original.connector, null, 2);
       if (typeof els.nodeHttpConfig.setSelectionRange === "function") els.nodeHttpConfig.setSelectionRange(0, 0);
@@ -2083,15 +2684,9 @@
   }
 
   function syncInspectorProperties(props) {
-    if (props.action && typeof props.action === "object") {
-      if (Object.prototype.hasOwnProperty.call(props.action, "prompt")) {
-        props.action.prompt = els.nodeAction.value;
-      } else if (Object.prototype.hasOwnProperty.call(props.action, "instruction")) {
-        props.action.instruction = els.nodeAction.value;
-      }
-    }
     if (els.nodeTimeout.value !== "") {
-      const nodeTimeout = exactIntegerInput(els.nodeTimeout.value);
+      const text = String(els.nodeTimeout.value);
+      const nodeTimeout = graphInteger(text === integerFieldText(props.timeout_ms) ? props.timeout_ms : text);
       if (nodeTimeout === null || nodeTimeout > 86400000) {
         return { ok: false, field: "nodeTimeout", error: "Node timeout must be an integer between 0 and 86400000 ms." };
       }
@@ -2122,13 +2717,14 @@
     const request = snapshot.request && typeof snapshot.request === "object" && !Array.isArray(snapshot.request)
       ? deepClone(snapshot.request) : {};
     for (const key of changed) {
-      const value = values[key].trim();
+      const value = key === "url" ? editedHttpUrl(values[key]) : values[key].trim();
       if (key === "method") {
         if (!value || value.length > 32 || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(value)) {
           return { ok: false, field: "nodeHttpMethod", error: "Method must be an HTTP token (1-32 characters). Use GET for the default method." };
         }
         request.method = value;
       } else if (key === "url") {
+        if (HTTP_URL_LINE_BREAK.test(value)) return { ok: false, field: "nodeHttpUrl", error: HTTP_URL_HINTS.line_break };
         request.url = value;
       } else if (key === "timeout_ms") {
         const timeout = exactIntegerInput(values[key]);
@@ -2152,7 +2748,10 @@
       }
     }
     if (typeof request.url !== "string" || !/^https?:\/\/[^/?#\s]+/.test(request.url)) {
-      return { ok: false, field: "nodeHttpUrl", error: "Set an HTTP(S) URL to configure this request." };
+      const issue = httpUrlIssue(request.url, request);
+      const error = issue === "scheme_case" || issue === "non_text"
+        ? HTTP_URL_HINTS[issue] : "Set an HTTP(S) URL to configure this request.";
+      return { ok: false, field: "nodeHttpUrl", error };
     }
     connector.request = request;
     return { ok: true };
@@ -2165,7 +2764,7 @@
     for (const [key, input] of [["max_attempts", els.nodeRetryMax], ["backoff_ms", els.nodeRetryBackoff]]) {
       const previous = retryInspectorValue(retry, state.source, key);
       const text = String(input.value);
-      const unchanged = text === (previous == null ? "" : String(previous));
+      const unchanged = text === integerFieldText(previous);
       if (unchanged && previous == null) continue;
       if (text === "" && !unchanged) {
         retry[key] = null;
@@ -2249,38 +2848,14 @@
   }
 
   function parseDraftJson(text) {
-    const parsed = JSON.parse(text);
-    // JSON.parse owns syntax validation. Scan complete string/number tokens and
-    // container punctuation once, without traversing or rewriting parsed data.
-    const tokens = /"(?:\\.|[^"\\])*"|(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)|([{}\[\],:])/g;
-    const scopes = [];
-    let match, precisionLost = false;
-    while ((match = tokens.exec(text)) !== null) {
-      const punctuation = match[2];
-      if (punctuation === "{" || punctuation === "[") {
-        scopes.push({keys: punctuation === "{" ? new Set() : null, expectingKey: punctuation === "{"});
-      } else if (punctuation === "}" || punctuation === "]") {
-        scopes.pop();
-      } else {
-        const scope = scopes[scopes.length - 1];
-        if (scope && scope.keys) {
-          if (punctuation === ",") scope.expectingKey = true;
-          else if (match[0][0] === '"' && scope.expectingKey) {
-            const key = JSON.parse(match[0]);
-            if (scope.keys.has(key)) throw new DraftDuplicateKeyError();
-            scope.keys.add(key);
-            scope.expectingKey = false;
-          }
-        }
-      }
-      if (match[1] === undefined) continue;
-      const token = match[1];
+    let precisionLost = false;
+    const parsed = parseUniqueJson(text, function (token) {
       const value = Number(token);
       const signature = jsonNumberSignature(token);
       if (!Number.isFinite(value) || signature === null || signature !== jsonNumberSignature(JSON.stringify(value))) {
         precisionLost = true;
       }
-    }
+    });
     if (precisionLost) throw new DraftPrecisionError();
     return parsed;
   }
@@ -2308,6 +2883,10 @@
   }
 
   function saveGraph() {
+    if (captureLateInspectorEdit() && pendingInspectorEdits.has(selectedNode)) {
+      setStatus("Invalid DSL", "invalid");
+      return;
+    }
     let sourceWorkflow = null;
     try {
       if (currentWorkflowDsl) {
@@ -2345,6 +2924,7 @@
     });
     downloadJson(graphJson, (currentWorkflow.name || "workflow") + ".litegraph.json");
     markGraphDraftReference(false);
+    const wiringIssue = graphWiringIssue(sourceWorkflow, currentLinks());
     if (sourceWorkflow && !graphNodeSetMatches(sourceWorkflow)) {
       renderValidation(["Graph saved for recovery. Restore the original nodes before write-back or saving DSL."]);
       setStatus("Graph saved (node mismatch)", "idle");
@@ -2363,12 +2943,60 @@
     } else if (sourceWorkflow && graphHttpPolicyMismatches(sourceWorkflow).length) {
       renderValidation(["Graph saved for recovery. Correct response_mode or allowed_origins in the graph JSON and reload before saving DSL."]);
       setStatus("Graph saved (HTTP policy invalid)", "idle");
-    } else if (sourceWorkflow && !sameSet(workflowEdgeSet(sourceWorkflow, true), graphEdgeSet())) {
+    } else if (wiringIssue === PORT_MISMATCH) {
+      renderValidation(["Graph saved for recovery. Reconnect the link to its ports before saving DSL."]);
+      setStatus("Graph saved (wiring mismatch)", "idle");
+    } else if (wiringIssue === BRANCH_MISMATCH) {
       renderValidation(["Graph saved for recovery. Restore the original links before write-back or saving DSL."]);
       setStatus("Graph saved (topology mismatch)", "idle");
     } else {
-      setStatus("Graph saved", "valid");
+      const repairs = sourceWorkflow ? requestRepairs() : [];
+      refreshRequestRepairs(repairs);
+      if (repairs.some(item => item.kind === "mappings")) {
+        renderValidation(["Graph saved with different HTTP input mappings than the embedded DSL. Review the affected node before sharing both downloads."]);
+        setStatus("Graph saved (mapping difference)", "idle");
+      } else if (sourceWorkflow && exportedConnectorsDiffer(graphJson, sourceWorkflow)) {
+        renderValidation(["Graph saved for recovery. Its connector configuration differs from the embedded DSL. "
+          + (repairs.some(item => item.kind === "connector") ? "Review the difference before sharing both downloads."
+            : "No connector repair is available here. Reopen the intended source DSL and save a matching graph.")]);
+        setStatus("Graph saved (connector difference)", "idle");
+      } else {
+        const copy = sourceWorkflow && graphWithoutUnusedRetries(graphJson, sourceWorkflow);
+        if (copy) {
+          renderValidation(["Recovery graph saved. Some retry fields in it are not used: those nodes inherit the workflow defaults. "
+            + "Download a separate copy without the unused fields. Your draft and DSL stay unchanged."]);
+          retryReviewCopy = copy;
+          els.downloadRetryCopy.hidden = false;
+          setStatus("Graph saved (unused retry fields)", "idle");
+        } else {
+          setStatus("Graph saved", "valid");
+        }
+      }
     }
+  }
+
+  function exportedConnectorsDiffer(graphJson, workflow) {
+    // Compare the actual handoff, even when no automatic repair is available.
+    const byId = new Map(workflow.nodes.map(node => [node.id, node.connector ?? null]));
+    return graphJson.nodes.some(({properties}) =>
+      !sameJsonField(properties.connector ?? null, byId.get(properties.workflow_node_id)));
+  }
+
+  function graphWithoutUnusedRetries(graphJson, workflow) {
+    // The embedded DSL already includes all active edits. Only remove named
+    // overrides when the entire saved node policy is absent or null.
+    const inheriting = new Set(workflow.nodes.filter(n => n.retry == null).map(n => n.id));
+    let copy = null;
+    graphJson.nodes.forEach(({properties}, i) => {
+      if (!inheriting.has(properties.workflow_node_id) || !plainObject(properties.retry)) return;
+      for (const field of ["max_attempts", "backoff_ms"]) {
+        if (properties.retry[field] == null) continue;
+        // Snapshot this download, including layout, without editing the live graph.
+        if (!copy) copy = deepClone(graphJson);
+        delete copy.nodes[i].properties.retry[field];
+      }
+    });
+    return copy;
   }
 
   async function saveWorkflow() {
@@ -2378,16 +3006,8 @@
     const validation = await requestWorkflowValidation(workflow, operation);
     if (!ownsWorkflowValidation(operation)) return;
     if (validation === false) return;
-    if (!validation) {
-      downloadJson(workflow, (currentWorkflow.name || "workflow") + ".workflow.json");
-      renderValidation([
-        "DSL saved after local checks only. Start skill2workflow ui or run the CLI validate command before publishing.",
-      ]);
-      setStatus("DSL saved (local checks)", "idle");
-      return;
-    }
     downloadJson(workflow, (currentWorkflow.name || "workflow") + ".workflow.json");
-    setStatus("DSL saved", "valid");
+    renderDslHandoff(workflow, true, Boolean(validation));
   }
 
   async function validateCurrentWorkflow() {
@@ -2397,17 +3017,35 @@
     const validation = await requestWorkflowValidation(workflow, operation);
     if (!ownsWorkflowValidation(operation)) return;
     if (validation === false) return;
-    if (!validation) {
-      renderValidation([
-        "Full compiler validation is unavailable. Start skill2workflow ui or run the CLI validate command.",
-      ]);
-      setStatus("Local checks only", "idle");
-      return;
+    renderDslHandoff(workflow, false, Boolean(validation));
+  }
+
+  function renderDslHandoff(workflow, saved, compilerChecked) {
+    // Use exactly the DSL whose check (and optional download) just completed.
+    // Structural validation is independent of the user's input/preflight.
+    renderValidation(compilerChecked ? [] : [saved
+      ? "DSL saved after local checks only. Run skill2workflow validate FILE --format json on the downloaded DSL before publishing."
+      : "Full compiler validation is unavailable. Start skill2workflow ui, or save the DSL and run skill2workflow validate FILE --format json."]);
+    let label = compilerChecked ? (saved ? "DSL saved" : "Workflow valid") : (saved ? "DSL saved (local checks)" : "Local checks only");
+    let state = compilerChecked ? "valid" : "idle";
+    const requests = workflow.nodes.filter(node => node.type === "tool_call" && ["http", "http_assert"].includes(node.connector?.id));
+    if (requests.length) {
+      const needsUrl = requests.some(({connector}) => httpUrlIssue(connector.request?.url, connector.request));
+      const guidance = compilerChecked
+        ? "DSL validation does not check HTTP readiness. Open HTTP checks to review request configuration, mappings and test input."
+        : "For HTTP readiness, run skill2workflow preflight FILE --http-request-checks --format text on the saved DSL. Add --input INPUT_JSON for non-secret test input.";
+      setInspectorNote(els.httpValidationHandoff, (needsUrl ? "An HTTP URL in this draft needs review. " : "") + guidance);
+      if (els.openHttpChecks) els.openHttpChecks.hidden = !compilerChecked;
+      if (compilerChecked && needsUrl) {
+        label = (saved ? "DSL saved" : "DSL valid") + " (review HTTP URL)";
+        state = "idle";
+      }
     }
-    renderWorkflowValidation(validation);
+    setStatus(label, state);
   }
 
   function workflowFromEditor() {
+    captureLateInspectorEdit();
     const graphErrors = validateGraph();
     if (graphErrors.length) return null;
     if (!currentWorkflowDsl) {
@@ -2450,6 +3088,10 @@
 
   function ownsWorkflowValidation(operation) {
     if (operation.revision !== workflowValidationRevision) return false;
+    if (captureLateInspectorEdit()) {
+      if (!pendingInspectorEdits.size) setStatus("Draft changed; validate again", "idle");
+      return false;
+    }
     if (compileDraftSnapshot() !== operation.snapshot || pendingInspectorEdits.size) {
       invalidateWorkflowValidation();
       setStatus("Draft changed; validate again", "idle");
@@ -2462,16 +3104,17 @@
     let deadline;
     try {
       deadline = localRequestDeadline(operation.controller);
-      const response = await deadline.wait(fetch(WORKFLOW_VALIDATION_URL, {
-        method: "POST",
-        cache: "no-store",
-        credentials: "omit",
+      const response = await deadline.wait(window.skill2workflowEditorHelper.post(WORKFLOW_VALIDATION_URL, {
         signal: operation.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ workflow: workflow }),
       }));
       if (!ownsWorkflowValidation(operation)) return false;
-      if (response.status === 404) return null;
+      if (!response) return null;
+      if (helperRouteUnsupported(response.status)) {
+        if (response.body) cancelResponseStream(response.body);
+        return null;
+      }
       if (!response.ok) {
         throw new Error("local Workflow DSL validation is unavailable");
       }
@@ -2479,7 +3122,7 @@
         readBoundedUtf8Response(response, MAX_WORKFLOW_VALIDATION_RESPONSE_BYTES, operation.signal))), workflow);
       if (!ownsWorkflowValidation(operation)) return false;
       if (!validation.valid) {
-        renderWorkflowValidation(validation);
+        renderWorkflowValidationErrors(validation);
         return false;
       }
       return validation;
@@ -2534,12 +3177,7 @@
     return payload;
   }
 
-  function renderWorkflowValidation(validation) {
-    if (validation.valid) {
-      renderValidation([]);
-      setStatus("Workflow valid", "valid");
-      return;
-    }
+  function renderWorkflowValidationErrors(validation) {
     const errors = validation.errors.map(function (error) {
       const location = Object.prototype.hasOwnProperty.call(error, "node_index")
         ? " node " + (error.node_index + 1)
@@ -2763,11 +3401,14 @@
     if (graphAction.kind !== node.action.kind) {
       throw new Error(node.id + " action kind cannot be changed.");
     }
-    if (Object.prototype.hasOwnProperty.call(node.action, "prompt") && graphAction.prompt !== undefined) {
-      node.action.prompt = String(graphAction.prompt || "");
-    }
-    if (Object.prototype.hasOwnProperty.call(node.action, "instruction") && graphAction.instruction !== undefined) {
-      node.action.instruction = String(graphAction.instruction || "");
+    for (const key of ["prompt", "instruction"]) {
+      if (!Object.prototype.hasOwnProperty.call(graphAction, key)) continue;
+      if (Object.prototype.hasOwnProperty.call(node.action, key)) {
+        if (!sameJsonField(node.action[key], graphAction[key])) node.action[key] = String(graphAction[key] || "");
+      } else if (key === canonicalActionTextKey(node.action.kind)) {
+        if (typeof graphAction[key] !== "string") throw new Error("A new action " + key + " must be text. Edit the field before saving DSL.");
+        node.action[key] = graphAction[key];
+      }
     }
   }
 
@@ -2799,7 +3440,7 @@
     if (creating && Object.keys(retry).length) node.retry = retry;
   }
 
-  function applyConnectorProperties(node, graphConnector) {
+  function applyConnectorProperties(node, graphConnector, copyValue = deepClone) {
     if (!node.connector || !graphConnector) {
       return;
     }
@@ -2817,8 +3458,8 @@
     // at the source rather than turning an array or null into executable text.
     if (typeof request.method === "string") node.connector.request.method = request.method;
     if (typeof request.url === "string") node.connector.request.url = request.url;
-    if (plainObject(request.headers)) node.connector.request.headers = deepClone(request.headers);
-    if (request.body !== undefined) node.connector.request.body = deepClone(request.body);
+    if (plainObject(request.headers)) node.connector.request.headers = copyValue(request.headers);
+    if (request.body !== undefined) node.connector.request.body = copyValue(request.body);
     if (request.timeout_ms !== undefined && !unchangedHttpTimeout(node.connector.request.timeout_ms, request.timeout_ms)) {
       const timeout = graphInteger(request.timeout_ms);
       if (timeout === null) {
@@ -2836,7 +3477,7 @@
       if (!Array.isArray(request.allowed_origins)) {
         throw new Error("HTTP connector request.allowed_origins must be a list.");
       }
-      node.connector.request.allowed_origins = deepClone(request.allowed_origins);
+      node.connector.request.allowed_origins = copyValue(request.allowed_origins);
     }
   }
 
@@ -2867,9 +3508,7 @@
     if (!workflow.nodes.some(function (node) { return node.type === "end"; })) {
       errors.push("Workflow must contain at least one end node.");
     }
-    const workflowEdges = workflowEdgeSet(workflow);
-    const graphEdges = graphEdgeSet();
-    if (!sameSet(workflowEdges, graphEdges)) {
+    if (!sameBranchCounts(workflowBranchCounts(workflow), graphBranchCounts(currentLinks()))) {
       errors.push("Graph topology does not match Workflow DSL.");
     }
     const sourceNodes = new Map(currentWorkflowDsl && Array.isArray(currentWorkflowDsl.nodes)
@@ -2938,28 +3577,32 @@
     return errors;
   }
 
-  function workflowEdgeSet(workflow, deriveWhenEmpty) {
+  function countBranch(counts, source, target, kind) {
+    const key = JSON.stringify([source, target, kind]);
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+
+  function workflowBranchCounts(workflow, deriveWhenEmpty) {
     const edges = deriveWhenEmpty && (!Array.isArray(workflow.edges) || !workflow.edges.length)
       ? derivedEdges(workflow.nodes) : workflow.edges;
     const nodeById = new Map(workflow.nodes.map(function (node) { return [node.id, node]; }));
-    return new Set(
-      edges.map(function (edge) {
-        const source = nodeById.get(edge.from) || {};
-        const outputs = nodeOutputs(Boolean(source.on_success), Boolean(source.on_failure), Boolean(source.on_fallback));
-        const output = outputs[sourceSlotFor(edge, source)];
-        const kind = output && (output.name === "failure" || output.name === "fallback") ? output.name : "success";
-        return JSON.stringify([edge.from, edge.to, kind]);
-      })
-    );
+    const counts = new Map();
+    for (const edge of edges) {
+      const source = nodeById.get(edge.from) || {};
+      const outputs = nodeOutputs(Boolean(source.on_success), Boolean(source.on_failure), Boolean(source.on_fallback));
+      const output = outputs[sourceSlotFor(edge, source)];
+      countBranch(counts, edge.from, edge.to, output ? output.name : "success");
+    }
+    return counts;
   }
 
-  function graphEdgeSet() {
+  function graphBranchCounts(links) {
     const graphNodeById = new Map();
     graph._nodes.forEach(function (node) {
       graphNodeById.set(node.id, node);
     });
-    const edges = new Set();
-    currentLinks().forEach(function (link) {
+    const counts = new Map();
+    links.forEach(function (link) {
       const source = graphNodeById.get(link.origin_id);
       const target = graphNodeById.get(link.target_id);
       if (!source || !target || !source.properties || !target.properties) {
@@ -2967,21 +3610,117 @@
       }
       const output = source.outputs && source.outputs[link.origin_slot];
       const kind = output && (output.name === "failure" || output.name === "fallback") ? output.name : "success";
-      edges.add(JSON.stringify([source.properties.workflow_node_id, target.properties.workflow_node_id, kind]));
+      countBranch(counts, source.properties.workflow_node_id, target.properties.workflow_node_id, kind);
     });
-    return edges;
+    return counts;
   }
 
-  function sameSet(left, right) {
+  function sameBranchCounts(left, right) {
     if (left.size !== right.size) {
       return false;
     }
-    for (const item of left) {
-      if (!right.has(item)) {
+    for (const [branch, count] of left) {
+      if (right.get(branch) !== count) {
         return false;
       }
     }
     return true;
+  }
+
+  function graphWiringIssue(workflow, links, edits = missingPortEdits(links)) {
+    if (!edits || edits.length) return PORT_MISMATCH;
+    if (workflow && Array.isArray(workflow.edges) && workflow.edges.every(plainObject)
+        && graphNodeSetMatches(workflow)
+        && !sameBranchCounts(workflowBranchCounts(workflow, true), graphBranchCounts(links))) return BRANCH_MISMATCH;
+    return "";
+  }
+
+  function missingPortEdits(links) {
+    // The graph carries each wire three times: a row, a source output and a
+    // target input. [] means they agree, null means guessing/overwriting
+    // would be required. A nonempty plan has not changed any live port.
+    const rows = new Map(links.map(link => [link.id, link]));
+    if (rows.size !== links.length) return null;
+    const origins = new Set(), targets = new Set();
+    for (const node of graph._nodes) {
+      const outputs = node.outputs ?? [], inputs = node.inputs ?? [];
+      if (!Array.isArray(outputs) || !Array.isArray(inputs)) return null;
+      for (const [slot, port] of outputs.entries()) {
+        if (!plainObject(port) || !Array.isArray(port.links ?? [])) return null;
+        for (const id of port.links ?? []) {
+          const row = rows.get(id);
+          if (!row || origins.has(id) || row.origin_id !== node.id || row.origin_slot !== slot
+              || !["success", "failure", "fallback"].includes(port.name)) return null;
+          origins.add(id);
+        }
+      }
+      for (const [slot, port] of inputs.entries()) {
+        if (!plainObject(port)) return null;
+        const id = port.link;
+        if (id == null) continue;
+        const row = rows.get(id);
+        if (!row || targets.has(id) || row.target_id !== node.id || row.target_slot !== slot) return null;
+        targets.add(id);
+      }
+    }
+    if (origins.size === rows.size && targets.size === rows.size) return [];
+
+    const nodes = new Map(graph._nodes.map(node => [node.id, node]));
+    const occupied = new Set(), outputLists = new Map(), edits = [];
+    for (const row of links) {
+      if (!Number.isInteger(row.origin_slot) || !Number.isInteger(row.target_slot)
+          || row.origin_slot < 0 || row.target_slot < 0) return null;
+      const output = nodes.get(row.origin_id)?.outputs?.[row.origin_slot];
+      const input = nodes.get(row.target_id)?.inputs?.[row.target_slot];
+      if (!output || !input || !["success", "failure", "fallback"].includes(output.name) || occupied.has(input)) return null;
+      occupied.add(input);
+      if (!origins.has(row.id)) {
+        if (!outputLists.has(output)) outputLists.set(output, (output.links ?? []).slice());
+        outputLists.get(output).push(row.id);
+      }
+      if (!targets.has(row.id)) edits.push({ port: input, key: "link", value: row.id });
+    }
+    for (const [port, value] of outputLists) edits.push({ port, key: "links", value });
+    return edits;
+  }
+
+  function canReconnectPorts(workflow, links, edits) {
+    if (!edits || !edits.length || !workflow || !Array.isArray(workflow.edges) || !workflow.edges.every(plainObject)
+        || !graphNodeSetMatches(workflow) || graphNodeTypeMismatches(workflow).length || graphConnectorMismatches(workflow).length
+        || links.length !== Object.keys(graph.links || {}).length) return false;
+    // Check declared transitions as well as edge counts: a malformed source
+    // must not authorize attaching a wire to a different execution branch.
+    const sources = new Map(workflow.nodes.map(node => [node.id, node]));
+    const nodes = new Map(graph._nodes.map(node => [node.id, node])), seen = new Set(), counts = new Map();
+    if (new Set(graph._nodes.map(node => String(node.id))).size !== graph._nodes.length) return false;
+    for (const row of links) {
+      if (!(Number.isFinite(row.id) || (typeof row.id === "string" && row.id.length)) || seen.has(String(row.id))) return false;
+      seen.add(String(row.id));
+      const from = nodes.get(row.origin_id), to = nodes.get(row.target_id);
+      const source = sources.get(from.properties.workflow_node_id);
+      const output = from.outputs[row.origin_slot], input = to.inputs[row.target_slot];
+      if (row.type !== "flow" || output.type !== "flow" || input.type !== "flow") return false;
+      const branch = output.name;
+      if (TERMINAL_TYPES.has(source.type) || source["on_" + branch] !== to.properties.workflow_node_id) return false;
+      countBranch(counts, source.id, to.properties.workflow_node_id, branch);
+    }
+    return sameBranchCounts(workflowBranchCounts(workflow), counts);
+  }
+
+  function reconnectMissingPorts() {
+    if (replacingDraft || !graph || !els.reconnectPorts || els.reconnectPorts.hidden) return;
+    const links = currentLinks(), edits = missingPortEdits(links);
+    if (!canReconnectPorts(currentWorkflowDsl, links, edits)) {
+      validateGraph();
+      return;
+    }
+    for (const {port, key, value} of edits) port[key] = value;
+    if (inputReview) inputReview.invalidate();
+    invalidateWorkflowValidation();
+    invalidateDraftLoadsForEdit();
+    const remaining = validateGraph();
+    if (!remaining.length) setStatus("Ports reconnected", "idle");
+    if (typeof els.validationList.focus === "function") els.validationList.focus();
   }
 
   function plainObject(value) {

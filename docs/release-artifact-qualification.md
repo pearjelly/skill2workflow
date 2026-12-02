@@ -40,6 +40,48 @@ The source-only directory guard is loaded from this checkout without importing
 product runtime modules into the qualifier; installed checks still execute
 against the isolated wheel with source imports disabled.
 
+### Check build tools before an offline run
+
+The installed product has no third-party runtime dependencies. The package
+qualifier, including the one started by the Quickstart test, still needs pip
+and the setuptools build backend. On a connected machine, use the same Python
+version as the qualification host and save trusted binary wheels outside both
+the checkout and the smoke work directory:
+
+```bash
+wheels="$HOME/.cache/skill2workflow/build-wheels"
+mkdir -p "$wheels"
+python3 -m pip download --only-binary=:all: --no-deps --dest "$wheels" "pip>=23.1" "setuptools>=77.0.1"
+```
+
+Copy the directory to the offline host if needed. Before starting the full
+suite, set its **absolute path** and check it with that host's interpreter:
+
+```bash
+export SKILL2WORKFLOW_BUILD_WHEELHOUSE="$HOME/.cache/skill2workflow/build-wheels"
+python3 scripts/package_smoke.py --check-build-tools "$SKILL2WORKFLOW_BUILD_WHEELHOUSE"
+```
+
+The build requires pip 23.1 or later to pass separate setuptools build options;
+this is a qualifier requirement, not a runtime dependency. The check installs
+both tools in a disposable virtual environment, checks
+their dependencies and imports the build backend. Success prints the two
+installed versions as JSON. A missing wheel or incompatible version fails
+without building the project, resetting a smoke workspace or changing the
+wheelhouse. Replace the missing or incompatible wheels and repeat the check.
+
+With the variable still exported, run the normal package command above, the
+[fixed-epoch reproducible build](reproducible-builds.md), or the full unit
+suite. Both release gates and the nested Quickstart qualification use the same
+wheelhouse. Their packaging commands ignore pip configuration, package indexes
+and the pip cache; the build-tool installer considers only regular local pip
+and setuptools wheel files, never source archives or links from HTML. Keep
+these trusted files unchanged between precheck and build. This is a build
+tool availability check, not wheel authentication or a replacement for the
+installed product checks. Unset the variable to restore normal pip behavior.
+
+### Installed evidence
+
 The command creates two isolated environments:
 
 - `build-venv` contains the packaging toolchain and builds exactly one
@@ -552,15 +594,21 @@ Before installation, the qualification opens the wheel itself. It requires
 the byte-for-byte official Apache-2.0 license under the single `dist-info`
 directory, pinned by SHA-256, verifies the name, version, license expression,
 and Python compatibility metadata, and allows only the `skill2workflow`
-package, its `dist-info` content, and the exact packaged data area. Current
-wheels must include the public service configuration schema byte-for-byte from
-the checkout. It is a local deployment resource, not a UI route.
+package, its `dist-info` content, and the exact packaged data area. Both wheel
+gates give setuptools a new build directory and require a newly produced wheel;
+neither clears nor reuses the checkout's `build/lib`. Before installing or
+writing new evidence, the gates check the full Python module inventory and
+compare each module and declared data asset to the checkout by size and SHA-256.
+The service configuration schema is a local deployment resource, not a UI route.
 The bundled source `SKILL.md` files are CLI resources for
 [`example-skill`](examples.md#copy-a-source-skill-from-an-installation); they
 are not added to the installed UI's static file allowlist.
-The current wheel must include the HTTP operation retry Skill and its two
-generated JSON fixtures. Provenance inspection still recognizes the exact
-inventories of earlier wheels; partial sets do not pass.
+The current wheel must include both editor scripts (`editor-helper.js` and
+`editor-json.js`), the HTTP operation retry Skill and its two generated
+JSON fixtures. To check an earlier download against its own trusted receipt,
+use [`release_manifest.py --verify`](release-artifact-manifest.md#check-a-downloaded-wheel).
+This recognizes complete historical inventories without qualifying them for
+a new release; an unrecorded combination of old and new files is rejected.
 It rejects private or state artifacts
 such as Pilot evidence, secret directories, SQLite databases, tokens, keys,
 JSONL state, bytecode, and unexpected top-level trees.

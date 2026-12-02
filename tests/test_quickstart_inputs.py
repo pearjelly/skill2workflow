@@ -48,8 +48,9 @@ class QuickstartInputTests(TestCase):
         checks = {name: True for name in ('custom_input_waiting', 'invalid_input_no_workspace',
                   'network_prefix_refused', 'custom_input_approved_http', 'custom_input_compact_result',
                   'quickstart_preview_no_workspace', 'required_mapping_no_workspace',
-                  'custom_input_rejected_without_http', 'unconfigured_action_refused')}
-        for result in (checks, dict(checks, network_prefix_refused=False),
+                  'custom_input_rejected_without_http', 'unconfigured_action_refused', 'reviewed_first_run')}
+        for result in (checks, dict(checks, network_prefix_refused=False), dict(checks, reviewed_first_run=False),
+                       {k: v for k, v in checks.items() if k != 'reviewed_first_run'},
                        dict(checks, custom_input_rejected_without_http=False),
                        dict(checks, unconfigured_action_refused=False),
                        {key: value for key, value in checks.items()

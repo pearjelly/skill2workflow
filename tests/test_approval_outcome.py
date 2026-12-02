@@ -404,6 +404,7 @@ class ApprovalOutcomeTests(TestCase):
     def test_guarded_malformed_success_reply_is_unconfirmed_not_a_rejection(self):
         args = ('https://service.example', Path('token'), 'run_example', True)
         for reply in ({'run_id': 'run_other', 'status': 'waiting', 'approved': True},
+                      {'run_id': 'run_example', 'status': 'running', 'approved': True},
                       {'run_id': 'run_example', 'status': 'waiting', 'approved': False}, {}):
             with self.subTest(reply=reply), patch('skill2workflow.service_client._post_json', return_value=reply):
                 with self.assertRaises(service_client.ApprovalOutcomeUnconfirmed) as error:

@@ -48,7 +48,7 @@ class SmokeWorkspaceLockingTests(TestCase):
             work = Path(temporary) / 'work'
             with guard.smoke_workspace_session(ROOT, work, kind='package', reset=True):
                 (work / 'canary').write_text('keep')
-                for session in (guard.smoke_workspace_session, package_smoke.smoke_workspace_session):
+                for session in (guard.smoke_workspace_session, package_smoke.wheel_build.smoke_workspace_session):
                     with self.subTest(session=session.__module__):
                         with self.assertRaisesRegex(RuntimeError, '^smoke work_dir is already in use$'):
                             with session(ROOT, work, kind='package', reset=True):

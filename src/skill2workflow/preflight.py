@@ -13,8 +13,8 @@ import json
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from ._array_index import bounded_array_index
-from ._http_target_review import review_http_target
-from ._skill_source import recorded_skill_line
+from ._http_target_review import local_url_correction, review_http_target
+from ._skill_source import recorded_skill_line, source_field_hint
 from ._operator_text import operator_text as _operator_text
 from .artifact_io import publication_candidate_checksum
 from .compiler import validate_workflow_structured
@@ -46,6 +46,7 @@ MAX_WORKFLOW_PREFLIGHT_MAPPINGS = 2000
 MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS = 128
 MAX_WORKFLOW_PREFLIGHT_ISSUES = 64
 MAX_HTTP_MAPPING_PREFLIGHT_WORK_BYTES = 16 * 1024 * 1024
+MappingHints = Dict[Tuple[str, str, Tuple[object, ...]], str]
 HTTP_REQUEST_PREFLIGHT_ISSUES = {
     "missing_request": ("http_request_missing", ("connector", "request")),
     "missing_url": ("http_url_missing", ("connector", "request", "url")),
@@ -96,14 +97,22 @@ def build_workflow_preflight(
     http_mapping_checks: bool = False,
     http_request_checks: bool = False,
     service_http_allowed_origins: Optional[Tuple[str, ...]] = None,
+    mapping_hints: Optional[MappingHints] = None,
+    mapping_indices: Optional[List[Optional[int]]] = None,
 ) -> Dict[str, object]:
     """Build a deterministic, value-free trigger admission report.
 
     ``input_present=False`` uses an empty object for validation while making
     the distinction visible in the report.  This lets operators check a
-    workflow contract before they have a trigger payload.
+    workflow contract before they have a trigger payload. Optional mapping_hints
+    collect local text locations, and mapping_indices pairs each visible issue
+    with its checked HTTP mapping ordinal or None. Neither changes the report.
     """
 
+    if mapping_hints is not None:
+        mapping_hints.clear()
+    if mapping_indices is not None:
+        mapping_indices.clear()
     if not isinstance(http_mapping_checks, bool):
         raise ValueError("http_mapping_checks must be a boolean")
     if not isinstance(http_request_checks, bool):
@@ -115,31 +124,39 @@ def build_workflow_preflight(
     return _preflight_for_input(
         workflow, input_value, input_present=input_present, http_mapping_checks=http_mapping_checks,
         request_status=(lambda node: _http_request_status(node["connector"], service_http_allowed_origins))
-        if http_request_checks else None,
+        if http_request_checks else None, mapping_hints=mapping_hints, mapping_indices=mapping_indices,
     )
 
 
 def release_preflight_matches_input(
     workflow: Dict[str, object], input_value: Optional[Dict[str, object]], *,
-    input_present: bool, report: Dict[str, object],
+    input_present: bool, report: Dict[str, object], mapping_hints: Optional[MappingHints] = None,
 ) -> bool:
     """Check the input-dependent findings of an already structurally validated service report.
 
     The service owns HTTP configuration/policy findings. Use those same
     decisions to select the mapped requests; do not infer a deployment policy.
     """
+    if mapping_hints is not None:
+        mapping_hints.clear()
     statuses = {row["node_id"]: row["status"] for row in report["http_requests"]}
+    checked_hints = {} if mapping_hints is not None else None
     expected = _preflight_for_input(
         workflow, input_value, input_present=input_present, http_mapping_checks=False,
-        request_status=lambda node: statuses[node["id"]],
+        request_status=lambda node: statuses[node["id"]], mapping_hints=checked_hints,
     )
-    return all(expected[key] == report[key] for key in ("input", "nodes", "issues", "ready"))
+    matches = all(expected[key] == report[key] for key in ("input", "nodes", "issues", "ready"))
+    if matches and checked_hints:
+        mapping_hints.update(checked_hints)
+    return matches
 
 
 def _preflight_for_input(
     workflow: Dict[str, object], input_value: Optional[Dict[str, object]], *,
     input_present: bool, http_mapping_checks: bool,
     request_status: Optional[Callable[[dict], str]],
+    mapping_hints: Optional[MappingHints] = None,
+    mapping_indices: Optional[List[Optional[int]]] = None,
 ) -> Dict[str, object]:
     http_request_checks = request_status is not None
     detailed_checks = http_mapping_checks or http_request_checks
@@ -169,6 +186,20 @@ def _preflight_for_input(
     input_report = _input_report(workflow.get("input_schema"), effective_input, input_present,
                                  redact_unknown_property=detailed_checks)
     issues: List[Dict[str, object]] = []
+    hints = {} if detailed_checks and mapping_hints is not None else None
+    indices = {} if mapping_indices is not None else None
+
+    def add_mapping_issue(node_index, code, path, mapping_index):
+        node = raw_nodes[node_index]
+        issue = {"code": code, "severity": "error", "node_id": node["id"], "path": path}
+        issues.append(issue)
+        if indices is not None and _is_http_tool(node):
+            indices[_mapping_issue_key(issue)] = mapping_index
+        if hints is not None:
+            hints[_mapping_issue_key(issue)] = _mapping_issue_hint(
+                node, node_index, code, mapping_index, workflow.get("input_schema"),
+            )
+
     if input_report["status"] != "valid":
         issues.append(
             {
@@ -185,7 +216,7 @@ def _preflight_for_input(
     connector_node_count = 0
     side_effecting_node_count = 0
     request_statuses: Dict[str, str] = {}
-    for raw_node in raw_nodes:
+    for node_index, raw_node in enumerate(raw_nodes):
         node = _node_preflight(raw_node, effective_input)
         nodes.append(node)
         connector = node["connector"]
@@ -202,35 +233,24 @@ def _preflight_for_input(
             for index in mapping["missing_required_indexes"]:
                 if len(issues) >= MAX_WORKFLOW_PREFLIGHT_ISSUES:
                     break
-                issues.append(
-                    {
-                        "code": "required_mapping_input_missing",
-                        "severity": "error",
-                        "node_id": node["id"],
-                        "path": ["connector", "request", "input_mapping", index, "from"],
-                    }
-                )
+                add_mapping_issue(node_index, "required_mapping_input_missing",
+                                  ["connector", "request", "input_mapping", index, "from"], index)
 
     for node in nodes:
         node["input_mapping"].pop("missing_required_indexes", None)
         node["input_mapping"].pop("missing_optional_indexes", None)
 
     if detailed_checks and not issues:
-        candidates = [(node, raw_node["connector"]) for raw_node, node in zip(raw_nodes, nodes)
+        candidates = [(i, node) for i, node in enumerate(nodes)
                       if _has_http_mapping(node) and request_statuses.get(node["id"], "configured") == "configured"]
-        _check_mapping_budget(effective_input, sum(node['input_mapping']['mapping_count'] for node, _ in candidates))
-        for node, connector in candidates:
-            issue = _http_mapping_issue(connector["request"], effective_input)
+        _check_mapping_budget(effective_input, sum(node['input_mapping']['mapping_count'] for _, node in candidates))
+        for node_index, node in candidates:
+            issue, mapping_index = _http_mapping_failure(raw_nodes[node_index]["connector"]["request"], effective_input)
             if issue is not None:
                 node["input_mapping"]["status"] = "blocked"
                 blocked_node_count += 1
                 if len(issues) < MAX_WORKFLOW_PREFLIGHT_ISSUES:
-                    issues.append({
-                        "code": issue,
-                        "severity": "error",
-                        "node_id": node["id"],
-                        "path": ["connector", "request", "input_mapping"],
-                    })
+                    add_mapping_issue(node_index, issue, ["connector", "request", "input_mapping"], mapping_index)
 
     if http_request_checks:
         request_blocked = {node_id: status for node_id, status in request_statuses.items() if status != "configured"}
@@ -281,6 +301,15 @@ def _preflight_for_input(
             {"node_id": node_id, "status": status} for node_id, status in request_statuses.items()
         ]
     _check_size(result)
+    if indices is not None:
+        # Keep ordinals paired with the final, capped list, after static issues move forward.
+        mapping_indices.extend(indices.get(_mapping_issue_key(issue)) for issue in issues)
+    if hints:
+        # Static request findings can displace mapping findings at the cap.
+        for issue in issues:
+            key = _mapping_issue_key(issue)
+            if key in hints:
+                mapping_hints[key] = hints[key]
     return result
 
 
@@ -356,18 +385,50 @@ def _check_mapping_budget(input_value, mapping_count):
             raise HttpMappingPreflightBudgetError('HTTP mapping preflight exceeds work budget')
 
 
-def _http_mapping_issue(request, input_value):
+def _http_mapping_failure(request, input_value):
     try:
         if not _plain_unaliased_json_tree(request):
             raise ConnectorExecutionError("HTTP mapping cannot be assessed safely")
         _mapped_http_request(request, {"input": input_value})
     except ConnectorExecutionError as error:
-        return _http_mapping_error_code(str(error))
-    return None
+        return _http_mapping_error_code(str(error)), error.mapping_index
+    return None, None
 
 
-def check_scoped_http_requests(bindings, input_value):
-    """Check unique, structurally validated HTTP nodes of a gate, without running a provider."""
+def _mapping_issue_key(issue):
+    return issue["node_id"], issue["code"], tuple(issue["path"])
+
+
+def _mapping_issue_hint(node, node_index, code, mapping_index, schema):
+    hint = source_field_hint(node, node_index, *_mapping_failure_field(code, mapping_index))
+    if code == "http_query_value_invalid" and mapping_index is not None:
+        pointer = node["connector"]["request"]["input_mapping"][mapping_index]["from"]
+        if len(pointer) <= 4096:
+            field = _declared_input_field(schema, _json_pointer_tokens(pointer), mapping_pointer=True)
+            kind = field[1].get("type") if field else None
+            if kind in ("object", "array", "null"):
+                hint += (f" The source is declared as {_INPUT_TYPES[kind]}; choose a scalar source "
+                         "or a body target if the API accepts that value.")
+    return hint
+
+
+def _mapping_failure_field(issue, index):
+    request = ("connector", "request")
+    if index is not None:
+        entry = (*request, "input_mapping", str(index))
+        if issue in ("required_mapping_input_missing", "http_query_value_invalid"):
+            return (*entry, "from")
+        if issue == "http_body_parent_invalid":
+            return (*entry, "to")
+        return entry
+    if issue == "http_body_parent_invalid":
+        return (*request, "body")
+    # A final URL/body can combine static configuration and multiple mappings.
+    return request
+
+
+def check_scoped_http_requests(bindings, input_value, *, issue_fields=None):
+    """Check validated HTTP bindings once; optional field tokens stay out of the wire report."""
     if not bindings:
         return []
     input_value = normalize_preflight_input(input_value)
@@ -375,7 +436,9 @@ def check_scoped_http_requests(bindings, input_value):
     count = 0
     for node_id, binding in bindings.items():
         status = _http_request_status(binding, None)  # standalone; no service policy to infer
-        issue = None if status == "configured" else HTTP_REQUEST_PREFLIGHT_ISSUES[status][0]
+        issue, fields = (None, ()) if status == "configured" else HTTP_REQUEST_PREFLIGHT_ISSUES[status]
+        if issue is not None and issue_fields is not None:
+            issue_fields[node_id] = fields
         issues[node_id] = issue
         if issue is None:
             request = binding["request"]
@@ -387,7 +450,10 @@ def check_scoped_http_requests(bindings, input_value):
                 count += len(mappings)
     _check_mapping_budget(input_value, count)
     for node_id, request in mapped.items():
-        issues[node_id] = _http_mapping_issue(request, input_value)
+        issue, index = _http_mapping_failure(request, input_value)
+        issues[node_id] = issue
+        if issue is not None and issue_fields is not None:
+            issue_fields[node_id] = _mapping_failure_field(issue, index)
     return [{"node_id": node_id, "status": "blocked" if issue else "passed", "issue": issue}
             for node_id, issue in issues.items()]
 
@@ -528,7 +594,8 @@ def _validate_target_record(
 
 def render_workflow_preflight_text(
     preflight: Dict[str, object], *, input_schema: object = None, local_nodes: Sequence[Dict[str, object]] = (),
-    local_input: Optional[Dict[str, object]] = None,
+    local_input: Optional[Dict[str, object]] = None, mapping_hints: Optional[MappingHints] = None,
+    generated_skill_step: bool = False,
 ) -> str:
     """Render a validated report, with optional hints from the exact local draft and input."""
 
@@ -548,6 +615,9 @@ def render_workflow_preflight_text(
             input_report["unknown_property_count"],
         ),
     ]
+    if generated_skill_step:
+        lines.insert(1, "Skill: no authored steps were selected. The only process step is the generated review step. "
+                        "Use --require-ordered-steps to reject it and see how to fix the source.")
     if input_report["status"] == "invalid":
         path = input_report.get("error_path")
         if not isinstance(path, list) or not 1 <= len(path) <= 16 or path[0] != "input":
@@ -567,18 +637,27 @@ def render_workflow_preflight_text(
         )
     )
     requests = {}
-    source_lines = {}
+    local_http = {}
+    full_dsl = False
     version = preflight["schema_version"]
     if version == WORKFLOW_HTTP_REQUEST_PREFLIGHT_SCHEMA_VERSION:
         requests = {item["node_id"]: item["status"] for item in preflight["http_requests"]}
         configured = sum(status == "configured" for status in requests.values())
         lines.append(f"HTTP requests: {len(requests)} checked; {configured} configured; no connector requests sent")
-        for node in local_nodes:
-            if node["id"] not in requests:
-                continue
-            line = recorded_skill_line(node)
-            if line is not None:
-                source_lines[node["id"]] = line
+        # Index the supplied DSL order, not the order of a filtered report.
+        # Reused identifiers cannot establish an unambiguous source location.
+        seen = set()
+        bindings = {n["id"]: n["connector"]["id"] if _is_http_tool(n) else None for n in preflight["nodes"]}
+        for index, node in enumerate(local_nodes):
+            node_id = node["id"]
+            if node_id in requests:
+                if node_id in seen:
+                    local_http.pop(node_id, None)
+                elif (node.get("type") == "tool_call" and isinstance(node.get("connector"), dict)
+                      and node["connector"].get("id") == bindings.get(node_id)):
+                    local_http[node_id] = (index, node)
+            seen.add(node_id)
+        full_dsl = len(local_nodes) == len(bindings) and seen == bindings.keys()
     else:
         http_nodes = sum(_is_http_tool(node) for node in preflight["nodes"])
         if http_nodes:
@@ -613,11 +692,15 @@ def render_workflow_preflight_text(
         if node["id"] in requests:
             status = requests[node["id"]]
             row += "; http_request=" + status
-            if node["id"] in source_lines:
-                row += "; recorded Skill line " + str(source_lines[node["id"]])
+            local = local_http.get(node["id"])
+            line = recorded_skill_line(local[1]) if local else None
+            if line is not None:
+                row += "; recorded Skill line " + str(line)
             if status != "configured":
                 _, field = HTTP_REQUEST_PREFLIGHT_ISSUES[status]
                 row += "; review " + ".".join(field)
+                if local and full_dsl:
+                    row += f" (DSL /nodes/{local[0]}/{'/'.join(field)})"
         lines.append(row)
     issues = [issue for issue in preflight["issues"]
               if issue["code"] != "input_invalid" or input_report["status"] != "invalid"]
@@ -631,16 +714,21 @@ def render_workflow_preflight_text(
                     # Never guess a binding for an ambiguous local node ID.
                     mapping_nodes[node["id"]] = None if node["id"] in mapping_nodes else node
         for issue in issues:
+            hint = mapping_hints.get(_mapping_issue_key(issue)) if mapping_hints else None
             if issue["code"] == "required_mapping_input_missing":
                 lines.append(_required_mapping_correction(issue, mapping_counts, mapping_nodes, input_schema, local_input))
-                continue
-            guidance = HTTP_ISSUE_GUIDANCE.get(issue["code"]) if preflight.get("schema_version") in {
-                WORKFLOW_HTTP_PREFLIGHT_SCHEMA_VERSION, WORKFLOW_HTTP_REQUEST_PREFLIGHT_SCHEMA_VERSION,
-            } else None
-            if guidance:
+            elif detailed and issue["code"] in HTTP_ISSUE_GUIDANCE:
+                guidance = HTTP_ISSUE_GUIDANCE[issue["code"]]
+                local = local_http.get(issue["node_id"])
+                if local and issue["code"] == "http_url_invalid":
+                    guidance = local_url_correction(local[1]["connector"].get("request")) or guidance
+                elif local and issue["code"] == "http_request_missing":
+                    guidance += " Add a request object with a url field for the intended HTTP(S) endpoint."
                 lines.append("- {}: {}".format(_operator_text(issue["node_id"]), guidance))
             else:
                 lines.append("- {} ({})".format(issue["code"], issue["severity"]))
+            if hint:
+                lines.append("  " + hint)
     return "\n".join(lines) + "\n"
 
 

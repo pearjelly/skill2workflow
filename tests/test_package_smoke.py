@@ -14,8 +14,8 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from scripts import package_smoke
+from tests.wheel_source_fixtures import seed_wheel_sources
 from scripts.package_smoke import (
-    PACKAGED_DATA_FILES,
     REQUIRED_CONSOLE_COMMANDS,
     _inspect_wheel,
     _run,
@@ -55,6 +55,15 @@ class PackageSmokeTests(TestCase):
             self.assertEqual(status.exception.code, 0)
 
         complete, first, second = observed
+        self.assertIn('bundle-export-dsl', REQUIRED_CONSOLE_COMMANDS)
+        self.assertIn('tests.test_editor_export_check.EditorExportCheckTests.'
+                      'test_hidden_connector_disagreement_fails_even_if_legacy_write_back_would_inherit', complete)
+        self.assertIn('tests.test_reviewed_bundle_diff.ReviewedBundleDiffTests.'
+                      'test_each_pin_digest_and_change_set_use_the_same_verified_read', complete)
+        self.assertIn('tests.test_bundle_publication.BundlePublicationTests.'
+                      'test_simultaneous_default_deliveries_publish_one_complete_verified_archive', complete)
+        self.assertIn('tests.test_bundle_export_dsl.BundleDslExportTests.'
+                      'test_verified_noncanonical_bytes_and_pin_come_from_one_read', complete)
         self.assertGreater(len(complete), 100)
         self.assertEqual(len(complete), len(set(complete)))
         self.assertEqual(first, complete[::2])
@@ -376,6 +385,8 @@ class PackageSmokeTests(TestCase):
         self.assertIn('approval_review.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(GateTraceTests))', command[3])
         self.assertIn('approval_review.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(GateHistoryTests))', command[3])
         self.assertIn('approval_review.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ExecutionVisitLimitTests))', command[3])
+        self.assertIn('approval_review.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(DeadlineCheckpointTests))', command[3])
+        self.assertIn('approval_review.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RunEventPageTests))', command[3])
         self.assertIn('from tests.test_local_approval_lease import LocalApprovalLeaseTests', command[3])
         self.assertIn('approval_review.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LocalApprovalLeaseTests))',
                       command[3])
@@ -716,6 +727,7 @@ class PackageSmokeTests(TestCase):
             skill_fixture = repo / "examples" / "skills" / "approval-flow" / "SKILL.md"
             skill_fixture.parent.mkdir(parents=True)
             skill_fixture.write_text("## Checklist\n\n1. Review draft\n", encoding="utf-8")
+            payload = seed_wheel_sources(repo)
             commands = []
             builders = []
 
@@ -737,7 +749,8 @@ class PackageSmokeTests(TestCase):
                     wheel_dir.mkdir(parents=True, exist_ok=True)
                     wheel = wheel_dir / "skill2workflow-0.1.0-py3-none-any.whl"
                     with zipfile.ZipFile(wheel, "w") as archive:
-                        archive.writestr("skill2workflow/__init__.py", "")
+                        for name, data in payload.items():
+                            archive.writestr(name, data)
                         archive.writestr(
                             "skill2workflow-0.1.0.dist-info/licenses/LICENSE",
                             (
@@ -748,9 +761,6 @@ class PackageSmokeTests(TestCase):
                             "skill2workflow-0.1.0.dist-info/METADATA",
                             _valid_metadata(),
                         )
-                        data_prefix = "skill2workflow-0.1.0.data"
-                        for name in PACKAGED_DATA_FILES:
-                            archive.writestr(f"{data_prefix}/{name}", "{}")
                 if "importlib.metadata" in " ".join(command):
                     return (
                         '{"version": "0.1.0", "classifiers": '
@@ -1081,6 +1091,13 @@ class PackageSmokeTests(TestCase):
             ) as qualify_installed_http_assertions, patch(
                 "scripts.package_smoke._qualify_installed_skill_http_actions", return_value=True,
             ) as qualify_installed_skill_http_actions:
+                with patch.dict(payload, {"skill2workflow/removed.py": b"# previous build"}):
+                    with self.assertRaisesRegex(RuntimeError, "inventory differs from checkout"):
+                        run_package_smoke(repo, work)
+                self.assertFalse((work / "release-artifact-manifest.json").exists())
+                self.assertFalse(any("install" in cmd and "--no-index" in cmd for cmd, _ in commands))
+                commands.clear()
+                builders.clear()
                 with ExitStack() as stack:
                     def mock_check(name):
                         return stack.enter_context(patch.object(package_smoke, name, return_value=True))

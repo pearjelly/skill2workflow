@@ -8,7 +8,7 @@ import stat
 from array import array
 from bisect import bisect_right
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 from .http_assertions import load_assertion_json, skill_http_assertion_binding
 from .skill_http import skill_http_action_binding, skill_http_retry
 from .input_schema import INPUT_SCHEMA_MAX_BYTES
@@ -22,11 +22,11 @@ SkillIR = Dict[str, object]
 _RESERVED_COMMENT = re.compile(r'<!--\s*skill2workflow\b', re.IGNORECASE)
 
 
-def parse_skill_file(path: Path) -> SkillIR:
+def parse_skill_file(path: Path, *, require_ordered_steps: bool = False) -> SkillIR:
     """Parse a SKILL.md file into the project Skill IR."""
     source_path = Path(path)
     text = read_skill_text(source_path)
-    return parse_skill_text(text, source_path=str(source_path))
+    return parse_skill_text(text, source_path=str(source_path), require_ordered_steps=require_ordered_steps)
 
 
 def read_skill_text(path: Path) -> str:
@@ -35,7 +35,7 @@ def read_skill_text(path: Path) -> str:
     return _read_skill_file(Path(path))
 
 
-def parse_skill_text(text: str, *, source_path: str = "SKILL.md") -> SkillIR:
+def parse_skill_text(text: str, *, source_path: str = "SKILL.md", require_ordered_steps: bool = False) -> SkillIR:
     """Parse bounded in-memory SKILL.md text without reading a filesystem path."""
 
     if not isinstance(text, str):
@@ -56,7 +56,7 @@ def parse_skill_text(text: str, *, source_path: str = "SKILL.md") -> SkillIR:
     metadata, body, body_start_line = _parse_frontmatter(text)
     body, input_schema = _extract_input_schema_declaration(body, body_start_line)
     body, workflow_version = _extract_workflow_version_declaration(body)
-    checklist_details = _extract_ordered_step_details(body, body_start_line)
+    checklist_details = _extract_ordered_step_details(body, body_start_line, require_ordered_steps=require_ordered_steps)
     checklist = [_format_step_detail(step) for step in checklist_details]
     sections = _parse_sections(body)
     declaration_lines = {
@@ -396,10 +396,25 @@ def _extract_hard_gates(body: str) -> List[str]:
     return gates
 
 
-def _extract_ordered_step_details(body: str, start_line: int) -> List[Dict[str, object]]:
-    checklist, has_checklist = _extract_checklist_details(body, start_line)
-    steps = checklist if has_checklist else _extract_process_step_details(body, start_line)
+def _extract_ordered_step_details(body: str, start_line: int, *, require_ordered_steps: bool) -> List[Dict[str, object]]:
+    steps, checklist_line = _extract_checklist_details(body, start_line)
+    process_line = None
+    if checklist_line is None:
+        steps, process_line = _extract_process_step_details(body, start_line)
     _apply_step_annotations(body, start_line, steps)
+    # Use the same selected list and original heading positions that feed the
+    # compiler. A synthetic fallback can have the same ID as an authored step.
+    if require_ordered_steps and not steps:
+        if checklist_line is not None:
+            repair = (f"A Checklist heading at line {checklist_line} takes precedence even when empty. "
+                      "Add an item there, or rename unused Checklist headings to use numbered Steps or Workflow.")
+        elif process_line is not None:
+            repair = (f"Add a top-level numbered item under the process heading at line {process_line}, "
+                      "for example '1. Review the request'.")
+        else:
+            repair = ("Add an item under ## Checklist, or add a numbered list under ## Steps or ## Workflow, "
+                      "outside code fences and comments.")
+        raise ValueError("No supported ordered steps were found. " + repair)
     return steps
 
 
@@ -453,12 +468,12 @@ def _apply_step_annotations(body: str, start_line: int, steps: List[Dict[str, ob
 
 def _extract_checklist_details(
     body: str, start_line: int
-) -> Tuple[List[Dict[str, object]], bool]:
+) -> Tuple[List[Dict[str, object]], Optional[int]]:
     """Read Checklist items with existing list and empty-section precedence."""
 
     items: List[Dict[str, object]] = []
     current_section = "_root"
-    has_checklist = False
+    first_heading_line = None
 
     for line_number, raw_line, fenced in _fence_aware_lines(body, start_line):
         if fenced:
@@ -467,7 +482,8 @@ def _extract_checklist_details(
         heading = re.match(r"^(#{1,6})\s+(.+?)\s*$", raw_line)
         if heading:
             current_section = heading.group(2).strip()
-            has_checklist = has_checklist or "checklist" in current_section.lower()
+            if first_heading_line is None and "checklist" in current_section.lower():
+                first_heading_line = line_number
             continue
 
         if "checklist" not in current_section.lower():
@@ -491,15 +507,16 @@ def _extract_checklist_details(
                 }
             )
 
-    return items, has_checklist
+    return items, first_heading_line
 
 
-def _extract_process_step_details(body: str, start_line: int) -> List[Dict[str, object]]:
+def _extract_process_step_details(body: str, start_line: int) -> Tuple[List[Dict[str, object]], Optional[int]]:
     """Read one explicit numbered process without interpreting prose or examples."""
 
     sections = []
     current = None
     current_section = ""
+    first_heading_line = None
     for line_number, raw_line, fenced in _fence_aware_lines(body, start_line):
         if fenced:
             continue
@@ -509,6 +526,8 @@ def _extract_process_step_details(body: str, start_line: int) -> List[Dict[str, 
             current_section = re.sub(r"[ \t]+#+[ \t]*$", "", heading.group(1) or "").strip()
             current = None
             if current_section.lower() in {"workflow", "steps"}:
+                if first_heading_line is None:
+                    first_heading_line = line_number
                 current = []
                 sections.append(current)
             continue
@@ -547,7 +566,7 @@ def _extract_process_step_details(body: str, start_line: int) -> List[Dict[str, 
             "SKILL.md has multiple Workflow or Steps sections; "
             "use one process section or an explicit Checklist"
         )
-    return populated[0] if populated else []
+    return (populated[0] if populated else []), first_heading_line
 
 
 def _clean_markdown_item(value: str) -> str:

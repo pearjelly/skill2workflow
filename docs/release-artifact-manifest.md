@@ -27,6 +27,26 @@ The writer publishes the JSON file atomically and uses a public `0644` mode.
 It never embeds absolute paths, source contents, credentials, workflow
 payloads, or environment values.
 
+## Check a downloaded wheel
+
+Use a trusted copy of the verifier and keep the manifest you obtained from
+a trusted release channel. Pass that manifest to `--verify`, not `--output`.
+Use your actual download and manifest filenames:
+
+```bash
+python3 scripts/release_manifest.py \
+  --wheel dist/skill2workflow-0.1.1-py3-none-any.whl \
+  --verify dist/skill2workflow-0.1.1-py3-none-any.manifest.json
+```
+
+Exit 0 with `"status": "verified"` means the wheel matches the entire
+receipt, including its original filename, archive hash, distribution metadata,
+and every ordered file entry. Verification checks the filename, size and
+SHA-256 before inspecting any ZIP members. JSON indentation and object-key order need
+not match. A mismatch or invalid receipt exits 1 without writing either
+file. Use a regular UTF-8 JSON receipt up to 8 MiB with no duplicate keys.
+Generating a new receipt from the same download does not establish trust.
+
 ## Contract
 
 The manifest uses schema
@@ -43,10 +63,16 @@ private/state-like paths, unexpected top-level trees, mismatched `dist-info`
 identity, and runtime dependencies outside the package's zero-dependency
 contract.
 
-For provenance, an earlier complete UI/example inventory without the service
-configuration schema remains recognizable. Qualifying a **new build** also
-requires that schema to match the checkout. Neither check allows extra schema
-files or a partial UI/example inventory in a populated data area.
+Historical wheels need their own complete data inventory, not the current
+editor assets. For example, a wheel built before the JSON reader may contain
+`editor-helper.js` alone; no known layout added `editor-json.js` first.
+The retry Skill and its two generated workflow fixtures arrived together.
+Only recorded layouts are recognized, not arbitrary subsets. A wheel from
+before packaged data existed can still have no data area.
+
+Qualifying a **new build** additionally requires the latest inventory and
+compares every declared data asset and Python module with the checkout.
+Passing `--verify` against an old receipt is not a current release pass.
 
 ## Verification boundary
 

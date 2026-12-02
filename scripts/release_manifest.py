@@ -12,6 +12,8 @@ import sys
 import tempfile
 import zipfile
 from email.parser import Parser
+from io import BytesIO
+from itertools import accumulate
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional
 
@@ -30,67 +32,84 @@ _FORBIDDEN_SUFFIXES = {
     ".sqlite3",
     ".token",
 }
-PACKAGED_UI_DATA_FILES = frozenset(
-    {
-        "data/share/skill2workflow/web/app.js",
-        "data/share/skill2workflow/web/control.css",
-        "data/share/skill2workflow/web/control.html",
-        "data/share/skill2workflow/web/control.js",
-        "data/share/skill2workflow/web/index.html",
-        "data/share/skill2workflow/web/input-review.js",
-        "data/share/skill2workflow/web/styles.css",
-        "data/share/skill2workflow/web/vendor/litegraph-0.7.18/LICENSE",
-        "data/share/skill2workflow/web/vendor/litegraph-0.7.18/README.md",
-        "data/share/skill2workflow/web/vendor/litegraph-0.7.18/litegraph.css",
-        "data/share/skill2workflow/web/vendor/litegraph-0.7.18/litegraph.min.js",
-        "data/share/skill2workflow/examples/control-plane-snapshot.json",
-        "data/share/skill2workflow/examples/workflows/approval-flow.litegraph.json",
-        "data/share/skill2workflow/examples/workflows/approval-flow.workflow.json",
-        "data/share/skill2workflow/examples/workflows/customer-service-escalation.litegraph.json",
-        "data/share/skill2workflow/examples/workflows/customer-service-escalation.workflow.json",
-        "data/share/skill2workflow/examples/workflows/http-connector.litegraph.json",
-        "data/share/skill2workflow/examples/workflows/http-connector.workflow.json",
-        "data/share/skill2workflow/examples/workflows/http-action-flow.litegraph.json",
-        "data/share/skill2workflow/examples/workflows/http-action-flow.workflow.json",
-        "data/share/skill2workflow/examples/workflows/http-operation-retry.litegraph.json",
-        "data/share/skill2workflow/examples/workflows/http-operation-retry.workflow.json",
-        "data/share/skill2workflow/examples/workflows/operations-analysis.litegraph.json",
-        "data/share/skill2workflow/examples/workflows/operations-analysis.workflow.json",
-        "data/share/skill2workflow/examples/workflows/risk-review.litegraph.json",
-        "data/share/skill2workflow/examples/workflows/risk-review.workflow.json",
-        "data/share/skill2workflow/examples/workflows/sales-follow-up.litegraph.json",
-        "data/share/skill2workflow/examples/workflows/sales-follow-up.workflow.json",
-        "data/share/skill2workflow/examples/workflows/two-stage-http.litegraph.json",
-        "data/share/skill2workflow/examples/workflows/two-stage-http.workflow.json",
-    }
-)
+_MAX_RECEIPT_BYTES = 8 * 1024 * 1024
+_MISMATCH = "wheel does not match the expected release manifest"
 
 
-# These are CLI examples, not additional HTTP routes.
-PACKAGED_EXAMPLE_SKILL_FILES = frozenset(
-    f"data/share/skill2workflow/examples/skills/{name}/SKILL.md" for name in (
-        "approval-flow", "customer-service-escalation", "http-action-flow",
-        "http-operation-retry", "operations-analysis", "risk-review", "sales-follow-up", "two-stage-http",
-    )
-)
+def _assets(*paths: str):
+    return frozenset("data/share/skill2workflow/" + path for path in paths)
+
+
+def _workflows(*names: str):
+    return _assets(*(f"examples/workflows/{name}.{kind}.json"
+                     for name in names for kind in ("workflow", "litegraph")))
+
+
+def _skills(*names: str):
+    return _assets(*(f"examples/skills/{name}/SKILL.md" for name in names))
+
+
+_INITIAL_SKILLS = _skills("approval-flow", "customer-service-escalation", "http-action-flow", "operations-analysis",
+                          "risk-review", "sales-follow-up", "two-stage-http")
+_RETRY_SKILL = _skills("http-operation-retry")
+PACKAGED_EXAMPLE_SKILL_FILES = _INITIAL_SKILLS | _RETRY_SKILL
 PACKAGED_SERVICE_CONFIG_SCHEMA = "data/share/skill2workflow/schemas/service-config-0.2.0.schema.json"
-PACKAGED_DATA_FILES = PACKAGED_UI_DATA_FILES | PACKAGED_EXAMPLE_SKILL_FILES | {PACKAGED_SERVICE_CONFIG_SCHEMA}
-_RETRY_EXAMPLE_FILES = {
-    "data/share/skill2workflow/examples/skills/http-operation-retry/SKILL.md",
-    "data/share/skill2workflow/examples/workflows/http-operation-retry.workflow.json",
-    "data/share/skill2workflow/examples/workflows/http-operation-retry.litegraph.json",
-}
-_PRE_RETRY_DATA_FILES = PACKAGED_DATA_FILES - _RETRY_EXAMPLE_FILES
-_PRE_CONFIG_SCHEMA_DATA_FILES = _PRE_RETRY_DATA_FILES - {PACKAGED_SERVICE_CONFIG_SCHEMA}
+
+# Append complete, observed data-area changes in order; never infer an old
+# wheel by subtracting optional files from today's allowlist. Within each
+# pair the first group is public UI data; the second is for the local CLI.
+_NONE = frozenset()
+_DATA_ADDITIONS = (
+    (_assets("web/app.js", "web/control.css", "web/control.html", "web/index.html", "web/styles.css",
+             "examples/control-plane-snapshot.json") |
+     _workflows("approval-flow", "customer-service-escalation", "http-connector", "operations-analysis",
+                "risk-review", "sales-follow-up"), _NONE),
+    (_assets(*(f"web/vendor/litegraph-0.7.18/{name}"
+               for name in ("LICENSE", "README.md", "litegraph.css", "litegraph.min.js"))), _NONE),
+    (_assets("web/control.js"), _NONE),
+    (_workflows("http-action-flow"), _NONE),
+    (_assets("web/input-review.js"), _NONE),
+    (_workflows("two-stage-http"), _INITIAL_SKILLS),
+    (_NONE, frozenset({PACKAGED_SERVICE_CONFIG_SCHEMA})),
+    (_workflows("http-operation-retry"), _RETRY_SKILL),
+    (_assets("web/editor-helper.js"), _NONE),
+    (_assets("web/editor-json.js"), _NONE),
+)
+_DATA_LAYOUTS = tuple(accumulate((ui | cli for ui, cli in _DATA_ADDITIONS), frozenset.union))
+PACKAGED_DATA_FILES = _DATA_LAYOUTS[-1]
+PACKAGED_UI_DATA_FILES = frozenset().union(*(ui for ui, _ in _DATA_ADDITIONS))
 
 
-def build_release_manifest(wheel: Path) -> Dict[str, object]:
+def _read_regular_bytes(path: Path, *, limit=None, expected_size=None):
+    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | getattr(os, "O_NONBLOCK", 0))) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or (limit is not None and info.st_size > limit):
+            raise ValueError("not an admissible regular file")
+        if expected_size is not None and info.st_size != expected_size:
+            raise RuntimeError(_MISMATCH)
+        raw = stream.read(info.st_size + 1)
+    if len(raw) != info.st_size:
+        raise ValueError("file changed size during inspection")
+    return raw
+
+
+def build_release_manifest(wheel: Path, *, expected_artifact=None) -> Dict[str, object]:
     """Return a deterministic, independently verifiable wheel manifest."""
 
     wheel = Path(wheel).resolve()
     try:
-        raw_wheel = wheel.read_bytes()
-        with zipfile.ZipFile(wheel) as archive:
+        expected_size = None
+        if expected_artifact is not None:
+            expected_size = expected_artifact.get("size_bytes")
+            if expected_artifact.get("filename") != wheel.name or type(expected_size) is not int or expected_size < 0:
+                raise RuntimeError(_MISMATCH)
+        raw_wheel = _read_regular_bytes(wheel, expected_size=expected_size)
+        artifact = {"filename": wheel.name, "size_bytes": len(raw_wheel), "sha256": hashlib.sha256(raw_wheel).hexdigest()}
+        if expected_artifact is not None and artifact != expected_artifact:
+            raise RuntimeError(_MISMATCH)
+        # Bind the archive digest and member digests to the very same bytes,
+        # even if a build replaces the path during inspection.
+        with zipfile.ZipFile(BytesIO(raw_wheel)) as archive:
             all_infos = archive.infolist()
             if any(_is_symlink(info) for info in all_infos):
                 raise RuntimeError("wheel contains a symlink member")
@@ -115,7 +134,7 @@ def build_release_manifest(wheel: Path) -> Dict[str, object]:
                 }
                 # Provenance for an existing wheel uses its original inventory.
                 # The current build qualifier separately requires all current assets.
-                if data_members not in (PACKAGED_DATA_FILES, _PRE_RETRY_DATA_FILES, _PRE_CONFIG_SCHEMA_DATA_FILES):
+                if data_members not in _DATA_LAYOUTS:
                     raise RuntimeError("wheel data area contains unexpected or missing members")
 
             metadata_name = f"{dist_info}/METADATA"
@@ -146,16 +165,12 @@ def build_release_manifest(wheel: Path) -> Dict[str, object]:
                 )
 
             wheel_tags = _wheel_tags(archive, dist_info, names)
-    except (OSError, UnicodeDecodeError, zipfile.BadZipFile) as error:
+    except (OSError, ValueError, zipfile.BadZipFile) as error:
         raise RuntimeError("wheel contents could not be inspected") from error
 
     return {
         "schema_version": MANIFEST_SCHEMA_VERSION,
-        "artifact": {
-            "filename": wheel.name,
-            "size_bytes": len(raw_wheel),
-            "sha256": hashlib.sha256(raw_wheel).hexdigest(),
-        },
+        "artifact": artifact,
         "distribution": {
             "name": name,
             "version": version,
@@ -166,6 +181,26 @@ def build_release_manifest(wheel: Path) -> Dict[str, object]:
         },
         "files": entries,
     }
+
+
+def verify_current_wheel_sources(manifest: Dict[str, object], repo: Path) -> None:
+    """Check a freshly built manifest against the checkout, not historical wheels."""
+    entries = {entry["path"]: entry for entry in manifest["files"]}
+    src = repo / "src"
+    modules = {path.relative_to(src).as_posix(): path for path in (src / _PACKAGE_ROOT).rglob("*.py")
+               if "__pycache__" not in path.relative_to(src).parts}
+    if (f"{_PACKAGE_ROOT}/__init__.py" not in modules or
+            {key for key in entries if key.startswith(_PACKAGE_ROOT + "/")} != modules.keys()):
+        raise RuntimeError("wheel runtime module inventory differs from checkout")
+    prefix = f"{_PACKAGE_ROOT}-{manifest['distribution']['version']}.data/"
+    assets = {prefix + name: repo / name.removeprefix("data/share/skill2workflow/") for name in PACKAGED_DATA_FILES}
+    if {key for key in entries if key.startswith(prefix)} != assets.keys():
+        raise RuntimeError("wheel is missing packaged assets required by the current checkout")
+    for name, path in {**modules, **assets}.items():
+        entry = entries[name]
+        if (not path.is_file() or path.stat().st_size != entry["size_bytes"]
+                or hashlib.sha256(path.read_bytes()).hexdigest() != entry["sha256"]):
+            raise RuntimeError(f"wheel payload differs from checkout: {path.relative_to(repo).as_posix()}")
 
 
 def write_release_manifest(output: Path, manifest: Dict[str, object]) -> None:
@@ -195,15 +230,54 @@ def write_release_manifest(output: Path, manifest: Dict[str, object]) -> None:
                 pass
 
 
+def verify_release_manifest(wheel: Path, expected: Path) -> Dict[str, object]:
+    """Compare the whole receipt, including file order, without rewriting it."""
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError
+        return obj
+
+    def bounded_integer(value):
+        if len(value) > 20:  # ZIP64 sizes have at most 20 decimal digits.
+            raise ValueError
+        return int(value)
+
+    def non_integer(_value):
+        raise ValueError
+
+    try:
+        raw = _read_regular_bytes(expected, limit=_MAX_RECEIPT_BYTES)
+        saved = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                           parse_int=bounded_integer, parse_float=non_integer, parse_constant=non_integer)
+        canonical = json.dumps(saved, sort_keys=True)
+    except (OSError, ValueError, RecursionError):
+        raise ValueError("invalid or unreadable expected manifest: use a regular UTF-8 JSON file up to 8 MiB") from None
+    if not isinstance(saved, dict) or not isinstance(saved.get("artifact"), dict):
+        raise RuntimeError(_MISMATCH)
+    manifest = build_release_manifest(wheel, expected_artifact=saved["artifact"])
+    # Ordinary Python equality treats false and a zero byte length as equal.
+    if canonical != json.dumps(manifest, sort_keys=True):
+        raise RuntimeError(_MISMATCH)
+    return manifest
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="release_manifest",
         description="Create a value-free provenance manifest for one wheel.",
     )
     parser.add_argument("--wheel", type=Path, required=True)
-    parser.add_argument("--output", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--output", type=Path, help="Write a new manifest")
+    mode.add_argument("--verify", type=Path, metavar="MANIFEST", help="Compare with an existing trusted manifest without writing files")
     args = parser.parse_args(argv)
     try:
+        if args.verify is not None:
+            manifest = verify_release_manifest(args.wheel, args.verify)
+            print(json.dumps({"status": "verified", "artifact_sha256": manifest["artifact"]["sha256"],
+                              "file_count": len(manifest["files"])}, indent=2))
+            return 0
         manifest = build_release_manifest(args.wheel)
         if args.output:
             write_release_manifest(args.output, manifest)

@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/workflow-explanation-page-0.1.0.json",
+  "title": "Local static node review page",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "workflow_checksum", "node_count", "edge_count", "entry_index", "page", "page_size", "page_count", "next_page", "review_index", "nodes"],
+  "properties": {
+    "schema_version": {"const": "skill2workflow-workflow-explanation-page-0.1.0"},
+    "workflow_checksum": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "node_count": {"type": "integer", "minimum": 1, "maximum": 10000},
+    "edge_count": {"type": "integer", "minimum": 0, "maximum": 20000},
+    "entry_index": {"$ref": "#/$defs/index"},
+    "page": {"$ref": "#/$defs/page"},
+    "page_size": {"const": 20},
+    "page_count": {"$ref": "#/$defs/page"},
+    "next_page": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/page"}]},
+    "review_index": {
+      "type": "object", "additionalProperties": false,
+      "required": ["approval_waits", "http_target_issues", "retrying_tool_calls"],
+      "properties": {
+        "approval_waits": {"$ref": "#/$defs/matches"},
+        "http_target_issues": {"$ref": "#/$defs/matches"},
+        "retrying_tool_calls": {"$ref": "#/$defs/matches"}
+      }
+    },
+    "nodes": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"$ref": "#/$defs/node"}}
+  },
+  "$defs": {
+    "page": {"type": "integer", "minimum": 1, "maximum": 500},
+    "index": {"type": "integer", "minimum": 0, "maximum": 9999},
+    "optionalIndex": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/index"}]},
+    "matches": {
+      "type": "object", "additionalProperties": false, "required": ["count", "first_index", "next_index"],
+      "properties": {
+        "count": {"type": "integer", "minimum": 0, "maximum": 10000},
+        "first_index": {"$ref": "#/$defs/optionalIndex"},
+        "next_index": {"$ref": "#/$defs/optionalIndex"}
+      }
+    },
+    "node": {
+      "type": "object", "additionalProperties": false,
+      "required": ["index", "behavior", "http_target_issue", "repair_pointer", "retry", "connector_metadata_only", "source", "transitions"],
+      "properties": {
+        "index": {"$ref": "#/$defs/index"},
+        "behavior": {
+          "enum": ["advance", "complete", "fail", "wait_for_approval", "http_action", "http_assertion",
+                   "manual_binding_refused", "registered_connector", "record_verification", "record_only"]
+        },
+        "http_target_issue": {"enum": [null, "missing_request", "missing_url", "invalid_url"]},
+        "repair_pointer": {"type": ["string", "null"], "pattern": "^/nodes/[0-9]{1,4}/connector/request(/url)?$"},
+        "retry": {
+          "type": ["object", "null"], "additionalProperties": false, "required": ["max_attempts", "backoff_ms"],
+          "properties": {
+            "max_attempts": {"type": "integer", "minimum": 0},
+            "backoff_ms": {"type": "integer", "minimum": 0, "maximum": 60000}
+          }
+        },
+        "connector_metadata_only": {"type": "boolean"},
+        "source": {
+          "oneOf": [
+            {"type": "null"},
+            {"const": {"line": null, "origin": "generated_review"}},
+            {"type": "object", "additionalProperties": false, "required": ["line", "origin"],
+             "properties": {"line": {"type": "integer", "minimum": 1, "maximum": 2097152},
+                            "origin": {"enum": ["recorded", "explicit", "inferred"]}}}
+          ]
+        },
+        "transitions": {
+          "type": "object", "additionalProperties": false, "required": ["success", "failure", "fallback"],
+          "properties": {
+            "success": {"$ref": "#/$defs/optionalIndex"},
+            "failure": {"$ref": "#/$defs/optionalIndex"},
+            "fallback": {"$ref": "#/$defs/optionalIndex"}
+          }
+        }
+      }
+    }
+  }
+}

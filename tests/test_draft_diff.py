@@ -27,6 +27,133 @@ def invoke(*args):
 
 
 class DraftDiffTests(TestCase):
+    def test_skill_diff_matches_exact_compilations_and_locates_approval_request_and_retry_edits(self):
+        from skill2workflow.compiler import compile_ir_to_workflow
+        from skill2workflow.parser import parse_skill_file
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a, b = root / 'private-before.md', root / 'private-after.md'
+            request = {"request": {"url": "https://example.invalid/private-before"}}
+            def source(approval, gap):
+                return ('## Steps\n1. Prepare\n2. Decide' + approval + '\n' + gap
+                        + '3. Submit <!-- skill2workflow: http ' + json.dumps(request) + ' -->\n')
+            a.write_text(source('', ''), encoding='utf-8')
+            request['request']['url'] = 'https://example.invalid/private-after'
+            request['retry'] = {'max_attempts': 1, 'backoff_ms': 25}
+            b.write_text(source(' <!-- skill2workflow: human_gate -->', '\n'), encoding='utf-8')
+            old, new = (compile_ir_to_workflow(parse_skill_file(p)) for p in (a, b))
+            with patch('socket.getaddrinfo', side_effect=AssertionError('network access')):
+                code, result, err = invoke('--skills', a, b)
+                self.assertEqual((code, err), (0, ''))
+                report = json.loads(result)
+                self.assertEqual(report['to']['candidate_checksum'], publication_candidate_checksum(new))
+                self.assertEqual(report['from']['candidate_checksum'], publication_candidate_checksum(old))
+                self.assertEqual(set(root.iterdir()), {a, b})
+                code, text, err = invoke('--skills', a, b, '--format', 'text')
+            self.assertEqual((code, err), (0, ''))
+            self.assertIn('Source-location-only nodes: 1', text)
+            self.assertNotIn('Changed node "node_001_prepare"', text)
+            self.assertIn('Before line 3: records progress only', text)
+            self.assertIn('After line 3: waits for approval', text)
+            self.assertIn('Before line 4: HTTP action; at most 1 dispatch attempt per visit', text)
+            self.assertIn('After line 5: HTTP action; at most 2 dispatch attempts per visit; 25 ms before each retry', text)
+            self.assertIn('HTTP request changed: url', text)
+            for private in (str(root), 'private-before', 'private-after', 'https://'):
+                self.assertNotIn(private, text + result)
+            for name, data in (('a.json', old), ('b.json', new)):
+                (root / name).write_text(json.dumps(data), encoding='utf-8')
+            self.assertEqual(invoke(root / 'a.json', root / 'b.json'), (0, result, ''))
+
+    def test_copied_skill_locations_do_not_get_mistaken_for_behavior_or_hidden_from_the_pins(self):
+        with TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / 'first.md', Path(tmp) / 'second.md'
+            a.write_text('## Steps\n1. Prepare\n2. Run command\n', encoding='utf-8')
+            b.write_text('\n' + a.read_text(encoding='utf-8'), encoding='utf-8')
+            code, text, err = invoke('--skills', a, b, '--format', 'text')
+            self.assertEqual((code, err), (0, ''))
+            self.assertIn('Source-location-only nodes: 2', text)
+            self.assertIn('No other structural changes', text)
+            report = json.loads(invoke('--skills', a, b)[1])
+            self.assertTrue(report['changed'])
+            self.assertNotEqual(report['from']['candidate_checksum'], report['to']['candidate_checksum'])
+            b.write_text(b.read_text(encoding='utf-8').replace('2. Run command', '2. Send result'), encoding='utf-8')
+            text = invoke('--skills', a, b, '--format', 'text')[1]
+            self.assertIn('Removed node "node_002_run_command"', text)
+            self.assertIn('Before line 3: HTTP action; request missing', text)
+            self.assertIn('Added node "node_002_send_result"', text)
+            self.assertIn('After line 4: records progress only', text)
+            self.assertNotIn('No other structural changes', text)
+
+    def test_skill_diff_warns_on_generated_steps_and_refuses_bad_sources_by_side(self):
+        with TemporaryDirectory() as tmp:
+            good, bad = Path(tmp) / 'private-good.md', Path(tmp) / 'private-bad.md'
+            good.write_text('Only private narrative.\n', encoding='utf-8')
+            code, text, err = invoke('--skills', good, good, '--format', 'text')
+            self.assertEqual((code, err), (0, ''))
+            for side in ('Before', 'After'):
+                self.assertIn(side + ': no supported ordered steps; compared the generated review step', text)
+            bad.write_text('## Steps\n1. Review skill guidance\n', encoding='utf-8')
+            code, text, err = invoke('--skills', good, bad, '--format', 'text')
+            self.assertEqual((code, err), (0, ''))
+            self.assertIn('After line 2: records progress only', text)
+            self.assertNotIn('Source-location-only nodes', text)
+            for bad_source in (b'\xff', b'{"private":"value"}', b'---\nname: x\nname: private\n---\n'):
+                bad.write_bytes(bad_source)
+                for a, b, side in ((bad, good, 'from'), (good, bad, 'to')):
+                    code, out, err = invoke('--skills', a, b)
+                    self.assertEqual((code, out), (1, ''))
+                    self.assertIn(side + ' Skill', err)
+                    self.assertNotIn('private', err)
+            self.assertEqual(set(Path(tmp).iterdir()), {good, bad})
+
+    def test_skill_diff_pin_accepts_same_compiled_path_but_not_a_moved_or_edited_candidate(self):
+        from tests.test_example_skill_cli import run_cli
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a, b = root / "before.md", root / "after.md"
+            a.write_text("## Steps\n1. Prepare\n", encoding="utf-8")
+            b.write_text("## Steps\n1. Prepare\n2. Ask for approval\n", encoding="utf-8")
+            reviewed = run_cli(root, "diff", "--skills", a.name, b.name)
+            self.assertEqual((reviewed.returncode, reviewed.stderr), (0, b""))
+            pin = json.loads(reviewed.stdout)["to"]["candidate_checksum"]
+            def publish(source_argument, state):
+                built = run_cli(root, "compile", source_argument, "-o", "candidate.json")
+                self.assertEqual((built.returncode, built.stderr), (0, b""))
+                return run_cli(root, "publish", "candidate.json", "--state-dir", state,
+                               "--storage", "sqlite", "--expected-candidate-checksum", pin)
+            accepted = publish(b.name, "accepted")
+            self.assertEqual((accepted.returncode, accepted.stderr), (0, b""))
+            self.assertEqual(json.loads(accepted.stdout)["checksum"], pin)
+            # Even the same file under a different source path changes the exact DSL.
+            refused = publish(str(b), "moved")
+            self.assertEqual((refused.returncode, refused.stdout), (1, b""))
+            self.assertFalse((root / "moved").exists())
+            b.write_text(b.read_text(encoding="utf-8") + "3. Send result\n", encoding="utf-8")
+            refused = publish(b.name, "edited")
+            self.assertEqual((refused.returncode, refused.stdout), (1, b""))
+            self.assertFalse((root / "edited").exists())
+
+    def test_expanded_skill_operand_respects_the_same_size_limit_as_its_saved_dsl(self):
+        from tests.test_skill_preflight import invoke as command
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            small, large, compiled = root / 'short.md', root / 'expanded.md', root / 'saved.json'
+            small.write_text('## Steps\n1. Start work\n', encoding='utf-8')
+            large.write_text('## Steps\n1. Start work\n2. 审核资料\n', encoding='utf-8')
+            self.assertEqual(command('compile', large, '-o', compiled)[0], 0)
+            length = compiled.stat().st_size
+            with patch.object(cli, 'MAX_CLI_JSON_DOCUMENT_BYTES', length):
+                self.assertEqual(invoke('--skills', small, large)[0], 0)
+            with patch.object(cli, 'MAX_CLI_JSON_DOCUMENT_BYTES', length - 1):
+                for a, b, side in ((large, small, 'from'), (small, large, 'to')):
+                    code, out, err = invoke('--skills', a, b)
+                    self.assertEqual((code, out), (1, ''))
+                    self.assertIn(side + ' Skill expands beyond', err)
+                    self.assertNotIn(str(root), err)
+
     def test_same_version_drafts_locate_typed_changes_and_bind_the_candidate(self):
         before = json.loads(FIXTURE.read_bytes())
         node = next(n for n in before["nodes"] if n["id"] == "call_api")
@@ -56,6 +183,7 @@ class DraftDiffTests(TestCase):
             code, text, err = invoke(a, b, "--format", "text")
             self.assertEqual((code, err), (0, ""))
             self.assertIn('Changed node "call_api": title, connector.request, other', text)
+            self.assertIn('  HTTP request changed: body\n', text)
             self.assertIn(report["to"]["candidate_checksum"], text)
             for output in (out, text):
                 for private in ("private-", "https://", str(root)):
@@ -137,6 +265,13 @@ class DraftDiffTests(TestCase):
             self.assertEqual(json.loads(out)["changed_node_fields"], [{
                 "id": node["id"], "fields": ["connector.credentials", "connector.assertions", "connector.other"],
             }])
+            node["connector"]["request"]["url"] = "https://example.invalid/private-status"
+            b.write_text(json.dumps(after), encoding="utf-8")
+            code, text, err = invoke(a, b, "--format", "text")
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("  HTTP request changed: url\n", text)
+            self.assertNotIn("private", text)
+            self.assertNotIn("https://", text)
 
     def test_text_quotes_identifiers_and_limits_fail_without_partial_output(self):
         before = json.loads(FIXTURE.read_bytes())

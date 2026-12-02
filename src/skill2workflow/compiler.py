@@ -58,7 +58,6 @@ def compile_ir_to_workflow(ir: Dict[str, object]) -> Workflow:
         }
     ]
 
-    step_ids = []
     for index, step in enumerate(steps, start=1):
         title = str(step["title"])
         detail = str(step.get("detail") or "")
@@ -86,7 +85,6 @@ def compile_ir_to_workflow(ir: Dict[str, object]) -> Workflow:
         elif explicit_type is not None and explicit_type != "human_gate":
             raise ValueError("Unsupported explicit Skill step type")
         node_type = explicit_type or _node_type_for_step(f"{title} {detail}")
-        step_ids.append(node_id)
         source = {
             "file": ir.get("source_path", "SKILL.md"),
             "kind": "ordered_step",
@@ -113,6 +111,23 @@ def compile_ir_to_workflow(ir: Dict[str, object]) -> Workflow:
             node["connector"] = connector
         nodes.append(node)
 
+    # At this point nodes is the ordered success path: start, then the
+    # compiled steps. Wire it directly before appending either terminal.
+    edges = []
+    for index, node in enumerate(nodes, start=1):
+        source = node["id"]
+        target = nodes[index]["id"] if index < len(nodes) else "end"
+        edges.append(
+            {
+                "id": f"edge_{index:03d}_{source}_to_{target}",
+                "from": source,
+                "to": target,
+                "condition": None,
+                "label": "next",
+            }
+        )
+        node["on_success"] = target
+
     nodes.extend(
         [
             {
@@ -129,20 +144,6 @@ def compile_ir_to_workflow(ir: Dict[str, object]) -> Workflow:
             },
         ]
     )
-
-    sequence = ["start"] + step_ids + ["end"]
-    edges = []
-    for index, (source, target) in enumerate(zip(sequence, sequence[1:]), start=1):
-        edges.append(
-            {
-                "id": f"edge_{index:03d}_{source}_to_{target}",
-                "from": source,
-                "to": target,
-                "condition": None,
-                "label": "next",
-            }
-        )
-        _node_by_id(nodes, source)["on_success"] = target
 
     for node in nodes:
         if node["type"] in {"step", "human_gate", "tool_call", "verification", "instruction"}:
@@ -922,13 +923,6 @@ def _action_for_node(node_type: str, title: str) -> Dict[str, str]:
     if node_type == "verification":
         return {"kind": "verification", "instruction": title}
     return {"kind": "agent_instruction", "instruction": title}
-
-
-def _node_by_id(nodes: List[Dict[str, object]], node_id: str) -> Dict[str, object]:
-    for node in nodes:
-        if node["id"] == node_id:
-            return node
-    raise KeyError(node_id)
 
 
 def _reachable_nodes(node_map: Dict[object, Dict[str, object]], entry: str) -> Set[str]:

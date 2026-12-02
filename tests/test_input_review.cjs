@@ -11,7 +11,7 @@ class Element {
   replaceChildren(...children) { this.children = children; this.textContent = ''; }
   addEventListener(name, callback) { this.events[name] = callback; }
   setAttribute(name, value) { this[name] = value; }
-  dispatch(name) { if (this.events[name]) this.events[name](); }
+  dispatch(name) { if (this.events[name]) return this.events[name](); }
   focus() { this.focused = true; }
   set innerHTML(value) { throw new Error('Input review must not interpret markup'); }
 }
@@ -33,6 +33,84 @@ function response(payload, status = 200) {
   return { ok: status >= 200 && status < 300, status,
     headers: { get: () => String(bytes.length) }, body: new ReadableStream({ start(c) { c.enqueue(bytes); c.close(); } }) };
 }
+const mappingMedia = 'application/vnd.skill2workflow.draft-mapping-review.v1+json';
+test('checked mapping ordinals point to the right declaration; old servers keep their bare report', async () => {
+  const calls = [], {context,elements,review} = setup(undefined, undefined, {
+    requestNavigator: () => (...args) => {calls.push(args); return true;},
+  });
+  const node = context.workflow.nodes[0];
+  Object.assign(node, {type:'tool_call', metadata:{source:{kind:'ordered_step',line:8}}, connector:{id:'http_assert',
+    request:{url:'https://example.invalid',input_mapping:[
+      {from:'/input/id',to:'/body/id'}, {from:'/input/private-field',to:'/query/private-target'}]}}});
+  const r = report(context.workflow,false);
+  r.schema_version='skill2workflow-workflow-preflight-0.2.0';
+  r.issues=[{code:'http_query_value_invalid',severity:'error',node_id:node.id,path:['connector','request','input_mapping']}];
+  let indices = [1], negotiated = true, requests = 0;
+  context.fetch = async (_url, opts) => {
+    requests++;
+    assert.ok(opts.headers.Accept.includes(mappingMedia));
+    const res = response(negotiated ? {report:r,mapping_indices:indices} : r);
+    const get = res.headers.get;
+    res.headers.get = key => key === 'Content-Type' ? (negotiated ? mappingMedia : 'application/json') : get(key);
+    return res;
+  };
+  elements.httpChecks.checked = true; elements.input.value = '{"private-field":{}}';
+  await review.check();
+  assert.equal(elements.status.dataset.state,'blocked');
+  const [reason,button] = elements.issues.children[0].children;
+  assert.match(reason.textContent,/\/nodes\/0\/connector\/request\/input_mapping\/1\/from \(recorded Skill line 8\)/);
+  assert.doesNotMatch(reason.textContent,/private-/);
+  button.dispatch('click'); assert.deepEqual(calls,[[node.id,'http_query_value_invalid',1]]);
+  assert.equal(requests,1);
+  elements.input.value='{}'; button.dispatch('click'); assert.equal(calls.length,1);
+  assert.equal(elements.status.dataset.state,'unchecked');
+  for (indices of [[], [null], [0], [true], [2], ['private-canary']]) {
+    await review.check(); assert.equal(elements.status.dataset.state,'error');
+    assert.equal(elements.issues.children.length,0);
+  }
+  negotiated=false; await review.check();
+  assert.equal(elements.status.dataset.state,'blocked');
+  assert.doesNotMatch(text(elements.issues),/Source field:|Inspect:|private-/);
+});
+test('mapping review distinguishes a source field, literal body, aggregate request and non-HTTP connector', async () => {
+  const calls = [], {context,elements,review} = setup(undefined, undefined, {
+    requestNavigator: () => (...args) => { calls.push(args); return true; },
+  });
+  const node = context.workflow.nodes[0], entries = [
+    {from:'/input/items/0/a~1b',to:'/query/item'}, {from:'/input/obj',to:'/body/parent/name'}];
+  Object.assign(node,{type:'tool_call',connector:{id:'http',request:{input_mapping:entries}}});
+  context.workflow.input_schema.properties.items = {type:'array',items:{type:'object',properties:{'a/b':{type:'array'}}}};
+  const r = report(context.workflow,false), issue = r.issues[0];
+  r.schema_version = 'skill2workflow-workflow-preflight-0.2.0';
+  let index;
+  context.fetch = async () => {
+    const res = response({report:r,mapping_indices:[index]}), get = res.headers.get;
+    res.headers.get = key => key === 'Content-Type' ? mappingMedia : get(key);
+    return res;
+  };
+  elements.httpChecks.checked = true;
+  for (const [code,at,pointer] of [
+    ['http_query_value_invalid',0,'/input_mapping/0/from'],
+    ['http_body_parent_invalid',1,'/input_mapping/1/to'],
+    ['http_body_parent_invalid',null,'/body'],
+    ['http_body_too_large',null,''], ['http_url_too_large',null,''],
+  ]) {
+    node.connector.request.body = code === 'http_body_parent_invalid' && at === null ? [] : {};
+    issue.code = code; issue.path = ['connector','request','input_mapping']; index = at;
+    await review.check(); assert.equal(elements.status.dataset.state,'blocked');
+    const [reason,button] = elements.issues.children[0].children;
+    assert.ok(reason.textContent.includes('Source field: /nodes/0/connector/request' + pointer + '.'));
+    if (code === 'http_query_value_invalid') assert.match(reason.textContent,/schema requires an array/);
+    button.dispatch('click'); assert.deepEqual(calls.at(-1),[node.id,code,at]);
+  }
+  index = 0; await review.check();
+  assert.equal(elements.status.dataset.state,'error'); // No single ordinal for a combined URL limit.
+  node.connector.id='custom'; index=null; issue.code='required_mapping_input_missing';
+  issue.path=['connector','request','input_mapping',1,'from'];
+  await review.check(); assert.equal(elements.status.dataset.state,'blocked');
+  assert.match(text(elements.issues), /Missing required mapping source/);
+  assert.doesNotMatch(text(elements.issues), /Inspect:|Source field:/);
+});
 function invalid(workflow, code, errorPath) {
   const result = report(workflow, false);
   result.input = { status: 'invalid', error_code: code, error_path: errorPath };
@@ -40,17 +118,128 @@ function invalid(workflow, code, errorPath) {
   return result;
 }
 function setup(fetcher, clock={setTimeout,clearTimeout}, reviewOptions={}) {
-  const elements = Object.fromEntries(['panel', 'summary', 'fields', 'schema', 'schemaDetails', 'input', 'httpChecks', 'requests', 'check', 'clear', 'status', 'issues'].map(key => [key, new Element()]));
+  const elements = Object.fromEntries(['panel', 'summary', 'fields', 'schema', 'schemaDetails', 'input', 'file', 'loadFile', 'httpChecks', 'requests', 'check', 'clear', 'status', 'issues'].map(key => [key, new Element()]));
   const context = { window: {}, document: { createElement: () => new Element() }, TextEncoder, TextDecoder,
     AbortController, setTimeout:clock.setTimeout, clearTimeout:clock.clearTimeout,
     fetch: fetcher || (async () => response(report(context.workflow))), workflow: draft() };
   vm.createContext(context);
+  require('./load_editor_json.js')(context);
+  context.window.skill2workflowEditorHelper={post:(url,options)=>context.fetch(url,options)};
   vm.runInContext(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '', context);
   assert.equal(typeof context.window.skill2workflowInputReview?.create, 'function', 'Actual input-review module must exist');
   const review = context.window.skill2workflowInputReview.create({ elements, getWorkflow: () => context.workflow, ...reviewOptions });
   review.reset(context.workflow);
   return { context, elements, review };
 }
+
+function chooseInput(ui, file) {
+  const picker = ui.elements.file;
+  picker.files = file ? [file] : [];
+  picker.value = file ? 'private-file-canary.json' : '';
+  return picker.dispatch('change');
+}
+
+function fileReader(ui, read = blob => blob.arrayBuffer()) {
+  // FileReader is a browser API, not a Node runtime dependency.
+  ui.context.FileReader = class {
+    readAsArrayBuffer(blob) { read(blob).then(value => {
+      this.result = value; this.onload?.(); this.onloadend?.();
+    }, () => { this.onerror?.(); this.onloadend?.(); }); }
+    abort() { this.onabort?.(); this.onloadend?.(); }
+  };
+}
+
+test('load input file stages only a complete UTF-8 object, preserving previous text on refusal', async () => {
+  let posts = 0, reads = 0;
+  const ui = setup(async () => { posts++; return response(report(ui.context.workflow)); });
+  fileReader(ui, blob => { reads++; return blob.arrayBuffer(); });
+  const {elements:e,review} = ui, raw = '{"id":"💚","amount":1' + '0'.repeat(309) + '}';
+  e.input.value = '{"existing":true}';
+  await chooseInput(ui, new Blob([raw]));
+  assert.equal(e.input.value,raw); assert.equal(e.file.value,''); assert.equal(posts,0);
+  assert.equal(e.status.dataset.state,'unchecked'); assert.match(e.status.textContent,/loaded.*not checked/i);
+  await review.check(); assert.equal(posts,1);
+  for (const [blob,reason] of [
+    [new Blob(['']),/contain.*object/i], [new Blob([' \r\n']),/contain.*object/i],
+    [new Blob(['{}x']),/valid JSON/i], [new Blob(['[]']),/JSON object/i],
+    [new Blob(['{"q":1,\n"q":2}']),/repeated field.*line 2 of the selected file/i],
+    [new Blob([Uint8Array.of(0xc3,0x28)]),/UTF-8/i], [new Blob(['\ufeff{}']),/JSON|BOM/i],
+    [new Blob([' '.repeat(1048577)]),/1 MiB/i],
+  ]) {
+    const before = reads; await chooseInput(ui,blob);
+    assert.equal(e.input.value,raw); assert.equal(e.status.dataset.state,'error');
+    assert.match(e.status.textContent,reason); assert.match(e.status.textContent,/kept/i);
+    assert.doesNotMatch(e.status.textContent,/private-file-canary|existing|💚/);
+    assert.equal(e.issues.children.length,0); assert.equal(e.file.value,''); assert.equal(posts,1);
+    if (blob.size > 1048576) assert.equal(reads,before);
+  }
+  const before = e.status.textContent;
+  await chooseInput(ui,null); assert.equal(e.status.textContent,before);
+  review.reset(null); assert.equal(e.loadFile.disabled,true);
+  const held = reads; await chooseInput(ui,new Blob([raw])); assert.equal(reads,held);
+  review.reset(ui.context.workflow); assert.equal(e.loadFile.disabled,false);
+});
+
+test('an unfinished file read cannot submit old input or overwrite a newer edit, selection or workflow', async () => {
+  for (const action of ['type','clear','replace','new file','silent edit','draft edit','mode']) {
+    let finish, posts = 0;
+    const ui = setup(async () => { posts++; return response(report(ui.context.workflow)); });
+    fileReader(ui, () => new Promise(resolve => {finish=resolve;}));
+    const {elements:e,review} = ui; e.input.value='{"old":true}';
+    const pending=chooseInput(ui,new Blob(['{"late":true}']));
+    assert.equal(e.check.disabled,true); assert.equal(e.requests.disabled,true);
+    await review.check('requests'); assert.equal(posts,0);
+    if (action === 'type' || action === 'silent edit') { e.input.value='{"typed":true}'; if (action==='type') e.input.dispatch('input'); }
+    if (action === 'clear') e.clear.dispatch('click');
+    if (action === 'replace') review.reset(ui.context.workflow);
+    if (action === 'draft edit') review.invalidate();
+    if (action === 'mode') e.httpChecks.dispatch('change');
+    if (action === 'new file') {fileReader(ui); await chooseInput(ui,new Blob(['{"new":true}']));}
+    const kept=e.input.value;
+    finish(new TextEncoder().encode('{"late":true}').buffer); await pending;
+    assert.equal(e.input.value,kept); assert.equal(e.status.dataset.state,'unchecked',action);
+    assert.equal(e.check.disabled,false); assert.equal(e.requests.disabled,false); assert.equal(posts,0);
+  }
+});
+
+test('a chooser opened for a previous workflow cannot stage its file after replacement', async () => {
+  const ui=setup(), e=ui.elements; let opened=0, reads=0;
+  e.file.click=()=>{opened++;};
+  fileReader(ui, blob=>{reads++;return blob.arrayBuffer();});
+  e.loadFile.dispatch('click'); assert.equal(opened,1);
+  ui.review.reset(draft()); e.input.value='{"current":true}';
+  await chooseInput(ui,new Blob(['{"previous":true}']));
+  assert.equal(reads,0); assert.equal(e.input.value,'{"current":true}');
+  e.loadFile.dispatch('click'); await chooseInput(ui,new Blob(['{}']));
+  assert.equal(reads,1); assert.equal(e.input.value,'{}');
+});
+
+test('a local file timeout keeps the old text, releases checks and allows an exact-limit retry', async () => {
+  let fire, late, cleared = 0;
+  const ui=setup(undefined,{setTimeout(fn,ms){ assert.equal(ms,60000); fire=fn; return 1; },clearTimeout(){cleared++;}});
+  fileReader(ui, () => new Promise(resolve => {late=resolve;}));
+  ui.elements.input.value='{"current":true}';
+  const pending=chooseInput(ui,new Blob(['{}']));
+  fire(); await pending; late(new TextEncoder().encode('{}').buffer);
+  assert.match(ui.elements.status.textContent,/timed out.*kept/i); assert.equal(cleared,1);
+  assert.equal(ui.elements.input.value,'{"current":true}'); assert.equal(ui.elements.check.disabled,false);
+  fileReader(ui);
+  const limit='{}'.padEnd(1024*1024);
+  await chooseInput(ui,new Blob([limit]));
+  assert.equal(ui.elements.input.value,limit); assert.equal(ui.elements.status.dataset.state,'unchecked');
+  await chooseInput(ui,{size:2,slice(){return new Blob(['{"new":2}']);}});
+  assert.match(ui.elements.status.textContent,/changed.*choose it again/i); assert.equal(ui.elements.input.value,limit);
+});
+
+test('selecting input retires a running preflight even if its result arrives after the file loads', async () => {
+  let release, signal;
+  const ui=setup((_url,opts)=>{signal=opts.signal;return new Promise(done=>{release=done;});});
+  fileReader(ui); const pending=ui.review.check();
+  await chooseInput(ui,new Blob(['{"id":"new"}']));
+  release(response(report(ui.context.workflow))); await pending;
+  assert.equal(signal.aborted,true); assert.equal(ui.elements.status.dataset.state,'unchecked');
+  assert.match(ui.elements.status.textContent,/loaded.*not checked/i); assert.equal(ui.elements.input.value,'{"id":"new"}');
+});
 
 test('Check HTTP requests uses the current input, reports a missing request and never falls back', async () => {
   const {context, elements, review} = setup();
@@ -105,6 +294,31 @@ test('a static finding opens its exact node, disambiguates titles and retires st
   assert.equal(calls.length,1); assert.equal(elements.status.dataset.state,'blocked');
 });
 
+test('only invalid URL findings use a correction from the checked request, with or without navigation', async () => {
+  for (const inspect of [false,true]) {
+    const seen = [];
+    const {context,elements,review} = setup(undefined, undefined, {
+      requestNavigator: () => inspect ? () => true : null,
+      requestUrlCorrection: request => {seen.push(request.url); return request.url.startsWith('HTTPS:') ? 'Use a lowercase scheme.' : null;},
+    });
+    const urls = ['HTTPS://private-target.invalid','https://private-target.invalid/unknown','https://private-target.invalid/metadata'];
+    const nodes = context.workflow.nodes = urls.map((url,i) => ({id:'node'+i,title:'Step '+i,type:'tool_call',connector:{id:'http',request:{url}}}));
+    const r = report(context.workflow,false);
+    Object.assign(r,{schema_version:'skill2workflow-workflow-preflight-0.3.0',nodes,
+      http_requests:nodes.map((n,i) => ({node_id:n.id,status:i<2?'invalid_url':'invalid_metadata'})),
+      issues:nodes.map((n,i) => ({node_id:n.id,severity:'error',code:i<2?'http_url_invalid':'http_request_metadata_invalid',
+        path:i<2?['connector','request','url']:['connector','request']}))});
+    Object.assign(r.summary,{node_count:3,connector_node_count:3,issue_count:3,blocked_node_count:3});
+    context.fetch = async () => response(r);
+    await review.check('requests');
+    assert.equal(elements.status.dataset.state,'blocked');
+    assert.deepEqual(seen,urls.slice(0,2));
+    const [precise,generic,other] = elements.issues.children.map(text);
+    assert.match(precise,/lowercase scheme/); assert.match(generic,/host and port/); assert.match(other,/method and headers/);
+    assert.doesNotMatch(text(elements.issues),/private-target/);
+  }
+});
+
 test('served request review distinguishes a placeholder from a configured draft', async () => {
   if (!process.env.S2W_INPUT_REVIEW_HTTP_REQUESTS) {
     assert.ok(!process.env.S2W_INPUT_REVIEW_MODULE, 'Served-module checks require request reports'); return;
@@ -132,6 +346,7 @@ test('detailed reviews distinguish missing mapping sources from unchecked HTTP m
   context.fetch = async () => response(result);
   await review.check();
   assert.doesNotMatch(elements.status.textContent, /mapping values were not checked/i);
+  assert.match(text(elements.issues), /Test input JSON.*top-level field "id"/);
   for (const mode of ['mapping', 'requests']) {
     elements.httpChecks.checked = mode === 'mapping';
     result.schema_version = 'skill2workflow-workflow-preflight-' + (mode === 'mapping' ? '0.2.0' : '0.3.0');
@@ -140,6 +355,7 @@ test('detailed reviews distinguish missing mapping sources from unchecked HTTP m
     assert.equal(elements.status.dataset.state,'blocked');
     assert.match(elements.status.textContent, /HTTP mapping values were not checked/i);
     assert.match(text(elements.issues), /Missing required mapping source/);
+    assert.match(text(elements.issues), /Test input JSON.*top-level field "id"/);
     elements.input.dispatch('input');
     assert.equal(elements.status.dataset.state, 'unchecked');
     assert.doesNotMatch(elements.status.textContent, /mapping values were not checked/i);
@@ -356,7 +572,6 @@ test('checking uses exact raw JSON numbers and never mixes test input into sourc
   elements.input.value = '{"id":"private-input-canary","large":9007199254740993}';
   await review.check();
   assert.equal(observed.url, '/api/v1/draft-input-preflights');
-  assert.equal(observed.options.credentials, 'omit');
   assert.ok(observed.options.body.includes('9007199254740993'));
   assert.equal(elements.status.dataset.state, 'ready');
   assert.match(elements.status.textContent, /Input ready/);
@@ -364,14 +579,61 @@ test('checking uses exact raw JSON numbers and never mixes test input into sourc
   assert.equal(JSON.stringify(context.workflow), before);
 });
 
-test('blocked mappings identify their source and node, not submitted values', async () => {
+test('blocked mappings name the top-level test input field and node, not submitted values', async () => {
   const { context, elements, review } = setup(async () => response(report(context.workflow, false)));
   elements.input.value = '{"private":"input-value-canary"}';
   await review.check();
   assert.equal(elements.status.dataset.state, 'blocked');
-  assert.match(text(elements.issues), /\/input\/id/);
+  assert.match(text(elements.issues), /Test input JSON.*top-level field "id"/);
+  assert.doesNotMatch(text(elements.issues), /\/input\/id/);
   assert.match(text(elements.issues), /Submit/);
   assert.ok(!text(elements.issues).includes('input-value-canary'));
+});
+
+test('mapping corrections use input-relative paths without relying on an input schema', async () => {
+  for (const [from, expected] of [
+    ['/input/customer_id', 'top-level field "customer_id"'],
+    ['/input/a~1b~0c', 'top-level field "a/b~c"'],
+    ['/input/input', 'top-level field "input"'],
+    ['/input/input/items/0/a~1b~0c', 'at "/input/items/0/a~1b~0c"'],
+    ['/input/items//name', 'at "/items//name"'],
+    ['/input/rows/old~key', 'at "/rows/old~0key"'],
+  ]) {
+    const {context, elements, review} = setup(async () => response(report(context.workflow, false)));
+    delete context.workflow.input_schema;
+    context.workflow.nodes[0].connector.request.input_mapping[0].from = from;
+    review.reset(context.workflow);
+    elements.input.value = '{"input":{"private-test-key":"private-test-value"}}';
+    const before = JSON.stringify(context.workflow);
+    await review.check();
+    assert.equal(elements.status.dataset.state, 'blocked');
+    assert.ok(text(elements.issues).includes(expected), from);
+    assert.doesNotMatch(text(elements.issues), /private-test/);
+    assert.equal(JSON.stringify(context.workflow), before);
+    elements.input.dispatch('input');
+    assert.equal(elements.issues.children.length, 0);
+  }
+});
+
+test('unbound mapping issues do not present remote paths or unrelated fields as corrections', async () => {
+  for (const change of [
+    (issue) => { issue.node_id = 'private-remote-node'; },
+    (issue) => { issue.path[0] = 'private-remote-key'; },
+    (issue) => { issue.path[3] = '0'; },
+    (issue) => { issue.path.push('private-remote-key'); },
+    (issue, entry) => { entry.required = false; },
+  ]) {
+    const {context, elements, review} = setup();
+    const entry = context.workflow.nodes[0].connector.request.input_mapping[0];
+    entry.from = '/input/unrelated-key';
+    const result = report(context.workflow, false);
+    change(result.issues[0], entry);
+    context.fetch = async () => response(result);
+    await review.check();
+    assert.equal(elements.status.dataset.state, 'blocked');
+    assert.doesNotMatch(text(elements.issues), /private-remote|unrelated-key|top-level field/);
+    assert.match(text(elements.issues), /[Rr]eview.*mapping/);
+  }
 });
 
 test('array mapping reports do not expose input values or change the draft', async () => {
@@ -380,7 +642,7 @@ test('array mapping reports do not expose input values or change the draft', asy
     context.workflow.nodes[0].connector.request.input_mapping[0].from='/input/items/²';
     const before=JSON.stringify(context.workflow);elements.input.value='{"items":["private-value-canary"]}';
     await review.check();assert.equal(elements.status.dataset.state,ready?'ready':'blocked');
-    if(!ready)assert.match(text(elements.issues),/\/input\/items\/²/);
+    if(!ready)assert.match(text(elements.issues),/at "\/items\/²"/);
     assert.doesNotMatch(text(elements.issues)+text(elements.status),/private-value-canary/);
     assert.equal(JSON.stringify(context.workflow),before);
   }
@@ -395,7 +657,11 @@ test('served module consumes actual array mapping reports',async()=>{
     context.workflow=entry.workflow;review.reset(context.workflow);
     const before=JSON.stringify(context.workflow);elements.input.value=JSON.stringify(entry.input);
     await review.check();assert.equal(elements.status.dataset.state,entry.ready?'ready':'blocked');
-    if(!entry.ready)assert.match(text(elements.issues),/Missing required mapping source/);
+    if(!entry.ready){
+      const source = entry.workflow.nodes.find(n => n.connector?.id === 'http').connector.request.input_mapping[0].from;
+      assert.match(text(elements.issues), source.endsWith('/²') ? /at "\/items\/²"/ : /Review the source of mapping #1/);
+      assert.doesNotMatch(text(elements.issues), /9{50}/);
+    }
     assert.doesNotMatch(text(elements.issues)+text(elements.status),/private-array-input-canary/);
     assert.equal(JSON.stringify(context.workflow),before);
   }
@@ -585,6 +851,33 @@ test('draft edits during a check cannot repaint an earlier ready result', async 
   assert.match(elements.status.textContent, /changed|again/i);
 });
 
+test('a stale static-host response cannot replace unchecked feedback for a newer input', async () => {
+  for (const status of [404,405,501]) {
+    let resolve;
+    const {elements,review} = setup(() => new Promise(done => {resolve=done;}));
+    const pending = review.check('requests');
+    elements.input.value = '{"id":"changed-without-event"}';
+    resolve(response({},status)); await pending;
+    assert.equal(elements.status.dataset.state,'unchecked',status);
+    assert.equal(elements.check.disabled,false); assert.equal(elements.requests.disabled,false);
+    assert.doesNotMatch(elements.status.textContent,/Static hosting|changed-without-event/);
+  }
+});
+
+test('reconciling a late but equivalent edit at response time still retires the old check', async () => {
+  let reads = 0, resolve;
+  const {context,elements,review} = setup(() => new Promise(done => { resolve=done; }), undefined, {
+    getWorkflow() {
+      if (++reads === 2) review.invalidate(); // Same serialized DSL, different form revision.
+      return context.workflow;
+    },
+  });
+  const pending = review.check();
+  resolve(response(report(context.workflow))); await pending;
+  assert.equal(elements.status.dataset.state,'unchecked');
+  assert.equal(elements.check.disabled,false); assert.equal(elements.requests.disabled,false);
+});
+
 test('invalid and oversized input never sends a request; clear removes prior results', async () => {
   let calls = 0;
   const { elements, review } = setup(async () => { calls++; throw new Error('unexpected'); });
@@ -597,6 +890,43 @@ test('invalid and oversized input never sends a request; clear removes prior res
   elements.clear.dispatch('click');
   assert.equal(elements.input.value, '');
   assert.equal(elements.issues.children.length, 0);
+});
+
+test('all three input checks reject ambiguous text before contacting a helper and keep the exact draft', async () => {
+  for (const mode of ['basic','mapping','requests']) {
+    let calls = 0;
+    const {elements,review} = setup(async () => { calls++; throw new Error('unexpected submission'); });
+    elements.httpChecks.checked = mode === 'mapping';
+    for (const [raw,reason] of [
+      ['[{"id":1}]', /JSON object/i],
+      [' \n\u00a0', /valid JSON/i], ['\ufeff', /valid JSON/i],
+      ['{\r\n"rows":[{"private-field":2,\r\n"private-\\u0066ield":3}]}', /repeated field.*line 3/i],
+      ['{"private-value":"\\ud800"}', /Unicode/i],
+      ['{"\\udfff":12}', /Unicode/i], ['{"q":"' + '\ud800' + '"}', /Unicode/i],
+      ['{"v":1.9e999}', /finite/i],
+    ]) {
+      elements.input.value = raw;
+      await review.check(mode === 'requests' ? 'requests' : undefined);
+      assert.equal(calls,0,mode); assert.equal(elements.status.dataset.state,'error');
+      assert.match(elements.status.textContent,reason);
+      assert.doesNotMatch(elements.status.textContent,/private-|\\ud800|1\.9e/);
+      assert.equal(elements.issues.children.length,0); assert.equal(elements.input.value,raw);
+    }
+  }
+});
+
+test('raw trigger input preserves exact integers, whitespace and Unicode without applying DSL number rules', async () => {
+  let sent;
+  const {context,elements,review} = setup(async (_url,opts) => {sent = opts.body; return response(report(context.workflow));});
+  const digits = '1' + '0'.repeat(309);
+  const raw = ' \n{"id":-' + digits + ',"rows":[{"id":"💚"},{"id":"\\ud83d\\udc9a"}],"text":"1e999, {}\\\""}\t';
+  elements.input.value = raw; await review.check();
+  assert.equal(elements.status.dataset.state,'ready');
+  assert.ok(sent.includes(',"input":' + raw + '}')); assert.equal(elements.input.value,raw);
+  for (const blank of ['', '\t \r\n']) {
+    elements.input.value=blank; await review.check();
+    assert.equal(elements.status.dataset.state,'ready'); assert.equal(Object.hasOwn(JSON.parse(sent),'input'),false);
+  }
 });
 
 test('static hosting, malformed and unsafe responses do not claim validation passed', async () => {

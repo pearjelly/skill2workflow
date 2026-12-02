@@ -90,6 +90,38 @@ class RetryInheritanceTests(TestCase):
                         apply_litegraph_edits_to_workflow(workflow, graph)
         self.assertEqual(workflow, original)
 
+    def test_portable_graph_text_is_exact_for_retry_and_both_timeouts(self):
+        workflow = _http_connector_workflow("https://example.invalid")
+        node = next(n for n in workflow["nodes"] if n["id"] == "call_api")
+        node["retry"] = {"max_attempts": 0}
+        graph = workflow_to_litegraph(workflow)
+        props = next(n["properties"] for n in graph["nodes"] if n["properties"]["workflow_node_id"] == "call_api")
+        props["retry"].update(max_attempts="90071992547409910e-1", backoff_ms=".60E+5")
+        props["timeout_ms"] = "86400000."
+        props["connector"]["request"]["timeout_ms"] = "12500e-2"
+        def result():
+            return next(n for n in apply_litegraph_edits_to_workflow(workflow, graph)["nodes"] if n["id"] == "call_api")
+        edited = result()
+        for actual, expected in [(edited["retry"]["max_attempts"], 9007199254740991), (edited["retry"]["backoff_ms"], 60000),
+                                 (edited["timeout_ms"], 86400000), (edited["connector"]["request"]["timeout_ms"], 125)]:
+            self.assertIs(type(actual), int)
+            self.assertEqual(actual, expected)
+        for text in ["1.0000000000000001", "1e-99999999999999999", "1e99999999999999999",
+                     "9007199254740992.0", "-.01e2", ".1_0e2", " 1e1", "1.0" + "0" * 254]:
+            with self.subTest(text=text):
+                props["retry"]["max_attempts"] = text
+                with self.assertRaisesRegex(ValueError, "retry.max_attempts"):
+                    result()
+        props["retry"]["max_attempts"] = "-.0e" + "9" * 200
+        self.assertEqual(result()["retry"]["max_attempts"], 0)
+        for where, key, text in [(props["retry"], "backoff_ms", "60000.1e1"), (props, "timeout_ms", "86400001.0")]:
+            with self.subTest(key=key):
+                before = where[key]
+                where[key] = text
+                with self.assertRaisesRegex(ValueError, key):
+                    result()
+                where[key] = before
+
     def test_return_to_inheritance_omits_overrides_instead_of_creating_new_nulls(self):
         workflow = _http_connector_workflow("https://example.invalid")
         node = next(n for n in workflow["nodes"] if n["id"] == "call_api")

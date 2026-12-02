@@ -5,6 +5,7 @@ import json
 from ._gate_evidence import bounded_text, declared_nodes, saved_events
 from ._http_attempts import ConnectorVisit
 from ._operator_text import operator_text
+from ._runtime_limit import describe_runtime_limit, recorded_runtime_limit
 from ._visit_limit import recorded_visit_limit
 
 
@@ -133,6 +134,9 @@ def render_gate_trace(report, *, events=()):
         lines.append(f"{label}: {operator_text(stop['node_id'])} at #{stop['sequence']}.")
         if stop["kind"] == "failed" and events and stop["sequence"] == len(events):
             marker = events[-1]
+            reason = recorded_runtime_limit(marker, stop["sequence"])
+            if reason and "timeout_ms" in reason and marker.get("node_id") == stop["node_id"]:
+                lines.append(describe_runtime_limit(reason))
             limit = recorded_visit_limit(marker)
             if (limit is not None and marker.get("node_id") == stop["node_id"] and limit == sum(
                     e.get("type") == "node_started" for e in events[report["waiting_event_sequence"] + 1:-1])):

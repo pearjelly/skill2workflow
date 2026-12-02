@@ -270,6 +270,8 @@ BUILTIN_CONNECTOR_IDS = frozenset(str(manifest["id"]) for manifest in DEFAULT_CO
 class ConnectorExecutionError(Exception):
     """Raised when a connector binding cannot be executed."""
 
+    mapping_index: Optional[int] = None  # Only failures inside a single HTTP mapping have an ordinal.
+
 
 class _HttpRequestBodyTooLarge(ConnectorExecutionError):
     def __init__(self):
@@ -1078,22 +1080,26 @@ def _mapped_http_request(request_spec: Dict[str, object], context: object):
         query_parts = parse_qsl(query_url.query, keep_blank_values=True)
 
     mapped_keys = []
-    for mapping in mappings:
-        value = _json_pointer_get(context_root, mapping["from"])
-        if value is _MISSING:
-            if mapping["required"]:
-                raise ConnectorExecutionError(f"required input mapping value missing: {mapping['from']}")
-            continue
-        if mapping["target_kind"] == "body":
-            if not use_overlay:
-                _json_pointer_set_body(body, mapping["to"], copy.deepcopy(value))
-            elif not overlay.set(_json_pointer_tokens(mapping["to"])[1:], value):
-                raise ConnectorExecutionError(
-                    f"input mapping target parent is not an object: /body/{overlay.invalid_token}"
-                )
-        else:
-            query_value = _query_string_value(value)
-            query_parts = _replace_query_parameter(query_parts or [], mapping["query_key"], query_value)
+    for index, mapping in enumerate(mappings):
+        try:
+            value = _json_pointer_get(context_root, mapping["from"])
+            if value is _MISSING:
+                if mapping["required"]:
+                    raise ConnectorExecutionError(f"required input mapping value missing: {mapping['from']}")
+                continue
+            if mapping["target_kind"] == "body":
+                if not use_overlay:
+                    _json_pointer_set_body(body, mapping["to"], copy.deepcopy(value))
+                elif not overlay.set(_json_pointer_tokens(mapping["to"])[1:], value):
+                    raise ConnectorExecutionError(
+                        f"input mapping target parent is not an object: /body/{overlay.invalid_token}"
+                    )
+            else:
+                query_value = _query_string_value(value)
+                query_parts = _replace_query_parameter(query_parts or [], mapping["query_key"], query_value)
+        except ConnectorExecutionError as error:
+            error.mapping_index = index
+            raise
         mapped_keys.append(_input_key(mapping["from"]))
 
     mapped_keys = sorted({key for key in mapped_keys if key})

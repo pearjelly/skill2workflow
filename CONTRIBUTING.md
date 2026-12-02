@@ -96,6 +96,10 @@ Requirements:
 
 This bootstrap harness intentionally uses the Python standard library for runtime code. No runtime dependency install is required for tests.
 
+The full suite also builds and tests an installed wheel. If you are working
+offline, [prepare and check the two build-tool wheels](docs/release-artifact-qualification.md#check-build-tools-before-an-offline-run)
+before starting discovery; the nested Quickstart test uses the same local files.
+
 Run the full test suite:
 
 ```bash
@@ -159,6 +163,27 @@ For local preflight input changes, also run `tests.test_preflight_stdin`.
 Keep pipe input explicit, bounded to 1 MiB of raw bytes, and independent of
 regular-file admission. The installed gate compares all three report profiles
 and runs a real child with a pipe and a separate file named `-`.
+For source selection and Skill corrections, run `tests.test_skill_preflight`:
+the three report profiles must match checking the compiled DSL, including
+after the author repairs a bundled example in a local copy.
+For Skill execution notes, run `tests.test_skill_explanation`. Only a fresh
+Skill read may label a step as explicitly annotated or inferred. Plain text
+and JSON plans must still match the saved DSL, including from the installed wheel.
+For changes to list selection, run `tests.test_process_steps` and
+`tests.test_required_skill_steps`. The opt-in compile gate must use the same
+selected items, preserve an existing candidate on refusal, and accept
+authored items even if their names match the generated fallback.
+For authoring file publication, run `tests.test_atomic_authoring_output`
+and `tests.test_authoring_outputs`: qualify storage failure and abrupt
+exit as well as successful private replacement and legacy direct writes.
+For paged reviews, run `tests.test_explanation_page`. Check whole-DSL
+validation and checksum pinning, absolute node indices, and that even a
+warning outside the current page can be found from the first page.
+For direct Skill comparisons, run `tests.test_draft_diff`: both publication
+pins must match compiling the same file paths, even when the text groups
+location-only changes. Never infer node identity from similar step titles.
+For a changed bundled input, run `tests.test_example_skill_cli`: the sample
+must work both as a file against the saved DSL and piped to preflight.
 
 `tests.test_json_value_boundaries` is mandatory in installed qualification.
 Keep nonfinite numbers, overflow-decoded literals, unpaired-surrogate values
@@ -374,6 +399,9 @@ This optional local flag is mandatory in that CI job; Node remains development
 tooling only. Keep new browser modules in both the wheel data list
 and the release artifact's strict public-member allowlist.
 
+These module tests do not launch a browser. For native input, focus and
+download behavior, use the [real-browser HTTP draft check](#real-browser-http-draft-check).
+
 CI repeats the full release-relevant checks on Python 3.9 and 3.14, covering
 the supported floor and the primary runtime baseline. The Python 3.9 matrix
 entry and release preflight use Ubuntu 24.04 because `setup-python` does not
@@ -508,9 +536,20 @@ The same run emits `release-artifact-manifest.json` and
 SPDX inventory companions for release review. The dedicated CI artifact gate
 repeats this package qualification on Python 3.14.
 
+For a packaged data change, record the new complete layout in
+`scripts/release_manifest.py` and run `tests.test_release_manifest`.
+Keep historical layouts intact: a previously generated receipt must still
+[verify](docs/release-artifact-manifest.md#check-a-downloaded-wheel), while
+neither package gate should accept old assets in a build of today's checkout.
+
 The reproducible-build command separately builds the wheel twice with a fixed
 epoch and writes `reproducible-build.json`; it proves equality for the current
-checkout and toolchain without signing or publishing the artifact.
+checkout and toolchain without signing or publishing the artifact. It uses the
+same optional offline wheelhouse as package smoke, but requires a separate
+dedicated work directory. Both checks build without reusing `build/lib` and
+compare the wheel's runtime modules and data files to your working tree.
+If an older unmarked directory is refused, keep it
+and choose a new path; see the [reproducible build guide](docs/reproducible-builds.md).
 
 On Linux, run the systemd smoke with `--systemd-analyze-verify` to exercise the
 host parser against the generated unit. This check never installs, enables, or
@@ -707,6 +746,102 @@ Then visit:
 ```text
 http://localhost:4173/web/control.html
 ```
+
+### Real-browser HTTP draft check
+
+Run this optional check from the checkout with the Python from a virtual
+environment containing the candidate wheel (not an editable install).
+Provision Playwright CLI and its Chrome browser first (see
+`playwright-cli install-browser --help`); this was tested with
+`@playwright/cli` 0.1.25. Neither is a package or unit-test dependency.
+
+```bash
+/path/to/wheel-venv/bin/python -I scripts/editor_http_browser_smoke.py
+```
+
+Use `--playwright-cli /path/to/playwright-cli` if it isn't on PATH, or
+`--headed` to watch. The check loads the installed Sales Follow-Up example on
+an ephemeral loopback port. It focuses the missing URL by keyboard, fills
+and clears it without blurring, and discards an unfinished form both before
+and after the URL is configured. It checks keyboard focus, blocked and ready
+preflight results, and both downloaded DSL/graph pairs against the expected workflow.
+It runs the installed `write-back --check-export` on each pair against the
+original DSL. Pairing the corrected graph with the older DSL is refused, as
+is a separate copy of the graph with one input disconnected from its link.
+The browser also opens that disconnected copy, checks the local refusal at
+390, 640 and 1280 pixels, saves a recovery graph, reconnects missing ports
+by keyboard, and verifies the repaired downloads with the installed CLI.
+It rejects unexpected page HTTP requests, uses no service credentials, and closes
+only its own browser session. A mixed action/assertion draft checks that a
+picker choice previews the assertion's source without leaving the action,
+Tab and Enter reach its read-only endpoint with the correct source location
+in Chrome's accessibility tree even after previewing another request,
+and that repairing the action leaves the read-only assertion as the target.
+The same check opens a sparse gate graph that the CLI refuses as a review
+artifact. The inspector must show the inherited approval prompt and node
+timeout, and graph downloads from both before and after selecting the gate
+must agree with the saved DSL.
+It also checks that a missing workflow label is restored on download and a
+conflicting version cannot replace an edited approval. A legacy gate with
+only an instruction is saved first without edits, then with its first
+approval prompt. The installed CLI checks the two downloads agree and the
+browser reopens the graph with both fields intact. A separate draft checks a
+query mapping: pressing Enter on **Inspect** must select the second mapping's
+source in the read-only inspector, editing the input must clear the result,
+and checking the corrected declaration must pass. The smoke also imports a
+graph with a different mapping: the installed export-pair check must reject
+its recovery download, locate the mapping in both files with
+`--explain-mismatch`, and accept the repaired graph while keeping its URL edit.
+It separately checks a graph with two conflicting connectors. The CLI must
+reject the recovery graph's credential handle and the partially repaired
+graph's assertion criterion, then accept the final pair with the URL edit intact.
+For a legacy graph that shows zero retries while the HTTP action inherits two,
+the CLI must reject the recovery graph and accept the separate cleaned download,
+with no change to the saved DSL, layout or open draft.
+The browser also selects an HTTP node with a malformed deadline and exact
+numeric text in its retry fields. Selection must not repair the deadline;
+after an explicit correction, the installed CLI must verify the downloaded pair.
+The smoke compares the visible retry limit and inherited delay with
+`skill2workflow explain` on the downloaded DSL. Entering zero, clearing the
+count and leaving an unfinished edit must update the preview without sending
+the request or inserting inherited values into the saved workflow.
+Fixing the missing HTTP
+URL must clear its notice without changing either approval field. Success prints JSON
+with `"real_browser": true`, `"verified_choice_preview": true`, `"verified_approval_handoff": true`,
+`"verified_workflow_header": true`, `"verified_first_approval_prompt": true`,
+`"verified_mapping_review": true`, `"verified_mapping_handoff": true`, `"verified_connector_handoff": true`,
+`"verified_retry_handoff": true`, `"verified_retry_preview": true`,
+`"verified_export_pairs": 2` for the original and corrected HTTP drafts,
+and `"verified_port_repair": true` for the reconnected downloads.
+
+`"verified_example_input": true` checks that the installed CLI's exported
+sample yields the same HTTP report in the editor and on the command line.
+`"verified_canvas_capacity": true` checks that a 997-step Skill reaches the
+1,000-node canvas boundary, exports both DSL and graph, and survives a
+refused 1,001-node import. The CLI independently validates the larger DSL
+and verifies write-back of the accepted graph. Keep step and link wiring
+linear: run `tests.test_authoring_scale` and `node --test tests/test_graph_projection_scale.cjs`.
+`"verified_input_parity": true` compares all three input-check profiles and
+a blocked bound against the installed CLI using the downloaded DSL and the
+same raw 310-digit integer. The keyboard-opened file picker stages a local
+fixture; both CLI `--input` and `--input-stdin` must reproduce the report.
+Repeated fields or malformed text must be reported in the browser without
+submitting the input or overwriting a previously loaded object.
+
+The same browser also exercises the packaged public assets on a plain
+loopback Python static server. Compiling a selected Skill, validating or
+saving DSL, and checking input, mappings or HTTP requests must produce **zero
+POSTs** at that server. Both DSL downloads must be labeled **local checks**,
+never a compiler-backed result. The
+installed CLI must validate both downloads and distinguish the original
+blocked request from the corrected one. Success reports
+`"verified_static_handoff": true` and `"static_helper_posts": 0`.
+
+Add `--bundle-handoff` to exercise receipt and repair: create a Bundle,
+pin its archive digest, export its DSL, load that file through **Load JSON**,
+and package the browser's corrected download. The comparison must name just
+the edited HTTP node; the final HTTP check uses the candidate archive digest
+from that comparison. Success also reports `"verified_bundle_handoff": true`.
 
 ## Contribution Lanes
 

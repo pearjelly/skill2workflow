@@ -63,6 +63,16 @@ content and do not place private artifacts in its served directory.
 
 ### Local authoring helpers
 
+Before sending a Skill, workflow or test input, the editor checks for the
+installed helper with a body-free `HEAD /web/index.html` on loopback. Only
+the installed page advertises `X-Skill2workflow-Editor-Helpers: local-v1`.
+The editor does not follow redirects or send credentials for either request.
+On a plain static host it sends no authoring POSTs; on a non-loopback host
+it skips discovery as well. If updated editor files are served by an older
+helper without the header, local editing and downloads still work; use the
+matching `skill2workflow ui` installation for compiler checks. This signal
+distinguishes ordinary hosting modes; it does not authenticate a host.
+
 The editor coordinates JSON, example and Skill imports as one current authoring
 intent. A newer import, document replacement or form edit retires pending old
 reads/responses/errors/fallbacks; graph snapshots also protect intervening layout
@@ -112,9 +122,12 @@ compiler validation used by the CLI, returns a fixed result with only issue
 codes and an optional node ordinal (never node names, error messages, paths, or
 submitted values), and makes no state, credential, service, publication, or
 execution access. **Save DSL** performs that check before download. A generic
-static server has only the editor's
-local structural checks, so it reports that full compiler validation is
-unavailable; use `skill2workflow ui` or the CLI before publishing.
+static server has only the editor's local structural checks. See
+[checking the downloaded DSL](authoring.md#validate-before-download)
+for the static-only download and its separate CLI validation and HTTP preflight.
+With the installed helper, **Open HTTP checks** takes you from structural
+validation to the explicit request check, without sending your input or
+contacting an endpoint merely by opening the panel.
 
 Raw JSON imports and HTTP headers/body edits refuse repeated field names before
 applying them, including equal values and equivalent escape spellings. The

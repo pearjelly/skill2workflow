@@ -16,6 +16,7 @@ from pathlib import PurePosixPath
 from typing import Callable, Dict, List, Optional, Tuple
 
 from ._json_values import unique_json_object
+from ._deadlines import DEADLINES
 from ._visit_limit import VISIT_LIMIT_CODE
 from .connectors import default_connectors
 from .compiler import validate_workflow
@@ -745,11 +746,11 @@ class LocalControlPlane:
         }
         if state.get("error_code"):
             terminal_event["error_code"] = str(state["error_code"])
-        if state.get("error_code") == VISIT_LIMIT_CODE:
-            terminal_event["timestamp"] = _failure_checkpoint_timestamp(state)
         is_workflow_timeout = state.get("error_code") == "workflow_timeout"
         if is_workflow_timeout:
             terminal_event = _workflow_timeout_audit_event(state, workflow_id, version)
+        elif state.get("error_code") == VISIT_LIMIT_CODE or state.get("error_code") in DEADLINES:
+            terminal_event["timestamp"] = _terminal_checkpoint_timestamp(state)
         events = (
             [started_event]
             + self._runtime_audit_events(state, workflow_id, version)
@@ -911,14 +912,19 @@ class LocalControlPlane:
     ) -> RunState:
         if expected_waiting_sequence is not None:
             normalize_expected_waiting_sequence(expected_waiting_sequence)
-            if not isinstance(approved, bool):
-                raise ValueError('approved must be a boolean')
+        if not isinstance(approved, bool):
+            raise ValueError('approved must be a boolean')
         current = self.executor.get_run(run_id)
+        return self._resume_published_snapshot(run_id, current, approved, expected_waiting_sequence)
+
+    def _resume_published_snapshot(self, run_id, current, approved, expected_waiting_sequence):
+        """Carry one loaded decision target through audit recovery and the executor's atomic claim."""
         workflow_id = str(current.get("workflow_id", "workflow"))
         workflow_version = str(current.get("workflow_version", "0.1.0"))
         self._workflow_record(workflow_id, workflow_version)
 
-        latest_resumed = _last_run_event(current, "human_gate_resumed")
+        resume_index = _last_run_event_index(current, "human_gate_resumed")
+        latest_resumed = current["events"][resume_index] if resume_index is not None else None
         bound_current = (expected_waiting_sequence is not None
                          and _current_waiting_sequence(current) == expected_waiting_sequence)
         bound_retry = (expected_waiting_sequence is not None and latest_resumed is not None
@@ -926,13 +932,21 @@ class LocalControlPlane:
                        and _waiting_sequence_before_latest_resume(current) == expected_waiting_sequence)
         if expected_waiting_sequence is not None and not (bound_current or bound_retry):
             raise ExecutionFencedError('execution ownership was fenced')
+        status = current.get("status")
+        if status != "waiting":
+            # A committed decision is visible before its connector returns. The
+            # live writer still owns that segment; there is no audit batch to
+            # repair yet. Only the recorded choice may repair a settled stop.
+            if (status not in ("completed", "failed", "cancelled", "interrupted")
+                    or latest_resumed is None or latest_resumed.get("approved") is not approved):
+                raise ValueError(f"run {run_id} is not waiting")
         if latest_resumed is not None:
             recovery_events = self._resume_audit_events(
                 current,
                 workflow_id,
                 workflow_version,
-                start_index=_run_event_index(current, "human_gate_resumed"),
-                approved=bool(latest_resumed.get("approved")),
+                start_index=resume_index,
+                approved=latest_resumed.get("approved"),
             )
             missing = self._missing_resume_audit_events(current, recovery_events)
             if missing:
@@ -947,27 +961,8 @@ class LocalControlPlane:
             # An already-audited old decision never becomes a new gate decision.
             raise ExecutionFencedError('execution ownership was fenced')
 
-        # The run-state and control-audit databases are intentionally separate.
-        # If the executor committed the decision but the audit append failed,
-        # a safe retry must repair only the missing evidence rather than trying
-        # to execute the gate a second time. Preserve the historical 409
-        # contract when the audit projection is already complete.
-        if str(current.get("status", "")) != "waiting":
-            resumed_event = _last_run_event(current, "human_gate_resumed")
-            if resumed_event is None or resumed_event.get("approved") is not approved:
-                raise ValueError(f"run {run_id} is not waiting")
-            resume_events = self._resume_audit_events(
-                current,
-                workflow_id,
-                workflow_version,
-                start_index=_run_event_index(current, "human_gate_resumed"),
-                approved=approved,
-            )
-            missing = self._missing_audit_events(resume_events)
-            if not missing:
-                raise ValueError(f"run {run_id} is not waiting")
-            self._append_missing_audit_events(missing)
-            return current
+        if status != "waiting":
+            raise ValueError(f"run {run_id} is not waiting")
 
         previous_event_count = (
             len(current.get("events", []))
@@ -1049,21 +1044,23 @@ class LocalControlPlane:
         approved: bool,
     ) -> List[AuditEvent]:
         run_id = str(state.get("run_id", ""))
-        terminal_event_type = (
-            "human_gate_waiting" if state.get("status") == "waiting"
-            else f"run_{state.get('status', '')}"
-        )
-        if state.get("status") == "failed":
-            # A legacy markerless cycle failure used the retry's wall clock
-            # here, turning each retry into another apparently missing row.
-            terminal_timestamp = _failure_checkpoint_timestamp(state)
-            resumed = _last_run_event(state, "human_gate_resumed")
-            resumed_timestamp = resumed.get("timestamp") if resumed else None
-            if not isinstance(resumed_timestamp, str) or not resumed_timestamp:
-                raise ValueError(f"run {run_id} is not waiting; decision audit evidence unavailable")
+        resumed = state["events"][start_index]
+        resumed_timestamp = resumed.get("timestamp") if isinstance(resumed, dict) else None
+        if (not isinstance(resumed_timestamp, str) or not resumed_timestamp
+                or resumed.get("type") != "human_gate_resumed" or type(approved) is not bool
+                or resumed.get("approved") is not approved):
+            raise ValueError(f"run {run_id} is not waiting; decision audit evidence unavailable")
+        if state["status"] == "waiting":
+            wait_index = _last_run_event_index(state, "human_gate_waiting")
+            if wait_index is None or wait_index <= start_index:
+                raise WaitingAuditConflict("waiting run audit requires review")
+            wait = state["events"][wait_index]
+            terminal_timestamp = wait.get("timestamp")
+            if (wait.get("node_id") != state.get("current_node")
+                    or not isinstance(terminal_timestamp, str) or not terminal_timestamp):
+                raise WaitingAuditConflict("waiting run audit requires review")
         else:
-            resumed_timestamp = _last_run_event_timestamp(state, "human_gate_resumed") or _now()
-            terminal_timestamp = _last_run_event_timestamp(state, terminal_event_type) or _now()
+            terminal_timestamp = _terminal_checkpoint_timestamp(state)
         terminal_event = {
             "type": f"run_{state['status']}",
             "run_id": run_id,
@@ -1089,6 +1086,7 @@ class LocalControlPlane:
                 workflow_id,
                 workflow_version,
                 start_index=start_index,
+                require_saved_time=True,
             )
             + [terminal_event]
         )
@@ -1627,6 +1625,8 @@ class LocalControlPlane:
         workflow_id: str,
         workflow_version: str,
         start_index: int = 0,
+        *,
+        require_saved_time: bool = False,
     ) -> List[AuditEvent]:
         events = state.get("events", [])
         projected = []
@@ -1639,13 +1639,16 @@ class LocalControlPlane:
             event_type = str(event.get("type", ""))
             if not _promote_runtime_event(event_type):
                 continue
+            timestamp = event.get("timestamp")
+            if require_saved_time and (not isinstance(timestamp, str) or not timestamp):
+                raise ValueError(f"run {run_id} is not waiting; decision audit evidence unavailable")
             audit_event = {
                 "type": event_type,
                 "run_id": run_id,
                 "workflow_id": workflow_id,
                 "workflow_version": workflow_version,
                 "node_id": event.get("node_id", ""),
-                "timestamp": event.get("timestamp", _now()),
+                "timestamp": timestamp if "timestamp" in event else _now(),
             }
             for key in (
                 "connector_id",
@@ -2109,14 +2112,24 @@ def _expected_run_audit_counts_from_summary(
     return expected
 
 
-def _failure_checkpoint_timestamp(state: RunState) -> str:
+def _terminal_checkpoint_timestamp(state: RunState) -> str:
+    """A repair must reproduce the writer's row, never timestamp a stop anew."""
     events = state.get("events")
     marker = events[-1] if isinstance(events, list) and events else None
-    if (not isinstance(marker, dict) or marker.get("type") != "run_failed"
+    status = state.get("status")
+    if (status not in ("failed", "completed", "cancelled", "interrupted")
+            or not isinstance(marker, dict) or marker.get("type") != f"run_{status}"
             or marker.get("node_id") != state.get("current_node")
             or not isinstance(marker.get("timestamp"), str) or not marker["timestamp"]):
-        raise ValueError(f"run {state['run_id']} is not waiting; terminal failure evidence unavailable for audit repair")
+        reason = "terminal failure" if status == "failed" else "terminal"
+        raise ValueError(f"run {state['run_id']} is not waiting; {reason} evidence unavailable for audit repair")
     return marker["timestamp"]
+
+
+def last_recorded_approval(state: RunState) -> Optional[bool]:
+    index = _last_run_event_index(state, "human_gate_resumed")
+    choice = state["events"][index].get("approved") if index is not None else None
+    return choice if type(choice) is bool else None
 
 
 def _last_run_event_timestamp(state: RunState, event_type: str) -> str:
@@ -2146,24 +2159,14 @@ def _workflow_timeout_audit_event(
     return event
 
 
-def _last_run_event(state: RunState, event_type: str):
+def _last_run_event_index(state: RunState, event_type: str) -> Optional[int]:
     events = state.get("events", [])
-    if not isinstance(events, list):
-        return None
-    for event in reversed(events):
-        if isinstance(event, dict) and str(event.get("type", "")) == event_type:
-            return event
+    if isinstance(events, list):
+        for index in range(len(events) - 1, -1, -1):
+            event = events[index]
+            if isinstance(event, dict) and event.get("type") == event_type:
+                return index
     return None
-
-
-def _run_event_index(state: RunState, event_type: str) -> int:
-    events = state.get("events", [])
-    if not isinstance(events, list):
-        return 0
-    for index, event in enumerate(events):
-        if isinstance(event, dict) and str(event.get("type", "")) == event_type:
-            return index
-    return 0
 
 
 def _counter_differences(left: Counter, right: Counter) -> Dict[str, int]:

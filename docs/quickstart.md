@@ -301,6 +301,46 @@ Neither text mode nor its
 local rendering context changes the `0.1.0` JSON report, which does not gain a
 schema copy. Text omits input values, local paths, and decision commands.
 
+### Initialize only the first run you reviewed
+
+Two different business inputs can both be ready. If the Skill or input can
+change between preview and launch, request a checksum in the **same preview**
+you review. This example uses an unused directory and never approves the gate:
+
+```bash
+skill2workflow quickstart --root /tmp/reviewed-order --example approval-flow \
+  --dry-run --format text --show-preview-checksum
+```
+
+On `READY`, set `REVIEWED_CHECKSUM` to the 64-character checksum from that output. Keep the same
+root, host, port, source and input options; remove the preview-only options:
+
+```bash
+skill2workflow quickstart --root /tmp/reviewed-order --example approval-flow \
+  --expected-preview-checksum "$REVIEWED_CHECKSUM"
+```
+
+A mismatch exits 1
+before creating the root, token, publication or run. Review the new preview
+before using a new checksum. A match still runs the normal checks and stops
+at the human gate. The checksum neither approves a decision nor reserves a
+directory, port, credential, endpoint or future runtime outcome.
+
+The check covers the decoded Skill text, compiled DSL, canonical input JSON,
+whether input was supplied, resolved workspace path, and requested service
+host and port. Reordering input object keys or changing JSON whitespace is
+fine; omitting input is different from explicitly passing `{}`. Even a
+prose-only Skill edit changes the copy that would be installed. Input values
+are not printed. Keep checksums with private review material: a digest is
+not encryption and predictable values can be guessed.
+
+For automation use `--dry-run --show-preview-checksum` with the default JSON
+format. Its [preview envelope](../schemas/quickstart-preview-0.1.0.schema.json)
+contains the ordinary `preflight` report and `preview_checksum` (null when
+blocked, exit 1). Plain dry-run output and the successful initialization
+result keep their existing schemas. Add `--execution-notes` to a text preview
+to see the node behavior and checksum from one compilation.
+
 ### Review What Would Actually Run
 
 Add `--execution-notes` to the explicit text preview to review the same compiled
@@ -523,9 +563,56 @@ When no matching wait can be established it offers inspection only:
 state, a graph beyond 1,000 nodes / 2,000 edges, or a report over 64 KiB
 fails without printing decision commands. If a run advances after the read,
 its old ordinal is not retargeted: request fresh commands for the new gate.
-Without `--show-effects` the original compact reader and 0.1.0 report are
-unchanged. The service approval review does not read the full run or expose
-this local option.
+With neither preview option, the original compact reader and 0.1.0 report
+are unchanged. Service approval review does not read the full run or expose
+these local options.
+
+To answer “does this run have the input for those HTTP requests?”, use:
+
+```bash
+skill2workflow approval-review "$RUN_ID" --state-dir "$STATE_DIR" --http-request-checks
+```
+
+This includes the same branch preview. It checks each reachable HTTP action
+or JSON assertion against the input saved with the gate, without asking for
+the original input file. Read the result under **Approve** or **Reject**:
+one path may be missing a required input even when the other passes. Requests
+beyond the next approval are not checked. A pass covers local request
+configuration, the workflow's origin restrictions, and input mappings; it
+does not verify deployment policy, credentials, connectivity, or provider
+behavior. A blocked check is a finding, not an enforced decision guard.
+
+When blocked, look for `Source field:` in the text preview or the refused
+decision. For example, `/nodes/2/connector/request/input_mapping/0/from`
+identifies the first mapping's source declaration on the third saved node;
+it is **not** a path into the submitted payload. A recorded Skill line, when
+available, identifies the original step, not necessarily its position in
+today's file. For a final URL or body that is too large after combining
+mappings, the location is the whole request, not a guessed mapping.
+
+If the mapping is correct but the input is missing, correct the input for a
+new run. If the declaration is wrong, correct the source workflow for a new
+version. Neither edit changes the waiting run. Check its earlier attempts
+and provider evidence before starting a replacement: earlier actions may
+already have taken effect.
+
+To **refuse the decision** if a request on the chosen branch fails its
+check, append `--require-ready-http-request` to the printed approve or reject
+command. Keep its exact `--expected-waiting-sequence` and `--storage sqlite`.
+With the service stopped, the command checks the saved run again under the
+local scheduler lease. If it finds a problem, the run stays at the gate:
+the command does not load credentials, record a decision, or call a connector. A
+blocked *other* branch does not prevent the choice. A successful check does
+not guarantee delivery or provider success. To look up an uncertain result
+without deciding again, add `--outcome-only` to the same command.
+
+In the [opt-in 0.3.0 JSON report](../schemas/approval-review-0.3.0.schema.json),
+`http_request_checks` lists each HTTP node once with its ID, status, and a
+value-free issue code. An empty list means neither branch reaches HTTP before
+the next gate or stop; `null` means there was no confirmed gate to check.
+Invalid saved input or a mapping assessment over budget produces an error
+instead of a partial list or decision commands. No input or request values
+are printed.
 
 After choosing, use the read-only `show --gate-trace` command at the end of
 the text preview to [trace that decision](run-detail.md#trace-one-recorded-decision).

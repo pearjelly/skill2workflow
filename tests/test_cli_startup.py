@@ -41,7 +41,9 @@ class CliStartupTests(TestCase):
             ['validate', workflow, '--format', 'json'], ['visualize', workflow],
             ['diff', workflow, workflow, '--format', 'text'],
             ['write-back', workflow, graph],
+            ['write-back', workflow, graph, '--check-export', workflow],
             ['explain', workflow, '--format', 'text', '--execution-notes'],
+            ['explain', workflow, '--node-page', '1'],
             ['preflight', workflow, '--http-mapping-checks'],
         ]
 
@@ -55,6 +57,40 @@ class CliStartupTests(TestCase):
                 self.assertEqual(report['call']['stderr'], '')
                 self.assertTrue(report['call']['stdout'])
 
+    def test_preflight_skill_sources_stay_offline_in_a_clean_operator_directory(self):
+        for source in (['--skill', str(ROOT / 'examples/skills/sales-follow-up/SKILL.md')],
+                       ['--example', 'sales-follow-up']):
+            with self.subTest(source=source[0]):
+                args = ['preflight', *source, '--http-request-checks']
+                report = self.observe('call=invoke(' + repr(args) + ')\n'
+                                      'print(json.dumps({"call":call,"after":loaded_service_runtime()}))\n')
+                self.assertEqual(report['after'], [])
+                self.assertEqual((report['call']['status'], report['call']['stderr']), (1, ''))
+                self.assertEqual(json.loads(report['call']['stdout'])['http_requests'][0]['status'], 'missing_request')
+
+    def test_skill_explanation_stays_offline_without_input_or_a_workspace(self):
+        for source in (['--skill', str(ROOT / 'examples/skills/http-action-flow/SKILL.md')],
+                       ['--example', 'http-action-flow']):
+            with self.subTest(source=source[0]):
+                args = ['explain', *source, '--format', 'text', '--execution-notes']
+                report = self.observe('call=invoke(' + repr(args) + ')\n'
+                                      'print(json.dumps({"call":call,"after":loaded_service_runtime()}))\n')
+                self.assertEqual(report['after'], [])
+                self.assertEqual((report['call']['status'], report['call']['stderr']), (0, ''))
+                self.assertIn('[Skill line 21; explicit annotation]', report['call']['stdout'])
+
+    def test_fresh_skill_diff_does_not_load_service_execution_or_storage(self):
+        skill = ROOT / 'examples/skills/http-operation-retry/SKILL.md'
+        with TemporaryDirectory() as tmp:
+            edited = Path(tmp) / 'edited.md'
+            edited.write_text(skill.read_text(encoding='utf-8').replace('"max_attempts":1', '"max_attempts":2'), encoding='utf-8')
+            args = ['diff', '--skills', str(skill), str(edited), '--format', 'text']
+            report = self.observe('call=invoke(' + repr(args) + ')\n'
+                                  'print(json.dumps({"call":call,"after":loaded_service_runtime()}))\n')
+        self.assertEqual(report['after'], [])
+        self.assertEqual((report['call']['status'], report['call']['stderr']), (0, ''))
+        self.assertIn('at most 3 dispatch attempts per visit', report['call']['stdout'])
+
     def test_offline_authoring_file_refusals_remain_light_and_create_no_state(self):
         for arguments in self.authoring_commands():
             arguments = list(arguments)
@@ -65,8 +101,9 @@ class CliStartupTests(TestCase):
                 self.assertEqual(report['after'], [])
                 self.assertEqual(report['call']['status'], 1)
                 self.assertEqual(report['call']['stdout'], '')
-                if arguments[0] == 'diff':
-                    self.assertIn('from draft', report['call']['stderr'])
+                if arguments[0] == 'diff' or '--check-export' in arguments:
+                    self.assertIn('from draft' if arguments[0] == 'diff' else 'original Workflow DSL',
+                                  report['call']['stderr'])
                     self.assertNotIn('missing-authoring-input', report['call']['stderr'])
                 else:
                     self.assertIn('missing-authoring-input', report['call']['stderr'])
@@ -124,17 +161,20 @@ print(json.dumps({"after":loaded(),"call":call}))
         self.assertIn('--execution-notes requires --format text', report['call']['stderr'])
         self.assertNotIn('No such file', report['call']['stderr'])
 
-    def test_bundle_explanation_leaves_service_execution_and_state_modules_unloaded(self):
+    def test_bundle_explanation_and_dsl_export_leave_service_execution_and_state_modules_unloaded(self):
         from skill2workflow.bundles import create_workflow_bundle
 
         with TemporaryDirectory() as directory:
             bundle = Path(directory) / "review.s2w"
             draft = ROOT / "examples/workflows/operations-analysis.workflow.json"
             create_workflow_bundle(json.loads(draft.read_bytes()), bundle)
+            output = Path(directory) / "draft.json"
             report = self.observe(f'''call=invoke(["bundle-explain",{str(bundle)!r},"--format","text","--execution-notes"])
-print(json.dumps({{"after":loaded_service_runtime(),"call":call}}))
+exported=invoke(["bundle-export-dsl",{str(bundle)!r},"-o",{str(output)!r}])
+print(json.dumps({{"after":loaded_service_runtime(),"call":call,"export":exported}}))
 ''')
         self.assertEqual(report["after"], [])
+        self.assertEqual((report["export"]["status"], report["export"]["stderr"]), (0, ""))
         self.assertEqual((report["call"]["status"], report["call"]["stderr"]), (0, ""))
         self.assertIn("HTTP request is missing", report["call"]["stdout"])
 

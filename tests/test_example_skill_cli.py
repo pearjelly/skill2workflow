@@ -17,17 +17,58 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "examples" / "skills"
 
 
-def run_cli(cwd, *args):
+def run_cli(cwd, *args, stdin=None):
     # The installed qualification runs this same child against its wheel,
     # without importing repository runtime code or using its working directory.
     command = [sys.executable, "-I", "-B", "-c",
                "import sys; sys.path.insert(0,sys.argv.pop(1)); "
                "from skill2workflow.cli import main; sys.exit(main())",
                str(Path(cli.__file__).resolve().parents[1]), *args]
-    return subprocess.run(command, cwd=cwd, capture_output=True, timeout=10)
+    return subprocess.run(command, cwd=cwd, input=stdin, capture_output=True, timeout=10)
 
 
 class ExampleSkillTests(TestCase):
+    def test_printed_sample_inputs_check_their_shipped_workflows_without_a_checkout(self):
+        expected = {
+            "http-action-flow": {"record_id", "title"},
+            "http-connector": {"customer_id"},  # Required by a mapping, not the schema.
+            "http-operation-retry": {"operation_id", "title"},
+            "two-stage-http": {"case_id"},
+        }
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            listed = run_cli(root, "example-input")
+            self.assertEqual((listed.returncode, listed.stderr), (0, b""))
+            self.assertEqual(listed.stdout.decode().splitlines(), sorted(expected))
+            for name, keys in expected.items():
+                with self.subTest(name=name):
+                    sample = run_cli(root, "example-input", name)
+                    self.assertEqual((sample.returncode, sample.stderr), (0, b""))
+                    payload = json.loads(sample.stdout.decode("utf-8"))
+                    self.assertEqual(set(payload), keys)
+                    workflow = ROOT / "examples/workflows" / (name + ".workflow.json")
+                    (root / "input.json").write_bytes(sample.stdout)
+                    saved = run_cli(root, "preflight", str(workflow), "--input", "input.json", "--http-request-checks")
+                    source = [str(workflow)] if name == "http-connector" else ["--example", name]
+                    piped = run_cli(root, "preflight", *source, "--input-stdin", "--http-request-checks", stdin=sample.stdout)
+                    self.assertEqual((saved.returncode, saved.stderr, piped.returncode, piped.stderr), (0, b"", 0, b""))
+                    report = json.loads(piped.stdout)
+                    self.assertEqual(report, json.loads(saved.stdout))
+                    self.assertTrue(report["ready"] and report["input"]["provided"])
+                    self.assertEqual({r["status"] for r in report["http_requests"]}, {"configured"})
+                    self.assertFalse(report["safety"]["connector_calls"])
+            self.assertEqual([p.name for p in root.iterdir()], ["input.json"])
+
+    def test_example_input_refuses_absent_samples_without_reading_local_files(self):
+        with TemporaryDirectory() as root:
+            private = Path(root) / "private-canary.json"
+            private.write_bytes(b'{"secret":"private-file-content"}')
+            for name in ("approval-flow", str(private)):
+                result = run_cli(root, "example-input", name)
+                self.assertEqual((result.returncode, result.stdout), (2, b""))
+                self.assertIn(b"run example-input", result.stderr)
+                self.assertNotIn(b"private-", result.stderr)
+
     def test_required_fields_can_be_repaired_together_from_the_named_preview(self):
         with TemporaryDirectory() as directory, patch('skill2workflow.connectors._open_http_request') as request, \
                 patch('skill2workflow.connectors._apply_http_credentials') as credentials:

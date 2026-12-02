@@ -37,7 +37,7 @@ function setup() {
   };
   context.Blob = class {constructor(parts) { this.parts = parts; }};
   context.URL = {createObjectURL(value) { blob = value; return 'blob:local-test'; }, revokeObjectURL() {}};
-  const expose = `window.graphTest = {cacheElements, registerNodeTypes, saveGraph, renderInspector, updateSelectedNode, workflowDslFromGraph, workflowFromEditor,
+  const expose = `window.graphTest = {cacheElements, registerNodeTypes, saveGraph, renderInspector, updateSelectedNode, workflowDslFromGraph, workflowFromEditor, exactIntegerInput,
     get graph() {return graph;}, get source() {return currentWorkflowDsl;},
     addType(type) {const node=LiteGraph.createNode('skill2workflow/'+type);
       node.properties.workflow_node_id='test_'+type; graph.add(node); return node;},
@@ -46,6 +46,7 @@ function setup() {
     loadGraph(document) {currentWorkflowDsl=document.extra.source_workflow ? deepClone(document.extra.source_workflow) : null;
       currentWorkflow=deepClone(document.workflow); graph=new LGraph(); graph.configure(deepClone(document));}};`;
   assert.match(source, /\}\)\(\);\s*$/);
+  require('./load_editor_json.js')(context);
   vm.runInContext(source.replace(/\}\)\(\);\s*$/, expose + '\n})();'), context);
   const api = context.window.graphTest;
   api.cacheElements();
@@ -88,6 +89,61 @@ test('browser export and real CLI write-back agree on imported HTTP policy edits
     assert.equal(cli.status, 0, cli.message);
     assert.deepEqual(browser, cli.workflow);
     assert.deepEqual(clone(imported.api.source), workflow);
+  }
+});
+
+test('exact integer text in unvisited graph nodes reproduces the browser DSL in the real CLI', () => {
+  const w=clone(fixture), item=w.nodes.find(n=>n.type==='step');
+  item.type='tool_call';delete item.retry;
+  item.connector={id:'http',kind:'http',request:{url:'https://example.invalid',timeout_ms:'5e2'}};
+  const ui=setup();ui.api.load(w);const graph=ui.save();
+  const props=graph.nodes.find(n=>n.properties.workflow_node_id===item.id).properties;
+  props.retry={max_attempts:'2.0',backoff_ms:'1250e-1'};props.declare_retry=true;props.timeout_ms='8.64e5';
+  ui.api.loadGraph(graph);
+  const saved=ui.save(), edited=clone(ui.api.workflowDslFromGraph()), cli=writeBack(saved,w);
+  const node=edited.nodes.find(n=>n.id===item.id);
+  assert.deepEqual(node.retry,{max_attempts:2,backoff_ms:125});
+  assert.equal(node.timeout_ms,864000);
+  assert.equal(node.connector.request.timeout_ms,'5e2','unchanged legacy HTTP timeout is not a graph edit');
+  assert.equal(cli.status,0,cli.message);
+  assert.deepEqual(cli.workflow,edited);assert.deepEqual(saved.extra.source_workflow,edited);
+});
+
+test('editor and Python agree on the portable integer text boundary',()=>{
+  const {api}=setup();
+  const corpus=['', '.', '-0', '1.', '.2e1', '1_0', '１０', '1\n', '+2', ' 2', '1e', '.1e1',
+    '0'.repeat(255)+'1', '0'.repeat(256)+'1', '-0.0e'+'9'.repeat(240)];
+  for(const coefficient of ['0', '-00.00', '.01', '0002.5000', '-1', '9007199254740991', '9007199254740992',
+    '90071992547409910', '1.0000000000000001']){
+    for(const exponent of ['+00', '1', '-1', '-02', '15', '99999999999999999', '-99999999999999999']){
+      corpus.push(coefficient+'E'+exponent);
+    }
+  }
+  const result=spawnSync(process.env.SKILL2WORKFLOW_TEST_PYTHON || 'python3', ['-c',
+    'import json,sys;from skill2workflow.visualizer import editor_integer_text as parse;print(json.dumps([parse(v) for v in json.load(sys.stdin)]))'],
+    {cwd:root,env:{...process.env,PYTHONPATH:path.join(root,'src')},input:JSON.stringify(corpus),encoding:'utf8',timeout:5000});
+  assert.equal(result.status,0,result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout),corpus.map(value=>api.exactIntegerInput(value)));
+});
+
+test('selecting a node cannot turn an invalid retry or deadline into an integer or inheritance', () => {
+  for(const [field,control] of [['timeout_ms','node-timeout'],['max_attempts','node-retry-max'],['backoff_ms','node-retry-backoff']]){
+    for(const bad of [[1],[],'','1\n2']){
+      const ui=setup(),item=fixture.nodes.find(n=>n.retry),node=ui.node(item.id);
+      const holder=field==='timeout_ms'?node.properties:node.properties.retry;
+      holder[field]=bad;
+      assert.throws(()=>ui.api.workflowDslFromGraph());
+      const input=ui.elements.get(control);
+      // The native single-line input removes CR/LF when JS assigns its value.
+      Object.defineProperty(input,'value',{get(){return this._value;},
+        set(value){this._value=String(value ?? '').replace(/[\r\n]/g,'');}});
+      ui.api.renderInspector(node);
+      assert.equal(ui.save(),undefined,field+' '+JSON.stringify(bad));
+      assert.deepEqual(clone(holder[field]),bad);
+      input.value='1';ui.api.updateSelectedNode();
+      const fixed=ui.save().extra.source_workflow.nodes.find(n=>n.id===item.id);
+      assert.equal(field==='timeout_ms'?fixed.timeout_ms:fixed.retry[field],1);
+    }
   }
 });
 

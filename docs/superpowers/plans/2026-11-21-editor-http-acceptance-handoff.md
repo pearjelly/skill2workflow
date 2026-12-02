@@ -7,6 +7,10 @@ browser fallback, external connector, or runtime service was needed.
 
 ## Reproduce with the shipped HTTP Connector example
 
+For a repeatable check using the shipped Sales Follow-Up example and actual
+downloads, see the [real-browser HTTP draft check](../../../CONTRIBUTING.md#real-browser-http-draft-check).
+The following manual path additionally covers draft discard and reload.
+
 1. Start the installed `skill2workflow ui` on loopback. In the editor, load
    **HTTP Connector** and select **Call HTTP endpoint**. With the original
    configured request, no missing-request notice is shown.

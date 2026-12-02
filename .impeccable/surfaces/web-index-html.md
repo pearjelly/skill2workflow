@@ -7,6 +7,24 @@ related_targets: ["web/app.js","web/input-review.js","web/styles.css","web/contr
 
 # Workflow Editor — Operate
 
+## Keep the draft when the compiler only generated a step
+
+Show the zero-authored-step result beside **Compile SKILL**, without replacing
+the graph or its test input. The safe keyboard action is **Keep current draft**;
+**Replace with generated step** explicitly consumes that same result. The older
+dirty-draft confirmation still applies when starting a compile. Verified both
+choices, unfinished HTTP input, and the correction path in the installed editor;
+both buttons fit at 1280, 640 and 390 px.
+
+## Stage a local test input
+
+Keep **Load input file** beside **Test input JSON**, not among the workflow
+imports or check buttons. The native picker fills the existing textarea; it
+never runs a check. A failed selection keeps the current text. Any line number
+in file feedback refers to the selected file, not the text that was kept.
+Use the panel's existing live status and secondary button styling; keep the
+picker usable by keyboard and let the label and action wrap at narrow widths.
+
 ## Return to an unfinished inspector field
 
 **Go to unfinished field** belongs with Validation and appears only while a

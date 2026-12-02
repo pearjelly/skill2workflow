@@ -23,8 +23,12 @@ PYTHONPATH=src python3 -m skill2workflow.cli bundle-create \
 ```
 
 Creation validates the workflow and runs the repository's secret-hygiene
-scanner. Existing output is not overwritten unless `--force` is supplied;
-replacement is assembled in a temporary sibling and committed atomically.
+scanner. Even if two authors start with the same free filename, only one
+default write can succeed. The other command exits non-zero with “already
+exists” and leaves the winner's complete archive intact. This also applies
+to `authoring-bundle`. Choose a different name for a separate review;
+use `--force` only to deliberately replace an existing regular file.
+The archive is staged in the output directory before publication.
 Creation also rejects an absolute POSIX, Windows, or `file://` node source
 reference before writing, so a portable Bundle cannot carry a caller's local
 filesystem path. Bundle verification repeats that check with a fixed redacted
@@ -96,7 +100,7 @@ PYTHONPATH=src python3 -m skill2workflow.cli bundle-diff \
 ```
 
 `bundle-diff` verifies both bundles before comparing them with the same
-value-free structural semantics as the published `workflow-diff` command. It
+value-free structural semantics as the published `workflow-diff` command. The default JSON
 reports only workflow identity, versions, digests, changed sections, and node
 or edge IDs. Titles, descriptions, connector requests, trigger inputs, and
 credentials never enter the report. Different workflow IDs fail closed rather
@@ -107,6 +111,42 @@ For example, changing an HTTP node's JSON body from `{"enabled":true}` to
 `{"enabled":1}` lists the node ID under `changes.nodes.changed`; neither the
 field name nor its values are printed. The report identifies **where** to
 inspect, not whether the new request is safe to approve.
+
+To check an editor correction in the terminal, run
+`skill2workflow bundle-diff baseline.s2w corrected.s2w --format text`.
+For a previously unconfigured HTTP node, `HTTP request added: url` means
+the request now contains a URL field; it does **not** validate the URL.
+Changing an existing body instead shows `HTTP request changed: body`.
+Names outside the built-in request fields appear only as `other`. Header names,
+body keys, mapping paths and request values are omitted. Text output is limited
+to 64 KiB; exceeding it fails without a partial report. The default JSON and
+its structural change lists do not gain these field notes.
+
+### Compare the exact deliveries
+
+If you already reviewed the baseline and just received a corrected Bundle,
+use the **archive** digest from your baseline review:
+
+```bash
+skill2workflow bundle-diff baseline.s2w corrected.s2w \
+  --expected-from-bundle-sha256 "$BASELINE_SHA" --include-archive-digests
+```
+
+The report separates two questions. `changed` describes the structural DSL
+diff; `archive_changed` compares the complete archive bytes. A repackaged
+ZIP can have `archive_changed: true` and `changed: false`. Within each
+side, `sha256` still hashes the enclosed `workflow.json`; `bundle_sha256`
+hashes the exact archive read for this comparison. After reviewing the
+changes, use `to.bundle_sha256` as the `--expected-bundle-sha256` on the next
+export or preflight. You need not reopen the file just to learn its digest.
+
+If a colleague supplied an expected candidate digest, pass
+`--expected-to-bundle-sha256 "$CANDIDATE_SHA"` too. Either pin can be used
+independently. A mismatched pin identifies the side, exits non-zero, and
+prints no comparison. Pins alone keep the default 0.1.0 report;
+only `--include-archive-digests` selects the
+[0.2.0 report](../schemas/workflow-bundle-diff-0.2.0.schema.json). A digest
+identifies bytes, not the sender or permission to execute.
 
 Check a received bundle and optional trigger input without creating state or
 calling a connector:
@@ -149,7 +189,40 @@ Omit `--execution-notes` for a compact plan, or omit both options for the
 same [JSON explanation](workflow-explanation.md#local-cli) as ordinary DSL.
 The plan does not show request URLs, bodies, or credentials. If approval
 depends on a particular destination or payload, review the corresponding DSL
-as well. Use the check below for input and HTTP configuration.
+as well. Use [HTTP preflight](#review-http-requests-in-a-received-bundle)
+for input and request configuration.
+
+## Open a received bundle in the editor
+
+If you received only `review.s2w`, export its verified DSL into a **new**
+file. To bind the export to an earlier review, use that review's top-level
+`bundle_sha256` (omit the flag if you have no prior digest):
+
+```bash
+skill2workflow bundle-export-dsl review.s2w -o review.workflow.json \
+  --expected-bundle-sha256 "$REVIEWED_SHA"
+skill2workflow ui --port 4173
+```
+
+Open [the editor](http://127.0.0.1:4173/web/), choose **Load JSON**, and
+select `review.workflow.json`. The file contains the exact `workflow.json`
+member bytes, including its formatting. Its SHA-256 is the verification
+report's `workflow.sha256`, not the digest of the archive. The terminal
+prints the same report as `bundle-verify`, not request values. The exported
+file itself **does** contain the full workflow: keep it in a trusted directory.
+
+Export verifies the Bundle before writing anything. Use an existing output
+directory. Both DSL export and default Bundle creation need either hard links
+or an atomic rename that refuses an occupied name. If neither is available,
+choose a different filesystem. The exported file is private
+on POSIX; an existing name, including a symlink, is never replaced. No other
+member is extracted, no state is created, and no connector is called.
+
+After editing, use **Save DSL** and package the saved file under a new name:
+`skill2workflow bundle-create edited.workflow.json -o edited.s2w`.
+Verify and review the new archive before sharing it; the old digest does
+not approve your changes. If the original version was already published,
+choose a new workflow version before republishing changed contents.
 
 ## Review HTTP requests in a received bundle
 
@@ -435,6 +508,13 @@ HTTP action or HTTP assertion on either branch; one blocked node doesn't hide
 the others. It doesn't check later approvals or change the declared paths.
 “Passed” does not test credentials, deployment policy, provider availability
 or assertion results. No decision, credential lookup or network call occurs.
+
+For a blocked request, the text preview and checked-decision refusal point
+into the **saved** DSL. For example, `input_mapping/1/to` identifies the
+second mapping's target declaration, without printing the actual target or
+input. If present, the recorded Skill line identifies the original step.
+Changing the input file or rebuilding the Bundle will not repair this run;
+review earlier effects before starting a replacement.
 
 Omit `--format text` for the [detailed JSON schema](../schemas/bundle-gate-preview-0.2.0.schema.json):
 `http_request_checks` lists each node ID with `passed` or `blocked` and a

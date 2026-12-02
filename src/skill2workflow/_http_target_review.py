@@ -1,12 +1,57 @@
 """Static target review shared by execution notes and HTTP preflight."""
 
 from typing import Optional, Tuple
+from urllib.parse import urlsplit
 
 from .connectors import (
     ConnectorExecutionError, MAX_HTTP_URL_BYTES, _validate_http_request_metadata,
     _validated_http_request_host,
 )
 from .http_assertions import _request_target_is_wire_safe
+
+
+def local_url_correction(request: object) -> Optional[str]:
+    """Describe a recognizable cause of an already-rejected URL; never return draft text."""
+    url = request.get("url") if isinstance(request, dict) else None
+    if not isinstance(url, str):
+        return "The URL is not text. Replace it with an http:// or https:// address." if url is not None else None
+    if "\r" in url or "\n" in url:
+        return "Remove the line break from the URL. The address must be a single line."
+    try:
+        if len(url) > MAX_HTTP_URL_BYTES or len(url.encode("utf-8")) > MAX_HTTP_URL_BYTES:
+            return "Shorten the URL to at most 16,384 UTF-8 bytes, including its query and fragment."
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    if not url.startswith(("http://", "https://")):
+        if url[:8].lower().startswith(("http://", "https://")):
+            return "Use lowercase http:// or https:// at the start of the URL. Keep the rest of the address unchanged."
+        return None
+    if not parsed.hostname or "\x00" in url:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return "Remove the username or password from the URL; configure credentials separately."
+    try:
+        _ = parsed.port
+    except ValueError:
+        return "Use a numeric port from 0 to 65535, or omit the port."
+    # urlsplit strips literal tabs; inspect the original before classifying the
+    # parsed path or query. Fragments never participate in the wire target.
+    address, _, query = url.partition("#")[0].partition("?")
+    authority = address.partition("://")[2].partition("/")[0]
+    if "\t" in authority:
+        return None
+    if not _request_target_is_wire_safe(address):
+        return "Percent-encode spaces, controls and non-ASCII characters in the URL path."
+    if "\t" in query:
+        return "Replace the literal tab in the query string with %09."
+    if not _maps_query(request) and not _request_target_is_wire_safe(url):
+        return "Percent-encode spaces, controls and non-ASCII characters in the query string."
+    return None
+
+
+def _maps_query(request: dict) -> bool:
+    return any(m["to"].startswith("/query/") for m in request.get("input_mapping", []))
 
 
 def review_http_target(request: object) -> Tuple[Optional[str], str]:
@@ -24,7 +69,7 @@ def review_http_target(request: object) -> Tuple[Optional[str], str]:
         return "invalid_url", ""
     # A query mapping rebuilds the query, even if the optional input is absent.
     # The path stays literal and the fragment is not part of the wire target.
-    maps_query = any(m["to"].startswith("/query/") for m in request.get("input_mapping", []))
+    maps_query = _maps_query(request)
     try:
         _validate_http_request_metadata(url, "GET", {})
         if not _request_target_is_wire_safe(url, include_query=not maps_query):

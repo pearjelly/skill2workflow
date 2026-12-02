@@ -30,10 +30,12 @@ function setup(fetcher, missingStatus=false, missingInline=false, clock={setTime
   const context=vm.createContext({console:{log(){},warn(){},error(){}},setTimeout:clock.setTimeout,clearTimeout:clock.clearTimeout,TextEncoder,TextDecoder,AbortController,fetch:fetcher});
   vm.runInContext(vendor,context);
   context.window={addEventListener(){},requestAnimationFrame(){}};
+  context.window.skill2workflowEditorHelper={post:(url,options)=>context.fetch(url,options)};
   context.document={getElementById(id){if(missingStatus && id==='http-draft-notice' || missingInline && id==='http-url-feedback')return null;if(!elements.has(id))elements.set(id,new Element());return elements.get(id);},createElement(){return new Element();}};
   const expose=`window.recoveryTest={cacheElements,registerNodeTypes,stageSelectedSkill,compileStagedSkill,loadDocument,renderInspector,updateSelectedNode,workflowDslFromGraph,bindDraftGraphChanges,
     get graph(){return graph;},get source(){return currentWorkflowDsl;},
     load(workflow){graph=new LGraph();bindDraftGraphChanges();loadDocument(workflow,'Loaded test draft');}};`;
+  require('./load_editor_json.js')(context);
   vm.runInContext(source.replace(/\}\)\(\);\s*$/,expose+'\n})();'),context);
   const api=context.window.recoveryTest;
   api.cacheElements();api.registerNodeTypes();api.load(JSON.parse(JSON.stringify(fixture)));
@@ -49,7 +51,7 @@ test('HTTP draft feedback has a persistent accessible status region',()=>{
 });
 
 test('selected HTTP URL has nearby accessible feedback that follows edits and selection',()=>{
-  const input=editorHtml.match(/<input\b[^>]*id="node-http-url"[^>]*>/);
+  const input=editorHtml.match(/<textarea\b[^>]*id="node-http-url"[^>]*>/);
   const hint=editorHtml.match(/<span\b[^>]*id="http-url-feedback"[^>]*>/);
   assert.ok(input);assert.doesNotMatch(input[0],/aria-describedby=/);
   assert.ok(hint);assert.match(hint[0],/\bhidden\b/);assert.doesNotMatch(hint[0],/aria-live|role="status"/);
@@ -306,7 +308,6 @@ test('compile refusal gives a safe location and recovery without replacing the a
   const before=JSON.stringify(ui.api.source);
   await ui.stage();await ui.api.compileStagedSkill();
   assert.equal(JSON.parse(observed.options.body).diagnostics,true);
-  assert.equal(observed.options.credentials,'omit');
   assert.match(ui.issues(),/line 4/i);assert.match(ui.issues(),/one declaration/i);assert.match(ui.issues(),/choose.*compile again/i);
   assert.doesNotMatch(ui.issues(),/private-value-canary|frontmatter_duplicate_key/);
   assert.equal(JSON.stringify(ui.api.source),before);

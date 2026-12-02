@@ -12,7 +12,7 @@ from pathlib import Path
 from threading import local
 
 from . import __version__
-from .example_skills import EXAMPLE_SKILL_NAMES
+from .example_skills import EXAMPLE_INPUTS, EXAMPLE_SKILL_NAMES
 from .frontmatter import (FrontmatterError, SkillHttpSchemeError, SkillHttpTargetError, SkillNumberPrecisionError,
                           format_frontmatter_error, format_http_scheme_error, format_http_target_error, format_number_precision_error)
 
@@ -49,7 +49,9 @@ def _load_command_runtime() -> None:
     )
     from .bundles import (
         diff_workflow_bundles,
+        diff_workflow_bundles_text,
         create_workflow_bundle,
+        export_bundle_dsl,
         load_verified_workflow_bundle,
         load_verified_workflow_bundle_with_report,
         verify_workflow_bundle,
@@ -181,6 +183,9 @@ def _load_command_dependencies(command: str) -> None:
         from .visualizer import apply_litegraph_edits_to_workflow
         bindings = {'validate_workflow': validate_workflow,
                     'apply_litegraph_edits_to_workflow': apply_litegraph_edits_to_workflow}
+    elif command == 'bundle-export-dsl':
+        from .bundles import export_bundle_dsl
+        bindings = {'export_bundle_dsl': export_bundle_dsl}
     elif command in {'explain', 'bundle-explain'}:
         from .explain import build_workflow_explanation, render_workflow_explanation_text, render_workflow_execution_notes
         bindings = {'build_workflow_explanation': build_workflow_explanation,
@@ -214,6 +219,12 @@ def _bundled_example_name(value):
     return value
 
 
+def _example_input_name(value):
+    if value not in EXAMPLE_INPUTS:
+        raise argparse.ArgumentTypeError("no bundled input sample for this name; run example-input to list available names")
+    return value
+
+
 def _expected_waiting_sequence_arg(value):
     message = 'expected waiting sequence must be an integer from 1 through 1000000000'
     if (not isinstance(value, str) or not value.isascii() or not value.isdigit()
@@ -224,6 +235,40 @@ def _expected_waiting_sequence_arg(value):
         return normalize_expected_waiting_sequence(int(value))
     except ValueError:
         raise argparse.ArgumentTypeError(message) from None
+
+
+def _positive_page_decimal(value):
+    if not (1 <= len(value) <= 10 and value.isascii() and value.isdigit() and value[0] != "0"):
+        raise argparse.ArgumentTypeError("expected a positive decimal integer")
+    return int(value)
+
+
+def _workflow_checksum_arg(value):
+    if len(value) != 64 or any(ch not in '0123456789abcdef' for ch in value):
+        raise argparse.ArgumentTypeError("expected workflow checksum must be a lowercase SHA-256 hex digest")
+    return value
+
+
+def _preview_checksum_arg(value):
+    from ._quickstart_preview import validate_preview_checksum
+    try:
+        return validate_preview_checksum(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
+def _add_authoring_output(group, help_text):
+    group.add_argument("-o", "--output", type=Path, help=help_text)
+    group.add_argument("--atomic-output", type=Path, metavar="FILE",
+                       help="Stage then atomically install a private artifact in an existing single-writer directory")
+
+
+def _add_local_review_source(parser) -> None:
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("workflow", type=Path, nargs="?", help="Saved Workflow DSL JSON")
+    source.add_argument("--skill", type=Path, metavar="SKILL.md", help="Compile a local Skill in memory for review")
+    source.add_argument("--example", type=_bundled_example_name, metavar="NAME",
+                        help="Review a bundled Skill; list Skills with example-skill and sample inputs with example-input")
 
 
 def _add_explanation_options(parser) -> None:
@@ -372,6 +417,12 @@ def _build_command_parser(command_hint=None) -> argparse.ArgumentParser:
     example_cmd.add_argument("name", nargs="?", choices=EXAMPLE_SKILL_NAMES,
                              help="Example to print as UTF-8 Markdown (omit to list names)")
 
+    input_cmd = subparsers.add_parser("example-input", help="List sample inputs, or print one synthetic JSON object",
+                                      description="Print synthetic input for offline preflight or the editor's Load input file. "
+                                                  "This does not run a workflow or send a request.")
+    input_cmd.add_argument("name", nargs="?", type=_example_input_name, metavar="NAME",
+                           help="Example to print as UTF-8 JSON (omit to list names)")
+
     rehearse_cmd = subparsers.add_parser("rehearse", help="Try an interactive example with real loopback HTTP and disposable state")
     rehearse_cmd.add_argument("example", choices=["two-stage-http", "http-action-flow", "http-operation-retry"],
                               help="The fixed bundled rehearsal")
@@ -383,11 +434,15 @@ def _build_command_parser(command_hint=None) -> argparse.ArgumentParser:
 
     compile_cmd = subparsers.add_parser("compile", help="Compile SKILL.md into Workflow DSL")
     compile_cmd.add_argument("skill", type=Path)
-    compile_cmd.add_argument("-o", "--output", type=Path, help="Write Workflow DSL to a file distinct from the Skill")
+    _add_authoring_output(compile_cmd.add_mutually_exclusive_group(), "Write Workflow DSL to a file distinct from the Skill")
+    compile_cmd.add_argument(
+        "--require-ordered-steps", action="store_true",
+        help="Refuse a Skill with no selected list items before emitting DSL or touching the output file",
+    )
     compile_cmd.add_argument(
         "--review",
         action="store_true",
-        help="Emit a source-free compiler-inference review (with -o, print only the review)",
+        help="Emit a source-free compiler-inference review (with a file output, print only the review)",
     )
 
     authoring_export_cmd = subparsers.add_parser(
@@ -444,24 +499,36 @@ def _build_command_parser(command_hint=None) -> argparse.ArgumentParser:
     validate_cmd.add_argument("workflow", type=Path)
     validate_cmd.add_argument("--format", choices=["text", "json"], default="text")
 
-    diff_cmd = subparsers.add_parser("diff", help="Compare two local Workflow DSL drafts without publishing them")
+    diff_cmd = subparsers.add_parser("diff", help="Compare two local Workflow DSL drafts or Skill revisions without publishing")
     diff_cmd.add_argument("from_workflow", metavar="BEFORE", type=Path)
     diff_cmd.add_argument("to_workflow", metavar="AFTER", type=Path)
+    diff_cmd.add_argument("--skills", action="store_true",
+                          help="Both files are Markdown Skills; compile in memory and show source lines in text mode")
     diff_cmd.add_argument("--format", choices=["json", "text"], default="json")
 
     explain_cmd = subparsers.add_parser(
         "explain",
-        help="Show a bounded, side-effect-free execution plan for a Workflow DSL file",
+        help="Explain a Workflow DSL file, local Skill or bundled example without executing it",
+        description="Choose one source: saved Workflow DSL, --skill or --example. Use --format text --execution-notes "
+                    "to see what runs; Skill inputs also show source lines and explicit versus inferred steps.",
     )
-    explain_cmd.add_argument("workflow", type=Path)
+    _add_local_review_source(explain_cmd)
     _add_explanation_options(explain_cmd)
+    explain_cmd.add_argument("--node-page", type=_positive_page_decimal, metavar="N",
+                             help="Review 20 nodes in DSL order, starting with page 1; includes execution behavior")
+    explain_cmd.add_argument("--expected-workflow-checksum", type=_workflow_checksum_arg, metavar="HEX",
+                             help="Require the exact DSL checksum printed by a previous --node-page review")
 
     preflight_cmd = subparsers.add_parser(
         "preflight",
-        help="Check trigger input and connector mappings without executing a workflow",
+        help="Check a local workflow, Skill or bundled example without executing it",
+        description="Choose one source: a saved Workflow DSL, --skill, or --example. "
+                    "Add --http-request-checks to check endpoints and mappings without sending requests.",
     )
-    preflight_cmd.add_argument("workflow", type=Path)
+    _add_local_review_source(preflight_cmd)
     _add_local_preflight_options(preflight_cmd)
+    preflight_cmd.add_argument("--require-ordered-steps", action="store_true",
+                               help="With --skill or --example, refuse a generated fallback before reading test input")
 
     bundle_create_cmd = subparsers.add_parser(
         "bundle-create",
@@ -480,6 +547,13 @@ def _build_command_parser(command_hint=None) -> argparse.ArgumentParser:
         help="Verify a Workflow DSL bundle without extracting or executing it",
     )
     bundle_verify_cmd.add_argument("bundle", type=Path)
+
+    bundle_export_cmd = subparsers.add_parser(
+        "bundle-export-dsl", help="Copy the verified Workflow DSL from a bundle into a new file",
+    )
+    bundle_export_cmd.add_argument("bundle", type=Path)
+    bundle_export_cmd.add_argument("-o", "--output", type=Path, required=True, help="New DSL file in an existing directory")
+    _add_bundle_pin(bundle_export_cmd)
 
     bundle_explain_cmd = subparsers.add_parser(
         "bundle-explain",
@@ -502,6 +576,12 @@ def _build_command_parser(command_hint=None) -> argparse.ArgumentParser:
     )
     bundle_diff_cmd.add_argument("from_bundle", type=Path)
     bundle_diff_cmd.add_argument("to_bundle", type=Path)
+    bundle_diff_cmd.add_argument("--format", choices=["json", "text"], default="json",
+                                 help="Use text to review changed node and HTTP request fields")
+    bundle_diff_cmd.add_argument("--expected-from-bundle-sha256", metavar="HEX", help="Require this reviewed baseline archive digest")
+    bundle_diff_cmd.add_argument("--expected-to-bundle-sha256", metavar="HEX", help="Require this reviewed candidate archive digest")
+    bundle_diff_cmd.add_argument("--include-archive-digests", action="store_true",
+                                 help="Also report each archive's SHA-256 and whether its bytes changed")
 
     bundle_preflight_cmd = subparsers.add_parser(
         "bundle-preflight",
@@ -550,12 +630,17 @@ def _build_command_parser(command_hint=None) -> argparse.ArgumentParser:
     visualize_cmd = subparsers.add_parser("visualize", help="Convert Workflow DSL JSON into LiteGraph JSON")
     visualize_cmd.add_argument("workflow", type=Path)
     visualize_cmd.add_argument("--run-state", type=Path)
-    visualize_cmd.add_argument("-o", "--output", type=Path, help="Write LiteGraph JSON to a file distinct from both inputs")
+    _add_authoring_output(visualize_cmd.add_mutually_exclusive_group(), "Write LiteGraph JSON to a file distinct from both inputs")
 
     write_back_cmd = subparsers.add_parser("write-back", help="Apply safe LiteGraph edits back to Workflow DSL")
     write_back_cmd.add_argument("workflow", type=Path)
     write_back_cmd.add_argument("litegraph", type=Path)
-    write_back_cmd.add_argument("-o", "--output", type=Path, help="Write edited DSL; may update the workflow, never the LiteGraph input")
+    write_back_mode = write_back_cmd.add_mutually_exclusive_group()
+    _add_authoring_output(write_back_mode, "Write edited DSL; may update the workflow, never the LiteGraph input")
+    write_back_mode.add_argument("--check-export", metavar="SAVED_DSL", type=Path,
+                                 help="Check the Save Graph and Save DSL exports against the original without writing")
+    write_back_cmd.add_argument("--explain-mismatch", action="store_true",
+                                help="With --check-export, locate a mismatch without printing workflow values")
 
     run_cmd = subparsers.add_parser("run", help="Run a Workflow DSL JSON file")
     run_cmd.add_argument("workflow", type=Path)
@@ -892,6 +977,10 @@ def _build_command_parser(command_hint=None) -> argparse.ArgumentParser:
     )
     _add_local_input_options(quickstart_cmd, file_help="Non-secret JSON object for the initial controlled run")
     quickstart_cmd.add_argument("--dry-run", action="store_true", help="Preview input and mapping readiness without creating a workspace")
+    quickstart_cmd.add_argument("--show-preview-checksum", action="store_true",
+                                help="With --dry-run, bind a ready preview to its Skill, compiled DSL, input and workspace settings")
+    quickstart_cmd.add_argument("--expected-preview-checksum", metavar="SHA256", type=_preview_checksum_arg,
+                                help="Initialize only the first run matching the reviewed quickstart preview")
     quickstart_cmd.add_argument("--format", choices=["json", "text"], default="json",
                                 help="Show JSON (default) or a guided terminal handoff")
     quickstart_cmd.add_argument(
@@ -990,6 +1079,11 @@ def _build_command_parser(command_hint=None) -> argparse.ArgumentParser:
     resume_published_cmd.add_argument("--credential-file", type=Path)
     resume_published_cmd.add_argument("--reject", action="store_true")
     resume_published_cmd.add_argument(
+        "--require-ready-http-request", action="store_true",
+        help="Refuse the selected branch before deciding if its saved-input HTTP checks fail "
+             "(requires SQLite and the observed waiting sequence)",
+    )
+    resume_published_cmd.add_argument(
         '--outcome-only', action='store_true',
         help='Look up the recorded decision for an observed SQLite waiting event without deciding',
     )
@@ -1038,10 +1132,21 @@ def _build_command_parser(command_hint=None) -> argparse.ArgumentParser:
     service_show_cmd = subparsers.add_parser(
         "service-show",
         help="Show one redacted run detail through the authenticated service",
+        description="Show the latest run detail. For earlier numbered events, use service-run-events.",
     )
     service_show_cmd.add_argument("run_id")
     service_show_cmd.add_argument("--service-url", required=True)
     service_show_cmd.add_argument("--auth-token-file", type=Path, required=True)
+
+    event_page_cmd = subparsers.add_parser("service-run-events", help="Read a page of redacted events for one run")
+    event_page_cmd.add_argument("run_id")
+    event_page_cmd.add_argument("--service-url", required=True)
+    event_page_cmd.add_argument("--auth-token-file", type=Path, required=True)
+    event_page_cmd.add_argument("--limit", type=_positive_page_decimal, default=25, help="Events per page (1–50; default 25)")
+    event_page_cmd.add_argument("--before-sequence", type=_positive_page_decimal, help="Read events strictly before this run event number")
+    event_page_cmd.add_argument("--format", choices=["json", "text"], default="json")
+    event_page_cmd.add_argument("--explain-stop", action="store_true",
+                                help="Include a recorded runtime deadline or visit limit if this page contains the final failure")
 
     service_approval_review_cmd = subparsers.add_parser(
         "service-approval-review", help="Show guarded decision commands from authenticated run evidence",
@@ -1501,6 +1606,8 @@ def _build_command_parser(command_hint=None) -> argparse.ArgumentParser:
     approval_review_cmd.add_argument("--format", choices=["text", "json"], default="text")
     approval_review_cmd.add_argument("--show-effects", action="store_true",
                                      help="Include actions, attempt limits and next gates on both saved DSL branches")
+    approval_review_cmd.add_argument("--http-request-checks", action="store_true",
+                                     help="Show effects and check reachable HTTP requests against saved input offline")
 
     audit_cmd = subparsers.add_parser("audit", help="List control plane audit events")
     audit_cmd.add_argument("--state-dir", type=Path, default=Path(".skill2workflow"))
@@ -1598,6 +1705,10 @@ def _main(argv=None) -> int:
     else:
         parser = _command_parser()
     args = parser.parse_args(argv)
+    if args.command == 'preflight' and args.require_ordered_steps and args.workflow is not None:
+        parser.error('--require-ordered-steps requires --skill or --example; saved DSL has no original Skill to check')
+    if args.command == 'write-back' and args.explain_mismatch and args.check_export is None:
+        parser.error('--explain-mismatch requires --check-export')
     if args.command in {"audit-consistency", "service-audit-consistency"}:
         page_mode = args.command == "service-audit-consistency" and args.page
         if not (page_mode or args.scan) and (args.max_items is not None or args.cursor is not None):
@@ -1608,8 +1719,14 @@ def _main(argv=None) -> int:
             parser.error("offline run audit scan requires --storage sqlite")
     if args.command in {'explain', 'bundle-explain'} and args.execution_notes and args.format != 'text':
         parser.error('--execution-notes requires --format text')
+    if args.command == 'explain' and args.expected_workflow_checksum is not None and args.node_page is None:
+        parser.error('--expected-workflow-checksum requires --node-page')
     if args.command == 'quickstart' and args.execution_notes and not (args.dry_run and args.format == 'text'):
         parser.error('--execution-notes requires --dry-run --format text')
+    if args.command == 'quickstart' and args.show_preview_checksum and not args.dry_run:
+        parser.error('--show-preview-checksum requires --dry-run')
+    if args.command == 'quickstart' and args.expected_preview_checksum is not None and args.dry_run:
+        parser.error('--expected-preview-checksum is for initialization, not --dry-run')
     if args.command == 'service-trigger' and args.format == 'text' and not args.find_run:
         parser.error('--format text requires --find-run for service-trigger')
     if args.command == 'sqlite-lock-probe' and args.wal_read and args.iterations is not None:
@@ -1636,6 +1753,9 @@ def _main(argv=None) -> int:
             parser.error('--outcome-only requires --expected-waiting-sequence')
         if args.command == 'resume-published' and args.storage != 'sqlite':
             parser.error('--outcome-only requires --storage sqlite for a local run')
+    if args.command == "resume-published" and args.require_ready_http_request:
+        if args.storage != "sqlite" or args.expected_waiting_sequence is None:
+            parser.error("--require-ready-http-request requires --storage sqlite and --expected-waiting-sequence")
     if args.command == "service-go-live-check":
         if args.require_clean_run_audit and not args.configured_instance:
             parser.error("--require-clean-run-audit requires --configured-instance")
@@ -1651,17 +1771,20 @@ def _main(argv=None) -> int:
         parser.error("--input and --format text require --http-request-checks for release preflight")
     if args.command == "backup-readiness":
         return _local_backup_readiness(args.state_dir, output_format=args.format)
-    if args.command == "example-skill":
+    if args.command in {"example-skill", "example-input"}:
         if args.name is None:
-            print("\n".join(EXAMPLE_SKILL_NAMES))
+            print("\n".join(EXAMPLE_SKILL_NAMES if args.command == "example-skill" else sorted(EXAMPLE_INPUTS)))
+            return 0
+        if args.command == "example-input":
+            source = json.dumps(EXAMPLE_INPUTS[args.name], indent=2) + "\n"
         else:
             from .example_skills import read_example_skill
             source = read_example_skill(args.name)
-            output = getattr(sys.stdout, "buffer", None)
-            if output is None:
-                sys.stdout.write(source)
-            else:
-                output.write(source.encode("utf-8"))
+        output = getattr(sys.stdout, "buffer", None)
+        if output is None:
+            sys.stdout.write(source)
+        else:
+            output.write(source.encode("utf-8"))
         return 0
     if args.command == "rehearse":
         if args.example == "http-action-flow":
@@ -1681,14 +1804,13 @@ def _main(argv=None) -> int:
         return 0
 
     if args.command == "compile":
-        ir = parse_skill_file(args.skill)
+        ir = parse_skill_file(args.skill, require_ordered_steps=args.require_ordered_steps)
         workflow = compile_ir_to_workflow(ir)
         review = summarize_skill_compile(ir, workflow)
-        if args.output:
-            _write_authoring_json(args.output, workflow, ("Skill source", args.skill))
+        written = _write_authoring_json(args, workflow, ("Skill source", args.skill))
         if args.review:
-            _print_json(review if args.output else {"workflow": workflow, "review": review})
-        elif not args.output:
+            _print_json(review if written else {"workflow": workflow, "review": review})
+        elif not written:
             _print_json(workflow)
         return 0
 
@@ -1749,20 +1871,44 @@ def _main(argv=None) -> int:
     if args.command == "diff":
         def operand(path, side):
             try:
-                return _load_json(path)
+                if args.skills:
+                    workflow, origins = _compile_review_skill(path, locate_steps=args.format == "text")
+                else:
+                    return _load_json(path), None
             except (OSError, ValueError, RecursionError):
+                if args.skills:
+                    raise ValueError(f"could not compile {side} Skill; check the source with explain --skill FILE. "
+                                     "For saved Workflow DSL files, use diff without --skills.") from None
                 raise ValueError(f"could not read {side} draft as a bounded UTF-8 JSON file") from None
+            _check_compiled_review_size(workflow, f"{side} Skill", "draft diff")
+            return workflow, origins
 
-        report = build_draft_diff(operand(args.from_workflow, "from"), operand(args.to_workflow, "to"))
-        print(render_draft_diff(report, args.format), end="")
+        before, old_lines = operand(args.from_workflow, "from")
+        after, new_lines = operand(args.to_workflow, "to")
+        report = build_draft_diff(before, after)
+        counts = (len(old_lines), len(new_lines)) if old_lines is not None and new_lines is not None else None
+        print(render_draft_diff(report, args.format, operands=(before, after), skill_step_counts=counts), end="")
         return 0
 
     if args.command in {"explain", "bundle-explain"}:
-        workflow = _load_review_workflow(args)
-        if args.execution_notes:
-            print(render_workflow_execution_notes(workflow), end="")
+        if args.command == "explain" and args.node_page is not None:
+            from .explanation_page import build_explanation_page, render_explanation_page
+            workflow, source_lines = _load_review_workflow(args, locate_steps=True)
+            report = build_explanation_page(workflow, args.node_page, expected_checksum=args.expected_workflow_checksum,
+                                            fresh_step_annotations=source_lines)
+            print(render_explanation_page(report, args.format), end="")
             return 0
-        explanation = build_workflow_explanation(workflow)
+        from .explain import ExplanationGraphLimitExceeded
+        workflow, source_lines = _load_review_workflow(args, locate_steps=args.execution_notes)
+        try:
+            if args.execution_notes:
+                print(render_workflow_execution_notes(workflow, fresh_step_annotations=source_lines), end="")
+                return 0
+            explanation = build_workflow_explanation(workflow)
+        except ExplanationGraphLimitExceeded as exc:
+            if args.command == "explain":
+                raise ValueError(f"{exc}; for a bounded node review, add --node-page 1") from None
+            raise
         if args.format == "text":
             print(render_workflow_explanation_text(explanation), end="")
         else:
@@ -1771,7 +1917,7 @@ def _main(argv=None) -> int:
 
     if args.command in {"preflight", "bundle-preflight"}:
         bundled = args.command == "bundle-preflight"
-        workflow = _load_review_workflow(args)
+        workflow, generated_skill_step = _load_preflight_workflow(args)
         if args.input_stdin:
             try:
                 input_value = _read_local_input_stdin(args.command)
@@ -1783,18 +1929,28 @@ def _main(argv=None) -> int:
         input_present = args.input_stdin or args.input is not None
         if bundled and input_present:
             input_value = normalize_trigger_input(input_value, label="bundle input")
+        hints = {} if args.format == "text" and (args.http_request_checks or args.http_mapping_checks) else None
         report = build_workflow_preflight(
             workflow,
             input_value=input_value,
             input_present=input_present,
             http_mapping_checks=args.http_mapping_checks,
             http_request_checks=args.http_request_checks,
+            mapping_hints=hints,
         )
         if args.format == "text":
             print(render_workflow_preflight_text(
                 report, input_schema=workflow.get("input_schema"), local_nodes=workflow["nodes"],
-                local_input=input_value if input_present else {},
+                local_input=input_value if input_present else {}, mapping_hints=hints,
+                generated_skill_step=generated_skill_step,
             ), end="")
+            if (not bundled and args.workflow is None and any(
+                    item["status"] in {"missing_request", "missing_url"} for item in report.get("http_requests", ())
+            )):
+                print("Skill correction: declare the intended HTTP request on the indicated ordered step. "
+                      "For annotation syntax, run: skill2workflow example-skill http-action-flow")
+                if args.example is not None:
+                    print("To edit a local copy, print the bundled source with: skill2workflow example-skill " + args.example)
         else:
             _print_json(report)
         return 0 if report["ready"] else 1
@@ -1813,8 +1969,22 @@ def _main(argv=None) -> int:
         _print_json(report)
         return 0 if report["valid"] else 1
 
+    if args.command == "bundle-export-dsl":
+        _print_json(export_bundle_dsl(args.bundle, args.output, expected_bundle_sha256=args.expected_bundle_sha256))
+        return 0
+
     if args.command == "bundle-diff":
-        _print_json(diff_workflow_bundles(args.from_bundle, args.to_bundle))
+        compare = diff_workflow_bundles_text if args.format == "text" else diff_workflow_bundles
+        result = compare(
+            args.from_bundle, args.to_bundle,
+            expected_from_bundle_sha256=args.expected_from_bundle_sha256,
+            expected_to_bundle_sha256=args.expected_to_bundle_sha256,
+            include_archive_digests=args.include_archive_digests,
+        )
+        if args.format == "text":
+            print(result, end="")
+        else:
+            _print_json(result)
         return 0
 
     if args.command == "bundle-run":
@@ -1822,17 +1992,19 @@ def _main(argv=None) -> int:
             args.bundle, expected_bundle_sha256=args.expected_bundle_sha256,
         )
         input_value = _load_bundle_input(args.input)
+        hints = {} if args.format == "text" and args.require_ready_http_request else None
         preflight = build_workflow_preflight(
             workflow,
             input_value=input_value,
             input_present=args.input is not None,
             http_request_checks=args.require_ready_http_request,
+            mapping_hints=hints,
         )
         if not preflight["ready"]:
             if args.format == "text":
                 print(render_workflow_preflight_text(
                     preflight, input_schema=workflow.get("input_schema"), local_nodes=workflow["nodes"],
-                    local_input=input_value if args.input is not None else {},
+                    local_input=input_value if args.input is not None else {}, mapping_hints=hints,
                 ), end="")
             else:
                 _print_json(preflight)
@@ -1876,22 +2048,34 @@ def _main(argv=None) -> int:
             return 1
         run_state = _load_json(args.run_state) if args.run_state else None
         graph = workflow_to_litegraph(workflow, run_state=run_state)
-        if args.output:
-            _write_authoring_json(args.output, graph, ("Workflow DSL input", args.workflow),
-                                  ("run-state input", args.run_state))
-        else:
+        if not _write_authoring_json(args, graph, ("Workflow DSL input", args.workflow),
+                                     ("run-state input", args.run_state)):
             _print_json(graph)
         return 0
 
     if args.command == "write-back":
+        if args.check_export is not None:
+            from .editor_exports import verify_editor_exports
+
+            def document(path, label):
+                try:
+                    value = _load_json(path)
+                except (OSError, ValueError, RecursionError):
+                    value = None
+                if not isinstance(value, dict):
+                    raise ValueError(f"could not read {label} as a bounded JSON object")
+                return value
+
+            verify_editor_exports(document(args.workflow, "original Workflow DSL"), document(args.litegraph, "LiteGraph"),
+                                  document(args.check_export, "saved DSL"), explain_mismatch=args.explain_mismatch)
+            print("Editor exports match.")
+            return 0
         try:
             updated = _write_back_workflow(_load_json(args.workflow), _load_json(args.litegraph))
         except ValueError as error:
             print(str(error), file=sys.stderr)
             return 1
-        if args.output:
-            _write_authoring_json(args.output, updated, ("LiteGraph input", args.litegraph))
-        else:
+        if not _write_authoring_json(args, updated, ("LiteGraph input", args.litegraph)):
             _print_json(updated)
         return 0
 
@@ -1922,10 +2106,12 @@ def _main(argv=None) -> int:
                 from .bundle_runs import preview_reviewed_bundle
                 from .gate_preview import render_gate_preview
 
+                hints = {} if args.http_request_checks and args.format == "text" else None
                 preview = preview_reviewed_bundle(args.state_dir, args.storage, args.run_id, review,
-                                                  approved=not args.reject, http_request_checks=args.http_request_checks)
+                                                  approved=not args.reject, http_request_checks=args.http_request_checks,
+                                                  source_hints=hints)
                 if args.format == "text":
-                    print(render_gate_preview(preview), end="")
+                    print(render_gate_preview(preview, source_hints=hints), end="")
                 else:
                     _print_json(preview)
                 return 0
@@ -2227,6 +2413,10 @@ def _main(argv=None) -> int:
                 options["trigger_input"] = _load_trigger_input(args.input)
             if args.example is not None:
                 options["example_name"] = args.example
+            if args.show_preview_checksum:
+                options["show_preview_checksum"] = True
+            if args.expected_preview_checksum is not None:
+                options["expected_preview_checksum"] = args.expected_preview_checksum
             if with_preview_text:
                 return preview_quickstart_text(args.root, execution_notes=args.execution_notes, **options)
             return initialize_quickstart_workspace(args.root, dry_run=args.dry_run, **options, **handoff_options)
@@ -2323,6 +2513,7 @@ def _main(argv=None) -> int:
                     args.state_dir, args.run_id, approved=not args.reject,
                     expected_waiting_sequence=args.expected_waiting_sequence,
                     credential_provider_factory=lambda: _credential_provider(args),
+                    require_ready_http_request=args.require_ready_http_request,
                 )
             else:
                 state = LocalControlPlane(
@@ -2387,6 +2578,19 @@ def _main(argv=None) -> int:
                 args.auth_token_file,
                 args.run_id,
             )
+        )
+
+    if args.command == "service-run-events":
+        from .run_event_page import checked_options, render_event_page
+        from .service_client import fetch_run_event_page
+        try:
+            checked_options(args.limit, args.before_sequence)
+        except ValueError as error:
+            parser.error(str(error))
+        return _service_action(
+            lambda: fetch_run_event_page(args.service_url, args.auth_token_file, args.run_id,
+                                         limit=args.limit, before_sequence=args.before_sequence, explain_stop=args.explain_stop),
+            text_renderer=render_event_page if args.format == "text" else None,
         )
 
     if args.command == "service-approval-review":
@@ -2647,16 +2851,18 @@ def _main(argv=None) -> int:
                 args.service_url, args.auth_token_file, _load_service_release_candidate(args),
             ))
 
+        hints = {} if args.format == "text" else None
+
         def review_candidate():
             workflow = _load_service_release_candidate(args)
             input_value = _load_json(args.input) if args.input is not None else None
             result = post_workflow_release_preflight(
                 args.service_url, args.auth_token_file, workflow, http_request_checks=True,
-                input_value=input_value, input_present=args.input is not None,
+                input_value=input_value, input_present=args.input is not None, mapping_hints=hints,
             )
             return result, workflow, input_value if args.input is not None else {}
 
-        return _service_preflight_action(review_candidate, output_format=args.format, candidate=True)
+        return _service_preflight_action(review_candidate, output_format=args.format, candidate=True, mapping_hints=hints)
 
     if release_action == "release-target-review":
         return _service_action(
@@ -2881,8 +3087,11 @@ def _main(argv=None) -> int:
     if args.command == "approval-review":
         from .approval_review import build_approval_review
 
+        hints = {} if args.http_request_checks and args.format == "text" else None
         return _approval_review_action(
-            lambda: build_approval_review(args.state_dir, args.run_id, show_effects=args.show_effects), args.format,
+            lambda: build_approval_review(args.state_dir, args.run_id, show_effects=args.show_effects,
+                                          http_request_checks=args.http_request_checks, source_hints=hints),
+            args.format, source_hints=hints,
         )
 
     if args.command == "audit":
@@ -3031,11 +3240,79 @@ def _load_service_release_candidate(args):
     return _load_json(args.workflow)
 
 
-def _load_review_workflow(args):
-    """Select the explicit input format; verify bundles before any review or test input."""
+def _load_review_workflow(args, *, locate_steps=False):
+    """Return authoritative DSL and optional line origins from the very same Skill read."""
     if args.command in {"bundle-explain", "bundle-preflight"}:
-        return load_verified_workflow_bundle(args.bundle, expected_bundle_sha256=args.expected_bundle_sha256)
-    return _load_json(args.workflow)
+        return load_verified_workflow_bundle(args.bundle, expected_bundle_sha256=args.expected_bundle_sha256), None
+    if args.workflow is None:
+        return _compile_review_skill(args.skill, example=args.example, locate_steps=locate_steps,
+                                     paged=getattr(args, "node_page", None) is not None)
+    return _load_json(args.workflow), None
+
+
+def _read_review_skill(path, example, *, require_ordered_steps=False):
+    from .parser import parse_skill_text, read_skill_text
+    if path is not None:
+        source = read_skill_text(path)
+        source_path = str(path)
+    else:
+        from .example_skills import read_example_skill
+
+        source = read_example_skill(example)
+        source_path = "SKILL.md"
+    _require_markdown_review_source(source)
+    return parse_skill_text(source, source_path=source_path, require_ordered_steps=require_ordered_steps)
+
+
+def _load_preflight_workflow(args):
+    # Only a fresh parse distinguishes a fallback from an authored step with
+    # the exact same title and ID. Do not infer it from DSL or Bundle metadata.
+    if args.command == "preflight" and args.workflow is None:
+        ir = _read_review_skill(args.skill, args.example, require_ordered_steps=args.require_ordered_steps)
+        from .compiler import compile_ir_to_workflow
+        return compile_ir_to_workflow(ir), not ir["ordered_step_details"]
+    workflow, _ = _load_review_workflow(args)
+    return workflow, False
+
+
+def _compile_review_skill(path, *, example=None, locate_steps=False, paged=False):
+    from .compiler import compile_ir_to_workflow
+    ir = _read_review_skill(path, example)
+    if paged:
+        from .explanation_page import MAX_PAGE_GRAPH_NODES
+        if len(ir["ordered_step_details"]) > MAX_PAGE_GRAPH_NODES:
+            raise ValueError(f"node-page review supports at most {MAX_PAGE_GRAPH_NODES} nodes")
+    origins = {step["line"]: "node_type" in step for step in ir["ordered_step_details"]} if locate_steps else None
+    workflow = compile_ir_to_workflow(ir)
+    if paged:
+        _check_compiled_review_size(workflow, "Skill", "node-page")
+    return workflow, origins
+
+
+def _check_compiled_review_size(workflow, source, review):
+    # Match the actual UTF-8 file produced by compile -o, including the text
+    # stream's newline translation. Stop counting as soon as review would refuse it.
+    size = 0
+    for chunk in json.JSONEncoder(ensure_ascii=False, indent=2).iterencode(workflow):
+        size += len(chunk.replace("\n", os.linesep).encode("utf-8"))
+        if size > MAX_CLI_JSON_DOCUMENT_BYTES:
+            raise ValueError(f"{source} expands beyond the {MAX_CLI_JSON_DOCUMENT_BYTES}-byte {review} limit")
+
+
+def _require_markdown_review_source(source):
+    # A complete JSON download parsed as prose would compile to a generic
+    # review step and give a false READY. Inspect the same bounded Skill read.
+    candidate = source.removeprefix("\ufeff").lstrip()
+    if not candidate.startswith(("{", "[")):
+        return
+    try:
+        json.loads(candidate, parse_int=str, parse_float=str)
+    except json.JSONDecodeError:
+        return  # Markdown may start with a link or contain an inline JSON example.
+    except RecursionError:
+        pass  # Do not issue a readiness report for an unassessable JSON container.
+    raise ValueError("--skill expects Markdown. Check Workflow DSL JSON without --skill; "
+                     "for an editor graph, use Save DSL first.")
 
 
 def _read_local_input_stdin(command):
@@ -3083,9 +3360,16 @@ def _print_json(value) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
-def _write_authoring_json(output: Path, value, *protected_inputs) -> None:
+def _write_authoring_json(args, value, *protected_inputs) -> bool:
+    output = args.atomic_output or args.output
+    if output is None:
+        return False
     text = json.dumps(value, ensure_ascii=False, indent=2)
     sources = [(label, path.stat()) for label, path in protected_inputs if path is not None]
+    if args.atomic_output is not None:
+        from ._atomic_publish import publish_authoring_output
+        publish_authoring_output(output, text.replace("\n", os.linesep).encode("utf-8"), sources)
+        return True
 
     def open_without_truncating(path, flags):
         return os.open(path, flags & ~os.O_TRUNC, 0o666)
@@ -3100,6 +3384,7 @@ def _write_authoring_json(output: Path, value, *protected_inputs) -> None:
         if stat.S_ISREG(destination.st_mode):
             stream.truncate(0)
         stream.write(text)
+    return True
 
 
 def _publish_workflow(workflow, state_dir: Path, storage: str, *, expected_candidate_checksum=None):
@@ -3229,7 +3514,7 @@ def _approval_decision_action(callback, *, guarded: bool, remote: bool = False, 
         return 130
 
 
-def _approval_review_action(callback, output_format: str) -> int:
+def _approval_review_action(callback, output_format: str, *, source_hints=None) -> int:
     from .approval_review import render_approval_review_text
 
     try:
@@ -3237,7 +3522,7 @@ def _approval_review_action(callback, output_format: str) -> int:
         if output_format == "json":
             _print_json(report)
         else:
-            print(render_approval_review_text(report))
+            print(render_approval_review_text(report, source_hints=source_hints))
         return 0
     except FileNotFoundError:
         print("run not found", file=sys.stderr)
@@ -3248,7 +3533,7 @@ def _approval_review_action(callback, output_format: str) -> int:
     return 1
 
 
-def _service_preflight_action(callback, *, output_format="json", candidate=False) -> int:
+def _service_preflight_action(callback, *, output_format="json", candidate=False, mapping_hints=None) -> int:
     try:
         result = callback()
         workflow, local_input = {}, None
@@ -3258,7 +3543,7 @@ def _service_preflight_action(callback, *, output_format="json", candidate=False
         if output_format == "text":
             print(render_workflow_preflight_text(
                 report, input_schema=workflow.get("input_schema"), local_nodes=workflow.get("nodes", ()),
-                local_input=local_input,
+                local_input=local_input, mapping_hints=mapping_hints,
             ), end="")
             if candidate:
                 print("Candidate SHA-256: " + result["candidate_checksum"])
@@ -3389,7 +3674,7 @@ def _quickstart_action(callback, *, readiness: bool = False, output_format: str 
             print(text, end="")
         else:
             _print_json(result)
-        return 0 if not readiness or result['ready'] else 1
+        return 0 if not readiness or result.get('preflight', result)['ready'] else 1
     except KeyboardInterrupt as error:
         print("quickstart interrupted", file=sys.stderr)
         _warn_unconfirmed_workspace_cleanup(error)

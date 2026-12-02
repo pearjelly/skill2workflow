@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from ._json_values import encode_finite_json
@@ -10,6 +11,23 @@ from ._json_values import encode_finite_json
 LiteGraph = Dict[str, object]
 Workflow = Dict[str, object]
 RunState = Dict[str, object]
+LITEGRAPH_FORMAT_VERSION = "skill2workflow-litegraph-0.1.0"
+_EDITOR_NUMBER = re.compile(r"(-?)([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]+))?")
+
+
+def litegraph_workflow_header(workflow: Workflow) -> Dict[str, object]:
+    """The reviewable workflow label carried alongside the graph's embedded DSL."""
+    meta = workflow.get("workflow", {})
+    if not isinstance(meta, dict):
+        meta = {}
+    return {
+        "id": meta.get("id", "workflow"),
+        "name": meta.get("name", "workflow"),
+        "version": meta.get("version", "0.1.0"),
+        "status": meta.get("status", "draft"),
+        "description": meta.get("description", ""),
+        "entry": workflow.get("entry", "start"),
+    }
 
 
 def workflow_to_litegraph(
@@ -24,15 +42,23 @@ def workflow_to_litegraph(
     """
     nodes = _workflow_nodes(workflow)
     edges = _workflow_edges(workflow, nodes)
-    node_id_map = {str(node["id"]): index for index, node in enumerate(nodes, start=1)}
-    node_ids = [str(node["id"]) for node in nodes]
-    overlay_by_node = run_overlay_for_nodes(node_ids, run_state, audit_events) if isinstance(run_state, dict) else {}
+    # Keep the original first literal source match even for an unvalidated
+    # view with duplicate IDs. Graph IDs retain their existing numbering.
+    source_nodes, node_id_map = {}, {}
+    for index, node in enumerate(nodes, start=1):
+        node_id_map[str(node["id"])] = index
+        if isinstance(node["id"], str):
+            source_nodes.setdefault(node["id"], node)
+    overlay_by_node = {}
+    if isinstance(run_state, dict):
+        overlay_by_node = run_overlay_for_nodes([str(node["id"]) for node in nodes], run_state, audit_events)
     graph_nodes = [
         _litegraph_node(node, node_id_map[str(node["id"])], run_state, overlay_by_node.get(str(node["id"])))
         for node in nodes
     ]
 
     links = []
+    incoming_counts = [0] * len(nodes)
     last_link_id = 0
     for edge in edges:
         source = str(edge["from"])
@@ -43,15 +69,13 @@ def workflow_to_litegraph(
         last_link_id += 1
         source_graph_id = node_id_map[source]
         target_graph_id = node_id_map[target]
-        source_slot = _source_slot(edge, _node_by_id(nodes, source))
-        target_slot = _target_slot(links, target_graph_id)
+        source_slot = _source_slot(edge, source_nodes.get(source, {}))
+        target_slot = incoming_counts[target_graph_id - 1]
+        incoming_counts[target_graph_id - 1] += 1
         links.append([last_link_id, source_graph_id, source_slot, target_graph_id, target_slot, "flow"])
         _attach_output_link(graph_nodes[source_graph_id - 1], source_slot, last_link_id)
         _attach_input_link(graph_nodes[target_graph_id - 1], target_slot, last_link_id)
 
-    workflow_meta = workflow.get("workflow", {})
-    if not isinstance(workflow_meta, dict):
-        workflow_meta = {}
     extra = {
         "source_schema_version": workflow.get("schema_version"),
         "truth_source": "workflow_dsl",
@@ -61,15 +85,8 @@ def workflow_to_litegraph(
         extra["run_overlay"] = _run_overlay_summary(run_state, overlay_by_node)
 
     return {
-        "version": "skill2workflow-litegraph-0.1.0",
-        "workflow": {
-            "id": workflow_meta.get("id", "workflow"),
-            "name": workflow_meta.get("name", "workflow"),
-            "version": workflow_meta.get("version", "0.1.0"),
-            "status": workflow_meta.get("status", "draft"),
-            "description": workflow_meta.get("description", ""),
-            "entry": workflow.get("entry", "start"),
-        },
+        "version": LITEGRAPH_FORMAT_VERSION,
+        "workflow": litegraph_workflow_header(workflow),
         "last_node_id": len(graph_nodes),
         "last_link_id": last_link_id,
         "nodes": graph_nodes,
@@ -242,10 +259,11 @@ def apply_litegraph_edits_to_workflow(workflow: Workflow, graph: LiteGraph) -> W
         if not isinstance(node, dict) or not node.get("id"):
             continue
         graph_node = graph_by_workflow_id[str(node["id"])]
-        title = str(graph_node.get("title") or "").strip()
-        if not title:
+        title = str(graph_node.get("title") or "")
+        if not title.strip():
             raise ValueError(f"graph node {node['id']} title must not be empty")
-        node["title"] = title
+        if title != node.get("title"):
+            node["title"] = title.strip()
         properties = graph_node.get("properties", {})
         if isinstance(properties, dict):
             description = str(properties.get("description") or "")
@@ -269,6 +287,10 @@ def _apply_action_edits(node: Dict[str, object], graph_action: object) -> None:
         raise ValueError(f"{node['id']} action kind cannot be changed")
     for key in ("prompt", "instruction"):
         if key in graph_action and (key in action or _action_kind_supports_key(action.get("kind"), key)):
+            if (key in action and not isinstance(graph_action[key], str) and type(graph_action[key]) is type(action[key])
+                    and encode_finite_json(graph_action[key], label="graph action field")
+                    == encode_finite_json(action[key], label="source action field")):
+                continue  # Editing another field is not a text conversion.
             action[key] = str(graph_action.get(key) or "")
 
 
@@ -380,13 +402,40 @@ def _apply_http_timeout_edit(request: dict, value: object, label: str) -> None:
     request["timeout_ms"] = _non_negative_int(value, label)
 
 
+def editor_integer_text(text: str) -> Optional[int]:
+    """Exact integer text accepted by the browser inspector's exactIntegerInput."""
+    if len(text) > 256:
+        return None
+    match = _EDITOR_NUMBER.fullmatch(text)
+    if not match:
+        return None
+    sign, whole, fraction, exponent = match.groups()
+    fraction = fraction or ""
+    if not (whole or fraction):
+        return None
+    digits = (whole + fraction).lstrip("0")
+    if not digits:
+        return 0  # Includes negative zero, regardless of exponent.
+    significant = digits.rstrip("0")
+    scale = int(exponent or "0") - len(fraction) + len(digits) - len(significant)
+    # Bound the result before expanding any exponent, without using a float.
+    if sign or scale < 0 or len(significant) + scale > 16:
+        return None
+    number = int(significant + "0" * scale)
+    return number if number <= 2**53 - 1 else None
+
+
 def _non_negative_int(value: object, label: str) -> int:
     if type(value) not in (int, str, float) or (type(value) is float and not value.is_integer()):
         raise ValueError(f"{label} must be a non-negative integer")
     try:
         integer = int(value)
     except (TypeError, ValueError):
-        raise ValueError(f"{label} must be a non-negative integer")
+        # Keep established integer spellings and the DSL's native int range.
+        # Portable decimal/exponent text is an additional *graph edit* syntax.
+        integer = editor_integer_text(value) if isinstance(value, str) else None
+        if integer is None:
+            raise ValueError(f"{label} must be a non-negative integer") from None
     if integer < 0:
         raise ValueError(f"{label} must be a non-negative integer")
     return integer
@@ -469,20 +518,17 @@ def _assert_matching_node_types(
             raise ValueError("graph node type does not match workflow DSL")
 
 
-def _assert_matching_topology(workflow: Workflow, graph: LiteGraph) -> None:
+def workflow_branch_connections(workflow: Workflow) -> Iterable[Tuple[str, str, str]]:
+    """Yield one (source, target, branch) per DSL edge in its visual projection."""
     workflow_nodes = _workflow_nodes(workflow)
-    workflow_edges = _workflow_edges(workflow, workflow_nodes)
     node_by_id = {str(node["id"]): node for node in workflow_nodes}
-    expected = {
-        (
-            str(edge["from"]),
-            str(edge["to"]),
-            _edge_label(edge, node_by_id.get(str(edge["from"]), {})),
-        )
-        for edge in workflow_edges
-    }
-    actual = _graph_edge_set(graph)
-    if expected != actual:
+    for edge in _workflow_edges(workflow, workflow_nodes):
+        source = str(edge["from"])
+        yield source, str(edge["to"]), _edge_label(edge, node_by_id.get(source, {}))
+
+
+def _assert_matching_topology(workflow: Workflow, graph: LiteGraph) -> None:
+    if set(workflow_branch_connections(workflow)) != _graph_edge_set(graph):
         raise ValueError("graph topology does not match workflow DSL")
 
 
@@ -661,10 +707,6 @@ def _edge_label(edge: Dict[str, object], source_node: Dict[str, object]) -> str:
     return names[_source_slot(edge, source_node)] if names else "success"
 
 
-def _target_slot(existing_links: Iterable[List[object]], target_graph_id: int) -> int:
-    return sum(1 for link in existing_links if len(link) > 3 and link[3] == target_graph_id)
-
-
 def _attach_output_link(node: Dict[str, object], source_slot: int, link_id: int) -> None:
     outputs = node.get("outputs", [])
     if not isinstance(outputs, list) or source_slot >= len(outputs):
@@ -685,10 +727,3 @@ def _attach_input_link(node: Dict[str, object], target_slot: int, link_id: int) 
     input_slot = inputs[target_slot]
     if isinstance(input_slot, dict):
         input_slot["link"] = link_id
-
-
-def _node_by_id(nodes: List[Dict[str, object]], node_id: str) -> Dict[str, object]:
-    for node in nodes:
-        if node.get("id") == node_id:
-            return node
-    return {}

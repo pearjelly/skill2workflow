@@ -14,9 +14,22 @@ function setup(missing = true) {
   const elements = new Map(), focused = [];
   class Element {
     constructor(id) { this.id = id; this._value = ''; this.children = []; this.textContent = ''; this.listeners = {}; this.attributes = {}; this.classList = {add() {},remove() {}}; this.clientWidth = 900; this.clientHeight = 600; }
-    set value(value) { this._value = value == null ? '' : String(value); }
+    set value(value) {
+      const text = value == null ? '' : String(value);
+      // Native text inputs discard line breaks; textarea.value normalizes them.
+      this._value = this.id === 'node-title' ? text.replace(/[\r\n]/g, '')
+        : this.id === 'node-http-url' && /<input\b[^>]*id="node-http-url"/.test(html) ? text.replace(/[\r\n]/g, '')
+        : ['node-description', 'node-action', 'node-action-other', 'node-http-url', 'node-assertion-url'].includes(this.id) ? text.replace(/\r\n?/g, '\n') : text;
+    }
     get value() { return this._value; }
-    appendChild(child) { this.children.push(child); return child; }
+    appendChild(child) { return this.insertBefore(child,null); }
+    insertBefore(child, before) {
+      if (child === before) return child;
+      if (this.children.includes(child)) this.removeChild(child);
+      const index = before ? this.children.indexOf(before) : this.children.length;
+      assert.notEqual(index,-1); this.children.splice(index,0,child); return child;
+    }
+    removeChild(child) { const i = this.children.indexOf(child); assert.notEqual(i,-1); this.children.splice(i,1); return child; }
     replaceChildren(...children) { this.children = children; }
     set innerHTML(value) { assert.equal(value, ''); this.children = []; }
     setAttribute(name, value) { this.attributes[name] = value; }
@@ -25,7 +38,7 @@ function setup(missing = true) {
     click() { this.listeners.click?.({target:this}); }
     focus() { focused.push(this.id); }
   }
-  const context = vm.createContext({console:{log() {},warn() {},error() {}}, setTimeout, clearTimeout});
+  const context = vm.createContext({console:{log() {},warn() {},error() {}}, setTimeout, clearTimeout, TextEncoder});
   vm.runInContext(vendor, context);
   context.window = {addEventListener() {}, requestAnimationFrame() {}};
   context.document = {
@@ -40,6 +53,7 @@ function setup(missing = true) {
       canvas.ds={scale:0.5,offset:[0,0]};canvas.selected_nodes={};canvas.highlighted_links={};canvas.setDirty=()=>{};
       canvas.onNodeDeselected=()=>renderInspector(null);canvas.setGraph=function(next){this.graph=next;this.selected_nodes={};this.highlighted_links={};};},
     disableCanvas(){canvas=null;}};`;
+  require('./load_editor_json.js')(context);
   vm.runInContext(source.replace(/\}\)\(\);\s*$/, expose + '\n})();'), context);
   const api = context.window.noticeNavigationTest;
   api.cacheElements(); api.registerNodeTypes(); api.bindEvents(); api.initialize();
@@ -57,6 +71,423 @@ test('missing-request navigation is a native, initially hidden button associated
   assert.ok(tag); assert.match(tag[0], /\btype="button"/); assert.match(tag[0], /\bhidden\b/);
   assert.match(tag[0], /aria-describedby="http-draft-notice"/);
 });
+
+test('direct request choices name the nodes, preserve their identity and focus the chosen endpoint', () => {
+  const ui=setup(), doc=clone(ui.workflow), [one,two]=ui.targets.map(t=>doc.nodes.find(n=>n.id===t.id));
+  one.title=two.title='<Deliver>';
+  two.connector={id:'http_assert',kind:'http_assert',request:{url:'HTTPS://private.invalid'},
+    assertions:[{path:'/ok',equals:true}]};
+  ui.api.loadDocument(doc,'same titles');
+  const select=ui.elements.get('http-request-choice'), group=ui.elements.get('http-request-picker');
+  assert.match(html, /<label\b[^>]*id="http-request-picker"[^>]*hidden[^>]*>\s*Request to inspect\s*<select\b[^>]*id="http-request-choice"/);
+  assert.equal(group.hidden,false);
+  const options=select.children;
+  assert.equal(options.length,3);
+  assert.equal(options[0].textContent,'Next affected node');
+  assert.ok(options[1].textContent.includes('<Deliver> ('+one.id+')'));
+  assert.ok(options[2].textContent.includes('<Deliver> ('+two.id+')'));
+  assert.match(options[1].textContent,/missing URL/i);
+  assert.match(options[2].textContent,/correct URL.*read.only/i);
+  assert.doesNotMatch(options.map(o=>o.textContent).join(' '),/private\.invalid/);
+  select.value=options[2].value; ui.api.refreshHttpDraftNotice();
+  assert.equal(select.children[2],options[2]); assert.equal(ui.api.selected,null);
+  ui.api.graph._nodes.reverse(); ui.api.refreshHttpDraftNotice();
+  assert.ok(select.children.find(o=>o.value===select.value).textContent.includes(two.id));
+  ui.button.click(); assert.equal(ui.api.selected,ui.node(two.id)); assert.equal(ui.focused.at(-1),'node-assertion-url');
+  assert.equal(select.value,''); assert.deepEqual(clone(ui.api.workflowDslFromGraph()),doc);
+  ui.button.click(); assert.equal(ui.api.selected,ui.node(one.id)); assert.equal(ui.focused.at(-1),'node-http-url');
+  const field=ui.elements.get('node-http-url'); field.value='https://example.invalid/ok'; field.listeners.input();
+  assert.equal(group.hidden,true); assert.equal(ui.button.hidden,false);
+  field.value=''; field.listeners.input(); assert.equal(group.hidden,false); assert.equal(select.value,'');
+});
+
+test('an explicit choice never jumps elsewhere after a late repair, removal or replacement', () => {
+  const ui=setup(), select=ui.elements.get('http-request-choice'), group=ui.elements.get('http-request-picker');
+  const [first,second]=ui.targets.map(t=>ui.node(t.id));
+  ui.api.renderInspector(first); select.value=select.children[1].value;
+  ui.elements.get('node-http-url').value='https://example.invalid/fixed';
+  ui.button.click(); assert.equal(ui.api.selected,first); assert.equal(group.hidden,true);
+  assert.equal(first.properties.connector.request.url,'https://example.invalid/fixed');
+  ui.api.loadDocument(ui.workflow,'fresh'); select.value=select.children[2].value;
+  ui.api.loadDocument(ui.workflow,'same IDs again'); assert.equal(select.value,'');
+  ui.button.click(); assert.equal(ui.api.selected,ui.node(ui.targets[0].id));
+  select.value=select.children[2].value;
+  ui.api.graph.remove(ui.node(ui.targets[1].id)); assert.equal(group.hidden,true); assert.equal(select.value,'');
+  assert.notEqual(ui.api.selected,second);
+});
+
+test('choosing a request previews its own correction and source without navigating or editing', () => {
+  const ui = setup(), doc = clone(ui.workflow);
+  const [action, check] = ui.targets.map(t => doc.nodes.find(n => n.id === t.id));
+  action.metadata = {source:{kind:'ordered_step', line:8}};
+  check.metadata = {source:{kind:'ordered_step', line:11}};
+  check.connector = {id:'http_assert', kind:'http_assert', request:{url:'HTTPS://private.invalid'},
+    assertions:[{path:'/ready',equals:true}]};
+  ui.api.loadDocument(doc, 'mixed requests');
+  ui.button.click();
+  const select = ui.elements.get('http-request-choice'), notice = ui.elements.get('http-draft-notice');
+  const choose = index => {select.value = select.children[index].value; select.listeners.change();};
+  const focus = [...ui.focused];
+  assert.equal(ui.api.selected, ui.node(action.id));
+  choose(2);
+  assert.equal(ui.button.textContent, 'Inspect HTTP assertion');
+  assert.match(notice.textContent, /Chosen assertion: Use lowercase/);
+  assert.ok(notice.textContent.includes('/nodes/' + doc.nodes.indexOf(check) + '/connector/request/url (recorded Skill line 11)'));
+  assert.doesNotMatch(notice.textContent, /line 8\)|private\.invalid/);
+  assert.deepEqual(ui.focused, focus);
+  assert.equal(ui.api.selected, ui.node(action.id));
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()), doc);
+  // Returning to the default previews no explicit choice; the current
+  // inspector's location is again appropriate for the aggregate notice.
+  choose(0);
+  assert.match(notice.textContent, /recorded Skill line 8/);
+  assert.doesNotMatch(notice.textContent, /Chosen assertion:|recorded Skill line 11/);
+  choose(1);
+  assert.equal(ui.button.textContent, 'Find missing HTTP request');
+  assert.match(notice.textContent, /Chosen HTTP action: Enter an HTTP\(S\) URL with a host/);
+  choose(2);
+  const url = ui.elements.get('node-http-url');
+  url.value = 'https://example.invalid/repaired'; url.listeners.input();
+  assert.equal(ui.elements.get('http-request-picker').hidden, true);
+  assert.match(notice.textContent, /recorded Skill line 11/);
+  assert.doesNotMatch(notice.textContent, /Chosen assertion:|tool request needs/);
+  ui.button.click();
+  assert.equal(ui.api.selected, ui.node(check.id));
+  assert.equal(ui.focused.at(-1), 'node-assertion-url');
+});
+
+test('editing one URL keeps other choices attached, in order and selected across repairs', () => {
+  const ui=setup(), doc=clone(ui.workflow);
+  const template=doc.nodes.find(n=>n.id===ui.targets[0].id);
+  for(let i=0;i<48;i++) doc.nodes.push({...clone(template),id:'review_'+i,title:'Review '+i});
+  ui.api.loadDocument(doc,'many requests');
+  const select=ui.elements.get('http-request-choice'), [placeholder,first,...rest]=select.children;
+  select.value=rest.at(-1).value; ui.api.renderInspector(ui.node(template.id));
+  const remove=select.removeChild.bind(select);
+  select.removeChild=option=>{
+    assert.ok(!rest.includes(option) && option!==placeholder,'an unrelated option must stay in the DOM');
+    return remove(option);
+  };
+  select.replaceChildren=()=>assert.fail('a local edit must not reset the picker');
+  const url=ui.elements.get('node-http-url'), edit=v=>{url.value=v;url.listeners.input();};
+  for(const [value,repaired] of [['https://example.invalid',true],['https://example.invalid:99999',false],['',false]]) {
+    edit(value);
+    assert.equal(select.children[0],placeholder,'the default action stays attached');
+    assert.equal(select.children.length,rest.length+(repaired?1:2));
+    for(const [i,option] of rest.entries()) assert.equal(select.children[i+(repaired?1:2)],option,'unrelated option '+i);
+    assert.equal(select.value,rest.at(-1).value);
+  }
+  const labelled=select.children[1];
+  edit('https://example.invalid:99999'); assert.equal(select.children[1],labelled);
+  assert.match(labelled.textContent,/correct URL/); assert.notEqual(labelled,first);
+  ui.button.click(); assert.equal(ui.api.selected,ui.node('review_47'));
+});
+
+test('the validation live region replaces rows only when their messages change', () => {
+  const ui=setup(), field=ui.elements.get('node-http-url'), list=ui.elements.get('validation-list');
+  ui.button.click();
+  const validRow=list.children[0], edit=v=>{field.value=v;field.listeners.input();};
+  edit('https://example.invalid/a'); edit('https://example.invalid/ab');
+  assert.equal(list.children[0],validRow);
+  edit('h'); const invalidRow=list.children[0]; assert.notEqual(invalidRow,validRow);
+  assert.match(invalidRow.textContent,/Set an HTTP/);
+  edit('ht'); assert.equal(list.children[0],invalidRow);
+  edit('https://example.invalid/abc'); assert.match(list.children[0].textContent,/Graph structure is valid/);
+  assert.notEqual(list.children[0],invalidRow);
+});
+
+test('the named picker follows applied title and URL edits and retains unfinished inspector fields', () => {
+  const ui=setup(), [first,last]=ui.targets.map(t=>ui.node(t.id)), select=ui.elements.get('http-request-choice');
+  ui.api.renderInspector(first);
+  const title=ui.elements.get('node-title'), url=ui.elements.get('node-http-url'), body=ui.elements.get('node-http-body');
+  select.value=select.children[2].value;
+  title.value='Shipping'; title.listeners.input();
+  assert.ok(select.children[1].textContent.startsWith('Shipping'));
+  url.value='https://example.invalid:99999/check'; url.listeners.input();
+  assert.match(select.children[1].textContent,/correct URL/);
+  body.value='{'; body.listeners.input();
+  select.listeners.change();
+  assert.equal(ui.api.selected,first); assert.equal(body.value,'{');
+  assert.match(ui.elements.get('http-draft-notice').textContent,/Chosen HTTP action: Enter an HTTP\(S\) URL/);
+  assert.throws(()=>ui.api.workflowDslFromGraph(),/pending invalid/i);
+  ui.button.click(); assert.equal(ui.api.selected,last);
+  select.value=select.children[1].value; ui.button.click(); assert.equal(ui.api.selected,first);
+  assert.equal(body.value,'{'); assert.equal(url.value,'https://example.invalid:99999/check');
+  assert.throws(()=>ui.api.workflowDslFromGraph(),/pending invalid/i);
+});
+
+test('an imported URL with a line break is visible, round-trips unchanged and can be explicitly repaired', () => {
+  const clean = 'https://example.invalid/private-review';
+  for (const url of ['https://example.invalid/private-\r\nreview', clean + '\n', '\r' + clean]) {
+    const ui = setup(), doc = clone(ui.workflow);
+    const [id, other] = ui.targets.map(n => n.id);
+    const target = doc.nodes.find(n => n.id === id);
+    target.connector.request = {url, method:'POST', body:{keep:'literal'}};
+    doc.nodes.find(n => n.id === other).connector.request = {url: clean};
+    ui.api.loadDocument(doc,'multiline source');
+    ui.button.click();
+    const field = ui.elements.get('node-http-url'), hint = ui.elements.get('http-url-feedback');
+    const notice = ui.elements.get('http-draft-notice');
+    assert.equal(field.value, url.replace(/\r\n?/g,'\n'));
+    assert.equal(ui.focused.at(-1),field.id);
+    assert.equal(field.attributes['aria-invalid'],'true');
+    assert.equal(hint.hidden,false);
+    assert.match(hint.textContent,/line break/i); assert.match(notice.textContent,/line break/i);
+    assert.doesNotMatch(hint.textContent + notice.textContent,/private-review|example\.invalid/);
+    assert.deepEqual(clone(ui.api.workflowDslFromGraph()), doc);
+    field.value = clean; field.listeners.input();
+    assert.equal(ui.button.hidden,true); assert.equal(hint.hidden,true);
+    assert.equal(field.attributes['aria-invalid'],'false');
+    assert.match(notice.textContent,/No missing HTTP request URL/);
+    const expected = clone(doc); expected.nodes.find(n=>n.id===id).connector.request.url=clean;
+    assert.deepEqual(clone(ui.api.workflowDslFromGraph()),expected);
+    assert.deepEqual(clone(ui.api.source),doc);
+  }
+});
+
+test('non-text URLs are corrections, not missing URLs, on both actions and read-only assertions', () => {
+  const ui=setup(), doc=clone(ui.workflow), [action,check]=ui.targets.map(t=>doc.nodes.find(n=>n.id===t.id));
+  check.connector={id:'http_assert',kind:'http_assert',assertions:[{path:'/ok',equals:true}]};
+  for(const value of [false,0,42,[],['private-canary'],{private:'private-canary'},null,undefined,'']){
+    const nonText=value!=null && typeof value!=='string';
+    action.connector.request=value===undefined?{}:{url:value}; check.connector.request=clone(action.connector.request);
+    ui.api.loadDocument(doc,'typed URL');
+    const notice=ui.elements.get('http-draft-notice'), picker=ui.elements.get('http-request-choice');
+    const expected=nonText?/URL correction/:/needs an HTTP\(S\) URL/;
+    assert.match(notice.textContent,expected);
+    for(const option of picker.children.slice(1)) assert.match(option.textContent,nonText?/correct URL/:/missing URL/);
+    ui.button.click(); assert.equal(ui.focused.at(-1),'node-http-url');
+    const field=ui.elements.get('node-http-url'), hint=ui.elements.get('http-url-feedback');
+    assert.equal(field.value,''); assert.equal(field.attributes['aria-invalid'],'true');
+    assert.match(hint.textContent,nonText?/not text.*https?:\/\//i:/Enter an HTTP\(S\) URL/);
+    assert.equal(/Non-text/i.test(field.placeholder),nonText);
+    assert.match(notice.textContent,expected); assert.doesNotMatch(hint.textContent+notice.textContent,/private-canary/);
+    ui.button.click(); assert.equal(ui.focused.at(-1),'node-assertion-url');
+    assert.match(ui.elements.get('node-assertion-url').value,nonText?/not text/i:/Not declared/);
+    assert.match(ui.elements.get('node-execution-note').textContent,nonText?/not text/i:/needs an HTTP\(S\) URL/);
+    assert.deepEqual(clone(ui.api.workflowDslFromGraph()),doc);
+  }
+});
+
+test('the empty display of a preserved non-text URL does not hide or overwrite it while editing', () => {
+  const ui=setup(), doc=clone(ui.workflow), [a,b]=ui.targets.map(t=>doc.nodes.find(n=>n.id===t.id));
+  a.connector.request={url:[false],body:{original:true}}; b.connector.request={url:'https://example.invalid/other'};
+  ui.api.loadDocument(doc,'legacy URL'); ui.button.click();
+  const get=id=>ui.elements.get(id), edit=(id,v)=>{get(id).value=v;get(id).listeners.input();};
+  edit('node-title','Renamed'); const renamed=clone(doc); renamed.nodes.find(n=>n.id===a.id).title='Renamed';
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()),renamed);
+  edit('node-http-body','{'); ui.api.renderInspector(ui.node(b.id));
+  assert.match(get('http-draft-notice').textContent,/not text/i);
+  ui.button.click(); assert.equal(get('node-http-body').value,'{');
+  edit('node-http-body','{}');
+  assert.match(get('validation-list').children[0].textContent,/not text/i);
+  edit('node-http-url','h'); assert.doesNotMatch(get('http-url-feedback').textContent,/not text/i);
+  edit('node-http-url','https://example.invalid/fixed');
+  assert.equal(ui.button.hidden,true); assert.equal(get('http-url-feedback').hidden,true);
+  renamed.nodes.find(n=>n.id===a.id).connector.request={url:'https://example.invalid/fixed',body:{}};
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()),renamed);
+  assert.deepEqual(clone(ui.api.source),doc);
+  for(const absent of [false,0,null]){
+    a.connector.request=absent; ui.api.loadDocument(doc,'no request object'); ui.button.click();
+    assert.match(get('http-draft-notice').textContent,/needs an HTTP\(S\) URL/);
+    assert.doesNotMatch(get('http-draft-notice').textContent,/not text/i);
+  }
+});
+
+test('a pasted multiline URL stays pending across selection, including a trailing newline or one in a fragment', () => {
+  const ui = setup(), doc = clone(ui.workflow);
+  const [id, other] = ui.targets.map(n => n.id);
+  const request = {url:'https://example.invalid/original',headers:{'X-Note':'keep'}};
+  for (const key of [id,other]) doc.nodes.find(n=>n.id===key).connector.request = clone(request);
+  ui.api.loadDocument(doc,'paste into valid request'); ui.api.renderInspector(ui.node(id));
+  const field=ui.elements.get('node-http-url'), notice=ui.elements.get('http-draft-notice');
+  for (const value of ['https://example.invalid/new\n','\rhttps://example.invalid/new',
+    'https://example.invalid/ne\n    w','https://example.invalid/new#private\r\nfragment']) {
+    field.value=value; field.listeners.input();
+    assert.equal(ui.button.hidden,false); assert.equal(field.attributes['aria-invalid'],'true');
+    assert.match(notice.textContent,/line break/i);
+    assert.throws(()=>ui.api.workflowDslFromGraph(), /pending invalid input/i);
+    assert.deepEqual(clone(ui.node(id).properties.connector.request),request);
+    ui.api.renderInspector(ui.node(other)); assert.match(notice.textContent,/line break/i);
+    ui.button.click(); assert.equal(field.value,value.replace(/\r\n?/g,'\n'));
+  }
+  field.value = '  https://example.invalid/repaired  '; field.listeners.input();
+  assert.equal(ui.button.hidden,true); assert.equal(field.attributes['aria-invalid'],'false');
+  const expected=clone(doc); expected.nodes.find(n=>n.id===id).connector.request.url=field.value.trim();
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()),expected);
+});
+
+test('an assertion with a multiline URL gets a source-only correction and is never rewritten by navigation', () => {
+  const ui=setup(), doc=clone(ui.workflow);
+  const [id,other]=ui.targets.map(n=>n.id);
+  doc.nodes.find(n=>n.id===id).connector={id:'http_assert',kind:'http',request:{url:'https://example.invalid/re\r\nview'},
+    assertions:[{path:'/ok',equals:true}]};
+  doc.nodes.find(n=>n.id===other).connector.request={url:'https://example.invalid/ok'};
+  ui.api.loadDocument(doc,'assertion source'); ui.button.click();
+  assert.equal(ui.focused.at(-1),'node-assertion-url');
+  assert.match(ui.elements.get('http-draft-notice').textContent,/read-only/i);
+  assert.match(ui.elements.get('http-draft-notice').textContent,/line break/i);
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()),doc);
+});
+
+test('correcting an imported line break is only applied when the rest of that form can commit', () => {
+  const ui=setup(), doc=clone(ui.workflow), [id,other]=ui.targets.map(n=>n.id);
+  const clean='https://example.invalid/order';
+  doc.nodes.find(n=>n.id===id).connector.request={url:clean+'\r\n',body:{keep:true}};
+  doc.nodes.find(n=>n.id===other).connector.request={url:clean};
+  ui.api.loadDocument(doc,'unfinished body'); ui.button.click();
+  const url=ui.elements.get('node-http-url'), body=ui.elements.get('node-http-body');
+  const notice=ui.elements.get('http-draft-notice');
+  body.value='{'; body.listeners.input(); url.value=clean; url.listeners.input();
+  assert.equal(url.attributes['aria-invalid'],'false');
+  assert.match(notice.textContent,/entered URL is still pending/i);
+  assert.equal(ui.node(id).properties.connector.request.url,clean+'\r\n');
+  ui.api.renderInspector(ui.node(other)); ui.button.click();
+  assert.equal(body.value,'{'); assert.equal(url.value,clean);
+  assert.throws(()=>ui.api.workflowDslFromGraph(),/pending invalid input/i);
+  body.value='{"keep":true}'; body.listeners.input();
+  assert.equal(ui.button.hidden,true);
+  const expected=clone(doc); expected.nodes.find(n=>n.id===id).connector.request.url=clean;
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()),expected);
+});
+test('repairing a URL does not rewrite native-normalized text across selection, validation, or export', () => {
+  const ui = setup(), doc = clone(ui.workflow), id = ui.targets[0].id;
+  const n = doc.nodes.find(n => n.id === id);
+  Object.assign(n, {title:' Review\r\nsummary ', description:'First\r\nSecond\rThird',
+    action:{kind:'tool_call', instruction:'Review\r\nWrite\rAudit', prompt:null}});
+  ui.api.loadDocument(doc, 'literal text');
+  ui.button.click();
+  const field = key => ui.elements.get('node-' + key);
+  assert.equal(field('title').value, ' Reviewsummary ');
+  assert.equal(field('description').value, 'First\nSecond\nThird');
+  assert.equal(field('action').value, 'Review\nWrite\nAudit');
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()), doc);
+  field('http-body').value = '{'; ui.api.updateSelectedNode();
+  field('http-url').value = 'https://example.invalid/work'; ui.api.updateSelectedNode();
+  ui.button.click(); ui.button.click();
+  assert.throws(() => ui.api.workflowDslFromGraph());
+  field('http-body').value = ''; ui.api.updateSelectedNode();
+  const expected = clone(doc);
+  expected.nodes.find(n => n.id === id).connector.request = {url:field('http-url').value};
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()), expected);
+  assert.deepEqual(clone(ui.api.source), doc);
+});
+
+test('explicit text edits commit together and returning to the displayed originals restores their literal values', () => {
+  const ui = setup(), doc = clone(ui.workflow), id = ui.targets[0].id;
+  const n = doc.nodes.find(n => n.id === id);
+  Object.assign(n, {title:'Review\nsummary', description:'First\rSecond',
+    action:{kind:'tool_call', instruction:'Review\r\nWrite', prompt:'Untouched extension'}});
+  ui.api.loadDocument(doc, 'explicit edits'); ui.button.click();
+  const fields = ['node-title','node-description','node-action'].map(key => ui.elements.get(key));
+  const original = fields.map(f => f.value);
+  assert.equal(original[2],'Review\nWrite');
+  ui.elements.get('node-http-body').value = '{'; ui.api.updateSelectedNode();
+  fields.forEach((f,i) => {f.value = 'edited ' + i; ui.api.updateSelectedNode();});
+  assert.equal(ui.api.selected.title,n.title);
+  assert.deepEqual(clone(ui.api.selected.properties.action),n.action);
+  ui.elements.get('node-http-body').value = ''; ui.api.updateSelectedNode();
+  const edited = clone(ui.api.workflowDslFromGraph()).nodes.find(n => n.id === id);
+  assert.deepEqual([edited.title,edited.description,edited.action.instruction],fields.map(f=>f.value));
+  assert.equal(edited.action.prompt,'Untouched extension');
+  fields.forEach((f,i) => {f.value = original[i]; ui.api.updateSelectedNode();});
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()),doc);
+});
+
+test('export before input dispatch captures a gate prompt without replacing its instruction or another node’s text', () => {
+  const ui = setup(), doc = clone(ui.workflow);
+  const gate = doc.nodes.find(n => n.type === 'human_gate');
+  gate.action = {kind:'human_approval', prompt:'', instruction:'Keep\r\noperator note'};
+  const http = doc.nodes.find(n => n.id === ui.targets[0].id);
+  http.description = 'Keep\r\nstep note';
+  ui.api.loadDocument(doc, 'gate text'); ui.button.click();
+  ui.api.renderInspector(ui.node(gate.id));
+  assert.equal(ui.elements.get('node-action').value,'');
+  ui.elements.get('node-action').value = 'Approve now?';
+  ui.elements.get('node-description').value = 'Reviewed';
+  const expected = clone(doc), reviewed = expected.nodes.find(n => n.id === gate.id);
+  reviewed.action.prompt = 'Approve now?'; reviewed.description = 'Reviewed';
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()),expected);
+  ui.api.renderInspector(ui.node(http.id));
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()),expected);
+  assert.deepEqual(clone(ui.api.source),doc);
+});
+test('a first approval prompt or instruction is editable, optional, and exported only on its supported kind', () => {
+  const ui = setup(false), field = ui.elements.get('node-action');
+  for (const [kind, key] of [['human_approval','prompt'], ['verification','instruction'],
+    ['agent_instruction','instruction'], ['tool_call','instruction'], ['custom',null], [null,null]]) {
+    const doc = clone(ui.workflow), target = doc.nodes.find(n => n.type === (kind === 'human_approval' ? 'human_gate' : 'step'));
+    if (kind === 'verification' || kind === 'tool_call') target.type = kind;
+    target.action = kind ? {kind, extension:{retained:true}} : null;
+    ui.api.loadDocument(doc, 'old draft');
+    ui.api.renderInspector(ui.node(target.id));
+    assert.equal(field.disabled, !key, String(kind));
+    assert.deepEqual(clone(ui.api.workflowDslFromGraph()), doc);
+    if (!key) continue;
+    field.value = 'Review amount\nthen sign off'; field.listeners.input();
+    const expected = clone(doc);
+    expected.nodes.find(n => n.id === target.id).action[key] = field.value;
+    assert.deepEqual(clone(ui.api.workflowDslFromGraph()), expected);
+    field.value = ''; field.listeners.input();
+    assert.deepEqual(clone(ui.api.workflowDslFromGraph()), doc, 'undo should restore the omission');
+    assert.deepEqual(clone(ui.api.source), doc);
+  }
+});
+
+test('an imported non-text first prompt needs an explicit text edit, not a silent conversion', () => {
+  const ui = setup(false), doc = clone(ui.workflow), gate = doc.nodes.find(n => n.type === 'human_gate');
+  gate.action = {kind:'human_approval'};
+  ui.api.loadDocument(doc, 'typed first prompt');
+  const visual = ui.node(gate.id);
+  visual.properties.action.prompt = {private:'test-canary'};
+  ui.api.renderInspector(visual);
+  assert.throws(() => ui.api.workflowDslFromGraph(), {message:'A new action prompt must be text. Edit the field before saving DSL.'});
+  const prompt = ui.elements.get('node-action');
+  prompt.value = 'Review the total'; prompt.listeners.input();
+  const expected = clone(doc);
+  expected.nodes.find(n => n.id === gate.id).action.prompt = prompt.value;
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()), expected);
+  assert.deepEqual(clone(ui.api.source), doc);
+});
+
+test('a legacy alternate action field remains independently editable without becoming the first approval prompt', () => {
+  const ui = setup(false), doc = clone(ui.workflow), gate = doc.nodes.find(n => n.type === 'human_gate');
+  gate.action = {kind:'human_approval', instruction:'Old\r\nnote', extension:{keep:true}};
+  ui.api.loadDocument(doc, 'alternate only'); ui.api.renderInspector(ui.node(gate.id));
+  const primary = ui.elements.get('node-action'), other = ui.elements.get('node-action-other');
+  assert.equal(primary.value, '');
+  assert.equal(other.value, 'Old\nnote'); assert.equal(other.disabled, false);
+  primary.value = 'Approve the shipment?';
+  const expected = clone(doc), action = expected.nodes.find(n => n.id === gate.id).action;
+  action.prompt = primary.value;
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()), expected); // save before input dispatch
+  other.value = 'Changed note'; other.listeners.input();
+  action.instruction = 'Changed note';
+  ui.api.renderInspector(ui.node(ui.targets[0].id));
+  assert.equal(other.disabled, true); assert.equal(other.value, '');
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()), expected);
+  assert.deepEqual(clone(ui.api.source), doc);
+});
+
+test('two declared texts on a custom action keep their roles across unfinished edits and reselection', () => {
+  const ui = setup(false), doc = clone(ui.workflow), target = doc.nodes.find(n => n.type === 'human_gate');
+  target.action = {kind:'legacy_review', prompt:'Original question', instruction:'Old note'};
+  ui.api.loadDocument(doc, 'legacy action'); ui.api.renderInspector(ui.node(target.id));
+  const prompt = ui.elements.get('node-action'), note = ui.elements.get('node-action-other');
+  const timeout = ui.elements.get('node-timeout');
+  prompt.value = ''; prompt.listeners.input();
+  timeout.value = '-'; timeout.listeners.input();
+  prompt.value = 'Revised question'; prompt.listeners.input();
+  note.value = 'Revised note'; note.listeners.input();
+  ui.api.renderInspector(ui.node(ui.targets[0].id)); ui.api.renderInspector(ui.node(target.id));
+  assert.equal(ui.elements.get('node-action-label').textContent, 'Action prompt');
+  timeout.value = ''; timeout.listeners.input();
+  const expected = clone(doc);
+  Object.assign(expected.nodes.find(n => n.id === target.id).action, {prompt:'Revised question', instruction:'Revised note'});
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()), expected);
+  assert.deepEqual(clone(ui.api.source), doc);
+});
+
 test('unfinished edits lead back to the exact field without leaking or applying the invalid draft', () => {
   const tag = html.match(/<button\b[^>]*id="review-pending-edit"[^>]*>/);
   assert.ok(tag); assert.match(tag[0], /type="button"/); assert.match(tag[0], /\bhidden\b/);
@@ -120,6 +551,56 @@ test('unfinished-field navigation follows the selected node, remaining errors, r
   ui.api.loadDocument(ui.workflow,'replacement'); review.click();
   assert.equal(review.hidden,true); assert.equal(ui.api.selected,null);
 });
+test('discard returns only the selected form to its last applied draft, not the imported DSL', () => {
+  const ui = setup(), [one, two] = ui.targets.map(t => ui.node(t.id));
+  const discard = ui.elements.get('discard-pending-edit'), review = ui.elements.get('review-pending-edit');
+  const tag = html.match(/<button\b[^>]*id="discard-pending-edit"[^>]*>/);
+  assert.ok(tag); assert.match(tag[0], /type="button"/); assert.match(tag[0], /\bhidden\b/);
+  assert.match(tag[0], /aria-controls="node-form"/); assert.equal(discard.hidden, true);
+  const body = ui.elements.get('node-http-body'), url = ui.elements.get('node-http-url');
+  const title = ui.elements.get('node-title'), notice = ui.elements.get('http-draft-notice');
+  ui.api.renderInspector(one);
+  url.value = 'https://example.invalid/accepted'; url.listeners.input();
+  body.value = '{"accepted":true}'; body.listeners.input();
+  const expected = clone(ui.api.workflowDslFromGraph()), source = clone(ui.api.source);
+  body.value = '{'; body.listeners.input();
+  title.value = 'unapplied title'; title.listeners.input();
+  assert.equal(discard.hidden, false);
+  ui.api.renderInspector(two);
+  assert.equal(discard.hidden, true); discard.click();
+  body.value = '['; body.listeners.input();
+  url.value = 'https://example.invalid/pending'; url.listeners.input();
+  assert.match(notice.textContent, /entered URL.*pending/i);
+  ui.api.renderInspector(one); discard.click();
+  assert.equal(ui.focused.at(-1), 'node-http-body'); assert.equal(discard.hidden, true);
+  assert.equal(url.value, 'https://example.invalid/accepted'); assert.deepEqual(JSON.parse(body.value), {accepted:true});
+  assert.equal(title.value, one.title); assert.notEqual(title.value, 'unapplied title');
+  assert.equal(review.hidden, false); assert.throws(() => ui.api.workflowDslFromGraph(), /pending invalid/i);
+  review.click(); assert.equal(ui.api.selected, two); assert.equal(body.value, '[');
+  assert.equal(url.value, 'https://example.invalid/pending'); discard.click();
+  assert.equal(body.value, ''); assert.equal(url.value, ''); assert.equal(ui.focused.at(-1), 'node-http-body');
+  assert.equal(review.hidden, true); assert.equal(discard.hidden, true);
+  assert.match(notice.textContent, /needs an HTTP\(S\) URL/); assert.doesNotMatch(notice.textContent, /pending/i);
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()), expected); assert.deepEqual(clone(ui.api.source), source);
+  assert.equal(ui.api.hasUnsavedGraphDraft(), true);
+});
+
+test('discard does not commit late form values, dirty an unchanged graph, or affect a replacement', () => {
+  const ui = setup(), one = ui.node(ui.targets[0].id);
+  const discard = ui.elements.get('discard-pending-edit'), url = ui.elements.get('node-http-url');
+  ui.api.renderInspector(one);
+  url.value = 'not a URL'; url.listeners.input();
+  url.value = 'https://example.invalid/autofill';
+  discard.click();
+  assert.equal(url.value, ''); assert.equal(ui.focused.at(-1), 'node-http-url');
+  assert.equal(ui.api.hasUnsavedGraphDraft(), false);
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()), ui.workflow);
+  url.value = 'not a URL'; url.listeners.input();
+  ui.api.loadDocument(ui.workflow, 'replacement'); discard.click();
+  assert.equal(discard.hidden, true); assert.equal(ui.api.selected, null);
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()), ui.workflow);
+});
+
 test('a request finding focuses its own action or read-only assertion and never writes the graph', () => {
   const ui = setup(), doc = clone(ui.workflow);
   const [action,check] = ui.targets.map(n => doc.nodes.find(item => item.id === n.id));
@@ -147,6 +628,37 @@ test('a request finding focuses its own action or read-only assertion and never 
   ui.node(action.id).properties.connector.request = {url:'https://example.invalid'};
   assert.equal(inspect(check.id,'http_url_missing'),false);
   ui.api.loadDocument(doc,'replaced'); assert.equal(inspect(action.id,'http_request_missing'),false);
+});
+test('inspect selects the checked occurrence of repeated mapping text, only in a matching configuration', () => {
+  const ui = setup(), doc = clone(ui.workflow);
+  const [action, assertion] = ui.targets.map(t => doc.nodes.find(n => n.id === t.id));
+  const from = '/input/a"😀', to = '/body/duplicate';
+  for (const [node, kind] of [[action,'http'], [assertion,'http_assert']]) {
+    node.connector = {id:kind, kind, request:{url:'https://example.invalid', input_mapping:[{from,to},{from,to}]}};
+  }
+  assertion.connector.assertions = [{path:'/ok', equals:true}];
+  ui.api.loadDocument(doc,'repeated mapping fields');
+  const before = clone(ui.api.graph.serialize()), inspect = ui.api.requestNavigator();
+  for (const [node, id] of [[action,'node-http-config'],[assertion,'node-assertion-config']]) {
+    const field = ui.elements.get(id), details = {open:false};
+    let selection;
+    field.closest = () => details;
+    field.setSelectionRange = (start, end) => {selection = [start, end];};
+    for (const [code,literal] of [['required_mapping_input_missing',from],['http_body_parent_invalid',to]]) {
+      assert.equal(inspect(node.id,code,1),true);
+      assert.equal(ui.focused.at(-1),id); assert.equal(details.open,true);
+      const expected = JSON.stringify(literal), start = field.value.lastIndexOf(expected);
+      assert.ok(start > field.value.indexOf(expected)); assert.deepEqual(selection,[start,start+expected.length]);
+    }
+  }
+  assert.deepEqual(clone(ui.api.graph.serialize()),before); assert.deepEqual(clone(ui.api.source),doc);
+  ui.node(action.id).properties.connector.request.input_mapping[1].from = '/input/another';
+  const focusCount = ui.focused.length;
+  assert.equal(inspect(action.id,'required_mapping_input_missing',1),false); // Old snapshot.
+  assert.equal(ui.focused.length,focusCount);
+  assert.equal(ui.api.requestNavigator()(action.id,'required_mapping_input_missing',1),'review-mappings');
+  assert.equal(ui.focused.at(-1),'restore-request-fields'); // Not a mismatched literal.
+  assert.equal(ui.node(action.id).properties.connector.request.input_mapping[1].from,'/input/another');
 });
 test('locating a missing request selects and centers the actual node without editing or making requests', () => {
   const ui = setup(), before = clone(ui.api.graph.serialize()), original = clone(ui.api.source);
@@ -176,6 +688,55 @@ test('repeated navigation cycles current missing nodes and disappears once their
   assert.equal(ui.button.hidden, true);
   assert.match(ui.elements.get('http-draft-notice').textContent, /No missing HTTP request URL/);
   assert.deepEqual(clone(ui.api.source), ui.workflow);
+});
+test('finding the next request admits a late edit and continues past the repaired middle node', () => {
+  const ui = setup(), doc = clone(ui.workflow);
+  const third = doc.nodes.find(n => n.type === 'step');
+  third.type = 'tool_call'; third.connector = {id:'http',kind:'http'};
+  const url = ui.elements.get('node-http-url'), fixed = 'https://example.invalid/middle';
+  for (const sendInput of [true, false]) {
+    ui.api.loadDocument(doc, 'three missing URLs');
+    const [a,b] = ui.targets.map(t => ui.node(t.id));
+    ui.api.renderInspector(b); url.value = fixed;
+    if (sendInput) url.listeners.input();
+    ui.button.click();
+    assert.equal(ui.api.selected.properties.workflow_node_id, third.id);
+    assert.equal(b.properties.connector.request.url, fixed);
+    assert.match(ui.elements.get('http-draft-notice').textContent, /2 HTTP tool requests/);
+    ui.button.click(); assert.equal(ui.api.selected, a);
+    const expected = clone(doc); expected.nodes.find(n => n.id === ui.targets[1].id).connector.request = {url:fixed};
+    assert.deepEqual(clone(ui.api.workflowDslFromGraph()), expected);
+  }
+  assert.deepEqual(clone(ui.api.source), doc);
+});
+
+test('navigation retains a late invalid form, and accepts a late undo of that pending edit', () => {
+  const ui = setup(), [a,b] = ui.targets.map(t => ui.node(t.id));
+  const body = ui.elements.get('node-http-body'), url = ui.elements.get('node-http-url');
+  ui.button.click(); body.value = '{'; url.value = 'https://example.invalid/proposed';
+  ui.button.click(); assert.equal(ui.api.selected, b);
+  assert.throws(() => ui.api.workflowDslFromGraph(), /pending invalid input/i);
+  ui.button.click(); assert.equal(ui.api.selected, a);
+  assert.equal(body.value, '{'); assert.equal(url.value, 'https://example.invalid/proposed');
+  assert.equal(a.properties.connector.request, undefined);
+  body.value = ''; url.value = '';
+  ui.button.click();
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()), ui.workflow);
+});
+
+test('switching the inspector captures outgoing text but removal and replacement discard it', () => {
+  const ui = setup(), [a,b] = ui.targets.map(t => ui.node(t.id));
+  const url = ui.elements.get('node-http-url'), body = ui.elements.get('node-http-body');
+  ui.api.renderInspector(a); url.value = 'https://example.invalid/edited'; ui.api.renderInspector(null);
+  assert.equal(a.properties.connector.request.url, 'https://example.invalid/edited');
+  ui.api.renderInspector(a); body.value = '{'; ui.api.renderInspector(b);
+  assert.throws(() => ui.api.workflowDslFromGraph(), /pending invalid input/i);
+  ui.api.renderInspector(a); assert.equal(body.value, '{');
+  body.value = 'still invalid'; ui.api.graph.remove(a);
+  assert.equal(ui.elements.get('review-pending-edit').hidden, true);
+  ui.api.renderInspector(b); url.value = 'https://example.invalid/discard';
+  ui.api.loadDocument(ui.workflow, 'replacement with the same IDs');
+  assert.deepEqual(clone(ui.api.workflowDslFromGraph()), ui.workflow);
 });
 test('clearing a newly configured URL stays missing when other edits prevent reverting the request', () => {
   const ui = setup(), document = clone(ui.workflow);
@@ -296,6 +857,40 @@ test('navigation cycles editable HTTP and read-only assertions without losing pe
   assert.throws(()=>ui.api.workflowDslFromGraph());assert.deepEqual(clone(ui.api.source),document);
 });
 
+test('the read-only Endpoint owns its source correction even when the picker previews another node', () => {
+  const ui = setup(), doc = clone(ui.workflow);
+  const [action, check] = ui.targets.map(t => doc.nodes.find(n => n.id === t.id));
+  action.metadata = {source:{kind:'ordered_step',line:8}};
+  check.metadata = {source:{kind:'ordered_step',line:22,file:'private-name',text:'private-original'}};
+  check.connector = {id:'http_assert',kind:'http_assert',request:{url:'HTTPS://private.invalid'},
+    assertions:[{path:'/ready',equals:true}]};
+  ui.api.loadDocument(doc, 'mismatched visual URL');
+  const visual = ui.node(check.id), endpoint = ui.elements.get('node-assertion-url');
+  const feedback = ui.elements.get('assertion-url-feedback'), picker = ui.elements.get('http-request-choice');
+  visual.properties.connector.request.url = 'https://visual.invalid';
+  ui.api.renderInspector(visual);
+  const description = feedback.textContent;
+  assert.equal(feedback.hidden, false); assert.match(description, /Use lowercase/);
+  assert.ok(description.includes('/nodes/' + doc.nodes.indexOf(check) + '/connector/request/url (recorded Skill line 22)'));
+  assert.doesNotMatch(description, /private|visual\.invalid|line 8/);
+  assert.equal(endpoint.value, 'HTTPS://private.invalid');
+  assert.equal(endpoint.attributes['aria-invalid'], 'true');
+  assert.equal(endpoint.attributes['aria-describedby'], 'assertion-url-feedback assertion-edit-hint');
+  picker.value = picker.children[1].value; picker.listeners.change();
+  assert.match(ui.elements.get('http-draft-notice').textContent, /Chosen HTTP action:.*line 8/);
+  assert.equal(feedback.textContent, description);
+  assert.deepEqual(clone(ui.api.source), doc);
+
+  // A matching ID alone is not enough to attribute an editor repair to source.
+  visual.properties.connector.id = 'manual'; ui.api.refreshHttpDraftNotice();
+  assert.equal(feedback.hidden, true); assert.equal(feedback.textContent, '');
+  assert.equal(endpoint.attributes['aria-describedby'], 'assertion-edit-hint');
+  check.connector.request.url = 'https://example.invalid';
+  ui.api.loadDocument(doc, 'corrected source'); ui.api.renderInspector(ui.node(check.id));
+  assert.equal(feedback.hidden, true); assert.notEqual(endpoint.attributes['aria-invalid'], 'true');
+  assert.equal(endpoint.attributes['aria-describedby'], 'assertion-edit-hint');
+});
+
 test('a graph without source can locate an assertion for inspection but cannot export DSL', () => {
   const ui=setup(), graph=JSON.parse(fs.readFileSync(path.join(root,'examples/workflows/http-action-flow.litegraph.json'),'utf8'));
   delete graph.extra.source_workflow;
@@ -306,6 +901,9 @@ test('a graph without source can locate an assertion for inspection but cannot e
   assert.equal(ui.focused.at(-1),'node-assertion-url');
   assert.equal(ui.elements.get('node-assertion-success').textContent,'Source DSL unavailable');
   assert.equal(ui.elements.get('node-assertion-url').value,'Not declared');
+  const local = ui.elements.get('assertion-url-feedback');
+  assert.equal(local.hidden,false); assert.match(local.textContent,/Graph preview only.*URL with a host/);
+  assert.doesNotMatch(local.textContent,/Source field:|recorded Skill line/i);
   assert.doesNotMatch(ui.elements.get('http-draft-notice').textContent,/Source field:|recorded Skill line/i);
   assert.equal(ui.api.workflowFromEditor(),null);
   assert.equal(ui.elements.get('status-pill').textContent,'No source DSL');
@@ -430,6 +1028,86 @@ test('restore checks form text that has not delivered an input event', () => {
   assert.deepEqual(exported.connector.request.input_mapping, doc.extra.source_workflow.nodes.find(n => n.id === id).connector.request.input_mapping);
 });
 
+test('restoring omitted fields and replacing different mappings are separate choices', () => {
+  const ui = setup(), {doc, id, visual} = omittedRequestGraph();
+  const source = doc.extra.source_workflow.nodes.find(n => n.id === id).connector.request;
+  const wrong = [{from:'/input/unreviewed',to:'/query/only'}];
+  visual.request.input_mapping = wrong;
+  ui.api.loadDocument(doc,'both problems');
+  const restore=ui.elements.get('restore-request-fields');
+  ui.elements.get('review-request-omissions').click();
+  assert.equal(restore.textContent,'Restore missing fields from DSL');
+  restore.click();
+  const live=ui.node(id).properties.connector;
+  assert.deepEqual(clone(live.request.input_mapping),wrong);
+  assert.equal(restore.textContent,'Use DSL mappings in graph'); assert.equal(ui.focused.at(-1),restore.id);
+  const body=ui.elements.get('node-http-body'); body.value='{'; restore.click();
+  assert.equal(restore.disabled,true);assert.equal(body.value,'{');
+  assert.deepEqual(clone(ui.node(id).properties.connector.request.input_mapping),wrong);
+  body.value='{"edited":true}'; body.listeners.input(); restore.click();
+  const fixed=ui.node(id).properties.connector.request;
+  assert.deepEqual(clone(fixed.input_mapping),source.input_mapping);assert.notEqual(fixed.input_mapping,source.input_mapping);
+  assert.deepEqual(clone(fixed.body),{edited:true}); assert.equal(restore.hidden,true);
+});
+
+test('typing does not reread another node’s mappings; reviewing the graph compares them afresh', () => {
+  const ui=setup(), doc=clone(ui.workflow), [a,b]=ui.targets;
+  for (const t of [a,b]) doc.nodes.find(n=>n.id===t.id).connector.request={
+    url:'https://example.invalid',input_mapping:[{from:'/input/id',to:'/query/id'}]};
+  ui.api.loadDocument(doc,'matched maps');
+  let reads=0;
+  const entries=ui.node(b.id).properties.connector.request.input_mapping;
+  entries[0]=new Proxy(entries[0],{ownKeys(value){reads++;return Reflect.ownKeys(value);}});
+  ui.api.renderInspector(ui.node(a.id)); assert.ok(reads>0); reads=0;
+  const url=ui.elements.get('node-http-url'); url.value+='?updated'; url.listeners.input();
+  assert.equal(reads,0);
+  entries[0].from='/input/changed-in-place'; ui.api.refreshHttpDraftNotice();
+  const review=ui.elements.get('review-request-omissions');
+  assert.equal(review.hidden,false);review.click();assert.equal(ui.api.selected,ui.node(b.id));
+});
+
+test('matching the full graph connector preserves late form edits and never crosses an invalid one', () => {
+  const ui=setup(), doc=clone(ui.workflow), id=ui.targets[0].id;
+  const node=doc.nodes.find(n=>n.id===id);
+  node.connector.request={url:'https://example.invalid/original',timeout_ms:'3000'};
+  node.connector.credentials=[{target:'header',name:'Authorization',handle:'source-handle'}];
+  ui.api.loadDocument(doc,'checked source');
+  const live=ui.node(id);
+  live.properties.connector.credentials[0].handle='graph-only-handle';
+  ui.api.renderInspector(live);
+  const restore=ui.elements.get('restore-request-fields'), url=ui.elements.get('node-http-url');
+  const body=ui.elements.get('node-http-body');
+  assert.equal(restore.textContent,'Match graph connector to DSL');
+  body.value='{';restore.click();
+  assert.equal(restore.disabled,true);assert.equal(body.value,'{');
+  assert.equal(live.properties.connector.credentials[0].handle,'graph-only-handle');
+  body.value='null';body.listeners.input();url.value='https://example.invalid/revised';
+  restore.click();
+  assert.equal(restore.hidden,true);assert.equal(ui.focused.at(-1),'node-http-url');
+  assert.deepEqual(clone(live.properties.connector.credentials),node.connector.credentials);
+  assert.notEqual(live.properties.connector.credentials,ui.api.source.nodes.find(n=>n.id===id).connector.credentials);
+  assert.deepEqual(clone(live.properties.connector.request),{url:url.value,body:null,timeout_ms:'3000'});
+  assert.equal(url.value,'https://example.invalid/revised');
+  assert.deepEqual(clone(ui.api.source),doc);
+});
+
+test('reviewing another incomplete graph request preserves late fields and skips the repaired middle node', () => {
+  const ui = setup(), doc = clone(ui.workflow);
+  const third = doc.nodes.find(n => n.type === 'step');
+  third.type = 'tool_call'; third.connector = {id:'http',kind:'http'};
+  const ids = [...ui.targets.map(n => n.id), third.id];
+  for (const id of ids) doc.nodes.find(n => n.id === id).connector.request = {url:'https://example.invalid/source', body:null};
+  ui.api.loadDocument(doc, 'three incomplete graph requests');
+  for (const id of ids) delete ui.node(id).properties.connector.request.url;
+  ui.api.renderInspector(ui.node(ids[1]));
+  ui.elements.get('node-http-url').value = 'https://example.invalid/reviewed';
+  ui.elements.get('review-request-omissions').click();
+  assert.equal(ui.api.selected.properties.workflow_node_id, third.id);
+  assert.equal(ui.node(ids[1]).properties.connector.request.url, 'https://example.invalid/reviewed');
+  for (const id of [ids[0], ids[2]]) assert.deepEqual(clone(ui.node(id).properties.connector.request), {body:null});
+  assert.deepEqual(clone(ui.api.source), doc);
+});
+
 test('restoration handles an absent request but refuses conflicting identity, explicit nonobjects and pending fields', () => {
   const ui = setup();
   const review = ui.elements.get('review-request-omissions'), restore = ui.elements.get('restore-request-fields');
@@ -484,18 +1162,66 @@ test('action and assertion notices agree with preflight on literal ports and URL
     const feedback = ui.elements.get('http-url-feedback');
     assert.equal(feedback.hidden, !issue, url);
     if (issue) {
-      const correction = issue === 'port_syntax' ? /compatibility across Python versions.*65535/
+      const correction = issue === 'scheme_case' ? /lowercase.*http:\/\/.*https:\/\//i
+        : issue === 'port_syntax' ? /compatibility across Python versions.*65535/
         : issue === 'port_range' ? /0.*65535/ : /username.*password/i;
       assert.match(feedback.textContent, correction);
       ui.button.click(); assert.equal(ui.focused.at(-1), 'node-assertion-url');
-      for (const id of ['http-draft-notice','node-execution-note']) {
+      for (const id of ['http-draft-notice','node-execution-note','assertion-url-feedback']) {
         const text = ui.elements.get(id).textContent;
         assert.match(text, correction); assert.doesNotMatch(text, /example\.invalid|author:placeholder|\[::1\]/);
         if (issue === 'port_syntax') assert.doesNotMatch(text, /will fail/i);
       }
+    } else {
+      ui.api.renderInspector(ui.node(assertion.id));
+      assert.equal(ui.elements.get('assertion-url-feedback').hidden, true);
     }
     assert.deepEqual(clone(ui.api.workflowDslFromGraph()), document, url);
   }
+});
+
+test('literal URL size uses UTF-8 bytes on actions and assertions, without changing exports', () => {
+  const ui = setup(), doc = clone(ui.workflow), limit = 16384;
+  const [action,check] = ui.targets.map(t => doc.nodes.find(n => n.id === t.id));
+  check.connector = {id:'http_assert',kind:'http_assert',assertions:[{path:'/ok',equals:true}]};
+  const prefix = 'https://example.invalid/path?query=keep#';
+  for (const glyph of ['x','审','🌍']) {
+    const n = Math.floor((limit-prefix.length)/Buffer.byteLength(glyph));
+    const base = prefix + glyph.repeat(n) + 'x'.repeat(limit-prefix.length-n*Buffer.byteLength(glyph));
+    for (const [url, over] of [[base,false],[base+'x',true]]) {
+      assert.equal(Buffer.byteLength(url),limit+Number(over));
+      action.connector.request = {url}; check.connector.request = {url};
+      ui.api.loadDocument(doc,'byte limit'); ui.api.renderInspector(ui.node(action.id));
+      const hint = ui.elements.get('http-url-feedback'), notice = ui.elements.get('http-draft-notice');
+      assert.equal(hint.hidden,!over,glyph); assert.equal(ui.button.hidden,!over,glyph);
+      if (over) {
+        assert.match(hint.textContent,/16,384 UTF-8 bytes.*fragment/i);
+        assert.match(notice.textContent,/URL correction/); assert.doesNotMatch(notice.textContent,/example\.invalid|query=keep/);
+        ui.button.click(); assert.equal(ui.focused.at(-1),'node-assertion-url');
+        assert.match(ui.elements.get('node-execution-note').textContent,/16,384 UTF-8 bytes/);
+      }
+      assert.deepEqual(clone(ui.api.workflowDslFromGraph()),doc);
+    }
+  }
+});
+
+test('correcting the scheme or length updates the field immediately, without truncating an editable URL', () => {
+  const ui = setup(), doc = clone(ui.workflow);
+  const [one,two] = ui.targets.map(t => doc.nodes.find(n => n.id === t.id));
+  two.connector.request = {url:'https://example.invalid/other'};
+  ui.api.loadDocument(doc,'repair'); ui.button.click();
+  const url = ui.elements.get('node-http-url'), notice = ui.elements.get('http-draft-notice');
+  const edit = value => {url.value=value; url.listeners.input();};
+  edit('Https://example.invalid/KeepCase');
+  assert.match(notice.textContent,/lowercase/i);
+  assert.match(ui.elements.get('validation-list').children[0].textContent,/lowercase/i);
+  assert.throws(()=>ui.api.workflowDslFromGraph(),/pending invalid/i);
+  const exact = 'https://example.invalid/KeepCase?term='.padEnd(16384,'x');
+  edit(exact+'x'); assert.match(notice.textContent,/16,384 UTF-8 bytes/);
+  assert.equal(ui.node(one.id).properties.connector.request.url,exact+'x');
+  edit(exact); assert.equal(ui.button.hidden,true); assert.match(notice.textContent,/No missing HTTP/);
+  assert.equal(clone(ui.api.workflowDslFromGraph()).nodes.find(n=>n.id===one.id).connector.request.url,exact);
+  assert.deepEqual(clone(ui.api.source),doc);
 });
 
 test('a corrected port is not reported as applied while other inspector changes are invalid', () => {

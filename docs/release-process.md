@@ -129,8 +129,8 @@ reset; never delete its lock to force progress. See
 The package smoke output includes the generated
 `release-artifact-manifest.json` and `release-artifact-sbom.json`; attach or
 publish both companion files with a release when users need an independently
-verifiable wheel hash, member inventory, and SPDX package inventory. See
-[`release-artifact-manifest.md`](release-artifact-manifest.md) and
+verifiable wheel hash, member inventory, and SPDX package inventory. Consumers
+can [verify a wheel without installing it](release-artifact-manifest.md#check-a-downloaded-wheel). See
 [`release-artifact-sbom.md`](release-artifact-sbom.md).
 
 The reproducibility command writes `reproducible-build.json` after two

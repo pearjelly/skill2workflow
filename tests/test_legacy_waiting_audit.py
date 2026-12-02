@@ -30,6 +30,36 @@ def seed_second_gate(directory, storage, projection):
 
 
 class LegacyWaitingAuditTests(TestCase):
+    def test_third_visit_to_same_gate_can_match_the_last_old_writer_batch(self):
+        with TemporaryDirectory() as directory:
+            runtime = _RecordingRuntime()
+            control = LocalControlPlane(Path(directory), storage='sqlite', connector_runtime=runtime)
+            workflow = _workflow()
+            workflow['nodes'][2]['on_success'] = 'gate_one'
+            keep = {'start', 'gate_one', 'effect_one', 'end'}
+            workflow['nodes'][1]['on_failure'] = 'end'
+            workflow['nodes'] = [n for n in workflow['nodes'] if n['id'] in keep]
+            next(e for e in workflow['edges'] if e['id'] == 'effect_one_success')['to'] = 'gate_one'
+            next(e for e in workflow['edges'] if e['id'] == 'gate_one_failure')['to'] = 'end'
+            workflow['edges'] = [e for e in workflow['edges'] if e['from'] in keep]
+            control.publish_workflow(workflow)
+            state = control.run_published_workflow('workflow_concurrent_approval', '0.1.0')
+            rid = state['run_id']
+            append = control._append_missing_audit_events
+            for day in ('01', '02'):
+                def old_writer(rows):
+                    append([*rows[:-1], dict(rows[-1], timestamp=f'2025-01-{day}T00:00:00+00:00')])
+                with patch.object(control, '_append_missing_audit_events', side_effect=old_writer):
+                    state = control.resume_published_run(rid, expected_waiting_sequence=len(state['events']))
+            prefix = control.list_audit_events(run_id=rid)
+            final = control.resume_published_run(rid, approved=False, expected_waiting_sequence=len(state['events']))
+            self.assertEqual(final['status'], 'completed')
+            self.assertEqual(runtime.calls, ['effect_one', 'effect_one'])
+            rows = control.list_audit_events(run_id=rid)
+            self.assertEqual(rows[:len(prefix)], prefix)
+            self.assertEqual([e['approved'] for e in rows if e['type'] == 'run_resumed'], [True, True, False])
+            self.assertEqual(control.inspect_run_audit(rid)['status'], 'clean')
+
     def test_complete_legacy_batch_preserves_its_prefix_and_accepts_one_reviewed_decision(self):
         for storage in ('sqlite', 'json'):
             for guarded in (False, True):

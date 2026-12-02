@@ -4,6 +4,7 @@ import json
 
 from ._http_target_review import review_http_target
 from ._operator_text import operator_text
+from ._skill_source import source_field_hint
 from .compiler import validate_workflow_structured
 from .explain import MAX_WORKFLOW_EXPLANATION_BYTES, MAX_WORKFLOW_EXPLANATION_EDGES, MAX_WORKFLOW_EXPLANATION_NODES
 from .preflight import HTTP_ISSUE_GUIDANCE, check_scoped_http_requests
@@ -14,6 +15,12 @@ GATE_PREVIEW_SCHEMA = "skill2workflow-bundle-gate-preview-0.1.0"
 GATE_HTTP_PREVIEW_SCHEMA = "skill2workflow-bundle-gate-preview-0.2.0"
 _COMMON_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT"}
 _DECISIONS = {"approve": "on_success", "reject": "on_failure"}
+_SAVED_GATE_NOTE = ("Editing the Skill or input file does not change this run. "
+                    "Review earlier effects before starting a replacement run.")
+
+
+class GateHttpRequestBlocked(ValueError):
+    """A checked branch has a fixed, value-free request finding."""
 
 
 def _connector(node, policies):
@@ -109,11 +116,18 @@ def _reviewed_branches(workflow, summary, choices):
     return nodes, branches
 
 
-def _check_branch_requests(nodes, branches, saved_input):
+def _check_branch_requests(nodes, branches, saved_input, source_hints=None):
     bindings = {row["node_id"]: nodes[row["node_id"]]["connector"]
                 for branch in branches.values() for row in branch["connector_nodes"]
                 if row["kind"] in ("http", "http_assert")}
-    return check_scoped_http_requests(bindings, saved_input)
+    fields = {} if source_hints is not None else None
+    checks = check_scoped_http_requests(bindings, saved_input, issue_fields=fields)
+    if fields:
+        # _reviewed_branches indexes the saved nodes array in its original order, not traversal order.
+        for index, (node_id, node) in enumerate(nodes.items()):
+            if node_id in fields:
+                source_hints[node_id] = source_field_hint(node, index, *fields[node_id])
+    return checks
 
 
 def gate_effects(workflow, run):
@@ -121,23 +135,33 @@ def gate_effects(workflow, run):
     return _reviewed_branches(workflow, run, _DECISIONS)[1]
 
 
+def gate_effects_with_http_checks(workflow, run, saved_input, *, source_hints=None):
+    """Review both branches once, checking each distinct reachable HTTP node once."""
+    nodes, branches = _reviewed_branches(workflow, run, _DECISIONS)
+    return branches, _check_branch_requests(nodes, branches, saved_input, source_hints)
+
+
 def require_gate_http_ready(workflow, summary, *, approved, saved_input):
     """Refuse before submission if any HTTP request in the selected continuation is blocked."""
     choice = _decision(approved)
     nodes, branches = _reviewed_branches(workflow, summary, (choice,))
-    for row in _check_branch_requests(nodes, branches, saved_input):
+    hints = {}
+    for row in _check_branch_requests(nodes, branches, saved_input, hints):
         if row["status"] != "passed":
-            # Only the declared node ID and a fixed issue code/guidance are operator evidence.
             node_id = row["node_id"]
             label = operator_text(node_id[:128]) + ("…" if len(node_id) > 128 else "")
             issue = row["issue"]
-            raise ValueError(f"{choice} branch blocked at {label} ({issue}). {HTTP_ISSUE_GUIDANCE[issue]}")
+            raise GateHttpRequestBlocked(f"{choice} branch blocked at {label} ({issue}). {HTTP_ISSUE_GUIDANCE[issue]} "
+                                        f"{hints[node_id]} {_SAVED_GATE_NOTE}")
 
 
-def build_gate_preview(workflow, summary, *, approved, http_request_checks=False, saved_input=None):
+def build_gate_preview(workflow, summary, *, approved, http_request_checks=False, saved_input=None, source_hints=None):
     """Summarize declared paths, not dynamic readiness or provider outcomes."""
     choice = _decision(approved)
-    nodes, branches = _reviewed_branches(workflow, summary, _DECISIONS)
+    if http_request_checks:
+        branches, checks = gate_effects_with_http_checks(workflow, summary, saved_input, source_hints=source_hints)
+    else:
+        branches = gate_effects(workflow, summary)
     report = {
         "schema_version": GATE_PREVIEW_SCHEMA, "run_id": summary["run_id"],
         "workflow_id": summary["workflow_id"], "workflow_version": summary["workflow_version"],
@@ -147,26 +171,26 @@ def build_gate_preview(workflow, summary, *, approved, http_request_checks=False
     }
     if http_request_checks:
         report["schema_version"] = GATE_HTTP_PREVIEW_SCHEMA
-        report["http_request_checks"] = _check_branch_requests(nodes, branches, saved_input)
+        report["http_request_checks"] = checks
     _bounded(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     return report
 
 
-def render_gate_preview(report):
+def render_gate_preview(report, *, source_hints=None):
     lines = [
         f"Gate: {operator_text(report['gate_node'])} (waiting event {report['waiting_event_sequence']})",
         f"Run: {operator_text(report['run_id'])} | {operator_text(report['workflow_id'])}@{operator_text(report['workflow_version'])}",
         f"Bundle SHA-256: {report['bundle_sha256']}",
     ]
     lines.extend(render_gate_effect_lines(report["branches"], selected_decision=report["selected_decision"],
-                                          http_checks=report.get("http_request_checks", ())))
+                                          http_checks=report.get("http_request_checks", ()), source_hints=source_hints))
     if "http_request_checks" in report:
         lines.append("\nChecked only local HTTP configuration and mappings. Credentials and provider availability are unverified.")
     lines.append("\nStatic paths only. No decision submitted or connector called. Review destinations and payloads separately.")
     return _bounded("\n".join(lines) + "\n")
 
 
-def render_gate_effect_lines(branches, *, selected_decision=None, http_checks=()):
+def render_gate_effect_lines(branches, *, selected_decision=None, http_checks=(), source_hints=None):
     lines = []
     checks = {row["node_id"]: row for row in http_checks}
     for choice in ("approve", "reject"):
@@ -192,6 +216,8 @@ def render_gate_effect_lines(branches, *, selected_decision=None, http_checks=()
             if check:
                 result = "passed" if check["issue"] is None else "blocked. " + HTTP_ISSUE_GUIDANCE[check["issue"]]
                 lines.append("    HTTP request check (saved input): " + result)
+                if check["issue"] and source_hints and connector["node_id"] in source_hints:
+                    lines.append("    " + operator_text(source_hints[connector["node_id"]]))
         if branch["next_gates"]:
             lines.append("  Possible next approval: " + ", ".join(map(operator_text, branch["next_gates"])))
         if branch["terminal_states"]:
@@ -199,4 +225,6 @@ def render_gate_effect_lines(branches, *, selected_decision=None, http_checks=()
         if branch["may_repeat_nodes"]:
             lines.append("  A cycle can revisit nodes; per-visit limits are not branch totals. "
                          "Execution stops if the active segment exhausts its node-visit limit.")
+    if any(row["issue"] for row in checks.values()):
+        lines.extend(["", _SAVED_GATE_NOTE])
     return lines

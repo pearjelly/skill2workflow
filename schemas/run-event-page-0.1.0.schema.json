@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/run-event-page-0.1.0.schema.json",
+  "title": "Redacted run event page",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "run_status", "events", "window"],
+  "properties": {
+    "schema_version": {"const": "skill2workflow-run-event-page-0.1.0"},
+    "run_id": {"type": "string", "maxLength": 128},
+    "run_status": {"enum": ["created", "running", "waiting", "completed", "failed", "cancelled", "interrupted"]},
+    "events": {"type": "array", "maxItems": 50, "items": {"$ref": "run-detail-0.1.0.schema.json#/$defs/event"}},
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["limit", "before_sequence", "total", "next_before_sequence"],
+      "properties": {
+        "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+        "before_sequence": {"$ref": "#/$defs/cursor"},
+        "total": {"type": "integer", "minimum": 0, "maximum": 1000000000},
+        "next_before_sequence": {"$ref": "#/$defs/cursor"}
+      }
+    }
+  },
+  "$defs": {"cursor": {"type": ["integer", "null"], "minimum": 1, "maximum": 1000000000}}
+}

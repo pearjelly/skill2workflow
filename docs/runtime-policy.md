@@ -121,6 +121,18 @@ the other local deadlines, a provider call already in flight is observed only
 after it returns; this is a safe-point boundary rather than forceful thread or
 socket cancellation.
 
+If a deadline expires during an attempt or its retry backoff, the executor
+saves the node result and the terminal `run_failed` event together. The
+attempt count includes only requests the executor started. For example, a
+provider can receive a POST and return `201` after the node budget expires:
+the run fails, no successor starts, and the runtime does not record a
+connector finish. Check the provider's operation record before sending the
+request again. If cancellation wins the SQLite write first, the run instead
+keeps the last committed attempt evidence and ends as cancelled.
+
+To identify the budget from a run ID without reading raw state, use the
+[explained event page](run-detail.md#read-earlier-run-events-from-the-service).
+
 The local executor does not yet implement general scheduled recovery. A
 configured retry backoff is part of both the active execution segment and,
 when declared, the current node window.

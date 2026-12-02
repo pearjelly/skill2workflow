@@ -197,7 +197,12 @@ protected business-input review. See the
 For trusted local SQLite state, [`approval-review --show-effects`](quickstart.md#see-what-this-gate-can-release)
 shows what approval **or rejection** may release before the next gate,
 including attempt limits. It emits the same sequence-guarded decisions and
-does not submit one. This is separate from the compact live service handoff.
+does not submit one. Use `--http-request-checks` to also see whether each
+reachable HTTP request can be constructed from this run's saved input.
+Neither preview sends a request. On the sequence-guarded local decision,
+add `--require-ready-http-request` to recheck the selected branch and leave
+the gate waiting if the check fails. This does not change the live service
+handoff or add an HTTP-readiness requirement to existing workflows.
 
 The guarded local command renews the lease while it runs and uses an atomic
 execution ticket for the exact observed state. An observed lease loss stops
@@ -213,13 +218,27 @@ durable `run_resumed` audit evidence, the declared success/failure branch, and
 connector retry policy. It does not claim exactly-once effects for a provider
 request that was already sent before a process failure.
 
+If a connector on the chosen branch exceeds a runtime deadline, the first
+decision can return `200` with status `failed`: the decision was accepted,
+but the branch stopped. A provider may already have applied the request.
+Inspect the [event history](run-detail.md#read-earlier-run-events-from-the-service)
+and the provider's record before attempting another operation.
+
 Run state and control audit are separate SQLite databases. If the gate decision
 is committed but the audit transaction fails, the request can return `503`
-after the run has already advanced. Retrying the same boolean decision is safe:
-the control plane recognizes the committed `human_gate_resumed` event and
-repairs only missing bounded audit evidence; it does not execute the gate a
-second time. If the decision has already been fully audited, the normal `409`
-non-waiting response remains in force. When a resumed workflow reaches a later
+after the run has already advanced. A second request while the approved or
+rejected branch is **still running** gets `409`, even if a provider has
+already received a POST. It cannot finish the original request's audit batch.
+Use [the read-only outcome lookup](#check-an-uncertain-decision-without-replaying-it)
+to check the choice; `recorded` confirms the decision, not the provider result.
+If an older service instead replies `200` with status `running`, a guarded
+client treats the outcome as unconfirmed and offers that lookup.
+
+Once the branch reaches its next wait or terminal checkpoint, retrying the
+same **sequence and choice** repairs only missing bounded audit evidence.
+The control plane uses the saved `human_gate_resumed` event; it does not
+execute the gate a second time. If the decision has already been fully
+audited, the normal `409` non-waiting response remains in force. When a resumed workflow reaches a later
 human gate, repair of an earlier evidence gap is completed before accepting the
 later decision.
 
@@ -234,7 +253,13 @@ may repair its missing audit once only when both the old waiting sequence and
 boolean agree; it never consumes the later gate. A repeat after that audit is
 complete conflicts. An explicitly reviewed current-gate sequence may instead
 repair previous evidence and then apply its own decision in the same request.
-Unbound legacy requests retain the repair-only return behavior described above.
+Unbound legacy requests retain the repair-only return behavior: the previous
+audit can be repaired while the next gate stays waiting. An unbound success
+alone cannot identify which gate visit was decided. If the submitted
+boolean differs from the repaired choice, the service returns `409` rather
+than confirming a decision that was not recorded. Review
+the current gate and its sequence before deciding it. On a terminal run, the
+opposite choice cannot repair even a missing batch.
 
 ### Check an uncertain decision without replaying it
 

@@ -4,6 +4,11 @@ The example pack shows how standard Agent `SKILL.md` files become controlled Wor
 
 ## Preview a bundled Skill
 
+For a read-only HTTP check without a workspace path, run
+`skill2workflow preflight --example sales-follow-up --http-request-checks --format text`.
+It points to the unconfigured CRM step. [Edit a copy and recheck it](workflow-preflight.md#check-a-skill-before-saving-a-workflow)
+before trying the controlled quickstart below.
+
 Run `skill2workflow example-skill` to list the bundled source-backed examples.
 To try one **without copying a file**, preview it with an unused absolute root:
 
@@ -31,15 +36,37 @@ skill2workflow quickstart --example http-action-flow --root /tmp/http-preview --
 ```
 
 `BLOCKED` is expected. The two input corrections identify `/record_id` and
-`/title` as JSON strings. Pipe in a synthetic object to check the correction:
+`/title` as JSON strings. Pipe in the bundled sample to check the correction:
 
 ```bash
-printf '%s\n' '{"record_id":"demo-001","title":"Review a demo task"}' | \
+skill2workflow example-input http-action-flow | \
   skill2workflow quickstart --example http-action-flow --root /tmp/http-preview --dry-run --format text --input-stdin
 ```
 
 This reports `READY`. Neither preview creates the workspace or contacts an
 endpoint. If you already have a file, use `--input input.json` instead.
+
+### Use the same input in the editor and CLI
+
+Run `skill2workflow example-input` to list the four examples with synthetic
+input. A name prints just the JSON object. In a new, empty directory:
+
+```bash
+skill2workflow example-input http-action-flow > input.json
+skill2workflow preflight --example http-action-flow --input input.json --http-request-checks --format text
+```
+
+In the installed editor, load **HTTP Action + Typed Input**, choose **Load
+input file**, select that same file, then click **Check HTTP requests**.
+Both checks report two configured requests. Loading the file alone sends
+nothing. For an edited draft, use **Save DSL** and check the downloaded file
+instead of the unchanged `--example`.
+
+The other sample names are `two-stage-http`, `http-operation-retry`, and
+`http-connector`. The last one has no source Skill: load **HTTP Connector**,
+save its DSL, and pass the downloaded workflow path to `preflight` instead of
+`--example`. The retry sample's operation ID is fixed for offline checks;
+do not reuse it for independent real operations.
 
 ## Rehearse a POST after an ambiguous response
 
@@ -135,7 +162,7 @@ You don't need a checkout. In a new, empty directory, copy the two-stage example
 ```bash
 skill2workflow example-skill two-stage-http > SKILL.md
 skill2workflow compile SKILL.md -o workflow.json
-printf '%s\n' '{"case_id":"demo-001"}' | skill2workflow preflight workflow.json --input-stdin --http-request-checks --format text
+skill2workflow example-input two-stage-http | skill2workflow preflight workflow.json --input-stdin --http-request-checks --format text
 ```
 
 The unmodified example reports `READY` and `HTTP requests: 2 checked; 2 configured`.

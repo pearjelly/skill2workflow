@@ -37,6 +37,93 @@ def _call(workflow):
 
 
 class HttpRequestPreflightTests(TestCase):
+    def test_detailed_local_text_locates_the_mapping_that_failed_in_one_pass(self):
+        from skill2workflow.connectors import _mapped_http_request
+        from tests.test_skill_preflight import invoke
+
+        workflow = _example()
+        node = _call(workflow)
+        index = workflow['nodes'].index(node)
+        node['metadata'] = {'source': {'kind': 'ordered_step', 'line': 21}}
+        workflow['input_schema'] = {'type': 'object', 'properties': {'lookup': {'type': 'object'}}}
+        request = node['connector']['request'] = {'url': 'https://example.invalid/demo'}
+        request['input_mapping'] = [
+            {'from': '/input/lookup/id', 'to': '/query/ok'},
+            {'from': '/input/lookup', 'to': '/query/private-target'},
+        ]
+        value = {'lookup': {'id': 'private-value'}}
+        base = f'Source field: /nodes/{index}/connector/request'
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'workflow.json'
+            for problem, issue, suffix in [('query', 'http_query_value_invalid', '/input_mapping/1/from'),
+                    ('parent', 'http_body_parent_invalid', '/input_mapping/1/to'),
+                    ('root', 'http_body_parent_invalid', '/body'),
+                    ('aggregate', 'http_url_too_large', ''),
+                    ('aggregate body', 'http_body_too_large', ''),
+                    ('required', 'required_mapping_input_missing', '/input_mapping/1/from'),
+                    ('fixed', None, '')]:
+                if problem == 'parent':
+                    request['body'] = {'private-target': False}
+                    request['input_mapping'][1]['to'] = '/body/private-target/id'
+                elif problem == 'root':
+                    request['body'] = []
+                elif problem == 'aggregate':
+                    del request['body']
+                    request['input_mapping'][1] = {'from': '/input/lookup/id', 'to': '/query/private-target'}
+                    value['lookup']['id'] = 'x' * MAX_HTTP_URL_BYTES
+                elif problem == 'aggregate body':
+                    request['input_mapping'][0]['to'] = '/body/first'
+                    request['input_mapping'][1]['to'] = '/body/second'
+                    value['lookup']['id'] = 'x' * (MAX_HTTP_PAYLOAD_BYTES // 2)
+                elif problem == 'required':
+                    value['lookup']['id'] = 'private-value'
+                    request['input_mapping'][1]['from'] = '/input/private-field'
+                elif problem == 'fixed':
+                    request['input_mapping'][1]['from'] = '/input/lookup/id'
+                path.write_text(json.dumps(workflow), encoding='utf-8')
+                for option in ('--http-mapping-checks', '--http-request-checks'):
+                    with self.subTest(problem=problem, option=option), patch(
+                            'skill2workflow.preflight._mapped_http_request', wraps=_mapped_http_request) as mapped:
+                        args = ['preflight', path, option, '--input-stdin']
+                        raw = json.dumps(value).encode()
+                        code, text, err = invoke(*args, '--format', 'text', supplied=raw)
+                        self.assertEqual((code, err), (int(issue is not None), ''))
+                        self.assertEqual(mapped.call_count, int(problem != 'required'))
+                        if issue:
+                            self.assertIn(base + suffix + ' (recorded Skill line 21).', text)
+                            self.assertEqual(text.count('Source field:'), 1)
+                        else:
+                            self.assertNotIn('Source field:', text)
+                        self.assertEqual('declared as a JSON object' in text, problem == 'query')
+                        self.assertNotIn('private-', text)
+                        report = json.loads(invoke(*args, supplied=raw)[1])
+                        self.assertEqual([i['code'] for i in report['issues']], [issue] if issue else [])
+                        if issue and problem != 'required':
+                            self.assertEqual(report['issues'][0]['path'], ['connector', 'request', 'input_mapping'])
+                        self.assertNotIn('Source field:', json.dumps(report))
+                        self.assertNotIn('Source field:', render_workflow_preflight_text(report))
+
+    def test_locations_follow_the_final_issue_cap_and_do_not_survive_a_new_check(self):
+        draft = _example()
+        node = _call(draft)
+        req = node['connector']['request'] = {'url': '', 'input_mapping': [
+            {'from': f'/input/private-{i}', 'to': f'/body/k{i}'} for i in range(70)]}
+        hints = {}
+        report = build_workflow_preflight(draft, http_request_checks=True, mapping_hints=hints)
+        self.assertEqual(report['issues'][0]['code'], 'http_url_missing')
+        # Static request issue first, followed by only the first 63 absent mappings.
+        self.assertEqual((len(report['issues']), len(hints)), (64, 63))
+        self.assertTrue(any('/input_mapping/62/from' in h for h in hints.values()))
+        self.assertFalse(any('/input_mapping/63/from' in h or 'private-' in h for h in hints.values()))
+        del req['input_mapping']
+        req['url'] = 'https://example.invalid/ready'
+        self.assertTrue(build_workflow_preflight(draft, http_request_checks=True, mapping_hints=hints)['ready'])
+        self.assertEqual(hints, {})
+        hints['old'] = 'obsolete'
+        with self.assertRaises(ValueError):
+            build_workflow_preflight({}, http_request_checks=True, mapping_hints=hints)
+        self.assertEqual(hints, {})
+
     def test_text_distinguishes_mapping_sources_from_the_actual_http_value_check(self):
         from skill2workflow.connectors import _mapped_http_request
 
@@ -109,6 +196,22 @@ class HttpRequestPreflightTests(TestCase):
                         expected = 'configured'
                 self.assertEqual(report['http_requests'][0]['status'], expected)
 
+    def test_missing_and_non_text_url_evidence_is_distinct_for_actions_and_assertions(self):
+        for kind in ('http', 'http_assert'):
+            workflow = _example()
+            binding = _call(workflow)['connector']
+            if kind == 'http_assert':
+                binding.update(id=kind, kind=kind, assertions=[{'path': '/ok', 'equals': True}])
+            for request in ({}, {'url': None}, {'url': ''}, {'url': False}, {'url': 0},
+                            {'url': ['private-canary']}, {'url': {'endpoint': 'private-canary'}}):
+                with self.subTest(kind=kind, value_type=type(request.get('url'))):
+                    binding['request'] = request
+                    missing = request.get('url') is None or request.get('url') == ''
+                    report = build_workflow_preflight(workflow, http_request_checks=True)
+                    self.assertEqual(report['http_requests'][0]['status'], 'missing_url' if missing else 'invalid_url')
+                    self.assertEqual([i['code'] for i in report['issues']], ['http_url_missing' if missing else 'http_url_invalid'])
+                    self.assertNotIn('private-canary', json.dumps(report))
+
     def test_origin_policy_is_value_free_and_matches_service_then_workflow_order(self):
         workflow = _example()
         node = _call(workflow)
@@ -152,6 +255,25 @@ class HttpRequestPreflightTests(TestCase):
         self.assertEqual([issue['code'] for issue in missing_input['issues']],
                          ['http_workflow_origin_blocked', 'required_mapping_input_missing'])
         self.assertEqual(missing_input['summary']['blocked_node_count'], 1)
+
+    def test_literal_url_byte_limit_includes_multibyte_fragments_on_actions_and_assertions(self):
+        prefix = 'https://example.invalid/path?query=keep#'
+        for kind in ('http', 'http_assert'):
+            workflow = _example()
+            binding = _call(workflow)['connector']
+            if kind == 'http_assert':
+                binding.update(id=kind, kind=kind, assertions=[{'path': '/ok', 'equals': True}])
+            for glyph in ('x', '审', '🌍'):
+                count, padding = divmod(MAX_HTTP_URL_BYTES - len(prefix), len(glyph.encode('utf-8')))
+                exact = prefix + glyph * count + 'x' * padding
+                for url, ready in ((exact, True), (exact + 'x', False)):
+                    with self.subTest(kind=kind, glyph=glyph, ready=ready):
+                        binding['request'] = {'url': url}
+                        report = build_workflow_preflight(workflow, http_request_checks=True)
+                        self.assertEqual(report['ready'], ready)
+                        self.assertEqual(report['http_requests'][0]['status'], 'configured' if ready else 'invalid_url')
+                        self.assertEqual([i['code'] for i in report['issues']], [] if ready else ['http_url_invalid'])
+                        self.assertNotIn(prefix, json.dumps(report))
 
     def test_origin_policy_is_separate_from_the_full_url_limit(self):
         workflow = _example()
@@ -367,6 +489,9 @@ class HttpRequestPreflightTests(TestCase):
         text = render_workflow_preflight_text(report)
         self.assertEqual(text.count('; http_request=missing_request'), 70)
         self.assertIn('HTTP requests: 70 checked; 0 configured', text)
+        local_text = render_workflow_preflight_text(report, local_nodes=workflow['nodes'])
+        self.assertEqual(local_text.count('(DSL /nodes/'), 70)
+        self.assertIn(f'(DSL /nodes/{len(workflow["nodes"]) - 1}/connector/request)', local_text)
         meta = workflow['workflow']
         report['workflow']['status'] = 'published'
         with patch('skill2workflow.service_client._post_json', return_value=report):
@@ -395,6 +520,9 @@ class HttpRequestPreflightTests(TestCase):
         self.assertEqual((status, stderr.getvalue()), (1, ''))
         self.assertIn('BLOCKED', stdout.getvalue())
         self.assertIn('Configure an explicit HTTP request', stdout.getvalue())
+        index = draft['nodes'].index(_call(draft))
+        self.assertIn(f'(DSL /nodes/{index}/connector/request)', stdout.getvalue())
+        self.assertIn('Add a request object with a url field', stdout.getvalue())
         self.assertIn('; http_request=missing_request; recorded Skill line 4', stdout.getvalue())
         self.assertNotIn('private-source-location', stdout.getvalue())
 
@@ -427,19 +555,121 @@ class HttpRequestPreflightTests(TestCase):
         checked = build_workflow_preflight(draft, {'case_id': 'private-case'}, input_present=True, http_request_checks=True)
         self.assertNotIn('not reported', render_workflow_preflight_text(checked))
 
+    def test_cli_repair_from_reported_pointer_and_recheck_without_executing(self):
+        draft = json.loads((ROOT / 'examples/workflows/sales-follow-up.workflow.json').read_bytes())
+        with TemporaryDirectory() as tmp, patch('socket.getaddrinfo') as dns, \
+                patch('skill2workflow.connectors._open_http_request') as transport, \
+                patch('skill2workflow.connectors._apply_http_credentials') as credentials:
+            file = Path(tmp) / 'export.workflow.json'
+
+            def check():
+                file.write_text(json.dumps(draft), encoding='utf-8')
+                before = file.read_bytes()
+                out, err = StringIO(), StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    status = main(['preflight', str(file), '--http-request-checks', '--format', 'text'])
+                self.assertEqual(file.read_bytes(), before)
+                self.assertEqual(err.getvalue(), '')
+                self.assertNotIn('private-canary', out.getvalue())
+                return status, out.getvalue()
+
+            def field(text):
+                pointer = text.split('(DSL ', 1)[1].split(')', 1)[0]
+                parent = draft
+                *parents, key = pointer.lstrip('/').split('/')
+                for part in parents:
+                    parent = parent[int(part)] if isinstance(parent, list) else parent[part]
+                return parent, key
+
+            status, text = check()
+            self.assertEqual(status, 1)
+            parent, key = field(text)
+            self.assertNotIn(key, parent)
+            parent[key] = {'url': 'https://private-canary.invalid/two words'}
+            status, text = check()
+            self.assertEqual(status, 1); self.assertIn('URL path', text)
+            parent, key = field(text)
+            parent[key] = parent[key].replace(' ', '%20')
+            status, text = check()
+            self.assertEqual(status, 0); self.assertIn('http_request=configured', text)
+            self.assertNotIn('(DSL ', text)
+            dns.assert_not_called(); transport.assert_not_called(); credentials.assert_not_called()
+
     def test_mixed_request_rows_identify_the_blocked_dsl_field_and_original_step(self):
         draft = json.loads((ROOT / 'examples/workflows/two-stage-http.workflow.json').read_bytes())
         first, second = [node for node in draft['nodes'] if node['type'] == 'tool_call']
         second['connector'].pop('request')
         report = build_workflow_preflight(draft, {'case_id': 'private-input'}, input_present=True, http_request_checks=True)
-        text = render_workflow_preflight_text(report, local_nodes=list(reversed(draft['nodes'])))
+        local_nodes = list(reversed(draft['nodes']))
+        text = render_workflow_preflight_text(report, local_nodes=local_nodes)
         self.assertIn('HTTP requests: 2 checked; 1 configured', text)
         for node, suffix in ((first, 'configured; recorded Skill line 19'),
-                             (second, 'missing_request; recorded Skill line 21; review connector.request')):
+                             (second, 'missing_request; recorded Skill line 21; review connector.request'
+                                      f' (DSL /nodes/{local_nodes.index(second)}/connector/request)')):
             row = next(line for line in text.splitlines() if line.startswith('- ' + node['id'] + ' ['))
             self.assertTrue(row.endswith('; http_request=' + suffix), row)
         self.assertNotIn('private-input', text)
         self.assertNotIn('example.invalid', text)
+
+    def test_local_target_corrections_are_specific_value_free_and_only_for_rejected_urls(self):
+        draft = _example()
+        node = _call(draft)
+        index = draft['nodes'].index(node)
+        cases = [
+            ({'bad': 'private-canary'}, 'URL is not text'),
+            ('HTTPS://private-canary.invalid/', 'lowercase http:// or https://'),
+            ('https://private-canary.invalid/\n', 'single line'),
+            ('https://private-canary.invalid/#' + '字' * 5500, '16,384 UTF-8 bytes'),
+            ('https://account:private-canary@example.invalid/', 'Remove the username or password'),
+            ('https://private-canary.invalid:65536/', 'port from 0 to 65535'),
+            ('https://private-canary.invalid/two words', 'URL path'),
+            ('https://private-canary.invalid/a\tb', 'URL path'),
+            ('https://private-\tcanary.invalid/', 'Review the HTTP(S) URL'),
+            ('https://private-canary.invalid/?q=two words', 'query string'),
+            ('https://private-canary.invalid/?q=a\tb', '%09'),
+            ('https://private-canary%20host.invalid/', 'Review the HTTP(S) URL'),
+            ('https://private-canary.invalid/#two words', None),
+        ]
+        for url, hint in cases:
+            with self.subTest(hint=hint):
+                node['connector']['request'] = {'url': url}
+                report = build_workflow_preflight(draft, http_request_checks=True)
+                before = copy.deepcopy(report)
+                text = render_workflow_preflight_text(report, local_nodes=draft['nodes'])
+                self.assertNotIn('private-canary', text)
+                pointer = f'DSL /nodes/{index}/connector/request/url'
+                if hint:
+                    self.assertFalse(report['ready']); self.assertIn(hint, text)
+                    self.assertIn(pointer, text)
+                else:
+                    self.assertTrue(report['ready']); self.assertNotIn('DSL /nodes/', text)
+                self.assertEqual(report, before)
+        # Mappings rebuild the query: a literal space there need not be corrected.
+        node['connector']['request'] = {'url': 'https://example.invalid/?q=two words',
+                                        'input_mapping': [{'from': '/input/q', 'to': '/query/q', 'required': False}]}
+        report = build_workflow_preflight(draft, http_request_checks=True)
+        self.assertTrue(report['ready'])
+        self.assertNotIn('query string', render_workflow_preflight_text(report, local_nodes=draft['nodes']))
+
+    def test_report_only_or_ambiguous_local_binding_does_not_guess_a_location_or_correction(self):
+        draft = _example()
+        node = _call(draft)
+        node['connector']['request'] = {'url': 'HTTPS://private-canary.invalid/'}
+        report = build_workflow_preflight(draft, http_request_checks=True)
+        other = copy.deepcopy(node)
+        other['connector']['id'] = 'http_assert'
+        # A caller may retain a matching node for guidance without having
+        # the entire DSL array from which a positional pointer can be derived.
+        partial = render_workflow_preflight_text(report, local_nodes=[node])
+        self.assertIn('lowercase', partial)
+        self.assertNotIn('DSL /nodes/', partial)
+        for nodes in ((), [other], [node, node], [other, node], [node, other]):
+            text = render_workflow_preflight_text(report, local_nodes=nodes)
+            self.assertIn('Review the HTTP(S) URL', text)
+            self.assertNotIn('DSL /nodes/', text)
+            self.assertNotIn('lowercase', text)
+            self.assertNotIn('recorded Skill line', text)
+            self.assertNotIn('private-canary', text)
 
     def test_unusable_optional_source_metadata_does_not_hide_status_or_print_source_text(self):
         draft = _inferred_http_workflow()
@@ -484,6 +714,7 @@ class HttpRequestPreflightTests(TestCase):
                 self.assertIn('Configure an explicit HTTP request', stdout.getvalue())
                 self.assertIn('; http_request=missing_request', stdout.getvalue())
                 self.assertNotIn('recorded Skill line', stdout.getvalue())
+                self.assertNotIn('DSL /nodes/', stdout.getvalue())
                 self.assertEqual(runtime.control_plane.list_runs(), [])
                 self.assertEqual(runtime.control_plane.list_audit_events(), before)
             finally:

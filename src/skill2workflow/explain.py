@@ -13,7 +13,7 @@ from typing import Dict, List, Optional
 
 from ._http_target_review import review_http_target
 from ._operator_text import operator_text as _operator_text
-from ._skill_source import source_field_hint
+from ._skill_source import recorded_skill_line
 from .compiler import validate_workflow_structured
 from .retry_policy import effective_retry_policy
 
@@ -23,6 +23,10 @@ MAX_WORKFLOW_EXPLANATION_BYTES = 64 * 1024
 MAX_WORKFLOW_EXPLANATION_NODES = 1000
 MAX_WORKFLOW_EXPLANATION_EDGES = 2000
 MAX_WORKFLOW_EXPLANATION_INPUT_PROPERTIES = 128
+
+
+class ExplanationGraphLimitExceeded(ValueError):
+    """A valid graph is too large for the full-plan view."""
 
 
 def _validated_explanation_graph(workflow: Dict[str, object]) -> tuple[List[Dict[str, object]], List[Dict[str, object]]]:
@@ -36,12 +40,12 @@ def _validated_explanation_graph(workflow: Dict[str, object]) -> tuple[List[Dict
     raw_nodes = workflow.get("nodes", [])
     raw_edges = workflow.get("edges", [])
     if len(raw_nodes) > MAX_WORKFLOW_EXPLANATION_NODES:
-        raise ValueError(
+        raise ExplanationGraphLimitExceeded(
             "workflow explanation supports at most "
             f"{MAX_WORKFLOW_EXPLANATION_NODES} nodes"
         )
     if len(raw_edges) > MAX_WORKFLOW_EXPLANATION_EDGES:
-        raise ValueError(
+        raise ExplanationGraphLimitExceeded(
             "workflow explanation supports at most "
             f"{MAX_WORKFLOW_EXPLANATION_EDGES} edges"
         )
@@ -176,7 +180,8 @@ def render_workflow_explanation_text(explanation: Dict[str, object]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def render_workflow_execution_notes(workflow: Dict[str, object], *, include_plan: bool = True) -> str:
+def render_workflow_execution_notes(workflow: Dict[str, object], *, include_plan: bool = True,
+                                    fresh_step_annotations: Optional[Dict[int, bool]] = None) -> str:
     """Explain built-in dispatch semantics without changing the JSON contract."""
     if include_plan:
         explanation = build_workflow_explanation(workflow)
@@ -186,60 +191,27 @@ def render_workflow_execution_notes(workflow: Dict[str, object], *, include_plan
         nodes, _ = _validated_explanation_graph(workflow)
         lines = []
     lines.append('Execution notes (static; built-in runtime):')
+    if fresh_step_annotations is not None:
+        if fresh_step_annotations:
+            count = len(fresh_step_annotations)
+            lines.append(f'Skill source: {count} ordered step{"s" if count != 1 else ""}; '
+                         f'{sum(fresh_step_annotations.values())} explicitly annotated.')
+        else:
+            lines.append('No supported ordered steps were found. The generated review step only records progress. '
+                         'Add a numbered list under ## Checklist to describe the intended steps.')
     tool_calls = retrying_tool_calls = 0
     for index, node in enumerate(nodes):
-        node_type = node.get('type')
-        connector = node.get('connector')
-        if node_type == 'human_gate':
-            note = 'waits for an explicit approve/reject decision.'
-        elif node_type == 'tool_call':
-            connector_id = connector.get('id')
-            target_issue = review_http_target(connector.get('request'))[0] if connector_id in ('http', 'http_assert') else None
-            if target_issue == 'missing_request':
-                note = ('HTTP request is missing; built-in dispatch refuses it before credentials or network access. '
-                        'Configure an explicit HTTP action; it does not execute shell/code text.')
-            elif target_issue == 'missing_url':
-                note = 'HTTP URL is missing; built-in dispatch refuses it before credentials or network access. '
-                note += ('Set the assertion endpoint in the Skill or source DSL.' if connector_id == 'http_assert'
-                         else 'Configure an explicit HTTP action; it does not execute shell/code text.')
-            elif target_issue == 'invalid_url':
-                note = ('HTTP URL is invalid for this request. Review the HTTP(S) scheme, host, port and '
-                        'request target before running it.')
-            elif connector_id == 'http_assert':
-                note = 'attempts an HTTP request and checks the declared JSON assertions.'
-            elif connector_id == 'http':
-                note = 'attempts the declared HTTP request; it does not execute shell/code text.'
-            elif connector_id == 'manual':
-                note = 'manual connector requires a human_gate; tool-call dispatch refuses this binding.'
-            else:
-                note = ('requires an explicitly registered connector; its behavior depends on that implementation, '
-                        'not the instruction text.')
-            if target_issue:
-                fields = ('connector', 'request') if target_issue == 'missing_request' else ('connector', 'request', 'url')
-                note += ' ' + source_field_hint(node, index, *fields)
-            policy = effective_retry_policy(node.get('retry'), workflow.get('policies'))
-            retries = policy['max_attempts']
+        facts = node_execution_facts(node, index, workflow.get('policies'))
+        line = recorded_skill_line(node)
+        origin = ''
+        if fresh_step_annotations is not None and line in fresh_step_annotations:
+            kind = 'explicit annotation' if fresh_step_annotations[line] else 'inferred from text'
+            origin = f' [Skill line {line}; {kind}]'
+        if facts['retry'] is not None:
             tool_calls += 1
-            if retries:
-                retrying_tool_calls += 1
-                unit = 'retry' if retries == 1 else 'retries'
-                note += (f' Dispatch limit per visit: 1 initial attempt + up to {retries} {unit} '
-                         f'({policy["backoff_ms"]} ms before each retry).')
-            else:
-                note += ' Dispatch limit per visit: 1 attempt; no retries.'
-        elif node_type == 'end':
-            note = 'completes run tracking.'
-        elif node_type == 'failure':
-            note = 'marks the run failed.'
-        elif node_type == 'start':
-            note = 'advances control flow only.'
-        elif node_type == 'verification':
-            note = 'records progress only; does not verify business results.'
-        else:
-            note = 'records progress only; does not execute the instruction.'
-        if connector is not None and node_type != 'tool_call':
-            note += ' Connector metadata on this node type is not dispatched.'
-        lines.append('- {}: {}'.format(_operator_text(node.get('id', '')), note))
+            retrying_tool_calls += facts['retry']['max_attempts'] > 0
+        note = describe_node_execution(facts, recorded_line=None if origin else line)
+        lines.append('- {}{}: {}'.format(_operator_text(node.get('id', '')), origin, note))
     lines.append(f'Tool calls with retries enabled: {retrying_tool_calls} of {tool_calls}.'
                  if tool_calls else 'No tool calls; connector retries do not apply.')
     if retrying_tool_calls:
@@ -254,6 +226,70 @@ def render_workflow_execution_notes(workflow: Dict[str, object], *, include_plan
     if len(text.encode('utf-8')) > MAX_WORKFLOW_EXPLANATION_BYTES:
         raise ValueError(f'workflow execution notes exceed {MAX_WORKFLOW_EXPLANATION_BYTES} bytes')
     return text
+
+
+_BEHAVIOR_NOTES = {
+    'wait_for_approval': 'waits for an explicit approve/reject decision.',
+    'http_action': 'attempts the declared HTTP request; it does not execute shell/code text.',
+    'http_assertion': 'attempts an HTTP request and checks the declared JSON assertions.',
+    'manual_binding_refused': 'manual connector requires a human_gate; tool-call dispatch refuses this binding.',
+    'registered_connector': ('requires an explicitly registered connector; its behavior depends on that implementation, '
+                             'not the instruction text.'),
+    'complete': 'completes run tracking.',
+    'fail': 'marks the run failed.',
+    'advance': 'advances control flow only.',
+    'record_verification': 'records progress only; does not verify business results.',
+    'record_only': 'records progress only; does not execute the instruction.',
+}
+
+
+def node_execution_facts(node, index, policies):
+    """Classify a validated node without copying text, custom IDs or request values."""
+    node_type, connector = node['type'], node.get('connector')
+    issue = pointer = retry = None
+    if node_type == 'tool_call':
+        behavior = {'http': 'http_action', 'http_assert': 'http_assertion', 'manual': 'manual_binding_refused'
+                    }.get(connector['id'], 'registered_connector')
+        if behavior in ('http_action', 'http_assertion'):
+            issue, _ = review_http_target(connector.get('request'))
+            if issue:
+                pointer = f'/nodes/{index}/connector/request' + ('' if issue == 'missing_request' else '/url')
+        retry = effective_retry_policy(node.get('retry'), policies)
+    else:
+        behavior = {'start': 'advance', 'end': 'complete', 'failure': 'fail', 'human_gate': 'wait_for_approval',
+                    'verification': 'record_verification'}.get(node_type, 'record_only')
+    return {'behavior': behavior, 'http_target_issue': issue, 'repair_pointer': pointer, 'retry': retry,
+            'connector_metadata_only': connector is not None and node_type != 'tool_call'}
+
+
+def describe_node_execution(facts, *, recorded_line=None):
+    behavior, issue = facts['behavior'], facts['http_target_issue']
+    note = _BEHAVIOR_NOTES[behavior]
+    if issue == 'missing_request':
+        note = ('HTTP request is missing; built-in dispatch refuses it before credentials or network access. '
+                'Configure an explicit HTTP action; it does not execute shell/code text.')
+    elif issue == 'missing_url':
+        note = 'HTTP URL is missing; built-in dispatch refuses it before credentials or network access. '
+        note += ('Set the assertion endpoint in the Skill or source DSL.' if behavior == 'http_assertion'
+                 else 'Configure an explicit HTTP action; it does not execute shell/code text.')
+    elif issue == 'invalid_url':
+        note = ('HTTP URL is invalid for this request. Review the HTTP(S) scheme, host, port and '
+                'request target before running it.')
+    if issue:
+        location = f' (recorded Skill line {recorded_line})' if recorded_line is not None else ''
+        note += f' Source field: {facts["repair_pointer"]}{location}.'
+    policy = facts['retry']
+    if policy is not None:
+        retries = policy['max_attempts']
+        if retries:
+            unit = 'retry' if retries == 1 else 'retries'
+            note += (f' Dispatch limit per visit: 1 initial attempt + up to {retries} {unit} '
+                     f'({policy["backoff_ms"]} ms before each retry).')
+        else:
+            note += ' Dispatch limit per visit: 1 attempt; no retries.'
+    if facts['connector_metadata_only']:
+        note += ' Connector metadata on this node type is not dispatched.'
+    return note
 
 
 def _node_explanation(node: Dict[str, object], policies: Dict[str, object]) -> Dict[str, object]:

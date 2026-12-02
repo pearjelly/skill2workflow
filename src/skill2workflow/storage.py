@@ -18,6 +18,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from ._json_values import encode_finite_json, unique_json_object
 from ._sqlite_access import sqlite_connection
+from ._deadlines import DEADLINES
 from ._visit_limit import VISIT_LIMIT_CODE, recorded_visit_limit
 from .artifact_io import read_workflow_artifact
 from .state_layout import ensure_current_state_layout, validate_current_state_marker
@@ -644,11 +645,12 @@ class SqliteRunStore:
         """
         return self._run_detail_snapshot(run_id, max_events, waiting_workflow=False)
 
-    def get_approval_effects_projection(self, run_id: str, max_events: int) -> RunState:
-        """Include the waiting run's saved DSL in the same snapshot for local gate review only."""
-        return self._run_detail_snapshot(run_id, max_events, waiting_workflow=True)
+    def get_approval_effects_projection(self, run_id: str, max_events: int, *, include_input=False) -> RunState:
+        """Include saved DSL and, only for explicit local HTTP checks, its matching input."""
+        return self._run_detail_snapshot(run_id, max_events, waiting_workflow=True, include_input=include_input)
 
-    def _run_detail_snapshot(self, run_id: str, max_events: int, *, waiting_workflow: bool) -> RunState:
+    def _run_detail_snapshot(self, run_id: str, max_events: int, *, waiting_workflow: bool,
+                             include_input: bool = False) -> RunState:
         _validate_audit_event_limit(max_events)
         state_row = None
         with self._connection() as connection:
@@ -739,7 +741,7 @@ class SqliteRunStore:
             "updated_at": "",
         }
         if state_row is not None:
-            state = _decode_sqlite_run_state(state_row[0])
+            state = _decode_sqlite_run_state(state_row[0], reject_duplicates=include_input)
             history = state.get("events")
             if (any(state.get(key) != snapshot[key] for key in
                     ("run_id", "workflow_id", "workflow_version", "status", "current_node"))
@@ -747,6 +749,11 @@ class SqliteRunStore:
                     or history[total - len(events):] != events or not isinstance(state.get("workflow"), dict)):
                 raise ValueError("saved gate state is inconsistent")
             snapshot["workflow"] = state["workflow"]
+            if include_input:
+                context = state.get("context")
+                if not isinstance(context, dict):
+                    raise ValueError("saved gate input unavailable")
+                snapshot["saved_input"] = context.get("input", {})
         return snapshot
 
     def read_recorded_approval(self, run_id: str, waiting_sequence: int) -> Optional[bool]:
@@ -805,6 +812,61 @@ class SqliteRunStore:
         if not isinstance(approved, bool):
             raise ValueError(inconsistent)
         return approved
+
+    def read_event_window(self, run_id, *, limit, before_sequence, check_terminal_node=False):
+        """One indexed, read-only page. Never fetch raw run state, overlays or audit."""
+        from .run_event_page import EventCursorError, checked_options
+
+        checked_options(limit, before_sequence)
+        invalid = "run event page unavailable"
+        with _sqlite_connection(self.db_path, read_only=True) as db:
+            db.execute("begin")
+            row = db.execute("""
+                select s.event_count, case when s.status = r.status and length(r.status) <= 32 then r.status end,
+                       case when ? and s.current_node = r.current_node and length(cast(r.current_node as blob)) <= 65536
+                            then r.current_node end
+                from runs r left join run_summaries s on s.run_id = r.run_id where r.run_id = ?
+            """, (check_terminal_node, run_id)).fetchone()
+            if row is None:
+                raise FileNotFoundError("run not found")
+            total, status, current_node = row
+            if type(total) is not int or not 0 <= total <= 10**9 or not isinstance(status, str):
+                raise ValueError(invalid)
+            if before_sequence is not None and before_sequence > total + 1:
+                raise EventCursorError("event cursor outside current run; inspect the latest page")
+            upper = total if before_sequence is None else before_sequence - 1
+            # Keep both queries index seeks (no OFFSET or scan for matching types).
+            # Apply size guards in the select list, never skip a bad row in WHERE.
+            bound = "" if before_sequence is None else " and sequence < ?"
+            params = (run_id, limit) if before_sequence is None else (run_id, before_sequence, limit)
+            rows = db.execute("""
+                select sequence,
+                       case when length(cast(event_type as blob)) <= 65536 then event_type end,
+                       case when length(cast(node_id as blob)) <= 65536 then node_id end,
+                       case when length(cast(timestamp as blob)) <= 65536 then timestamp end,
+                       case when length(cast(payload_json as blob)) <= 65536 then payload_json end
+                from run_events where run_id = ?
+                """ + bound + " order by sequence desc limit ?", params).fetchall()
+        if len(rows) != min(upper, limit):
+            raise ValueError(invalid)
+        events = []
+        for index, (sequence, kind, node, stamp, payload) in enumerate(reversed(rows)):
+            if sequence != upper - len(rows) + index + 1 or not isinstance(payload, str):
+                raise ValueError(invalid)
+            try:
+                event = json.loads(payload, object_pairs_hook=unique_json_object)
+            except (ValueError, RecursionError):
+                raise ValueError(invalid) from None
+            if (not isinstance(event, dict) or not isinstance(kind, str) or not kind
+                    or not isinstance(node, str) or not isinstance(stamp, str)
+                    or (event.get("type"), event.get("node_id", ""), event.get("timestamp", "")) != (kind, node, stamp)):
+                raise ValueError(invalid)
+            events.append((sequence, event))
+        if (check_terminal_node and status == "failed" and events and events[-1][0] == total
+                and events[-1][1].get("type") == "run_failed"
+                and (not isinstance(current_node, str) or not current_node or events[-1][1].get("node_id") != current_node)):
+            raise ValueError(invalid)
+        return status, total, events
 
     def count(self) -> int:
         """Count persisted run rows without loading their state documents."""
@@ -2766,24 +2828,28 @@ def _audit_digest(sequence: int, previous_digest: str, payload: Dict[str, object
 
 
 def _cancel_proposed_checkpoint(connection, state: RunState) -> RunState:
-    # The last visit was committed separately. If cancellation won the writer
-    # lock before the limit marker, cancel that actual checkpoint, not the
-    # proposed failure. Never trim previously committed events.
-    if state.get("status") == "failed" and state.get("error_code") == VISIT_LIMIT_CODE:
-        events = state.get("events")
-        if isinstance(events, list) and events and recorded_visit_limit(events[-1]) is not None:
-            row = connection.execute(
-                """select state_json from runs where run_id=? and status='running' and current_node=?
-                   and typeof(state_json)='text' and length(cast(state_json as blob)) <= ?""",
-                (state["run_id"], state["current_node"], MAX_SQLITE_RUN_STATE_BYTES),
-            ).fetchone()
-            if row is None:
-                raise ExecutionFencedError("execution ownership was fenced")
-            checkpoint = _decode_sqlite_run_state(row[0])
-            if (checkpoint.get("run_id") != state["run_id"] or checkpoint.get("status") != "running"
-                    or checkpoint.get("current_node") != state["current_node"]):
-                raise ExecutionFencedError("execution ownership was fenced")
-            state = {**checkpoint, "execution": state["execution"]}  # retain the cleared clocks
+    # If cancellation won the writer lock before a runtime limit, cancel the
+    # actual checkpoint, not the proposed failure or its uncommitted node result.
+    code = state.get("error_code")
+    events = state.get("events")
+    marker = events[-1] if isinstance(events, list) and events else None
+    if (state.get("status") == "failed" and isinstance(marker, dict)
+            and marker.get("type") == "run_failed" and marker.get("node_id") == state.get("current_node")
+            and marker.get("error_code") == code
+            and ((code == VISIT_LIMIT_CODE and recorded_visit_limit(marker) is not None)
+                 or (code in DEADLINES and type(marker.get("timeout_ms")) is int))):
+        row = connection.execute(
+            """select state_json from runs where run_id=? and status='running' and current_node=?
+               and typeof(state_json)='text' and length(cast(state_json as blob)) <= ?""",
+            (state["run_id"], state["current_node"], MAX_SQLITE_RUN_STATE_BYTES),
+        ).fetchone()
+        if row is None:
+            raise ExecutionFencedError("execution ownership was fenced")
+        checkpoint = _decode_sqlite_run_state(row[0])
+        if (checkpoint.get("run_id") != state["run_id"] or checkpoint.get("status") != "running"
+                or checkpoint.get("current_node") != state["current_node"]):
+            raise ExecutionFencedError("execution ownership was fenced")
+        state = {**checkpoint, "execution": state["execution"]}  # retain the cleared clocks
     return _cancel_state(state)
 
 

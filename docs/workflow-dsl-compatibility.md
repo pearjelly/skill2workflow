@@ -1,5 +1,19 @@
 # Workflow DSL Compatibility
 
+Runtime deadlines keep their existing fields, units, priority and failure
+codes. A newly expired connector attempt and its terminal failure are saved
+together. Existing workflows need no edits; older partial timeout records
+are not rewritten or treated as provider receipts. See the
+[timeout boundary](runtime-policy.md#timeout-boundary).
+
+The optional [run event history](run-detail.md#read-earlier-run-events-from-the-service)
+uses existing numbered SQLite events without a migration. Ordinary run detail,
+Workflow DSL and decision semantics are unchanged. A newer client refuses
+ordinary detail from an older service instead of showing the wrong page.
+The optional `--explain-stop` profile uses a separate response version. It
+reads only existing event metadata; ordinary event pages and local trace JSON
+retain their original schemas. No upgrade of saved workflows or runs is needed.
+
 The executor's existing per-segment node-visit limit now saves a final
 `run_failed` event and fixed `execution_visit_limit` code at exhaustion.
 The limit, transitions, retry behavior, existing error text and DSL are
@@ -28,6 +42,16 @@ Quickstart text offers the opt-in inspection before the decision; its JSON
 command arrays and guarded decision arguments are unchanged. Older CLIs
 reject the new flag. No run, published workflow, or DSL migration is needed.
 See [local gate effects](quickstart.md#see-what-this-gate-can-release).
+
+Local `approval-review --http-request-checks` opts into a
+[0.3.0 report](../schemas/approval-review-0.3.0.schema.json) using the saved
+input. Previewing does not change the decision commands. To enforce a check,
+add `--require-ready-http-request` to the sequence-guarded SQLite
+`resume-published` command. The new flag applies only to the chosen
+continuation. Without it, decisions retain their original behavior. Neither
+flag changes the service API, stored DSL, events, or database format.
+Saved-declaration locations in local and Bundle gate checks are text diagnostics
+only; they do not add fields to existing JSON reports or require recompilation.
 
 An optional `retry` in an explicit Skill HTTP action or assertion now compiles
 to the existing DSL 0.1.0 `node.retry` object. Existing source compiles as
@@ -107,14 +131,20 @@ retains its non-concurrent local-evaluation boundary. See
 [human decisions](human-approval.md) and
 [interruption recovery](interrupted-recovery.md).
 
-**Upgrading a run already waiting at gate two:** an older writer used the
+**Upgrading a run already waiting at a later gate:** an older writer used the
 audit clock instead of the durable gate timestamp for the final `run_waiting`
 row. Resume now recognizes the previous decision's complete, ordered audit
 batch when only that UTC timestamp differs. It preserves the old rows and
 applies the new decision without appending another wait. If the batch is
 absent or ends at a matching prefix, an unguarded request repairs the missing
 suffix only; review the current gate before sending a new decision. The
-observed-gate guard retains its existing semantics.
+observed-gate guard retains its existing semantics. This comparison starts at
+the **latest decision**, including when an older writer visited the same node
+three or more times. A repeat during active execution now conflicts instead
+of appending a `run_running` audit row. A settled decision without a matching
+stop event and saved timestamps cannot repair its batch with the wall clock.
+No historical rows are changed, including any `run_running` rows an old
+service already wrote. Workflow DSL and storage formats are unchanged.
 
 If this recovery finds conflicting evidence while looking for a missing wait
 (for example, two old wait rows where one was expected), the service returns
@@ -243,10 +273,25 @@ HTTP requests without executing or changing them. Default explanation JSON and
 text, Workflow DSL and runtime behavior are unchanged; see
 [execution notes](workflow-explanation.md#explain-what-actually-runs).
 
+Local [node pages](workflow-explanation.md#review-a-workflow-too-large-for-the-canvas-or-a-full-plan)
+are a separate opt-in review format. Their indices and checksum describe
+one exact DSL document. The fields are never written back to the workflow,
+and no page limit applies to the executor.
+
 `explain --format text` now shows terminal control and direction-formatting
 characters in identifiers as visible escapes. Ordinary Unicode and plain-text
 formatting are preserved. This is presentation-only: JSON explanation reports,
 source DSL values, validation, execution and service contracts are unchanged.
+
+Local `preflight --skill` and `preflight --example` select a source, not a
+new report format. They compile in memory and use the same input checks,
+exit status and JSON profiles as checking the compiled DSL. The positional
+file remains a Workflow DSL; no source flags are sent to services.
+When no authored steps were selected, source preflight text labels the
+generated fallback. Opt-in `--require-ordered-steps` with either source
+flag refuses that case before any report or input read. It does not infer
+authorship from saved DSL, or change existing JSON reports or exit codes
+when the option is omitted.
 
 The draft, Bundle, and service preflight `--http-mapping-checks` options emit a separate 0.2.0
 readiness report with additional deterministic HTTP mapping checks. It does not
@@ -255,6 +300,9 @@ and basic editor checks still use that contract. Explicit detailed checks have
 a bounded mapping-work budget as described in [workflow preflight](workflow-preflight.md).
 The 0.2.0 report omits an undeclared input key from error paths; the default
 0.1.0 path remains unchanged for compatibility.
+Where the CLI has checked the draft itself, detailed text can identify the
+failed mapping's DSL field and recorded Skill line. JSON issue paths, report
+versions and mapping-work limits are unchanged.
 
 Local draft, verified Bundle, and authenticated service preflight can also opt into
 `--http-request-checks`. Its [0.3.0 report](workflow-preflight.md#http-request-check)
@@ -412,6 +460,12 @@ admission; omitted valid empty input retains legacy first-run context. The
 quickstart result schema, Workflow DSL, general executor and other direct-run
 semantics are unchanged. See [input-aware quickstart](quickstart.md#provide-business-input).
 
+Quickstart's optional [preview checksum](quickstart.md#initialize-only-the-first-run-you-reviewed)
+binds one reviewed initialization. Only `--dry-run --show-preview-checksum`
+opts into the new JSON envelope; ordinary dry runs and the result of a matching
+initialization retain their existing contracts. It is not a publication
+checksum, Bundle digest, runtime change or human approval.
+
 New Quickstart workspaces initialize an empty private scheduler database before
 publication, so the existing backup path can preserve their first waiting run
 without starting a service or approving it. No scheduler lease or dispatch is
@@ -560,6 +614,11 @@ Within the `0.1.x` release line:
   bundles do not change execution semantics or publication immutability.
   Local consumers can [require the reviewed archive SHA-256](workflow-bundles.md#hand-off-the-exact-archive-you-reviewed)
   without changing the archive, manifest, DSL, or unpinned command results.
+  [DSL export](workflow-bundles.md#open-a-received-bundle-in-the-editor)
+  copies the verified member byte for byte; it does not migrate the document.
+  [Bundle comparison](workflow-bundles.md#compare-the-exact-deliveries)
+  can pin either archive without changing its default report. The optional
+  archive-digest report changes neither DSL nor the structural change rules.
   The [remote bundle handoff](workflow-bundles.md#review-and-publish-a-bundle-to-a-service)
   verifies the archive on the client and uses the same DSL-only release endpoints.
   [Bundle explanation](workflow-bundles.md#understand-a-received-bundle-before-running-it)
@@ -702,6 +761,41 @@ Breaking changes require:
 
 ## Visual Write-Back
 
+`write-back ORIGINAL GRAPH --check-export SAVED_DSL` optionally checks an
+editor export pair. Only this read-only check requires an embedded DSL, a
+matching workflow header,
+matching visible connector configuration, action text and declared node
+timeouts, and consistent links at both ports
+with the same branch counts as the DSL. The editor checks port wiring and
+branch counts before DSL export; a recoverable disconnected-port draft can
+still be saved as Graph JSON. The optional **Reconnect missing ports** action
+only fills absent visual references to links confirmed by explicit source
+edges and transitions. It does not add link rows or modify DSL nodes or
+edges. Ordinary write-back, including
+inheritance for omitted legacy fields, and the Workflow DSL format are
+unchanged. See the [export check example](authoring.md#browser-graph-export).
+Add `--explain-mismatch` to the check for value-free locations and recovery
+guidance on stderr. Its verdict, exit status and successful output are the
+same as the plain check; the flag is not accepted for ordinary write-back.
+The editor can explicitly reconcile a matched visual connector with this
+same DSL write-back result. This changes only the graph draft, not the
+write-back allowlist, assertion behavior, credential handles used at runtime,
+or Workflow DSL schema.
+
+The export check also rejects a graph that shows a concrete retry count or
+backoff on a node whose DSL inherits its whole retry policy. Such legacy
+fields still have no effect on ordinary write-back or execution. The editor
+can download a separate graph copy without them, keeping layout, active
+overrides, sparse retry patches and explicit inheritance unchanged.
+
+For node timeouts, retry fields and changed HTTP request timeouts, ordinary
+write-back also accepts the editor's exact integer text (for example,
+`"1250e-1"` becomes `125`). The 256-character and safe-integer limits on
+this additional syntax do not restrict existing DSL integers or the CLI's
+previously accepted integer spellings. The optional export-pair check
+distinguishes a CLI-only node field such as `"1_0"` from a browser-editable
+value. An unchanged legacy HTTP timeout retains its original JSON type.
+
 Visual write-back is allowlisted. The editor may update:
 
 - Node title
@@ -712,6 +806,12 @@ Visual write-back is allowlisted. The editor may update:
 - Retry max attempts
 - Fixed connector retry backoff in the bounded `0..60000` millisecond range
 - Built-in HTTP connector request method, URL, exact-origin allowlist, headers, body, response retention mode, and timeout. Body/query input mappings are retained from the source DSL, not edited through graph write-back.
+
+The browser can add the first prompt to an existing `human_approval` action,
+or the first instruction to a `tool_call`, `verification` or `agent_instruction`
+action. These are existing CLI write-back fields, not new DSL requirements.
+An untouched missing field stays absent. An existing second text field stays
+independently editable; unknown action kinds gain no new fields.
 
 The editor must not change:
 
@@ -891,6 +991,10 @@ Browser graph exports explicitly include actual node titles even when LiteGraph
 would normally omit a registered default. Pending form edits synchronize before
 graph serialization. CLI write-back still requires non-empty titles and rejects
 changed identities/topology; no fallback or field-deletion protocol is added.
+When another field is edited, an unchanged title retains its original spacing,
+and the browser preserves literal line endings in node text rather than
+exporting the form's display normalization. New CLI title edits retain the
+existing whitespace trimming behavior.
 See [browser graph export](authoring.md#browser-graph-export).
 
 Browser graph imports reject prototype and runtime override fields at visual
@@ -917,6 +1021,9 @@ existing workflows and incomplete form edits. It checks for a missing or
 incomplete HTTP(S) URL; it does not validate a request or contact its endpoint.
 Returning to an initially empty URL still restores the warning when other
 invalid edits prevent that change from being applied to the graph.
+The URL field shows literal line breaks in imported addresses without changing
+their stored spelling. A new multiline URL edit is not a valid replacement;
+it must be corrected before export. Read-only assertion bindings stay read-only.
 The status does not change Workflow DSL, runtime behavior, publication, or
 the existing write-back allowlist.
 

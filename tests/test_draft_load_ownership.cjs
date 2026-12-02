@@ -29,6 +29,7 @@ function setup(fetcher=async()=>reply(draft('Example')),clock={setTimeout,clearT
   vm.runInContext(vendor,context);
   const windowListeners={};
   context.window={addEventListener(type,listener){(windowListeners[type] ||= []).push(listener);},requestAnimationFrame(){},confirm(){return true;}};
+  context.window.skill2workflowEditorHelper={post:(url,options)=>context.fetch(url,{...options,method:'POST'})};
   context.document={getElementById(id){if(!elements.has(id))elements.set(id,new Element());return elements.get(id);},
     createElement(tag){return tag==='a'?{click(){downloads.push({filename:this.download,document:JSON.parse(blob.parts.join(''))});}}:new Element();}};
   context.Blob=class {constructor(parts){this.parts=parts;}};
@@ -39,6 +40,7 @@ function setup(fetcher=async()=>reply(draft('Example')),clock={setTimeout,clearT
     baseline(){markGraphDraftReference(false);},
     load(value){graph=new LGraph();bindDraftGraphChanges();loadDocument(value,'Loaded test draft');},
     empty(){graph=new LGraph();bindDraftGraphChanges();currentWorkflowDsl=null;}};`;
+  require('./load_editor_json.js')(context);
   vm.runInContext(source.replace(/\}\)\(\);\s*$/,expose+'\n})();'),context);
   const api=context.window.ownershipTest;api.cacheElements();api.registerNodeTypes();api.load(draft('Original'));api.bindEvents();
   return {api,elements,context,windowListeners,downloads,snapshot:()=>JSON.stringify({workflow:api.source,graph:api.graph.serialize()}),
@@ -50,6 +52,211 @@ function setup(fetcher=async()=>reply(draft('Example')),clock={setTimeout,clearT
       const bytes=new TextEncoder().encode(text);await api.stageSelectedSkill({target:{value:'SKILL.md',files:[{size:bytes.length,arrayBuffer:async()=>bytes.buffer}]}});
     }};
 }
+
+function fallbackReply() {
+  const w=draft('Generated fallback');
+  w.nodes=[{id:'start',type:'start',on_success:'review'},{id:'review',type:'step',on_success:'end',on_failure:'failure'},
+    {id:'failure',type:'failure'},{id:'end',type:'end'}];
+  w.edges=[{id:'one',from:'start',to:'review'},{id:'two',from:'review',to:'end'},{id:'three',from:'review',to:'failure'}];
+  return {workflow:w,review:{schema_version:'skill2workflow-skill-compile-review-0.1.0',ordered_step_count:0,
+    executable_node_count:1,human_gate_count:0,verification_node_count:0,hard_gate_count:0,
+    notices:['checklist_not_found','human_gate_not_inferred','verification_not_inferred']}};
+}
+
+test('a fallback is a choice, not a replacement; accepting consumes the same compile result once', async()=>{
+  let calls=0; const ui=setup(async()=>{calls++;return reply(fallbackReply());});
+  await ui.stage('# private narrative'); const before=ui.snapshot();
+  await ui.api.compileStagedSkill();
+  assert.equal(ui.snapshot(),before);
+  const el=id=>ui.elements.get(id);
+  assert.equal(el('compile-fallback-choice').hidden,false);
+  assert.match(el('compile-fallback-message').textContent,/no authored steps.*draft.*unchanged/is);
+  assert.doesNotMatch(el('compile-fallback-message').textContent,/private/);
+  await ui.api.compileStagedSkill(); assert.equal(calls,1);
+  el('keep-compile-draft').emit('click'); assert.equal(ui.snapshot(),before);
+  assert.equal(el('compile-fallback-choice').hidden,true);
+  assert.equal(el('compile-skill').disabled,false);
+  el('use-compile-fallback').emit('click'); assert.equal(ui.snapshot(),before);
+  await ui.api.compileStagedSkill(); el('use-compile-fallback').emit('click'); el('use-compile-fallback').emit('click');
+  assert.equal(calls,2); assert.deepEqual(copy(ui.api.source),fallbackReply().workflow);
+  assert.equal(el('compile-fallback-choice').hidden,true);assert.equal(el('compile-skill').disabled,true);
+});
+
+test('fallback choice never supersedes a new Skill, import, input or silent layout edit',async()=>{
+  for(const change of ['skill','json','layout','input','clear','mappings']){
+    const ui=setup(async()=>reply(fallbackReply())); await ui.stage();await ui.api.compileStagedSkill();
+    if(change==='skill')await ui.stage('## Steps\n1. Prepare\n');
+    if(change==='json')await ui.json(JSON.stringify(draft('New import')));
+    if(change==='layout')ui.api.graph._nodes[0].pos[0]+=31;
+    if(change==='input')ui.elements.get('draft-input-json').value='{"edited":true}';
+    if(change==='clear')ui.elements.get('clear-draft-input').emit('click');
+    if(change==='mappings')ui.elements.get('check-http-mappings').checked=true;
+    const before=ui.snapshot();ui.elements.get('use-compile-fallback').emit('click');
+    assert.equal(ui.snapshot(),before,change);assert.equal(ui.elements.get('compile-fallback-choice').hidden,true,change);
+  }
+});
+
+test('contradictory zero-step review evidence cannot replace the current draft',async()=>{
+  for(const change of ['omitted','false-notice','tool']){
+    const result=fallbackReply();
+    if(change==='omitted')result.review.notices=[];
+    if(change==='false-notice')result.review.ordered_step_count=1;
+    if(change==='tool')Object.assign(result.workflow.nodes[1],{type:'tool_call',connector:{id:'http',kind:'http'}});
+    const ui=setup(async()=>reply(result));await ui.stage();const before=ui.snapshot();
+    await ui.api.compileStagedSkill(); assert.equal(ui.snapshot(),before);
+    assert.match(ui.feedback(),/invalid compiled draft/i);
+  }
+});
+
+test('keeping a fallback preserves unfinished HTTP text, including a silent edit after the choice appears', async () => {
+  const ui = setup(async () => reply(fallbackReply()));
+  const {body, url} = openHttpInspector(ui);
+  body.value = '{'; body.emit('input');
+  url.value = 'https://example.invalid/pending'; url.emit('input');
+  await ui.stage(); const before = ui.snapshot();
+  await ui.api.compileStagedSkill();
+  ui.elements.get('keep-compile-draft').emit('click');
+  assert.equal(ui.snapshot(), before); assert.equal(body.value, '{');
+  assert.equal(url.value, 'https://example.invalid/pending');
+  assert.throws(() => ui.api.workflowDslFromGraph(), /pending invalid input/i);
+  await ui.api.compileStagedSkill(); body.value = '{ ';
+  ui.elements.get('use-compile-fallback').emit('click');
+  assert.equal(ui.elements.get('compile-fallback-choice').hidden, true);
+  assert.equal(ui.snapshot(), before); assert.equal(body.value, '{ ');
+});
+
+test('typing test input during the compile, or an unreadable graph at accept time, preserves the draft', async () => {
+  const result = deferred(), ui = setup(() => result.promise);
+  await ui.stage(); const before = ui.snapshot();
+  const compiling = ui.api.compileStagedSkill();
+  ui.elements.get('draft-input-json').value = '{"new":1}';
+  result.resolve(reply(fallbackReply())); await compiling;
+  assert.equal(ui.elements.get('compile-fallback-choice').hidden, true); assert.equal(ui.snapshot(), before);
+  const next = setup(async () => reply(fallbackReply())); await next.stage(); await next.api.compileStagedSkill();
+  const graph = next.api.graph; graph.serialize = () => {throw new Error('cannot serialize');};
+  next.elements.get('use-compile-fallback').emit('click');
+  assert.equal(next.api.graph, graph); assert.equal(next.elements.get('compile-fallback-choice').hidden, true);
+});
+
+test('an authored step with the fallback title still loads normally', async () => {
+  const result = fallbackReply(); result.workflow.nodes[1].title = 'Review skill guidance';
+  result.review.ordered_step_count = 1; result.review.notices.shift();
+  const ui = setup(async () => reply(result)); await ui.stage(); await ui.api.compileStagedSkill();
+  assert.deepEqual(copy(ui.api.source), result.workflow);
+  assert.equal(ui.elements.get('compile-fallback-choice').hidden, true);
+});
+
+test('a sparse source-backed graph displays and re-exports the inherited approval and timeout',()=>{
+  const w=draft('Sparse approval'), gate=w.nodes.find(n=>n.type==='human_gate');
+  gate.timeout_ms=4200; gate.action.prompt='Review the posted amount\r\nbefore approval';
+  const first=setup(); first.api.loadDocument(w,'Original'); first.api.saveGraph();
+  const g=first.downloads[0].document, props=g.nodes.find(n=>n.properties.workflow_node_id===gate.id).properties;
+  delete props.action.prompt; delete props.timeout_ms;
+  const ui=setup(); ui.api.loadDocument(g,'Sparse');
+  const live=ui.api.graph._nodes.find(n=>n.properties.workflow_node_id===gate.id);
+  ui.api.renderInspector(live);
+  assert.equal(ui.elements.get('node-action').value,gate.action.prompt);
+  assert.equal(String(ui.elements.get('node-timeout').value),'4200');
+  assert.equal(ui.elements.get('node-action').disabled,false);
+  ui.api.saveGraph();
+  const saved=ui.downloads[0].document, savedNode=saved.nodes.find(n=>n.properties.workflow_node_id===gate.id);
+  assert.equal(savedNode.properties.action.prompt,gate.action.prompt);
+  assert.equal(savedNode.properties.timeout_ms,4200);
+  assert.deepEqual(saved.extra.source_workflow,w);
+  assert.equal(Object.hasOwn(props.action,'prompt'),false,'loading must not mutate the imported object');
+  ui.elements.get('node-action').value='Revised approval'; ui.elements.get('node-timeout').value='';
+  ui.api.saveGraph();
+  const updated=ui.downloads[1].document.extra.source_workflow.nodes.find(n=>n.id===gate.id);
+  assert.equal(updated.action.prompt,'Revised approval');
+  assert.equal(Object.hasOwn(updated,'timeout_ms'),false);
+});
+
+test('source-backed inspector inheritance preserves explicit clears and ignores ambiguous identities',()=>{
+  const w=draft('Approval'), gate=w.nodes.find(n=>n.type==='human_gate');
+  gate.timeout_ms=4200;
+  const first=setup(); first.api.loadDocument(w,'Original'); first.api.saveGraph();
+  for(const shape of ['missing action','null patch','empty overrides','explicit kind conflict',
+                       'duplicate visual id','duplicate source id','type mismatch','graph only']){
+    const g=copy(first.downloads[0].document), row=g.nodes.find(n=>n.properties.workflow_node_id===gate.id);
+    delete row.properties.action; delete row.properties.timeout_ms;
+    if(shape==='null patch')row.properties.action=null;
+    if(shape==='empty overrides'){row.properties.action={kind:'human_approval',prompt:''};row.properties.timeout_ms=null;}
+    if(shape==='explicit kind conflict')row.properties.action={kind:'tool_call'};
+    if(shape==='duplicate visual id')g.nodes.find(n=>n!==row).properties.workflow_node_id=gate.id;
+    if(shape==='duplicate source id')g.extra.source_workflow.nodes.find(n=>n.id!==gate.id).id=gate.id;
+    if(shape==='type mismatch')row.properties.node_type='step';
+    if(shape==='graph only')delete g.extra.source_workflow;
+    const ui=setup(); ui.api.loadDocument(g,'Imported'); const props=ui.api.graph.getNodeById(row.id).properties;
+    if(['missing action','null patch'].includes(shape)){
+      assert.deepEqual(copy(props.action),gate.action,shape);assert.equal(props.timeout_ms,4200,shape);
+    }else if(shape==='empty overrides'){
+      assert.equal(props.action.prompt,'');assert.equal(props.timeout_ms,null);
+    }else if(shape==='explicit kind conflict'){
+      assert.deepEqual(copy(props.action),{kind:'tool_call'});
+    }else{
+      assert.equal(props.action,undefined,shape);assert.equal(props.timeout_ms,undefined,shape);
+    }
+  }
+});
+
+test('conflicting graph headers refuse before replacing the live draft and do not echo values',()=>{
+  const first=setup();first.api.loadDocument(draft('Incoming'),'Source');first.api.saveGraph();
+  const view=first.downloads[0].document;
+  for(const field of ['id','name','version','status','description','entry','malformed']){
+    const wrong=copy(view);
+    if(field==='malformed')wrong.workflow=['private-header-canary'];
+    else wrong.workflow[field]='private-header-canary';
+    const ui=setup(), live=ui.api.graph, source=ui.api.source;
+    const selected=live._nodes.find(n=>n.properties.node_type==='human_gate');
+    ui.api.renderInspector(selected);
+    ui.elements.get('node-action').value='Keep this unsaved review';
+    ui.api.loadDocument(wrong,'Incoming');
+    assert.equal(ui.api.graph,live,field);assert.equal(ui.api.source,source,field);
+    assert.equal(ui.elements.get('node-action').value,'Keep this unsaved review',field);
+    const feedback=ui.elements.get('skill-compile-feedback').textContent;
+    assert.match(feedback,/header/i);assert.match(feedback,/draft was kept/i);
+    assert.doesNotMatch(feedback,/private-header-canary/);
+    if(field!=='malformed')assert.ok(feedback.includes(field),field);
+  }
+});
+
+test('missing header fields are restored from the embedded DSL without changing extensions or input',()=>{
+  const first=setup();first.api.loadDocument(draft('Canonical source'),'Source');first.api.saveGraph();
+  const full=first.downloads[0].document;
+  for(const shape of ['partial','absent','null']){
+    const incoming=copy(full);
+    if(shape==='partial')incoming.workflow={id:full.workflow.id,'x-view':{color:'blue'}};
+    if(shape==='absent')delete incoming.workflow;
+    if(shape==='null')incoming.workflow=null;
+    const before=JSON.stringify(incoming), ui=setup();
+    ui.api.loadDocument(incoming,'Opened');ui.api.saveGraph();
+    const result=ui.downloads[0];
+    assert.equal(result.filename,'Canonical source.litegraph.json');
+    assert.deepEqual(result.document.workflow,shape==='partial'?{...full.workflow,'x-view':{color:'blue'}}:full.workflow);
+    assert.deepEqual(result.document.extra.source_workflow,full.extra.source_workflow);
+    assert.equal(JSON.stringify(incoming),before);
+  }
+  const standalone=copy(full);delete standalone.extra.source_workflow;
+  standalone.workflow={name:'Visual notes','x-view':{color:'blue'}};
+  const graphOnly=setup();graphOnly.api.loadDocument(standalone,'Graph only');graphOnly.api.saveGraph();
+  assert.equal(graphOnly.api.source,null);
+  assert.deepEqual(graphOnly.downloads[0].document.workflow,standalone.workflow);
+  assert.equal(graphOnly.downloads[0].filename,'Visual notes.litegraph.json');
+});
+
+test('unsupported graph format is distinct from the workflow version and does not claim DSL extensions',()=>{
+  const ui=setup(), original=ui.api.graph;
+  ui.api.saveGraph();const view=ui.downloads[0].document;
+  for(const format of [undefined,view.workflow.version,'private-format-canary']){
+    const g=copy(view);if(format===undefined)delete g.version;else g.version=format;
+    ui.api.loadDocument(g,'Unsupported');assert.equal(ui.api.graph,original);
+    const message=ui.elements.get('skill-compile-feedback').textContent;
+    assert.match(message,/graph format version/i);assert.doesNotMatch(message,/private-format-canary/);
+  }
+  const dsl=draft('DSL carrying extension fields');
+  dsl.links=[];dsl.version='custom-extension';ui.api.loadDocument(dsl,'DSL');
+  assert.deepEqual(copy(ui.api.source),dsl);
+});
 
 const validDslReport = () => ({schema_version:'skill2workflow-local-workflow-validation-0.1.0',
   valid:true,error_count:0,errors:[],truncated:false});
@@ -153,14 +360,14 @@ test('HTTP status considers each pending node and preserves unchanged source URL
 });
 
 test('late DSL validation never marks or downloads a changed draft',async()=>{
-  for(const action of ['validate','save'])for(const result of ['valid','fallback','failure']){
+  for(const action of ['validate','save'])for(const result of ['valid',404,405,501,'failure']){
     const slow=deferred();let signal;const ui=setup(async(_url,options)=>{signal=options.signal;return slow.promise;});
     const pending=action==='validate'?ui.api.validateCurrentWorkflow():ui.api.saveWorkflow();
     const node=ui.api.graph._nodes.find(n=>n.properties.node_type==='step');ui.api.renderInspector(node);
     ui.elements.get('node-title').value='Edited';ui.elements.get('node-title').emit('input');ui.elements.get('node-form').emit('input');
     const before=ui.snapshot();
     if(result==='valid')slow.resolve(reply(validDslReport()));
-    else if(result==='fallback')slow.resolve({ok:false,status:404});
+    else if(typeof result==='number')slow.resolve({ok:false,status:result});
     else slow.reject(new Error('private-validation-canary'));
     await pending;assert.equal(ui.snapshot(),before,action+' '+result);assert.equal(ui.downloads.length,0,action+' '+result);
     assert.notEqual(ui.elements.get('status-pill').textContent,'Workflow valid');
@@ -280,6 +487,50 @@ test('DSL validation saves only the validated snapshot and retains static-host f
       assert.equal(ui.elements.get('status-pill').textContent,mode==='fallback'?'DSL saved (local checks)':'DSL saved');
     }
   }
+});
+
+test('static method refusals allow an explicitly local-only download, never compiler or HTTP readiness',async()=>{
+  for(const status of [404,405,501]){
+    let posts=0,cancelled=0;
+    const ui=setup(async(_url,options)=>{assert.equal(options.method,'POST');posts++;return {ok:false,status,
+      body:{cancel(){cancelled++;},getReader(){throw new Error('unexpected static HTML read');}}};});
+    const w=draft('Static'),node=w.nodes.find(n=>n.type==='step');
+    node.type='tool_call';node.connector={id:'http',kind:'http'};
+    ui.api.loadDocument(w,'Static');await ui.api.validateCurrentWorkflow();
+    assert.equal(ui.elements.get('status-pill').textContent,'Local checks only');assert.equal(ui.downloads.length,0);
+    await ui.api.saveWorkflow();assert.equal(posts,2);assert.equal(cancelled,2);
+    assert.equal(ui.elements.get('status-pill').textContent,'DSL saved (local checks)');
+    assert.deepEqual(ui.downloads.map(d=>d.document),[w]);
+    const note=ui.elements.get('http-validation-handoff');
+    assert.equal(note.hidden,false);assert.match(note.textContent,/preflight FILE --http-request-checks/);
+    assert.equal(ui.elements.get('open-http-checks').hidden,true);
+  }
+  for(const status of [400,401,403,413,429,500,502,503,504]){
+    const ui=setup(async()=>({ok:false,status}));await ui.api.saveWorkflow();
+    assert.equal(ui.downloads.length,0,String(status));assert.equal(ui.elements.get('status-pill').textContent,'DSL validation failed');
+  }
+});
+
+test('compiler-backed HTTP handoff separates DSL validity from request readiness without submitting input',async()=>{
+  const w=draft('Review'),node=w.nodes.find(n=>n.type==='step');
+  node.type='tool_call';node.connector={id:'http',kind:'http'};
+  let posts=0;const ui=setup(async(url)=>{assert.match(url,/workflow-validations$/);posts++;return reply(validDslReport());});
+  ui.api.loadDocument(w,'Original');await ui.api.validateCurrentWorkflow();
+  const note=ui.elements.get('http-validation-handoff'),open=ui.elements.get('open-http-checks'),
+    panel=ui.elements.get('workflow-input-panel'),requests=ui.elements.get('check-draft-requests');
+  assert.match(ui.elements.get('status-pill').textContent,/DSL valid.*review HTTP URL/i);
+  assert.match(note.textContent,/URL.*needs review/i);assert.equal(open.hidden,false);
+  let focused=false;requests.focus=()=>{focused=true;};
+  open.emit('click');assert.equal(panel.open,true);assert.equal(focused,true);assert.equal(posts,1);
+  assert.deepEqual(copy(ui.api.source),w);assert.equal(ui.downloads.length,0);
+  await ui.api.saveWorkflow();assert.match(ui.elements.get('status-pill').textContent,/DSL saved.*review HTTP URL/i);
+  assert.deepEqual(ui.downloads[0].document,w);
+  const n=ui.api.graph._nodes.find(n=>n.properties.workflow_node_id===node.id);
+  ui.api.renderInspector(n);const url=ui.elements.get('node-http-url');url.value='https://example.invalid/';url.emit('input');
+  assert.equal(note.hidden,true);assert.equal(open.hidden,true);
+  await ui.api.validateCurrentWorkflow();assert.doesNotMatch(note.textContent,/URL.*needs review/i);
+  assert.match(note.textContent,/does not check HTTP readiness/i);
+  ui.api.loadDocument(draft('Other'),'Replaced');assert.equal(note.hidden,true);assert.equal(open.hidden,true);
 });
 
 test('newer DSL validation owns the result and layout changes also fence pending saves',async()=>{
@@ -428,6 +679,104 @@ test('a local request restore invalidates old input checks and owns the draft ov
   assert.deepEqual(copy(ui.api.workflowDslFromGraph()),graph.extra.source_workflow);
 });
 
+test('graph-only HTTP mapping changes are recoverable without changing checked DSL or unrelated edits',()=>{
+  for (const kind of ['http','http_assert']) for (const original of ['declared','absent']) {
+    const workflow=draft('Mapping handoff'), node=workflow.nodes[1];
+    node.type='tool_call'; node.connector={id:kind,kind,request:{url:'https://example.invalid/source'}};
+    const request=node.connector.request, maps=[{from:'/input/source',to:'/query/item'}];
+    if(original==='declared') request.input_mapping=maps;
+    if(kind==='http_assert')node.connector.assertions=[{path:'/ok',equals:true}];
+    const first=setup();first.api.loadDocument(workflow,'Original');first.api.saveGraph();
+    const graph=first.downloads[0].document, props=g=>g.nodes.find(n=>n.properties.workflow_node_id===node.id).properties;
+    props(graph).connector.request.input_mapping=[{from:'/input/private-canary',to:'/query/other'}];
+    if(kind==='http')props(graph).connector.request.url='https://example.invalid/edited';
+    const ui=setup(); ui.api.loadDocument(graph,'Edited mapping');
+    const expected=copy(ui.api.workflowDslFromGraph());
+    ui.api.saveGraph(); const recovery=ui.downloads[0].document;
+    assert.match(ui.elements.get('status-pill').textContent,/graph saved.*mapping/i);
+    assert.deepEqual(recovery.extra.source_workflow,expected);
+    assert.deepEqual(props(recovery).connector.request,props(graph).connector.request);
+    const review=ui.elements.get('review-request-omissions'), restore=ui.elements.get('restore-request-fields');
+    assert.equal(review.hidden,false); assert.match(review.textContent,/mapping/i);
+    let invalidated=0;ui.api.inputReview={invalidate(){invalidated++;},reset(){}};
+    review.emit('click');assert.equal(invalidated,0);assert.equal(restore.hidden,false);
+    assert.match(restore.textContent,original==='declared'?/use DSL mappings/i:/remove graph-only mappings/i);
+    assert.doesNotMatch(ui.elements.get('request-omissions-hint').textContent,/private-canary|example\.invalid/);
+    restore.emit('click'); assert.equal(invalidated,1);
+    assert.equal(restore.hidden,true);assert.equal(review.hidden,true);ui.api.saveGraph();
+    const fixed=ui.downloads[1].document, target=expected.nodes.find(n=>n.id===node.id).connector;
+    assert.equal(ui.elements.get('status-pill').textContent,'Graph saved');assert.deepEqual(props(fixed).connector,target);
+    assert.deepEqual(fixed.extra.source_workflow,expected);assert.deepEqual(copy(ui.api.source),workflow);
+  }
+});
+
+test('saving also surfaces a live mapping difference that was not present on import',()=>{
+  const ui=setup(), graph=JSON.parse(fs.readFileSync(path.join(root,'examples/workflows/http-connector.litegraph.json'),'utf8'));
+  ui.api.loadDocument(graph,'Matching pair');
+  const review=ui.elements.get('review-request-omissions');
+  assert.equal(review.hidden,true);
+  const live=ui.api.graph._nodes.find(n=>n.properties.connector?.id==='http');
+  live.properties.connector.request.input_mapping[0].from='/input/changed-after-import';
+  ui.api.saveGraph(); assert.match(ui.elements.get('status-pill').textContent,/mapping difference/i);
+  assert.equal(review.hidden,false); review.emit('click');
+  assert.equal(ui.elements.get('restore-request-fields').textContent,'Use DSL mappings in graph');
+});
+
+test('reviewed graph connectors match actual exported DSL, not just matching mappings or the unedited source',()=>{
+  const source=JSON.parse(fs.readFileSync(path.join(root,'examples/workflows/http-action-flow.workflow.json'),'utf8'));
+  for (const kind of ['http_assert','http','custom']) {
+    const workflow=copy(source);
+    const target=workflow.nodes.find(n=>n.connector?.id===(kind==='http'?'http':'http_assert'));
+    if (kind==='custom') target.connector={id:'custom',kind:'external',settings:{approved:true}};
+    const first=setup();first.api.loadDocument(workflow,'Source');first.api.saveGraph();
+    const graph=first.downloads[0].document;
+    const find=g=>g.nodes.find(n=>n.properties.workflow_node_id===target.id);
+    const row=find(graph), binding=row.properties.connector;
+    row.title='Current graph title';row.pos=[137,395];
+    if(kind==='http_assert'){
+      binding.assertions[0].equals=false;binding.credentials[0].handle='private-handle';
+      binding.request.url='https://private.invalid/graph-only';
+    } else if(kind==='http'){
+      binding.request.url='https://example.invalid/edited';binding.request.body={edited:true};
+      binding.credentials[0].handle='private-handle';
+    } else binding.settings.approved=false;
+    binding['private-extension']='private-canary';
+    const ui=setup();ui.api.loadDocument(graph,'Conflict');
+    const expected=copy(ui.api.workflowDslFromGraph()), saved=expected.nodes.find(n=>n.id===target.id);
+    ui.api.saveGraph();
+    assert.match(ui.elements.get('status-pill').textContent,/graph saved.*connector difference/i);
+    const recovery=ui.downloads[0].document;
+    assert.deepEqual(find(recovery).properties.connector,binding);assert.deepEqual(recovery.extra.source_workflow,expected);
+    const review=ui.elements.get('review-request-omissions'), restore=ui.elements.get('restore-request-fields');
+    assert.match(review.textContent,/review connector difference/i);review.emit('click');
+    const hint=ui.elements.get('request-omissions-hint').textContent;
+    assert.match(hint,/other connector fields/i);assert.doesNotMatch(hint,/private-|private\.invalid/);
+    if(kind==='http_assert') assert.match(hint,/assertion criteria/);
+    if(kind!=='custom') assert.match(hint,/credential bindings/);
+    assert.equal(restore.textContent,'Match graph connector to DSL');restore.emit('click');
+    assert.equal(restore.hidden,true);ui.api.saveGraph();
+    const fixed=ui.downloads[1].document;
+    assert.equal(ui.elements.get('status-pill').textContent,'Graph saved');
+    assert.deepEqual(find(fixed).properties.connector,saved.connector);assert.deepEqual(fixed.extra.source_workflow,expected);
+    assert.deepEqual(find(fixed).pos,[137,395]);assert.equal(find(fixed).title,'Current graph title');
+    assert.deepEqual(copy(ui.api.source),workflow);
+    if(kind==='http'){assert.equal(saved.connector.request.url,binding.request.url);assert.deepEqual(saved.connector.request.body,{edited:true});}
+  }
+});
+
+test('a graph-only null HTTP request is recoverable, but is never replaced or reported as a matching connector',()=>{
+  const workflow=draft('Absent request'), target=workflow.nodes[1];target.type='tool_call';target.connector={id:'http',kind:'http'};
+  const first=setup();first.api.loadDocument(workflow,'Source');first.api.saveGraph();
+  const graph=first.downloads[0].document, find=g=>g.nodes.find(n=>n.properties.workflow_node_id===target.id);
+  find(graph).properties.connector.request=null;
+  const ui=setup();ui.api.loadDocument(graph,'Explicit non-object');ui.api.saveGraph();
+  assert.equal(ui.elements.get('status-pill').textContent,'Graph saved (connector difference)');
+  assert.match(ui.elements.get('validation-list').children.map(n=>n.textContent).join(' '),/no connector repair is available/i);
+  assert.equal(ui.elements.get('review-request-omissions').hidden,true);
+  assert.deepEqual(find(ui.downloads[0].document).properties.connector,{id:'http',kind:'http',request:null});
+  assert.deepEqual(ui.downloads[0].document.extra.source_workflow,workflow);
+});
+
 test('invalid imported HTTP policy stays recoverable without applying it to the embedded source',async()=>{
   for(const [field,value] of [['response_mode','private-canary'],['response_mode',null],
     ['allowed_origins','private-canary'],['allowed_origins',null]]){
@@ -498,12 +847,17 @@ test('reserved JavaScript object names remain valid workflow node identities',()
   }
 });
 
+function attachInputReview(ui, getWorkflow = ui.api.workflowFromEditor) {
+  vm.runInContext(fs.readFileSync(process.env.S2W_INPUT_REVIEW_MODULE || path.join(root,'web/input-review.js'),'utf8'),ui.context);
+  const elements=Object.fromEntries(['panel','summary','fields','schema','schemaDetails','input','check','httpChecks','requests','clear','status','issues'].map(key=>[key,new Element()]));
+  const review=ui.context.window.skill2workflowInputReview.create({elements,getWorkflow});
+  review.reset(ui.api.source);ui.api.inputReview=review;
+  return {elements,review};
+}
+
 test('input preflight refuses a graph node mismatch without sending a request',async()=>{
   let calls=0;const ui=setup(async()=>{calls++;throw new Error('unexpected');});
-  vm.runInContext(fs.readFileSync(process.env.S2W_INPUT_REVIEW_MODULE || path.join(root,'web/input-review.js'),'utf8'),ui.context);
-  const elements=Object.fromEntries(['panel','summary','fields','schema','schemaDetails','input','check','clear','status','issues'].map(key=>[key,new Element()]));
-  const review=ui.context.window.skill2workflowInputReview.create({elements,getWorkflow:()=>ui.api.workflowFromEditor()});
-  review.reset(ui.api.source);ui.api.inputReview=review;
+  const {elements,review}=attachInputReview(ui);
   const node=ui.context.LiteGraph.createNode('skill2workflow/step');node.properties.workflow_node_id='extra';ui.api.graph.add(node);
   await review.check();assert.equal(calls,0);assert.equal(elements.status.dataset.state,'error');
   assert.match(elements.status.textContent,/fix.*draft/i);assert.match(ui.elements.get('validation-list').children[0].textContent,/node set/i);
@@ -521,6 +875,173 @@ test('topology comparison distinguishes node identifiers containing edge separat
   ui.api.graph.removeLink(ui.api.graph.serialize().links[0][0]);await ui.api.saveWorkflow();
   assert.equal(ui.downloads.length,0);assert.equal(requests,0);
   assert.match(ui.elements.get('validation-list').children.map(n=>n.textContent).join(' '),/topology.*match/i);
+});
+
+test('a disconnected port blocks DSL and preflight immediately, preserves a recovery graph, and clears on reload', async()=>{
+  let requests=0; const ui=setup(async()=>{requests++;return {ok:false,status:404};});
+  ui.api.saveGraph(); const intact=ui.downloads.pop().document, damaged=copy(intact);
+  const [key, , , target, slot]=damaged.links[0];
+  damaged.nodes.find(n=>n.id===target).inputs[slot].link=null;
+  ui.api.loadDocument(damaged,'Loaded damaged graph');
+  const errors=()=>ui.elements.get('validation-list').children.map(n=>n.textContent).join(' ');
+  assert.match(errors(),/link.*ports.*reconnect/i);
+  const {review}=attachInputReview(ui);
+  await ui.api.validateCurrentWorkflow(); await review.check('requests'); await ui.api.saveWorkflow();
+  assert.equal(requests,0); assert.equal(ui.downloads.length,0);
+  ui.api.saveGraph();
+  assert.match(ui.elements.get('status-pill').textContent,/graph saved.*wiring/i);
+  const recovery=ui.downloads.pop().document;
+  assert.equal(recovery.nodes.find(n=>n.id===target).inputs[slot].link,null);
+  assert.deepEqual(recovery.extra.source_workflow,intact.extra.source_workflow);
+  recovery.nodes.find(n=>n.id===target).inputs[slot].link=key;
+  ui.api.loadDocument(recovery,'Loaded corrected graph');
+  assert.match(errors(),/structure is valid/i);
+  await ui.api.saveWorkflow(); assert.equal(requests,1);
+  assert.deepEqual(ui.downloads.pop().document,intact.extra.source_workflow);
+});
+
+test('validation does not silently accept a phantom output, doubled port reference or unknown branch name',()=>{
+  const ui=setup(); ui.api.saveGraph(); const base=ui.downloads.pop().document;
+  for (const kind of ['phantom','duplicate','unknown','malformed port']) {
+    const doc=copy(base), row=doc.links[0];
+    const out=doc.nodes.find(n=>n.id===row[1]).outputs[row[2]];
+    if (kind==='malformed port') doc.nodes[0].outputs.push('private-bad-port');
+    else if (kind==='unknown') out.name='private-branch-name';
+    else out.links.push(kind==='duplicate'?row[0]:'private-link-name');
+    ui.api.loadDocument(doc,'Loaded');
+    const issue=ui.elements.get('validation-list').children.map(n=>n.textContent).join(' ');
+    assert.match(issue,/link.*ports/i,kind); assert.doesNotMatch(issue,/private-/i);
+    assert.equal(ui.api.workflowFromEditor(),null);
+  }
+});
+
+test('an HTTP URL correction survives wiring recovery without clearing the unrelated port warning',()=>{
+  const ui=setup(), doc=draft('Unconfigured request'), action=doc.nodes.find(n=>n.type==='step');
+  action.type='tool_call'; action.connector={id:'http',kind:'http'};
+  ui.api.loadDocument(doc,'HTTP draft'); ui.api.saveGraph();
+  const broken=ui.downloads.pop().document, link=broken.links[0];
+  broken.nodes.find(n=>n.id===link[3]).inputs[link[4]].link=null;
+  ui.api.loadDocument(broken,'Repair'); ui.api.renderInspector(ui.api.graph._nodes.find(n=>n.properties.workflow_node_id===action.id));
+  const notice=ui.elements.get('http-draft-notice'), url=ui.elements.get('node-http-url');
+  assert.match(notice.textContent,/needs an HTTP\(S\) URL/i);
+  url.value='https://example.invalid/review'; url.emit('input');
+  assert.match(notice.textContent,/No missing HTTP request URL/);
+  assert.match(ui.elements.get('validation-list').children.map(n=>n.textContent).join(' '),/link.*ports/i);
+  ui.api.saveGraph(); const recovery=ui.downloads.pop().document;
+  assert.equal(recovery.nodes.find(n=>n.id===link[3]).inputs[link[4]].link,null);
+  const reconnect=ui.elements.get('reconnect-ports');
+  assert.equal(reconnect.hidden,false);
+  reconnect.emit('click'); assert.equal(reconnect.hidden,true);
+  assert.deepEqual(copy(ui.api.graph.serialize().links),broken.links);
+  assert.equal(ui.api.graph.getNodeById(link[3]).inputs[link[4]].link,link[0]);
+  const expected=copy(doc); expected.nodes.find(n=>n.id===action.id).connector.request={url:'https://example.invalid/review'};
+  assert.deepEqual(copy(ui.api.workflowFromEditor()),expected);
+});
+
+test('reconnect fills only missing references across parallel connections without changing order or pending inspector text',()=>{
+  assert.match(html,/<button[^>]+id="reconnect-ports"[^>]+type="button"[^>]+aria-describedby="validation-list"[^>]+hidden[^>]*>Reconnect missing ports</);
+  const ui=setup(), workflow=draft('Parallel repair');
+  const action=workflow.nodes.find(n=>n.type==='step');action.type='tool_call';action.connector={id:'http',kind:'http'};
+  workflow.edges.push({...workflow.edges[0],id:'second-edge'});
+  ui.api.loadDocument(workflow,'Source');ui.api.saveGraph();const doc=ui.downloads.pop().document;
+  const a=doc.links[0],b=doc.links.at(-1),src=doc.nodes.find(n=>n.id===a[1]),dst=doc.nodes.find(n=>n.id===a[3]);
+  src.outputs[a[2]].links=[b[0]]; dst.inputs[a[4]].link=null; dst.inputs[b[4]].link=null;
+  src.pos=[333,444]; ui.api.loadDocument(doc,'Repair');const button=ui.elements.get('reconnect-ports');
+  assert.equal(button.hidden,false);const node=ui.api.graph._nodes.find(n=>n.properties.workflow_node_id===action.id);
+  ui.api.renderInspector(node);
+  const body=ui.elements.get('node-http-body');body.value='{';body.emit('input');
+  let focused=false;ui.elements.get('validation-list').focus=()=>{focused=true;};
+  button.emit('click');assert.equal(focused,true);assert.equal(button.hidden,true);assert.equal(body.value,'{');
+  const repaired=ui.api.graph.serialize();
+  assert.deepEqual(copy(repaired.links),doc.links);assert.deepEqual(copy(ui.api.source),workflow);
+  assert.deepEqual(copy(ui.api.graph.getNodeById(src.id).outputs[a[2]].links),[b[0],a[0]]);
+  assert.deepEqual(Array.from(ui.api.graph.getNodeById(src.id).pos),[333,444]);
+  assert.equal(ui.api.graph.getNodeById(dst.id).inputs[a[4]].link,a[0]);
+  assert.equal(ui.api.graph.getNodeById(dst.id).inputs[b[4]].link,b[0]);
+  assert.equal(ui.api.workflowFromEditor(),null);assert.equal(ui.downloads.length,0);
+});
+
+test('reconnect refuses conflicts, missing source evidence, and a stale offer without partially mutating the graph',()=>{
+  const ui=setup();ui.api.saveGraph();const base=ui.downloads.pop().document;
+  for (const kind of ['phantom ref','branch mismatch','transition mismatch','missing port','non-flow port','shared input','no source','stale']) {
+    const doc=copy(base), [a,b]=doc.links;
+    const src=doc.nodes.find(n=>n.id===a[1]), dst=doc.nodes.find(n=>n.id===a[3]);
+    dst.inputs[a[4]].link=null;
+    if(kind==='phantom ref') src.outputs[a[2]].links.push('not-a-wire');
+    if(kind==='branch mismatch') doc.extra.source_workflow.edges.push({...doc.extra.source_workflow.edges[0],id:'extra'});
+    if(kind==='transition mismatch') doc.extra.source_workflow.nodes.find(n=>n.id===src.properties.workflow_node_id).on_success='another-node';
+    if(kind==='missing port') b[4]=999;
+    if(kind==='non-flow port') dst.inputs[a[4]].type='number';
+    if(kind==='shared input') {b[3]=a[3];b[4]=a[4];}
+    if(kind==='no source') delete doc.extra.source_workflow;
+    ui.api.loadDocument(doc,'Conflict'); const button=ui.elements.get('reconnect-ports');
+    assert.equal(button.hidden,kind!=='stale',kind);
+    if(kind==='stale') ui.api.graph.getNodeById(src.id).outputs[a[2]].links.push('new-conflict');
+    const before=ui.snapshot();button.emit('click');assert.equal(ui.snapshot(),before,kind);
+    assert.equal(button.hidden,true,kind);
+  }
+  assert.equal(ui.downloads.length,0);
+});
+
+test('reconnecting marks the graph unsaved and retires an in-flight example without requesting a workflow check',async()=>{
+  const slow=deferred();let requests=0;
+  const ui=setup(()=>{requests++;return slow.promise;});ui.api.saveGraph();const doc=ui.downloads.pop().document;
+  const row=doc.links[0];doc.nodes.find(n=>n.id===row[3]).inputs[row[4]].link=null;
+  ui.api.loadDocument(doc,'Repair');
+  const loading=ui.api.loadSample();
+  ui.elements.get('reconnect-ports').emit('click');const repaired=ui.snapshot();
+  slow.resolve(reply(draft('Late example')));await loading;
+  assert.equal(ui.snapshot(),repaired);assert.equal(requests,1);assert.equal(ui.downloads.length,0);
+  let prompted=false;ui.context.window.confirm=()=>{prompted=true;return false;};
+  await ui.api.loadSample();assert.equal(prompted,true);assert.equal(requests,1);
+});
+
+test('every shipped LiteGraph export yields unchanged DSL before and after reconnecting its missing port references',()=>{
+  const dir=path.join(root,'examples/workflows'), ui=setup();
+  const names=fs.readdirSync(dir).filter(n=>n.endsWith('.workflow.json'));
+  assert.ok(names.length);
+  for (const name of names) {
+    const graph=name.replace(/\.workflow\.json$/,'.litegraph.json');
+    const visual=JSON.parse(fs.readFileSync(path.join(dir,graph),'utf8'));
+    const expected=JSON.parse(fs.readFileSync(path.join(dir,name),'utf8'));
+    ui.api.loadDocument(visual,name);assert.deepEqual(copy(ui.api.workflowFromEditor()),expected,name);
+    const reconnect=ui.elements.get('reconnect-ports');assert.equal(reconnect.hidden,true,name);
+    for (const node of visual.nodes) {
+      for (const port of node.inputs || []) port.link=null;
+      for (const port of node.outputs || []) port.links=[];
+    }
+    ui.api.loadDocument(visual,name);assert.equal(reconnect.hidden,false,name);
+    reconnect.emit('click');assert.equal(reconnect.hidden,true,name);
+    assert.deepEqual(copy(ui.api.graph.serialize().links),visual.links,name);
+    assert.deepEqual(copy(ui.api.workflowFromEditor()),expected,name);
+  }
+});
+
+test('graph validation compares branch multiplicity while accepting declared parallel edges',async()=>{
+  let requests=0; const ui=setup(async()=>{requests++;return {ok:false,status:404};});
+  const workflow=draft('Parallel edges');
+  workflow.edges.push({...workflow.edges[0],id:'second-edge'});
+  ui.api.loadDocument(workflow,'Parallel');
+  await ui.api.saveWorkflow(); assert.equal(requests,1); assert.deepEqual(ui.downloads.pop().document,workflow);
+  ui.api.saveGraph(); const missing=ui.downloads.pop().document, row=missing.links.pop();
+  const output=missing.nodes.find(n=>n.id===row[1]).outputs[row[2]];
+  output.links=output.links.filter(id=>id!==row[0]); missing.nodes.find(n=>n.id===row[3]).inputs[row[4]].link=null;
+  ui.api.loadDocument(missing,'Missing parallel edge');
+  assert.match(ui.elements.get('validation-list').children.map(n=>n.textContent).join(' '),/topology.*match/i);
+  await ui.api.saveWorkflow(); assert.equal(requests,1); assert.equal(ui.downloads.length,0);
+  ui.api.saveGraph(); assert.match(ui.elements.get('status-pill').textContent,/graph saved.*topology mismatch/i);
+});
+
+test('loading a graph schedules no connection checks for the detached candidate; live callbacks share one frame',()=>{
+  const ui=setup(), frames=[];
+  ui.context.window.requestAnimationFrame=fn=>{frames.push(fn);};
+  const old=ui.api.graph;
+  ui.api.loadDocument(draft('Replacement'),'Loaded');
+  const node=ui.api.graph._nodes[0];
+  assert.equal(frames.length,0);
+  old._nodes[0].onConnectionsChange(); assert.equal(frames.length,0);
+  node.onConnectionsChange(); node.onConnectionsChange(); assert.equal(frames.length,1);
+  frames.shift()(); node.onConnectionsChange(); assert.equal(frames.length,1);
 });
 
 test('fallback topology can be validated and saved, but a removed fallback cannot be silently ignored',async()=>{
@@ -654,11 +1175,7 @@ test('isolated node changes clear real input-review results and fence late respo
     }else{
       node=ui.context.LiteGraph.createNode('skill2workflow/step');node.properties.workflow_node_id='isolated';
     }
-    const inputReviewModule=process.env.S2W_INPUT_REVIEW_MODULE || path.join(root,'web/input-review.js');
-    vm.runInContext(fs.readFileSync(inputReviewModule,'utf8'),ui.context);
-    const elements=Object.fromEntries(['panel','summary','fields','schema','schemaDetails','input','check','clear','status','issues'].map(key=>[key,new Element()]));
-    const review=ui.context.window.skill2workflowInputReview.create({elements,getWorkflow:()=>ui.api.workflowDslFromGraph()});
-    review.reset(ui.api.source);ui.api.inputReview=review;
+    const {elements,review}=attachInputReview(ui,ui.api.workflowDslFromGraph);
     await review.check();assert.equal(elements.status.dataset.state,'ready',action);
     let pending;
     if(phase==='inflight'){
@@ -679,7 +1196,7 @@ test('timeout and retry backoff edits independently survive selecting another no
     assert.ok(node);const original=copy(ui.api.source);ui.api.renderInspector(node);
     ui.elements.get(field).value=String(value);ui.elements.get(field).emit('input');
     ui.api.renderInspector(null);ui.api.renderInspector(node);
-    assert.equal(ui.elements.get(field).value,value);
+    assert.equal(ui.elements.get(field).value,String(value));
     const exported=copy(ui.api.workflowDslFromGraph());
     const expected=copy(original).nodes.find(n=>n.id===node.properties.workflow_node_id);
     if(field==='node-timeout') expected.timeout_ms=value;else expected.retry.backoff_ms=value;
@@ -820,6 +1337,52 @@ test('a pending invalid connector edit cannot partially declare the first retry'
   assert.deepEqual(copy(node.properties),before);assert.throws(()=>ui.api.workflowDslFromGraph());
   body.value='{}';body.emit('input');
   assert.deepEqual(copy(ui.api.workflowDslFromGraph()).nodes.find(n=>n.id===item.id).retry,{max_attempts:1});
+});
+
+test('retry preview changes on input, hides pending values, and does not carry a limit to another node',()=>{
+  const w=draft('Retry preview'),item=w.nodes.find(n=>n.type==='step');
+  item.type='tool_call';delete item.retry;
+  item.connector={id:'http',kind:'http',request:{url:'https://example.invalid/'}};
+  w.policies.default_retry={max_attempts:2,backoff_ms:125};
+  const ui=setup();ui.api.loadDocument(w,'Original');
+  const node=ui.api.graph._nodes.find(n=>n.properties.workflow_node_id===item.id);
+  ui.api.renderInspector(node);
+  const note=ui.elements.get('retry-preview'),count=ui.elements.get('node-retry-max');
+  const edit=(field,text)=>{field.value=text;field.emit('input');};
+  edit(count,'0');assert.match(note.textContent,/no retries \(node override\)/i);assert.match(note.textContent,/unused/);
+  edit(count,'');assert.match(note.textContent,/up to 2 retries \(workflow default\)/);
+  const delay=ui.elements.get('node-retry-backoff');edit(delay,'5e1');
+  assert.match(note.textContent,/50 ms \(node override\)/);
+  const body=ui.elements.get('node-http-body');edit(body,'{');edit(count,'4');
+  assert.match(note.textContent,/unfinished edits/i);assert.doesNotMatch(note.textContent,/per visit/);
+  ui.api.renderInspector(ui.api.graph._nodes.find(n=>n!==node));assert.equal(note.hidden,true);
+  ui.api.renderInspector(node);assert.match(note.textContent,/unfinished edits/i);
+  edit(body,'{}');assert.match(note.textContent,/up to 4 retries \(node override\)/);
+  assert.deepEqual(copy(ui.api.workflowDslFromGraph()).nodes.find(n=>n.id===item.id).retry,{max_attempts:4,backoff_ms:50});
+  assert.deepEqual(ui.api.source.nodes.find(n=>n.id===item.id).retry,undefined);
+});
+
+test('export keeps legacy unused retry values for recovery and offers a separate scoped copy',()=>{
+  const w=draft('Retry review'), tool=w.nodes.find(n=>n.type==='step'), gate=w.nodes.find(n=>n.type==='human_gate');
+  tool.type='tool_call'; tool.connector={id:'http',kind:'http',request:{url:'https://example.invalid/'}};
+  delete tool.retry;gate.retry=null;w.policies.default_retry={max_attempts:2,backoff_ms:125};
+  const ui=setup();ui.api.loadDocument(w,'Original');
+  const live=id=>ui.api.graph._nodes.find(n=>n.properties.workflow_node_id===id);
+  live(tool.id).properties.retry={max_attempts:0,backoff_ms:null,'x-view':{keep:true}};
+  live(gate.id).properties.retry={backoff_ms:125};live(gate.id).properties.declare_retry=true;
+  ui.api.saveGraph();
+  assert.equal(ui.elements.get('status-pill').textContent,'Graph saved (unused retry fields)');
+  const recovery=ui.downloads[0],button=ui.elements.get('download-retry-copy');
+  assert.equal(button.hidden,false);assert.deepEqual(recovery.document.extra.source_workflow,w);
+  button.emit('click');const cleaned=ui.downloads[1];
+  assert.notEqual(cleaned.filename,recovery.filename);
+  const expected=copy(recovery.document),props=id=>expected.nodes.find(n=>n.properties.workflow_node_id===id).properties;
+  delete props(tool.id).retry.max_attempts;delete props(gate.id).retry.backoff_ms;
+  assert.deepEqual(cleaned.document,expected);
+  assert.equal(live(tool.id).properties.retry.max_attempts,0);
+  ui.api.loadDocument(cleaned.document,'Copy');ui.api.saveGraph();
+  assert.equal(ui.elements.get('status-pill').textContent,'Graph saved');
+  assert.equal(button.hidden,true);button.emit('click');assert.equal(ui.downloads.length,3);
 });
 
 test('a visual first-retry declaration requires a tool call and a literal boolean',()=>{
@@ -1086,6 +1649,139 @@ function leavingWouldWarn(ui){
   for(const listener of ui.windowListeners.beforeunload||[])listener(event);
   return prevented;
 }
+
+function openHttpInspector(ui) {
+  const doc = draft('Keep my HTTP draft'), action = doc.nodes.find(n => n.type === 'step');
+  action.type = 'tool_call'; action.connector = {id:'http',kind:'http',request:{url:'https://example.invalid/original'}};
+  ui.api.loadDocument(doc, 'Loaded');
+  const node = ui.api.graph._nodes.find(n => n.properties.workflow_node_id === action.id);
+  ui.api.renderInspector(node);
+  return {node, url:ui.elements.get('node-http-url'), body:ui.elements.get('node-http-body')};
+}
+
+test('all input checks use the visible repaired HTTP form on the first click, just like DSL export', async () => {
+  for (const mode of ['basic','mapping','requests']) {
+    const ui = setup(), {node,url,body} = openHttpInspector(ui);
+    const {elements,review} = attachInputReview(ui);
+    const sent = [];
+    ui.context.fetch = async (route, options) => {
+      const {workflow,input,report_version:version} = JSON.parse(options.body);
+      sent.push({route,workflow,input,version});
+      const result = {schema_version:'skill2workflow-workflow-preflight-' + (version || '0.1.0'),
+        ready:true, workflow:workflow.workflow, input:{status:'valid',error_code:null,error_path:null},
+        summary:{node_count:workflow.nodes.length,connector_node_count:2,side_effecting_node_count:1,mapping_count:0,
+          blocked_node_count:0,issue_count:0},nodes:workflow.nodes.map(n => ({id:n.id})),issues:[],
+        safety:{side_effect_free:true,connector_calls:false,credentials_resolved:false,raw_values_included:false}};
+      if (version === '0.3.0') result.http_requests = [{node_id:node.properties.workflow_node_id,status:'configured'}];
+      return reply(result);
+    };
+    elements.httpChecks.checked = mode === 'mapping';
+    elements.input.value = '{"id":"tab-only"}';
+    body.value = '{'; body.emit('input');
+    url.value = 'https://example.invalid/corrected'; url.emit('input');
+    await review.check(mode);
+    assert.equal(elements.status.dataset.state,'error'); assert.equal(sent.length,0);
+    body.value = '{"checked":true}'; // Autofill changes the DOM before its input event.
+    await review.check(mode);
+    assert.equal(elements.status.dataset.state,'ready',mode);
+    assert.equal(elements.check.disabled,false); assert.equal(elements.requests.disabled,false);
+    assert.equal(sent.length,1); assert.equal(sent[0].route,'/api/v1/draft-input-preflights');
+    assert.equal(sent[0].version,{basic:undefined,mapping:'0.2.0',requests:'0.3.0'}[mode]);
+    assert.deepEqual(sent[0].input,{id:'tab-only'});
+    assert.deepEqual(sent[0].workflow,copy(ui.api.workflowDslFromGraph()));
+    assert.deepEqual(copy(node.properties.connector.request),{url:url.value,body:{checked:true}});
+    assert.doesNotMatch(JSON.stringify(sent[0].workflow),/tab-only/);
+  }
+});
+
+test('replacement asks about the visible HTTP form before reading, fetching or compiling', async () => {
+  for (const kind of ['example','json','compile']) for (const invalid of [false,true]) {
+    let requests = 0, reads = 0;
+    const ui = setup(async () => { requests++; return reply(kind === 'compile' ? compiled('Other') : draft('Other')); });
+    const {node,url,body} = openHttpInspector(ui);
+    if (kind === 'compile') await ui.stage();
+    url.value = 'https://example.invalid/form-only';
+    if (invalid) body.value = '{private-text';
+    const prompts = [];
+    ui.context.window.confirm = msg => { prompts.push(msg); return false; };
+    if (kind === 'example') await ui.api.loadSample();
+    else if (kind === 'compile') await ui.api.compileStagedSkill();
+    else await ui.api.loadSelectedFile({target:{files:[{name:'other.json',async arrayBuffer(){
+      reads++; return new TextEncoder().encode(JSON.stringify(draft('Other'))).buffer;
+    }}]}});
+    assert.equal(prompts.length,1,kind);
+    assert.match(prompts[0],invalid ? /unfinished invalid/ : /graph draft has changed/i);
+    assert.doesNotMatch(prompts[0],/private-text|form-only/);
+    assert.equal(requests,0); assert.equal(reads,0);
+    assert.equal(ui.api.source.workflow.name,'Keep my HTTP draft');
+    assert.equal(node.properties.connector.request.url, invalid ? 'https://example.invalid/original' : url.value);
+    assert.equal(body.value, invalid ? '{private-text' : '');
+  }
+});
+
+test('closing the page recognizes a late edit and its undo against the saved graph', () => {
+  const ui = setup(), {url,body} = openHttpInspector(ui);
+  assert.equal(leavingWouldWarn(ui),false);
+  body.value = '{'; assert.equal(leavingWouldWarn(ui),true);
+  body.value = ''; assert.equal(leavingWouldWarn(ui),false);
+  url.value = 'https://example.invalid/kept'; assert.equal(leavingWouldWarn(ui),true);
+  ui.api.saveGraph(); assert.equal(leavingWouldWarn(ui),false);
+  assert.equal(ui.downloads.length,1);
+});
+
+test('a late HTTP edit after confirmation supersedes pending example, file and compile results', async () => {
+  for (const kind of ['example','json','compile']) for (const failed of [false,true]) {
+    const slow = deferred(), ui = setup(() => slow.promise);
+    const {node,url,body} = openHttpInspector(ui);
+    if (kind === 'compile') await ui.stage();
+    body.value = '{first'; body.emit('input');
+    let asked = 0; ui.context.window.confirm = () => { asked++; return true; };
+    const pending = kind === 'example' ? ui.api.loadSample() : kind === 'compile' ? ui.api.compileStagedSkill() : ui.json(slow.promise);
+    // A confirmation covered the old pending input, not this new edit.
+    url.value = 'https://example.invalid/newer';
+    body.value = failed ? '{newer' : '';
+    if (failed) slow.reject(new Error('private-old-failure'));
+    else slow.resolve(kind === 'json' ? JSON.stringify(draft('Stale')) : reply(kind === 'compile' ? compiled('Stale') : draft('Stale')));
+    await pending;
+    assert.equal(asked,1); assert.equal(ui.api.source.workflow.name,'Keep my HTTP draft',kind);
+    assert.equal(node.properties.connector.request.url,failed ? 'https://example.invalid/original' : url.value);
+    assert.equal(body.value,failed ? '{newer' : '');
+    assert.doesNotMatch(ui.feedback(),/private-old-failure|could not|unavailable|compile failed/i);
+    assert.equal(leavingWouldWarn(ui),true);
+  }
+});
+
+test('staging a Skill after a form-only change does not discard the draft or cancel the new selection', async () => {
+  const ui = setup(), {url,node} = openHttpInspector(ui);
+  ui.context.window.confirm = () => { throw new Error('Staging does not replace the draft'); };
+  url.value = 'https://example.invalid/before-staging'; await ui.stage();
+  assert.equal(ui.elements.get('status-pill').textContent,'SKILL staged');
+  assert.equal(ui.elements.get('compile-skill').disabled,false);
+  assert.equal(node.properties.connector.request.url,url.value);
+});
+
+test('a late form change during DSL validation never downloads the previously checked destination', async () => {
+  for (const response of ['valid','static','failed']) for (const invalid of [false,true]) {
+    const slow = deferred();
+    let calls = 0;
+    const ui = setup(() => ++calls === 1 ? slow.promise : Promise.resolve(reply(validDslReport())));
+    const {url,body,node} = openHttpInspector(ui);
+    const saving = ui.api.saveWorkflow();
+    url.value = 'https://example.invalid/corrected';
+    if (invalid) body.value = '{unfinished';
+    if (response === 'failed') slow.reject(new Error('obsolete failure'));
+    else slow.resolve(response === 'static' ? {ok:false,status:404} : reply(validDslReport()));
+    await saving;
+    assert.equal(ui.downloads.length,0,response);
+    assert.equal(node.properties.connector.request.url,invalid ? 'https://example.invalid/original' : url.value);
+    assert.doesNotMatch(ui.feedback(),/obsolete failure/);
+    if (invalid) body.value = '';
+    await ui.api.saveWorkflow();
+    assert.equal(ui.downloads.length,1);
+    const saved = ui.downloads[0].document.nodes.find(n => n.id === node.properties.workflow_node_id);
+    assert.deepEqual(saved.connector.request,{url:url.value});
+  }
+});
 
 test('valid inspector and visual layout edits warn until a graph download is initiated',async()=>{
   const ui=setup(async()=>reply(validDslReport()));const node=ui.api.graph._nodes.find(n=>n.properties.node_type==='step');
@@ -1879,6 +2575,22 @@ test('a failed example replacement preserves confirmed unfinished edits until co
   const before=ui.snapshot();await ui.api.loadSample();assert.equal(ui.snapshot(),before);
   ui.api.renderInspector(null);ui.api.renderInspector(node);assert.equal(ui.elements.get('node-retry-backoff').value,'-1');
   assert.throws(()=>ui.api.workflowDslFromGraph(),/pending|invalid/i);
+});
+
+test('discarding an unfinished form retires an in-flight replacement before it can overwrite the draft', async () => {
+  const slow = deferred(), ui = setup(() => slow.promise);
+  const node = ui.api.graph._nodes.find(n => n.properties.retry);
+  const field = ui.elements.get('node-retry-backoff');
+  field.focus = () => {};
+  ui.api.renderInspector(node);
+  const original = field.value;
+  field.value = '-1'; field.emit('input');
+  const loading = ui.api.loadSample();
+  assert.equal(ui.elements.get('status-pill').textContent, 'Loading');
+  ui.elements.get('discard-pending-edit').emit('click');
+  slow.resolve(reply(draft('Obsolete replacement'))); await loading;
+  assert.equal(field.value, original);
+  assert.deepEqual(copy(ui.api.workflowDslFromGraph()), draft('Original'));
 });
 
 test('the initial unavailable example can still load an explicitly identified embedded fallback',async()=>{

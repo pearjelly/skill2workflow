@@ -248,6 +248,10 @@ Checklist extraction keeps its existing precedence and list formats, including
 headings such as `Verification Checklist`. Even an empty Checklist section
 prevents fallback to another process section.
 
+For builds that must not emit the compiler's synthetic review step, use
+[`compile --require-ordered-steps`](authoring.md#stop-a-build-when-the-skill-has-no-selected-steps).
+This uses the same selection rules, not a different Markdown dialect.
+
 When no Checklist section is recognized, the parser accepts one populated
 ATX heading named exactly `Workflow` or `Steps` (case-insensitive):
 

@@ -13,6 +13,9 @@ for IPv6 loopback and connect to the matching address.
 
 ## Compile A Local SKILL.md
 
+Starting with a colleague's `.s2w` instead? [Export its verified DSL and
+open it with **Load JSON**](workflow-bundles.md#open-a-received-bundle-in-the-editor).
+
 Need a starting file? The installed CLI can [copy a bundled example Skill](examples.md#copy-a-source-skill-from-an-installation)
 into your own directory. You can edit it before compiling or opening it in the editor.
 
@@ -29,8 +32,34 @@ use [Skill trigger input declarations](skill-input-contracts.md).
 
 When the editor is served by the installed `skill2workflow ui` command, choose
 one local `SKILL.md` and select **Compile SKILL**. The loopback UI process parses
-and compiles that one in-memory document into a draft Workflow DSL document,
-then loads the result into the normal editor for review and allowlisted edits.
+and compiles that one in-memory document into a draft Workflow DSL document.
+If it found authored steps, the result opens in the editor for review.
+
+If no steps were found, the current graph, unfinished HTTP fields and test
+input stay in place. Choose **Keep current draft** to continue editing, or add
+a list under `## Checklist`, choose the corrected Skill and compile again.
+**Replace with generated step** opens the compiler's one progress-recording
+step and clears the old test input. It uses the result already reviewed; it
+does not compile again. A newer draft edit or file selection cancels that
+choice. For builds that must reject a fallback, use
+`skill2workflow compile SKILL.md --require-ordered-steps -o workflow.json`.
+
+The bundled canvas can open at most **1,000 nodes**. A Skill with 997
+ordered steps compiles to 1,000 nodes because the compiler also adds start,
+failure and end. An import above the canvas limit keeps the current draft
+and reports the node count. This is a display limit, not a DSL rule. For a
+larger checklist, compile it and validate the saved file in the CLI; the
+normal source and artifact byte limits still apply:
+
+```bash
+skill2workflow compile SKILL.md -o workflow.json
+skill2workflow validate workflow.json --format json
+```
+
+To inspect what would actually run, use
+`skill2workflow explain --skill SKILL.md --node-page 1 --format text`.
+The [paged node review](workflow-explanation.md#review-a-workflow-too-large-for-the-canvas-or-a-full-plan)
+points directly to approval waits, retrying tool calls and HTTP targets to repair.
 
 If compilation is refused, the inline message identifies a supported safe reason
 and approximate source line when available. An unclosed or mismatched code
@@ -63,7 +92,7 @@ browser's local file path. The editor renders the returned Workflow DSL only
 after its normal local validation. Use the CLI `compile` command when you need
 a durable JSON artifact in a specified filesystem location.
 
-After a successful compile, the editor shows a source-free **SKILL Compile
+When a compiled workflow is opened, the editor shows a source-free **SKILL Compile
 Review**: inferred process, human-gate, verification, and hard-gate
 declaration counts, plus fixed notices when a checklist, approval node, or
 verification node was not inferred. Explicit
@@ -82,8 +111,18 @@ including when a URL is cleared or left incomplete. It applies to both
 Skill-compiled drafts and imported workflows. Configure an HTTP(S) URL in each
 `http` connector request when an HTTP call is intended, or revise the Skill and
 compile it again. Inferred shell commands are not executed. This status checks
-for a missing or incomplete URL or host. It also flags two common mistakes in
-the address: a username or password before the host, and an explicit port
+for a missing or incomplete URL or host. An omitted, `null` or empty URL is
+missing. An imported number, boolean, array or object is present but is not
+a text address. The URL field cannot display that value; the hint explains
+the type error. Inspect the complete connector configuration to see the
+original JSON. Enter a text URL for an action, or fix the source for a
+read-only assertion. Inspection and unrelated node edits preserve the value.
+If the address starts with `HTTPS://`,
+change just the scheme to lowercase `https://` (likewise for `http://`); keep
+the host, path and query as written. The full literal URL, including its query
+and fragment, must fit in 16,384 **UTF-8 bytes**, not characters. The editor
+flags an oversized address without truncating it. It also flags a username
+or password before the host, and an explicit port
 outside 0–65535 or not written in ASCII digits. Some older Python versions
 accept spellings like `:+443`; the editor recommends `:443` for portability.
 A port is optional; the colons
@@ -96,6 +135,13 @@ Spaces or tabs in a URL's unsent `#` fragment do not produce a missing-request
 warning. The editor preserves the literal URL rather than stripping or
 rewriting that fragment. Runtime URL checks and metadata-control refusals
 remain unchanged; absence of this warning is not full request validation.
+
+A long URL can wrap on screen. A **literal line break** is different: the
+editor shows it in the URL field and asks you to remove it, even at the end of
+a paste or in a fragment. It never joins the lines for you. Opening and
+exporting an untouched HTTP action preserves its original URL, including
+Windows line endings. A newly entered multiline address stays pending until
+corrected. For a read-only assertion, make that correction in the source.
 
 If a path contains spaces, control characters or non-ASCII text, the editor
 points to the path. For example, change `/审批` to `/%E5%AE%A1%E6%89%B9`.
@@ -120,21 +166,36 @@ edits prevent the request from being changed. The last valid graph request is
 retained until all inspector edits are valid; pending invalid edits block export.
 
 When a request is missing, **Find missing HTTP request** selects and centers
-the affected node. For an ordinary HTTP action it focuses the editable URL.
-For an HTTP assertion it focuses the read-only **Endpoint**: correct
+the affected action and focuses its editable URL. If the next target is an
+assertion, **Inspect HTTP assertion** focuses its read-only **Endpoint**: correct
 `connector.request.url` in the source DSL and reload it, or update the Skill
-and compile it again. Repeated activation cycles through both kinds of
-missing endpoint; the button disappears once none remain.
+and compile it again. Its [field hint](http-json-assertions.md) identifies the
+reason and source location even when the draft-wide picker previews another
+request. Repeated activation cycles through both kinds of
+missing endpoint in graph order. After you repair a node in the middle,
+the next activation continues from that node and wraps at the end. The
+button disappears once none remain.
+With two or more affected nodes, use **Request to inspect** to choose one
+by title and Workflow node ID. Each option says whether the URL is missing or
+needs correction and marks read-only assertions. Choosing a node previews its
+URL hint and source location while the current form stays open. It does not
+move focus, apply pending edits, or change the draft. Activate the button to
+go there; the picker then returns to **Next affected node**. If you choose a node and continue
+editing another, the picker keeps your choice as long as it still needs attention.
 The notice counts missing or incomplete URLs separately from URLs that need a
 correction. Fixing one node updates those counts without saving the draft.
-For the selected missing request (or the only one), the notice gives a JSON
-Pointer into the source DSL, such as `/nodes/3/connector/request/url`.
+An explicit choice gets its own source DSL pointer, such as
+`/nodes/3/connector/request/url`. With no explicit choice, the details
+describe the affected node in the inspector or the only remaining request.
 When the compiler recorded an ordered-step line it also shows that line
 number. It is a location in the Skill **at compilation**, not a live link
 to the current file. No file name or step text is copied into the notice.
 Graphs without embedded DSL and ambiguous or mismatched nodes do not get
 a guessed source location.
-Pending invalid fields are retained while navigating. If an imported node's
+When you switch nodes, the editor keeps the text visible in the outgoing
+form, including autofill that has not yet sent an input event. Valid edits
+update the draft; unfinished fields are restored when you return and still
+block export. If an imported node's
 source identity no longer matches, navigation focuses its read-only Workflow
 ID instead of silently repairing or changing the connector. This action only
 changes the selection and canvas framing; it does not edit the DSL, move nodes,
@@ -142,8 +203,8 @@ make a request or resolve credentials.
 
 Invalid HTTP headers or body JSON is reported without copying the parser's
 error or the draft contents into the validation list. Unfinished inspector
-input is retained across node selection and blocks export until corrected,
-including when it is first detected by a save action.
+input is retained across node selection and blocks export until corrected or
+explicitly discarded, including when it is first detected by a save action.
 
 For a selected HTTP action, **Review complete connector configuration** shows
 the current graph binding as read-only JSON, including response retention and
@@ -195,6 +256,82 @@ Without `-o`, `compile --review` intentionally prints an explicit
 `{"workflow": ..., "review": ...}` wrapper. Plain `compile` without
 `--review` keeps its existing DSL-only output for compatibility.
 
+### Stop a build when the Skill has no selected steps
+
+For a read-only check, run `skill2workflow preflight --skill SKILL.md
+--require-ordered-steps --http-request-checks`. If a build also needs a saved
+candidate, compile it once and check **that same file** only on success:
+
+```bash
+skill2workflow compile SKILL.md --require-ordered-steps --atomic-output candidate.json &&
+  skill2workflow preflight candidate.json --http-request-checks --format text
+```
+
+Without the flag, a narrative-only Skill compiles to a generated review step.
+Its input/HTTP preflight can say `READY` because there is no request to check.
+With the flag, missing steps cause exit 1 and a repair hint on stderr. No DSL
+or review is printed and neither file-output mode touches the candidate. Use
+`--atomic-output candidate.json`, **not** `> candidate.json`: the shell opens a redirection
+before the CLI can refuse. Keep the `&&` so a failed build cannot accidentally
+preflight a candidate left over from an earlier build. If you publish in a
+later job, require this build **and** preflight to have succeeded.
+
+If the hint points to an empty Checklist heading, add a list item there or
+rename unused Checklist headings: even an empty Checklist takes precedence
+over a numbered `## Steps` or `## Workflow`. The reported line comes from
+the current Skill, not a generated DSL. For example, this selects an actual
+approval wait:
+
+```markdown
+## Steps
+1. Review the request <!-- skill2workflow: human_gate -->
+```
+
+On success the DSL, optional `--review` output and source locations are the
+same as ordinary compilation. The flag proves only that at least one authored
+item was selected; it does not require approval, prove the described work
+is automated, or check HTTP readiness.
+
+### Keep the last complete file if a write is interrupted
+
+For generated artifacts in a directory your build controls, use
+`--atomic-output FILE` instead of `-o FILE`. It works with `compile`,
+`visualize`, and `write-back`. The JSON bytes are the same; `compile --review`
+still prints only the review, after the output is installed. For example:
+
+```bash
+skill2workflow visualize candidate.json --atomic-output diagram.json &&
+  skill2workflow write-back candidate.json diagram.json --atomic-output candidate.json
+```
+
+The CLI writes a sibling file, flushes and syncs it, closes it, then installs
+it in one filesystem operation. A short write or sync failure does not empty
+the previous candidate or expose a partial new one. Readers opening the final
+name see either complete version. A new name that appears during staging is
+never overwritten; if the filesystem supports neither hard links nor an
+exclusive rename, creation fails rather than weakening that guarantee.
+For an existing destination the CLI checks for observed
+changes before replacement; this is **not a lock**. Serialize your builds
+and keep the trusted parent directory stable.
+
+This mode installs a new file, not an update to an inode. It refuses symlinks,
+multiply linked files, directories and devices as destinations. A replacement
+must be writable; on POSIX it must also be owned and readable by the current
+user. POSIX staging and result permissions are at most `0600`; previous
+sharing permissions, extended attributes and ACLs aren't copied. Use a
+private directory with appropriate access controls, especially on Windows.
+If you need normal direct-write permissions, a pipe, or to retain an existing
+inode and its links, keep using `-o`: an I/O failure can leave that output
+partial.
+
+A killed process can leave a `.s2w-*` sibling; remove only a known leftover
+after its writer has stopped. If the process died near replacement, **both
+the old and new files can pass validation**. Before publishing, rerun the
+build from the same reviewed inputs or check the candidate against an
+independently reviewed checksum. A missing stdout review is not proof the
+replacement failed. Atomic visibility is not a power-loss durability
+guarantee, and stdout is not part of the file transaction.
+
 For the next reviewed release of an edited Skill, declare its version in the
 source with `<!-- skill2workflow: workflow_version 0.2.0 -->`. Compile, editor,
 export, repair and custom quickstart then agree on the same `workflow.version`.
@@ -203,6 +340,40 @@ review/publication without manually editing generated JSON. Omitting the
 declaration still produces `0.1.0`; publication remains explicit and immutable.
 
 ## Compare two local drafts
+
+If you have two revisions of a Skill, compare their compiled workflows
+directly. No intermediate files or checkout are needed:
+
+```bash
+skill2workflow diff --skills before/SKILL.md after/SKILL.md --format text
+```
+
+For each affected step the text shows its source line on either side, what
+the node does (records progress, waits for approval, or attempts an HTTP
+action/assertion), and the dispatch limit per visit for HTTP nodes. A
+renamed node is reported as removed and added; the comparison does not
+guess whether two different IDs represent the same action. A generated
+review step is flagged if either revision has no supported ordered steps.
+This is a comparison of compiled DSL, not of every Markdown paragraph,
+request readiness, or actual network traffic.
+
+Copying a Skill to a different directory, or moving a step to a different
+line, can change its recorded source location. Steps with **only** these
+changes are counted together in the text. The JSON report and both candidate
+checksums still cover the exact DSL, including those locations. To publish
+the reviewed candidate, compile the unchanged file using the **same path**
+as the second operand (including relative versus absolute spelling):
+
+```bash
+skill2workflow compile after/SKILL.md -o candidate.json
+skill2workflow publish candidate.json --state-dir ./state --expected-candidate-checksum "$REVIEWED_CHECKSUM"
+```
+
+Use the `to.candidate_checksum` from the JSON diff for `REVIEWED_CHECKSUM`.
+Comparison alone never publishes. Both `--skills` operands use the
+compiler's 2 MiB UTF-8 Skill limit; the DSL each would write with `compile
+-o` must fit the same 8 MiB limit as a saved draft. Omit the flag for two
+saved DSL files.
 
 Keep the source and generated files separate. With `-o`, `compile` refuses
 to overwrite the input Skill, `visualize` refuses its workflow and optional
@@ -227,8 +398,16 @@ JSON, not a LiteGraph view. Both files must be valid and have the same workflow
 ID; they need not have different versions. No bundle, registry, service or
 credentials are needed. Comparing does not publish, execute or modify either file.
 
-For example, editing a request body can yield
-`Changed node "call_api": connector.request`. A credential binding edit is
+For example, after editing just the body of an existing HTTP request:
+
+```text
+Changed node "call_api": connector.request
+  HTTP request changed: body
+```
+
+Adding a URL to a previously absent request instead shows `HTTP request added: url`.
+Only built-in request field names are shown; custom request fields are grouped
+as `other`. Header names, mapping paths and body keys are never listed. A credential binding edit is
 listed separately as `connector.credentials`; neither its handle nor the
 request values are printed. Added and removed nodes and edges are listed by
 ID. Unknown fields are grouped as `other` or `connector.other` rather than
@@ -257,6 +436,10 @@ retires older pending imports. A late response, file read, parse failure or
 embedded-example fallback cannot replace or repaint a newer selection. Editing
 node fields (including an uncommitted invalid edit) or connections also retires
 pending work; layout changes are checked against the current graph snapshot.
+The replacement prompt includes text already visible in the inspector, even
+if autofill has not sent an input event. Confirming covers the draft as it
+stands then: if you edit it again while the file or compilation is loading,
+the newer edit stays and the replacement is cancelled.
 Retry the intended import explicitly after editing. Cancellation is best-effort;
 revision/snapshot checks still protect the draft when a fetch cannot be aborted.
 Local JSON and Skill file reads also have a 60-second browser waiting deadline.
@@ -320,13 +503,38 @@ required connector mappings can still need input. A graph without embedded
 source DSL cannot be checked.
 
 Use **HTTP Action + Typed Input** in the example selector, or compile your own
-Skill. Enter non-secret JSON in **Test input JSON** and choose **Check input**.
-Blank input checks `{}` as omitted; supplied input must be a finite object.
+Skill. For that bundled example, `skill2workflow example-input http-action-flow`
+prints a synthetic object you can use as-is. Enter non-secret JSON in **Test input JSON** and choose **Check input**.
+If you already have an `input.json` for the CLI, choose **Load input file**
+next to the field instead of pasting it. This reads one UTF-8 JSON object
+(up to 1 MiB, no byte-order mark) into this tab and replaces the text only
+after it passes local JSON checks. It works in static preview too. No check
+runs until you ask. A failed read keeps your previous input; typing, clearing
+the field or loading another workflow retires an unfinished read. The text
+field normalizes line endings to LF; number literals and JSON escapes keep
+their original spelling. To repeat the check on the same data, use:
+
+```bash
+skill2workflow preflight saved.workflow.json --input input.json --http-request-checks --format text
+```
+
+Blank input (including ordinary spaces, tabs, CR or LF) checks `{}` as omitted;
+other whitespace such as a non-breaking space is not an empty JSON document.
+Supplied input must be a JSON object. If a field repeats in the same object,
+the editor identifies the line of its second declaration without displaying
+the field or its value. Correct it in place and check again. Incomplete
+Unicode characters and overflowing decimals also stop the check before
+anything is sent to the local helper.
 The installed `skill2workflow ui` helper runs the existing
 [input/mapping preflight](workflow-preflight.md) against the current draft,
 including allowlisted node edits. No live service configuration is required.
 Array mapping sources use the same index rules as HTTP execution; missing
 required sources block the check, while missing optional sources do not.
+For example, **HTTP Connector** maps from `/input/customer_id`. Enter
+`{"customer_id":"example"}` in **Test input JSON**, without an extra `input`
+wrapper. If a required source is missing, the editor names the top-level field
+or shows a nested JSON Pointer relative to the object you enter. These hints
+come from the draft mapping even when there is no input schema.
 
 Select **Also check HTTP mapping details** before **Check input** to request
 the existing detailed 0.2.0 report. It also checks query scalar types, object
@@ -351,8 +559,25 @@ example, a draft with no required input can pass **Check input** but still
 need a URL before an HTTP node can run. For a request configuration issue,
 choose **Inspect** beside the finding to center that node and focus its URL,
 body, or complete connector configuration. Same-title nodes show their IDs.
+For a rejected URL with a known correction, the finding gives the same hint
+as the URL field without repeating the address.
 Assertions stay read-only: fix those in the Skill or source DSL and reload.
 Opening a finding does not apply a fix; edit the draft and check again.
+For a mapping issue, either detailed check shows the DSL pointer and the
+recorded Skill line when available. For example, a pointer ending in
+`input_mapping/1/from` identifies the second mapping's source. Choose
+**Inspect** to select that exact string in the read-only connector JSON.
+A missing source can often be fixed in **Test input JSON**; if the schema
+requires an object but the query needs a scalar, change the mapping in the
+Skill or source DSL and reload. A non-object body parent points to the
+mapping's `to` field or to the literal body. A combined size limit points to
+the whole request, not an arbitrary entry. If the action's graph configuration
+would select the wrong mapping, **Inspect** offers the graph repair when
+available; the DSL pointer still identifies the field that was checked.
+After correcting an unfinished URL or request body, you can check immediately
+without leaving the field or saving. The check uses the same visible edits
+as **Save DSL**. If the form or test input changes while the check is running,
+its old result is discarded; check the current draft again.
 The result does not contact endpoints, resolve credentials, check
 live service policy, or export the draft. If the helper does not support
 this report, use [CLI request preflight](workflow-preflight.md#http-request-check);
@@ -361,7 +586,8 @@ the editor does not substitute a weaker check.
 Test input is not part of **Save DSL**. To repeat this review from the CLI
 without saving the input separately, pipe it to local
 [`preflight --input-stdin --http-request-checks`](workflow-preflight.md#local-draft-check)
-against the exported workflow.
+against the exported workflow. With `--format text`, a blocked request
+points to the field to add or edit in that DSL file; recheck after correcting it.
 
 Blocked results explain missing required fields, expected JSON types, disallowed
 enum values, text length and numeric bounds using the existing backend verdict
@@ -388,7 +614,10 @@ node edits, including adding or removing a node, invalidate readiness, and
 stale asynchronous responses cannot mark a changed draft ready. This is not
 encrypted or secret storage. The check sends
 the original JSON number text to the local helper, avoiding browser rounding
-before Python validation; it does not echo input values in its result.
+before Python validation. An integer too large for JavaScript's number type
+can still be checked exactly, subject to the helper's usual input and decoder
+limits. This works because test input is forwarded as text, not edited into
+the DSL. The helper does not echo input values in its result.
 The browser waits at most 60 seconds for the check and its streamed report.
 On timeout it reports that no readiness result was produced, keeps the test
 input and draft for retry, and cancels the browser request on a best-effort
@@ -397,7 +626,14 @@ stopped; a busy browser may delay the deadline callback.
 
 The text box accepts at most 1 MiB of UTF-8 input; canonical input also uses the
 shared 1 MiB limit. Draft DSL is bounded to 2 MiB, the combined request to
-3 MiB + 1 KiB, and the streamed report to 64 KiB. Existing preflight bounds
+3 MiB + 1 KiB, and the preflight report to 64 KiB. For the local detailed
+checks only, the editor explicitly requests
+`application/vnd.skill2workflow.draft-mapping-review.v1+json`. Its response
+contains `report` (the unchanged report) and `mapping_indices` (one zero-based
+HTTP mapping index or `null` per visible issue), adding at most 512 bytes.
+Without this opt-in the helper returns the original bare report;
+with an older helper the editor still shows its findings without guessing a
+mapping position. Existing preflight bounds
 remain 1,000 nodes, 128 top-level input properties, 2,000 mappings per node and
 64 issues. Duplicate keys, nonfinite values and malformed UTF-8/JSON are refused.
 Reports may contain workflow/node identities and field paths; review names
@@ -667,7 +903,8 @@ validation. **Save DSL** repeats
 the same check before downloading the artifact.
 If the draft changes during a check, the old result is discarded and a pending
 save does not download the old snapshot; validate or save the current draft
-again. The browser reads at most 32 KiB of strict UTF-8 for the validation
+again. This includes a URL that changed in the inspector before its input
+event arrived. The browser reads at most 32 KiB of strict UTF-8 for the validation
 response and shows fixed guidance if it cannot safely read the result.
 Validation and its streamed response share a 60-second browser deadline. If it
 expires, the editor preserves the draft and does not download a DSL; retry or use
@@ -678,9 +915,32 @@ browser can delay the deadline callback.
 
 This is a structural contract check, not business approval, credential
 validation, publication, execution, or a guarantee that a workflow's effects
-are appropriate. A generic static server can still provide local graph checks,
-but it cannot provide this compiler-backed result; use `skill2workflow ui` or
-`skill2workflow validate path/to/workflow.json --format json` before release.
+are appropriate. A missing endpoint can be valid DSL. After **Validate DSL**
+or **Save DSL**, **Open HTTP checks** opens the workflow input panel and
+focuses **Check HTTP requests**; it does not submit the test input. Choose
+the latter explicitly to check configuration and mappings. A URL advisory
+is not itself a preflight result.
+
+On the source checkout's static preview (`python3 -m http.server`), the
+same URL edits and downloads work, but there is no compiler or HTTP
+preflight helper. Selecting a Skill, validating or saving a draft, and
+checking test input do not submit those contents to the static host.
+**DSL saved (local checks)** means just that. Check the
+file you actually downloaded, not the Skill or example you started with:
+
+```bash
+skill2workflow validate saved.workflow.json --format json
+skill2workflow preflight saved.workflow.json --http-request-checks --format text
+```
+
+Add `--input input.json` to the second command for non-secret test input.
+With the unchanged Sales Follow-Up example, validation passes but preflight
+is blocked at the missing CRM request. After supplying a valid URL and
+downloading again, both commands pass for that example. Neither sends the
+request. The editor offers a local-only download on a static preview, or
+when a helper explicitly reports an unsupported route or method (404, 405
+or 501). A failed local check, compiler rejection, unexpected server error,
+timeout, or edit during the check does not trigger this fallback.
 
 This local compile route is intentionally unavailable from a generic static
 server such as `python3 -m http.server`; use `skill2workflow ui` for the
@@ -778,6 +1038,23 @@ retained source DSL override, if any. Saving without editing it keeps that
 field absent from the graph. Enter a whole non-negative number for a numeric override;
 booleans and fractional edits are refused. See [runtime retry policy](runtime-policy.md).
 
+Select an HTTP action or HTTP assertion to see its retry limit **per visit**
+beside those two fields. For example, if the workflow allows two retries at
+125 ms and you enter `1` for the count, the preview shows one initial attempt
+plus at most one retry (node override), with 125 ms before that retry
+(workflow default). Clear the count to inherit two retries; enter `0` and the
+delay is unused. With no declaration at either level the runtime default is
+zero. A retry can send an action's request again, or repeat an assertion's
+GET and its checks.
+
+This is a policy preview, not a prediction of network traffic. It does not
+call the endpoint or write defaults into your DSL. Unfinished edits on this
+node hide the limit until corrected or discarded; a graph without matching
+source DSL cannot supply it. Invalid settings are flagged instead of being
+presented as zero retries. To check the downloaded policy outside the
+editor, run `skill2workflow explain saved.workflow.json --format json` and
+inspect the node's `retry` object.
+
 To set the first override on a tool call with no `retry` object, enter just
 the count or delay you want to change. For example, entering a count of
 `1` with no delay override gives the connector one retry using the workflow's
@@ -791,6 +1068,16 @@ apply it to the original workflow. Without that literal boolean, retry
 values in an old graph still cannot introduce a policy absent from its
 source DSL. When sharing with an older release, use **Save DSL**: older
 write-back tools ignore first declarations in graphs.
+
+Such an old graph can say `max_attempts: 0` while the DSL actually inherits,
+for example, two retries. **Save Graph** keeps the original fields for recovery
+and reports **Graph saved (unused retry fields)**. Choose **Download graph
+without unused retries** for a separate copy of that export, with its layout
+intact. Share the copy with **Save DSL** and run the
+[export-pair check](#browser-graph-export). The copy drops only concrete,
+unused `max_attempts` and `backoff_ms` fields; it does not change the open
+draft, workflow defaults, declared overrides, or extension data. To actually
+disable retries, explicitly enter `0` in the tool's inspector instead.
 
 Unsupported visual edits should be rejected or ignored rather than silently changing execution semantics.
 
@@ -822,6 +1109,94 @@ skill2workflow validate edited.workflow.json --format json
 
 You may use `-o original.workflow.json` for an intentional in-place DSL
 edit. Use a separate output, as above, if you need the original for review.
+
+If you kept both **Save Graph** and **Save DSL** downloads, check them against
+the DSL you originally opened without writing a third file:
+
+```bash
+skill2workflow write-back original.workflow.json downloaded.litegraph.json --check-export saved.workflow.json
+```
+
+`Editor exports match.` means the saved DSL is valid, the graph embeds that
+same DSL, and applying the graph to the original reproduces it. The check
+also compares each visible connector binding: a graph that hides a URL that
+ordinary write-back inherits does **not** pass. Whitespace, object key order
+and canvas layout do not affect the comparison.
+An unused retry override also fails the check, even if its number happens
+to equal today's workflow default: a fixed override and inheritance are not
+the same declaration. An omitted retry field that retains its source value
+is still valid; the inspector shows that value.
+
+If it fails, add `--explain-mismatch` to the same command:
+
+```bash
+skill2workflow write-back original.workflow.json downloaded.litegraph.json \
+  --check-export saved.workflow.json --explain-mismatch
+```
+
+For example, `Graph: /nodes/4/properties/connector/request/input_mapping/1/from`
+and `Saved DSL: /nodes/2/connector/request/input_mapping/1/from` refer to the
+second mapping on the **same** node. Use the indicated index in each file;
+the canvas and DSL node orders need not match. If checks use the intended
+DSL mapping, choose **Use DSL mappings in graph** in the editor, then save
+and check both files again. An `(absent)` field is missing, not JSON `null`.
+
+The explanation names one place to compare, not every difference. **Replayed
+DSL** means the in-memory result of applying the graph to the original, not a
+fourth file. A wiring location identifies the link or port being checked,
+not necessarily the end to edit. If node identity cannot be established,
+the verifier does not guess a pair of nodes. Paths use fixed field names
+and zero-based positions only; body keys, headers, credential values, node
+IDs and unknown extension names are not printed. Opaque data and very long
+arrays may be identified only by their containing field. Nothing is written.
+
+The graph's top-level `workflow` header must identify the same release as
+its embedded DSL: ID, name, version, status, description and entry node.
+An empty description may be omitted. If an old graph is simply missing
+header fields, open it and use **Save Graph** again: the editor fills them
+from the embedded DSL and keeps any extra graph labels. If an explicit field
+disagrees, the editor names the field and keeps your current draft, including
+unsaved edits. Compare the files with the intended original before choosing
+which one to reopen. Changing the graph label does not publish a version.
+An unsupported **graph format version** is a different error: use a compatible
+editor or reopen the source DSL. Do not change the workflow's release version
+to fix a file format mismatch.
+
+Approval prompts, step instructions and declared node timeouts must also be
+visible in the graph. Ordinary write-back treats omitted fields as “keep the
+source value”; an export meant for review must show what it keeps. To repair
+an older sparse graph, open it in the editor, inspect the gate, then save both
+downloads again. When the embedded workflow ID, version and node identities
+match, the editor fills the missing fields from that DSL, even for nodes you
+never select. An explicitly cleared prompt or timeout stays cleared.
+Without a matching embedded source, reopen the intended DSL instead.
+
+Each canvas link must also appear once at its source output and once at its
+target input. The check catches dangling links and misleading port references
+even if ordinary write-back would produce the same DSL. Two connections on
+the same branch are allowed when both edges exist in the DSL. Moving nodes
+or consistently renumbering canvas IDs does not change the result.
+
+A mismatch exits nonzero without printing workflow values or modifying a file. To recover, reopen
+the intended draft and save both downloads again. A legacy graph without an
+embedded DSL still works with ordinary write-back, but cannot prove this
+agreement. This check does not run the workflow or certify an endpoint.
+
+In the editor, **Validation** reports a link whose ports disagree as soon as
+the graph is loaded. **Validate DSL**, **Save DSL**, and the input/request
+checks stop locally until the wiring is corrected. For a disconnected port,
+**Save Graph** keeps the editable draft and labels it as a recovery copy.
+Choose **Reconnect missing ports** if it appears. The editor fills only
+missing references to existing flow links whose endpoints, branches and counts
+agree with the embedded DSL. Your HTTP changes, unfinished fields and canvas
+layout stay in place. Nothing is saved or run; use **Save Graph** to keep
+the repaired layout and **Save DSL** when the draft is ready.
+
+If the graph has no source DSL, a port already points elsewhere, or the
+connections are ambiguous, the button stays hidden. Reconnect the link
+manually at its intended ports, or reopen a known-good DSL/graph.
+If the ports agree but a parallel branch is missing or duplicated, restore
+the number of connections declared in the DSL. No links are repaired silently.
 
 If the graph's node set differs from the embedded Workflow DSL, the editor
 blocks DSL validation, input checks and DSL download rather than silently
@@ -859,9 +1234,42 @@ An edited URL, empty headers or explicit `null` body stays as entered; fields
 are never merged recursively. Repeat for other nodes, then check or save the
 DSL as usual. Restoration does not send a request or resolve credentials.
 
+If an imported graph has *different* HTTP input mappings, **Save DSL** and
+input checks still use the source mappings. **Save Graph** keeps the visual
+values for recovery and reports **Graph saved (mapping difference)**. To
+share a matching pair without losing other edits:
+
+1. Choose **Review HTTP mapping difference** under Validation, or select
+   the affected node. This works for HTTP actions and assertions with a
+   graph request object; it does not reconstruct a missing assertion binding.
+2. Choose **Use DSL mappings in graph**, or **Remove graph-only mappings**
+   if the source did not declare any. Only this node's graph `input_mapping`
+   field changes. If the action also omits other request fields, restore the
+   omissions first; replacing different mappings is a separate choice.
+3. Save both files and run the [export-pair check](#browser-graph-export)
+   against the original DSL. To change what executes instead, edit the
+   Skill or source DSL and reload it.
+
+Other connector differences can also prevent the files from forming a
+reviewable pair. For example, an imported graph might show a different
+assertion result or credential handle while execution still uses the DSL.
+**Save Graph** keeps that version for recovery and reports **Graph saved
+(connector difference)**. Choose **Review connector difference**, or select
+the node, to see which parts differ. The hint lists categories such as
+assertion criteria or credential bindings, not their values.
+
+If the DSL configuration is intended, choose **Match graph connector to DSL**.
+This replaces only the selected node's visual connector with the configuration
+that DSL write-back would produce. Exportable HTTP edits such as a revised
+URL or body stay; graph-only connector fields are discarded. The node title,
+position and other nodes are not replaced. Keep the recovery download first
+if you need those graph-only values. Repeat for any remaining nodes, save
+both files and check the pair. This also works for matched custom connector
+bindings; it does not call a connector or resolve credentials.
+
 Correct any unfinished edits on the selected node first. If the graph has
-no matching source node set, the connector identity conflicts, or the request
-itself is explicitly null or malformed, no automatic restoration is offered.
+no matching source node set, the connector identity conflicts, or a mutable
+HTTP request is explicitly null or malformed, no whole-connector repair is offered.
 Use **Save Graph** for recovery and reconcile the graph with its source.
 
 If an imported HTTP graph has a response mode other than `full` or `metadata`,
@@ -888,6 +1296,10 @@ select another node. Under **Validation**, choose **Go to unfinished field** to
 focus the field and see its error beside the input, even on another node.
 If several nodes need attention, the editor starts with the selected one when possible. Correct
 the reported field, then use the button again if another error remains.
+To abandon that node's unfinished form instead, choose **Discard this node’s
+unfinished edits**. This restores its last applied draft values, not the
+original imported values. The HTTP notice updates immediately and focus
+returns to the field that failed. Other nodes' edits stay as they were.
 Navigating does not apply an edit or send a request. Both DSL and graph
 downloads remain blocked while any node has invalid pending input. These
 values exist only in the current page, not in the Workflow DSL.
@@ -903,14 +1315,33 @@ that the browser actually saved the file. **Save DSL** alone does not reset the
 graph warning because it does not preserve the complete visual draft and
 layout. The warning is based on the current graph since it was loaded or the
 last graph download was initiated; it is not an autosave or proof of a durable
-file. Correct invalid inputs before either download.
+file. Correct or discard unfinished inputs before either download.
 
 Node timeout, retry and HTTP timeout controls are text fields with a numeric
 keyboard hint. They preserve incomplete edits such as `-` so you can correct
 them after changing selection; they do not provide native number-stepper arrows.
 New numeric edits must be exact non-negative integers no greater than
 `9007199254740991`, as well as meeting the field's own range. This is a browser
-editing limit, not a new Workflow DSL limit. Browser JSON parsing can also
+editing limit, not a new Workflow DSL limit. In graph fields, quoted `"2.0"`
+retries or a `"1.25e3"` timeout mean exactly 2 retries or 1250 ms in both the
+editor and CLI write-back. No fractional part is rounded away. This does not
+reinterpret an unchanged legacy HTTP timeout in the DSL. Use JSON integers
+in graphs for older CLI versions, or share **Save DSL**.
+
+If an imported graph changes an HTTP request timeout using quoted text, the
+DSL may contain the right number while the graph's connector still shows a
+string. Use **Match graph connector to DSL** before sharing the pair: the
+connector check compares JSON types as well as values.
+
+If a node timeout or retry field says **Invalid numeric value**, the imported
+graph value cannot be shown faithfully in a single-line number field (for
+example, `[1]` is not the number `1`). Enter the intended integer, or clear
+the field to remove the override. Merely selecting the node will not fix it.
+Legacy integer text such as `"1_000"` still works in ordinary CLI write-back,
+but the export-pair check flags its location: use `1000` when sharing the graph
+with the editor.
+
+Browser JSON parsing can also
 change numbers in source documents. For JSON imports, example and Skill
 compile results, and HTTP JSON edits, the editor checks whether each number
 would retain its decimal value and integer-or-float form on serialization. It
@@ -928,6 +1359,17 @@ changed controls are applied. Invalid JSON, method or timeout edits and missing
 HTTP(S) URLs are rejected before changing the HTTP request. Reverting all
 controls to their selected values restores the original request, including
 property absence.
+
+Fixing a URL does not edit the node's title, description or action text.
+A single-line title box cannot show embedded line breaks, and a textarea
+displays Windows and Unix line endings alike. **Save DSL** and **Save Graph**
+keep the original text when those controls are untouched. To add a question
+to a gate whose action is `human_approval`, fill **Approval prompt**. For a
+`tool_call`, `verification` or `agent_instruction` action, fill **Action
+instruction**. Opening the node and saving without typing does not add a
+field. If an old gate also has an instruction, you can edit it separately;
+adding the prompt preserves the instruction, including its original line
+endings. These fields do not create an action or change its kind.
 
 Headers/body JSON also requires unique names within each object, even for
 equal repeated values or equivalent escapes. A repeated field remains visible

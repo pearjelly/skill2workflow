@@ -10,6 +10,7 @@ from typing import Callable, Dict, Optional
 from urllib.parse import parse_qsl, urlsplit
 
 from ._operator_text import operator_text
+from ._quickstart_preview import PREVIEW_VERSION, preview_checksum, validate_preview_checksum
 from ._skill_source import source_field_hint
 from .approval_review import local_approval_decision_argv, local_run_inspection_argv
 from .compiler import compile_ir_to_workflow, validate_workflow
@@ -72,17 +73,35 @@ def initialize_quickstart_workspace(
     trigger_input: Optional[Dict[str, object]] = None,
     dry_run: bool = False,
     text_handoff_encoding: Optional[str] = None,
+    show_preview_checksum: bool = False,
+    expected_preview_checksum: Optional[str] = None,
 ) -> Dict[str, object]:
     """Create a controlled workspace, or preview readiness without creating it."""
 
+    if show_preview_checksum and not dry_run:
+        raise ValueError("--show-preview-checksum requires --dry-run")
+    if expected_preview_checksum is not None:
+        if dry_run:
+            raise ValueError("--expected-preview-checksum is for initialization, not --dry-run")
+        validate_preview_checksum(expected_preview_checksum)
     skill_text, workflow, normalized_input, readiness, workspace_path = _prepare_quickstart(
         root, host=host, port=port, skill_path=skill_path, example_name=example_name,
         trigger_input=trigger_input, dry_run=dry_run,
     )
     if dry_run:
+        if show_preview_checksum:
+            checksum = (preview_checksum(skill_text, workflow, normalized_input, trigger_input is not None,
+                                         workspace_path, host, port) if readiness['ready'] else None)
+            return {"schema_version": PREVIEW_VERSION, "preview_checksum": checksum, "preflight": readiness}
         return readiness
     if not readiness['ready']:
         raise ValueError("quickstart input does not satisfy required connector mappings")
+    if expected_preview_checksum is not None:
+        if preview_checksum(skill_text, workflow, normalized_input, trigger_input is not None,
+                            workspace_path, host, port) != expected_preview_checksum:
+            raise ValueError("quickstart does not match the reviewed preview; preview the current source, input "
+                             "and workspace settings again")
+        root = workspace_path  # Provision the same canonical destination used in the comparison.
     if text_handoff_encoding is not None:
         _require_text_handoff_argument(str(workspace_path), encoding=text_handoff_encoding)
         # Use the checked canonical path, not the caller's possible alias.
@@ -192,15 +211,20 @@ def preview_quickstart_text(
     skill_path: Optional[Path] = None, example_name: Optional[str] = None,
     trigger_input: Optional[Dict[str, object]] = None,
     execution_notes: bool = False,
+    show_preview_checksum: bool = False,
 ) -> tuple[Dict[str, object], str]:
     """Render readiness and optional static notes from one accepted compilation."""
-    _, workflow, normalized_input, readiness, _ = _prepare_quickstart(
+    skill_text, workflow, normalized_input, readiness, workspace = _prepare_quickstart(
         root, host=host, port=port, skill_path=skill_path, example_name=example_name,
         trigger_input=trigger_input, dry_run=True,
     )
     text = render_workflow_preflight_text(
         readiness, input_schema=workflow.get("input_schema"), local_nodes=workflow["nodes"], local_input=normalized_input,
     )
+    if show_preview_checksum and readiness["ready"]:
+        checksum = preview_checksum(skill_text, workflow, normalized_input, trigger_input is not None, workspace, host, port)
+        text += ("\nTo initialize, keep the same source, input and workspace settings; replace the preview-only options with:"
+                 "\n  --expected-preview-checksum " + checksum + "\n")
     if execution_notes:
         text += "\n" + render_workflow_execution_notes(workflow, include_plan=False)
         if len(text.encode("utf-8")) > MAX_WORKFLOW_EXPLANATION_BYTES:

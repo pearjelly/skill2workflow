@@ -81,7 +81,7 @@ _DATA_ROOT = Path("share") / "skill2workflow"
 # Keep this inventory equal to the release's public UI set, not CLI-only data.
 UI_STATIC_FILES = frozenset({
     "web/app.js", "web/control.css", "web/control.html", "web/control.js",
-    "web/index.html", "web/input-review.js", "web/styles.css",
+    "web/editor-helper.js", "web/editor-json.js", "web/index.html", "web/input-review.js", "web/styles.css",
     "web/vendor/litegraph-0.7.18/LICENSE", "web/vendor/litegraph-0.7.18/README.md",
     "web/vendor/litegraph-0.7.18/litegraph.css",
     "web/vendor/litegraph-0.7.18/litegraph.min.js",
@@ -182,6 +182,7 @@ _LOCAL_WORKFLOW_VALIDATION_MAX_RESPONSE_BYTES = 32 * 1024
 _LOCAL_WORKFLOW_VALIDATION_MAX_ERRORS = 100
 _LOCAL_WORKFLOW_VALIDATION_CODE_PATTERN = re.compile(r"^[a-z0-9_]{1,64}$")
 _DRAFT_INPUT_PREFLIGHT_PATH = "/api/v1/draft-input-preflights"
+_DRAFT_MAPPING_MEDIA = "application/vnd.skill2workflow.draft-mapping-review.v1+json"
 _DRAFT_INPUT_PREFLIGHT_MAX_REQUEST_BYTES = MAX_WORKFLOW_ARTIFACT_BYTES + MAX_TRIGGER_INPUT_BYTES + 1024
 
 
@@ -338,6 +339,8 @@ def serve_ui(
                 return None
             self.send_response(200)
             self.send_header("Content-Type", self.guess_type(relative))
+            if relative == "web/index.html":
+                self.send_header("X-Skill2workflow-Editor-Helpers", "local-v1")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -1238,16 +1241,25 @@ def serve_ui(
                     raise ValueError("workflow too large")
                 supplied = normalize_trigger_input(payload.get('input', {}))
                 json.dumps(supplied, ensure_ascii=False, allow_nan=False)
+                accepts = (part.strip().lower() for value in self.headers.get_all('Accept', []) for part in value.split(','))
+                indices = [] if 'report_version' in payload and _DRAFT_MAPPING_MEDIA in accepts else None
                 report = build_workflow_preflight(workflow, supplied, input_present='input' in payload,
                                                   http_mapping_checks=payload.get('report_version') == '0.2.0',
-                                                  http_request_checks=payload.get('report_version') == '0.3.0')
+                                                  http_request_checks=payload.get('report_version') == '0.3.0',
+                                                  mapping_indices=indices)
                 response = json.dumps(report, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
                 if len(response) > MAX_WORKFLOW_PREFLIGHT_BYTES:
                     raise ValueError("report too large")
+                if indices is not None:
+                    # At most 64 integers (0..1999) or null, plus fixed JSON framing.
+                    response = b'{"report":' + response + b',"mapping_indices":' + json.dumps(
+                        indices, separators=(',', ':')).encode('ascii') + b'}'
+                    if len(response) > MAX_WORKFLOW_PREFLIGHT_BYTES + 512:
+                        raise ValueError("mapping review too large")
             except (ValueError, TypeError, UnicodeError, OverflowError, RecursionError):
                 self._write_json(400, rejected)
                 return
-            self._write_json(200, response, content_type="application/json")
+            self._write_json(200, response, content_type=_DRAFT_MAPPING_MEDIA if indices is not None else "application/json")
 
         def _serve_local_workflow_validation(self):
             if self.headers.get("Transfer-Encoding"):
