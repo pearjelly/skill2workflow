@@ -113,7 +113,11 @@ Provide 1–16 checks. Each object has exactly `path` and `equals`:
 - `equals` is a JSON scalar: string, finite number, boolean, or null. Its
   UTF-8 JSON encoding is at most 4,096 bytes. Objects and arrays are excluded.
 - All checks must match. Missing values fail, including missing versus null.
-  JSON numbers compare numerically; booleans never match numeric zero or one.
+  Numeric checks compare the exact decimal value in the response with the
+  decimal representation of the expected number stored in the Workflow DSL.
+  For example, `1e0` matches `1`, and `-0.0` matches `0`. A response of
+  `0.10000000000000001` fails an expectation of `0.1`, and `1e-9999` fails
+  an expectation of zero. Booleans match only booleans.
 - Invalid JSON, duplicate object keys, nonfinite numbers, and numeric literals
   longer than 128 characters fail. No code or expressions are evaluated.
 
@@ -141,6 +145,7 @@ python3 scripts/http_assertion_smoke.py
 python3 scripts/http_assertion_smoke.py --executable /path/to/installed/skill2workflow
 ```
 
-The installed mode clears source-import assistance and verifies matching and
-failing responses, SQLite results, successor suppression, and response-value
-discarding. CI runs it against the qualified wheel on Python 3.9 and 3.14.
+The installed mode runs eight cases against the installed CLI, including
+equivalent exponential forms, rounding boundaries, and underflow. It checks
+SQLite results, successor suppression, and response-value discarding. CI runs
+it against the qualified wheel on Python 3.9 and 3.14.

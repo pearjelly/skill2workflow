@@ -91,9 +91,36 @@ def _constant(value):
     raise ValueError("invalid constant")
 
 
-def load_assertion_json(payload):
+class _ResponseDecimal(str):
+    """Keep a response number's bounded token without binary rounding."""
+
+    __slots__ = ()
+
+
+def _response_decimal(value):
+    _number(value)  # Preserve existing token-length and finite-range refusals.
+    return _ResponseDecimal(value)
+
+
+def _decimal_key(value):
+    """Normalize equality without expanding even an extremely small exponent."""
+    coefficient, _, exponent = value.lower().partition('e')
+    whole, _, fraction = coefficient.lstrip('-').partition('.')
+    digits = (whole + fraction).lstrip('0')
+    if not digits:
+        return False, '', 0  # All signed/exponent forms of zero compare equally.
+    significant = digits.rstrip('0')
+    scale = int(exponent or '0') - len(fraction) + len(digits) - len(significant)
+    return coefficient.startswith('-'), significant, scale
+
+
+def _load_json(payload, parse_float):
     return json.loads(payload, object_pairs_hook=_object, parse_int=_number,
-                      parse_float=_number, parse_constant=_constant)
+                      parse_float=parse_float, parse_constant=_constant)
+
+
+def load_assertion_json(payload):
+    return _load_json(payload, _number)
 
 
 def skill_http_assertion_binding(config):
@@ -142,14 +169,18 @@ def skill_http_assertion_binding(config):
 def evaluate_http_assertions(payload, checks):
     """Return only a fixed outcome; never return response or expected values."""
     try:
-        document = load_assertion_json(payload)
+        document = _load_json(payload, _response_decimal)
     except (ValueError, TypeError, RecursionError, OverflowError):
         return "http assertion response is invalid"
     for check in checks:
         actual = json_pointer_value(document, check["path"])
         expected = check["equals"]
         # JSON numbers compare numerically; booleans never equal 0 or 1.
-        if not json_scalar_equal(actual, expected):
+        if type(actual) in (int, _ResponseDecimal) and type(expected) in (int, float):
+            matches = _decimal_key(str(actual)) == _decimal_key(str(expected))
+        else:
+            matches = json_scalar_equal(actual, expected)
+        if not matches:
             return "http assertion did not match"
     return None
 

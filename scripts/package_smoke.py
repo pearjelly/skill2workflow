@@ -1017,7 +1017,7 @@ def _qualify_installed_http_assertions(repo_root: Path, console_script: Path, is
         [sys.executable, str(repo_root / "scripts" / "http_assertion_smoke.py"),
          "--executable", str(console_script)], cwd=isolated_dir,
     ))
-    if result != {"ok": True, "installed": True, "cases_verified": 2}:
+    if result != {"ok": True, "installed": True, "cases_verified": 8}:
         raise RuntimeError("installed HTTP assertion qualification failed")
     return True
 

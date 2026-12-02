@@ -8,6 +8,9 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ### Changed
 
+- Compare HTTP assertion response numbers at their exact decimal value. A
+  rounded or underflowed mismatch now takes the workflow failure path.
+
 - Add opt-in `--http-request-checks` for local, bundle and authenticated
   workflow preflights, including unpublished candidates. The installed editor
   can run the local check. Incomplete HTTP drafts produce field-level
