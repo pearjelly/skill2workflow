@@ -22,9 +22,19 @@ PYTHONPATH=src python3 -m skill2workflow.cli preflight \
 ```
 
 Without `--input`, preflight validates an empty object and reports
-`provided: false`. A non-zero exit means `ready` is false; the JSON or text
-report remains safe to share with an operator because it contains counts,
-stable issue codes, and paths only.
+`provided: false`. For a valid draft, a blocked input or mapping returns a readiness
+report and exit status 1. The report contains counts, stable issue codes,
+and paths.
+
+Preflight validates the DSL before it builds a readiness report. If an
+`http` or `http_assert` binding omits `request` or supplies a non-object,
+the CLI exits with status 1 and prints the field location to stderr, for
+example `/nodes/2/connector/request`. Set that field to an object with the
+intended endpoint in `url`, then rerun preflight. For a compiled ordered step,
+the diagnostic also shows the Skill line recorded during compilation when
+available. Use `validate --format json` for the structured
+`connector_request_missing` error and path. Publishing the invalid draft
+also fails.
 
 Supplied input uses trigger admission's canonical JSON copy and **1 MiB of
 canonical UTF-8 bytes**, before schema or mapping checks. Exactly 1 MiB is

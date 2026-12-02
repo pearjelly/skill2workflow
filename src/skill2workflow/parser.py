@@ -7,6 +7,7 @@ import re
 import stat
 from pathlib import Path
 from typing import Any, Dict, List, Tuple, Optional, Iterator
+from ._skill_source import MAX_SKILL_FILE_BYTES
 from .http_assertions import load_assertion_json, skill_http_assertion_binding
 from .skill_http import skill_http_action_binding
 from .input_schema import INPUT_SCHEMA_MAX_BYTES
@@ -18,7 +19,6 @@ from .agent_protocol import skill_agent_config
 
 
 from .models import SkillIR
-MAX_SKILL_FILE_BYTES = 2 * 1024 * 1024
 
 
 def parse_skill_file(path: Path) -> SkillIR:

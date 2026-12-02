@@ -54,7 +54,8 @@ release; Roadmap loop completion alone does not publish a new version.
 
 - Reject HTTP and HTTP-assertion nodes without a request object during DSL
   validation and publication, with structured `connector_request_missing`
-  diagnostics instead of a predictable execution-time failure.
+  diagnostics. The error locates the request in the DSL and includes the
+  recorded Skill line when available.
 
 - Tighten Skill inference to English whole words and explicit approval phrases,
   with Chinese approval/check vocabulary and per-step inference provenance.

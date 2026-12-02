@@ -7,6 +7,7 @@ import copy
 from typing import Any, Dict, List, Set
 from urllib.parse import urlsplit
 
+from ._skill_source import source_field_hint
 from .connectors import MAX_HTTP_ALLOWED_ORIGINS, MAX_HTTP_ORIGIN_BYTES, default_connector_binding
 from .input_schema import validate_input_schema_contract
 from .http_assertions import validate_http_assertion_binding, skill_http_assertion_binding
@@ -693,7 +694,9 @@ def _validate_http_connector_request(
     if not isinstance(request, dict):
         errors.append(_validation_error(
             "connector_request_missing",
-            f"{node.get('id')} {connector.get('id')} connector requires connector.request",
+            f"{node.get('id')} {connector.get('id')} connector requires connector.request. "
+            f"{source_field_hint(node, index, 'connector', 'request')} "
+            "Set request to an object with a url for the intended HTTP(S) endpoint.",
             ["nodes", index, "connector", "request"],
         ))
         return
