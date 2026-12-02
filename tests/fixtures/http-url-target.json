@@ -1,0 +1,19 @@
+[
+  ["https://example.invalid/审批", null, "path_encoding"],
+  ["https://example.invalid/a b", "/query/term", "path_encoding"],
+  ["https://example.invalid/审批?q=ok", "/query/term", "path_encoding"],
+  ["https://example.invalid/a\u001fb", null, "path_encoding"],
+  ["https://example.invalid/a\tb", "/query/term", "path_encoding"],
+  ["https://example.invalid/a\u007fb", null, "path_encoding"],
+  ["https://example.invalid/a%20b/%E5%AE%A1%E6%89%B9?q=%E5%AE%A1", null, null],
+  ["https://café.invalid/review", null, null],
+  ["https://xn--fsqu00a.invalid/review", null, null],
+  ["https://example.invalid?q=审批", null, "query_encoding"],
+  ["https://example.invalid/?q=two words", "/body/term", "query_encoding"],
+  ["https://example.invalid/?q=a\u007fb", null, "query_encoding"],
+  ["https://example.invalid/?q=审批", "/query/term", null],
+  ["https://example.invalid/?q=a\u007fb", "/query/term", null],
+  ["https://example.invalid/?q=a\tb", "/query/term", "query_tab"],
+  ["https://example.invalid/review?encoded=%20#审批 ? 人\t员", null, null],
+  ["https://example.invalid/#review?q=审批", null, null]
+]

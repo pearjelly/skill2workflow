@@ -152,3 +152,18 @@ def evaluate_http_assertions(payload, checks):
         if not json_scalar_equal(actual, expected):
             return "http assertion did not match"
     return None
+
+
+def _request_target_is_wire_safe(url, *, include_query=True):
+    """Match the ASCII request-target restrictions of Python's HTTP client."""
+    # urlsplit silently removes tabs, including from host/path/query. Reject
+    # them before parsing so query normalization cannot alter the destination.
+    # A fragment is never sent and does not participate in request routing.
+    if '\t' in url.partition('#')[0]:
+        return False
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    target = parsed.path + (('?' + parsed.query) if include_query and parsed.query else '')
+    return all(33 <= ord(character) <= 126 for character in target)

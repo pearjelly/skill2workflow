@@ -110,6 +110,7 @@
         panel: document.getElementById("workflow-input-panel"), summary: document.getElementById("input-contract-summary"),
         fields: document.getElementById("input-contract-fields"), schema: document.getElementById("input-schema-json"),
         schemaDetails: document.getElementById("input-schema-details"), input: document.getElementById("draft-input-json"),
+        requests: document.getElementById("check-draft-requests"),
         check: document.getElementById("check-draft-input"), clear: document.getElementById("clear-draft-input"),
         status: document.getElementById("input-preflight-status"), issues: document.getElementById("input-preflight-issues"),
       }, getWorkflow: workflowFromEditor,

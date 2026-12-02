@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from .. import service as service_module
+from .._json_values import request_json_object
+from ..preflight import HttpMappingPreflightBudgetError, build_workflow_release_request_preflight
 
 
 class WorkflowRoutes:
@@ -169,9 +171,11 @@ class WorkflowRoutes:
             return
         try:
             body = service_module.read_request_body(self)
-            payload = service_module.json.loads(body.decode("utf-8")) if body else {}
-            if not isinstance(payload, dict) or set(payload) not in ({}, {"input"}):
+            payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object) if body else {}
+            if not isinstance(payload, dict) or set(payload) - {"input", "report_version"}:
                 raise ValueError("workflow preflight request must contain an optional input object")
+            if "report_version" in payload and payload["report_version"] not in ("0.2.0", "0.3.0"):
+                raise ValueError("unsupported workflow preflight report version")
             input_present = "input" in payload
             if input_present and not isinstance(payload.get("input"), dict):
                 raise ValueError("workflow preflight request input must be an object")
@@ -191,10 +195,17 @@ class WorkflowRoutes:
                 self.runtime_service.control_plane.get_workflow(workflow_id, version),
                 input_value=payload.get("input"),
                 input_present=input_present,
+                http_mapping_checks=payload.get("report_version") == "0.2.0",
+                http_request_checks=payload.get("report_version") == "0.3.0",
+                service_http_allowed_origins=(self.runtime_service.connector_runtime.http_allowed_origins
+                                              if payload.get("report_version") == "0.3.0" else None),
             )
             encoded = service_module.json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
             if len(encoded) > service_module.MAX_WORKFLOW_PREFLIGHT_RESPONSE_BYTES:
                 raise ValueError("workflow preflight exceeds response limit")
+        except HttpMappingPreflightBudgetError:
+            self._send_json(400, {"error": "workflow preflight request rejected"})
+            return
         except ValueError as error:
             message = str(error).lower()
             if "version not found" in message:
@@ -233,18 +244,20 @@ class WorkflowRoutes:
             return
         try:
             body = service_module.read_request_body(self)
-            payload = service_module.json.loads(body.decode("utf-8"))
-            if (
-                not isinstance(payload, dict)
-                or set(payload) != {"workflow"}
-                or not isinstance(payload.get("workflow"), dict)
-            ):
-                raise ValueError(
-                    "workflow release preflight request must contain one workflow object"
+            payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
+            if not isinstance(payload, dict) or not isinstance(payload.get("workflow"), dict):
+                raise ValueError("workflow release preflight requires a workflow")
+            if payload.get("report_version") == "0.2.0" and not set(payload) - {"workflow", "report_version", "input"}:
+                response = build_workflow_release_request_preflight(
+                    payload["workflow"], payload.get("input"), input_present="input" in payload,
+                    service_http_allowed_origins=self.runtime_service.connector_runtime.http_allowed_origins,
                 )
-            response = service_module.build_workflow_release_preflight(payload["workflow"])
-            if response.get("schema_version") != service_module.WORKFLOW_RELEASE_PREFLIGHT_SCHEMA_VERSION:
-                raise ValueError("workflow release preflight schema is invalid")
+            elif set(payload) == {"workflow"}:
+                response = service_module.build_workflow_release_preflight(payload["workflow"])
+                if response.get("schema_version") != service_module.WORKFLOW_RELEASE_PREFLIGHT_SCHEMA_VERSION:
+                    raise ValueError("workflow release preflight schema is invalid")
+            else:
+                raise ValueError("unsupported workflow release preflight fields")
             encoded = service_module.json.dumps(response, ensure_ascii=False, indent=2).encode("utf-8")
             if len(encoded) > service_module.MAX_WORKFLOW_PREFLIGHT_BYTES:
                 raise ValueError("workflow release preflight exceeds response limit")

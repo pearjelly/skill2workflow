@@ -124,6 +124,10 @@ separate actions.
 
 ## Check Draft Input In The Editor
 
+Choose **Check HTTP requests** to review endpoints, origin policy, body size
+and input mappings for every HTTP tool node in the draft. A blocked result
+identifies the request field to edit. [HTTP request checks](workflow-preflight.md#http-request-checks)
+
 The inspector's **Workflow input** disclosure reviews the whole draft, not the
 selected node. A declared contract opens it automatically. It lists field names,
 types and required/optional status; **Full input schema** exposes the complete

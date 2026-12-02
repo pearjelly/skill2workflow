@@ -151,3 +151,14 @@ class DraftInputPreflightTests(TestCase):
             status, _, raw = post({'workflow': workflow()})
         self.assertEqual(status, 400)
         self.assertEqual(json.loads(raw), {'error': 'draft input preflight rejected'})
+
+    def test_opt_in_request_review_returns_a_blocked_report_for_an_incomplete_draft(self):
+        draft = workflow()
+        node = next(n for n in draft['nodes'] if n.get('connector', {}).get('id') == 'http')
+        del node['connector']['request']
+        status, _, raw = post({'workflow': draft, 'report_version': '0.3.0'})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw), build_workflow_preflight(draft, http_request_checks=True))
+        self.assertEqual(json.loads(raw)['issues'][0]['code'], 'http_request_missing')
+        self.assertEqual(post({'workflow': draft})[0], 400)
+        self.assertEqual(post({'workflow': draft, 'report_version': 'unknown'})[0], 400)

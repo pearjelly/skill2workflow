@@ -2180,7 +2180,7 @@ POST /api/v1/workflow-release-preflights
 Authorization: Bearer <single-team-token>
 ```
 
-The body is the same exact `{"workflow": <Workflow DSL object>}` envelope and
+The default body is the same exact `{"workflow": <Workflow DSL object>}` envelope and
 uses the same 1 MiB request bound. It is a side-effect-free check for an
 *unpublished* document: the service validates the DSL, inspects the empty
 trigger shape, and returns only bounded structural counts and issue paths.
@@ -2188,7 +2188,12 @@ It does not create an artifact or registry record, append an audit event,
 resolve credentials, or invoke a connector. `empty_trigger_ready: false` means
 the workflow needs trigger input; it is not a publication failure.
 
-Successful preflight returns exactly these top-level fields:
+For an HTTP request review, send `workflow`, `"report_version": "0.2.0"`
+and optionally an `input` object. The response contains `schema_version`,
+`candidate_checksum` and a nested `preflight` report. The service supplies its
+own HTTP origin policy. See [HTTP request checks](workflow-preflight.md#http-request-checks).
+
+The default preflight returns exactly these top-level fields:
 
 ```json
 {

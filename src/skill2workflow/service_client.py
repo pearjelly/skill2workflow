@@ -64,7 +64,12 @@ from .explain import (
     MAX_WORKFLOW_EXPLANATION_NODES,
     WORKFLOW_EXPLANATION_SCHEMA_VERSION,
 )
+from ._json_values import unique_json_object
+from .artifact_io import publication_candidate_checksum
 from .preflight import (
+    HTTP_REQUEST_PREFLIGHT_ISSUES, MappingHints, release_preflight_matches_input,
+    WORKFLOW_HTTP_PREFLIGHT_SCHEMA_VERSION, WORKFLOW_HTTP_REQUEST_PREFLIGHT_SCHEMA_VERSION,
+    WORKFLOW_RELEASE_REQUEST_PREFLIGHT_SCHEMA_VERSION,
     normalize_preflight_input,
     MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS,
     MAX_WORKFLOW_PREFLIGHT_ISSUES,
@@ -561,9 +566,17 @@ def fetch_workflow_preflight(
     *,
     input_value: Optional[Dict[str, object]] = None,
     input_present: bool = False,
+    http_mapping_checks: bool = False,
+    http_request_checks: bool = False,
 ) -> Dict[str, object]:
     """Run the authenticated, side-effect-free trigger preflight endpoint."""
 
+    if not isinstance(http_mapping_checks, bool):
+        raise ValueError("http_mapping_checks must be a boolean")
+    if not isinstance(http_request_checks, bool):
+        raise ValueError("http_request_checks must be a boolean")
+    if http_mapping_checks and http_request_checks:
+        raise ValueError("select only one HTTP preflight profile")
     normalized_workflow_id = _validate_workflow_ref(workflow_id, "workflow_id")
     normalized_version = _validate_workflow_ref(version, "version")
     if input_present and not isinstance(input_value, dict):
@@ -571,6 +584,10 @@ def fetch_workflow_preflight(
     if input_present and len(input_value) > MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS:
         raise ValueError("preflight input has too many properties")
     body = {"input": normalize_preflight_input(input_value)} if input_present else {}
+    if http_request_checks:
+        body["report_version"] = "0.3.0"
+    elif http_mapping_checks:
+        body["report_version"] = "0.2.0"
     payload = _post_json(
         service_url,
         token_file,
@@ -583,11 +600,14 @@ def fetch_workflow_preflight(
         not_found_message="workflow version not found",
         max_request_bytes=MAX_REMOTE_WORKFLOW_PREFLIGHT_REQUEST_BYTES,
         max_response_bytes=MAX_REMOTE_WORKFLOW_PREFLIGHT_RESPONSE_BYTES,
+        reject_duplicate_keys=True,
     )
     _validate_workflow_preflight_response(
         payload,
         workflow_id=normalized_workflow_id,
         version=normalized_version,
+        http_mapping_checks=http_mapping_checks,
+        http_request_checks=http_request_checks,
     )
     return payload
 
@@ -879,21 +899,67 @@ def post_workflow_release_preflight(
     service_url: str,
     token_file: Path,
     workflow: Dict[str, object],
+    *,
+    http_request_checks: bool = False,
+    input_value: Optional[Dict[str, object]] = None,
+    input_present: bool = False,
+    mapping_hints: Optional[MappingHints] = None,
 ) -> Dict[str, object]:
     """Validate one unpublished Workflow DSL document without storing it."""
 
+    if mapping_hints is not None:
+        mapping_hints.clear()
     if not isinstance(workflow, dict):
         raise ValueError("workflow release preflight must be a JSON object")
+    if not isinstance(http_request_checks, bool) or not isinstance(input_present, bool):
+        raise ValueError("workflow release preflight options must be boolean")
+    if (input_present or input_value is not None) and not http_request_checks:
+        raise ValueError("workflow release preflight input requires HTTP request checks")
+    if input_value is not None and not input_present:
+        raise ValueError("workflow release preflight input must be marked as provided")
     workflow_id, version = _workflow_document_identity(workflow)
+    body = {"workflow": workflow}
+    options = {}
+    if http_request_checks:
+        body["report_version"] = "0.2.0"
+        if input_present:
+            if not isinstance(input_value, dict) or len(input_value) > MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS:
+                raise ValueError("preflight input must be a bounded JSON object")
+            body["input"] = normalize_preflight_input(input_value)
+        checksum = publication_candidate_checksum(workflow)
+        options["reject_duplicate_keys"] = True
     payload = _post_json(
         service_url,
         token_file,
         "/api/v1/workflow-release-preflights",
-        {"workflow": workflow},
+        body,
         conflict_message="workflow release preflight unavailable",
         max_request_bytes=MAX_REMOTE_WORKFLOW_RELEASE_PREFLIGHT_REQUEST_BYTES,
         max_response_bytes=MAX_REMOTE_WORKFLOW_RELEASE_PREFLIGHT_RESPONSE_BYTES,
+        **options,
     )
+    if http_request_checks:
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {"schema_version", "candidate_checksum", "preflight"}
+            or payload["schema_version"] != WORKFLOW_RELEASE_REQUEST_PREFLIGHT_SCHEMA_VERSION
+            or payload["candidate_checksum"] != checksum
+            or not isinstance(payload["preflight"], dict)
+        ):
+            raise ServiceActionError()
+        report = payload["preflight"]
+        _validate_workflow_preflight_response(
+            report, workflow_id=workflow_id, version=version, http_request_checks=True, draft=True,
+        )
+        try:
+            matches = release_preflight_matches_input(
+                workflow, body.get("input"), input_present=input_present, report=report, mapping_hints=mapping_hints,
+            )
+        except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+            matches = False
+        if not matches:
+            raise ServiceActionError("release preflight findings do not match the submitted draft and input")
+        return payload
     _validate_workflow_release_preflight_response(
         payload,
         workflow_id=workflow_id,
@@ -1448,6 +1514,7 @@ def _post_json(
     not_found_message: str = "run not found",
     max_request_bytes: int = 0,
     max_response_bytes: int = MAX_SERVICE_ACTION_RESPONSE_BYTES,
+    reject_duplicate_keys: bool = False,
 ) -> Dict[str, object]:
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if max_request_bytes and len(body) > max_request_bytes:
@@ -1461,6 +1528,7 @@ def _post_json(
         conflict_message=conflict_message,
         not_found_message=not_found_message,
         max_response_bytes=max_response_bytes,
+        reject_duplicate_keys=reject_duplicate_keys,
     )
 
 
@@ -1494,6 +1562,7 @@ def _request_json(
     conflict_message: str,
     max_response_bytes: int = MAX_SERVICE_ACTION_RESPONSE_BYTES,
     not_found_message: str = "run not found",
+    reject_duplicate_keys: bool = False,
 ) -> Dict[str, object]:
     endpoint = service_endpoint(service_url, path)
     token = read_service_bearer_token(token_file)
@@ -1524,7 +1593,7 @@ def _request_json(
                 response, max_response_bytes=max_response_bytes
             ):
                 raise ServiceActionError(status_code=int(response.status))
-            return _decode_response(response, max_response_bytes=max_response_bytes)
+            return _decode_response(response, max_response_bytes=max_response_bytes, reject_duplicate_keys=reject_duplicate_keys)
     except urllib.error.HTTPError as error:
         try:
             status_code = int(error.code)
@@ -2136,11 +2205,22 @@ def _validate_workflow_preflight_response(
     *,
     workflow_id: str,
     version: str,
+    http_mapping_checks: bool = False,
+    http_request_checks: bool = False,
+    draft: bool = False,
 ) -> None:
     """Reject responses outside the fixed value-free preflight contract."""
 
     fields = {"schema_version", "workflow", "ready", "input", "summary", "nodes", "issues", "safety"}
-    if set(payload) != fields or payload.get("schema_version") != WORKFLOW_PREFLIGHT_SCHEMA_VERSION:
+    detailed_checks = http_mapping_checks or http_request_checks
+    if http_request_checks:
+        fields.add("http_requests")
+        expected_schema = WORKFLOW_HTTP_REQUEST_PREFLIGHT_SCHEMA_VERSION
+    elif http_mapping_checks:
+        expected_schema = WORKFLOW_HTTP_PREFLIGHT_SCHEMA_VERSION
+    else:
+        expected_schema = WORKFLOW_PREFLIGHT_SCHEMA_VERSION
+    if set(payload) != fields or payload.get("schema_version") != expected_schema:
         raise ServiceActionError()
     metadata = payload.get("workflow")
     if (
@@ -2148,7 +2228,8 @@ def _validate_workflow_preflight_response(
         or set(metadata) != {"id", "version", "status"}
         or metadata.get("id") != workflow_id
         or metadata.get("version") != version
-        or metadata.get("status") not in {"published", "deprecated"}
+        or not isinstance(metadata.get("status"), str)
+        or metadata.get("status") not in ({"draft"} if draft else {"published", "deprecated"})
         or not isinstance(payload.get("ready"), bool)
     ):
         raise ServiceActionError()
@@ -2162,6 +2243,7 @@ def _validate_workflow_preflight_response(
         not isinstance(input_report, dict)
         or set(input_report) != input_fields
         or not isinstance(input_report.get("provided"), bool)
+        or not isinstance(input_report.get("status"), str)
         or input_report.get("status") not in {"valid", "invalid"}
         or any(
             not _is_non_negative_integer(input_report.get(field))
@@ -2225,20 +2307,38 @@ def _validate_workflow_preflight_response(
         if (
             not isinstance(mapping, dict)
             or set(mapping) != {"status", "mapping_count", "mapped_count", "missing_required_count", "missing_optional_count"}
+            or not isinstance(mapping.get("status"), str)
             or mapping.get("status") not in {"not_applicable", "ready", "skipped", "blocked"}
             or any(not _is_non_negative_integer(mapping.get(field)) for field in ("mapping_count", "mapped_count", "missing_required_count", "missing_optional_count"))
             or mapping.get("mapping_count") > MAX_WORKFLOW_PREFLIGHT_MAPPINGS
             or mapping.get("mapped_count") + mapping.get("missing_required_count") + mapping.get("missing_optional_count") != mapping.get("mapping_count")
         ):
             raise ServiceActionError()
+    if detailed_checks and len({node["id"] for node in nodes}) != len(nodes):
+        raise ServiceActionError()
     issues = payload.get("issues")
     if not isinstance(issues, list) or len(issues) > MAX_WORKFLOW_PREFLIGHT_ISSUES:
         raise ServiceActionError()
-    for issue in issues:
+    http_codes = {"http_query_value_invalid", "http_body_parent_invalid", "http_url_too_large",
+                  "http_body_too_large", "http_mapping_invalid"}
+    allowed_codes = {"input_invalid", "required_mapping_input_missing"}
+    if detailed_checks:
+        allowed_codes.update(http_codes)
+    request_codes = set()
+    blocked_requests = {}
+    if http_request_checks:
+        request_codes = {code for code, _ in HTTP_REQUEST_PREFLIGHT_ISSUES.values()}
+        allowed_codes.update(request_codes)
+        blocked_requests = _validate_http_request_reviews(payload["http_requests"], nodes)
+        request_issues = list(blocked_requests.values())[:MAX_WORKFLOW_PREFLIGHT_ISSUES]
+        if issues[:len(request_issues)] != request_issues:
+            raise ServiceActionError()
+    for index, issue in enumerate(issues):
         if (
             not isinstance(issue, dict)
             or set(issue) != {"code", "severity", "node_id", "path"}
-            or issue.get("code") not in {"input_invalid", "required_mapping_input_missing"}
+            or not isinstance(issue.get("code"), str)
+            or issue.get("code") not in allowed_codes
             or issue.get("severity") != "error"
             or (issue.get("node_id") is not None and not _is_safe_workflow_ref(issue.get("node_id")))
             or not isinstance(issue.get("path"), list)
@@ -2246,13 +2346,23 @@ def _validate_workflow_preflight_response(
             or any(not isinstance(part, (str, int)) or isinstance(part, bool) for part in issue.get("path"))
         ):
             raise ServiceActionError()
+        if issue["code"] in request_codes and index >= min(len(blocked_requests), MAX_WORKFLOW_PREFLIGHT_ISSUES):
+            raise ServiceActionError()
+        if issue["code"] in http_codes:
+            matching = [node for node in nodes if node["id"] == issue["node_id"]]
+            if (len(matching) != 1 or matching[0]["type"] != "tool_call"
+                    or not matching[0]["connector"] or matching[0]["connector"]["id"] not in {"http", "http_assert"}
+                    or matching[0]["input_mapping"]["status"] != "blocked"
+                    or issue["node_id"] in blocked_requests
+                    or issue["path"] != ["connector", "request", "input_mapping"]):
+                raise ServiceActionError()
     safety = payload.get("safety")
-    if safety != {
+    if not isinstance(safety, dict) or safety != {
         "side_effect_free": True,
         "connector_calls": False,
         "credentials_resolved": False,
         "raw_values_included": False,
-    }:
+    } or any(not isinstance(value, bool) for value in safety.values()):
         raise ServiceActionError()
     if (
         summary["node_count"] != len(nodes)
@@ -2260,8 +2370,11 @@ def _validate_workflow_preflight_response(
         or summary["connector_node_count"] != sum(1 for node in nodes if node["connector"] is not None)
         or summary["side_effecting_node_count"] != sum(1 for node in nodes if node["connector"] is not None and node["connector"]["external_side_effect"])
         or summary["mapping_count"] != sum(node["input_mapping"]["mapping_count"] for node in nodes)
-        or summary["blocked_node_count"] != sum(1 for node in nodes if node["input_mapping"]["status"] == "blocked")
+        or summary["blocked_node_count"] != sum(
+            1 for node in nodes if node["input_mapping"]["status"] == "blocked" or node["id"] in blocked_requests
+        )
         or payload["ready"] != (input_report["status"] == "valid" and not issues)
+        or (payload["ready"] and summary["blocked_node_count"] != 0)
     ):
         raise ServiceActionError()
 
@@ -3540,13 +3653,14 @@ def _decode_response(
     response,
     *,
     max_response_bytes: int = MAX_SERVICE_ACTION_RESPONSE_BYTES,
+    reject_duplicate_keys: bool = False,
 ) -> Dict[str, object]:
     body = response.read(max_response_bytes + 1)
     if len(body) > max_response_bytes:
         raise ServiceActionError()
     try:
-        payload = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        payload = json.loads(body.decode("utf-8"), object_pairs_hook=unique_json_object if reject_duplicate_keys else None)
+    except (ValueError, RecursionError) as error:
         raise ServiceActionError() from error
     if not isinstance(payload, dict):
         raise ServiceActionError()
@@ -3839,3 +3953,28 @@ def _error_message(
         413: "service action body is too large",
         503: "service unavailable",
     }.get(status_code, "service action failed")
+
+
+def _validate_http_request_reviews(reviews, nodes):
+    """Verify ordered coverage of every built-in HTTP tool node and derive its issue."""
+    http_nodes = [
+        node for node in nodes if node["type"] == "tool_call" and node["connector"]
+        and node["connector"]["id"] in {"http", "http_assert"}
+    ]
+    if not isinstance(reviews, list) or len(reviews) != len(http_nodes):
+        raise ServiceActionError()
+    blocked = {}
+    for review, node in zip(reviews, http_nodes):
+        if (
+            not isinstance(review, dict) or set(review) != {"node_id", "status"}
+            or review["node_id"] != node["id"] or not isinstance(review["status"], str)
+        ):
+            raise ServiceActionError()
+        status = review["status"]
+        if status == "configured":
+            continue
+        if status not in HTTP_REQUEST_PREFLIGHT_ISSUES:
+            raise ServiceActionError()
+        code, path = HTTP_REQUEST_PREFLIGHT_ISSUES[status]
+        blocked[node["id"]] = {"code": code, "severity": "error", "node_id": node["id"], "path": list(path)}
+    return blocked

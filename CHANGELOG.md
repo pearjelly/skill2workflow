@@ -8,6 +8,11 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ### Changed
 
+- Add opt-in `--http-request-checks` for local, bundle and authenticated
+  workflow preflights, including unpublished candidates. The installed editor
+  can run the local check. Incomplete HTTP drafts produce field-level
+  diagnostics in this profile and still fail publication.
+
 - Render decision guidance as normal sentence-case inspector help; preserve
   uppercase styling for short section labels.
   Record user-approved Inter detector exceptions scoped to the editor and

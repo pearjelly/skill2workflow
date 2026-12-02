@@ -176,6 +176,7 @@ _LOCAL_WORKFLOW_VALIDATION_MAX_RESPONSE_BYTES = 32 * 1024
 _LOCAL_WORKFLOW_VALIDATION_MAX_ERRORS = 100
 _LOCAL_WORKFLOW_VALIDATION_CODE_PATTERN = re.compile(r"^[a-z0-9_]{1,64}$")
 _DRAFT_INPUT_PREFLIGHT_PATH = "/api/v1/draft-input-preflights"
+_DRAFT_MAPPING_MEDIA = "application/vnd.skill2workflow.draft-mapping-review.v1+json"
 _DRAFT_INPUT_PREFLIGHT_MAX_REQUEST_BYTES = MAX_WORKFLOW_ARTIFACT_BYTES + MAX_TRIGGER_INPUT_BYTES + 1024
 
 
@@ -1217,7 +1218,8 @@ def serve_ui(
                 payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_draft_preflight_object,
                                      parse_constant=_draft_preflight_constant)
                 if (not isinstance(payload, dict) or 'workflow' not in payload
-                        or set(payload) - {'workflow', 'input'}):
+                        or set(payload) - {'workflow', 'input', 'report_version'}
+                        or ('report_version' in payload and payload['report_version'] not in ('0.2.0', '0.3.0'))):
                     raise ValueError("invalid envelope")
                 workflow = payload['workflow']
                 encoded = json.dumps(workflow, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
@@ -1225,14 +1227,25 @@ def serve_ui(
                     raise ValueError("workflow too large")
                 supplied = normalize_trigger_input(payload.get('input', {}))
                 json.dumps(supplied, ensure_ascii=False, allow_nan=False)
-                report = build_workflow_preflight(workflow, supplied, input_present='input' in payload)
+                accepts = (part.strip().lower() for value in self.headers.get_all('Accept', []) for part in value.split(','))
+                indices = [] if 'report_version' in payload and _DRAFT_MAPPING_MEDIA in accepts else None
+                report = build_workflow_preflight(workflow, supplied, input_present='input' in payload,
+                                                  http_mapping_checks=payload.get('report_version') == '0.2.0',
+                                                  http_request_checks=payload.get('report_version') == '0.3.0',
+                                                  mapping_indices=indices)
                 response = json.dumps(report, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
                 if len(response) > MAX_WORKFLOW_PREFLIGHT_BYTES:
                     raise ValueError("report too large")
+                if indices is not None:
+                    # At most 64 integers (0..1999) or null, plus fixed JSON framing.
+                    response = b'{"report":' + response + b',"mapping_indices":' + json.dumps(
+                        indices, separators=(',', ':')).encode('ascii') + b'}'
+                    if len(response) > MAX_WORKFLOW_PREFLIGHT_BYTES + 512:
+                        raise ValueError("mapping review too large")
             except (ValueError, TypeError, UnicodeError, OverflowError, RecursionError):
                 self._write_json(400, rejected)
                 return
-            self._write_json(200, response, content_type="application/json")
+            self._write_json(200, response, content_type=_DRAFT_MAPPING_MEDIA if indices is not None else "application/json")
 
         def _serve_local_workflow_validation(self):
             if self.headers.get("Transfer-Encoding"):

@@ -116,6 +116,14 @@ def main(argv=None) -> int:
         return 1
 
 
+def _http_preflight_options(command):
+    profile = command.add_mutually_exclusive_group()
+    profile.add_argument("--http-request-checks", action="store_true",
+                         help="Check HTTP endpoints, request metadata, origin policies, bodies and input mappings offline")
+    profile.add_argument("--http-mapping-checks", action="store_true",
+                         help="Check HTTP input mappings without the static request review")
+
+
 def _main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="skill2workflow")
     parser.add_argument(
@@ -203,6 +211,7 @@ def _main(argv=None) -> int:
         "preflight",
         help="Check trigger input and connector mappings without executing a workflow",
     )
+    _http_preflight_options(preflight_cmd)
     preflight_cmd.add_argument("workflow", type=Path)
     preflight_cmd.add_argument("--input", type=Path)
     preflight_cmd.add_argument("--format", choices=["json", "text"], default="json")
@@ -244,6 +253,7 @@ def _main(argv=None) -> int:
         "bundle-preflight",
         help="Verify a Workflow DSL bundle and check trigger input without side effects",
     )
+    _http_preflight_options(bundle_preflight_cmd)
     bundle_preflight_cmd.add_argument("bundle", type=Path)
     bundle_preflight_cmd.add_argument("--input", type=Path)
     bundle_preflight_cmd.add_argument("--format", choices=["json", "text"], default="json")
@@ -877,6 +887,8 @@ def _main(argv=None) -> int:
         "service-workflow-preflight",
         help="Check trigger input and mappings through the authenticated service",
     )
+    _http_preflight_options(service_preflight_cmd)
+    service_preflight_cmd.add_argument("--format", choices=["json", "text"], default="json")
     service_preflight_cmd.add_argument("workflow_id")
     service_preflight_cmd.add_argument("--version", required=True)
     service_preflight_cmd.add_argument("--input", type=Path)
@@ -890,6 +902,14 @@ def _main(argv=None) -> int:
     service_release_cmd.add_argument("workflow", type=Path)
     service_release_cmd.add_argument("--service-url", required=True)
     service_release_cmd.add_argument("--auth-token-file", type=Path, required=True)
+
+    bundle_release_preflight_cmd = subparsers.add_parser(
+        "bundle-service-release-preflight", help="Review a verified bundle under the service HTTP policy"
+    )
+    bundle_release_preflight_cmd.add_argument("bundle", type=Path)
+    bundle_release_preflight_cmd.add_argument("--service-url", required=True)
+    bundle_release_preflight_cmd.add_argument("--auth-token-file", type=Path, required=True)
+    bundle_release_preflight_cmd.set_defaults(func=cmd_bundle_service_release_preflight)
 
     service_release_preflight_cmd = subparsers.add_parser(
         "service-workflow-release-preflight",
@@ -913,6 +933,10 @@ def _main(argv=None) -> int:
         "authoring-service-release-preflight",
         help="Verify a private authoring set, then preflight it through the authenticated service",
     )
+    for command in (service_release_preflight_cmd, authoring_service_release_preflight_cmd, bundle_release_preflight_cmd):
+        command.add_argument("--http-request-checks", action="store_true", help="Review requests under the service HTTP policy")
+        command.add_argument("--input", type=Path)
+        command.add_argument("--format", choices=["json", "text"], default="json")
     authoring_service_release_preflight_cmd.add_argument("output_dir", type=Path)
     authoring_service_release_preflight_cmd.add_argument("--service-url", required=True)
     authoring_service_release_preflight_cmd.add_argument(
@@ -1390,19 +1414,28 @@ def cmd_explain(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_preflight(args: argparse.Namespace) -> int:
-    workflow = _load_json(args.workflow)
-    input_value = _load_json(args.input) if args.input else None
+def _local_preflight(args, workflow, supplied):
+    hints = {} if args.format == "text" else None
     report = build_workflow_preflight(
-        workflow,
-        input_value=input_value,
-        input_present=args.input is not None,
+        workflow, supplied, input_present=args.input is not None, http_request_checks=args.http_request_checks,
+        http_mapping_checks=args.http_mapping_checks, mapping_hints=hints,
     )
+    return _print_preflight(args, report, workflow, supplied, hints)
+
+
+def _print_preflight(args, report, workflow=None, supplied=None, hints=None):
     if args.format == "text":
-        print(render_workflow_preflight_text(report), end="")
+        draft = workflow or {}
+        print(render_workflow_preflight_text(report, local_nodes=draft.get("nodes", ()),
+                                             input_schema=draft.get("input_schema"), local_input=supplied,
+                                             mapping_hints=hints), end="")
     else:
         _print_json(report)
     return 0 if report["ready"] else 1
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    return _local_preflight(args, _load_json(args.workflow), _load_json(args.input) if args.input else None)
 
 
 def cmd_bundle_create(args: argparse.Namespace) -> int:
@@ -1437,18 +1470,7 @@ def cmd_bundle_diff(args: argparse.Namespace) -> int:
 
 
 def cmd_bundle_preflight(args: argparse.Namespace) -> int:
-    workflow = load_verified_workflow_bundle(args.bundle)
-    input_value = _load_bundle_input(args.input)
-    report = build_workflow_preflight(
-        workflow,
-        input_value=input_value,
-        input_present=args.input is not None,
-    )
-    if args.format == "text":
-        print(render_workflow_preflight_text(report), end="")
-    else:
-        _print_json(report)
-    return 0 if report["ready"] else 1
+    return _local_preflight(args, load_verified_workflow_bundle(args.bundle), _load_bundle_input(args.input))
 
 
 def cmd_bundle_run(args: argparse.Namespace) -> int:
@@ -2129,16 +2151,21 @@ def cmd_service_workflow_explain(args: argparse.Namespace) -> int:
 
 
 def cmd_service_workflow_preflight(args: argparse.Namespace) -> int:
-    return _service_preflight_action(
-        lambda: fetch_workflow_preflight(
-            args.service_url,
-            args.auth_token_file,
-            args.workflow_id,
-            args.version,
-            input_value=_load_json(args.input) if args.input else None,
-            input_present=args.input is not None,
+    profile = {}
+    if args.http_request_checks:
+        profile["http_request_checks"] = True
+    elif args.http_mapping_checks:
+        profile["http_mapping_checks"] = True
+    try:
+        report = fetch_workflow_preflight(
+            args.service_url, args.auth_token_file, args.workflow_id, args.version,
+            input_value=_load_json(args.input) if args.input else None, input_present=args.input is not None,
+            **profile,
         )
-    )
+    except OSError:
+        print("service action failed", file=sys.stderr)
+        return 1
+    return _print_preflight(args, report)
 
 
 def cmd_service_workflow_publish(args: argparse.Namespace) -> int:
@@ -2152,13 +2179,7 @@ def cmd_service_workflow_publish(args: argparse.Namespace) -> int:
 
 
 def cmd_service_workflow_release_preflight(args: argparse.Namespace) -> int:
-    return _service_action(
-        lambda: post_workflow_release_preflight(
-            args.service_url,
-            args.auth_token_file,
-            _load_json(args.workflow),
-        )
-    )
+    return _candidate_preflight(args, _load_json(args.workflow))
 
 
 def cmd_service_workflow_release_target_review(args: argparse.Namespace) -> int:
@@ -2171,14 +2192,12 @@ def cmd_service_workflow_release_target_review(args: argparse.Namespace) -> int:
     )
 
 
+def cmd_bundle_service_release_preflight(args: argparse.Namespace) -> int:
+    return _candidate_preflight(args, load_verified_workflow_bundle(args.bundle))
+
+
 def cmd_authoring_service_release_preflight(args: argparse.Namespace) -> int:
-    return _service_action(
-        lambda: post_workflow_release_preflight(
-            args.service_url,
-            args.auth_token_file,
-            load_verified_authoring_workflow(args.output_dir),
-        )
-    )
+    return _candidate_preflight(args, load_verified_authoring_workflow(args.output_dir))
 
 
 def cmd_authoring_service_release_target_review(args: argparse.Namespace) -> int:
@@ -2529,17 +2548,22 @@ def _service_action(callback) -> int:
         return 1
 
 
-def _service_preflight_action(callback) -> int:
-    try:
-        result = callback()
+def _candidate_preflight(args, workflow):
+    if not args.http_request_checks:
+        if args.input or args.format == "text":
+            raise ValueError("--input and --format text require --http-request-checks for release preflight")
+        return _service_action(lambda: post_workflow_release_preflight(args.service_url, args.auth_token_file, workflow))
+    supplied = _load_json(args.input) if args.input else None
+    hints = {} if args.format == "text" else None
+    result = post_workflow_release_preflight(
+        args.service_url, args.auth_token_file, workflow, http_request_checks=True,
+        input_value=supplied, input_present=args.input is not None, mapping_hints=hints,
+    )
+    if args.format == "json":
         _print_json(result)
-        return 0 if result.get("ready") is True else 1
-    except ValueError as error:
-        print(str(error), file=sys.stderr)
-        return 1
-    except OSError:
-        print("service action failed", file=sys.stderr)
-        return 1
+        return 0 if result["preflight"]["ready"] else 1
+    print("Candidate SHA-256:", result["candidate_checksum"])
+    return _print_preflight(args, result["preflight"], workflow, supplied, hints)
 
 
 def _service_probe_action(service_url: str) -> int:

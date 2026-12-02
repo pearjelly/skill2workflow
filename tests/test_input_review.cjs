@@ -39,7 +39,7 @@ function invalid(workflow, code, errorPath) {
   return result;
 }
 function setup(fetcher) {
-  const elements = Object.fromEntries(['panel', 'summary', 'fields', 'schema', 'schemaDetails', 'input', 'check', 'clear', 'status', 'issues'].map(key => [key, new Element()]));
+  const elements = Object.fromEntries(['panel', 'summary', 'fields', 'schema', 'schemaDetails', 'input', 'check', 'requests', 'clear', 'status', 'issues'].map(key => [key, new Element()]));
   const context = { window: {}, document: { createElement: () => new Element() }, TextEncoder, TextDecoder,
     AbortController, fetch: fetcher || (async () => response(report(context.workflow))), workflow: draft() };
   vm.createContext(context);
@@ -268,4 +268,21 @@ test('static hosting, malformed and unsafe responses do not claim validation pas
       assert.match(elements.status.textContent, /Static hosting/);
     }
   }
+});
+
+test('HTTP review requests 0.3 and shows the location for the selected draft', async () => {
+  let submitted;
+  const {context, elements} = setup(async (_url, options) => {
+    submitted = JSON.parse(options.body);
+    const result = report(context.workflow, false);
+    result.schema_version = 'skill2workflow-workflow-preflight-0.3.0';
+    result.http_requests = [{node_id: 'submit', status: 'missing_request'}];
+    result.issues = [{code: 'http_request_missing', severity: 'error', node_id: 'submit', path: ['connector', 'request']}];
+    return response(result);
+  });
+  Object.assign(context.workflow.nodes[0], {type: 'tool_call', connector: {id: 'http'}});
+  await elements.requests.events.click();
+  assert.equal(submitted.report_version, '0.3.0');
+  assert.equal(elements.status.dataset.state, 'blocked');
+  assert.match(text(elements.issues), /\/nodes\/0\/connector\/request/);
 });
