@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import http.client
 import json
 import socket
 import urllib.error
@@ -12,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple, Protocol, Iterable, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from ._array_index import bounded_array_index
 from .credentials import CredentialResolutionError
 from .http_assertions import evaluate_http_assertions, validate_http_assertion_binding
 from .agent_protocol import AGENT_PROTOCOL_VERSION, agent_node_errors, agent_request
@@ -278,6 +280,8 @@ BUILTIN_CONNECTOR_IDS = frozenset(str(manifest["id"]) for manifest in DEFAULT_CO
 
 class ConnectorExecutionError(Exception):
     """Raised when a connector binding cannot be executed."""
+
+    mapping_index: Optional[int] = None  # Only failures inside a single HTTP mapping have an ordinal.
 
 
 class _HTTPRedirectRejected(Exception):
@@ -685,26 +689,8 @@ def _execute_http_connector(
     _validate_http_destination(url, request_spec.get("allowed_origins"))
     _apply_http_credentials(binding.get("credentials", []), headers, credential_provider)
     _validate_http_request_metadata(url, method, headers)
-    data = None
-    if body is not None:
-        try:
-            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        except (
-            TypeError,
-            ValueError,
-            OverflowError,
-            RecursionError,
-            UnicodeError,
-        ) as error:
-            # The exception text can include a repr of a mapped value.  Keep
-            # the durable connector failure fixed and value-free.
-            raise ConnectorExecutionError(
-                "http connector request.body must be JSON serializable"
-            ) from error
-        if len(data) > MAX_HTTP_PAYLOAD_BYTES:
-            raise ConnectorExecutionError(
-                f"http connector request body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes"
-            )
+    data = _encode_http_request_body(body)
+    if data is not None:
         if not any(key.lower() == "content-type" for key in headers):
             headers["Content-Type"] = "application/json"
     _validate_http_request_metadata(url, method, headers)
@@ -903,9 +889,13 @@ def _validate_http_destination(
 
 def _normalize_http_origin(value: str, label: str, require_origin: bool = False) -> str:
     try:
-        if len(value.encode("utf-8")) > MAX_HTTP_ORIGIN_BYTES:
+        if require_origin and len(value.encode("utf-8")) > MAX_HTTP_ORIGIN_BYTES:
             raise ConnectorExecutionError(f"{label} exceeds {MAX_HTTP_ORIGIN_BYTES} bytes")
         parsed = urlsplit(value)
+        # A request's path and query are not part of its origin. The complete
+        # URL has its own runtime byte bound, before and after input mapping.
+        if not require_origin and len(f"{parsed.scheme}://{parsed.netloc}".encode("utf-8")) > MAX_HTTP_ORIGIN_BYTES:
+            raise ConnectorExecutionError(f"{label} origin exceeds {MAX_HTTP_ORIGIN_BYTES} bytes")
         hostname = parsed.hostname
         port = parsed.port
     except (UnicodeError, ValueError) as error:
@@ -980,30 +970,14 @@ def _string_map(value: object) -> Dict[str, str]:
 
 
 def _apply_http_credentials(credentials: object, headers: Dict[str, str], credential_provider) -> None:
-    if credentials in (None, []):
-        return
-    if not isinstance(credentials, list):
-        raise ConnectorExecutionError("connector.credentials must be a list")
-
-    for index, credential in enumerate(credentials):
-        if not isinstance(credential, dict):
-            raise ConnectorExecutionError(f"connector.credentials[{index}] must be an object")
-        target = str(credential.get("target") or "")
-        if target != "header":
-            raise ConnectorExecutionError(f"connector.credentials[{index}].target must be header")
-        name = str(credential.get("name") or "")
-        if not name:
-            raise ConnectorExecutionError(f"connector.credentials[{index}].name is required")
-        handle = str(credential.get("handle") or "")
-        if not handle:
-            raise ConnectorExecutionError(f"connector.credentials[{index}].handle is required")
+    for name, handle, prefix in _normalize_http_credentials(credentials):
         if credential_provider is None:
             raise ConnectorExecutionError(f"credential handle not found: {handle}")
         try:
             value = credential_provider.resolve(handle)
         except CredentialResolutionError as error:
             raise ConnectorExecutionError(str(error)) from error
-        headers[name] = f"{credential.get('prefix', '') or ''}{value}"
+        headers[name] = f"{prefix}{value}"
 
 
 def _mapped_http_request(request_spec: Dict[str, Any], context: object):
@@ -1012,15 +986,24 @@ def _mapped_http_request(request_spec: Dict[str, Any], context: object):
         return str(request_spec.get("url") or ""), request_spec.get("body"), {}
 
     mappings = _normalize_input_mapping(input_mapping)
-    body = copy.deepcopy(request_spec.get("body"))
+    body: Any
+    original_body = request_spec.get("body")
+    context_root = context if isinstance(context, dict) else {}
     body_mapped = any(mapping["target_kind"] == "body" for mapping in mappings)
     if body_mapped:
-        if body is None:
-            body = {}
-        if not isinstance(body, dict):
+        if original_body is not None and not isinstance(original_body, dict):
             raise ConnectorExecutionError(
                 "http connector request.body must be an object when body input_mapping is used"
             )
+        # JSON documents have no shared container identities. Direct Python
+        # callers can supply aliases/cycles or non-JSON objects; retain their
+        # historical deepcopy semantics instead of changing alias behavior.
+        use_overlay = (_plain_unaliased_json_tree(original_body)
+                       and _plain_unaliased_json_tree(context_root.get("input")))
+        if use_overlay:
+            overlay = _BodyMappingOverlay(original_body if original_body is not None else {})
+        else:
+            body = copy.deepcopy(original_body) if original_body is not None else {}
 
     url = str(request_spec.get("url") or "")
     query_parts = None
@@ -1032,37 +1015,47 @@ def _mapped_http_request(request_spec: Dict[str, Any], context: object):
             raise ConnectorExecutionError("http connector request.url is invalid") from error
         query_parts = parse_qsl(query_url.query, keep_blank_values=True)
 
-    context_root = context if isinstance(context, dict) else {}
     mapped_keys = []
-    for mapping in mappings:
-        value = _json_pointer_get(context_root, mapping["from"])
-        if value is _MISSING:
-            if mapping["required"]:
-                raise ConnectorExecutionError(f"required input mapping value missing: {mapping['from']}")
-            continue
-        if mapping["target_kind"] == "body":
-            _json_pointer_set_body(cast(Dict[str, Any], body), mapping["to"], copy.deepcopy(value))
-        else:
-            query_value = _query_string_value(value)
-            query_parts = [
-                (key, existing)
-                for key, existing in (query_parts or [])
-                if key != mapping["query_key"]
-            ]
-            query_parts.append((mapping["query_key"], query_value))
+    for index, mapping in enumerate(mappings):
+        try:
+            value = _json_pointer_get(context_root, mapping["from"])
+            if value is _MISSING:
+                if mapping["required"]:
+                    raise ConnectorExecutionError(f"required input mapping value missing: {mapping['from']}")
+                continue
+            if mapping["target_kind"] == "body":
+                if not use_overlay:
+                    _json_pointer_set_body(body, mapping["to"], copy.deepcopy(value))
+                elif not overlay.set(_json_pointer_tokens(mapping["to"])[1:], value):
+                    raise ConnectorExecutionError(
+                        f"input mapping target parent is not an object: /body/{overlay.invalid_token}"
+                    )
+            else:
+                query_value = _query_string_value(value)
+                query_parts = _replace_query_parameter(query_parts or [], mapping["query_key"], query_value)
+        except ConnectorExecutionError as error:
+            error.mapping_index = index
+            raise
         mapped_keys.append(_input_key(mapping["from"]))
 
     mapped_keys = sorted({key for key in mapped_keys if key})
     if query_url is not None:
-        url = urlunsplit(
-            (
-                query_url.scheme,
-                query_url.netloc,
-                query_url.path,
-                urlencode(query_parts or [], doseq=True),
-                query_url.fragment,
-            )
-        )
+        url = _bounded_query_url(query_url, query_parts or [])
+    if body_mapped and use_overlay:
+        # Count the final body before copying repeated mapped values. A small
+        # input may otherwise expand into an arbitrarily large in-memory body
+        # long before the existing HTTP payload limit is checked.
+        try:
+            body_bytes = 0
+            for chunk in _body_overlay_json_chunks(overlay):
+                body_bytes += len(chunk.encode("utf-8"))
+                if body_bytes > MAX_HTTP_PAYLOAD_BYTES:
+                    raise _HttpRequestBodyTooLarge()
+        except (TypeError, ValueError, OverflowError, RecursionError, UnicodeError) as error:
+            raise ConnectorExecutionError("http connector request.body must be JSON serializable") from error
+        body = _materialize_body_overlay(overlay)
+    elif not body_mapped:
+        body = copy.deepcopy(original_body)
     return url, body, {
         "status": "applied" if mapped_keys else "skipped",
         "input_keys": mapped_keys,
@@ -1140,9 +1133,9 @@ def _json_pointer_get(root: object, pointer: str):
                 return _MISSING
             current = current[token]
             continue
-        if isinstance(current, list) and token.isdigit():
-            index = int(token)
-            if index >= len(current):
+        if isinstance(current, list):
+            index = bounded_array_index(token, len(current))
+            if index is None:
                 return _MISSING
             current = current[index]
             continue
@@ -1181,3 +1174,218 @@ def _timeout_seconds(value: object) -> float:
     if isinstance(value, (int, float)) and value > 0:
         return float(value) / 1000
     return 5.0
+
+
+class _HttpRequestBodyTooLarge(ConnectorExecutionError):
+    def __init__(self):
+        super().__init__(f"http connector request body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes")
+
+
+def _encode_http_request_body(body: object) -> Optional[bytes]:
+    """Use the existing outbound JSON representation and byte limit."""
+    if body is None:
+        return None
+    try:
+        data = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        # JSON and Unicode exception text can contain request values.
+        raise ConnectorExecutionError("http connector request.body must be JSON serializable") from None
+    if len(data) > MAX_HTTP_PAYLOAD_BYTES:
+        raise _HttpRequestBodyTooLarge()
+    return data
+
+
+def _validated_http_request_host(url: str) -> str:
+    """Validate the host that urllib will hand to the transport, without I/O."""
+    try:
+        # Request unquotes the authority. The connection constructor then
+        # splits the port and validates the host without opening a socket.
+        authority = urllib.request.Request(url).host
+        connection = http.client.HTTPConnection(authority)
+        if not connection.host or not 0 <= connection.port <= 65535:
+            raise ValueError
+        if not connection.host.isascii():
+            connection.host.encode("idna")
+    except (http.client.InvalidURL, TypeError, ValueError):
+        raise ConnectorExecutionError("http connector request metadata is invalid") from None
+    return authority
+
+
+def _http_wire_header_error(
+    headers: Dict[str, str], request_host: str, pending_names: Iterable[str] = (),
+) -> Optional[str]:
+    """Return the failing field, deferring values supplied by unresolved handles."""
+    pending = dict.fromkeys(pending_names)
+    projected = {**headers, **pending} if pending else headers
+    # Credential writes replace exact keys first. urllib.Request then folds
+    # each name in order; a later differently cased key can still win.
+    effective = {name.capitalize(): value for name, value in projected.items()}
+    # The direct urllib handler inserts Host if absent, and always replaces
+    # Connection with a fixed ASCII value.
+    if "Host" not in effective:
+        try:
+            request_host.encode("latin-1")
+        except UnicodeEncodeError:
+            return "url"
+    effective.pop("Connection", None)
+    try:
+        for value in effective.values():
+            if value is not None:
+                value.encode("latin-1")
+    except UnicodeEncodeError:
+        return "headers"
+    return None
+
+
+def _bounded_query_url(parsed, parts):
+    """Encode the final query incrementally under the existing URL limit."""
+    base = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, '', parsed.fragment))
+    size = len(base.encode('utf-8')) + (1 if parts else 0)
+    encoded_parts: List[str] = []
+    for key, value in parts:
+        # Percent encoding never produces fewer bytes than source characters.
+        # This avoids encoding a single arbitrarily large mapped value first.
+        if len(key) > MAX_HTTP_URL_BYTES or len(value) > MAX_HTTP_URL_BYTES:
+            raise ConnectorExecutionError(f"http connector request URL exceeds {MAX_HTTP_URL_BYTES} bytes")
+        try:
+            encoded = urlencode([(key, value)], doseq=True)
+        except UnicodeError:
+            raise ConnectorExecutionError("http connector query input mapping must be valid UTF-8") from None
+        size += len(encoded) + (1 if encoded_parts else 0)
+        if size > MAX_HTTP_URL_BYTES:
+            raise ConnectorExecutionError(f"http connector request URL exceeds {MAX_HTTP_URL_BYTES} bytes")
+        encoded_parts.append(encoded)
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, '&'.join(encoded_parts), parsed.fragment))
+
+
+def _plain_unaliased_json_tree(value):
+    """Identify JSON trees without Python-only alias or subclass semantics."""
+    pending, seen = [value], set()
+    while pending:
+        current = pending.pop()
+        if type(current) in (dict, list):
+            identity = id(current)
+            if identity in seen:
+                return False
+            seen.add(identity)
+            if type(current) is dict:
+                if any(type(key) is not str for key in current):
+                    return False
+                pending.extend(current.values())
+            else:
+                pending.extend(current)
+        elif current is not None and type(current) not in (str, int, float, bool):
+            return False
+    return True
+
+
+class _BodyMappingOverlay:
+    """Copy-on-write view used to size a body before copying mapped values."""
+
+    def __init__(self, base):
+        self.base = base
+        self.changes = {}
+        self.invalid_token = None
+
+    def set(self, tokens, value):
+        current = self
+        for token in tokens[:-1]:
+            existing = current.changes.get(token, _MISSING)
+            if existing is _MISSING:
+                existing = current.base.get(token)
+            if existing is None:
+                existing = _BodyMappingOverlay({})
+            elif isinstance(existing, dict):
+                existing = _BodyMappingOverlay(existing)
+            elif not isinstance(existing, _BodyMappingOverlay):
+                self.invalid_token = token
+                return False
+            current.changes[token] = existing
+            current = existing
+        current.changes[tokens[-1]] = value
+        return True
+
+    def items(self):
+        for key, value in self.base.items():
+            yield key, self.changes.get(key, value)
+        for key, value in self.changes.items():
+            if key not in self.base:
+                yield key, value
+
+
+def _body_overlay_json_chunks(overlay):
+    """Emit runtime-compatible JSON without materializing the mapped body."""
+    stack = [[iter(overlay.items()), True]]
+    yield '{'
+    while stack:
+        try:
+            key, value = next(stack[-1][0])
+        except StopIteration:
+            stack.pop()
+            yield '}'
+            continue
+        if not stack[-1][1]:
+            yield ', '
+        stack[-1][1] = False
+        # json.dumps permits numeric, boolean and null keys by converting them
+        # to JSON strings. Keep direct Python connector calls compatible too.
+        yield (json.dumps(key, ensure_ascii=False) if isinstance(key, str)
+               else json.dumps({key: None}, ensure_ascii=False)[1:-7])
+        yield ': '
+        if isinstance(value, _BodyMappingOverlay):
+            yield '{'
+            stack.append([iter(value.items()), True])
+        else:
+            yield json.dumps(value, ensure_ascii=False)
+
+
+def _materialize_body_overlay(overlay):
+    """Copy only final values after the bounded JSON size check succeeds."""
+    result: Dict[str, Any] = {}
+    stack = [(result, iter(overlay.items()))]
+    while stack:
+        target, items = stack[-1]
+        try:
+            key, value = next(items)
+        except StopIteration:
+            stack.pop()
+            continue
+        if isinstance(value, _BodyMappingOverlay):
+            child: Dict[str, Any] = {}
+            target[key] = child
+            stack.append((child, iter(value.items())))
+        else:
+            target[key] = copy.deepcopy(value)
+    return result
+
+
+def _replace_query_parameter(parts, key, value):
+    return [(name, existing) for name, existing in parts if name != key] + [(key, value)]
+
+
+def _normalize_http_credentials(credentials: object) -> List[Tuple[str, str, object]]:
+    if credentials in (None, []):
+        return []
+    if not isinstance(credentials, list):
+        raise ConnectorExecutionError("connector.credentials must be a list")
+
+    # Validate every descriptor before resolving any handle. Providers may
+    # contact external token services, so a later malformed descriptor must
+    # not trigger an earlier credential lookup.
+    normalized = []
+    for index, credential in enumerate(credentials):
+        if not isinstance(credential, dict):
+            raise ConnectorExecutionError(f"connector.credentials[{index}] must be an object")
+        target = str(credential.get("target") or "")
+        if target != "header":
+            raise ConnectorExecutionError(f"connector.credentials[{index}].target must be header")
+        name = str(credential.get("name") or "")
+        if not name:
+            raise ConnectorExecutionError(f"connector.credentials[{index}].name is required")
+        handle = str(credential.get("handle") or "")
+        if not handle:
+            raise ConnectorExecutionError(f"connector.credentials[{index}].handle is required")
+        if not _is_http_token(name):
+            raise ConnectorExecutionError("http connector request headers contain invalid characters")
+        normalized.append((name, handle, credential.get("prefix", "") or ""))
+    return normalized

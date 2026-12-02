@@ -1,0 +1,22 @@
+[
+  ["https://example.invalid/review", null],
+  ["HTTPS://example.invalid/Review", "scheme_case"],
+  ["hTtP://[::1]:8080/Review", "scheme_case"],
+  ["https://example.invalid:/review", null],
+  ["https://example.invalid:0/review", null],
+  ["https://example.invalid:65535/review", null],
+  ["https://example.invalid:00443/review", null],
+  ["http://[::1]:8080/review", null],
+  ["http://[::1]/review", null],
+  ["https://example.invalid/review:65536?owner=team@example.invalid#port:service", null],
+  ["https://example.invalid:65536/review", "port_range"],
+  ["https://example.invalid:service/review", "port_syntax"],
+  ["https://example.invalid:+443/review", "port_syntax", "parser-dependent"],
+  ["https://example.invalid:44_3/review", "port_syntax", "parser-dependent"],
+  ["https://example.invalid:-0/review", "port_syntax", "parser-dependent"],
+  ["https://example.invalid:１２/review", "port_syntax"],
+  ["http://[::1]:70000/review", "port_range"],
+  ["https://author@example.invalid/review", "userinfo"],
+  ["https://author:placeholder@[::1]:8080/review", "userinfo"],
+  ["https://@example.invalid/review", "userinfo"]
+]

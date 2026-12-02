@@ -8,6 +8,11 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ### Changed
 
+- Add opt-in `--http-request-checks` for local, bundle and authenticated
+  workflow preflights, including unpublished candidates. The installed editor
+  can run the local check. Incomplete HTTP drafts produce field-level
+  diagnostics in this profile and still fail publication.
+
 - Render decision guidance as normal sentence-case inspector help; preserve
   uppercase styling for short section labels.
   Record user-approved Inter detector exceptions scoped to the editor and
@@ -54,7 +59,8 @@ release; Roadmap loop completion alone does not publish a new version.
 
 - Reject HTTP and HTTP-assertion nodes without a request object during DSL
   validation and publication, with structured `connector_request_missing`
-  diagnostics instead of a predictable execution-time failure.
+  diagnostics. The error locates the request in the DSL and includes the
+  recorded Skill line when available.
 
 - Tighten Skill inference to English whole words and explicit approval phrases,
   with Chinese approval/check vocabulary and per-step inference provenance.
