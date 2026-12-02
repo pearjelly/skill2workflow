@@ -23,6 +23,12 @@ inside the JSON. Use JSON Unicode escapes for delimiter characters when they
 are part of an expected string. Credential descriptors are limited to 32
 header handles of at most 1,024 UTF-8 bytes each.
 
+When compiling an `equals` value, the compiler keeps decimal values that
+round-trip through the DSL, such as `0.1`. It writes `9007199254740993.0`
+as the exact integer `9007199254740993`. If a fraction would change value,
+such as `0.10000000000000001` or `1e-9999`, compilation stops and the CLI
+reports the declaration line.
+
 The declaration must be on one nonempty selected Checklist/Workflow/Steps
 item and takes precedence over keyword inference. Use separate steps for
 approval and checking. It is removed from the displayed title, description,
@@ -145,7 +151,7 @@ python3 scripts/http_assertion_smoke.py
 python3 scripts/http_assertion_smoke.py --executable /path/to/installed/skill2workflow
 ```
 
-The installed mode runs eight cases against the installed CLI, including
+The installed mode runs ten execution cases and three compile refusals against the CLI, including
 equivalent exponential forms, rounding boundaries, and underflow. It checks
 SQLite results, successor suppression, and response-value discarding. CI runs
 it against the qualified wheel on Python 3.9 and 3.14.

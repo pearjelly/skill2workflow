@@ -30,6 +30,10 @@ unknown fields and malformed, duplicate-key, or nonfinite JSON are rejected
 with `Invalid Skill step annotation`. Literal nested HTML comment delimiters
 are rejected; use JSON Unicode escapes when those characters are data.
 
+Request body numbers retain their authored decimal value. For example, the
+compiler stores `9007199254740993.0` as an exact integer and rejects
+`1e-9999`, which would otherwise be sent as zero.
+
 The request supports existing HTTP fields:
 
 - `url`: required reviewed HTTP/HTTPS endpoint without embedded credentials;

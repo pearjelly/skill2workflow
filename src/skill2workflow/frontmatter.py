@@ -23,6 +23,15 @@ class FrontmatterError(ValueError):
         self.line = line
 
 
+class SkillNumberPrecisionError(ValueError):
+    """Preserve declaration error text while carrying a safe source location."""
+
+    def __init__(self, line=None, *, input_schema=False):
+        super().__init__('Invalid Skill input schema declaration' if input_schema
+                         else 'Invalid Skill step annotation')
+        self.line = line
+
+
 class SkillFenceError(ValueError):
     """Report an unmatched fence without exposing source text."""
 
@@ -42,6 +51,13 @@ def skill_compile_diagnostic(error: Exception, *, extended: bool = False) -> Dic
             code, line = 'unclosed_fence', error.line
     return {'schema_version': EXTENDED_DIAGNOSTIC_VERSION if extended else DIAGNOSTIC_VERSION,
             'code': code, 'line': line}
+
+
+def format_number_precision_error(error: SkillNumberPrecisionError) -> str:
+    location = (' near line ' + str(error.line)
+                if type(error.line) is int and 1 <= error.line <= 2 * 1024 * 1024 + 1 else '')
+    return ('SKILL.md JSON number' + location + ' cannot be represented without changing its value. '
+            'Use an exact integer or a decimal that round-trips unchanged.')
 
 
 def format_frontmatter_error(error: FrontmatterError) -> str:

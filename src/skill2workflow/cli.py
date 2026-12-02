@@ -98,7 +98,7 @@ from .visualizer import apply_litegraph_edits_to_workflow, workflow_to_litegraph
 from .webhooks import serve_webhook_requests
 from .external_connectors import load_external_connector
 from .ui import serve_ui
-from .frontmatter import FrontmatterError, format_frontmatter_error
+from .frontmatter import FrontmatterError, SkillNumberPrecisionError, format_frontmatter_error, format_number_precision_error
 
 
 MAX_CLI_JSON_DOCUMENT_BYTES = 8 * 1024 * 1024
@@ -111,6 +111,9 @@ def main(argv=None) -> int:
 
     try:
         return _main(argv)
+    except SkillNumberPrecisionError as error:
+        print(format_number_precision_error(error), file=sys.stderr)
+        return 1
     except (OSError, UnicodeError, ValueError) as error:
         print(format_frontmatter_error(error) if isinstance(error, FrontmatterError) else str(error), file=sys.stderr)
         return 1
@@ -2650,7 +2653,8 @@ def _quickstart_action(callback, *, readiness: bool = False) -> int:
         _print_json(result)
         return 0 if not readiness or result['ready'] else 1
     except ValueError as error:
-        print(str(error), file=sys.stderr)
+        message = format_number_precision_error(error) if isinstance(error, SkillNumberPrecisionError) else str(error)
+        print(message, file=sys.stderr)
         _warn_unconfirmed_workspace_cleanup(error)
         return 1
     except OSError as error:

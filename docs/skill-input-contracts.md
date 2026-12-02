@@ -47,6 +47,11 @@ The JSON object uses the existing bounded
   there is no default injection, type coercion, expression evaluation or full
   JSON Schema support.
 
+The compiler preserves numeric bounds and enum entries exactly. A minimum of
+`9007199254740993.0` becomes the integer `9007199254740993`. A minimum of
+`1e-9999` fails compilation because rounding it to zero would change which
+inputs qualify.
+
 Malformed, duplicate-key, nonfinite or out-of-bounds recognized declarations
 fail with `Invalid Skill input schema declaration`. Literal nested HTML comment
 delimiters are refused; use JSON Unicode escapes if those characters are data.

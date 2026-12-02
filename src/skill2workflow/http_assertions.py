@@ -5,6 +5,8 @@ import math
 import re
 from urllib.parse import urlsplit
 
+from .frontmatter import SkillNumberPrecisionError
+
 
 CONFIG_ERROR = "http assertion configuration is invalid"
 MISSING = object()
@@ -121,6 +123,24 @@ def _load_json(payload, parse_float):
 
 def load_assertion_json(payload):
     return _load_json(payload, _number)
+
+
+def _source_number(value):
+    number = _number(value)
+    original = _decimal_key(value)
+    if original == _decimal_key(str(number)):
+        return number
+    negative, significant, scale = original
+    # Preserve integer-valued decimals exactly instead of rounding to a float.
+    # The guard also bounds expansion independently of the finite-range check.
+    if scale >= 0 and len(significant) + scale <= 4096:
+        return int(('-' if negative else '') + significant + '0' * scale)
+    raise SkillNumberPrecisionError()
+
+
+def load_skill_json(payload):
+    """Read source numbers without changing their authored decimal value."""
+    return _load_json(payload, _source_number)
 
 
 def skill_http_assertion_binding(config):

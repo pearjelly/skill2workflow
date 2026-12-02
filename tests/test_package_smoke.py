@@ -22,14 +22,17 @@ class PackageSmokeTests(TestCase):
     def test_installed_http_assertions_require_all_numeric_journey_cases(self):
         root, isolated = Path('/synthetic/repository'), Path('/synthetic/isolation')
         executable = Path('/synthetic/installed/skill2workflow')
-        for count in (2, 8):
-            report = {'ok': True, 'installed': True, 'cases_verified': count}
-            with self.subTest(count=count), patch('scripts.package_smoke._run', return_value=json.dumps(report)):
-                if count == 2:
-                    with self.assertRaisesRegex(RuntimeError, 'installed HTTP assertion qualification failed'):
-                        package_smoke._qualify_installed_http_assertions(root, executable, isolated)
-                else:
-                    self.assertTrue(package_smoke._qualify_installed_http_assertions(root, executable, isolated))
+        with patch('scripts.package_smoke._run', return_value=json.dumps(
+                {'ok': True, 'installed': True, 'cases_verified': 10, 'precision_refusals_verified': 3})) as run:
+            self.assertTrue(package_smoke._qualify_installed_http_assertions(root, executable, isolated))
+        self.assertEqual(run.call_args.args[0][1:],
+                         [str(root / 'scripts/http_assertion_smoke.py'), '--executable', str(executable)])
+        self.assertEqual(run.call_args.kwargs['cwd'], isolated)
+        for count in (2, 8, 10):
+            with patch('scripts.package_smoke._run', return_value=json.dumps(
+                    {'ok': True, 'installed': True, 'cases_verified': count})):
+                with self.assertRaisesRegex(RuntimeError, '^installed HTTP assertion qualification failed$'):
+                    package_smoke._qualify_installed_http_assertions(root, executable, isolated)
 
     def test_wheel_rejects_checkout_tool_modules(self):
         for name in ("demo", "pilot", "quickstart_smoke", "controlled_lark_pilot",
