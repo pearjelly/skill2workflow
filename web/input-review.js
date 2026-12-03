@@ -305,10 +305,10 @@
       if (els.requests) els.requests.disabled = true;
       status("Checking input and required mappings…", "checking");
       try {
-        const response = await fetch(URL, { method: "POST", credentials: "omit", cache: "no-store",
+        const response = await window.skill2workflowEditorHelper.post(URL, {
           headers: { "Content-Type": "application/json", Accept: requests ? MAPPING_MEDIA + ", application/json" : "application/json" }, body, signal });
         if (current !== revision) return;
-        if ([404, 405, 501].includes(response.status)) {
+        if (!response || [404, 405, 501].includes(response.status)) {
           status("Start skill2workflow ui to check input. Static hosting cannot run this check.", "unavailable"); return;
         }
         if (!response.ok) throw new Error("unavailable");

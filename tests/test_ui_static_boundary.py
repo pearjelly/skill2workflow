@@ -82,6 +82,8 @@ class UiStaticBoundaryTests(TestCase):
                         self.assertEqual(status, 200, relative)
                         self.assertEqual(int(headers['Content-Length']), len(expected))
                         self.assertEqual(headers.get('X-Content-Type-Options'), 'nosniff')
+                        self.assertEqual(headers.get('X-Skill2workflow-Editor-Helpers'),
+                                         'local-v1' if relative == 'web/index.html' else None)
                         self.assertEqual(body, expected if method == 'GET' else b'')
                 for path in ('/', '/web'):
                     for method in ('GET', 'HEAD'):

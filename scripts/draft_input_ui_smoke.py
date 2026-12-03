@@ -124,17 +124,22 @@ def qualify(executable=None, browser_module_tests=False):
         if status != 400 or json.loads(raw) != {"error": "draft input preflight rejected"}:
             raise RuntimeError("draft input UI refusal failed")
         status, _, raw = request(command, environment, directory, "GET", "/web/input-review.js")
-        if status != 200 or b"draft-input-preflights" not in raw or b'credentials: "omit"' not in raw:
+        if status != 200 or b"draft-input-preflights" not in raw or b"skill2workflowEditorHelper.post" not in raw:
             raise RuntimeError("draft input UI module missing")
+        status, _, helper = request(command, environment, directory, "GET", "/web/editor-helper.js")
+        if status != 200 or b'credentials: "omit"' not in helper:
+            raise RuntimeError("draft input UI transport missing")
         if set(directory.iterdir()) != {skill}:
             raise RuntimeError("draft input UI created unexpected state")
         if browser_module_tests:
             module = directory / "input-review.js"
             fixture = directory / "diagnostics.json"
             module.write_bytes(raw)
+            (directory / "editor-helper.js").write_bytes(helper)
             fixture.write_text(json.dumps(diagnostics), encoding="utf-8")
             node_environment = dict(
-                environment, S2W_INPUT_REVIEW_MODULE=str(module), S2W_INPUT_REVIEW_DIAGNOSTICS=str(fixture)
+                environment, S2W_EDITOR_TRANSPORT=str(directory / "editor-helper.js"),
+                S2W_INPUT_REVIEW_MODULE=str(module), S2W_INPUT_REVIEW_DIAGNOSTICS=str(fixture)
             )
             subprocess.run(
                 ["node", "--test", str(Path(__file__).resolve().parents[1] / "tests/test_input_review.cjs")],

@@ -51,6 +51,13 @@ content and do not place private artifacts in its served directory.
 
 ### Local authoring helpers
 
+Before sending a Skill, workflow or test input, the editor checks the current
+loopback server with a bodyless `HEAD /web/index.html`. The installed UI
+advertises its helpers with `X-Skill2workflow-Editor-Helpers: local-v1`.
+The browser checks again for every submission, including compile diagnostic
+retries. On a static preview without that header, documents stay in the browser
+and local graph checks remain available.
+
 The editor coordinates JSON, example and Skill imports as one current authoring
 intent. A newer import, document replacement or form edit retires pending old
 reads/responses/errors/fallbacks; graph snapshots also protect intervening layout

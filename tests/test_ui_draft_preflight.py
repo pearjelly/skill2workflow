@@ -55,6 +55,7 @@ class DraftInputPreflightTests(TestCase):
         app = (ROOT / 'web/app.js').read_text(encoding='utf-8')
         module = (ROOT / 'web/input-review.js').read_text(encoding='utf-8')
         self.assertLess(page.index('id="workflow-input-panel"'), page.index('id="node-form"'))
+        self.assertLess(page.index('./editor-helper.js'), page.index('./input-review.js'))
         self.assertLess(page.index('./input-review.js'), page.index('./app.js'))
         self.assertIn('inputReview.reset(currentWorkflowDsl)', app)
         self.assertIn('inputReview.invalidate()', app)
