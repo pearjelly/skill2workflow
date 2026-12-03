@@ -8,6 +8,9 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ### Changed
 
+- Speed up compilation and LiteGraph projection of long ordered Skills. The
+  CLI and browser editor now assign incoming link ports in a single pass.
+
 - Check for the installed loopback editor before submitting Skill compilation,
   DSL validation or draft preflight requests. Static previews retain local
   graph checks and keep selected documents and test input in the browser.

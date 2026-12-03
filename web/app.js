@@ -617,9 +617,11 @@
 
   function workflowDslToLiteGraph(workflow) {
     const nodes = workflow.nodes || [];
-    const nodeIdMap = {};
+    const nodeIdMap = Object.create(null);
+    const sourceNodes = new Map();
     nodes.forEach(function (node, index) {
       nodeIdMap[node.id] = index + 1;
+      if (!sourceNodes.has(node.id)) sourceNodes.set(node.id, node);
     });
 
     const graphNodes = nodes.map(function (node, index) {
@@ -656,21 +658,18 @@
     });
 
     const graphLinks = [];
+    const incomingCounts = new Array(nodes.length).fill(0);
     const edges = workflow.edges && workflow.edges.length ? workflow.edges : derivedEdges(nodes);
     edges.forEach(function (edge) {
       if (!nodeIdMap[edge.from] || !nodeIdMap[edge.to]) {
         return;
       }
-      const sourceNode = nodes.find(function (node) {
-        return node.id === edge.from;
-      });
       const linkId = graphLinks.length + 1;
       const sourceGraphId = nodeIdMap[edge.from];
       const targetGraphId = nodeIdMap[edge.to];
-      const sourceSlot = sourceSlotFor(edge, sourceNode || {});
-      const targetSlot = graphLinks.filter(function (link) {
-        return link[3] === targetGraphId;
-      }).length;
+      const sourceSlot = sourceSlotFor(edge, sourceNodes.get(edge.from) || {});
+      const targetSlot = incomingCounts[targetGraphId - 1];
+      incomingCounts[targetGraphId - 1] += 1;
       graphLinks.push([linkId, sourceGraphId, sourceSlot, targetGraphId, targetSlot, "flow"]);
       attachOutputLink(graphNodes[sourceGraphId - 1], sourceSlot, linkId);
       attachInputLink(graphNodes[targetGraphId - 1], targetSlot, linkId);
