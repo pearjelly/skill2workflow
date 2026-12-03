@@ -43,6 +43,7 @@ function setup(fetcher) {
   const context = { window: {}, document: { createElement: () => new Element() }, TextEncoder, TextDecoder,
     AbortController, fetch: fetcher || (async () => response(report(context.workflow))), workflow: draft() };
   vm.createContext(context);
+  require('./load_editor_helper.cjs')(context);
   vm.runInContext(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '', context);
   assert.equal(typeof context.window.skill2workflowInputReview?.create, 'function', 'Actual input-review module must exist');
   const review = context.window.skill2workflowInputReview.create({ elements, getWorkflow: () => context.workflow });
@@ -75,6 +76,21 @@ test('new documents clear ephemeral input and graph-only/absent schema states ar
   assert.equal(elements.check.disabled, false);
   assert.match(text(elements.fields), /No declared input schema/);
   assert.match(text(elements.fields), /mappings/);
+});
+
+test('static preview sends no draft or test input for either preflight', async () => {
+  const {context, elements, review} = setup();
+  const requests = [];
+  context.fetch = async (url, options) => {
+    requests.push([url, options.method, options.body]);
+    return {status: 200, headers: new Headers()};
+  };
+  elements.input.value = '{"id":"private-input-canary"}';
+  for (const detailed of [false, true]) {
+    await review.check(detailed);
+    assert.equal(elements.status.dataset.state, 'unavailable');
+  }
+  assert.deepEqual(requests, Array(2).fill(['/web/index.html', 'HEAD', undefined]));
 });
 
 test('checking uses exact raw JSON numbers and never mixes test input into source', async () => {
@@ -161,14 +177,15 @@ test('unknown input keys stay private at nested declared locations', async () =>
 
 test('unsafe bounds and hostile declared names remain safe and literal', async () => {
   const name = '<img>"\n/~';
-  const {context, elements, review} = setup(async () => response(invalid(context.workflow,'input_type',['input',name])));
+  let reason = 'input_type', field = name;
+  const {context, elements, review} = setup(async () => response(invalid(context.workflow,reason,['input',field])));
   context.workflow.input_schema.properties[name] = {type:'boolean'};
   await review.check();
   assert.ok(text(elements.issues).includes(JSON.stringify('/' + name.replace(/~/g,'~0').replace(/\//g,'~1'))));
   assert.match(text(elements.issues), /true or false/);
   for (const bound of [Infinity, 9007199254740992, 'private-bound-canary']) {
     context.workflow.input_schema.properties.id = {type:'string', maxLength:bound};
-    context.fetch = async () => response(invalid(context.workflow,'input_string_too_long',['input','id']));
+    reason = 'input_string_too_long'; field = 'id';
     await review.check();
     assert.match(text(elements.issues), /^ Input does not match the contract\. Review Full input schema\.$/);
   }
@@ -211,6 +228,7 @@ test('input edits and document replacement invalidate pending ready responses', 
     const { context, elements, review } = setup(() => new Promise(r => { resolve = r; }));
     elements.input.value = '{"id":"old"}';
     const pending = review.check();
+    await new Promise(setImmediate);
     assert.equal(elements.status.dataset.state, 'checking');
     if (replace) { context.workflow = draft(); review.reset(context.workflow); }
     else { elements.input.value = '{"id":"new"}'; elements.input.dispatch('input'); }
@@ -228,6 +246,7 @@ test('draft edits during a check cannot repaint an earlier ready result', async 
   const { context, elements, review } = setup(() => new Promise(r => { resolve = r; }));
   const old = JSON.parse(JSON.stringify(context.workflow));
   const pending = review.check();
+  await new Promise(setImmediate);
   context.workflow.nodes[0].title = 'Changed title';
   resolve(response(report(old)));
   await pending;

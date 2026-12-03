@@ -415,7 +415,7 @@
 
   async function skillCompileFailure(response, markdown, evidence, extended) {
     const fallback = "SKILL.md was rejected. Review its frontmatter, process sections and step declarations; choose the corrected file and compile again.";
-    if (response.status === 404 || response.status === 405 || response.status === 501) {
+    if (!response || response.status === 404 || response.status === 405 || response.status === 501) {
       return "Use skill2workflow ui instead of a static HTTP server to compile SKILL.md.";
     }
     if (response.status === 413) return "The local compile request exceeds its size limit. Shorten the Skill or use the CLI compile command.";
@@ -479,29 +479,25 @@
     try {
       snapshot = compileDraftSnapshot();
       skillCompileController = new AbortController();
-      const response = await fetch(SKILL_COMPILE_URL, {
-        method: "POST",
-        cache: "no-store",
-        credentials: "omit",
+      const response = await window.skill2workflowEditorHelper.post(SKILL_COMPILE_URL, {
         signal: skillCompileController.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ skill_markdown: markdown, diagnostics: true }),
       });
       if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
-      if (!response.ok) {
+      if (!response || !response.ok) {
         const evidence = {};
         failure = await skillCompileFailure(response, markdown, evidence, false);
         if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
         if (evidence.generic) {
           try {
-            const extended = await fetch(SKILL_COMPILE_URL, {
-              method: "POST", cache: "no-store", credentials: "omit",
+            const extended = await window.skill2workflowEditorHelper.post(SKILL_COMPILE_URL, {
               signal: skillCompileController.signal,
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ skill_markdown: markdown, diagnostics: true, diagnostic_version: "0.2.0" }),
             });
             if (revision !== skillCompileRevision || selection !== skillSelectionRevision) return;
-            if (!extended.ok) {
+            if (extended && !extended.ok) {
               const extra = {};
               const message = await skillCompileFailure(extended, markdown, extra, true);
               if (extra.unclosed) failure = message;
@@ -1344,13 +1340,11 @@
 
   async function requestWorkflowValidation(workflow) {
     try {
-      const response = await fetch(WORKFLOW_VALIDATION_URL, {
-        method: "POST",
-        cache: "no-store",
+      const response = await window.skill2workflowEditorHelper.post(WORKFLOW_VALIDATION_URL, {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ workflow: workflow }),
       });
-      if (response.status === 404) return null;
+      if (!response || response.status === 404) return null;
       if (!response.ok) {
         throw new Error("local Workflow DSL validation is unavailable");
       }

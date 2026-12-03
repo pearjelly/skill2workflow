@@ -8,6 +8,10 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ### Changed
 
+- Check for the installed loopback editor before submitting Skill compilation,
+  DSL validation or draft preflight requests. Static previews retain local
+  graph checks and keep selected documents and test input in the browser.
+
 - Reject mixed-case HTTP schemes and unescaped request targets in explicit
   Skill HTTP actions and assertions. The CLI reports the declaration line
   and suggests an edit before writing the workflow.

@@ -77,7 +77,7 @@ _DATA_ROOT = Path("share") / "skill2workflow"
 # Keep this exact inventory equal to the strict release data-member gate.
 UI_STATIC_FILES = frozenset({
     "web/app.js", "web/control.css", "web/control.html", "web/control.js",
-    "web/index.html", "web/input-review.js", "web/styles.css",
+    "web/editor-helper.js", "web/index.html", "web/input-review.js", "web/styles.css",
     "web/vendor/litegraph-0.7.18/LICENSE", "web/vendor/litegraph-0.7.18/README.md",
     "web/vendor/litegraph-0.7.18/litegraph.css",
     "web/vendor/litegraph-0.7.18/litegraph.min.js",
@@ -331,6 +331,8 @@ def serve_ui(
                 return None
             self.send_response(200)
             self.send_header("Content-Type", self.guess_type(relative))
+            if relative == "web/index.html":
+                self.send_header("X-Skill2workflow-Editor-Helpers", "local-v1")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")

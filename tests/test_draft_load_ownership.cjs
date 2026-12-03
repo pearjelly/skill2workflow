@@ -29,6 +29,7 @@ function setup(fetcher=async()=>reply(draft('Example'))){
   const expose=`window.ownershipTest={cacheElements,registerNodeTypes,bindEvents,loadSelectedFile,loadSample,stageSelectedSkill,compileStagedSkill,loadDocument,
     get graph(){return graph;},get source(){return currentWorkflowDsl;},
     load(value){graph=new LGraph();loadDocument(value,'Loaded test draft');}};`;
+  require('./load_editor_helper.cjs')(context);
   vm.runInContext(source.replace(/\}\)\(\);\s*$/,expose+'\n})();'),context);
   const api=context.window.ownershipTest;api.cacheElements();api.registerNodeTypes();api.load(draft('Original'));api.bindEvents();
   return {api,elements,context,snapshot:()=>JSON.stringify({workflow:api.source,graph:api.graph.serialize()}),
@@ -81,7 +82,7 @@ test('staging a Skill abandons pending JSON and example loads without needing to
 
 test('choosing JSON immediately aborts an older Skill compile before the new file read completes',async()=>{
   const response=deferred(),file=deferred();let signal;const ui=setup(async(_url,options)=>{signal=options.signal;return response.promise;});
-  await ui.stage();const compile=ui.api.compileStagedSkill();const before=ui.snapshot();const selected=ui.json(file.promise);
+  await ui.stage();const compile=ui.api.compileStagedSkill();await new Promise(setImmediate);const before=ui.snapshot();const selected=ui.json(file.promise);
   response.resolve(reply(compiled('Obsolete compiled Skill')));await compile;assert.equal(signal.aborted,true);assert.equal(ui.snapshot(),before);
   file.resolve(JSON.stringify(draft('New JSON')));await selected;assert.equal(ui.api.source.workflow.name,'New JSON');assert.equal(ui.elements.get('compile-skill').disabled,true);
 });

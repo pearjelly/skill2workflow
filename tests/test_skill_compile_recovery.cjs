@@ -30,9 +30,10 @@ function setup(fetcher, missingStatus=false) {
   vm.runInContext(vendor,context);
   context.window={addEventListener(){},requestAnimationFrame(){}};
   context.document={getElementById(id){if(missingStatus && id==='http-draft-notice')return null;if(!elements.has(id))elements.set(id,new Element());return elements.get(id);},createElement(){return new Element();}};
-  const expose=`window.recoveryTest={cacheElements,registerNodeTypes,stageSelectedSkill,compileStagedSkill,loadDocument,renderInspector,updateSelectedNode,workflowDslFromGraph,bindDraftGraphChanges,
+  const expose=`window.recoveryTest={requestWorkflowValidation,cacheElements,registerNodeTypes,stageSelectedSkill,compileStagedSkill,loadDocument,renderInspector,updateSelectedNode,workflowDslFromGraph,bindDraftGraphChanges,
     get graph(){return graph;},get source(){return currentWorkflowDsl;},
     load(workflow){graph=new LGraph();bindDraftGraphChanges();loadDocument(workflow,'Loaded test draft');}};`;
+  require('./load_editor_helper.cjs')(context);
   vm.runInContext(source.replace(/\}\)\(\);\s*$/,expose+'\n})();'),context);
   const api=context.window.recoveryTest;
   api.cacheElements();api.registerNodeTypes();api.load(JSON.parse(JSON.stringify(fixture)));
@@ -224,6 +225,20 @@ test('compile refusal gives a safe location and recovery without replacing the a
   assert.equal(ui.elements.get('validation-list').children[0].textContent,'Graph structure is valid.');
 });
 
+test('static preview keeps Skill and DSL bodies in the browser', async () => {
+  const ui = setup();
+  const requests = [];
+  ui.context.fetch = async (url, options) => {
+    requests.push([url, options.method, options.body]);
+    return {status: 200, headers: new Headers()};
+  };
+  await ui.stage();
+  await ui.api.compileStagedSkill();
+  assert.match(ui.issues(), /skill2workflow ui/);
+  assert.equal(await ui.api.requestWorkflowValidation(fixture), null);
+  assert.deepEqual(requests, Array(2).fill(['/web/index.html', 'HEAD', undefined]));
+});
+
 test('unclosed fence gets a versioned, source-free location and preserves the draft',async()=>{
   const seen=[];const source='## Checklist\n1. Review\n~~~markdown\nprivate-source-canary\n';
   const ui=setup(async(_url,options)=>{seen.push(JSON.parse(options.body));
@@ -302,6 +317,7 @@ test('correcting and reselecting a Skill can compile successfully after a reject
 
 test('selection replacement prevents stale failures and permits a new compile',async()=>{
   let resolve;const ui=setup(()=>new Promise(done=>{resolve=done;}));await ui.stage();const pending=ui.api.compileStagedSkill();
+  await new Promise(setImmediate);
   await ui.stage('---\nname: corrected\n---\n## Steps\n1. Review\n');
   assert.equal(ui.elements.get('compile-skill').disabled,false);
   resolve(response(rejected()));await pending;assert.doesNotMatch(ui.issues(),/line 4|repeated|repeats/);
@@ -309,6 +325,7 @@ test('selection replacement prevents stale failures and permits a new compile',a
 
 test('draft replacement and edits cannot be overwritten by an earlier compile response',async()=>{
   for(const edit of [false,true]){let resolve;const ui=setup(()=>new Promise(done=>{resolve=done;}));await ui.stage();const pending=ui.api.compileStagedSkill();
+    await new Promise(setImmediate);
     if(edit)ui.api.graph._nodes[1].title='Current local edit';
     else{const newer=compiled().workflow;newer.workflow.name='Newly loaded draft';ui.api.loadDocument(newer,'Newly loaded draft');}
     const snapshot=JSON.stringify(ui.api.graph.serialize());resolve(response(compiled(),200));await pending;
