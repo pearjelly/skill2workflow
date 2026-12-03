@@ -12,7 +12,7 @@ from .http_assertions import load_assertion_json, load_skill_json, skill_http_as
 from .skill_http import skill_http_action_binding
 from .input_schema import INPUT_SCHEMA_MAX_BYTES
 from .skill_input import SKILL_INPUT_SCHEMA_ERROR, skill_input_schema_contract
-from .frontmatter import SkillFenceError, SkillNumberPrecisionError, parse_frontmatter
+from .frontmatter import SkillFenceError, SkillHttpUrlError, SkillNumberPrecisionError, parse_frontmatter
 from .skill_version import SKILL_WORKFLOW_VERSION_ERROR, skill_workflow_version
 from .inference import HUMAN_TERMS, VERIFY_TERMS, TOOL_TERMS, matched_term
 from .agent_protocol import skill_agent_config
@@ -328,6 +328,9 @@ def _apply_step_annotations(body: str, start_line: int, steps: List[Dict[str, An
             else:
                 factory = skill_http_action_binding if kind == 'http' else skill_http_assertion_binding
                 selected[line_number].update(node_type='tool_call', connector=factory(config))
+        except SkillHttpUrlError as error:
+            error.line = line_number
+            raise
         except SkillNumberPrecisionError as error:
             raise SkillNumberPrecisionError(line_number) from error
         except (ValueError, TypeError, RecursionError, OverflowError) as error:

@@ -23,6 +23,10 @@ inside the JSON. Use JSON Unicode escapes for delimiter characters when they
 are part of an expected string. Credential descriptors are limited to 32
 header handles of at most 1,024 UTF-8 bytes each.
 
+Use a lowercase HTTP scheme and percent-encode the literal request target.
+The compiler reports the declaration line for mixed-case schemes and target
+encoding errors. [HTTP declaration URL rules](skill-http-actions.md#declaration-contract).
+
 When compiling an `equals` value, the compiler keeps decimal values that
 round-trip through the DSL, such as `0.1`. It writes `9007199254740993.0`
 as the exact integer `9007199254740993`. If a fraction would change value,

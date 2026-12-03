@@ -5,7 +5,7 @@ import math
 import re
 from urllib.parse import urlsplit
 
-from .frontmatter import SkillNumberPrecisionError
+from .frontmatter import SkillHttpSchemeError, SkillHttpTargetError, SkillHttpUrlError, SkillNumberPrecisionError
 
 
 CONFIG_ERROR = "http assertion configuration is invalid"
@@ -161,6 +161,7 @@ def skill_http_assertion_binding(config):
         if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None or parsed.password is not None:
             raise ValueError()
         _ = parsed.port
+        _validate_skill_http_url(url, include_query=not request.get("input_mapping"))
         if "timeout_ms" in request and (type(request["timeout_ms"]) is not int or not 0 <= request["timeout_ms"] <= 86400000):
             raise ValueError()
         headers = request.get("headers", {})
@@ -182,6 +183,8 @@ def skill_http_assertion_binding(config):
                     or len(item["handle"].encode("utf-8")) > 1024):
                 raise ValueError()
         return binding
+    except SkillHttpUrlError:
+        raise
     except (ValueError, TypeError, AttributeError, UnicodeError) as error:
         raise ValueError("Invalid Skill step annotation") from error
 
@@ -218,3 +221,12 @@ def _request_target_is_wire_safe(url, *, include_query=True):
         return False
     target = parsed.path + (('?' + parsed.query) if include_query and parsed.query else '')
     return all(33 <= ord(character) <= 126 for character in target)
+
+
+def _validate_skill_http_url(url, *, include_query):
+    if not url.startswith(('http://', 'https://')):
+        if url[:8].lower().startswith(('http://', 'https://')):
+            raise SkillHttpSchemeError()
+        raise ValueError('Invalid Skill step annotation')
+    if not _request_target_is_wire_safe(url, include_query=include_query):
+        raise SkillHttpTargetError()

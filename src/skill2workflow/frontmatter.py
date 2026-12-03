@@ -23,6 +23,22 @@ class FrontmatterError(ValueError):
         self.line = line
 
 
+class SkillHttpUrlError(ValueError):
+    """Keep the library refusal stable and carry a source line for the CLI."""
+
+    def __init__(self):
+        super().__init__('Invalid Skill step annotation')
+        self.line = None
+
+
+class SkillHttpSchemeError(SkillHttpUrlError):
+    correction = 'Use lowercase http:// or https:// at the start of the URL.'
+
+
+class SkillHttpTargetError(SkillHttpUrlError):
+    correction = 'Remove literal tabs from the URL and percent-encode spaces, controls and non-ASCII characters in its path or query.'
+
+
 class SkillNumberPrecisionError(ValueError):
     """Preserve declaration error text while carrying a safe source location."""
 
@@ -53,11 +69,19 @@ def skill_compile_diagnostic(error: Exception, *, extended: bool = False) -> Dic
             'code': code, 'line': line}
 
 
+def _line_location(line) -> str:
+    return ' near line ' + str(line) if type(line) is int and 1 <= line <= 2 * 1024 * 1024 + 1 else ''
+
+
 def format_number_precision_error(error: SkillNumberPrecisionError) -> str:
-    location = (' near line ' + str(error.line)
-                if type(error.line) is int and 1 <= error.line <= 2 * 1024 * 1024 + 1 else '')
+    location = _line_location(error.line)
     return ('SKILL.md JSON number' + location + ' cannot be represented without changing its value. '
             'Use an exact integer or a decimal that round-trips unchanged.')
+
+
+def format_skill_http_url_error(error: SkillHttpUrlError) -> str:
+    correction = SkillHttpSchemeError.correction if isinstance(error, SkillHttpSchemeError) else SkillHttpTargetError.correction
+    return 'Invalid Skill step annotation' + _line_location(error.line) + '. ' + correction
 
 
 def format_frontmatter_error(error: FrontmatterError) -> str:
