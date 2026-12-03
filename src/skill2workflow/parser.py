@@ -8,11 +8,11 @@ import stat
 from pathlib import Path
 from typing import Any, Dict, List, Tuple, Optional, Iterator
 from ._skill_source import MAX_SKILL_FILE_BYTES
-from .http_assertions import load_assertion_json, skill_http_assertion_binding
+from .http_assertions import load_assertion_json, load_skill_json, skill_http_assertion_binding
 from .skill_http import skill_http_action_binding
 from .input_schema import INPUT_SCHEMA_MAX_BYTES
 from .skill_input import SKILL_INPUT_SCHEMA_ERROR, skill_input_schema_contract
-from .frontmatter import SkillFenceError, parse_frontmatter
+from .frontmatter import SkillFenceError, SkillNumberPrecisionError, parse_frontmatter
 from .skill_version import SKILL_WORKFLOW_VERSION_ERROR, skill_workflow_version
 from .inference import HUMAN_TERMS, VERIFY_TERMS, TOOL_TERMS, matched_term
 from .agent_protocol import skill_agent_config
@@ -188,7 +188,9 @@ def _extract_input_schema_declaration(body: str, start_line: int):
             payload = match.group(1)
             if len(payload.encode('utf-8')) > INPUT_SCHEMA_MAX_BYTES or '<!--' in payload or '-->' in payload:
                 raise ValueError()
-            schema = skill_input_schema_contract(load_assertion_json(payload))
+            schema = skill_input_schema_contract(load_skill_json(payload))
+        except SkillNumberPrecisionError as error:
+            raise SkillNumberPrecisionError(line_number, input_schema=True) from error
         except (ValueError, TypeError, OverflowError, RecursionError) as error:
             raise ValueError(SKILL_INPUT_SCHEMA_ERROR) from error
         lines[line_number - start_line] = ''
@@ -303,7 +305,8 @@ def _apply_step_annotations(body: str, start_line: int, steps: List[Dict[str, An
                 raise ValueError('configuration required')
             if payload is not None and ('<!--' in payload or '-->' in payload):
                 raise ValueError('nested comment delimiter')
-            config = load_assertion_json(payload) if payload is not None else {}
+            load_config = load_skill_json if kind in {'http', 'http_assert'} else load_assertion_json
+            config = load_config(payload) if payload is not None else {}
             if kind == 'decision':
                 if set(config) != {'branches', 'default'}:
                     raise ValueError('decision branches and default required')
@@ -325,6 +328,8 @@ def _apply_step_annotations(body: str, start_line: int, steps: List[Dict[str, An
             else:
                 factory = skill_http_action_binding if kind == 'http' else skill_http_assertion_binding
                 selected[line_number].update(node_type='tool_call', connector=factory(config))
+        except SkillNumberPrecisionError as error:
+            raise SkillNumberPrecisionError(line_number) from error
         except (ValueError, TypeError, RecursionError, OverflowError) as error:
             raise ValueError('Invalid Skill step annotation') from error
     # Never let an unrecognized reserved declaration fall through to inference.

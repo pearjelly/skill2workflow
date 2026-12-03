@@ -8,6 +8,13 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ### Changed
 
+- Preserve authored numbers in Skill HTTP assertions, HTTP actions and input
+  schemas. Integral decimals can compile as exact integers. The CLI reports the
+  source line when a fraction would be rounded or underflow to zero.
+
+- Compare HTTP assertion response numbers at their exact decimal value. A
+  rounded or underflowed mismatch now takes the workflow failure path.
+
 - Add opt-in `--http-request-checks` for local, bundle and authenticated
   workflow preflights, including unpublished candidates. The installed editor
   can run the local check. Incomplete HTTP drafts produce field-level
