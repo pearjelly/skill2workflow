@@ -12,6 +12,10 @@ release; Roadmap loop completion alone does not publish a new version.
   DSL validation or draft preflight requests. Static previews retain local
   graph checks and keep selected documents and test input in the browser.
 
+- Reject mixed-case HTTP schemes and unescaped request targets in explicit
+  Skill HTTP actions and assertions. The CLI reports the declaration line
+  and suggests an edit before writing the workflow.
+
 - Preserve authored numbers in Skill HTTP assertions, HTTP actions and input
   schemas. Integral decimals can compile as exact integers. The CLI reports the
   source line when a fraction would be rounded or underflow to zero.

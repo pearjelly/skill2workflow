@@ -30,6 +30,13 @@ unknown fields and malformed, duplicate-key, or nonfinite JSON are rejected
 with `Invalid Skill step annotation`. Literal nested HTML comment delimiters
 are rejected; use JSON Unicode escapes when those characters are data.
 
+Start the URL with lowercase `http://` or `https://`. Percent-encode spaces,
+control characters and non-ASCII characters in the path and in any query
+sent verbatim. A query input mapping rebuilds and encodes the query at
+runtime. Remove literal tabs before the fragment even with a query mapping.
+For example, write `https://example.invalid/monthly%20review` for a path
+containing a space. These rules also apply to explicit `http_assert` steps.
+
 Request body numbers retain their authored decimal value. For example, the
 compiler stores `9007199254740993.0` as an exact integer and rejects
 `1e-9999`, which would otherwise be sent as zero.

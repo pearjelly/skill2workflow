@@ -98,7 +98,10 @@ from .visualizer import apply_litegraph_edits_to_workflow, workflow_to_litegraph
 from .webhooks import serve_webhook_requests
 from .external_connectors import load_external_connector
 from .ui import serve_ui
-from .frontmatter import FrontmatterError, SkillNumberPrecisionError, format_frontmatter_error, format_number_precision_error
+from .frontmatter import (
+    FrontmatterError, SkillHttpUrlError, SkillNumberPrecisionError,
+    format_frontmatter_error, format_skill_http_url_error, format_number_precision_error,
+)
 
 
 MAX_CLI_JSON_DOCUMENT_BYTES = 8 * 1024 * 1024
@@ -106,16 +109,21 @@ BUNDLE_RUN_ADMISSION_SCHEMA_VERSION = "skill2workflow-workflow-bundle-run-0.1.0"
 BUNDLE_RUN_SUMMARY_SCHEMA_VERSION = "skill2workflow-workflow-bundle-summary-0.1.0"
 
 
+def _skill_error_message(error):
+    if isinstance(error, SkillHttpUrlError):
+        return format_skill_http_url_error(error)
+    if isinstance(error, SkillNumberPrecisionError):
+        return format_number_precision_error(error)
+    return str(error)
+
+
 def main(argv=None) -> int:
     """Run the CLI and turn operator-input failures into stable exit codes."""
 
     try:
         return _main(argv)
-    except SkillNumberPrecisionError as error:
-        print(format_number_precision_error(error), file=sys.stderr)
-        return 1
     except (OSError, UnicodeError, ValueError) as error:
-        print(format_frontmatter_error(error) if isinstance(error, FrontmatterError) else str(error), file=sys.stderr)
+        print(format_frontmatter_error(error) if isinstance(error, FrontmatterError) else _skill_error_message(error), file=sys.stderr)
         return 1
 
 
@@ -2653,8 +2661,7 @@ def _quickstart_action(callback, *, readiness: bool = False) -> int:
         _print_json(result)
         return 0 if not readiness or result['ready'] else 1
     except ValueError as error:
-        message = format_number_precision_error(error) if isinstance(error, SkillNumberPrecisionError) else str(error)
-        print(message, file=sys.stderr)
+        print(_skill_error_message(error), file=sys.stderr)
         _warn_unconfirmed_workspace_cleanup(error)
         return 1
     except OSError as error:
