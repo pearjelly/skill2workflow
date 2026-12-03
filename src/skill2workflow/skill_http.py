@@ -3,6 +3,8 @@
 import copy
 import json
 
+from .frontmatter import SkillHttpUrlError
+from .http_assertions import _validate_skill_http_url
 from .connectors import (
     ConnectorExecutionError,
     MAX_HTTP_PAYLOAD_BYTES,
@@ -46,6 +48,7 @@ def skill_http_action_binding(config):
                     or not isinstance(mapping.get("from"), str) or not isinstance(mapping.get("to"), str)):
                 raise ValueError()
         normalized = _normalize_input_mapping(mappings)
+        _validate_skill_http_url(url, include_query=not any(item["target_kind"] == "query" for item in normalized))
         body = request.get("body")
         if body is not None and not isinstance(body, dict) and any(item["target_kind"] == "body" for item in normalized):
             raise ValueError()
@@ -70,6 +73,8 @@ def skill_http_action_binding(config):
         binding.update(id="http", kind="http")
         binding["request"].setdefault("response_mode", "metadata")
         return binding
+    except SkillHttpUrlError:
+        raise
     except (ConnectorExecutionError, ValueError, TypeError, AttributeError,
             UnicodeError, OverflowError, RecursionError) as error:
         raise ValueError("Invalid Skill step annotation") from error
