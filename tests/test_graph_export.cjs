@@ -37,7 +37,7 @@ function setup() {
   };
   context.Blob = class {constructor(parts) { this.parts = parts; }};
   context.URL = {createObjectURL(value) { blob = value; return 'blob:local-test'; }, revokeObjectURL() {}};
-  const expose = `window.graphTest = {cacheElements, registerNodeTypes, saveGraph, renderInspector,
+  const expose = `window.graphTest = {cacheElements, registerNodeTypes, saveGraph, renderInspector, updateSelectedNode,
     get graph() {return graph;}, get source() {return currentWorkflowDsl;},
     addType(type) {const node=LiteGraph.createNode('skill2workflow/'+type);
       node.properties.workflow_node_id='test_'+type; graph.add(node); return node;},
@@ -220,4 +220,55 @@ test('workflow input contracts survive browser graph save and strict CLI write-b
   assert.equal(result.status, 0, result.message);
   assert.deepEqual(result.workflow, workflow);
   assert.deepEqual(clone(context.api.source), workflow);
+});
+
+test('repairing a URL preserves literal node text across inspector, export and CLI write-back', () => {
+  const workflow = JSON.parse(fs.readFileSync(path.join(root, 'examples/workflows/http-action-flow.workflow.json')));
+  const step = workflow.nodes.find(node => node.connector?.id === 'http');
+  step.title = ' Send\r\nsummary ';
+  step.description = 'First\r\nSecond\rThird';
+  step.action.instruction = 'Send\r\nthe report';
+  step.action.prompt = null;
+  const ui = setup();
+  ui.api.load(workflow);
+  // Model the values DOM controls return after sanitizing their assigned text.
+  for (const id of ['node-title', 'node-description', 'node-action']) {
+    const element = ui.elements.get(id);
+    Object.defineProperty(element, 'value', {
+      get() { return this._value; },
+      set(value) {
+        this._value = id === 'node-title' ? String(value).replace(/[\r\n]/g, '') : String(value).replace(/\r\n?/g, '\n');
+      },
+    });
+  }
+  ui.api.renderInspector(ui.node(step.id));
+  const textControls = ['node-title', 'node-description', 'node-action'].map(id => ui.elements.get(id));
+  const displayed = textControls.map(control => control.value);
+  const url = 'https://example.invalid/review';
+  ui.elements.get('node-http-url').value = url;
+  ui.api.updateSelectedNode();
+  const expected = clone(workflow);
+  const edited = expected.nodes.find(node => node.id === step.id);
+  edited.connector.request.url = url;
+  function checkRoundTrip() {
+    const graph = ui.save();
+    assert.deepEqual(graph.extra.source_workflow, expected);
+    const result = writeBack(graph, workflow);
+    assert.equal(result.status, 0, result.message);
+    assert.deepEqual(result.workflow, expected);
+  }
+  checkRoundTrip();
+  ui.elements.get('node-action').value = 'Revised instruction';
+  ui.elements.get('node-title').value = 'Revised title';
+  ui.elements.get('node-description').value = 'Revised description';
+  ui.api.updateSelectedNode();
+  edited.action.instruction = 'Revised instruction';
+  edited.title = 'Revised title';
+  edited.description = 'Revised description';
+  checkRoundTrip();
+
+  textControls.forEach((control, index) => { control.value = displayed[index]; });
+  ui.api.updateSelectedNode();
+  Object.assign(edited, {title: step.title, description: step.description, action: step.action});
+  checkRoundTrip();
 });

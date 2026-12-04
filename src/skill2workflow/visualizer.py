@@ -6,6 +6,8 @@ import copy
 import re
 from typing import Dict, Iterable, List, Optional, Tuple
 
+from ._json_values import encode_finite_json
+
 
 LiteGraph = Dict[str, object]
 Workflow = Dict[str, object]
@@ -254,10 +256,11 @@ def apply_litegraph_edits_to_workflow(workflow: Workflow, graph: LiteGraph) -> W
         if not isinstance(node, dict) or not node.get("id"):
             continue
         graph_node = graph_by_workflow_id[str(node["id"])]
-        title = str(graph_node.get("title") or "").strip()
-        if not title:
+        title = str(graph_node.get("title") or "")
+        if not title.strip():
             raise ValueError(f"graph node {node['id']} title must not be empty")
-        node["title"] = title
+        if title != node.get("title"):
+            node["title"] = title.strip()
         properties = graph_node.get("properties", {})
         if isinstance(properties, dict):
             description = str(properties.get("description") or "")
@@ -281,7 +284,11 @@ def _apply_action_edits(node: Dict[str, object], graph_action: object) -> None:
         raise ValueError(f"{node['id']} action kind cannot be changed")
     for key in ("prompt", "instruction"):
         if key in graph_action and (key in action or _action_kind_supports_key(action.get("kind"), key)):
-            action[key] = str(graph_action.get(key) or "")
+            value = graph_action[key]
+            if key in action and not isinstance(value, str) and type(value) is type(action[key]):
+                if encode_finite_json(value, label=key) == encode_finite_json(action[key], label=key):
+                    continue
+            action[key] = str(value or "")
 
 
 def _apply_node_timeout_edit(node: Dict[str, object], graph_timeout: object) -> None:
