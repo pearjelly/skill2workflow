@@ -18,6 +18,8 @@ from typing import Dict, List
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 
+from scripts import _wheel_build
+
 
 # Wheel qualification builds an isolated virtual environment. On a busy CI
 # worker, dependency installation alone can exceed the old 25-second limit.
@@ -30,6 +32,9 @@ def run_quickstart_smoke(
 ) -> Dict[str, object]:
     repo_root = Path(repo_root).resolve()
     work_dir = Path(work_dir).resolve()
+    wheelhouse = _wheel_build.configured_wheelhouse()
+    if wheelhouse is not None:
+        _wheel_build.build_wheel_links(wheelhouse, work_dir)
     if reset:
         _reset_work_dir(repo_root, work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)

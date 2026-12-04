@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -22,10 +23,10 @@ from email.parser import Parser
 from pathlib import Path
 from pathlib import PurePosixPath
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 try:
-    from _wheel_build import build_checkout_wheel
+    import _wheel_build as wheel_build
     from release_manifest import (
         PACKAGED_UI_DATA_FILES,
         build_release_manifest,
@@ -34,7 +35,7 @@ try:
     )
     from release_sbom import build_release_sbom, write_release_sbom
 except ImportError:  # pragma: no cover - exercised when imported as scripts.package_smoke
-    from scripts._wheel_build import build_checkout_wheel
+    from scripts import _wheel_build as wheel_build
     from scripts.release_manifest import (
         PACKAGED_UI_DATA_FILES,
         build_release_manifest,
@@ -42,6 +43,8 @@ except ImportError:  # pragma: no cover - exercised when imported as scripts.pac
         write_release_manifest,
     )
     from scripts.release_sbom import build_release_sbom, write_release_sbom
+
+_run = wheel_build.run_command
 
 
 DEFAULT_WORK_DIR = Path("/tmp/skill2workflow-package-smoke")
@@ -144,9 +147,40 @@ REQUIRED_CONSOLE_COMMANDS = (
 )
 
 
-def run_package_smoke(repo_root: Path, work_dir: Path = DEFAULT_WORK_DIR, reset: bool = True) -> Dict[str, object]:
+def _install_build_tools(python: Path, cwd: Path, wheel_links: Optional[List[str]]) -> str:
+    run_pip = _run if wheel_links is None else wheel_build.run_offline_pip
+    return run_pip(wheel_build.install_command(python, wheel_links), cwd=cwd)
+
+
+def _check_build_tools(source: Path) -> Dict[str, str]:
+    links = wheel_build.build_wheel_links(source)
+    with tempfile.TemporaryDirectory(prefix="skill2workflow-build-tools-") as tmp:
+        root = Path(tmp)
+        env = root / "venv"
+        venv.EnvBuilder(with_pip=True, symlinks=os.name != "nt").create(env)
+        python = _venv_executable(env, "python")
+        _install_build_tools(python, root, links)
+        wheel_build.run_offline_pip([str(python), "-m", "pip", "check"], cwd=root)
+        return json.loads(
+            _run(
+                [
+                    str(python),
+                    "-I",
+                    "-c",
+                    "import json, setuptools.build_meta; from importlib.metadata import version; "
+                    "print(json.dumps({name: version(name) for name in ('pip', 'setuptools')}))",
+                ],
+                cwd=root,
+            )
+        )
+
+
+def run_package_smoke(
+    repo_root: Path, work_dir: Path = DEFAULT_WORK_DIR, reset: bool = True, *, build_wheelhouse: Optional[Path] = None
+) -> Dict[str, object]:
     repo_root = Path(repo_root).resolve()
     work_dir = Path(work_dir).resolve()
+    links = wheel_build.build_wheel_links(build_wheelhouse, work_dir) if build_wheelhouse is not None else None
     if reset:
         _reset_work_dir(repo_root, work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -179,19 +213,9 @@ def run_package_smoke(repo_root: Path, work_dir: Path = DEFAULT_WORK_DIR, reset:
     python_bin = _venv_executable(venv_dir, "python")
     console_script = _venv_executable(venv_dir, "skill2workflow")
 
-    tooling = _run(
-        [
-            str(build_python),
-            "-m",
-            "pip",
-            "install",
-            "--upgrade",
-            "pip>=23.1",
-            "setuptools>=77.0.1",
-        ],
-        cwd=isolated_dir,
-    )
-    wheel, build = build_checkout_wheel(build_python, repo_root, wheel_dir, cwd=isolated_dir, run_pip=_run)
+    run_pip = _run if links is None else wheel_build.run_offline_pip
+    tooling = _install_build_tools(build_python, isolated_dir, links)
+    wheel, build = wheel_build.build_checkout_wheel(build_python, repo_root, wheel_dir, cwd=isolated_dir, run_pip=run_pip)
     wheel_contents = _inspect_wheel(wheel)
     _verify_packaged_ui_assets(wheel)
     release_manifest = build_release_manifest(wheel)
@@ -201,7 +225,7 @@ def run_package_smoke(repo_root: Path, work_dir: Path = DEFAULT_WORK_DIR, reset:
     release_sbom = build_release_sbom(wheel)
     release_sbom_path = work_dir / "release-artifact-sbom.json"
     write_release_sbom(release_sbom_path, release_sbom)
-    install = _run(
+    install = run_pip(
         [
             str(python_bin),
             "-m",
@@ -805,34 +829,18 @@ def main(argv=None) -> int:
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--work-dir", type=Path, default=DEFAULT_WORK_DIR)
     parser.add_argument("--no-reset", action="store_true", help="Keep existing package smoke work directory contents.")
+    parser.add_argument("--check-build-tools", type=Path, metavar="DIR",
+                        help=f"Check trusted local pip/setuptools wheels without building. Set {wheel_build.BUILD_WHEELHOUSE_ENV} "
+                             "to the same directory for offline package qualification.")
     args = parser.parse_args(argv)
 
-    result = run_package_smoke(args.repo_root, args.work_dir, reset=not args.no_reset)
+    if args.check_build_tools is not None:
+        result = _check_build_tools(args.check_build_tools)
+    else:
+        result = run_package_smoke(args.repo_root, args.work_dir, reset=not args.no_reset,
+                                   build_wheelhouse=wheel_build.configured_wheelhouse())
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
-
-
-def _run(command: List[str], cwd: Path) -> str:
-    environment = os.environ.copy()
-    environment.pop("PYTHONPATH", None)
-    environment["PYTHONNOUSERSITE"] = "1"
-    completed = subprocess.run(
-        command,
-        cwd=str(cwd),
-        env=environment,
-        text=True,
-        capture_output=True,
-    )
-    if completed.returncode != 0:
-        raise RuntimeError(
-            "command failed: {command}\nexit: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}".format(
-                command=" ".join(command),
-                code=completed.returncode,
-                stdout=completed.stdout,
-                stderr=completed.stderr,
-            )
-        )
-    return completed.stdout
 
 
 def _sbom_wheel_sha256(sbom: Dict[str, object]) -> str:
@@ -1561,6 +1569,6 @@ def _reset_work_dir(repo_root: Path, work_dir: Path) -> None:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except RuntimeError as error:
+    except (RuntimeError, ValueError) as error:
         print(str(error), file=sys.stderr)
         raise SystemExit(1) from error
