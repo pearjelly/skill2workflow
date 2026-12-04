@@ -25,6 +25,10 @@ Use `--source-date-epoch` to review another Unix timestamp between 1970 and
 2100. The work directory must be outside the repository; it is reset by
 default so stale wheels cannot be mistaken for fresh evidence.
 
+Each wheel build uses a fresh backend directory and output directory. Both
+package qualification and the reproducibility check compare packaged Python
+modules, UI assets and examples with the checkout by path, size and SHA-256.
+
 ## Public evidence
 
 On success the command writes `reproducible-build.json` with schema

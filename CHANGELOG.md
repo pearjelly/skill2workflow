@@ -8,6 +8,10 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ### Changed
 
+- Build release wheels in fresh backend directories. Package qualification
+  and reproducibility checks now compare runtime modules and packaged assets
+  against the checkout before reporting success.
+
 - Speed up compilation and LiteGraph projection of long ordered Skills. The
   CLI and browser editor now assign incoming link ports in a single pass.
 
