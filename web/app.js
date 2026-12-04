@@ -52,6 +52,7 @@
   let graph;
   let canvas;
   let selectedNode = null;
+  let inspectorTextEdits = [];
   let httpInspectorSnapshot = null;
   let currentWorkflow = {};
   let currentWorkflowDsl = null;
@@ -1052,6 +1053,20 @@
     els.nodeAssertionFailure.textContent = destination("on_failure");
   }
 
+  function bindInspectorText(control, target, key) {
+    const literal = target?.[key];
+    control.value = literal ?? "";
+    const displayed = control.value;
+    let last = displayed;
+    return function applyEdit() {
+      const value = control.value;
+      if (!target || value === last) return;
+      last = value;
+      if (value === displayed && literal === undefined) delete target[key];
+      else target[key] = value === displayed ? literal : value;
+    };
+  }
+
   function renderInspector(node) {
     selectedNode = node;
     const hasNode = Boolean(node);
@@ -1065,10 +1080,17 @@
     els.nodeType.value = hasNode ? props.node_type || "" : "";
     els.nodeStatus.value = hasNode ? props.run_status || "" : "";
     els.nodeOverlay.value = hasNode ? JSON.stringify(props.run_overlay || {}, null, 2) : "";
-    els.nodeTitle.value = hasNode ? node.title || "" : "";
-    els.nodeDescription.value = hasNode ? props.description || "" : "";
+    // Read back the initial DOM value because inputs and textareas normalize newlines.
+    const actionKey = action && Object.prototype.hasOwnProperty.call(action, "prompt") &&
+      (action.kind === "human_approval" || !Object.prototype.hasOwnProperty.call(action, "instruction"))
+      ? "prompt" : "instruction";
+    const hasActionText = action && Object.prototype.hasOwnProperty.call(action, actionKey);
+    inspectorTextEdits = [
+      bindInspectorText(els.nodeTitle, node, "title"),
+      bindInspectorText(els.nodeDescription, hasNode ? props : null, "description"),
+      bindInspectorText(els.nodeAction, hasActionText ? action : null, actionKey),
+    ];
     els.nodeTimeout.value = hasNode && props.timeout_ms !== undefined ? props.timeout_ms : "";
-    els.nodeAction.value = action ? action.prompt || action.instruction || "" : "";
     els.nodeRetryMax.value = retry && retry.max_attempts !== undefined ? retry.max_attempts : "";
     els.nodeRetryBackoff.value = retry && retry.backoff_ms !== undefined ? retry.backoff_ms : "";
     els.nodeConnectorId.value = connector ? connector.id || "" : "";
@@ -1089,7 +1111,7 @@
     els.nodeTitle.disabled = !hasNode;
     els.nodeDescription.disabled = !hasNode;
     els.nodeTimeout.disabled = !hasNode;
-    els.nodeAction.disabled = !hasNode || !action;
+    els.nodeAction.disabled = !hasActionText;
     els.nodeRetryMax.disabled = !hasNode || !retry;
     els.nodeRetryBackoff.disabled = !hasNode || !retry;
     els.nodeHttpMethod.disabled = !hasNode || !connector || connector.id !== "http";
@@ -1125,8 +1147,6 @@
       refreshHttpDraftNotice();
       return;
     }
-    selectedNode.title = els.nodeTitle.value;
-    selectedNode.properties.description = els.nodeDescription.value;
     selectedNode.setDirtyCanvas(true, true);
     els.nodeHeading.textContent = selectedNode.title;
     validateGraph();
@@ -1137,14 +1157,12 @@
     if (!selectedNode || !selectedNode.properties) {
       return { ok: true };
     }
-    const props = selectedNode.properties;
-    if (props.action && typeof props.action === "object") {
-      if (Object.prototype.hasOwnProperty.call(props.action, "prompt")) {
-        props.action.prompt = els.nodeAction.value;
-      } else if (Object.prototype.hasOwnProperty.call(props.action, "instruction")) {
-        props.action.instruction = els.nodeAction.value;
-      }
-    }
+    const result = syncInspectorProperties(selectedNode.properties, strict);
+    if (result.ok) inspectorTextEdits.forEach(applyEdit => applyEdit());
+    return result;
+  }
+
+  function syncInspectorProperties(props, strict) {
     if (els.nodeTimeout.value !== "") {
       const nodeTimeout = Number(els.nodeTimeout.value);
       if (!Number.isInteger(nodeTimeout) || nodeTimeout < 0 || nodeTimeout > 86400000) {
@@ -1471,11 +1489,11 @@
     if (graphAction.kind !== node.action.kind) {
       throw new Error(node.id + " action kind cannot be changed.");
     }
-    if (Object.prototype.hasOwnProperty.call(node.action, "prompt") && graphAction.prompt !== undefined) {
-      node.action.prompt = String(graphAction.prompt || "");
-    }
-    if (Object.prototype.hasOwnProperty.call(node.action, "instruction") && graphAction.instruction !== undefined) {
-      node.action.instruction = String(graphAction.instruction || "");
+    for (const key of ["prompt", "instruction"]) {
+      const value = graphAction[key];
+      if (value === undefined || !Object.prototype.hasOwnProperty.call(node.action, key)) continue;
+      if (typeof value !== "string" && JSON.stringify(value) === JSON.stringify(node.action[key])) continue;
+      node.action[key] = String(value || "");
     }
   }
 

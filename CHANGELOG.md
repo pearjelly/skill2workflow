@@ -12,6 +12,10 @@ release; Roadmap loop completion alone does not publish a new version.
   DSL validation or draft preflight requests. Static previews retain local
   graph checks and keep selected documents and test input in the browser.
 
+- Preserve original node text when a different inspector field is edited.
+  Repairing an HTTP URL keeps title spacing, multiline descriptions and action
+  fields intact through graph export and CLI write-back.
+
 - Reject mixed-case HTTP schemes and unescaped request targets in explicit
   Skill HTTP actions and assertions. The CLI reports the declaration line
   and suggests an edit before writing the workflow.

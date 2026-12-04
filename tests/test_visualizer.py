@@ -1,9 +1,26 @@
+import copy
 from unittest import TestCase
 
 from skill2workflow.visualizer import apply_litegraph_edits_to_workflow, run_overlay_for_nodes, workflow_to_litegraph
 
 
 class VisualizerTests(TestCase):
+    def test_http_repair_preserves_literal_title_and_unedited_action_fields(self):
+        workflow = _authoring_workflow()
+        node = workflow["nodes"][2]
+        node.update(title=" Send\r\nsummary ", description="First\r\nSecond\rThird")
+        node["action"].update(instruction="Review\r\nWrite", prompt=None)
+        graph = workflow_to_litegraph(workflow)
+        graph["nodes"][2]["properties"]["connector"]["request"]["url"] = "https://example.invalid/work"
+        expected = copy.deepcopy(workflow)
+        expected["nodes"][2]["connector"]["request"]["url"] = "https://example.invalid/work"
+        self.assertEqual(apply_litegraph_edits_to_workflow(workflow, graph), expected)
+        graph["nodes"][2]["title"] = "  New title  "
+        self.assertEqual(apply_litegraph_edits_to_workflow(workflow, graph)["nodes"][2]["title"], "New title")
+        graph["nodes"][2]["title"] = "  "
+        with self.assertRaisesRegex(ValueError, "title must not be empty"):
+            apply_litegraph_edits_to_workflow(workflow, graph)
+
     def test_workflow_to_litegraph_preserves_nodes_edges_and_properties(self):
         workflow = _approval_workflow()
 
