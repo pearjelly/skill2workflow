@@ -8,21 +8,22 @@ import hashlib
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import venv
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional
 
 try:
-    from _wheel_build import build_checkout_wheel
+    import _wheel_build as wheel_build
     from release_manifest import build_release_manifest, verify_current_wheel_sources
 except ImportError:  # pragma: no cover - exercised when imported as scripts.reproducible_build
-    from scripts._wheel_build import build_checkout_wheel
+    from scripts import _wheel_build as wheel_build
     from scripts.release_manifest import build_release_manifest, verify_current_wheel_sources
+
+_run = wheel_build.run_command
 
 
 REPRODUCIBLE_BUILD_SCHEMA_VERSION = "skill2workflow-reproducible-build-0.1.0"
@@ -37,6 +38,7 @@ def run_reproducible_build(
     *,
     source_date_epoch: int = DEFAULT_SOURCE_DATE_EPOCH,
     reset: bool = True,
+    build_wheelhouse: Optional[Path] = None,
 ) -> Dict[str, object]:
     """Build the checkout twice under one fixed, value-free environment."""
 
@@ -45,6 +47,7 @@ def run_reproducible_build(
     _validate_epoch(source_date_epoch)
     if not repo_root.is_dir():
         raise ValueError("repo_root must be a directory")
+    links = wheel_build.build_wheel_links(build_wheelhouse, work_dir) if build_wheelhouse is not None else None
     if reset:
         _reset_work_dir(repo_root, work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -58,18 +61,8 @@ def run_reproducible_build(
 
     venv.EnvBuilder(with_pip=True, clear=True).create(build_venv_dir)
     build_python = _venv_executable(build_venv_dir, "python")
-    _run(
-        [
-            str(build_python),
-            "-m",
-            "pip",
-            "install",
-            "--upgrade",
-            "pip>=23.1",
-            "setuptools>=77.0.1",
-        ],
-        cwd=isolated_dir,
-    )
+    run_pip = _run if links is None else wheel_build.run_offline_pip
+    run_pip(wheel_build.install_command(build_python, links), cwd=isolated_dir)
     build_environment = {
         "SOURCE_DATE_EPOCH": str(source_date_epoch),
         "PYTHONHASHSEED": "0",
@@ -77,11 +70,11 @@ def run_reproducible_build(
         "LC_ALL": "C",
         "LANG": "C",
     }
-    first_wheel, _ = build_checkout_wheel(
-        build_python, repo_root, first_wheel_dir, cwd=isolated_dir, run_pip=_run, extra_environment=build_environment,
+    first_wheel, _ = wheel_build.build_checkout_wheel(
+        build_python, repo_root, first_wheel_dir, cwd=isolated_dir, run_pip=run_pip, extra_environment=build_environment,
     )
-    second_wheel, _ = build_checkout_wheel(
-        build_python, repo_root, second_wheel_dir, cwd=isolated_dir, run_pip=_run, extra_environment=build_environment,
+    second_wheel, _ = wheel_build.build_checkout_wheel(
+        build_python, repo_root, second_wheel_dir, cwd=isolated_dir, run_pip=run_pip, extra_environment=build_environment,
     )
     first_bytes = first_wheel.read_bytes()
     second_bytes = second_wheel.read_bytes()
@@ -178,42 +171,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.work_dir,
             source_date_epoch=args.source_date_epoch,
             reset=not args.no_reset,
+            build_wheelhouse=wheel_build.configured_wheelhouse(),
         )
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         return 0
     except (OSError, OverflowError, RuntimeError, ValueError, zipfile.BadZipFile) as error:
         print(str(error), file=sys.stderr)
         return 1
-
-
-def _run(
-    command: Sequence[str],
-    *,
-    cwd: Path,
-    extra_environment: Optional[Dict[str, str]] = None,
-) -> str:
-    environment = os.environ.copy()
-    environment.pop("PYTHONPATH", None)
-    environment["PYTHONNOUSERSITE"] = "1"
-    if extra_environment:
-        environment.update(extra_environment)
-    completed = subprocess.run(
-        list(command),
-        cwd=str(cwd),
-        env=environment,
-        text=True,
-        capture_output=True,
-    )
-    if completed.returncode != 0:
-        raise RuntimeError(
-            "command failed: {command}\nexit: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}".format(
-                command=" ".join(command),
-                code=completed.returncode,
-                stdout=completed.stdout,
-                stderr=completed.stderr,
-            )
-        )
-    return completed.stdout
 
 
 def _venv_executable(venv_dir: Path, name: str) -> Path:

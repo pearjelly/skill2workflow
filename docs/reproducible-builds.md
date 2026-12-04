@@ -29,6 +29,10 @@ Each wheel build uses a fresh backend directory and output directory. Both
 package qualification and the reproducibility check compare packaged Python
 modules, UI assets and examples with the checkout by path, size and SHA-256.
 
+For offline builds, set the absolute `SKILL2WORKFLOW_BUILD_WHEELHOUSE` path as
+described in the [offline build-tool check](release-artifact-qualification.md#check-build-tools-before-an-offline-run).
+Both builds use that wheel directory and the same fixed build environment.
+
 ## Public evidence
 
 On success the command writes `reproducible-build.json` with schema

@@ -187,6 +187,33 @@ private vulnerability-reporting policy directly from the package record.
 An editable install remains useful for development, but it is not release
 artifact evidence because imports may still resolve from the checkout.
 
+## Check build tools before an offline run
+
+On a connected machine with the target Python version, download trusted binary
+wheels for the two build tools. Keep this directory separate from the smoke
+and reproducibility work directories.
+
+```bash
+wheels="$HOME/.cache/skill2workflow/build-wheels"
+python3 -m pip download --only-binary=:all: --no-deps --dest "$wheels" "pip>=23.1" "setuptools>=77.0.1"
+```
+
+Copy the wheels to the offline host. Set the absolute path there and check it
+with the interpreter that will run qualification.
+
+```bash
+export SKILL2WORKFLOW_BUILD_WHEELHOUSE="$HOME/.cache/skill2workflow/build-wheels"
+python3 scripts/package_smoke.py --check-build-tools "$SKILL2WORKFLOW_BUILD_WHEELHOUSE"
+```
+
+The check installs pip and setuptools into a temporary environment, runs
+`pip check`, imports the backend and prints the installed versions as JSON.
+Keep the variable exported for package qualification, the Quickstart smoke
+test or reproducible builds. These pip operations use only the selected local
+wheels, with package indexes, pip configuration and caching disabled. Missing
+or incompatible wheels cause a failure. Unset the variable to use the default
+build-tool installation.
+
 ## Release Preflight
 
 `scripts/release_preflight.py` includes the wheel qualification in its default

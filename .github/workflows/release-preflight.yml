@@ -12,6 +12,7 @@ on:
       - "pyproject.toml"
       - "tests/test_release_preflight.py"
       - "scripts/_wheel_build.py"
+      - "tests/test_offline_build_tools.py"
       - "tests/test_wheel_source_fidelity.py"
       - "tests/wheel_source_fixtures.py"
       - "scripts/package_smoke.py"
