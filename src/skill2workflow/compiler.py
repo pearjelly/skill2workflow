@@ -62,7 +62,6 @@ def compile_ir_to_workflow(ir: SkillIR) -> Workflow:
         }
     ]
 
-    step_ids = []
     for index, step in enumerate(steps, start=1):
         title = str(step["title"])
         detail = str(step.get("detail") or "")
@@ -90,7 +89,6 @@ def compile_ir_to_workflow(ir: SkillIR) -> Workflow:
             raise ValueError("Unsupported explicit Skill step type")
         inferred_type, term = infer_step(f"{title} {detail}")
         node_type = explicit_type or inferred_type
-        step_ids.append(node_id)
         source = {
             "file": ir.get("source_path", "SKILL.md"),
             "kind": "ordered_step",
@@ -122,6 +120,22 @@ def compile_ir_to_workflow(ir: SkillIR) -> Workflow:
             node["output_schema"] = copy.deepcopy(agent["output_schema"])
         nodes.append(node)
 
+    # Wire the ordered path while nodes contains only the entry and authored steps.
+    edges: List[Dict[str, Any]] = []
+    for index, node in enumerate(nodes, start=1):
+        source_id = node["id"]
+        target = nodes[index]["id"] if index < len(nodes) else "end"
+        edges.append(
+            {
+                "id": f"edge_{index:03d}_{source_id}_to_{target}",
+                "from": source_id,
+                "to": target,
+                "condition": None,
+                "label": "next",
+            }
+        )
+        node["on_success"] = target
+
     nodes.extend(
         [
             {
@@ -138,20 +152,6 @@ def compile_ir_to_workflow(ir: SkillIR) -> Workflow:
             },
         ]
     )
-
-    sequence = ["start"] + step_ids + ["end"]
-    edges: List[Dict[str, Any]] = []
-    for index, (source_id, target) in enumerate(zip(sequence, sequence[1:]), start=1):
-        edges.append(
-            {
-                "id": f"edge_{index:03d}_{source_id}_to_{target}",
-                "from": source_id,
-                "to": target,
-                "condition": None,
-                "label": "next",
-            }
-        )
-        _node_by_id(nodes, source_id)["on_success"] = target
 
     for node in nodes:
         if node["type"] in {"step", "human_gate", "tool_call", "verification", "instruction"}:
@@ -192,9 +192,10 @@ def compile_ir_to_workflow(ir: SkillIR) -> Workflow:
     if input_schema is not None:
         workflow['input_schema'] = input_schema
     if any(step.get("node_type") == "decision" or step.get("next") is not None or step.get("agent") is not None for step in steps):
-        for step, node_id in zip(steps, step_ids):
+        step_ids = [node["id"] for node in nodes[1:-2]]
+        for index, step in enumerate(steps, start=1):
             if step.get("agent") is not None:
-                _node_by_id(nodes, node_id)["requires"] = [
+                nodes[index]["requires"] = [
                     _resolve_step_reference(reference, steps, step_ids) for reference in step["agent"]["requires"]
                 ]
         _compile_decisions(workflow, steps, step_ids)
@@ -943,8 +944,8 @@ def _validate_agent_dependencies(
 
 def _compile_decisions(workflow, steps, step_ids):
     workflow["schema_version"] = "0.2.0"
-    for step, node_id in zip(steps, step_ids):
-        node = _node_by_id(workflow["nodes"], node_id)
+    for index, step in enumerate(steps, start=1):
+        node = workflow["nodes"][index]
         if node["type"] == "decision":
             config = step.get("decision")
             if not isinstance(config, dict) or set(config) != {"branches", "default"}:
@@ -1052,13 +1053,6 @@ def _action_for_node(node_type: str, title: str) -> Dict[str, str]:
     if node_type == "verification":
         return {"kind": "verification", "instruction": title}
     return {"kind": "agent_instruction", "instruction": title}
-
-
-def _node_by_id(nodes: List[Dict[str, Any]], node_id: str) -> Dict[str, Any]:
-    for node in nodes:
-        if node["id"] == node_id:
-            return node
-    raise KeyError(node_id)
 
 
 def _reachable_nodes(node_map: Dict[object, Dict[str, Any]], entry: str) -> Set[str]:

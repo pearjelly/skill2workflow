@@ -24,15 +24,24 @@ def workflow_to_litegraph(
     """
     nodes = _workflow_nodes(workflow)
     edges = _workflow_edges(workflow, nodes)
-    node_id_map = {str(node["id"]): index for index, node in enumerate(nodes, start=1)}
-    node_ids = [str(node["id"]) for node in nodes]
-    overlay_by_node = run_overlay_for_nodes(node_ids, run_state, audit_events) if isinstance(run_state, dict) else {}
+    node_id_map = {}
+    source_nodes = {}
+    for index, node in enumerate(nodes, start=1):
+        node_id = node["id"]
+        node_id_map[str(node_id)] = index
+        # Duplicate IDs in unvalidated drafts use the first literal source for port selection.
+        if isinstance(node_id, str):
+            source_nodes.setdefault(node_id, node)
+    overlay_by_node = {}
+    if isinstance(run_state, dict):
+        overlay_by_node = run_overlay_for_nodes((str(node["id"]) for node in nodes), run_state, audit_events)
     graph_nodes = [
         _litegraph_node(node, node_id_map[str(node["id"])], run_state, overlay_by_node.get(str(node["id"])))
         for node in nodes
     ]
 
     links = []
+    incoming_counts = [0] * len(nodes)
     last_link_id = 0
     for edge in edges:
         source = str(edge["from"])
@@ -43,8 +52,9 @@ def workflow_to_litegraph(
         last_link_id += 1
         source_graph_id = node_id_map[source]
         target_graph_id = node_id_map[target]
-        source_slot = _source_slot(edge, _node_by_id(nodes, source))
-        target_slot = _target_slot(links, target_graph_id)
+        source_slot = _source_slot(edge, source_nodes.get(source, {}))
+        target_slot = incoming_counts[target_graph_id - 1]
+        incoming_counts[target_graph_id - 1] += 1
         links.append([last_link_id, source_graph_id, source_slot, target_graph_id, target_slot, "flow"])
         _attach_output_link(graph_nodes[source_graph_id - 1], source_slot, last_link_id)
         _attach_input_link(graph_nodes[target_graph_id - 1], target_slot, last_link_id)
@@ -628,10 +638,6 @@ def _edge_label(edge: Dict[str, object]) -> str:
     return "success"
 
 
-def _target_slot(existing_links: Iterable[List[object]], target_graph_id: int) -> int:
-    return sum(1 for link in existing_links if len(link) > 3 and link[3] == target_graph_id)
-
-
 def _attach_output_link(node: Dict[str, object], source_slot: int, link_id: int) -> None:
     outputs = node.get("outputs", [])
     if not isinstance(outputs, list) or source_slot >= len(outputs):
@@ -652,10 +658,3 @@ def _attach_input_link(node: Dict[str, object], target_slot: int, link_id: int) 
     input_slot = inputs[target_slot]
     if isinstance(input_slot, dict):
         input_slot["link"] = link_id
-
-
-def _node_by_id(nodes: List[Dict[str, object]], node_id: str) -> Dict[str, object]:
-    for node in nodes:
-        if node.get("id") == node_id:
-            return node
-    return {}
