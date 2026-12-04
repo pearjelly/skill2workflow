@@ -27,6 +27,29 @@ The writer publishes the JSON file atomically and uses a public `0644` mode.
 It never embeds absolute paths, source contents, credentials, workflow
 payloads, or environment values.
 
+## Check a downloaded wheel
+
+Obtain the published manifest through a trusted release channel. Use a trusted
+copy of the verification script and keep the original wheel filename.
+
+```bash
+python3 scripts/release_manifest.py \
+  --wheel dist/skill2workflow-0.1.1-py3-none-any.whl \
+  --verify dist/skill2workflow-0.1.1-py3-none-any.manifest.json
+```
+
+The verifier checks the filename, byte length and SHA-256 before opening the
+wheel as a ZIP. It then rebuilds the manifest from the same bytes and compares
+the distribution metadata and every ordered file entry. JSON object key order
+and whitespace may differ. The manifest must be a regular UTF-8 JSON file of
+at most 8 MiB.
+
+Success prints a JSON summary with `status` set to `verified`, the archive
+digest and the file count. A mismatch or unreadable input returns a nonzero
+exit code. Verification reads both files in place and leaves their contents
+intact. For releases with a different packaged asset inventory, use the
+trusted verifier from that release.
+
 ## Contract
 
 The manifest uses schema

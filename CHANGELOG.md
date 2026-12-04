@@ -8,6 +8,9 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ### Changed
 
+- Check a downloaded wheel against a trusted release manifest with
+  `python3 scripts/release_manifest.py --wheel WHEEL --verify MANIFEST`.
+
 - Package qualification and reproducible builds can install pip and setuptools
   from a trusted local wheel directory. Set `SKILL2WORKFLOW_BUILD_WHEELHOUSE`
   and run `scripts/package_smoke.py --check-build-tools DIR` to check the tools.

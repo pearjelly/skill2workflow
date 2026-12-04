@@ -12,11 +12,14 @@ import sys
 import tempfile
 import zipfile
 from email.parser import Parser
+from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional
 
 
 MANIFEST_SCHEMA_VERSION = "skill2workflow-release-artifact-manifest-0.1.0"
+_MAX_RECEIPT_BYTES = 8 * 1024 * 1024
+_MISMATCH = "wheel does not match the expected release manifest"
 _PACKAGE_ROOT = "skill2workflow"
 _FORBIDDEN_PARTS = {"__pycache__", "pilot-evidence", "private", "secrets"}
 _FORBIDDEN_SUFFIXES = {
@@ -65,13 +68,40 @@ PACKAGED_UI_DATA_FILES = frozenset(
 )
 
 
-def build_release_manifest(wheel: Path) -> Dict[str, object]:
+def _read_regular_bytes(path: Path, *, limit=None, expected_size=None):
+    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | getattr(os, "O_NONBLOCK", 0))) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or (limit is not None and info.st_size > limit):
+            raise ValueError("not an admissible regular file")
+        if expected_size is not None and info.st_size != expected_size:
+            raise RuntimeError(_MISMATCH)
+        raw = stream.read(info.st_size + 1)
+    if len(raw) != info.st_size:
+        raise ValueError("file changed size during inspection")
+    return raw
+
+
+def build_release_manifest(wheel: Path, *, expected_artifact=None) -> Dict[str, object]:
     """Return a deterministic, independently verifiable wheel manifest."""
 
     wheel = Path(wheel).resolve()
     try:
-        raw_wheel = wheel.read_bytes()
-        with zipfile.ZipFile(wheel) as archive:
+        expected_size = None
+        if expected_artifact is not None:
+            expected_size = expected_artifact.get("size_bytes")
+            if expected_artifact.get("filename") != wheel.name or type(expected_size) is not int or expected_size < 0:
+                raise RuntimeError(_MISMATCH)
+        raw_wheel = _read_regular_bytes(wheel, expected_size=expected_size)
+        artifact = {
+            "filename": wheel.name,
+            "size_bytes": len(raw_wheel),
+            "sha256": hashlib.sha256(raw_wheel).hexdigest(),
+        }
+        if expected_artifact is not None and artifact != expected_artifact:
+            raise RuntimeError(_MISMATCH)
+        # Bind the archive digest and member digests to the very same bytes,
+        # even if a build replaces the path during inspection.
+        with zipfile.ZipFile(BytesIO(raw_wheel)) as archive:
             all_infos = archive.infolist()
             if any(_is_symlink(info) for info in all_infos):
                 raise RuntimeError("wheel contains a symlink member")
@@ -125,16 +155,12 @@ def build_release_manifest(wheel: Path) -> Dict[str, object]:
                 )
 
             wheel_tags = _wheel_tags(archive, dist_info, names)
-    except (OSError, UnicodeDecodeError, zipfile.BadZipFile) as error:
+    except (OSError, ValueError, zipfile.BadZipFile) as error:
         raise RuntimeError("wheel contents could not be inspected") from error
 
     return {
         "schema_version": MANIFEST_SCHEMA_VERSION,
-        "artifact": {
-            "filename": wheel.name,
-            "size_bytes": len(raw_wheel),
-            "sha256": hashlib.sha256(raw_wheel).hexdigest(),
-        },
+        "artifact": artifact,
         "distribution": {
             "name": name,
             "version": version,
@@ -194,15 +220,73 @@ def write_release_manifest(output: Path, manifest: Dict[str, object]) -> None:
                 pass
 
 
+def verify_release_manifest(wheel: Path, expected: Path) -> Dict[str, object]:
+    """Compare the whole receipt, including file order, without rewriting it."""
+
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError
+        return obj
+
+    def bounded_integer(value):
+        if len(value) > 20:  # ZIP64 sizes have at most 20 decimal digits.
+            raise ValueError
+        return int(value)
+
+    def non_integer(_value):
+        raise ValueError
+
+    try:
+        raw = _read_regular_bytes(expected, limit=_MAX_RECEIPT_BYTES)
+        saved = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=unique_object,
+            parse_int=bounded_integer,
+            parse_float=non_integer,
+            parse_constant=non_integer,
+        )
+        canonical = json.dumps(saved, sort_keys=True)
+    except (OSError, ValueError, RecursionError):
+        raise ValueError("invalid or unreadable expected manifest: use a regular UTF-8 JSON file up to 8 MiB") from None
+    if not isinstance(saved, dict) or not isinstance(saved.get("artifact"), dict):
+        raise RuntimeError(_MISMATCH)
+    manifest = build_release_manifest(wheel, expected_artifact=saved["artifact"])
+    # Ordinary Python equality treats false and a zero byte length as equal.
+    if canonical != json.dumps(manifest, sort_keys=True):
+        raise RuntimeError(_MISMATCH)
+    return manifest
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="release_manifest",
-        description="Create a value-free provenance manifest for one wheel.",
+        description="Create or verify a provenance manifest for one wheel.",
     )
     parser.add_argument("--wheel", type=Path, required=True)
-    parser.add_argument("--output", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--output", type=Path, help="Write a new manifest")
+    mode.add_argument(
+        "--verify",
+        type=Path,
+        metavar="MANIFEST",
+        help="Compare with an existing trusted manifest without writing files",
+    )
     args = parser.parse_args(argv)
     try:
+        if args.verify is not None:
+            manifest = verify_release_manifest(args.wheel, args.verify)
+            print(
+                json.dumps(
+                    {
+                        "status": "verified",
+                        "artifact_sha256": manifest["artifact"]["sha256"],
+                        "file_count": len(manifest["files"]),
+                    },
+                    indent=2,
+                )
+            )
+            return 0
         manifest = build_release_manifest(args.wheel)
         if args.output:
             write_release_manifest(args.output, manifest)
