@@ -8,9 +8,9 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from tests.wheel_source_fixtures import seed_wheel_sources
 from scripts import package_smoke
 from scripts.package_smoke import (
-    PACKAGED_UI_DATA_FILES,
     REQUIRED_CONSOLE_COMMANDS,
     _inspect_wheel,
     _run,
@@ -54,6 +54,7 @@ class PackageSmokeTests(TestCase):
             skill_fixture = repo / "examples" / "skills" / "approval-flow" / "SKILL.md"
             skill_fixture.parent.mkdir(parents=True)
             skill_fixture.write_text("## Checklist\n\n1. Review draft\n", encoding="utf-8")
+            payload = seed_wheel_sources(repo)
             commands = []
 
             class FakeEnvBuilder:
@@ -74,7 +75,8 @@ class PackageSmokeTests(TestCase):
                     wheel_dir.mkdir(parents=True, exist_ok=True)
                     wheel = wheel_dir / "skill2workflow-0.1.0-py3-none-any.whl"
                     with zipfile.ZipFile(wheel, "w") as archive:
-                        archive.writestr("skill2workflow/__init__.py", "")
+                        for name, data in payload.items():
+                            archive.writestr(name, data)
                         archive.writestr(
                             "skill2workflow-0.1.0.dist-info/licenses/LICENSE",
                             (
@@ -85,9 +87,6 @@ class PackageSmokeTests(TestCase):
                             "skill2workflow-0.1.0.dist-info/METADATA",
                             _valid_metadata(),
                         )
-                        data_prefix = "skill2workflow-0.1.0.data"
-                        for name in PACKAGED_UI_DATA_FILES:
-                            archive.writestr(f"{data_prefix}/{name}", "{}")
                 if "importlib.metadata" in " ".join(command):
                     return (
                         '{"version": "0.1.0", "classifiers": '

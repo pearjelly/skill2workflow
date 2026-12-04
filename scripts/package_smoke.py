@@ -25,16 +25,20 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Dict, List
 
 try:
+    from _wheel_build import build_checkout_wheel
     from release_manifest import (
         PACKAGED_UI_DATA_FILES,
         build_release_manifest,
+        verify_current_wheel_sources,
         write_release_manifest,
     )
     from release_sbom import build_release_sbom, write_release_sbom
 except ImportError:  # pragma: no cover - exercised when imported as scripts.package_smoke
+    from scripts._wheel_build import build_checkout_wheel
     from scripts.release_manifest import (
         PACKAGED_UI_DATA_FILES,
         build_release_manifest,
+        verify_current_wheel_sources,
         write_release_manifest,
     )
     from scripts.release_sbom import build_release_sbom, write_release_sbom
@@ -182,29 +186,16 @@ def run_package_smoke(repo_root: Path, work_dir: Path = DEFAULT_WORK_DIR, reset:
             "pip",
             "install",
             "--upgrade",
-            "pip",
+            "pip>=23.1",
             "setuptools>=77.0.1",
         ],
         cwd=isolated_dir,
     )
-    build = _run(
-        [
-            str(build_python),
-            "-m",
-            "pip",
-            "wheel",
-            "--no-deps",
-            "--no-build-isolation",
-            "--wheel-dir",
-            str(wheel_dir),
-            str(repo_root),
-        ],
-        cwd=isolated_dir,
-    )
-    wheel = _built_wheel(wheel_dir)
+    wheel, build = build_checkout_wheel(build_python, repo_root, wheel_dir, cwd=isolated_dir, run_pip=_run)
     wheel_contents = _inspect_wheel(wheel)
     _verify_packaged_ui_assets(wheel)
     release_manifest = build_release_manifest(wheel)
+    verify_current_wheel_sources(release_manifest, repo_root)
     release_manifest_path = work_dir / "release-artifact-manifest.json"
     write_release_manifest(release_manifest_path, release_manifest)
     release_sbom = build_release_sbom(wheel)
@@ -1436,15 +1427,6 @@ def _venv_executable(venv_dir: Path, name: str) -> Path:
     scripts_dir = "Scripts" if os.name == "nt" else "bin"
     suffix = ".exe" if os.name == "nt" else ""
     return venv_dir / scripts_dir / f"{name}{suffix}"
-
-
-def _built_wheel(wheel_dir: Path) -> Path:
-    wheels = sorted(wheel_dir.glob("skill2workflow-*.whl"))
-    if len(wheels) != 1:
-        raise RuntimeError(
-            f"package build must produce exactly one skill2workflow wheel, found {len(wheels)}"
-        )
-    return wheels[0]
 
 
 def _inspect_wheel(wheel: Path) -> Dict[str, object]:

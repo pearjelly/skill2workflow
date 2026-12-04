@@ -107,7 +107,7 @@ class PackagingMetadataTests(TestCase):
         script = repo_root / "scripts" / "package_smoke.py"
         text = script.read_text(encoding="utf-8")
 
-        self.assertIn("--no-build-isolation", text)
+        self.assertIn("--no-build-isolation", (repo_root / "scripts/_wheel_build.py").read_text(encoding="utf-8"))
         self.assertIn('"wheel"', text)
         self.assertNotIn('"-e"', text)
         self.assertIn("setuptools>=77.0.1", text)

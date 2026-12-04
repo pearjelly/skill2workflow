@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from tests.wheel_source_fixtures import seed_wheel_sources
 from scripts.reproducible_build import (
     DEFAULT_SOURCE_DATE_EPOCH,
     REPRODUCIBLE_BUILD_SCHEMA_VERSION,
@@ -21,7 +22,7 @@ class ReproducibleBuildTests(TestCase):
             root = Path(temporary)
             repo = root / "repo"
             work = root / "work"
-            repo.mkdir()
+            payload = seed_wheel_sources(repo)
 
             class FakeEnvBuilder:
                 def __init__(self, **_kwargs):
@@ -40,7 +41,7 @@ class ReproducibleBuildTests(TestCase):
                 if "wheel" in command:
                     wheel_dir = Path(command[command.index("--wheel-dir") + 1])
                     wheel_dir.mkdir(parents=True, exist_ok=True)
-                    _write_wheel(wheel_dir / "skill2workflow-0.1.0-py3-none-any.whl")
+                    _write_wheel(wheel_dir / "skill2workflow-0.1.0-py3-none-any.whl", payload)
                 return "ok\n"
 
             with patch("scripts.reproducible_build.venv.EnvBuilder", FakeEnvBuilder), patch(
@@ -65,6 +66,15 @@ class ReproducibleBuildTests(TestCase):
                 self.assertEqual(environment["SOURCE_DATE_EPOCH"], str(DEFAULT_SOURCE_DATE_EPOCH))
                 self.assertEqual(environment["PYTHONHASHSEED"], "0")
 
+            # Two identical archives can both be stale relative to the checkout.
+            (repo / "src/skill2workflow/__init__.py").write_text("# changed source\n", encoding="utf-8")
+            stale_work = root / "stale"
+            with patch("scripts.reproducible_build.venv.EnvBuilder", FakeEnvBuilder), patch(
+                "scripts.reproducible_build._run", side_effect=fake_run
+            ), self.assertRaisesRegex(RuntimeError, "differs from checkout"):
+                run_reproducible_build(repo, stale_work)
+            self.assertFalse((stale_work / evidence_path.name).exists())
+
     def test_evidence_writer_is_atomic_and_public(self):
         with TemporaryDirectory() as temporary:
             output = Path(temporary) / "nested" / "reproducible-build.json"
@@ -82,7 +92,7 @@ class ReproducibleBuildTests(TestCase):
                 _validate_epoch(value)
 
 
-def _write_wheel(path: Path) -> None:
+def _write_wheel(path: Path, payload) -> None:
     metadata = (
         "Metadata-Version: 2.4\n"
         "Name: skill2workflow\n"
@@ -92,7 +102,7 @@ def _write_wheel(path: Path) -> None:
     )
     with zipfile.ZipFile(path, "w") as archive:
         for name, content in (
-            ("skill2workflow/__init__.py", "__version__ = '0.1.0'\n"),
+            *payload.items(),
             ("skill2workflow-0.1.0.dist-info/METADATA", metadata),
         ):
             info = zipfile.ZipInfo(name, date_time=(2000, 1, 1, 0, 0, 0))

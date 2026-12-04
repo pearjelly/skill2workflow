@@ -147,6 +147,26 @@ def build_release_manifest(wheel: Path) -> Dict[str, object]:
     }
 
 
+def verify_current_wheel_sources(manifest: Dict[str, object], repo: Path) -> None:
+    """Check a freshly built manifest against the checkout, not historical wheels."""
+    entries = {entry["path"]: entry for entry in manifest["files"]}
+    src = repo / "src"
+    modules = {path.relative_to(src).as_posix(): path for path in (src / _PACKAGE_ROOT).rglob("*.py")
+               if "__pycache__" not in path.relative_to(src).parts}
+    if (f"{_PACKAGE_ROOT}/__init__.py" not in modules or
+            {key for key in entries if key.startswith(_PACKAGE_ROOT + "/")} != modules.keys()):
+        raise RuntimeError("wheel runtime module inventory differs from checkout")
+    prefix = f"{_PACKAGE_ROOT}-{manifest['distribution']['version']}.data/"
+    assets = {prefix + name: repo / name.removeprefix("data/share/skill2workflow/") for name in PACKAGED_UI_DATA_FILES}
+    if {key for key in entries if key.startswith(prefix)} != assets.keys():
+        raise RuntimeError("wheel is missing packaged assets required by the current checkout")
+    for name, path in {**modules, **assets}.items():
+        entry = entries[name]
+        if (not path.is_file() or path.stat().st_size != entry["size_bytes"]
+                or hashlib.sha256(path.read_bytes()).hexdigest() != entry["sha256"]):
+            raise RuntimeError(f"wheel payload differs from checkout: {path.relative_to(repo).as_posix()}")
+
+
 def write_release_manifest(output: Path, manifest: Dict[str, object]) -> None:
     """Atomically write one public JSON manifest without exposing source paths."""
 

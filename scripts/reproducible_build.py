@@ -18,9 +18,11 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 try:
-    from release_manifest import build_release_manifest
+    from _wheel_build import build_checkout_wheel
+    from release_manifest import build_release_manifest, verify_current_wheel_sources
 except ImportError:  # pragma: no cover - exercised when imported as scripts.reproducible_build
-    from scripts.release_manifest import build_release_manifest
+    from scripts._wheel_build import build_checkout_wheel
+    from scripts.release_manifest import build_release_manifest, verify_current_wheel_sources
 
 
 REPRODUCIBLE_BUILD_SCHEMA_VERSION = "skill2workflow-reproducible-build-0.1.0"
@@ -63,20 +65,11 @@ def run_reproducible_build(
             "pip",
             "install",
             "--upgrade",
-            "pip",
+            "pip>=23.1",
             "setuptools>=77.0.1",
         ],
         cwd=isolated_dir,
     )
-    build_command = [
-        str(build_python),
-        "-m",
-        "pip",
-        "wheel",
-        "--no-deps",
-        "--no-build-isolation",
-        "--wheel-dir",
-    ]
     build_environment = {
         "SOURCE_DATE_EPOCH": str(source_date_epoch),
         "PYTHONHASHSEED": "0",
@@ -84,25 +77,20 @@ def run_reproducible_build(
         "LC_ALL": "C",
         "LANG": "C",
     }
-    _run(
-        [*build_command, str(first_wheel_dir), str(repo_root)],
-        cwd=isolated_dir,
-        extra_environment=build_environment,
+    first_wheel, _ = build_checkout_wheel(
+        build_python, repo_root, first_wheel_dir, cwd=isolated_dir, run_pip=_run, extra_environment=build_environment,
     )
-    _run(
-        [*build_command, str(second_wheel_dir), str(repo_root)],
-        cwd=isolated_dir,
-        extra_environment=build_environment,
+    second_wheel, _ = build_checkout_wheel(
+        build_python, repo_root, second_wheel_dir, cwd=isolated_dir, run_pip=_run, extra_environment=build_environment,
     )
-
-    first_wheel = _built_wheel(first_wheel_dir)
-    second_wheel = _built_wheel(second_wheel_dir)
     first_bytes = first_wheel.read_bytes()
     second_bytes = second_wheel.read_bytes()
     first_manifest = build_release_manifest(first_wheel)
     second_manifest = build_release_manifest(second_wheel)
     if first_bytes != second_bytes or first_manifest != second_manifest:
         raise RuntimeError("fixed-epoch wheel builds are not reproducible")
+
+    verify_current_wheel_sources(first_manifest, repo_root)
 
     artifact_sha256 = hashlib.sha256(first_bytes).hexdigest()
     created = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -226,15 +214,6 @@ def _run(
             )
         )
     return completed.stdout
-
-
-def _built_wheel(wheel_dir: Path) -> Path:
-    wheels = sorted(Path(wheel_dir).glob("skill2workflow-*.whl"))
-    if len(wheels) != 1:
-        raise RuntimeError(
-            f"reproducible build must produce exactly one wheel, found {len(wheels)}"
-        )
-    return wheels[0]
 
 
 def _venv_executable(venv_dir: Path, name: str) -> Path:
