@@ -14,7 +14,7 @@ from .http_assertions import validate_http_assertion_binding, skill_http_asserti
 from .skill_http import skill_http_action_binding
 from .skill_input import skill_input_schema_contract
 from .skill_version import skill_workflow_version
-from .inference import infer_step
+from .inference import infer_legacy_step, infer_step
 from .decisions import decision_errors
 from .agent_protocol import agent_node_errors, skill_agent_config
 from .workflow_shapes import validate_workflow_shapes
@@ -30,7 +30,7 @@ _SKILL_COMPILE_REVIEW_NOTICE_CODES = (
 )
 
 
-def compile_ir_to_workflow(ir: SkillIR) -> Workflow:
+def compile_ir_to_workflow(ir: SkillIR, *, legacy_inference: bool = False) -> Workflow:
     """Compile Skill IR into the initial skill2workflow DSL."""
     workflow_version = skill_workflow_version(ir['workflow_version']) if 'workflow_version' in ir else '0.1.0'
     input_schema = skill_input_schema_contract(ir['input_schema']) if 'input_schema' in ir else None
@@ -62,6 +62,7 @@ def compile_ir_to_workflow(ir: SkillIR) -> Workflow:
         }
     ]
 
+    classify_step = infer_legacy_step if legacy_inference else infer_step
     for index, step in enumerate(steps, start=1):
         title = str(step["title"])
         detail = str(step.get("detail") or "")
@@ -87,7 +88,7 @@ def compile_ir_to_workflow(ir: SkillIR) -> Workflow:
                 raise ValueError("Invalid Skill step annotation")
         elif explicit_type is not None and explicit_type not in {"human_gate", "step", "decision"}:
             raise ValueError("Unsupported explicit Skill step type")
-        inferred_type, term = infer_step(f"{title} {detail}")
+        inferred_type, term = classify_step(f"{title} {detail}")
         node_type = explicit_type or inferred_type
         source = {
             "file": ir.get("source_path", "SKILL.md"),
@@ -113,6 +114,8 @@ def compile_ir_to_workflow(ir: SkillIR) -> Workflow:
             "metadata": {"source": source},
         }
         connector = copy.deepcopy(explicit_connector) if explicit_connector is not None else default_connector_binding(node_type)
+        if legacy_inference and explicit_type is None and node_type == "tool_call":
+            connector = {"id": "http", "kind": "http"}
         if connector:
             node["connector"] = connector
         if agent is not None:

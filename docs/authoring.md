@@ -9,6 +9,16 @@ Opening it through `skill2workflow ui` therefore needs no CDN access, internet
 egress, or browser-time dependency install. The version, MIT license, and
 asset SHA-256 records live in `web/vendor/litegraph-0.7.18/` for review.
 
+## Compile an existing Skill with legacy inference
+
+Use `skill2workflow compile SKILL.md --legacy-inference --review` to inspect a
+draft built with the original substring rules for unannotated steps. For
+example, “human-readable summary” becomes a manual approval and “Run the
+pipeline command” becomes an HTTP tool placeholder. Provide a valid HTTP
+request before publishing such a placeholder. Explicit annotations retain
+their declared behavior. Normal compilation uses the current inference
+rules. Published versions and waiting runs use their saved Workflow DSL.
+
 ## Compile A Local SKILL.md
 
 Common literal/folded frontmatter descriptions and scoped `metadata` maps are

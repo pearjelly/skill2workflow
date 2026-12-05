@@ -38,3 +38,17 @@ def infer_step(text: str) -> Tuple[str, Optional[str]]:
         if term is not None:
             return node_type, term
     return "step", None
+
+
+def infer_legacy_step(text: str) -> Tuple[str, Optional[str]]:
+    """Use the original ordered substring rules for explicitly opted-in builds."""
+    lowered = text.lower()
+    for kind, terms in (
+        ("human_gate", ("approval", "approve", "user review", "ask user", "human", "confirm")),
+        ("verification", ("verify", "test", "validate", "check")),
+        ("tool_call", ("tool", "command", "run ")),
+    ):
+        for term in terms:
+            if term in lowered:
+                return kind, term.strip()
+    return "step", None
