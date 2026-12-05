@@ -16,6 +16,7 @@ from .connectors import (
     ConnectorRuntime,
     connector_ref,
 )
+from .retry_policy import MAX_RETRY_BACKOFF_MS
 from .storage import create_run_store
 from .decisions import data_context, evaluate_decision
 
@@ -24,7 +25,6 @@ from .models import RunState, Workflow
 MAX_ACTIVE_TIMEOUT_MS = 86_400_000
 MAX_NODE_TIMEOUT_MS = 86_400_000
 MAX_WORKFLOW_TIMEOUT_MS = 2_592_000_000
-MAX_RETRY_BACKOFF_MS = 60_000
 MAX_WORKFLOW_DEADLINE_SWEEP_RUNS = 256
 
 # External connector results keep their immediate runtime contract, but the

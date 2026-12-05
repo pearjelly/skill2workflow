@@ -25,7 +25,7 @@ mapping and credential handles, start from the complete
 
 Append one single-line declaration to a nonempty selected Checklist, Workflow,
 or Steps item. The existing section precedence, fence rules, and one-marker
-limit apply. Configuration has exactly `request` plus optional `credentials`;
+limit apply. Configuration has `request` plus optional `credentials` and `retry`;
 unknown fields and malformed, duplicate-key, or nonfinite JSON are rejected
 with `Invalid Skill step annotation`. Literal nested HTML comment delimiters
 are rejected; use JSON Unicode escapes when those characters are data.
@@ -69,6 +69,18 @@ Compilation copies bindings, preserves original source lines, and removes
 the marker from node title/description/ID. Parsed configuration values do not
 become inferred rules or tool/approval/verification hints. Ordinary HTTP actions
 do not count as verification nodes merely because a request completed.
+
+## Declare a retry
+
+Both `http` and `http_assert` annotations accept an optional `retry` field
+beside `request`. For example, `"retry":{"max_attempts":1,"backoff_ms":25}`
+allows one additional attempt after a failure, with a 25 ms delay.
+`max_attempts` must be an integer from 0 to 3. The optional `backoff_ms`
+must be an integer from 0 to 60000. Omission keeps the default of zero retries.
+
+One approval covers all attempts for a node. Before enabling retries on a
+write, verify the provider can recognize a repeated operation when a response
+is lost. The executor may already have sent the original request.
 
 ## Review, Publish, And Run
 
