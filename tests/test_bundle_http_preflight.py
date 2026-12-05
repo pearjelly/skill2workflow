@@ -70,7 +70,10 @@ class BundleHttpPreflightTests(TestCase):
                 second = [n for n in draft["nodes"] if n["type"] == "tool_call"][1]
                 if problem == "missing_request":
                     second["connector"].pop("request")
-                    code = "http_request_missing"
+                    with self.assertRaisesRegex(ValueError, "connector_request_missing"):
+                        create_workflow_bundle(draft, root / "invalid.s2w")
+                    second["connector"]["request"] = {}
+                    code = "http_url_missing"
                 else:
                     draft["input_schema"]["properties"]["case_id"] = {"type": "object"}
                     source.write_text('{"case_id":{"q":"private-case"}}', encoding="utf-8")
@@ -204,14 +207,16 @@ class BundleHttpPreflightTests(TestCase):
         draft = FIXTURES / "operations-analysis.workflow.json"
         with TemporaryDirectory() as tmp:
             bundle = Path(tmp) / "received.s2w"
-            create_workflow_bundle(json.loads(draft.read_bytes()), bundle)
+            workflow = json.loads(draft.read_bytes())
+            next(n for n in workflow["nodes"] if (n.get("connector") or {}).get("id") == "http")["connector"]["request"].pop("url")
+            create_workflow_bundle(workflow, bundle)
             args = ["bundle-preflight", str(bundle)]
             self.assertTrue(json.loads(invoke(args)[1])["ready"])
             with patch("skill2workflow.connectors._open_http_request") as network:
                 code, text, err = invoke([*args, "--http-request-checks", "--format", "text"])
                 self.assertEqual((code, err), (1, ""))
-                self.assertIn("http_request=missing_request; recorded Skill line 16; review connector.request "
-                              "(DSL /nodes/1/connector/request)", text)
+                self.assertIn("http_request=missing_url; recorded Skill line 16; review connector.request.url "
+                              "(DSL /nodes/1/connector/request/url)", text)
                 network.assert_not_called()
             self.assertEqual(list(bundle.parent.iterdir()), [bundle])
 

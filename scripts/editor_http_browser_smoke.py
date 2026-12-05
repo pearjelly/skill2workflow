@@ -53,21 +53,30 @@ serve_ui(port=0, ready_callback=ready)
             process.wait(timeout=5)
 
 
+def unfinished_http_draft(workflow):
+    draft = copy.deepcopy(workflow)
+    actions = [node for node in draft['nodes'] if (node.get('connector') or {}).get('id') == 'http']
+    if len(actions) != 1:
+        raise RuntimeError('expected one HTTP action in the Sales Follow-Up example')
+    del actions[0]['connector']['request']['url']
+    return draft
+
+
 def verify_downloads(directory, original):
     from skill2workflow.visualizer import apply_litegraph_edits_to_workflow
 
     corrected = copy.deepcopy(original)
     actions = [n for n in corrected['nodes'] if n.get('connector', {}).get('id') == 'http']
-    if len(actions) != 1 or 'request' in actions[0]['connector']:
+    if len(actions) != 1 or 'url' in actions[0]['connector']['request']:
         raise RuntimeError('expected one unconfigured HTTP action in the installed Sales Follow-Up example')
-    actions[0]['connector']['request'] = {'url': URL}
+    actions[0]['connector']['request']['url'] = URL
     for phase, expected in [('original', original), ('corrected', corrected)]:
         dsl = json.loads((directory / (phase + '.dsl.json')).read_text(encoding='utf-8'))
         graph = json.loads((directory / (phase + '.graph.json')).read_text(encoding='utf-8'))
         # Python equality alone equates true with 1. Compare JSON types as well.
         expected_json = json.dumps(expected, sort_keys=True)
 
-        def matches(label, value):
+        def matches(label, value, expected_json=expected_json, phase=phase):
             if json.dumps(value, sort_keys=True) != expected_json:
                 raise RuntimeError(f'{phase} {label} differs from the expected workflow')
 
@@ -98,8 +107,8 @@ def check_static_handoff(directory, root, example, original, journey):
     shutil.copytree(root / 'web', public / 'web')
     samples = public / 'examples/workflows'
     samples.mkdir(parents=True)
-    for name in ('approval-flow.workflow.json', EXAMPLE):
-        shutil.copyfile(example.parent / name, samples / name)
+    shutil.copyfile(root / 'examples/workflows/approval-flow.workflow.json', samples / 'approval-flow.workflow.json')
+    (samples / EXAMPLE).write_text(json.dumps(original), encoding='utf-8')
     downloads.mkdir()
     (downloads / 'static.input.json').write_text('{"example":"browser-only-input"}', encoding='utf-8')
     shutil.copyfile(directory / 'browser-example.md', downloads / 'browser-example.md')
@@ -161,7 +170,7 @@ def check_first_approval_prompt(directory, workflow, journey):
             gate['action']['prompt'] = expected['revised']
         if phase == 'ready':
             http = next(n['connector'] for n in source['nodes'] if n.get('connector', {}).get('id') == 'http')
-            http['request'] = {'url': URL}
+            http['request']['url'] = URL
         actual = json.loads((directory / f'first-{phase}.dsl.json').read_bytes())
         if json.dumps(actual, sort_keys=True) != json.dumps(source, sort_keys=True):
             raise RuntimeError('first approval prompt handoff changed an unexpected field: ' + phase)
@@ -482,10 +491,12 @@ def qualify(cli, headed=False, bundle_handoff=False):
         raise RuntimeError('Playwright CLI is missing; provision it or pass --playwright-cli PATH')
     program = str(Path(executable).absolute())  # Child commands run outside the checkout.
     example = root / 'examples' / 'workflows' / EXAMPLE
-    original = json.loads(example.read_text(encoding='utf-8'))
+    original = unfinished_http_draft(json.loads(example.read_text(encoding='utf-8')))
     session = 's2w-http-' + uuid.uuid4().hex[:12]
     with tempfile.TemporaryDirectory(prefix='s2w-http-browser-') as tmp, installed_ui(Path(tmp)) as origin:
         directory = Path(tmp)
+        sample = directory / 'unfinished.workflow.json'
+        sample.write_text(json.dumps(original), encoding='utf-8')
         (directory / 'browser-example.md').write_text(
             '---\nname: reviewed\ndescription: Browser-only synthetic example.\n---\n## Steps\n1. Review\n',
             encoding='utf-8')
@@ -497,9 +508,9 @@ def qualify(cli, headed=False, bundle_handoff=False):
                 raise RuntimeError('Playwright ' + args[0] + ' failed: ' + (result.stderr or result.stdout).strip()[:500])
             return result.stdout.strip()
 
-        args = {'origin': origin, 'directory': tmp, 'url': URL}
+        args = {'origin': origin, 'directory': tmp, 'url': URL, 'bundleDsl': str(sample)}
         if bundle_handoff:
-            bundle_command(directory, 'bundle-create', example, '-o', 'received.s2w')
+            bundle_command(directory, 'bundle-create', sample, '-o', 'received.s2w')
             reviewed = bundle_command(directory, 'bundle-verify', 'received.s2w')
             draft = directory / 'received.workflow.json'
             exported = bundle_command(directory, 'bundle-export-dsl', 'received.s2w', '-o', draft,
@@ -538,7 +549,7 @@ def qualify(cli, headed=False, bundle_handoff=False):
             check_graph_mapping_handoff(directory, example.parent / 'http-action-flow.workflow.json', journey)
             check_connector_handoff(directory, example.parent / 'http-action-flow.workflow.json', journey)
             check_retry_handoff(directory, example.parent / 'http-action-flow.workflow.json', journey)
-            static_posts = check_static_handoff(directory, root, example, original, journey)
+            static_posts = check_static_handoff(directory, root, sample, original, journey)
             for phase in ('original', 'corrected'):
                 message = installed_command(directory, 'write-back', args.get('bundleDsl', example),
                                             phase + '.graph.json', '--check-export', phase + '.dsl.json')

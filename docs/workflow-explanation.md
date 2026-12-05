@@ -5,6 +5,12 @@ It is the operator checkpoint between authoring/release review and a real
 trigger: it explains the graph and runtime policy without executing a node,
 resolving a credential, or calling a connector.
 
+For an older draft whose HTTP action omits `connector.request`, run
+`skill2workflow explain workflow.json --draft-review`. This read-only option
+prints the structural plan in JSON or text and exits 0 when review succeeds.
+The ordinary command reports the missing request and exits 1. Publication
+requires correcting the original draft.
+
 ## Local CLI
 
 For a local draft or release candidate:

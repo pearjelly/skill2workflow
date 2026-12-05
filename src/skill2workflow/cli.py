@@ -519,6 +519,8 @@ def _build_command_parser(command_hint=None) -> argparse.ArgumentParser:
                     "to see what runs; Skill inputs also show source lines and explicit versus inferred steps.",
     )
     _add_local_review_source(explain_cmd)
+    explain_cmd.add_argument("--draft-review", action="store_true",
+                             help="Read a legacy draft with an omitted HTTP request")
     _add_explanation_options(explain_cmd)
     explain_cmd.add_argument("--node-page", type=_positive_page_decimal, metavar="N",
                              help="Review 20 nodes in DSL order, starting with page 1; includes execution behavior")
@@ -1930,7 +1932,11 @@ def cmd_explain(args: argparse.Namespace) -> int:
         if args.execution_notes:
             print(render_workflow_execution_notes(workflow, fresh_step_annotations=source_lines), end="")
             return 0
-        explanation = build_workflow_explanation(workflow)
+        if getattr(args, "draft_review", False):
+            from .explain import build_draft_explanation
+            explanation = build_draft_explanation(workflow)
+        else:
+            explanation = build_workflow_explanation(workflow)
     except ExplanationGraphLimitExceeded as exc:
         if args.command == "explain":
             raise ValueError(f"{exc}; for a bounded node review, add --node-page 1") from None

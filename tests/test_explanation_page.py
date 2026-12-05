@@ -20,7 +20,7 @@ class ExplanationPageTests(TestCase):
             self.assertEqual(invoke("compile", skill, "--legacy-inference", "-o", saved)[0], 0)
             doc = json.loads(saved.read_text())
             digest = workflow_content_checksum(doc)
-            for options in ([], ["--format", "text", "--execution-notes"]):
+            for options in (["--draft-review"], ["--format", "text", "--execution-notes"]):
                 code, out, err = invoke("explain", saved, *options)
                 self.assertEqual((code, out), (1, ""))
                 self.assertIn("--node-page 1", err)

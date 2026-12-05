@@ -88,7 +88,7 @@ class QuickstartInputTests(TestCase):
                 token = Mock(return_value='q' * 48)
                 with self.assertRaisesRegex(ValueError, 'Invalid Skill step annotation') as failure:
                     initialize_quickstart_workspace(root, skill_path=source, token_factory=token, dry_run=dry_run)
-                self.assertIn('Source field: /nodes/2/connector/request (recorded Skill line 3).', str(failure.exception))
+                self.assertEqual(str(failure.exception), 'Invalid Skill step annotation')
                 self.assertNotIn('private-command-canary', str(failure.exception))
                 self.assertNotIn(str(source), str(failure.exception))
                 self.assertFalse(root.exists())
@@ -105,8 +105,8 @@ class QuickstartInputTests(TestCase):
             parent = Path(temporary).resolve()
             skill, root = parent / 'private-source-canary.md', parent / 'workspace'
             for steps, reason, pointer in (
-                    ([placeholder, gate], 'before the first human gate', '/nodes/1 (recorded Skill line 4)'),
-                    ([gate, placeholder], 'unconfigured HTTP action', '/nodes/2/connector/request (recorded Skill line 5)'),
+                    ([action, gate], 'before the first human gate', '/nodes/1 (recorded Skill line 4)'),
+                    ([gate, placeholder], None, None),
                     ([gate, action], None, None)):
                 skill.write_text('\n## Steps\n\n' + ''.join(f'{i}. {step}\n' for i, step in enumerate(steps, 1)),
                                  encoding='utf-8')

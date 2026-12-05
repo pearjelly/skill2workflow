@@ -139,6 +139,9 @@ class GuardedServiceTriggerTests(TestCase):
             control = LocalControlPlane(config.state_dir, storage="sqlite")
             missing = _workflow_with_gate_and_query()
             missing["nodes"][2]["connector"].pop("request")
+            with self.assertRaisesRegex(ValueError, "requires connector.request"):
+                control.publish_workflow(missing)
+            missing["nodes"][2]["connector"]["request"] = {}
             control.publish_workflow(missing)
             fixed = _workflow_with_gate_and_query()
             fixed_version = "0.2.0"
@@ -164,7 +167,7 @@ class GuardedServiceTriggerTests(TestCase):
                 code, out, errors = _invoke(bad)
                 self.assertEqual((code, out), (1, ""))
                 self.assertIn("trigger not sent: HTTP request preflight is blocked", errors)
-                self.assertIn("Configure an explicit HTTP request", errors)
+                self.assertIn("Set an explicit HTTP(S) URL", errors)
                 self.assertNotIn("private-checked-value", errors)
                 self.assertEqual(control.list_runs(), [])
                 self.assertEqual(control.list_audit_events(), audit)

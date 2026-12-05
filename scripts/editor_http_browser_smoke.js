@@ -473,7 +473,7 @@ async (page, {origin, directory, url, bundleDsl, wiringRecovery, choiceReview, s
     });
     assert(presentation.fits && presentation.borders.every(border => border === '1px'),
       'missing-request notice overflow or asymmetric border at width ' + width);
-    assert(/Avenir/.test(presentation.font) && !/\bInter\b/i.test(presentation.font),
+    assert(presentation.font === await notice.evaluate(el => getComputedStyle(el.parentElement).fontFamily),
       'missing-request notice did not inherit the local editor font stack');
   }
 
@@ -549,7 +549,7 @@ async (page, {origin, directory, url, bundleDsl, wiringRecovery, choiceReview, s
       'static download was not labeled local-only');
   }
   await discardUnfinished('');
-  await checkRequest('blocked', 'missing_request');
+  await checkRequest('blocked', 'missing_url');
   assert(staticHandoff || (await page.locator('#input-preflight-issues').innerText()).includes('Run CRM update command'),
     'blocked preflight did not identify the CRM action');
   await save('original', 'Save DSL', 'dsl'); await save('original', 'Save Graph', 'graph');

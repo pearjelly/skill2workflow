@@ -222,12 +222,12 @@ class ExecutionNotesTests(TestCase):
             path.write_bytes(source)
             plain, detailed, raw, errors = StringIO(), StringIO(), StringIO(), StringIO()
             with redirect_stdout(plain), redirect_stderr(errors):
-                self.assertEqual(main(['explain', str(path), '--format', 'text']), 0)
+                self.assertEqual(main(['explain', str(path), '--draft-review', '--format', 'text']), 0)
             with redirect_stdout(detailed), redirect_stderr(errors):
                 self.assertEqual(main(['explain', str(path), '--format', 'text', '--execution-notes']), 0)
             with redirect_stdout(raw), redirect_stderr(errors):
-                self.assertEqual(main(['explain', str(path)]), 0)
-            report = explain.build_workflow_explanation(workflow)
+                self.assertEqual(main(['explain', str(path), '--draft-review']), 0)
+            report = explain.build_draft_explanation(workflow)
             self.assertEqual(plain.getvalue(), explain.render_workflow_explanation_text(report))
             self.assertEqual(raw.getvalue(), json.dumps(report, ensure_ascii=False, indent=2) + '\n')
             self.assertTrue(detailed.getvalue().startswith(plain.getvalue()))

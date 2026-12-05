@@ -43,10 +43,12 @@ class BundleExplainTests(TestCase):
     def test_missing_request_is_explained_but_does_not_mean_ready(self):
         with TemporaryDirectory() as tmp:
             bundle = Path(tmp) / "draft.s2w"
-            bundles.create_workflow_bundle(json.loads((FIXTURES / "operations-analysis.workflow.json").read_bytes()), bundle)
+            workflow = json.loads((FIXTURES / "operations-analysis.workflow.json").read_bytes())
+            next(n for n in workflow["nodes"] if (n.get("connector") or {}).get("id") == "http")["connector"]["request"].pop("url")
+            bundles.create_workflow_bundle(workflow, bundle)
             code, out, err = _invoke(["bundle-explain", str(bundle), "--format", "text", "--execution-notes"])
             self.assertEqual((code, err), (0, ""))
-            self.assertIn("HTTP request is missing", out)
+            self.assertIn("HTTP URL is missing", out)
             self.assertIn("records progress only", out)
             self.assertEqual(_invoke(["bundle-preflight", str(bundle), "--http-request-checks"])[0], 1)
 

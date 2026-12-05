@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from scripts.editor_http_browser_smoke import EXAMPLE, URL, verify_downloads
+from scripts.editor_http_browser_smoke import EXAMPLE, URL, unfinished_http_draft, verify_downloads
 from skill2workflow.visualizer import workflow_to_litegraph
 
 
@@ -15,10 +15,10 @@ class EditorBrowserEvidenceTests(TestCase):
         self.addCleanup(temp.cleanup)
         self.directory = Path(temp.name)
         path = Path(__file__).resolve().parents[1] / 'examples' / 'workflows' / EXAMPLE
-        self.original = json.loads(path.read_text(encoding='utf-8'))
+        self.original = unfinished_http_draft(json.loads(path.read_text(encoding='utf-8')))
         corrected = copy.deepcopy(self.original)
         action = next(n for n in corrected['nodes'] if n.get('connector', {}).get('id') == 'http')
-        action['connector']['request'] = {'url': URL}
+        action['connector']['request']['url'] = URL
         for phase, dsl in [('original', self.original), ('corrected', corrected)]:
             self.save(phase + '.dsl.json', dsl)
             self.save(phase + '.graph.json', workflow_to_litegraph(dsl))

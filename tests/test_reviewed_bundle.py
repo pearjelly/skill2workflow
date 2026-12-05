@@ -178,8 +178,8 @@ class ReviewedBundleTests(TestCase):
             bundles.create_workflow_bundle(workflow, bundle, overwrite=True)
             digest = bundles.verify_workflow_bundle(bundle)["bundle_sha256"]
             code, out, err = _invoke(["bundle-preflight", str(bundle), FLAG, digest, "--http-request-checks"])
-            self.assertEqual((code, err), (1, ""))
-            self.assertEqual(json.loads(out)["http_requests"][0]["status"], "missing_request")
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(json.loads(out)["http_requests"][0]["status"], "configured")
             with patch.object(bundles, "_read_bundle_bytes", wraps=bundles._read_bundle_bytes) as reader:
                 code, out, err = _invoke(["bundle-run", str(bundle), FLAG, digest,
                                          "--format", "json", "--state-dir", str(root / "run")])

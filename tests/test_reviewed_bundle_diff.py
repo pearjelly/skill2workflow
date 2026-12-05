@@ -163,10 +163,15 @@ class ReviewedBundleDiffTests(TestCase):
         node = next(n for n in self.workflow['nodes'] if (n.get('connector') or {}).get('id') == 'http')
         node['connector']['request'] = {'url': 'https://example.invalid/private', 'body': None}
         bundles.create_workflow_bundle(self.workflow, self.b, overwrite=True)
-        for old, new, action in ((self.a, self.b, 'added'), (self.b, self.a, 'removed')):
+        from skill2workflow.workflow_diff import _http_request_note
+        placeholder = copy.deepcopy(node)
+        del placeholder['connector']['request']
+        self.assertEqual(_http_request_note(placeholder, node), '  HTTP request added: url, body')
+        self.assertEqual(_http_request_note(node, placeholder), '  HTTP request removed: url, body')
+        for old, new in ((self.a, self.b), (self.b, self.a)):
             code, text, err = _invoke(['bundle-diff', str(old), str(new), '--format', 'text'])
             self.assertEqual((code, err), (0, ''))
-            self.assertIn(f'  HTTP request {action}: url, body\n', text)
+            self.assertIn('  HTTP request changed: method, url, body, response_mode\n', text)
             self.assertNotIn('Archive SHA-256:', text); self.assertNotIn('example.invalid', text)
         before = copy.deepcopy(self.workflow)
         node['description'] = 'private prose only'
