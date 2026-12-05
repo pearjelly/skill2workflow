@@ -238,7 +238,12 @@ def check_checklist_capacity(directory, journey):
             or any(json.loads((case / name).read_bytes()) != expected for name in ('full.dsl.json', 'retained.dsl.json'))):
         raise RuntimeError('large checklist lost nodes, links or its retained DSL')
     installed_command(case, 'write-back', 'expected.workflow.json', 'full.graph.json', '--check-export', 'full.dsl.json')
-    installed_command(case, 'validate', 'over-limit.workflow.json', '--format', 'json')
+    validation = installed_call(case, 'validate', 'over-limit.workflow.json', '--format', 'json')
+    errors = json.loads(validation.stdout)['errors']
+    if validation.returncode != 1 or [(e['code'], e['path']) for e in errors] != [
+        ('connector_request_missing', ['nodes', 998, 'connector', 'request'])
+    ]:
+        raise RuntimeError('strict validation did not identify the missing HTTP request')
     first = json.loads(installed_command(case, 'explain', 'over-limit.workflow.json', '--node-page', 1))
     issue = first['review_index']['http_target_issues']
     if first['node_count'] != 1001 or issue != {'count': 1, 'first_index': 998, 'next_index': 998}:

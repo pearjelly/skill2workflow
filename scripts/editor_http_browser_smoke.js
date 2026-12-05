@@ -44,8 +44,7 @@ async (page, {origin, directory, url, bundleDsl, wiringRecovery, choiceReview, s
       await page.getByRole('button', {name:'Discard this node’s unfinished edits', exact:true}).click();
       return {kept_unfinished:true};
     }
-    await page.getByRole('combobox', {name:'Example workflow'}).selectOption({label:'Sales Follow-Up'});
-    await page.getByRole('button', {name:'Load Example'}).click();
+    await page.getByLabel('Load JSON').setInputFiles(bundleDsl);
     await page.getByRole('button', {name:'Find missing HTTP request', exact:true}).press('Enter');
     const panel = page.locator('#workflow-input-panel');
     if (!await panel.evaluate(el => el.open)) await panel.locator('summary').first().click();
