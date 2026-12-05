@@ -12,7 +12,7 @@ from scripts.skill2workflow_testing import _smoke_workspace as guard
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_PARENT = Path(demo.__file__).resolve().parent.parent
+PACKAGE_PARENT = ROOT / "src"
 HOLDER = '''import pathlib,sys,time
 from unittest.mock import patch
 sys.path.insert(0,sys.argv[1]);sys.path.append(sys.argv[2])

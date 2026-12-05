@@ -199,7 +199,7 @@ class QuickstartPackageDiagnosticTests(TestCase):
     def test_expired_budget_creates_no_capture_or_child(self):
         with tempfile.TemporaryDirectory() as temporary:
             diagnostic = Path(temporary) / 'diagnostics'
-            with patch.object(smoke.time, 'monotonic', side_effect=[0, 61]), \
+            with patch.object(smoke.time, 'monotonic', side_effect=[0, smoke.PACKAGE_QUALIFICATION_TIMEOUT_SECONDS + 1]), \
                  patch.object(smoke.subprocess, 'Popen') as launch:
                 with self.assertRaisesRegex(RuntimeError, '^quickstart wheel qualification timed out$'):
                     smoke._run_package_qualification(ROOT, Path(temporary) / 'package',
@@ -277,7 +277,7 @@ class QuickstartPackageDiagnosticTests(TestCase):
     def test_capture_setup_time_is_not_a_fresh_package_budget(self):
         with tempfile.TemporaryDirectory() as temporary:
             diagnostic = Path(temporary) / 'diagnostics'
-            with patch.object(smoke.time, 'monotonic', side_effect=[0, 0, 61]), \
+            with patch.object(smoke.time, 'monotonic', side_effect=[0, 0, smoke.PACKAGE_QUALIFICATION_TIMEOUT_SECONDS + 1]), \
                  patch.object(smoke.subprocess, 'Popen') as launch:
                 with self.assertRaisesRegex(RuntimeError, '^quickstart wheel qualification timed out$'):
                     smoke._run_package_qualification(ROOT, Path(temporary) / 'package', diagnostic_dir=diagnostic)

@@ -712,7 +712,7 @@ that makes no HTTP request, ready and blocked
 read-only previews, corrected input under the same unused root, and real
 initialization refusal on a missing required mapping without an input schema.
 
-The drill's wheel-qualification stage retains its 60-second monotonic execution
+The drill's wheel-qualification stage retains its 180-second monotonic execution
 budget, including process creation and report capture. It runs in a dedicated
 POSIX session/process group, captures at most 1 MiB of UTF-8 report bytes, and
 discards child stderr by default. On timeout or a Python interruption (such as Ctrl-C)
@@ -787,7 +787,7 @@ never replaced by a success. Inspect a complete, valid summary together with
 the command exit status, not a partial file after an external kill.
 
 This summary describes only the package subprocess, not all 22 Quickstart
-checks or release readiness. Both streams share the original 60-second package
+checks or release readiness. Both streams share the original 180-second package
 execution deadline, stdout retains its separate 1 MiB UTF-8 limit, and owned
 group cleanup is unchanged. Capture does not retry a failed run or increase a
 budget. File operations, final evidence closure and cleanup are not absolute

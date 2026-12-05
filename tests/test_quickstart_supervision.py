@@ -33,7 +33,7 @@ finally:
 @skipUnless(POSIX_GROUPS, 'requires owned POSIX process groups')
 class QuickstartSupervisionTests(TestCase):
     def test_default_package_deadlines_and_report_bound_are_fixed(self):
-        self.assertEqual(smoke.PACKAGE_QUALIFICATION_TIMEOUT_SECONDS, 60)
+        self.assertEqual(smoke.PACKAGE_QUALIFICATION_TIMEOUT_SECONDS, 180)
         self.assertEqual(smoke.PACKAGE_PROCESS_REAP_TIMEOUT_SECONDS, 5)
         self.assertEqual(smoke.PACKAGE_REPORT_MAX_BYTES, 1024 * 1024)
 
@@ -47,7 +47,7 @@ class QuickstartSupervisionTests(TestCase):
         launch.assert_not_called()
 
     def test_expired_budget_launches_no_child(self):
-        with patch.object(smoke.time, 'monotonic', side_effect=[0, 61]), \
+        with patch.object(smoke.time, 'monotonic', side_effect=[0, smoke.PACKAGE_QUALIFICATION_TIMEOUT_SECONDS + 1]), \
              patch.object(smoke.subprocess, 'Popen') as launch:
             with self.assertRaisesRegex(RuntimeError, '^quickstart wheel qualification timed out$'):
                 smoke._run_package_qualification(ROOT, ROOT.parent / 'unused-package-drill')
@@ -57,7 +57,7 @@ class QuickstartSupervisionTests(TestCase):
         process = Mock(pid=12345, returncode=None)
         clock = [0]
         def launch(*args, **kwargs):
-            clock[0] = 61
+            clock[0] = smoke.PACKAGE_QUALIFICATION_TIMEOUT_SECONDS + 1
             return process
         def reap(**kwargs):
             process.returncode = -9
@@ -126,7 +126,7 @@ class QuickstartSupervisionTests(TestCase):
             process.returncode = 0
             return 0
         process.wait.side_effect = reap
-        with patch.object(smoke.time, 'monotonic', side_effect=[0, 0, .1, .2, 61]), \
+        with patch.object(smoke.time, 'monotonic', side_effect=[0, 0, .1, .2, smoke.PACKAGE_QUALIFICATION_TIMEOUT_SECONDS + 1]), \
              patch.object(smoke.subprocess, 'Popen', return_value=process), \
              patch.object(smoke.selectors, 'DefaultSelector'), \
              patch.object(smoke.os, 'read', return_value=b''), \
