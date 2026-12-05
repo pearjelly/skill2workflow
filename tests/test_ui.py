@@ -108,7 +108,7 @@ class UiTests(TestCase):
         end = app.index("  async function saveWorkflow()", start)
         save_source = app[start:end]
         self.assertIn("node.title = liveNode.title", save_source)
-        self.assertLess(save_source.index("workflowDslFromGraph()"), save_source.index("graph.serialize()"))
+        self.assertLess(save_source.index("workflowDslFromGraph(true)"), save_source.index("graph.serialize()"))
         self.assertLess(save_source.index("syncInspectorToSelectedNode(true)"), save_source.index("graph.serialize()"))
         self.assertLess(save_source.index("node.title = liveNode.title"), save_source.index("downloadJson("))
         self.assertGreater(save_source.index('setStatus("Graph saved", "valid")'), save_source.index("downloadJson("))
