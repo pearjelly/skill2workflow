@@ -28,6 +28,33 @@ from skill2workflow.state_layout import (
 
 
 class StateMigrationTests(TestCase):
+    def test_upgrade_does_not_replace_destination_created_after_verification(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, output, backup = root / "legacy", root / "upgraded", root / "backup"
+            _populate_state(source)
+            (source / STATE_LAYOUT_MARKER).unlink()
+            before = _database_bytes(source)
+            inodes = []
+
+            def verify_then_create(candidate):
+                result = verify_state_backup(candidate)
+                if candidate.name == "verification-backup":
+                    output.mkdir()
+                    inodes.append(output.stat().st_ino)
+                return result
+
+            with patch("skill2workflow.migration.verify_state_backup", side_effect=verify_then_create):
+                with self.assertRaisesRegex(ValueError, "upgrade output directory must not already exist"):
+                    upgrade_state(source, output, backup)
+
+            self.assertEqual(inodes, [output.stat().st_ino])
+            self.assertEqual(list(output.iterdir()), [])
+            self.assertEqual(set(root.iterdir()), {source, output, backup})
+            self.assertEqual(_database_bytes(source), before)
+            self.assertFalse((source / STATE_LAYOUT_MARKER).exists())
+            self.assertEqual(verify_state_backup(backup)["status"], "valid")
+
     def test_fresh_sqlite_state_is_explicitly_versioned(self):
         with TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "state"
@@ -177,6 +204,19 @@ class StateMigrationTests(TestCase):
                 connection.commit()
             with self.assertRaisesRegex(ValueError, "incompatible layout"):
                 inspect_state_upgrade(incompatible)
+
+    def test_legacy_scheduler_synthesis_supports_literal_uri_characters(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "legacy?state"
+            _populate_state(source)
+            (source / STATE_LAYOUT_MARKER).unlink()
+            (source / "scheduler.sqlite3").unlink()
+            backup = root / "backup#snapshot"
+            created = create_state_backup(source, backup)
+            self.assertTrue(created["scheduler_database_synthesized"])
+            self.assertEqual(verify_state_backup(backup)["status"], "valid")
+            self.assertEqual(set(root.iterdir()), {source, backup})
 
     def test_upgrade_synthesizes_scheduler_for_released_legacy_two_database_state(self):
         with TemporaryDirectory() as tmp:

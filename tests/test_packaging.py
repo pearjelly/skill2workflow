@@ -1,3 +1,4 @@
+import ast
 import hashlib
 from pathlib import Path
 from tests.documentation_fixtures import assert_guide_reachable
@@ -49,8 +50,8 @@ class PackagingMetadataTests(TestCase):
         self.assertIn('"web/vendor/litegraph-0.7.18/litegraph.css"', text)
         self.assertIn('"web/control.js"', text)
         self.assertIn('"web/input-review.js"', text)
-        manifest = pyproject.parent / 'scripts/release_manifest.py'
-        self.assertIn('data/share/skill2workflow/web/input-review.js', manifest.read_text(encoding='utf-8'))
+        from scripts.release_manifest import PACKAGED_UI_DATA_FILES
+        self.assertIn('data/share/skill2workflow/web/input-review.js', PACKAGED_UI_DATA_FILES)
         for version in ("3.9", "3.10", "3.11", "3.12", "3.13", "3.14"):
             self.assertIn(
                 f'"Programming Language :: Python :: {version}"', text
@@ -112,11 +113,30 @@ class PackagingMetadataTests(TestCase):
         self.assertIn('"wheel"', text)
         self.assertNotIn('"-e"', text)
         self.assertIn("setuptools>=77.0.1", wheel_build)
+        self.assertIn("wheel_build.build_checkout_wheel", text)
+        from scripts import _wheel_build
+        self.assertIn("setuptools>=77.0.1", _wheel_build.install_command(Path("python"), None))
         self.assertIn("PYTHONNOUSERSITE", text)
         self.assertIn('"isolated_from_source": True', text)
         self.assertIn("REQUIRED_CONSOLE_COMMANDS", text)
         self.assertIn("skill2workflow", text)
-        self.assertIn('command, "--help"', text)
+        help_runner_calls = []
+        for call in ast.walk(ast.parse(text)):
+            if not isinstance(call, ast.Call):
+                continue
+            if isinstance(call.func, ast.Name) and call.func.id == '_run' and call.args:
+                arguments = call.args[0]
+            elif (isinstance(call.func, ast.Attribute) and call.func.attr == 'submit'
+                  and len(call.args) >= 2 and isinstance(call.args[0], ast.Name)
+                  and call.args[0].id == '_run'):
+                arguments = call.args[1]
+            else:
+                continue
+            if (isinstance(arguments, ast.List) and len(arguments.elts) == 3
+                    and isinstance(arguments.elts[1], ast.Name) and arguments.elts[1].id == 'command'
+                    and isinstance(arguments.elts[2], ast.Constant) and arguments.elts[2].value == '--help'):
+                help_runner_calls.append(call)
+        self.assertTrue(help_runner_calls, 'required help checks must invoke the real command runner')
         self.assertIn('"--version"', text)
         self.assertIn('version_matches_metadata', text)
         self.assertIn('"run"', text)
@@ -153,8 +173,11 @@ class PackagingMetadataTests(TestCase):
         self.assertIn("validateWorkflowReleaseTargetReview", text)
         self.assertIn('b"response.status === 409"', text)
         self.assertIn('b"candidate.targetReview = null"', text)
-        self.assertIn('b"state.liveWorkflowPromotionConflict = true"', text)
-        self.assertIn('b"state.liveWorkflowDeprecationConflict = true"', text)
+        # Promotion and deprecation share one handler; exercise actual conflict
+        # behavior in test_control_governance_ownership.cjs, not obsolete writes.
+        self.assertIn('b\'"liveWorkflowPromotionConflict" : "liveWorkflowDeprecationConflict"\'', text)
+        self.assertIn('b"state[conflictKey] = conflict"', text)
+        self.assertIn('b"state.liveWorkflowGovernanceNeedsReview = true"', text)
         self.assertIn('b"state.liveScheduleDispatchReviewConflict = true"', text)
         self.assertIn('b"state.liveRunActionConflict = true"', text)
 

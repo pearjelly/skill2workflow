@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import Dict
 
+from ._directory_publish import publish_directory
 from .backup import (
     create_state_backup,
     inspect_state_backup_readiness,
@@ -94,7 +95,7 @@ def upgrade_state(
             raise ValueError("upgraded state did not reach the current layout")
         verify_state_backup(verification_backup)
         shutil.rmtree(verification_backup)
-        upgraded.rename(output)
+        publish_directory(upgraded, output, "upgrade output directory")
         completed = True
     finally:
         if staging_root.exists():

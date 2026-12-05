@@ -27,6 +27,17 @@ at most eight cycles, and at most 128 total triggers. The workflow is a local
 start-to-end fixture; it never calls an external provider or uses a live
 credential.
 
+Use a new, empty or previously marked dedicated directory. A rerun resets its
+old contents; choose a fresh path to retain earlier evidence. The existing
+`.skill2workflow-service-soak` marker remains compatible. A symlink at the
+requested directory or marker is refused, as are unrelated non-empty folders.
+The runner holds `.skill2workflow-smoke.lock` through service shutdown and
+evidence publication; a competing run on the same directory fails with
+`smoke work_dir is already in use`. Wait for the owner, and do not delete the
+lock to bypass it. The lock coordinates cooperating local processes, not older
+runners or hostile path replacement; keep the directory and parent trusted and
+stable. A successful CLI exit is required in addition to the report file.
+
 ## Evidence contract
 
 The command writes `service-soak-smoke.json` with schema

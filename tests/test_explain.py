@@ -1,4 +1,6 @@
+import copy
 import json
+import unicodedata
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -10,10 +12,91 @@ from skill2workflow.explain import (
     MAX_WORKFLOW_EXPLANATION_BYTES,
     WORKFLOW_EXPLANATION_SCHEMA_VERSION,
     build_workflow_explanation,
+    render_workflow_explanation_text,
 )
 
 
 class WorkflowExplanationTests(TestCase):
+    def test_text_preserves_existing_plain_output_exactly(self):
+        explanation = build_workflow_explanation(_workflow())
+        self.assertEqual(render_workflow_explanation_text(explanation),
+            "Workflow workflow_explain@0.1.0 (draft)\n"
+            "entry: start\n"
+            "nodes: 5; edges: 5; human gates: 1; external side effects: 1\n"
+            "inputs: 2 properties (1 required)\n"
+            "nodes:\n"
+            "- start [start]; success=review\n"
+            "- review [human_gate]; success=call_api, failure=failure\n"
+            "- call_api [tool_call] connector=http; success=end, failure=failure\n"
+            "- failure [failure]; terminal\n"
+            "- end [end]; terminal\n")
+
+    def test_text_escapes_every_displayed_identifier_without_mutating_report(self):
+        report = build_workflow_explanation(_workflow())
+        value = '中文-é-\x1b[2J\r\n\t\x00\x07\x08\x7f\u0085\u009b\u061c\u200b\u2028\u2029\u202e\u2066\ufeff\ud800'
+        locations = [
+            (report['workflow'], 'id'), (report['workflow'], 'version'),
+            (report['workflow'], 'status'), (report, 'entry'),
+            (report['nodes'][0], 'id'), (report['nodes'][0], 'type'),
+            (report['nodes'][2]['connector'], 'id'),
+            (report['nodes'][1]['transitions'], 'success'),
+            (report['nodes'][1]['transitions'], 'failure'),
+            (report['nodes'][1]['transitions'], 'fallback'),
+        ]
+        escaped = ''.join(json.dumps(char, ensure_ascii=True)[1:-1]
+                          if unicodedata.category(char) in {'Cc', 'Cf', 'Cs', 'Zl', 'Zp'} else char
+                          for char in value)
+        for container, key in locations:
+            previous = container[key]
+            container[key] = value
+            with self.subTest(key=key):
+                before = copy.deepcopy(report)
+                rendered = render_workflow_explanation_text(report)
+                self.assertIn(escaped, rendered)
+                self.assertEqual(len(rendered.splitlines()), 10)
+                self.assertFalse(any(unicodedata.category(char) in {'Cc', 'Cf', 'Cs', 'Zl', 'Zp'}
+                                     for char in rendered if char != '\n'))
+                self.assertEqual(report, before)
+            container[key] = previous
+
+    def test_cli_text_escapes_valid_dsl_metadata_but_json_and_source_stay_literal(self):
+        workflow = _workflow()
+        workflow['workflow']['id'] = '流程\x1b[2J\u202e'
+        workflow['workflow']['version'] = '版本\r\nFAKE'
+        rename = {'start': '起点\nFAKE', 'end': '终点\u2028FAKE',
+                  'failure': '失败\u009b2J'}
+        workflow['entry'] = rename[workflow['entry']]
+        for node in workflow['nodes']:
+            node['id'] = rename.get(node['id'], node['id'])
+            for field in ('on_success', 'on_failure', 'on_fallback'):
+                if field in node:
+                    node[field] = rename.get(node[field], node[field])
+        for edge in workflow['edges']:
+            for field in ('from', 'to'):
+                edge[field] = rename.get(edge[field], edge[field])
+        workflow['nodes'][2]['connector']['id'] = '连接器\x1b]0;FAKE\x07'
+        expected = build_workflow_explanation(workflow)
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'workflow.json'
+            source = json.dumps(workflow, ensure_ascii=False).encode('utf-8')
+            path.write_bytes(source)
+            rendered, raw, errors = StringIO(), StringIO(), StringIO()
+            with redirect_stdout(rendered), redirect_stderr(errors):
+                self.assertEqual(main(['explain', str(path), '--format', 'text']), 0)
+            with redirect_stdout(raw), redirect_stderr(errors):
+                self.assertEqual(main(['explain', str(path)]), 0)
+            self.assertEqual(errors.getvalue(), '')
+            self.assertEqual(json.loads(raw.getvalue()), expected)
+            self.assertEqual(raw.getvalue(), json.dumps(expected, ensure_ascii=False, indent=2) + '\n')
+            self.assertEqual(path.read_bytes(), source)
+            self.assertEqual(len(rendered.getvalue().splitlines()), 10)
+            self.assertIn('流程\\u001b[2J\\u202e', rendered.getvalue())
+            self.assertIn('版本\\r\\nFAKE', rendered.getvalue())
+            self.assertIn('entry: 起点\\nFAKE', rendered.getvalue())
+            self.assertIn('success=终点\\u2028FAKE', rendered.getvalue())
+            self.assertIn('connector=连接器\\u001b]0;FAKE\\u0007', rendered.getvalue())
+            self.assertNotIn('do-not-copy', rendered.getvalue())
+
     def test_explanation_is_structural_and_does_not_copy_connector_values(self):
         workflow = _workflow()
 

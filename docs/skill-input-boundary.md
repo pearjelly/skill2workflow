@@ -28,6 +28,18 @@ section, and source-line mapping behavior. The parser remains dependency-free
 and does not treat this source-file limit as a Workflow DSL or trigger-input
 limit.
 
+Save the Skill as UTF-8, with or without one leading byte order mark (BOM).
+The three signature bytes count toward the file size limit but do not change
+the first line, workflow name, or step locations. A second leading mark is
+refused; save the file with at most one and try again. A U+FEFF inside text
+is not stripped. This applies to Skill Markdown, not JSON transport or DSL.
+
+Where `O_NONBLOCK` is available, opening the checked path is nonblocking, so a
+file replaced with a FIFO before `open` is rejected by the descriptor check
+without waiting for a writer. This does not make arbitrary concurrent path
+replacement safe; use a trusted, stable source location. Platforms without
+`O_NONBLOCK` retain the prior open behavior.
+
 `parse_skill_file` remains a local inspection primitive and may retain its
 input path in its in-memory IR. The portable `authoring-export` path replaces
 that file reference with the fixed `SKILL.md` before compiling Workflow DSL, so
@@ -103,6 +115,11 @@ local file, choose it again and explicitly select **Compile SKILL**. A refused
 Skill does not invalidate or replace the already loaded graph. Changing the
 selection or draft invalidates pending compile results and clears old feedback.
 Unknown errors remain generic rather than guessing which source edit is needed.
+The editor applies a 60-second overall deadline to the compile request, streamed
+response, and optional diagnostic requests. On timeout it keeps the current
+draft and staged Skill available for retry and cancels its browser request on a
+best-effort basis. This does not guarantee that work already started in the
+local helper has stopped; a busy browser may also delay the deadline callback.
 
 `POST /api/v1/skill-compiles` still returns exactly
 `{"error":"skill compile rejected"}` for an ordinary compile refusal by default.
@@ -128,6 +145,48 @@ explicit version, an unclosed fence remains generic `skill_invalid` with a null
 line. The editor first requests the existing format and, only for its generic
 refusal, requests the extended format. An older helper that does not support it
 keeps the original generic guidance. Neither response includes source content.
+
+An additional opt-in `diagnostic_version: "0.3.0"` uses the
+[HTTP-aware diagnostic schema](../schemas/skill-compile-diagnostic-0.3.0.schema.json).
+It preserves the earlier reasons and adds `http_scheme_case` for an explicit
+HTTP action or assertion whose URL starts with an uppercase or mixed-case
+scheme. The one-based line identifies the declaration, not the URL or other
+source text. The editor requests it only after a generic `0.2.0` refusal; an
+older helper or invalid evidence leaves the existing generic guidance intact.
+The CLI also reports the line and recommends lowercase `http://` or `https://`.
+The opt-in `diagnostic_version: "0.4.0"` uses the
+[HTTP-target diagnostic schema](../schemas/skill-compile-diagnostic-0.4.0.schema.json).
+It preserves all earlier reasons and adds `http_target_unescaped` for an
+explicit HTTP declaration with an unescaped request target or a raw tab before
+the URL fragment. The editor requests it only after a generic `0.3.0` refusal; older
+helpers retain generic guidance. CLI and editor give a source-free line and
+correction hint without echoing the URL. Versions 0.1–0.3 remain unchanged.
+The opt-in `diagnostic_version: "0.5.0"` uses the
+[comment diagnostic schema](../schemas/skill-compile-diagnostic-0.5.0.schema.json).
+It retains the prior reasons and adds `unclosed_html_comment` and
+`ambiguous_html_comment`, with the opening or ambiguous closing line. The
+editor requests it after a generic `0.4.0` refusal and gives fixed guidance to
+close the comment or move content to a separate line. Older helpers retain
+generic guidance; versions 0.1–0.4 and successful responses are unchanged.
+
+Clients can opt into `diagnostic_version: "0.6.0"` with `diagnostics: true` to
+use the [number diagnostic schema](../schemas/skill-compile-diagnostic-0.6.0.schema.json).
+It retains the earlier reasons and adds `number_precision_loss` with the
+one-based declaration line for a Skill JSON number that cannot be preserved
+without changing its value. This covers HTTP actions, HTTP assertions and
+input-schema declarations. It contains no number, property name, source
+excerpt or path. Correct the declaration without silently changing its
+business meaning, then compile again. A corrected source returns the same
+workflow/review success envelope as before.
+Versions 0.1–0.5 retain their existing generic refusal for this error. The
+editor requests 0.6.0 only after a trusted generic 0.5.0 refusal. Its fixed inline
+message identifies the declaration line and recommends an exact integer or a
+decimal the compiler can preserve unchanged, reducing precision only if intended.
+Reselect the corrected file and compile again. Older helpers or untrusted
+evidence retain generic recovery; a later diagnostic cannot replace a newer
+draft or source selection. All diagnostic requests share the original compile
+deadline, rather than renewing it per version.
+No diagnostic validates an endpoint or authorizes network access.
 
 The editor consumes at most 1 KiB of strict UTF-8 error evidence, accepts only
 the known version/shape and source-bounded line, and maps it to fixed copy.
@@ -189,6 +248,10 @@ Checklist extraction keeps its existing precedence and list formats, including
 headings such as `Verification Checklist`. Even an empty Checklist section
 prevents fallback to another process section.
 
+For builds that must not emit the compiler's synthetic review step, use
+[`compile --require-ordered-steps`](authoring.md#stop-a-build-when-the-skill-has-no-selected-steps).
+This uses the same selection rules, not a different Markdown dialect.
+
 When no Checklist section is recognized, the parser accepts one populated
 ATX heading named exactly `Workflow` or `Steps` (case-insensitive):
 
@@ -220,6 +283,28 @@ source-section metadata. The fallback rules are deliberately explicit:
   indentation. An unclosed fence refuses parsing and compilation before a draft
   is written. A backtick
   fence's info string cannot contain a backtick.
+- Standalone HTML comments beginning at up to three spaces of indentation are
+  ignored for process extraction and inferred hints, including multiline blocks.
+  Unclosed blocks are refused with `Unclosed SKILL.md HTML comment` before a
+  draft is written. Put visible text or a `skill2workflow` declaration on a
+  separate line after a standalone comment closes; sharing its closing line is
+  refused, including after adjacent comments. Explicit `skill2workflow`
+  declarations remain active; a declaration inside a comment block is inert.
+  Text inside a recognized code
+  fence is governed by the fence rules, not comment recognition. A comment at
+  the start of a list or checkbox item is also ignored; visible text following
+  a closed comment on the same line remains a step, including its explicit
+  annotation. For a multiline list comment, put any visible text after the
+  closing line on a separate list item: text after the closing delimiter on
+  that line is refused rather than silently discarded. Ordinary comments after
+  visible text are removed for inference, including multiline comments; the
+  visible text before an opening comment is retained. Text after a multiline
+  inline comment's closing delimiter is refused on that line. Same-line code
+  spans and escaped opening delimiters remain literal; explicit declarations
+  remain active. This is not a complete Markdown parser: in particular,
+  multiline inline code spans are not recognized as such.
+  Comment text can remain in the parsed IR's section content, so treat the IR as
+  source material rather than as a redacted report.
 - Empty candidate sections are ignored. More than one populated `Workflow`
   or `Steps` section is rejected with a fixed error; consolidate the intended
   process into one section or use an explicit Checklist. Separate procedures

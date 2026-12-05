@@ -36,7 +36,20 @@ skill2workflow state-upgrade \
   --output-dir /var/lib/skill2workflow-new
 ```
 
-The command first creates and verifies an owner-only pre-upgrade backup. For released `v0.1.0` SQLite state that predates durable recurring scheduling, the backup records `scheduler_database_synthesized: true` and adds an empty scheduler database to the snapshot without changing the source. It then restores that snapshot into a private staging directory, writes the current marker, creates a second temporary verification backup of the upgraded copy, and publishes the new state directory with one filesystem rename only after every check passes. A failure leaves the requested output absent, preserves the source byte-for-byte, and retains any successfully created pre-upgrade backup.
+The command first creates and verifies an owner-only pre-upgrade backup. For
+released `v0.1.0` SQLite state that predates durable recurring scheduling, the
+backup records `scheduler_database_synthesized: true` and adds an empty
+scheduler database to the snapshot without changing the source. The command
+then restores the snapshot into private staging, writes the current marker,
+and verifies the upgraded copy through a second temporary backup.
+
+Only then does it publish the new state with one atomic rename that cannot
+replace an existing destination. If another process creates the destination
+after preflight, upgrade leaves it intact and reports a conflict. A failure
+does not publish upgraded state, preserves the source byte-for-byte, and
+retains any successfully created pre-upgrade backup. Both output paths need
+the same local filesystem support as
+[backup and restore](backup-restore.md#create-and-verify).
 
 The initial migration only converts the known legacy-unversioned form to the current explicit layout identity. It does not rewrite Workflow DSL, run context, audit records, recurring definitions, dispatch records, or immutable workflow artifacts.
 
@@ -74,6 +87,10 @@ python3 scripts/state_upgrade_smoke.py \
 ```
 
 The drill starts from the released two-database legacy shape and proves scheduler synthesis, legacy preflight, verified pre-upgrade backup, source immutability, copy-on-write publication, upgraded-service readiness, an authenticated post-upgrade trigger, future layout rejection, and graceful shutdown. Its report contains booleans and counts only.
+Give it a new, empty, or previously marked upgrade-smoke directory, never
+your real state or backup directory. An earlier unmarked run is left in
+place; use a new path. Reruns reset only the drill's own marked directory
+and refuse a second concurrent invocation there.
 
 ## Deferred Boundaries
 

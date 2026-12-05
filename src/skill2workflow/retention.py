@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict
 
+from ._directory_publish import publish_directory
+from ._sqlite_access import sqlite_connection, sqlite_mode_guard
 from .backup import (
     create_state_backup,
     inspect_state_backup_readiness,
@@ -255,7 +257,7 @@ def apply_state_retention(
         verify_state_backup(verification_backup)
         shutil.rmtree(source_backup)
         shutil.rmtree(verification_backup)
-        retained.rename(output)
+        publish_directory(retained, output, "retention output directory")
         published = True
     finally:
         if staging_root.exists():
@@ -293,7 +295,9 @@ def _purge_retained_copy(
     run_database = state_dir / "runs.sqlite3"
     control_database = state_dir / "control.sqlite3"
     scheduler_database = state_dir / "scheduler.sqlite3"
-    with closing(sqlite3.connect(control_database)) as connection:
+    # ATTACH inherits URI handling from the parent connection. Request it
+    # explicitly rather than relying on SQLite's build-time USE_URI default.
+    with closing(sqlite3.connect(control_database, uri=True)) as connection:
         connection.execute("pragma secure_delete = on")
         connection.execute(
             "attach database ? as run_state",
@@ -350,10 +354,12 @@ def _purge_retained_copy(
                 (*run_statuses, cutoff),
             )
             deleted_executions = int(cursor.rowcount)
-        if _table_exists(connection, "run_summaries"):
+        for table in ("run_summaries", "run_deadline_index", "trigger_run_bindings"):
+            if not _table_exists(connection, table):
+                continue
             connection.execute(
                 f"""
-                delete from run_summaries
+                delete from {table}
                 where run_id in (
                     select run_id from runs
                     where status in ({placeholders})
@@ -388,6 +394,16 @@ def _purge_retained_copy(
     with closing(sqlite3.connect(scheduler_database)) as connection:
         connection.execute("pragma secure_delete = on")
         placeholders = ",".join("?" for _ in dispatch_statuses)
+        if _table_exists(connection, "dispatch_trigger_bindings"):
+            connection.execute(
+                f"""
+                delete from dispatch_trigger_bindings where dispatch_id in (
+                    select dispatch_id from schedule_dispatches
+                    where status in ({placeholders}) and julianday(scheduled_for) < julianday(?)
+                )
+                """,
+                (*dispatch_statuses, cutoff),
+            )
         cursor = connection.execute(
             f"""
             delete from schedule_dispatches
@@ -482,7 +498,9 @@ def _eligible_run_audit_count(
     control_database: Path, run_database: Path, cutoff: str, run_statuses
 ) -> int:
     placeholders = ",".join("?" for _ in run_statuses)
-    with _readonly(control_database) as connection:
+    # A live readiness check can attach the run database. Admit it first to
+    # preserve the runs -> control order of nested runtime storage reads.
+    with sqlite_mode_guard(run_database, read_only=True), _readonly(control_database) as connection:
         connection.execute(
             "attach database ? as run_state",
             (run_database.resolve().as_uri() + "?mode=ro",),
@@ -536,7 +554,7 @@ def _claimed_dispatch_count(database: Path) -> int:
 
 
 def _readonly(database: Path):
-    return closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True))
+    return sqlite_connection(database.resolve(), mode="ro")
 
 
 def _table_exists(connection, table: str) -> bool:

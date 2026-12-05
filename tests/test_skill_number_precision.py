@@ -100,7 +100,7 @@ class SkillNumberPrecisionTests(TestCase):
     def test_old_compile_diagnostic_versions_keep_generic_value_free_refusal(self):
         with self.assertRaises(ValueError) as error:
             parse_skill_text(source('http_assert', '1e-9999'))
-        for flags in ({}, {'extended': True}):
+        for flags in ({}, {'extended': True}, {'http_extended': True}, {'target_extended': True}, {'comment_extended': True}):
             diagnostic = skill_compile_diagnostic(error.exception, **flags)
             self.assertEqual(diagnostic['code'], 'skill_invalid')
             self.assertIsNone(diagnostic['line'])
@@ -131,7 +131,7 @@ class SkillNumberPrecisionTests(TestCase):
     def test_existing_http_compile_endpoint_refuses_without_new_diagnostic_schema(self):
         helper = diagnostics_tests.SkillCompileDiagnosticTests()
         for kind in ('http_assert', 'http', 'input_schema'):
-            for version in (None, '0.2.0'):
+            for version in (None, '0.2.0', '0.5.0'):
                 status, raw = helper.post(source(kind, '0.10000000000000001'), True, version)
                 self.assertEqual(status, 400)
                 self.assertEqual(json.loads(raw)['diagnostic']['code'], 'skill_invalid')

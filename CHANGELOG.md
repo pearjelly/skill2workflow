@@ -6,6 +6,531 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ## [Unreleased]
 
+### Added
+
+- Quickstart can bind a reviewed preview to the exact Skill, compiled workflow,
+  business input and workspace settings. A changed preview is refused before
+  the workspace is created; matching runs still wait for human approval.
+
+- Local Skill preflight can now require authored steps with
+  `preflight --skill SKILL.md --require-ordered-steps`. Without the flag,
+  text output identifies a generated fallback; JSON reports are unchanged.
+
+- The editor keeps the current draft when Skill compilation finds no authored
+  steps. Keep unfinished HTTP edits and test input, or explicitly open the
+  generated review step. Existing Skill compilation and Workflow DSL are unchanged.
+
+- Local `compile`, `visualize` and `write-back` accept `--atomic-output FILE`
+  to install a complete private artifact without truncating an earlier
+  candidate on a staging failure. Existing `-o` semantics are unchanged.
+
+- `compile --require-ordered-steps` lets a build refuse the generated
+  fallback when no Skill steps were selected. The refusal leaves existing
+  output untouched and points to the relevant heading when present.
+
+- `explain --node-page 1` reviews a long Skill or saved DSL in pages of 20
+  nodes. Jump to HTTP targets to repair, approval waits or retrying tool
+  calls, and pin subsequent pages to the same workflow. The complete
+  explanation and the remote service keep their existing contracts.
+
+- `diff --skills BEFORE AFTER` compares two Markdown Skills in memory.
+  Text shows source lines, approval and HTTP dispatch behavior, and groups
+  changes that only move a step. JSON and publication checksums match the
+  exact compiled DSL for both paths.
+
+- `explain --skill FILE` and `explain --example NAME` review a Skill
+  without saving or executing a workflow. Text execution notes locate
+  ordered steps by line, distinguish explicit annotations from inference,
+  and identify the fallback when the compiler found no supported steps.
+
+- Check a downloaded wheel against a trusted receipt with
+  `python3 scripts/release_manifest.py --wheel WHEEL --verify MANIFEST`.
+  Complete historical editor layouts are recognized again; new builds still
+  require the current files and their checkout hashes.
+
+- `skill2workflow example-input [NAME]` lists or prints synthetic JSON inputs
+  for the four HTTP examples. Use the same object with the editor's **Load
+  input file** or CLI preflight; no workflow is executed.
+
+- **Load input file** fills the editor's test input from a local JSON file.
+  It does not send or check the file, and an invalid file leaves the current
+  text intact. The same file can be used with CLI `preflight --input`.
+
+- Editor input checks now accept the same large integer literals as local
+  preflight, without rounding them. Repeated fields identify their line;
+  invalid Unicode or non-JSON whitespace no longer reaches the helper.
+
+- Static editor previews no longer submit Skill files, workflow drafts or
+  test input to discover that no helper is installed. Local-only downloads
+  still work; the installed editor still provides compiler and HTTP checks.
+
+- After validating or saving a draft with HTTP nodes, **Open HTTP checks**
+  leads to the separate readiness check without submitting test input.
+  The standard Python static preview can also download a locally checked DSL
+  and points to the CLI commands to verify that file.
+
+- The HTTP action and assertion inspectors show how many retries a node may
+  make per visit and the delay between attempts. Each value identifies its
+  source, so clearing an override is visibly different from setting it to zero.
+
+- Editor and CLI now agree on exact decimal and exponent text in graph retry
+  and timeout edits. An export check identifies CLI-only integer spellings;
+  ordinary write-back remains compatible. Selecting a malformed retry or node
+  timeout no longer turns an array or line break into an unintended number.
+
+- A legacy graph can show zero retries while the executable DSL inherits a
+  positive retry count. The export-pair check now flags unused visual retry
+  fields. **Save Graph** preserves the recovery download and offers a separate
+  copy without those fields, keeping the layout and DSL intact.
+
+- **Save Graph** flags a connector that differs from the DSL it embeds,
+  including a conflicting assertion or credential binding. Keep the recovery
+  download, then use **Match graph connector to DSL** on the affected node
+  to prepare a matching pair without losing exportable HTTP edits or layout.
+
+- When editor downloads fail `write-back --check-export`, add
+  `--explain-mismatch` for locations in the graph and saved DSL, or the
+  wiring being checked. The explanation does not print workflow values,
+  change the verdict or write a file.
+
+- Imported HTTP graphs can now be reconciled with their executable source
+  before sharing. **Save Graph** flags conflicting input mappings; **Use DSL
+  mappings in graph** restores just those mappings without discarding URL
+  edits or changing the workflow.
+
+- The editor's detailed HTTP checks now point to the failed mapping in the
+  current draft. **Inspect** selects its source or target in the read-only
+  connector JSON; editing the draft or test input clears the old finding.
+  Existing Workflow DSL and default preflight reports are unchanged.
+
+- Detailed HTTP preflight text points to the failed mapping in a Skill,
+  saved DSL, verified Bundle or submitted release candidate. If the input
+  schema requires an object but the query needs a scalar, it explains why
+  changing the input alone will not fix the request. No JSON format changed.
+
+- Check a Skill directly with `preflight --skill SKILL.md` or try a bundled
+  source with `preflight --example NAME`. Add `--http-request-checks --format text`
+  to locate missing endpoints before saving a compiled workflow. Existing
+  JSON reports, saved workflows and execution behavior are unchanged.
+
+- Add a missing approval prompt or step instruction in the node inspector.
+  Older actions that already contain a separate note keep it, and saving
+  without typing does not add an empty field.
+
+- Verify a pair of editor downloads without writing or running anything:
+  `write-back ORIGINAL GRAPH --check-export SAVED_DSL` checks the embedded
+  DSL, the graph's connector configuration and wiring, and replay against the
+  original. Dangling links, inconsistent ports and unmatched parallel edges
+  no longer count as matching exports. The editor reports wiring problems
+  before DSL validation, input checks or download; **Save Graph** preserves a
+  draft with a disconnected port for repair. When the DSL confirms the
+  existing wires, **Reconnect missing ports** restores their missing port
+  references without discarding HTTP edits or changing the workflow.
+  When reopening a sparse graph with a matching embedded DSL, the editor
+  shows inherited approval prompts, instructions and node timeouts. The
+  export check refuses a graph that still hides them.
+  It also checks the graph's workflow label against the saved DSL. The
+  editor fills missing legacy header fields but keeps the current draft if
+  an incoming graph explicitly names a different version or entry point.
+
+- Review an editor HTTP correction in `diff --format text` or
+  `bundle-diff --format text`. Both name the changed request fields without
+  printing URLs, header names, body keys or values. JSON reports are unchanged.
+
+- Compare the precise baseline and candidate Bundles with optional per-side
+  archive SHA-256 checks in `bundle-diff`. Use `--include-archive-digests`
+  to distinguish repackaging from a structural workflow change and identify
+  the exact candidate for the next review step.
+
+- Open a received Bundle in the editor with `bundle-export-dsl FILE -o NEW.json`
+  and **Load JSON**. Export copies the exact verified DSL bytes, supports a
+  reviewed archive digest, and never overwrites a local draft.
+
+- Find the recorded cause of a runtime limit with
+  `service-run-events RUN_ID --explain-stop --format text`. It distinguishes
+  workflow, active execution and node deadlines from a node-visit limit
+  without returning raw errors or replaying the request.
+
+- Inspect earlier connector attempts on a live or standby service using
+  `service-run-events RUN_ID --format text`. Page backwards by saved event
+  number without loading the full run, submitting a decision or replaying a request.
+
+- Find past approval and rejection visits by run ID with `show --list-gates`,
+  including visits older than the compact event tail. Each recorded decision
+  has its own waiting-event number for `--gate-trace`; a cancelled wait is
+  not reported as a rejection. No raw run export or migration is needed.
+
+- Trace the recorded connector attempts after one approval or rejection with
+  `show RUN_ID --gate-trace WAITING_SEQUENCE`. The local report stops at the
+  next gate or terminal event, even after the run has moved on. The text
+  approval preview prints the matching read-only command.
+
+- Preview both branches of a local SQLite approval with
+  `approval-review RUN_ID --show-effects`. See connector attempts and possible
+  next gates before using the guarded decision commands. Use `--http-request-checks`
+  to check those requests against the run's saved input offline. Add
+  `--require-ready-http-request` to a sequence-guarded SQLite decision to
+  enforce that check on the chosen branch before leaving its gate. Text previews
+  and checked refusals point to the blocked declaration in the saved DSL,
+  including a recorded Skill line when available. Quickstart's terminal handoff
+  offers the branch comparison; JSON reports are unchanged.
+
+- Declare bounded retries on explicit HTTP actions and assertions in a Skill,
+  without editing compiled DSL. Run `skill2workflow rehearse http-operation-retry`
+  to see why a 503 after a write needs provider-side deduplication. The
+  example reuses a body operation ID; other workflows gain no retries.
+
+- The local `show --http-results --format text` report now distinguishes the
+  final response from recorded earlier failures on the same node visit. A
+  scheduled retry is not reported as sent. Existing JSON output, saved runs,
+  and retry behavior are unchanged.
+
+- Diagnose saved HTTP actions and JSON assertions with `show RUN_ID --http-results`
+  (JSON by default, or `--format text`). This read-only local
+  view reports the recorded status and outcome without replaying requests or
+  exposing their payloads. Existing runs need no migration.
+
+- Rehearse the bundled `http-action-flow` against a local provider. Compare
+  a matching JSON result with `--provider-result not-ready`: the same POST
+  201 and GET 200 can lead to different workflow outcomes. No real credential
+  or external API is used.
+
+- Try two human approvals and real HTTP requests with
+  `skill2workflow rehearse two-stage-http`. This installed walkthrough uses
+  temporary SQLite state and its own loopback receiver; no API account or
+  checkout is needed. Neither approval is automatic.
+
+- A reviewed standalone Bundle approval or rejection can now require the
+  selected branch's HTTP checks to pass with `--require-ready-http-request`.
+  A known problem later in that branch keeps the gate waiting before any
+  earlier connector runs. The opposite branch and later approvals are not
+  part of the check. Ordinary decisions are unchanged.
+
+- Preview what a standalone Bundle gate covers before deciding. Add
+  `--dry-run --format text` to the reviewed `resume` command to compare
+  connector actions on approval and rejection up to the next gate or stop.
+  Add `--http-request-checks` to identify local HTTP configuration or input
+  mapping failures using the run's saved input. Omit `--format text` for
+  JSON; its original format is unchanged without the new check. No connector
+  is called or decision recorded.
+
+- A reviewed local Bundle decision interrupted by Ctrl+C now preserves its
+  last checkpoint: an unsubmitted gate stays waiting, and a committed,
+  still-running branch becomes `interrupted` without replaying its connector.
+  JSON and SQLite keep already-reached later gates and terminal outcomes.
+
+- Look up a standalone Bundle gate decision after a lost CLI response by
+  adding `--outcome-only` to the original reviewed `resume` command. JSON
+  and SQLite can report the recorded choice without executing the run again.
+
+- Decide a waiting local Bundle gate with `resume RUN_ID --reviewed-bundle-summary FILE`
+  (optionally `--reject`). It checks the previously observed summary, refuses a
+  different gate, and prints a value-free result. Plain `resume` is unchanged.
+
+- Check an existing local Bundle run with `show RUN_ID --bundle-summary`.
+  It returns the current status, counts and recorded archive digest without
+  rerunning the workflow or printing input or result payloads. Both JSON
+  and SQLite use the existing `bundle-run --summary` format.
+
+- Require a ready HTTP request check before a local Bundle starts with
+  `bundle-run --require-ready-http-request`. A blocked request or mapping
+  leaves no run state; a passing check does not grant side-effect consent.
+  Basic and mapping-only text preflights now identify HTTP configuration
+  they did not report. Default JSON and ordinary runs are unchanged.
+
+- Jump from editor validation to the unfinished field blocking a download.
+  Its original input is preserved across node selection; the jump itself
+  does not apply edits or change Workflow DSL. You can also discard just
+  that node's unfinished inputs and return to its last applied draft,
+  without resetting other nodes.
+
+- A received `.s2w` bundle can now be checked against a service's HTTP policy,
+  reviewed against its immutable target, and explicitly published with the
+  installed CLI. The archive is verified locally. The service receives the
+  verified DSL and any explicitly supplied test input or publication guard,
+  not the archive or manifest.
+
+- Compare two unpublished Workflow DSL files with `skill2workflow diff BEFORE AFTER`.
+  The read-only JSON or text report identifies changed node fields without
+  printing request values and includes the checksums for guarded publication.
+  Local `publish`, `authoring-publish` and `bundle-publish` accept that reviewed
+  checksum via `--expected-candidate-checksum`; a mismatch leaves state untouched.
+
+- Quickstart accepts a non-secret JSON object from a pipe with `--input-stdin`.
+  Preview bundled or local Skills without an input file, or initialize a
+  workspace with the same input and human approval checks as `--input FILE`.
+
+- Local preflight, verified Bundle checks, and Quickstart text previews locate
+  missing schema-declared HTTP mapping inputs. They distinguish missing data
+  from a source type that cannot be sent as a query parameter.
+
+- Detailed text preflight distinguishes HTTP mapping checks that passed,
+  failed, or did not run from counts of input sources found. JSON reports
+  and admission decisions are unchanged.
+
+- Open a blocked HTTP request directly from its editor preflight finding.
+  Same-title nodes are distinguished by ID, and HTTP assertions remain read-only.
+
+- Moving to the next incomplete HTTP request keeps late form edits and
+  continues from the current node, even after its URL has been repaired.
+
+- Loading another draft or leaving the editor now recognizes autofilled
+  fields before their input events arrive. An edit made while an import,
+  compilation or DSL save is in flight prevents it from replacing the draft
+  or downloading a stale workflow.
+
+- Missing mapping hints in the editor name the field to add to **Test input
+  JSON**, or its nested path within that object, without the DSL's `/input`
+  prefix. Existing mappings and preflight reports are unchanged.
+
+- Input and HTTP request checks recognize a corrected inspector field on
+  the first click, including autofill. A late response cannot mark a newer
+  draft as checked, even when the two serialize to identical DSL.
+
+- Browser and CLI graph write-back preserve the types of untouched HTTP
+  method, URL and header fields. Changed fields must have the expected JSON
+  type rather than being silently converted to text.
+
+- Review an imported graph's incomplete HTTP request and explicitly restore
+  omitted fields from its embedded DSL without overwriting existing draft
+  values. Validation and export still refuse unresolved omissions.
+
+- When several HTTP nodes need a URL or a correction, choose one by name
+  in the editor's Validation panel instead of cycling through them all.
+  The list follows the current draft and marks read-only assertions.
+  Editing one URL no longer rebuilds unrelated choices or repeats unchanged
+  validation messages in the live region.
+
+- The editor distinguishes a missing HTTP URL from an uppercase scheme or
+  an address over 16,384 UTF-8 bytes. Local request preflight shows the
+  matching correction without rewriting or truncating the draft.
+  Imported non-text URLs are reported as type errors, including on read-only
+  assertions; inspection preserves their original JSON values.
+
+- Local text preflight now gives a DSL JSON Pointer for each blocked HTTP
+  request and a value-free correction for recognizable URL errors. Published
+  reports without local source do not guess a position in a file.
+
+- The editor now identifies an unescaped HTTP path or query while you type.
+  It distinguishes literal queries from ones the runtime encodes and leaves
+  imported URLs, fragments, and Workflow DSL exports unchanged.
+
+- Local text preflight, including Quickstart and verified Bundles, identifies
+  missing required fields in the same input object together and shows their
+  expected JSON types. Machine-readable reports and validation are unchanged.
+
+- Select a bundled Skill directly with `quickstart --example NAME`. It uses
+  the same input, HTTP and approval checks as `--skill`; omitting both keeps
+  the original quickstart.
+
+- Quickstart refusals now locate a tool before approval, an unconfigured HTTP
+  action, or a failing request or mapping in the compiled DSL and, when known,
+  on its Skill source line. Preview and initialization still use the same checks.
+
+- The editor flags invalid HTTP port numbers and usernames or passwords in
+  the URL while you type. The warning also identifies affected read-only HTTP
+  assertions without echoing the address or changing an imported workflow.
+
+- Locate a missing HTTP action or assertion in its source: the editor notice
+  and opt-in execution notes show the DSL field and, when recorded, the
+  original Skill line. The hints do not print source filenames or step text.
+
+- See per-tool dispatch limits and retry delays in `explain --format text
+  --execution-notes`, Bundle review and quickstart dry runs. The notes
+  distinguish configured retries from actual network requests. Default
+  explanation reports and retry behavior are unchanged.
+
+- Set the first retry count or delay for a tool call directly in the editor.
+  Saved graphs can write that explicit edit back to the original DSL. Opening
+  an older graph never activates previously ignored retry values.
+
+- Inspect a verified portable workflow without extraction using
+  `bundle-explain`. It returns the existing DSL explanation, accepts
+  `--format text --execution-notes` and can require the reviewed archive digest.
+
+- Bind Bundle preflight, local publication, or execution to a reviewed archive
+  with `--expected-bundle-sha256`. A different archive is refused before
+  trigger input or state is opened, even if its workflow ID and version match.
+
+- Check a received workflow Bundle with `bundle-preflight --http-request-checks`
+  or `--http-mapping-checks`, using a file or `--input-stdin` for test input.
+  Review uses the verified DSL in memory; default reports, archive format,
+  publication, and execution are unchanged.
+
+- Show each HTTP node's static request status and the DSL field to review in
+  `preflight --http-request-checks --format text`. Local drafts and submitted
+  candidates can also point back to the recorded Skill step line. JSON reports,
+  exit codes, and workflow execution are unchanged.
+
+- List the seven bundled source Skills with `skill2workflow example-skill`, or
+  print one by name. Installed users can edit and compile the original Markdown
+  without cloning the repository. The DSL-only HTTP connector fixture is unchanged.
+
+- Accept piped test input with local `preflight --input-stdin`. An exported
+  editor draft can be checked without saving a separate input file. Existing
+  file inputs, reports, Workflow DSL, and service commands are unchanged.
+
+- Let authors check the current draft's HTTP requests and test input together
+  before export. The editor uses local request preflight without sending
+  requests, changing the DSL, or applying a live service policy.
+
+- Make the bundled two-stage HTTP approval workflow selectable in the editor.
+  Loading an example not recognized by the editor now keeps the current draft
+  instead of opening an unrelated approval workflow.
+
+- Prepare an empty private scheduler database in new Quickstart workspaces,
+  allowing verified backup and guarded restore of the first waiting run before
+  service startup or approval. No lease, worker or decision is created, and
+  existing incomplete-state refusal remains unchanged.
+
+- Add `backup-readiness --format text` with lease-aware offline next steps and
+  explicit observation limits. Default JSON, exit codes, the remote API and
+  the no-write boundary remain unchanged.
+
+- Extend the Docker recovery drill and runbook to confirm a loaded recurring
+  dispatch hold, unchanged due work, and explicit enabled restart on an isolated
+  restored copy. A file-only pause edit is refused; runtime defaults and Workflow
+  DSL remain unchanged.
+
+- Put current roadmap planning before historical detail, with explicit folded
+  delivery records and retained public heading links. Existing evidence,
+  release scope and maturity remain unchanged.
+  Check root-roadmap links too, while reusing reads/parsing only within each
+  documentation check to avoid repeated large-history scans.
+
+- Add `quickstart --dry-run --format text --execution-notes` to distinguish
+  recorded steps, approvals and HTTP actions/checks before workspace creation.
+  It uses one accepted Skill compilation and bounded, non-executing text;
+  default output and Workflow DSL stay unchanged.
+
+- Name checked input fields in `quickstart --dry-run --format text`
+  corrections, using the same compiled Skill without rereading it. Unknown
+  fields and submitted values stay out of text; JSON reports are unchanged.
+
+- Add `service-go-live-check --configured-instance --require-recurring-dispatch-held`
+  to confirm the live process loaded the recovery hold. Editing a config
+  without restart or querying an older service cannot produce a passing check.
+
+- Allow restored services to start with automatic recurring dispatch held via
+  `runtime.recurring_dispatch_enabled: false`. Readiness and recovery remain
+  available; due work retains its cursor until an explicitly enabled restart.
+
+- Let `service-go-live-check --configured-instance --require-clean-run-audit`
+  block a restored cutover when the matched local workspace has run-audit
+  differences or cannot provide complete, stable coverage. Default checks and
+  the remote readiness API are unchanged.
+
+- Add read-only `backup-readiness --state-dir` for checking a stopped or
+  crashed workspace without a service connection. The crash drill verifies
+  that a pre-takeover backup preserves the abandoned runs and claims, and
+  that its isolated restore takes over without replaying either request.
+
+- Add text guidance for `service-recurring-dispatch-find-run`. The real crash
+  drill now also finds an interrupted scheduled run and verifies that a
+  `no_conclusion` review leaves the dispatch uncertain without replay.
+  It also verifies that a backup preserves this evidence, the restore guard
+  rejects the audit gaps, and an isolated diagnostic copy starts without
+  replaying either request.
+
+- Add `service-trigger --find-run --format text` for read-only recovery
+  guidance when a trigger reply was lost. The crash drill now verifies the
+  receipt refusal, exact interrupted-run lookup, and no repeated effect.
+
+- Let `service-wait --config` use the configured local listener without
+  reading the token file or runtime state. Use it before authenticated go-live
+  verification in the Docker and systemd startup guides.
+
+- Add `service-resume --outcome-only` to check a recorded approval or rejection
+  after a lost reply without resubmitting a decision or consuming a later gate.
+  Current services can find the original decision after it leaves the recent
+  event window; older services retain bounded-window lookup. The same option
+  on `resume-published` checks existing local SQLite state after interruption.
+  Interrupted guarded remote approvals now exit `130` with the read-only
+  recovery command rather than leaving an ambiguous traceback.
+- Handle Ctrl+C in `service-trigger`: report when preparation was interrupted
+  before submission, or guide uncertain submissions to the existing read-only
+  receipt and run lookups without retrying.
+- Add `service-go-live-check --format text` with a safe next step for a
+  blocked startup check. Keep the default JSON report and exit codes.
+- Add `service-go-live-check --configured-instance` to check the configured
+  local workspace rather than independently checking a config and an address.
+- Reject inconsistent or duplicate-field operational readiness replies, and
+  sample lifecycle readiness after the state scans so an observed shutdown
+  cannot be reported as ready.
+- Add `service-audit-consistency --summary` to report bounded run-to-audit
+  coverage and difference counts without exporting identifiers. Use compact
+  JSON for detailed reads without increasing their 64 KiB limit.
+- Add `service-audit-consistency --page` to inspect retained runs beyond the
+  recent window. The cursor follows immutable run IDs and resumes after the
+  last returned run if the page reaches its byte limit.
+- Add `service-audit-consistency --scan` to follow a bounded number of pages,
+  distinguish findings from incomplete coverage, and resume after a failed
+  page or Ctrl+C without recounting accepted pages.
+- Add a read-only `audit-consistency --scan --storage sqlite` path for stopped
+  restored copies. Refuse active leases or observed changes, and exercise the
+  check before startup in the backup/restore drill.
+- Add `restore --require-clean-run-audit` to verify every retained run's audit
+  counts in the staged copy before publishing it. Default restore is unchanged.
+- Exercise the restore audit guard in the Linux Docker gate: accept a clean
+  waiting-run backup, reject a separately verified backup with missing run
+  audit evidence, and leave the original workspace untouched.
+- Require the Linux Docker gate to verify the restored workspace and reject
+  a one-off check still using the original state mount.
+- Extend the Docker recovery gate to preserve a synthetic waiting run and its
+  saved receipt across restart and backup, then approve only the restored copy.
+- Refuse nonlocal Docker endpoints before building, and keep the Linux Docker
+  gate's build, containers, and cleanup on the same checked Unix socket.
+
+- Add opt-in `--http-request-checks` to local and service preflight. It detects
+  missing or invalid HTTP request configuration without dispatching a connector.
+  Existing reports, Workflow DSL, and publication behavior are unchanged.
+- Let release preflight opt into HTTP request checks against the active
+  service policy before storing a candidate, including verified authoring sets.
+  The returned checksum can be compared with a later publication receipt.
+- Add `--expected-candidate-checksum` to remote publication so operators can
+  reject edited content before publishing the reviewed version.
+- Add `service-trigger --require-ready-http-request` to require this stronger
+  readiness check before sending a trigger. The default and mapping-only
+  trigger modes are unchanged.
+
+- Add `sqlite-lock-probe --wal-read` to distinguish cold WAL access from
+  cross-process read-only snapshot behavior on disposable data.
+
+- Add `service-doctor --format text` with fixed next steps for startup checks;
+  the terminal Quickstart handoff uses this checklist.
+
+- Add `quickstart --format text` for a copyable terminal handoff from the
+  first waiting run. Default JSON and the guarded approval flow are unchanged.
+
+- Look up recent outcomes of guarded schedule updates, patches, prefix
+  repairs and enable/disable actions by operation ID, even after an
+  unconfirmed response or a failed audit append.
+
+- Read an opaque recurring schedule revision with
+  `service-recurring-schedule-get`. Pass it with the observed dispatch cursor
+  to prevent overwriting another operator's configuration changes.
+
+- Repair an unusable recurring key prefix through the existing PATCH command
+  without resending trigger input or replacing an already-usable prefix.
+
+- Add `service-recurring-dispatch-find-run` to locate a saved run even when
+  the scheduler did not record its result.
+
+- Add `service-trigger --find-run` to locate an existing SQLite run by its
+  exact original trigger request when no saved receipt is available.
+
+- Add `service-trigger --receipt-only` to recover a matching saved trigger
+  receipt without starting or replaying a run, even after version deprecation.
+
+- Add opt-in `service-trigger --require-ready-input` to check detailed input
+  readiness for an exact published version before submitting the same input.
+
+- Add `service-approval-review` for a running service. It uses authenticated,
+  redacted run evidence to print fresh guarded commands without deciding.
+
+- Add a read-only local `approval-review` command that prints fresh, guarded
+  approve and reject commands for a matching SQLite waiting event.
+
 ### Changed
 
 - Compile older Skills with the original approval and tool inference rules by
@@ -108,6 +633,639 @@ release; Roadmap loop completion alone does not publish a new version.
 - Make the package smoke's simulated unit permissions independent of host
   umask, and skip the installed quickstart drill when ensurepip is unavailable.
 
+- Long ordered Skills compile and convert to LiteGraph without scanning
+  earlier nodes or links for each edge. Port numbering, graph exports and
+  DSL output are unchanged. The editor reports its 1,000-node canvas limit
+  before replacing the draft.
+
+- A read-only HTTP assertion's Endpoint now describes its own URL correction
+  and source field to keyboard and screen reader users. Graph-only previews
+  are identified without guessing a source location.
+
+- Choosing an HTTP request in the editor's review list now previews that
+  node's correction and source location without changing the open form. The
+  navigation button distinguishes editable requests from read-only assertions.
+
+- Wheel release checks build into fresh setuptools directories and compare the
+  shipped Python modules and data assets to the checkout before accepting a
+  build. This prevents a cached deleted module from passing two identical builds.
+  The gates need pip 23.1 or later; the installed product has no new dependency.
+
+- Package qualification and reproducible builds can use one prechecked offline
+  wheelhouse. Reproducible builds now refuse to clear unmarked directories or
+  reuse old outputs with `--no-reset`. Keep old evidence and select a fresh
+  directory for the first run after upgrading.
+
+- Concurrent `bundle-create` and `authoring-bundle` commands no longer
+  overwrite one another when they target the same new filename. One default
+  writer succeeds; replacing a delivered Bundle still requires `--force`.
+
+- Starting a named CLI command no longer builds the options for every other
+  command. Repeated calls in the same Python thread reuse the argument
+  grammar, not previous options, inputs, or results.
+
+- Run the full production baseline once during release preflight rather than
+  repeating its unit, compile and wheel checks. Keep per-attempt redacted
+  evidence in a fresh directory and show it in the release CI summary.
+
+- Give preflight text a concrete correction for invalid input or missing
+  mappings. Confirm paths against the local draft, bundle or submitted
+  candidate before naming declared fields; keep JSON and exit codes unchanged.
+
+- Split the installed runtime qualification into two disjoint test groups to
+  shorten the package gate while preserving its three-job limit and all tests.
+- Give the production and recovery drills kind-specific workspace markers and
+  exclusive locks. Reruns leave unmarked data alone and preserve the existing
+  evidence formats.
+- Bind configured-instance go-live checks to the directory checked by Doctor
+  and opened by the running service. A replacement cannot be reported as a
+  match just because it occupies the same path; report schemas stay unchanged.
+- Refuse deterministic HTTP request defects in Quickstart before provisioning,
+  including conflicts with the workflow's origin allowlist and unsendable
+  static headers. Existing preview reports and Workflow DSL are unchanged.
+- Check the decoded HTTP authority and effective header encoding before
+  dispatch. The opt-in 0.3.0 preflight and built-in runtime agree on these
+  deterministic failures without exposing metadata or looking up credentials
+  for unsendable static requests.
+- Report static HTTP bodies over the 1 MiB outbound limit in opt-in 0.3.0
+  preflight, including when a compact publication fits or only query
+  parameters are mapped. Body mappings still check their final output.
+- Apply workflow and active service HTTP origin policies during opt-in
+  request preflight. Policy denials identify the scope without exposing the
+  request URL or allowlist.
+- Apply the 512-byte HTTP origin limit only to the origin. Allowed paths and
+  mapped queries retain the normal 16 KiB full URL limit.
+
+- Isolate mixed read-only and writable SQLite connections within a process on
+  the reproduced Apple SQLite build. Keep same-mode concurrency, read-only
+  access, and cross-process recovery semantics unchanged.
+
+- Use the runtime's listener setup in Service Doctor so pre-start checks
+  agree with a service restart while old connections are closing.
+
+- Check lease time inside SQLite scheduler writes so a blocked renewal cannot
+  revive an expired lease and a stale batch cannot consume occurrences.
+  Takeover surfaces abandoned claims for review without replaying them.
+
+- Recheck the scheduler lease after waiting for run and audit writes during
+  deadline expiry or takeover recovery. Count abandoned ticket releases in
+  the bounded recovery batch and keep normal lease loss recoverable.
+
+- Refuse service cancellation after its admitting lease is lost. Release
+  provisional approval tickets atomically when a waiting run is cancelled or
+  expires, preserving the actual terminal history.
+
+- Bind authenticated service approval to the original recovered scheduler
+  lease. Recheck it when claiming and saving the run and before connector
+  attempts; return not-ready when takeover invalidates the old request.
+
+- Guarded local SQLite approval now uses the shared scheduler lease and an
+  execution ticket. A competing local command or active service cannot
+  approve the same gate through this path.
+
+- Preserve the original workspace identity from service setup through
+  Quickstart publication and the first waiting run. Refuse observed
+  replacement directories and handle Ctrl+C without treating cleanup as
+  confirmed when ownership cannot be verified.
+
+- Refuse remote recurring schedule changes and dispatch review writes from a
+  service that lost its lease while reading a request or waiting for SQLite.
+  Already admitted writes can still finish during graceful shutdown while the
+  same lease remains valid.
+
+- Reject unusable schedule trigger keys before saving or enabling new work.
+  Preserve reads, disable and explicit repair of legacy definitions.
+
+- Bind recurring dispatches to their original trigger request and refuse to
+  execute a claim with later workflow, input, or idempotency key changes.
+
+- Guide unconfirmed trigger submissions to read-only receipt recovery instead
+  of suggesting a fresh key. Refuse incomplete or ambiguous trigger receipts.
+
+- Report current registry publication status in authenticated workflow
+  preflight without changing the immutable artifact.
+
+- Reject overlapping ingress-token rotations in the same local private
+  directory and distinguish publication from a later sync failure.
+
+- Refuse observed rotation or mutation during ingress-token and credential
+  reads. Nonblocking opens prevent a substituted named pipe from stalling
+  authentication or connector credential resolution.
+
+- Verify and restore backup files through length-checked, descriptor-bound
+  reads. Reject unexpected directory entries and observed changes without
+  publishing a partial restore.
+
+- Bound backup manifest reads and creation to 16 MiB; reject ambiguous JSON
+  and observed file changes without aborting the rest of an inventory.
+  Report creation and verification from the manifest actually checked.
+
+- Publish offline SQLite backups, restores, retained copies, and upgrades
+  atomically without replacing destinations created after preflight. Refuse
+  publication if the platform or filesystem cannot guarantee no replacement.
+
+- Prevent SQLite backup source connections from recreating missing databases.
+  Refuse publication when source database identities or layout change during
+  the locked snapshot.
+
+- Resolve and promote SQLite stable aliases through a transactional index
+  instead of decoding the workflow's version history. Preserve exact-version
+  precedence, immutable artifact checks, promotion CAS, and replay behavior.
+
+- Run deadline sweeps independently of recurring connector dispatch, with
+  lease and recovery checks before admission and graceful drain before release.
+
+- Expose capped deadline backlog and successful sweep age in authenticated
+  metrics, with a lease-aware starter alert. Use monotonic sweep cadence
+  without changing persisted wall-clock deadlines.
+
+- Use a compact transactional SQLite deadline index to select due runs and
+  avoid loading future, unrelated, or already-audited run documents during
+  routine sweeps. Older databases build the index on first writable open.
+
+- Advance the bounded SQLite deadline and audit-repair scans past earlier
+  batches. Use only the persisted execution deadline for expiry and avoid
+  duplicate terminal audit evidence across recovery and publication.
+
+- Mark configured deadline failures in redacted run detail's existing event
+  and node error flags, without exposing error codes or changing the schema.
+
+- Add SQLite-only `control-run-page` for bounded, read-only local discovery
+  by run status and workflow ID. Local and authenticated pages now read counts
+  and rows from one snapshot; legacy list output is unchanged.
+
+- Add opt-in `resume-published --summary` for a fixed, value-free success
+  status; newly generated Quickstart approval commands use it. Legacy calls
+  still return full state, and the decision and observed-gate guard are unchanged.
+
+- Add a source-first two-stage HTTP example with separate reviewed gates,
+  mapped non-secret input, synchronized DSL/graph fixtures and an installed
+  loopback regression for stale decisions, approval and rejection.
+
+- Refuse redacted SQLite run review when its compact summary contradicts the
+  run-row identity/status/node or selected event payloads contradict their
+  indexed metadata. Preserve bounded reads and existing fixed failure shapes.
+
+- Refuse redacted SQLite run details when the selected event tail is missing,
+  misnumbered or malformed, rather than presenting an incorrect approval
+  sequence. Keep valid detail responses, raw state and Workflow DSL unchanged.
+
+- Protect service-soak evidence with the existing workspace lease through
+  cutover, shutdown and report publication. Preserve the legacy marker and
+  report contract while refusing linked or concurrently used directories.
+
+- Protect the production-baseline evidence directory with an exclusive
+  workspace lock through reset, checks, cleanup and report publication.
+  Refuse linked or busy targets without overwriting evidence; retain the old
+  safety marker, CLI options, report schema and all 19 check budgets.
+
+- Keep package qualification within its original budget by admitting the same
+  five isolated runtime/release/trigger/HTTP checks in one three-worker batch.
+  Preserve all arguments, assertions, installed-source checks and failure
+  drainage; UI/authoring stages and the 60-second deadline are unchanged.
+
+- Add opt-in `control-run --redacted --storage sqlite` for bounded numbered
+  run evidence without business payloads or runtime/state initialization.
+  New Quickstarts emit this inspection argv; preserve raw local output and
+  all DSL/state/report schemas, with explicit missing/corrupt/oversize refusal.
+
+- Bind generated Quickstart approval commands to the initial waiting gate and
+  add optional `resume-published --expected-waiting-sequence`. Refuse stale
+  reuse without deciding a later gate, preserve legacy manual calls and result/
+  DSL/state schemas, and qualify the actual emitted argv in installed journeys.
+
+- Bind web-console human decisions to the reviewed waiting-event sequence.
+  Require matching loaded evidence, refuse confirmation retargeting and forward
+  the guard through the token-hiding proxy without an unguarded retry. Keep
+  legacy direct proxy requests and existing unknown-outcome protections.
+
+- Add opt-in observed-gate approval preconditions to the authenticated service,
+  client and `service-resume --expected-waiting-sequence`. Reject stale or
+  repeat-node decisions without effects, preserve legacy requests and define
+  guarded audit-recovery behavior. Read run-detail status/events in one SQLite
+  snapshot without changing DSL, stored state or response schemas.
+
+- Bind approval execution to the control layer's original waiting snapshot,
+  closing a handoff race that could approve a later gate. Keep the existing
+  SQLite atomic claim and 409 response; copy supplied snapshots, reject a
+  different run identity and preserve legacy direct executor calls.
+
+- Retain bounded private package-child diagnostics before a failed installed-
+  journey unittest removes its temporary workspace. Keep raw logs out of the
+  assertion, preserve successful cleanup and fail on retention errors without
+  changing runtime defaults, checks or deadlines.
+
+- Protect the repository crash-recovery drill with a private kind-specific
+  workspace marker and lifetime exclusive lease. Refuse unrelated directories,
+  symlink targets and concurrent runners before token/config writes; keep the
+  existing nine-check evidence and publish success only after confirmed release.
+
+- Keep multi-gate approval audit recovery stable using the durable waiting
+  timestamp. Bind SQLite resume claims to the loaded waiting snapshot, isolate
+  execution tickets per invocation and clean up timeout returns. Fenced service
+  decisions reuse the existing 409 response; DSL and state layout are unchanged.
+
+- Reject repeated JSON object fields at service, Webhook and local UI helper/
+  proxy admission, including equal and escaped-equivalent names at any depth.
+  Reuse fixed malformed-request responses before approval, publication, trigger
+  execution or proxy forwarding; preserve valid request types and DSL versions.
+
+- Enable URI parsing explicitly for retention's read-only run-database
+  attachment, fixing copy-on-write disposal on SQLite builds without a default
+  `USE_URI` option. Preserve policies, protected/recent state and source bytes;
+  require actual retained-copy and ledger-disposal cases in wheel qualification.
+
+- Align package qualification and reproducible-build virtual environments with
+  platform defaults (POSIX links, Windows copies), preserving shared-library
+  paths for standalone Python interpreters. Keep isolated installs, all checks
+  and deadlines; document real minimum-runtime qualification rather than grammar
+  checks alone.
+
+- Refuse duplicate fields before editor JSON imports, example/compile replies
+  or HTTP headers/body edits can be applied. Preserve the current draft and
+  unfinished fields with fixed, value-free correction guidance; keep numeric
+  precision checks, stale-result fences and legitimate Unicode/object scopes.
+
+- Refuse duplicate object fields in shared CLI JSON inputs and incoming Bundle/
+  authoring-set members, including nested, equal and escape-equivalent names.
+  Keep value-free errors, source/destination preservation, valid encodings and
+  existing report codes; require the full installed regression class, including
+  digest-matched refusals and explicit repair with original-byte backup.
+
+- Offer opt-in HTTP mapping details in the editor's draft input check, reusing
+  the existing 0.2.0 report for query types, body conflicts and mapped sizes.
+  Keep the basic default, side-effect-free boundary and ephemeral input;
+  reject wrong-version/stale results without silently downgrading. Require
+  seven additional real installed checks and rendered detailed reports.
+
+- Require finite UTF-8 JSON for new workflow validation, shared CLI JSON inputs,
+  artifact encoding and trigger input copying. Refuse invalid values before new
+  state/idempotency admission and reject nonfinite outbound HTTP bodies before
+  credentials or transport. Keep valid bytes, numeric types, Unicode, existing
+  error codes and limits; require the full regression class in the wheel.
+
+- Read shared CLI JSON inputs through checked, bounded regular-file descriptors,
+  refusing pipes/devices and observed replacement or in-place changes. Retain
+  regular-file symlinks, exact 8 MiB inputs, JSON types and decoding; close
+  descriptors on all paths and qualify real FIFO/race cases in the wheel.
+
+- Admit and validate local publication sources before state initialization
+  across raw Workflow, authoring-set and Bundle commands. Preserve verified
+  inputs, existing state, final revalidation and immutable/idempotent publication;
+  report missing raw input as a file error. Correct the authoring refusal test
+  to assert absence while its temporary directory is still alive.
+
+- Validate declared Workflow metadata before execution/publication: reject
+  malformed or missing identity/name/version/status and non-string descriptions
+  with the existing metadata error code and precise paths. Prevent validated
+  CLI runs from reaching SQLite binding failures, preserve literal strings
+  and extra metadata, and require the full regression class in wheel qualification.
+
+- Diagnose malformed graph identities, references, node types and connector
+  ids before topology indexing, with fixed messages and source paths rather
+  than unhashable-key exceptions. Enforce existing string-id schema shapes
+  without coercion; retain normal topology diagnostics and optional null
+  transitions, and qualify CLI/editor/preflight/publication paths in the wheel.
+
+- Return the existing structured validation report for decoded non-object
+  Workflow JSON roots instead of crashing, preserving text refusals, object
+  reports, DSL rules and exit codes. Require both refusal and compatibility
+  checks against the installed wheel.
+
+- Load only fixed authoring dependencies for local parse/compile/validate,
+  visualize/write-back, explain and preflight commands, preserving reports,
+  refusals, CLI patches and later runtime execution. Require fresh-process
+  dependency/compatibility checks against the installed wheel.
+
+- Add opt-in private, byte-bounded package stderr diagnostics to the checkout
+  Quickstart drill, with source-free outcomes and unchanged default reports,
+  qualification membership, process-group cleanup and execution deadlines.
+
+- Reduce package qualification's sequential startup overhead with bounded
+  help-command batches, isolated runtime/release checks and independent
+  trigger-recovery/HTTP drills, keeping every installed
+  command/assertion, failure propagation, workspace lease and existing deadline.
+
+- Add opt-in local compile diagnostic `0.6.0` with a source-free numeric
+  precision reason and declaration line, retaining all earlier reasons and
+  legacy responses. Require three real installed refusals and a corrected-source
+  success in package qualification. The editor now negotiates this version after
+  earlier generic refusals and shows safe line/correction guidance, preserving
+  old-helper fallback, draft ownership and the original shared deadline.
+
+- Preserve exact integer-valued decimals in Skill HTTP/assertion/input-schema
+  declarations and refuse other precision-losing numbers before output writes,
+  with a source-free CLI correction and original line. Keep existing DSL and
+  HTTP diagnostic contracts; require ten installed HTTP cases and three
+  compile-time precision refusals in package qualification.
+
+- Compare HTTP assertion response numbers without binary rounding or underflow,
+  preventing distinct values from incorrectly allowing the success path;
+  retain numeric equivalence, source parsing, fixed errors and response bounds.
+  Require eight real installed-CLI assertion cases in package qualification.
+
+- Restore the editor's missing-request warning when a newly configured HTTP
+  URL is cleared back to its initial value while other edits remain invalid;
+  preserve the last valid graph request and existing export refusals.
+
+- Explain selected-node execution behavior beside the editor's Type field,
+  distinguishing recorded progress, human decisions and connector calls;
+  source mismatches remain explicit and exports/runtime behavior are unchanged.
+
+- Offer optional private, byte-bounded unit failure diagnostics for the
+  production-baseline bundle while preserving default evidence, check
+  membership, supervision and execution budgets. A private progress snapshot
+  identifies the last observed test and the three slowest finished cases even
+  if the supervisor stops the worker before its final summary.
+
+- Add opt-in text execution notes distinguishing recorded progress, human waits,
+  connector dispatch and missing HTTP configuration; clarify the enterprise
+  example pack without changing default reports or runtime behavior.
+
+- Render terminal controls and direction-formatting characters as visible
+  escapes in text workflow explanations, preserving ordinary Unicode, plain
+  formatting, JSON reports and Workflow DSL semantics.
+
+- Apply dedicated-directory admission and whole-run leases to the contributor
+  demo and local authoring-delivery drill; refuse unrelated data before writes
+  and report CLI refusals on stderr while preserving successful evidence.
+
+- Hold an exclusive local-process lease throughout quickstart/package evidence
+  runs, reject busy work directories before reset/build, and retain the lock
+  inode across resets without changing workflow or evidence schemas.
+
+- Guard quickstart/package qualification work directories with kind-specific
+  safety markers before reset or reuse; refuse protected paths, target symlinks
+  and unmarked non-empty directories without changing installed workflow APIs.
+
+- Supervise the quickstart drill's wheel qualification in an owned POSIX
+  process group, with bounded report capture and fail-closed timeout/interruption
+  cleanup, without changing the 60-second qualification limit or its checks.
+
+- Defer CLI execution and service imports until arguments are accepted, so
+  help, version and parser refusals avoid loading the runtime while retaining
+  existing output, command behavior and qualification deadlines.
+
+- Avoid false missing-HTTP-request guidance for allowed whitespace in unsent
+  URL fragments, preserving literal URLs and existing runtime checks.
+
+- Use a local humanist UI font stack across the editor and control console,
+  and replace heavy validation accent strips with fine status borders without
+  changing workflow behavior.
+
+- Make missing HTTP request guidance actionable with keyboard-accessible node
+  navigation, retained pending edits, and unchanged Workflow DSL semantics.
+
+- Offer opt-in, value-free production-baseline progress on stderr while
+  preserving default JSON output, check membership, deadlines and verdicts.
+
+- Fence live schedule and readiness reads to their originating snapshot,
+  bound request/body waits, and label retained results after a live refresh.
+  Accept valid readiness reports without changing their service contract,
+  Workflow DSL, or execution behavior.
+
+- Align browser and local UI-proxy run pagination with the service's existing
+  512-character cursor bound, preserving audit's 128-character bound and
+  fixed read-only routes; qualify this boundary against the installed wheel.
+
+- Fence run and audit pagination to its originating live snapshot, bound
+  request/body waits, accept the final audit page's empty cursor, and make
+  the existing 500-row browser limit explicit instead of discarding pages.
+
+- Pin unconfirmed dispatch-review retries to their original conclusion and
+  completion timestamp, validate exact receipt outcomes, retain write guards
+  across view changes, and bound evidence and review waits without replaying
+  or changing dispatch execution.
+
+- Serialize live version promotion and deprecation across view changes,
+  bound their request and follow-up waits, and require fresh inventory after
+  unconfirmed or conflicting changes without altering service CAS contracts.
+  Contain hidden file inputs so they cannot widen narrow console layouts,
+  while retaining a visible keyboard-focus indicator on the file action.
+
+- Retain unconfirmed live workflow triggers across snapshot and selection
+  changes, pin retry input and idempotency keys, prevent cross-mode bypasses,
+  and bound trigger, staging, and preflight waits without changing the DSL.
+
+- Fence staged workflow publication against obsolete async results, retain
+  busy state across snapshot changes, bound waits, and require a fresh target
+  review after an unconfirmed publication attempt.
+
+- Preserve original staged workflow and trigger-input JSON in live UI proxy
+  requests so browser number rounding cannot alter checks or execution input.
+
+- Reject prototype and runtime override fields before configuring imported
+  browser graphs, while preserving literal JSON keys in connector and metadata
+  data during inspector staging and graph export.
+
+- Restore the control console's empty-trigger status renderer so example and
+  live snapshots can render without a missing-function error.
+
+- Fence uncertain control-console approval and cancellation outcomes per run,
+  require explicit reviewed acknowledgement, and discard stale snapshots.
+  Bound live snapshot waits while preserving existing data on timeout.
+
+- Bound editor JSON and Skill file-read waits to 60 seconds, keeping the
+  current draft and previously staged Skill available for retry.
+
+- Bound editor example loading to 60 seconds, preserving existing drafts and
+  retaining the identified startup-only embedded fallback on timeout.
+
+- Bound the editor's input preflight and streamed report to 60 seconds;
+  retain the test input and never claim readiness when the check times out.
+
+- Bound editor Workflow DSL validation and response reading to 60 seconds;
+  timeouts preserve drafts and never trigger a local-only download.
+
+- Bound editor Skill compilation and follow-up diagnostics with one 60-second
+  deadline, preserving the draft and staged Skill when a helper stalls.
+
+- Offer opt-in source-free HTML comment diagnostics and editor recovery hints,
+  retaining older diagnostic responses and existing Workflow DSL behavior.
+
+- Keep draft-wide HTTP URL guidance in sync with pending URL edits when other
+  invalid inspector fields prevent applying them, without changing DSL export.
+
+- Exclude standalone, list-prefixed and inline HTML comments from Skill step and
+  hint inference, retaining same-line visible steps and refusing unclosed or
+  ambiguous multiline blocks without changing published workflows. Refuse
+  visible text or declarations after standalone comments instead of silently
+  discarding them.
+
+- Bound POSIX release-preflight Git commands to 30 seconds, terminating and
+  reaping their owned process group on timeout and stopping if cleanup is uncertain.
+
+- Bound retained Git output during release preflight and fail closed on
+  oversized or invalid UTF-8 output.
+
+- Keep Git error output out of release preflight results while preserving fixed
+  failure codes and local diagnostic guidance.
+
+- Discard release verification subprocess output and report a fixed failure
+  summary instead of retaining or publishing arbitrary child logs.
+
+- Fail release tag availability closed on unexpected local Git errors instead
+  of treating them as an absent local tag.
+
+- Label skipped release preflight checks as partial and add `--fail-on-skipped`
+  for automation, preserving the existing default exit and JSON contracts.
+
+- Give the production-baseline full unit suite up to 240 seconds while retaining
+  the 600-second suite cap and 180-second limit for other checks.
+
+- Add opt-in text output to authenticated remote workflow preflight, preserving
+  JSON by default and escaping terminal controls in text summaries.
+
+- Report a non-object HTTP root body as a body mapping parent error in the
+  opt-in detailed preflight, with actionable text guidance.
+
+- Reject malformed remote preflight statuses and non-boolean safety claims with
+  the fixed value-free service error for both report versions.
+
+- Omit undeclared input property names from opt-in 0.2.0 preflight error paths,
+  retaining the existing 0.1.0 path for compatibility.
+
+- Add opt-in local and authenticated service HTTP mapping preflight with a
+  separate 0.2.0 report and a bounded work estimate; existing default, editor
+  and bundle reports remain unchanged.
+
+- Bound final HTTP query encoding before constructing an oversized URL and
+  flag oversized mapped URLs during Quickstart preview and initialization.
+
+- Bound ordinary JSON HTTP body mapping expansion before copying repeated
+  inputs, including when large intermediate mappings are later overwritten.
+
+- Reject raw tabs in HTTP URLs before query normalization can silently change
+  the destination; percent-encoded tabs and unsent fragments remain allowed.
+
+- Offer source-free line and percent-encoding guidance for unescaped HTTP
+  targets in the CLI and opt-in editor diagnostics, with legacy fallbacks.
+
+- Reject unescaped HTTP request targets before credential resolution and
+  reject unexecutable explicit Skill HTTP declarations during compilation.
+
+- Refuse oversized mapped HTTP bodies during Quickstart preview and setup,
+  counting final UTF-8 JSON bytes without constructing the complete body.
+
+- Detect conflicting HTTP body mapping parents in Quickstart before workspace
+  creation, following runtime mapping order without copying business values.
+
+- Validate all built-in HTTP credential descriptor shapes and header names
+  before resolving any handle, without changing valid resolution order.
+
+- Reject unserializable or oversized HTTP request bodies before resolving
+  credential handles or contacting a credential provider.
+
+- Check local links within every top-level public guide and exclude broken
+  anchor links from documentation navigation paths.
+
+- Refuse non-scalar HTTP query mapping inputs during Quickstart preview and
+  initialization, before workspace creation or approval.
+
+- Reject oversized SQLite trigger receipts before transferring their contents
+  to Python, including during an atomic claim race.
+
+- Replay matching completed SQLite trigger receipts across alias promotions
+  with incompatible input schemas; validate new keys before claiming them.
+
+- Reject malformed or request-mismatched SQLite trigger replay receipts as
+  unresolved without repeating workflow execution or exposing stored values.
+
+- Serialize SQLite-mode local one-shot additions with recurring creation to
+  prevent concurrent cross-kind name collisions through supported entry points.
+
+- Show selected-node missing HTTP URL guidance beside the editable field,
+  while retaining the separate draft-wide status and accessible announcement.
+
+- Preserve one-shot lookup failures and reject new cross-kind schedule-id
+  collisions even when the existing record is corrupt; preserve old retries.
+
+- Fence service recurring-trigger admission on lease ownership and recovery
+  generation, including after a lease is lost and reacquired by the same process.
+
+- Renew the manual SQLite due-run lease during long batches and stop further
+  trigger admission on detected lease loss, without replaying uncertain work.
+
+- Check the service shutdown gate for every recurring trigger in a claimed
+  batch; record later unadmitted claims as uncertain without replaying them.
+
+- Release the local SQLite due-runner's own lease when stale-claim recovery
+  fails, without releasing a successor's lease or replaying uncertain work.
+
+- Reject non-regular one-shot schedule files before reading or writing and use
+  nonblocking open where supported to avoid hangs on substituted FIFOs; retain
+  in-place updates for regular files.
+
+- Report unreadable one-shot schedule JSON with a fixed, value-free error,
+  including decoder depth and integer limits, before due processing.
+
+- Reject unencodable trigger input and metadata with fixed, value-free errors
+  before execution or idempotency admission.
+
+- Normalize query input-mapping encoding failures into a fixed connector error
+  before credential resolution or network access.
+
+- Resolve input-mapping array indices without unbounded integer conversion,
+  keeping runtime and preflight consistent for long and non-decimal tokens.
+
+- Normalize HTTP transport invalid-URL, hostname-encoding and protocol
+  exceptions into fixed, value-free failures, preserving failure routing.
+
+- Open checked Skill files nonblocking where supported, preventing a swapped
+  FIFO from stalling parsing before the descriptor identity check.
+
+- Show the same source-free Skill correction hints in normal and preview
+  quickstart refusals as in `compile`, before workspace creation.
+
+- Add opt-in source-free HTTP scheme diagnostics and actionable editor and CLI
+  recovery guidance without changing earlier diagnostic response versions.
+
+- Refuse explicit Skill HTTP actions and assertions with uppercase or mixed-case
+  URL schemes at compilation, matching the existing runtime rejection. Existing
+  Workflow DSL and execution behavior are unchanged.
+
+- Report anchored JSON decoder depth and integer-limit failures with fixed,
+  source-free text, including during audit-evidence verification.
+
+- Export the verified SQLite audit chain and redacted page from one read-only
+  snapshot, without initializing missing state or migrating unsealed rows.
+
+- Verify the SQLite audit schema, event count, and chain head in one read
+  snapshot, preserving any caller-owned transaction during concurrent writes.
+
+- Keep all SQLite lease and registry queries in backup validation read-only;
+  a database removed between checks is not silently recreated.
+
+- Encode filesystem paths in read-only SQLite audit and backup connections so
+  URI-reserved characters cannot redirect validation or create an unintended
+  database.
+
+- Keep invalid HTTP inspector JSON private in save diagnostics and preserve
+  unfinished input when a save first detects it, including graph-only drafts.
+
+- Preserve malformed imported HTTP policy fields in a recovery graph without
+  applying their node edits to the embedded source or hiding a missing URL.
+
+- Make browser DSL export honor imported HTTP response-retention and
+  exact-origin settings consistently with CLI write-back; expose the complete
+  graph connector for read-only review before export.
+
+- Flag HTTP request fields hidden by visual-graph omissions, while preserving
+  source configuration and existing CLI write-back behavior.
+
+- Warn when a visual connector differs from source DSL, preserving missing
+  HTTP guidance and a recovery graph without changing legacy CLI write-back.
+
+- Reject explicit visual node-type conflicts at write-back and in the editor;
+  retain recovery graph export and accept omitted legacy graph type metadata.
+
+- Allow editor inspection and safe graph export for existing DSL branches to
+  recovery nodes or failure terminals, without rewriting their transitions.
+
+- Preserve valid legacy failure and fallback edges without recognized branch
+  labels across visualization and safe write-back, without changing the DSL
+  or runtime routing.
+
 - Update the editor's missing HTTP request warning as the current draft
   changes, including imported workflows, without modifying Workflow DSL or
   executing a request.
@@ -148,6 +1306,17 @@ release; Roadmap loop completion alone does not publish a new version.
 
 - Add 24 original Apache-2.0 Skill corpus cases and a CI benchmark for inference
   accuracy, false human gates and configured/enforced process-node coverage.
+
+- Add an opt-in audit-evidence first-page consistency check without claiming
+  authenticity or rejecting historical concurrent exports by default.
+
+- Make the advisory synthetic SQLite lock probe available as the installed
+  `sqlite-lock-probe` command, preserving the source-checkout entry point.
+
+- Add an optional synthetic SQLite concurrency probe for comparing runtime
+  environments without accessing service state or claiming that a clean run
+  proves storage safety. An optional temporary parent directory selects the
+  filesystem without opening existing databases.
 
 - Declare `workflow_version` once in a Skill to compile, export, repair and
   quickstart a reviewed new workflow version without editing generated JSON.
@@ -228,6 +1397,120 @@ release; Roadmap loop completion alone does not publish a new version.
   existing immutable publication transaction remains authoritative.
 
 ### Fixed
+
+- The editor now shows line breaks in imported HTTP URLs instead of displaying
+  a different, apparently valid address. Removing the break updates the draft
+  and both exports; a newly pasted multiline URL is not silently joined or saved.
+
+- Repairing an HTTP URL in the editor no longer removes line breaks from an
+  untouched node title or normalizes the description and action text. Graph
+  write-back also preserves an unchanged title's surrounding whitespace.
+
+- A deadline reached after a connector call or retry delay now commits the
+  node result with the failed run. An accepted approval no longer returns a
+  misleading conflict or loses its failure audit after the provider was called.
+
+- Repeating an approval while its provider request is in flight now returns
+  a conflict instead of acknowledging a second request or writing a spurious
+  `run_running` audit row. Audit repair uses the most recent decision, even
+  on a third visit to the same gate, and the service no longer confirms the
+  opposite choice when it only repaired an earlier decision.
+
+- When a transition cycle exhausts the existing node-visit limit, save a
+  terminal failure that ties the gate trace and published audit to the same
+  stop. Preserve prior connector results and refuse to manufacture new audit
+  rows when a legacy failed decision has no terminal checkpoint.
+
+- Graceful service shutdown wakes an idle HTTP listener immediately instead
+  of waiting for its next poll. Existing requests still drain before the
+  scheduler lease is released.
+
+- Quickstart wheel qualification runs independent authoring and input checks
+  in one bounded pool. Opt-in package diagnostics record the last stage
+  entered before a timeout without relaxing the deadline or skipping checks.
+
+- A detailed preflight of an unpublished draft now rejects a service report
+  whose input or mapping findings disagree with the submitted data, even when
+  the input has the same number of fields. Text output identifies the missing
+  declared fields and types without printing input values.
+
+- Remote target reviews and publication receipts now have to match the content
+  submitted, not just a workflow ID and version. A mismatched receipt leaves
+  the staged workflow available for another read-only target review; the
+  control console does not report success or resend the publication.
+
+- The control console now refuses malformed UTF-8 in a staged workflow or
+  trigger input before sending a request. A failed replacement cannot reuse
+  the previous candidate's checks; valid JSON text and numeric tokens are
+  preserved for preflight and explicit submission.
+
+- Loading local Workflow DSL or LiteGraph JSON in the editor now rejects invalid
+  UTF-8 rather than silently changing string values. Valid files, including
+  a literal replacement character, keep their existing import behavior.
+
+- A UTF-8 byte order mark at the start of a Skill no longer hides its
+  frontmatter or changes the workflow ID when compiled outside the editor.
+  Repeated leading marks are refused; existing Workflow DSL is unchanged.
+
+- Authoring commands no longer overwrite an input with another format when
+  `-o` names the same file, even through a hard link or symlink. Intentional
+  in-place `write-back` to the Workflow DSL is still supported.
+
+- The public service configuration schema now accepts the optional Feishu
+  credential references written by `service-init` and ships with the wheel
+  for offline validation. The loader rejects non-string credential handles
+  instead of silently converting them to names.
+
+- A deeply nested service configuration now produces a normal refusal before
+  JSON decoding. This prevents a startup or Doctor check from aborting in
+  the Python 3.9.6 interpreter; valid configurations are unchanged.
+
+- Find HTTP assertion nodes with missing endpoints in the editor. Navigation
+  focuses the read-only endpoint and points back to the source for repair;
+  visual-only changes no longer misrepresent what the exported DSL will run.
+
+- Execution notes distinguish invalid HTTP targets from missing URLs for HTTP
+  calls and assertions. The editor no longer flags spaces in a query the
+  runtime will encode via an input mapping. DSL export preserves the literal
+  URL; runtime behavior and preflight report formats are unchanged.
+
+- Clearing a node's retry count or delay in the editor now restores that
+  workflow default on save. Zero remains an explicit override. Sparse graph
+  imports show the retained source value instead of a misleading empty field.
+
+- Keep inherited retry settings distinct from zero in editor export and CLI
+  write-back. Workflow explanations now report each node's effective retry
+  count and delay independently, matching the executor for partial overrides.
+  Invalid graph retry or node-timeout edits no longer silently become integers.
+
+- Preserve the type and value of an unchanged HTTP request timeout in editor
+  DSL export and CLI LiteGraph write-back. Moving a node no longer rounds
+  `0.5` to zero or converts a legacy numeric string to milliseconds.
+  New boolean or fractional timeout edits are rejected rather than coerced.
+
+- Detect changes such as JSON `true` to `1` inside HTTP bodies, input schemas
+  and other reviewed fields. Bundle and published-version diffs report the
+  affected sections and IDs without exposing values. Each Bundle is read
+  once so its reported workflow digest and compared content agree.
+
+- Resume a run already at its second approval when the old writer recorded
+  a different UTC timestamp on the wait audit row. Preserve the original
+  records; a genuinely interrupted batch still needs repair, and conflicting
+  evidence returns a conflict without deciding the gate.
+
+- Compare trigger input integers and schema bounds exactly, including values
+  larger than floating-point range. Local and remote preflight and trigger
+  admission use the same checks; nonfinite floats remain invalid.
+
+- Refuse duplicate fields and observed in-place changes in service configuration
+  reads. Startup, Doctor, configured startup waiting, and systemd generation
+  share the same 64 KiB reader; existing configuration versions and mode
+  requirements stay unchanged.
+
+- Make `service-wait` share its positive timeout across both probe endpoints
+  and poll delays. Do not start an extra request or accept late readiness
+  after expiry. Keep the zero-timeout single probe, output and exit codes.
+  Treat ambiguous or unreadable probe replies as unavailable.
 
 - Recognize indented and simple list/blockquote fenced examples during Skill
   compilation. Conservative container and indentation matching keeps an

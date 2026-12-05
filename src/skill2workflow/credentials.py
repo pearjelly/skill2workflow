@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import stat
 from pathlib import Path
 from typing import Dict
 import urllib.request
 
+from ._secret_file import read_secret_file
 
 MAX_DIRECTORY_CREDENTIAL_BYTES = 64 * 1024
 MAX_CREDENTIAL_FILE_BYTES = 2 * 1024 * 1024
@@ -25,10 +25,9 @@ class CredentialResolutionError(Exception):
 
 
 def _require_credential_handle(value: object, label: str) -> str:
-    handle = str(value or "")
-    if not _CREDENTIAL_HANDLE.fullmatch(handle):
+    if not isinstance(value, str) or not _CREDENTIAL_HANDLE.fullmatch(value):
         raise ValueError(f"{label} is invalid")
-    return handle
+    return value
 
 
 class StaticCredentialProvider:
@@ -215,57 +214,13 @@ def _issue_lark_tenant_access_token(
 
 
 def _read_directory_credential(directory: Path, handle: str) -> str:
-    root_before = directory.lstat()
-    if (
-        not stat.S_ISDIR(root_before.st_mode)
-        or stat.S_ISLNK(root_before.st_mode)
-        or stat.S_IMODE(root_before.st_mode) & 0o077
-    ):
-        raise OSError("unsafe credential directory")
-    target = directory / handle
-    target_before = target.lstat()
-    if (
-        not stat.S_ISREG(target_before.st_mode)
-        or stat.S_ISLNK(target_before.st_mode)
-        or stat.S_IMODE(target_before.st_mode) & 0o077
-    ):
-        raise OSError("unsafe credential file")
-
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(target, flags)
-    try:
-        opened = os.fstat(descriptor)
-        root_after = directory.lstat()
-        if (
-            not stat.S_ISREG(opened.st_mode)
-            or opened.st_dev != target_before.st_dev
-            or opened.st_ino != target_before.st_ino
-            or root_after.st_dev != root_before.st_dev
-            or root_after.st_ino != root_before.st_ino
-            or not stat.S_ISDIR(root_after.st_mode)
-            or stat.S_ISLNK(root_after.st_mode)
-            or stat.S_IMODE(root_after.st_mode) & 0o077
-            or stat.S_IMODE(opened.st_mode) & 0o077
-        ):
-            raise OSError("credential file changed while being read")
-        if opened.st_size > MAX_DIRECTORY_CREDENTIAL_BYTES:
-            raise OSError("credential file exceeds size limit")
-        chunks = []
-        remaining = MAX_DIRECTORY_CREDENTIAL_BYTES + 1
-        while remaining:
-            chunk = os.read(descriptor, min(4096, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        payload = b"".join(chunks)
-        if len(payload) > MAX_DIRECTORY_CREDENTIAL_BYTES:
-            raise OSError("credential file exceeds size limit")
-    finally:
-        os.close(descriptor)
-    return payload.decode("utf-8")
+    return read_secret_file(
+        directory / handle,
+        label="credential file",
+        max_bytes=MAX_DIRECTORY_CREDENTIAL_BYTES,
+        oversized_message="credential file exceeds size limit",
+        private_parent=True,
+    ).decode("utf-8")
 
 
 def load_credential_file(path: Path) -> StaticCredentialProvider:
@@ -287,63 +242,13 @@ def load_credential_file(path: Path) -> StaticCredentialProvider:
 def _read_credential_file_payload(path: Path) -> bytes:
     """Read one bounded local credential map without following path races."""
 
-    credential_path = Path(path)
-    try:
-        before = credential_path.lstat()
-    except OSError as error:
-        raise ValueError("credential file is unavailable") from error
-    if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
-        raise ValueError("credential file must be a regular non-symlink file")
-    if before.st_size > MAX_CREDENTIAL_FILE_BYTES:
-        raise ValueError(
-            f"credential file exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes"
-        )
-
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        descriptor = os.open(credential_path, flags)
-    except OSError as error:
-        raise ValueError("credential file is unavailable") from error
-    try:
-        try:
-            opened = os.fstat(descriptor)
-            if (
-                not stat.S_ISREG(opened.st_mode)
-                or opened.st_dev != before.st_dev
-                or opened.st_ino != before.st_ino
-            ):
-                raise ValueError("credential file changed while being read")
-            if opened.st_size > MAX_CREDENTIAL_FILE_BYTES:
-                raise ValueError(
-                    f"credential file exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes"
-                )
-            chunks = []
-            remaining = MAX_CREDENTIAL_FILE_BYTES + 1
-            while remaining:
-                chunk = os.read(descriptor, min(64 * 1024, remaining))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                remaining -= len(chunk)
-            raw = b"".join(chunks)
-            if len(raw) > MAX_CREDENTIAL_FILE_BYTES:
-                raise ValueError(
-                    f"credential file exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes"
-                )
-            after = credential_path.lstat()
-            if after.st_dev != before.st_dev or after.st_ino != before.st_ino:
-                raise ValueError("credential file changed while being read")
-            if after.st_size > MAX_CREDENTIAL_FILE_BYTES:
-                raise ValueError(
-                    f"credential file exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes"
-                )
-        except OSError as error:
-            raise ValueError("credential file is unavailable") from error
-    finally:
-        os.close(descriptor)
-    return raw
+    return read_secret_file(
+        path,
+        label="credential file",
+        max_bytes=MAX_CREDENTIAL_FILE_BYTES,
+        oversized_message=f"credential file exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes",
+        owner_only=False,
+    )
 
 
 def _validate_credentials(credentials: Dict[str, str]) -> Dict[str, str]:

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
+import sys
 import tempfile
 from pathlib import Path
 from typing import Dict, Optional, Sequence
 
+from scripts.skill2workflow_testing._smoke_workspace import prepare_smoke_workspace, smoke_workspace_session
 from skill2workflow.authoring_artifacts import (
     create_authoring_artifacts,
     load_verified_authoring_workflow,
@@ -24,12 +25,14 @@ AUTHORING_DELIVERY_EVIDENCE_SCHEMA_VERSION = (
     "skill2workflow-authoring-delivery-evidence-0.1.0"
 )
 DEFAULT_WORK_DIR = Path(tempfile.gettempdir()) / "skill2workflow-authoring-delivery"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def run_authoring_delivery_smoke(
     work_dir: Path = DEFAULT_WORK_DIR,
     *,
     reset: bool = True,
+    repo_root: Optional[Path] = None,
 ) -> Dict[str, object]:
     """Run a private authoring set through Bundle publication and gate decisions.
 
@@ -38,12 +41,12 @@ def run_authoring_delivery_smoke(
     documented authoring handoff reaches the existing durable runtime boundary.
     """
 
-    root = Path(work_dir).resolve()
-    if reset:
-        _reset_work_dir(root)
-    root.mkdir(parents=True, exist_ok=True)
-    root.chmod(0o700)
+    with smoke_workspace_session(repo_root or _REPO_ROOT, work_dir,
+                                 kind='authoring-delivery', reset=reset) as root:
+        return _run_authoring_in_workspace(root)
 
+
+def _run_authoring_in_workspace(root: Path) -> Dict[str, object]:
     source = root / "SKILL.md"
     authoring_dir = root / "authoring"
     authoring_backup_dir = root / "authoring-before-repair"
@@ -162,22 +165,20 @@ def run_authoring_delivery_smoke(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, default=DEFAULT_WORK_DIR)
+    parser.add_argument("--repo-root", type=Path, default=_REPO_ROOT)
     parser.add_argument("--no-reset", action="store_true")
     args = parser.parse_args(argv)
     try:
-        result = run_authoring_delivery_smoke(args.work_dir, reset=not args.no_reset)
+        result = run_authoring_delivery_smoke(args.work_dir, reset=not args.no_reset, repo_root=args.repo_root)
     except (OSError, RuntimeError, ValueError) as error:
-        print(str(error))
+        print(str(error), file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
     return 0 if result["status"] == "passed" else 1
 
 
-def _reset_work_dir(work_dir: Path) -> None:
-    if work_dir == Path(work_dir.anchor):
-        raise ValueError("authoring delivery work_dir cannot be a filesystem root")
-    if work_dir.exists():
-        shutil.rmtree(work_dir)
+def _reset_work_dir(work_dir: Path, *, repo_root: Optional[Path] = None) -> Path:
+    return prepare_smoke_workspace(repo_root or _REPO_ROOT, work_dir, kind='authoring-delivery', reset=True)
 
 
 def _write_private_json(path: Path, value: object) -> None:

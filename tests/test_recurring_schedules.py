@@ -3,11 +3,13 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.schedules import (
     RECURRING_SCHEDULE_SCHEMA_VERSION,
     LocalScheduleRunner,
+    LocalScheduleStore,
     RecurringScheduleDispatcher,
     RecurringScheduleStore,
     _iter_stale_claim_rows,
@@ -67,6 +69,125 @@ class RecurringScheduleContractTests(TestCase):
 
 
 class RecurringSchedulePersistenceTests(TestCase):
+    def test_existing_recurring_retry_survives_historical_one_shot_collision(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = RecurringScheduleStore(root)
+            definition = _recurring_definition()
+            original, created = store.add_with_result(definition)
+            self.assertTrue(created)
+            LocalScheduleStore(root).save({
+                'schedule': {'id': 'schedule_hourly_report', 'workflow_id': 'workflow_recurring',
+                             'version': '1.0.0', 'run_at': '2026-08-11T00:00:00Z'},
+                'trigger': {'input': {}},
+            })
+            replay, created = store.add_with_result(definition)
+            self.assertFalse(created)
+            self.assertEqual(replay, original)
+
+    def test_unadmitted_claim_preserves_previous_run_and_is_not_replayed(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            control = LocalControlPlane(root, storage='sqlite')
+            control.publish_workflow(_workflow())
+            store = RecurringScheduleStore(root)
+            store.add(_recurring_definition())
+            dispatcher = RecurringScheduleDispatcher(root, owner_id='owner', lease_seconds=30)
+            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+            first = dispatcher.dispatch_due('2026-08-11T00:00:00Z', now_epoch=1001)
+            self.assertEqual(first['count'], 1)
+            run_id = first['runs'][0]['run_id']
+            second = dispatcher.dispatch_due('2026-08-11T00:01:00Z', now_epoch=1002,
+                                             admit_trigger=lambda: False)
+            self.assertEqual(second['count'], 0)
+            records = {row['scheduled_for']: row for row in store.list_dispatches()}
+            withheld = records['2026-08-11T00:01:00+00:00']
+            self.assertEqual((withheld['status'], withheld['error_type']), ('uncertain', 'DispatchNotAdmitted'))
+            self.assertEqual(store.get('schedule_hourly_report')['schedule']['last_run_id'], run_id)
+            self.assertEqual(len(control.list_runs()), 1)
+            repeated = dispatcher.dispatch_due('2026-08-11T00:01:00Z', now_epoch=1003)
+            self.assertEqual(repeated['count'], 0)
+            self.assertEqual(len(control.list_runs()), 1)
+
+    def test_due_runner_releases_lease_after_real_corrupt_stale_claim_then_recovers(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            control = LocalControlPlane(root, storage='sqlite')
+            control.publish_workflow(_workflow())
+            runner = LocalScheduleRunner(root, storage='sqlite')
+            runner.add_schedule(_recurring_definition())
+            old = RecurringScheduleDispatcher(root, owner_id='old-owner', lease_seconds=10)
+            self.assertTrue(old.try_acquire(now_epoch=900))
+            claims = old.claim_due('2026-08-11T00:00:00Z', now_epoch=900)
+            self.assertEqual(len(claims), 1)
+            with old.store._connection() as connection:
+                original = connection.execute('select record_json from schedule_dispatches').fetchone()[0]
+                connection.execute("update schedule_dispatches set record_json = '{'")
+            with self.assertRaises(ValueError):
+                runner.run_due('2026-08-11T00:00:00Z', lease_now_epoch=1000)
+            self.assertEqual(control.list_runs(), [])
+            with old.store._connection() as connection:
+                status, contents = connection.execute('select status, record_json from schedule_dispatches').fetchone()
+                self.assertEqual((status, contents), ('claimed', '{'))
+                connection.execute('update schedule_dispatches set record_json = ?', (original,))
+            result = runner.run_due('2026-08-11T00:00:00Z', lease_now_epoch=1001)
+            self.assertEqual(result['count'], 0)
+            self.assertEqual(runner.list_dispatches()[0]['status'], 'uncertain')
+            self.assertEqual(control.list_runs(), [])
+
+    def test_due_runner_releases_owned_lease_after_stale_recovery_failure(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            control = LocalControlPlane(root, storage='sqlite')
+            control.publish_workflow(_workflow())
+            runner = LocalScheduleRunner(root, storage='sqlite')
+            runner.add_schedule(_recurring_definition())
+            with patch.object(RecurringScheduleDispatcher, 'recover_stale_claims',
+                              side_effect=OSError('synthetic recovery failure')):
+                with self.assertRaisesRegex(OSError, 'synthetic recovery failure'):
+                    runner.run_due('2026-08-11T00:00:00Z', lease_now_epoch=1000)
+            self.assertEqual(control.list_runs(), [])
+            self.assertEqual(runner.list_dispatches(), [])
+            result = runner.run_due('2026-08-11T00:00:00Z', lease_now_epoch=1001)
+            self.assertEqual(result['count'], 1)
+            self.assertEqual(len(control.list_runs()), 1)
+            self.assertEqual(runner.list_dispatches()[0]['status'], 'completed')
+
+    def test_due_runner_recovery_failure_never_releases_new_owner_lease(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = LocalScheduleRunner(root, storage='sqlite')
+            successor = RecurringScheduleDispatcher(root, owner_id='successor', lease_seconds=30)
+            def takeover_then_fail(_dispatcher, now_epoch, *, after_acquire):
+                self.assertTrue(after_acquire)
+                self.assertTrue(successor.try_acquire(now_epoch=now_epoch + 61))
+                raise OSError('synthetic recovery failure after takeover')
+            with patch.object(RecurringScheduleDispatcher, 'recover_stale_claims',
+                              autospec=True, side_effect=takeover_then_fail):
+                with self.assertRaisesRegex(OSError, 'synthetic recovery failure after takeover'):
+                    runner.run_due('2026-08-11T00:00:00Z', lease_now_epoch=1000)
+            self.assertTrue(successor.has_lease(now_epoch=1062))
+            competitor = RecurringScheduleDispatcher(root, owner_id='competitor')
+            self.assertFalse(competitor.try_acquire(now_epoch=1062))
+
+    def test_ascii_prefix_at_trigger_key_byte_limit_dispatches_successfully(self):
+        with TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            control = LocalControlPlane(state_dir, storage='sqlite')
+            control.publish_workflow(_workflow())
+            definition = _recurring_definition()
+            definition['trigger']['idempotency_key_prefix'] = 'a' * 102
+            store = RecurringScheduleStore(state_dir)
+            store.add(definition)
+            dispatcher = RecurringScheduleDispatcher(state_dir, owner_id='boundary-owner')
+            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+            result = dispatcher.dispatch_due('2026-08-11T00:00:00Z', now_epoch=1001)
+            records = store.list_dispatches()
+        self.assertEqual(result['count'], 1)
+        self.assertEqual(result['failures'], 0)
+        self.assertEqual(records[0]['status'], 'completed')
+        self.assertEqual(len(result['runs'][0]['idempotency_key'].encode('utf-8')), 128)
+
     def test_add_with_result_replays_identical_definition_without_resetting_state(self):
         with TemporaryDirectory() as tmp:
             store = RecurringScheduleStore(Path(tmp))

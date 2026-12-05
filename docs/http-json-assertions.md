@@ -2,6 +2,19 @@
 
 ## Declare A Check In SKILL.md
 
+The request URL must start with lowercase `http://` or `https://`, matching
+the existing HTTP runtime. Uppercase or mixed-case schemes are refused during
+Skill parsing; earlier versions could compile them but the runtime rejected
+them. Existing Workflow DSL validation and runtime behavior are unchanged.
+
+Percent-encode spaces, controls and non-ASCII characters in the request path
+and in a query without query mappings. Explicit declarations with an unescaped
+target are refused during Skill compilation. Query mappings encode the final
+query at execution. Existing Workflow DSL validation is unchanged; execution
+rejects an unescaped final target before resolving credentials.
+Raw tabs before a URL fragment are rejected even with query mappings; use
+`%09` when a tab is intentional.
+
 Append a single-line JSON declaration to the selected step. The compiler builds
 the connector and transitions for you:
 
@@ -15,7 +28,9 @@ the connector and transitions for you:
 
 Replace the example endpoint with your reviewed result endpoint. `request`
 and `assertions` are required; optional `credentials` contain header handle
-descriptors, never resolved values. Request options include GET, headers,
+descriptors, never resolved values. The step may declare a
+[retry policy](skill-http-actions.md#declare-a-retry) beside `request` to
+repeat a failed GET and its assertions. Request options include GET, headers,
 timeout, allowed origins, query input mapping, and full response mode. The
 declaration rejects unknown configuration/request fields, malformed or
 duplicate-key JSON, invalid scalar checks, and literal comment delimiters
@@ -50,7 +65,9 @@ skill2workflow validate ./workflow.json --format json
 
 Review and publish the resulting workflow through the existing handoff. During
 execution, the approval waits before the endpoint is called; rejection stops
-the run. An approved run delivers only if all response assertions match.
+the run. The delivery step is reached only if all response assertions match.
+To see an HTTP 200 response fail a business check without contacting a real
+API, [rehearse the result check locally](examples.md#rehearse-an-http-result-check).
 
 ## Review In The Editor
 
@@ -62,6 +79,23 @@ to inspect the complete stored binding, including request mappings and
 credential handle descriptors.
 
 The panel is read-only: selection makes no request and resolves no credentials.
+If the imported graph's criteria, endpoint or credential binding differs
+from the source, the inspector still shows the source that will execute.
+**Review connector difference** lets you reconcile the visual copy before
+sharing it; it does not edit the assertion in the DSL. See the
+[editor export-pair check](authoring.md#browser-graph-export).
+If the assertion lacks an HTTP(S) endpoint or its URL needs correction,
+**Inspect HTTP assertion** focuses the **Endpoint** field. Beside the field,
+the editor gives the reason and the source DSL pointer to correct. When a
+compiled Skill step has a recorded line number, the hint includes it. This
+text is also the field's accessible description. Previewing a different node
+in **Request to inspect** changes the draft-wide notice, not the open field.
+
+For a graph with embedded source DSL, the panel shows the source binding,
+even when the visual copy has a different URL. The editor does not attribute
+a correction to a source node it cannot uniquely match. Without embedded DSL,
+it labels an invalid displayed endpoint **Graph preview only** and gives no
+source pointer or Skill line.
 To change a check, update the Skill declaration or source DSL and reload it.
 Configured values remain visible; never embed secrets in expected values or
 literal headers. Existing allowlisted node edits and ordinary HTTP connector
@@ -123,11 +157,16 @@ Provide 1–16 checks. Each object has exactly `path` and `equals`:
 - `equals` is a JSON scalar: string, finite number, boolean, or null. Its
   UTF-8 JSON encoding is at most 4,096 bytes. Objects and arrays are excluded.
 - All checks must match. Missing values fail, including missing versus null.
-  Numeric checks compare the exact decimal value in the response with the
-  decimal representation of the expected number stored in the Workflow DSL.
-  For example, `1e0` matches `1`, and `-0.0` matches `0`. A response of
-  `0.10000000000000001` fails an expectation of `0.1`, and `1e-9999` fails
-  an expectation of zero. Booleans match only booleans.
+  JSON numbers compare numerically; booleans never match numeric zero or one.
+- Response numbers are compared as exact decimal values, without binary
+  floating-point rounding or underflow. `1`, `1.0` and `1e0` compare equally;
+  `9007199254740993.0` does not match `9007199254740992`, and nonzero `1e-9999`
+  does not match zero. A finite float expectation uses the decimal in its
+  canonical JSON representation (for example `0.1`), not its hidden binary
+  fraction. Skill declarations preserve an integer-valued decimal exactly as
+  an integer when ordinary float parsing would change it, and refuse other
+  non-round-trippable decimals instead of silently changing the expectation.
+  Existing loaded DSL cannot recover precision already lost upstream.
 - Invalid JSON, duplicate object keys, nonfinite numbers, and numeric literals
   longer than 128 characters fail. No code or expressions are evaluated.
 
@@ -148,6 +187,10 @@ the request as successful HTTP. The DSL remains `0.1.0`; deploy a runtime that
 lists `http_assert` before publishing this binding. Existing HTTP and inferred
 verification nodes keep their behavior.
 
+For a saved run, use [`show --http-results`](run-detail.md#diagnose-saved-http-results-locally)
+to distinguish an HTTP error, a JSON mismatch, and an unreadable assertion
+response without opening the payload or issuing another request.
+
 Run the real loopback CLI qualification:
 
 ```bash
@@ -155,7 +198,10 @@ python3 scripts/http_assertion_smoke.py
 python3 scripts/http_assertion_smoke.py --executable /path/to/installed/skill2workflow
 ```
 
-The installed mode runs ten execution cases and three compile refusals against the CLI, including
-equivalent exponential forms, rounding boundaries, and underflow. It checks
-SQLite results, successor suppression, and response-value discarding. CI runs
-it against the qualified wheel on Python 3.9 and 3.14.
+The installed mode clears source-import assistance and verifies matching and
+failing responses across ten cases, including decimal equality, precision
+loss, underflow and exact source-integer preservation, plus three compile-time
+precision refusals for assertion, HTTP body and input-schema declarations.
+It verifies identical persisted SQLite results, successor
+suppression, one GET per attempt, no compile/validate request, and response-value
+discarding. CI runs it against the qualified wheel on Python 3.9 and 3.14.

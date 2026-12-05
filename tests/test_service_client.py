@@ -1,5 +1,9 @@
+import copy
 import json
+import socket
 import threading
+import time
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler
 from tests.http_fixtures import HTTPServer
 from pathlib import Path
@@ -7,6 +11,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from skill2workflow.artifact_io import publication_candidate_checksum
 from skill2workflow.service_client import (
     MAX_SERVICE_ACTION_RESPONSE_BYTES,
     MAX_SUPPORT_BUNDLE_RESPONSE_BYTES,
@@ -30,6 +35,7 @@ from skill2workflow.service_client import (
     MAX_REMOTE_TRIGGER_REQUEST_BYTES,
     MAX_REMOTE_WORKFLOW_RELEASE_REQUEST_BYTES,
     ServiceActionError,
+    service_endpoint,
     post_recurring_schedule_state,
     post_recurring_schedule_create,
     put_recurring_schedule_update,
@@ -75,6 +81,121 @@ RUN_ID = "run_service_client_001"
 
 
 class ServiceClientTests(TestCase):
+    def test_preflight_rejects_malformed_status_and_nonboolean_safety(self):
+        from skill2workflow.preflight import build_workflow_preflight
+        from skill2workflow.service_client import fetch_workflow_preflight
+        fixture = Path(__file__).resolve().parents[1] / 'examples/workflows/http-connector.workflow.json'
+        workflow = json.loads(fixture.read_text(encoding='utf-8'))
+        workflow['workflow']['status'] = 'published'
+        for detailed in (False, True):
+            report = build_workflow_preflight(workflow, http_mapping_checks=detailed)
+            for location, value in ((('workflow', 'status'), ['private-canary']),
+                                    (('input', 'status'), {'private-canary': True}),
+                                    (('nodes', 0, 'input_mapping', 'status'), ['private-canary']),
+                                    (('safety', 'side_effect_free'), 1),
+                                    (('safety', 'connector_calls'), 0),
+                                    (('safety', 'credentials_resolved'), 0),
+                                    (('safety', 'raw_values_included'), 0)):
+                bad = json.loads(json.dumps(report)); target = bad
+                for key in location[:-1]: target = target[key]
+                target[location[-1]] = value
+                with self.subTest(detailed=detailed, location=location), patch('skill2workflow.service_client._post_json', return_value=bad):
+                    with self.assertRaises(ServiceActionError) as error:
+                        fetch_workflow_preflight('http://127.0.0.1:1', Path('/unused'),
+                                                 workflow['workflow']['id'], workflow['workflow']['version'],
+                                                 http_mapping_checks=detailed)
+                    self.assertEqual(str(error.exception), 'service action unavailable')
+
+    def test_http_preflight_version_and_value_free_response_are_strict(self):
+        from skill2workflow.preflight import build_workflow_preflight
+        from skill2workflow.service_client import fetch_workflow_preflight
+        fixture = Path(__file__).resolve().parents[1] / 'examples/workflows/http-connector.workflow.json'
+        workflow = json.loads(fixture.read_text(encoding='utf-8'))
+        workflow['workflow']['status'] = 'published'
+        node = next(item for item in workflow['nodes'] if item.get('connector', {}).get('id') == 'http')
+        node['connector']['request']['input_mapping'] = [{'from': '/input/v', 'to': '/query/v'}]
+        report = build_workflow_preflight(workflow, {'v': {}}, input_present=True, http_mapping_checks=True)
+        workflow_id, version = workflow['workflow']['id'], workflow['workflow']['version']
+        def fetch(**kwargs):
+            return fetch_workflow_preflight('http://127.0.0.1:1', Path('/unused'), workflow_id, version, **kwargs)
+        with patch('skill2workflow.service_client._post_json', return_value=report) as post:
+            self.assertEqual(fetch(input_value={'v': {}}, input_present=True, http_mapping_checks=True), report)
+            self.assertEqual(post.call_args.args[3], {'input': {'v': {}}, 'report_version': '0.2.0'})
+        legacy = build_workflow_preflight(workflow, {'v': {}}, input_present=True)
+        with patch('skill2workflow.service_client._post_json', return_value=legacy) as post:
+            self.assertEqual(fetch(input_value={'v': {}}, input_present=True), legacy)
+            self.assertEqual(post.call_args.args[3], {'input': {'v': {}}})
+        with patch('skill2workflow.service_client._post_json', return_value=report):
+            with self.assertRaises(ServiceActionError): fetch(input_value={'v': {}}, input_present=True)
+        bad_reports = []
+        for field, value in [('path', ['private-canary']), ('node_id', 'unknown'), ('code', 'private-canary'), ('code', ['private-canary'])]:
+            bad = json.loads(json.dumps(report)); bad['issues'][0][field] = value; bad_reports.append(bad)
+        bad = json.loads(json.dumps(report)); bad['schema_version'] = 'skill2workflow-workflow-preflight-0.1.0'; bad_reports.append(bad)
+        bad = json.loads(json.dumps(report)); bad['nodes'].append(dict(bad['nodes'][0])); bad['summary']['node_count'] += 1; bad_reports.append(bad)
+        bad = json.loads(json.dumps(report)); next(item for item in bad['nodes'] if item['id'] == node['id'])['type'] = 'step'; bad_reports.append(bad)
+        bad = json.loads(json.dumps(report)); next(item for item in bad['nodes'] if item['id'] == node['id'])['connector']['id'] = 'other'; bad_reports.append(bad)
+        for bad in bad_reports:
+            with self.subTest(bad=bad), patch('skill2workflow.service_client._post_json', return_value=bad):
+                with self.assertRaises(ServiceActionError): fetch(input_value={'v': {}}, input_present=True, http_mapping_checks=True)
+        with patch('skill2workflow.service_client._post_json') as post:
+            with self.assertRaises(ValueError): fetch(http_mapping_checks=1)
+            post.assert_not_called()
+
+    def test_plain_localhost_cannot_be_redirected_by_resolver(self):
+        if not socket.has_ipv6:
+            self.skipTest('IPv6 unavailable')
+
+        class IPv6Server(HTTPServer):
+            address_family = socket.AF_INET6
+
+        observed = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                observed.append((self.server.server_name, self.headers.get('Authorization')))
+                self.rfile.read(int(self.headers.get('Content-Length', '0')))
+                _send_json(self, 200, {'run_id': RUN_ID, 'status': 'cancelled'})
+
+            def log_message(self, *_args):
+                pass
+
+        try:
+            ipv4 = HTTPServer(('127.0.0.1', 0), Handler)
+            ipv6 = IPv6Server(('::1', ipv4.server_port), Handler)
+        except OSError:
+            if 'ipv4' in locals():
+                ipv4.server_close()
+            self.skipTest('IPv6 loopback unavailable')
+        threads = [threading.Thread(target=server.serve_forever, daemon=True) for server in (ipv4, ipv6)]
+        for thread in threads:
+            thread.start()
+        real_getaddrinfo = socket.getaddrinfo
+
+        def diverted(host, port, *args, **kwargs):
+            return real_getaddrinfo('::1' if host == 'localhost' else host, port, *args, **kwargs)
+
+        try:
+            with TemporaryDirectory() as temporary:
+                token = Path(temporary) / 'token'
+                token.write_text(AUTH_TOKEN, encoding='utf-8')
+                token.chmod(0o600)
+                with patch('socket.getaddrinfo', side_effect=diverted):
+                    result = post_run_cancel(f'http://localhost:{ipv4.server_port}', token, RUN_ID)
+            self.assertEqual(result['status'], 'cancelled')
+            self.assertEqual(observed, [('127.0.0.1', 'Bearer ' + AUTH_TOKEN)])
+        finally:
+            for server in (ipv4, ipv6):
+                server.shutdown()
+                server.server_close()
+            for thread in threads:
+                thread.join(3)
+
+    def test_localhost_normalization_does_not_change_https_or_ipv6(self):
+        self.assertEqual(service_endpoint('http://LOCALHOST:8080', '/runs?limit=1'), 'http://127.0.0.1:8080/runs?limit=1')
+        self.assertEqual(service_endpoint('https://localhost:8443', '/runs'), 'https://localhost:8443/runs')
+        self.assertEqual(service_endpoint('http://[::1]:8080', '/runs'), 'http://[::1]:8080/runs')
+        self.assertEqual(service_endpoint('https://example.invalid', '/runs'), 'https://example.invalid/runs')
+
     def test_recurring_schedule_delete_uses_authenticated_delete_and_validates_contract(self):
         observed = {}
 
@@ -656,7 +777,7 @@ class ServiceClientTests(TestCase):
             now[0] += seconds
 
         with patch(
-            "skill2workflow.service_client.fetch_service_probe",
+            "skill2workflow.service_client._fetch_service_probe",
             side_effect=[not_ready, ready],
         ) as probe:
             result = wait_for_service_ready(
@@ -682,8 +803,8 @@ class ServiceClientTests(TestCase):
         sleeps = []
 
         with patch(
-            "skill2workflow.service_client.fetch_service_probe",
-            side_effect=[not_ready, not_ready, not_ready],
+            "skill2workflow.service_client._fetch_service_probe",
+            side_effect=[not_ready, not_ready],
         ) as probe:
             result = wait_for_service_ready(
                 "http://127.0.0.1:8080",
@@ -694,8 +815,136 @@ class ServiceClientTests(TestCase):
             )
 
         self.assertEqual(result, not_ready)
-        self.assertEqual(probe.call_count, 3)
+        self.assertEqual(probe.call_count, 2)
         self.assertEqual(sleeps, [2.0, 1.0])
+
+    def test_service_wait_refuses_late_ready_and_retains_the_last_complete_probe(self):
+        for completed_at in (3.0, 3.5):
+            with self.subTest(completed_at=completed_at):
+                now, paths = [0.0], []
+
+                def endpoint(_origin, path, **_options):
+                    paths.append(path)
+                    if path == "/healthz":
+                        return {"status": "ok", "http_status": 200}
+                    if len(paths) == 2:
+                        return {"status": "not_ready", "http_status": 503}
+                    now[0] = completed_at
+                    return {"status": "ready", "http_status": 200}
+
+                with patch("skill2workflow.service_client._fetch_probe_endpoint", side_effect=endpoint):
+                    result = wait_for_service_ready(
+                        "http://127.0.0.1:8080",
+                        timeout_seconds=3,
+                        monotonic=lambda: now[0],
+                        sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+                    )
+
+                self.assertEqual(result, {
+                    "schema_version": SERVICE_PROBE_SCHEMA_VERSION,
+                    "status": "not_ready",
+                    "health": {"status": "ok", "http_status": 200},
+                    "readiness": {"status": "not_ready", "http_status": 503},
+                })
+                self.assertEqual(paths, ["/healthz", "/readyz"] * 2)
+
+    def test_service_wait_shares_real_transport_budget_and_does_not_contact_after_expiry(self):
+        replies = {
+            "/healthz": {"service": "skill2workflow", "status": "ok"},
+            "/readyz": {"service": "skill2workflow", "status": "ready", "storage": "sqlite"},
+        }
+        for blocked in ("/healthz", "/readyz"):
+            with self.subTest(blocked=blocked):
+                seen, release = [], threading.Event()
+
+                class Handler(BaseHTTPRequestHandler):
+                    def do_GET(self):
+                        seen.append(self.path)
+                        if self.path == blocked:
+                            release.wait(2.5)
+                        try:
+                            _send_json(self, 200, replies[self.path])
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+
+                    def log_message(self, *_args):
+                        pass
+
+                with HTTPServer(("127.0.0.1", 0), Handler) as server:
+                    thread = threading.Thread(target=server.serve_forever, daemon=True)
+                    thread.start()
+                    try:
+                        start = time.monotonic()
+                        report = wait_for_service_ready(f"http://127.0.0.1:{server.server_port}", timeout_seconds=0.3)
+                        elapsed = time.monotonic() - start
+                    finally:
+                        release.set()
+                        server.shutdown()
+                        thread.join(timeout=2)
+                self.assertLess(elapsed, 1.5)
+                self.assertEqual(report["status"], "unavailable")
+                self.assertEqual(seen, ["/healthz"] if blocked == "/healthz" else ["/healthz", "/readyz"])
+                self.assertFalse(thread.is_alive())
+
+    def test_service_wait_zero_budget_is_one_ordinary_probe(self):
+        ready = {"status": "ready"}
+        with patch("skill2workflow.service_client.fetch_service_probe", return_value=ready) as probe:
+            self.assertIs(wait_for_service_ready("http://127.0.0.1:8080", timeout_seconds=0), ready)
+            probe.assert_called_once_with("http://127.0.0.1:8080")
+
+    def test_service_probe_refuses_duplicate_fields_in_an_otherwise_ready_reply(self):
+        raw = b'{"service":"skill2workflow","status":"not_ready","status":"ready","storage":"sqlite"}'
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/healthz":
+                    return _send_json(self, 200, {"service": "skill2workflow", "status": "ok"})
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                report = fetch_service_probe(f"http://127.0.0.1:{server.server_port}")
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+        self.assertEqual(report["status"], "unavailable")
+        self.assertEqual(report["readiness"], {"status": "unavailable", "http_status": 200})
+
+    def test_service_probe_contains_unreadable_not_ready_body(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/healthz":
+                    return _send_json(self, 200, {"service": "skill2workflow", "status": "ok"})
+                _send_json(self, 503, {"service": "skill2workflow", "status": "not_ready"})
+
+            def log_message(self, *_args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with patch("skill2workflow.service_client._decode_response", side_effect=[
+                    {"service": "skill2workflow", "status": "ok"},
+                    IncompleteRead(b"partial", 1),
+                ]):
+                    report = fetch_service_probe(f"http://127.0.0.1:{server.server_port}")
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+
+        self.assertEqual(report["status"], "unavailable")
+        self.assertEqual(report["readiness"], {"status": "unavailable", "http_status": 503})
 
     def test_service_wait_rejects_unbounded_timing_options(self):
         with self.assertRaisesRegex(ValueError, "timeout_seconds"):
@@ -1036,13 +1285,14 @@ class ServiceClientTests(TestCase):
                 )
 
     def test_service_workflow_publish_uses_fixed_contract(self):
+        workflow = _workflow_document()
         observed = {}
         payload = {
             "schema_version": "skill2workflow-workflow-release-0.1.0",
             "workflow_id": "workflow_remote_release",
             "version": "1.2.3",
             "status": "published",
-            "checksum": "a" * 64,
+            "checksum": publication_candidate_checksum(workflow),
         }
 
         class Handler(BaseHTTPRequestHandler):
@@ -1057,7 +1307,6 @@ class ServiceClientTests(TestCase):
             def log_message(self, *_args):
                 return
 
-        workflow = _workflow_document()
         with TemporaryDirectory() as tmp:
             token_file = Path(tmp) / "token"
             token_file.write_text(AUTH_TOKEN, encoding="utf-8")
@@ -1138,11 +1387,12 @@ class ServiceClientTests(TestCase):
         self.assertFalse(thread.is_alive())
 
     def test_service_workflow_release_target_review_uses_fixed_value_free_contract(self):
+        workflow = _workflow_document()
         observed = {}
         payload = {
             "schema_version": "skill2workflow-workflow-release-target-review-0.1.0",
             "workflow": {"id": "workflow_remote_release", "version": "1.2.3"},
-            "candidate_checksum": "a" * 64,
+            "candidate_checksum": publication_candidate_checksum(workflow),
             "target": {"state": "new", "published_checksum": None},
             "publication_ready": True,
             "empty_trigger_ready": True,
@@ -1175,7 +1425,6 @@ class ServiceClientTests(TestCase):
             def log_message(self, *_args):
                 return
 
-        workflow = _workflow_document()
         with TemporaryDirectory() as tmp:
             token_file = Path(tmp) / "token"
             token_file.write_text(AUTH_TOKEN, encoding="utf-8")
@@ -2137,8 +2386,9 @@ class ServiceClientTests(TestCase):
 
         self.assertFalse(thread.is_alive())
 
-    def test_operational_readiness_uses_authenticated_get_and_validates_contract(self):
-        payload = {
+    @staticmethod
+    def _ready_operational_payload():
+        return {
             "schema_version": "skill2workflow-operational-readiness-0.1.0",
             "status": "ready",
             "service": {
@@ -2159,6 +2409,9 @@ class ServiceClientTests(TestCase):
             "blocking_reasons": [],
             "operator_notes": ["offline_backup_requires_stop"],
         }
+
+    def test_operational_readiness_uses_authenticated_get_and_validates_contract(self):
+        payload = self._ready_operational_payload()
         observed = {}
 
         class Handler(BaseHTTPRequestHandler):
@@ -2187,6 +2440,86 @@ class ServiceClientTests(TestCase):
         self.assertEqual(observed["path"], "/api/v1/operational-readiness")
         self.assertEqual(observed["authorization"], f"Bearer {AUTH_TOKEN}")
         self.assertFalse(thread.is_alive())
+
+    def test_operational_readiness_rejects_contradictions_without_changing_valid_report_order(self):
+        valid = self._ready_operational_payload()
+        changes = (
+            (("checks", "audit_integrity", "status"), "invalid"),
+            (("checks", "audit_integrity", "status"), "legacy_unsealed"),
+            (("checks", "audit_integrity", "status"), "unavailable"),
+            (("checks", "audit_integrity", "status"), []),
+            (("checks", "workflow_artifacts"), {"status": "attention", "issue_count": 1}),
+            (("checks", "workflow_artifacts"), {"status": "unavailable", "issue_count": None}),
+            (("checks", "workflow_artifacts", "issue_count"), 1),
+            (("checks", "offline_backup", "active_scheduler_lease"), False),
+            (("service", "ready"), False),
+            (("service", "status"), "draining"),
+            (("service", "scheduler_lease_owned"), False),
+            (("blocking_reasons",), [[]]),
+        )
+
+        def fetch(report):
+            with patch("skill2workflow.service_client._get_json", return_value=report):
+                return fetch_operational_readiness("https://service.example", Path("token"))
+
+        for path, value in changes:
+            with self.subTest(path=path, value=value):
+                report = copy.deepcopy(valid)
+                parent = report
+                for field in path[:-1]:
+                    parent = parent[field]
+                parent[path[-1]] = value
+                with self.assertRaisesRegex(ServiceActionError, "^service action unavailable$"):
+                    fetch(report)
+
+        report = copy.deepcopy(valid)
+        report["checks"]["offline_backup"] = {"status": "unavailable", "active_scheduler_lease": None}
+        report["operator_notes"] = []
+        with self.assertRaises(ServiceActionError):
+            fetch(report)
+        self.assertEqual(fetch({**report, "status": "attention", "blocking_reasons": ["offline_backup_unavailable"]}),
+                         {**report, "status": "attention", "blocking_reasons": ["offline_backup_unavailable"]})
+
+        report = copy.deepcopy(valid)
+        report["checks"]["audit_integrity"]["status"] = "invalid"
+        report["service"]["ready"] = False
+        report["status"] = "attention"
+        report["blocking_reasons"] = ["audit_integrity_not_valid", "service_not_ready"]
+        self.assertEqual(fetch(report), report)
+        for invalid_reasons in (["service_not_ready"], ["audit_integrity_not_valid", "service_not_ready", "service_not_ready"],
+                                ["audit_integrity_not_valid", "service_not_ready", "workflow_artifacts_attention"]):
+            with self.subTest(reasons=invalid_reasons), self.assertRaises(ServiceActionError):
+                fetch({**report, "blocking_reasons": invalid_reasons})
+
+    def test_operational_readiness_rejects_duplicate_raw_status(self):
+        valid = json.dumps(self._ready_operational_payload()).encode("utf-8")
+        raw = valid.replace(b'"status": "ready"', b'"status": "attention", "status": "ready"', 1)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_args):
+                return
+
+        with TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Handler) as server:
+            token = Path(tmp) / "token"
+            token.write_text(AUTH_TOKEN, encoding="utf-8")
+            token.chmod(0o600)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with self.assertRaisesRegex(ServiceActionError, "^service action unavailable$"):
+                    fetch_operational_readiness(f"http://127.0.0.1:{server.server_port}", token)
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
 
     def test_operational_readiness_rejects_oversized_response(self):
         body = b"x" * (MAX_OPERATIONAL_READINESS_RESPONSE_BYTES + 1)

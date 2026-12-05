@@ -4,14 +4,30 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
+import selectors
+import shlex
+import signal
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Callable, Iterable, List, Optional, Sequence
+
+MAX_GIT_OUTPUT_BYTES = 64 * 1024
+_GIT_READ_CHUNK_BYTES = 8 * 1024
+_GIT_OUTPUT_REJECTED = 125
+_GIT_TIMEOUT_SECONDS = 30
+_GIT_REAP_SECONDS = 5
+_BASELINE_VERIFICATION_CHECKS = frozenset({"unit_tests", "py_compile", "package_wheel", "reproducible_wheel"})
+
+
+class _GitCleanupError(RuntimeError):
+    """An owned Git process group could not be confirmed stopped."""
 
 
 @dataclass(frozen=True)
@@ -25,6 +41,7 @@ class CommandResult:
 class CommandSpec:
     name: str
     command: Sequence[str]
+    evidence_path: Optional[Path] = None
 
 
 @dataclass(frozen=True)
@@ -70,11 +87,13 @@ def run_release_preflight(
     skip_git: bool = False,
     skip_commands: bool = False,
     production_baseline: bool = False,
+    production_baseline_work_dir: Optional[Path] = None,
     command_runner: Optional[CommandRunner] = None,
     verification_commands: Optional[Sequence[CommandSpec]] = None,
 ) -> PreflightResult:
     """Run read-only checks before a release tag is created."""
 
+    _validate_baseline_workspace_option(production_baseline_work_dir, production_baseline, skip_commands)
     repo_root = Path(repo_root).resolve()
     version = version.strip()
     tag = f"v{version}"
@@ -98,8 +117,12 @@ def run_release_preflight(
     else:
         commands = list(verification_commands or default_verification_commands(repo_root))
         if production_baseline:
-            commands.append(production_baseline_command(repo_root))
-        checks.extend(_check_verification_commands(repo_root, commands, runner))
+            if not verification_commands:
+                commands = [spec for spec in commands if spec.name not in _BASELINE_VERIFICATION_CHECKS]
+            commands.append(production_baseline_command(repo_root, work_dir=production_baseline_work_dir))
+        checks.extend(_check_verification_commands(
+            repo_root, commands, command_runner or _run_verification_command
+        ))
 
     return PreflightResult(version=version, tag=tag, dry_run=dry_run, checks=checks)
 
@@ -132,18 +155,26 @@ def default_verification_commands(repo_root: Path) -> Sequence[CommandSpec]:
     ]
 
 
-def production_baseline_command(repo_root: Path) -> CommandSpec:
+def production_baseline_command(repo_root: Path, *, work_dir: Optional[Path] = None) -> CommandSpec:
     """Return the optional bounded production evidence command for a release."""
 
-    return CommandSpec(
-        "production_baseline",
-        [
-            sys.executable,
-            "scripts/production_baseline_smoke.py",
-            "--work-dir",
-            "/tmp/skill2workflow-production-baseline",
-        ],
-    )
+    _validate_baseline_workspace_option(work_dir, True, False)
+    destination = Path(work_dir) if work_dir is not None else Path("/tmp/skill2workflow-production-baseline")
+    command = [sys.executable, "scripts/production_baseline_smoke.py", "--work-dir", str(destination)]
+    evidence_path = None
+    if work_dir is not None:
+        command.append("--require-new-work-dir")
+        evidence_path = destination / "production-baseline-evidence.json"
+    return CommandSpec("production_baseline", command, evidence_path)
+
+
+def _validate_baseline_workspace_option(work_dir: Optional[Path], production_baseline: bool, skip_commands: bool) -> None:
+    if work_dir is None:
+        return
+    if not production_baseline or skip_commands:
+        raise ValueError("--production-baseline-work-dir requires --production-baseline without --skip-commands")
+    if not Path(work_dir).is_absolute():
+        raise ValueError("--production-baseline-work-dir must be an absolute path")
 
 
 def main(argv=None) -> int:
@@ -159,28 +190,43 @@ def main(argv=None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Label this run as a dry-run. The command is read-only.")
     parser.add_argument("--skip-git", action="store_true", help="Skip clean-tree and tag availability checks.")
     parser.add_argument("--skip-commands", action="store_true", help="Skip verification command execution.")
+    parser.add_argument("--fail-on-skipped", action="store_true",
+                        help="Return a nonzero exit code when any checks are skipped.")
     parser.add_argument(
         "--production-baseline",
         action="store_true",
         help="Run the bounded production-baseline evidence bundle.",
     )
+    parser.add_argument("--production-baseline-work-dir", type=Path,
+                        help="Retain baseline evidence at a new absolute directory outside the checkout.")
     parser.add_argument("--format", choices=["text", "json"], default="text")
     args = parser.parse_args(argv)
+    try:
+        _validate_baseline_workspace_option(args.production_baseline_work_dir, args.production_baseline, args.skip_commands)
+    except ValueError as error:
+        parser.error(str(error))
 
-    result = run_release_preflight(
-        args.repo_root,
-        version=args.version,
-        notes=args.notes,
-        dry_run=args.dry_run,
-        skip_git=args.skip_git,
-        skip_commands=args.skip_commands,
-        production_baseline=args.production_baseline,
-    )
+    try:
+        result = run_release_preflight(
+            args.repo_root,
+            version=args.version,
+            notes=args.notes,
+            dry_run=args.dry_run,
+            skip_git=args.skip_git,
+            skip_commands=args.skip_commands,
+            production_baseline=args.production_baseline,
+            production_baseline_work_dir=args.production_baseline_work_dir,
+        )
+    except _GitCleanupError:
+        print("release preflight Git process cleanup could not be confirmed", file=sys.stderr)
+        return 1
     if args.format == "json":
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     else:
         _print_text_result(result)
-    return 0 if result.ok else 1
+    return 0 if result.ok and not (args.fail_on_skipped and any(
+        check.status == "skipped" for check in result.checks
+    )) else 1
 
 
 def _check_version_format(version: str) -> PreflightCheck:
@@ -281,7 +327,7 @@ def _check_git_state(repo_root: Path, tag: str, runner: CommandRunner) -> Sequen
     checks: List[PreflightCheck] = []
     status = runner(["git", "status", "--porcelain"], repo_root)
     if status.returncode != 0:
-        checks.append(_failed("git_status", _command_error("git status --porcelain", status)))
+        checks.append(_failed("git_status", f"git status failed with exit {status.returncode}; run git status directly for details"))
     elif status.stdout.strip():
         checks.append(_failed("git_status", "working tree is not clean"))
     else:
@@ -291,6 +337,9 @@ def _check_git_state(repo_root: Path, tag: str, runner: CommandRunner) -> Sequen
     if local_tag.returncode == 0:
         checks.append(_failed("tag_available", f"local tag {tag} already exists"))
         return checks
+    if local_tag.returncode != 1:
+        checks.append(_failed("tag_available", "local tag availability could not be determined"))
+        return checks
 
     remote_tag = runner(["git", "ls-remote", "--exit-code", "--tags", "origin", f"refs/tags/{tag}"], repo_root)
     if remote_tag.returncode == 0:
@@ -298,7 +347,7 @@ def _check_git_state(repo_root: Path, tag: str, runner: CommandRunner) -> Sequen
     elif remote_tag.returncode == 2:
         checks.append(_passed("tag_available", f"tag {tag} is available"))
     else:
-        checks.append(_failed("tag_available", _command_error(f"git ls-remote origin refs/tags/{tag}", remote_tag)))
+        checks.append(_failed("tag_available", f"remote tag check failed with exit {remote_tag.returncode}; run git ls-remote directly for details"))
     return checks
 
 
@@ -310,36 +359,138 @@ def _check_verification_commands(
         result = runner(spec.command, repo_root)
         check_name = f"command:{spec.name}"
         command_text = " ".join(spec.command)
+        evidence_note = ""
+        if spec.evidence_path is not None:
+            command_text = shlex.join(spec.command)
+            evidence_note = f"; baseline report if produced by this attempt: {str(spec.evidence_path)!r}"
         if result.returncode == 0:
-            checks.append(_passed(check_name, f"{command_text} passed"))
+            checks.append(_passed(check_name, f"{command_text} passed{evidence_note}"))
+        elif evidence_note:
+            checks.append(_failed(check_name, f"{command_text} failed with exit {result.returncode}{evidence_note}"))
         else:
-            checks.append(_failed(check_name, _command_error(command_text, result)))
+            checks.append(_failed(
+                check_name,
+                f"{command_text} failed with exit {result.returncode}; run the check directly for details",
+            ))
     return checks
 
 
-def _run_command(command: Sequence[str], cwd: Path) -> CommandResult:
+def _run_command(command: Sequence[str], cwd: Path, *, timeout_seconds=_GIT_TIMEOUT_SECONDS) -> CommandResult:
+    """Drain Git stdout without retaining more than the fixed byte limit."""
+    if os.name != "posix" or not callable(getattr(os, "killpg", None)):
+        return _run_git_without_posix_deadline(command, cwd)
+    if not isinstance(timeout_seconds, (int, float)) or isinstance(timeout_seconds, bool) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        return CommandResult(124, "", "")
+    limit = min(_GIT_TIMEOUT_SECONDS, timeout_seconds)
+    deadline = time.monotonic() + limit
+    captured = bytearray()
+    overflow = False
+    environment = _command_environment(cwd)
+    environment["GIT_TERMINAL_PROMPT"] = "0"
+    process = subprocess.Popen(command, cwd=str(cwd), env=environment,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+    selector = None
+    try:
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ)
+        while True:
+            remaining_time = deadline - time.monotonic()
+            if remaining_time <= 0 or not selector.select(remaining_time):
+                raise subprocess.TimeoutExpired(command, limit)
+            chunk = os.read(process.stdout.fileno(), _GIT_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            if not overflow:
+                remaining = MAX_GIT_OUTPUT_BYTES - len(captured)
+                captured.extend(chunk[:remaining])
+                overflow = len(chunk) > remaining
+        remaining_time = deadline - time.monotonic()
+        if remaining_time <= 0:
+            raise subprocess.TimeoutExpired(command, limit)
+        returncode = process.wait(timeout=remaining_time)
+    except subprocess.TimeoutExpired:
+        _stop_git_process(process)
+        return CommandResult(124, "", "")
+    except BaseException:
+        if process.returncode is None:
+            _stop_git_process(process)
+        raise
+    finally:
+        if selector is not None:
+            selector.close()
+        process.stdout.close()
+    if time.monotonic() >= deadline:
+        return CommandResult(124, "", "")
+    if overflow:
+        return CommandResult(_GIT_OUTPUT_REJECTED, "", "")
+    try:
+        stdout = captured.decode("utf-8")
+    except UnicodeDecodeError:
+        return CommandResult(_GIT_OUTPUT_REJECTED, "", "")
+    return CommandResult(returncode, stdout, "")
+
+
+def _stop_git_process(process) -> None:
+    try:
+        if process.pid <= 1:
+            raise _GitCleanupError()
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait(timeout=_GIT_REAP_SECONDS)
+    except BaseException:
+        raise _GitCleanupError() from None
+
+
+def _run_git_without_posix_deadline(command: Sequence[str], cwd: Path) -> CommandResult:
+    """Preserve legacy behavior where safe POSIX process groups are unavailable."""
+    captured = bytearray()
+    overflow = False
+    with subprocess.Popen(command, cwd=str(cwd), env=_command_environment(cwd),
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        while True:
+            chunk = process.stdout.read(_GIT_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            if not overflow:
+                remaining = MAX_GIT_OUTPUT_BYTES - len(captured)
+                captured.extend(chunk[:remaining])
+                overflow = len(chunk) > remaining
+        returncode = process.wait()
+    if overflow:
+        return CommandResult(_GIT_OUTPUT_REJECTED, "", "")
+    try:
+        return CommandResult(returncode, captured.decode("utf-8"), "")
+    except UnicodeDecodeError:
+        return CommandResult(_GIT_OUTPUT_REJECTED, "", "")
+
+
+def _run_verification_command(command: Sequence[str], cwd: Path) -> CommandResult:
+    """Discard child output instead of retaining or publishing arbitrary logs."""
+    completed = subprocess.run(command, cwd=str(cwd), env=_command_environment(cwd),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return CommandResult(completed.returncode, "", "")
+
+
+def _command_environment(cwd: Path):
     env = os.environ.copy()
     src_path = str(cwd / "src")
     if (cwd / "src").exists():
         existing = env.get("PYTHONPATH")
         env["PYTHONPATH"] = src_path if not existing else f"{src_path}{os.pathsep}{existing}"
-    completed = subprocess.run(command, cwd=str(cwd), env=env, capture_output=True, text=True)
-    return CommandResult(completed.returncode, completed.stdout, completed.stderr)
-
-
-def _command_error(command: str, result: CommandResult) -> str:
-    output = (result.stderr or result.stdout).strip()
-    if output:
-        return f"{command} failed with exit {result.returncode}: {output}"
-    return f"{command} failed with exit {result.returncode}"
+    return env
 
 
 def _print_text_result(result: PreflightResult) -> None:
-    overall = "PASS" if result.ok else "FAIL"
+    skipped = any(check.status == "skipped" for check in result.checks)
+    overall = "FAIL" if not result.ok else ("PARTIAL" if skipped else "PASS")
     mode = "dry-run" if result.dry_run else "read-only"
     print(f"{overall} release preflight for {result.tag} ({mode})")
     for check in result.checks:
         print(f"{check.status.upper()} {check.name}: {check.message}")
+    if skipped:
+        print("NOTE: skipped checks are not release evidence.")
 
 
 def _passed(name: str, message: str) -> PreflightCheck:

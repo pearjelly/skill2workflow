@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -23,6 +22,9 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from skill2workflow.control_plane import LocalControlPlane
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
 from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringScheduleStore
 from skill2workflow.service import SERVICE_SCHEMA_VERSION
 
@@ -37,8 +39,10 @@ def main(argv=None) -> int:
     parser.add_argument("--work-dir", type=Path, required=True)
     args = parser.parse_args(argv)
 
-    work_dir = args.work_dir.resolve()
-    _reset_work_dir(work_dir)
+    return run_smoke_workspace_cli(ROOT, args.work_dir, kind='recurring-scheduler', exercise=_run_in_workspace)
+
+
+def _run_in_workspace(work_dir: Path) -> dict:
     state_dir = work_dir / "state"
     credential_dir = work_dir / "credentials"
     credential_dir.mkdir(parents=True)
@@ -130,8 +134,7 @@ def main(argv=None) -> int:
     evidence_path.write_text(
         json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    print(json.dumps(evidence, ensure_ascii=False, indent=2))
-    return 0 if evidence["status"] == "passed" else 1
+    return evidence
 
 
 def _stale_claim_evidence(state_dir: Path) -> bool:
@@ -172,14 +175,6 @@ def _stale_claim_evidence(state_dir: Path) -> bool:
         and len(records) == 1
         and records[0]["status"] == "uncertain"
     )
-
-
-def _reset_work_dir(path: Path) -> None:
-    if path in {Path("/"), Path.home()}:
-        raise ValueError("work directory must not be the filesystem root or home directory")
-    if path.exists():
-        shutil.rmtree(path)
-    path.mkdir(parents=True)
 
 
 def _write_config(

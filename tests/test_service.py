@@ -2,12 +2,15 @@ import copy
 import io
 import json
 import http.client
+import selectors
 import socket
+import socketserver
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 from contextlib import closing
@@ -16,7 +19,7 @@ from http.server import BaseHTTPRequestHandler
 from tests.http_fixtures import HTTPServer
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 from datetime import datetime, timedelta, timezone
 
 from skill2workflow.control_plane import LocalControlPlane
@@ -34,10 +37,13 @@ from skill2workflow.service import (
     RuntimeService,
     ServiceScheduleLoop,
     ServiceConfig,
+    _http_server,
     load_service_config,
     serve_runtime_service,
 )
-from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringScheduleStore
+from skill2workflow.schedules import (
+    LocalScheduleRunner, RecurringScheduleDispatcher, RecurringScheduleStore, SchedulerLeaseError,
+)
 from skill2workflow.service_client import (
     ServiceActionError,
     post_workflow_release_preflight,
@@ -60,6 +66,55 @@ AUTH_TOKEN = "loop42-test-bearer-token-0123456789abcdef"
 
 
 class ServiceConfigTests(TestCase):
+    def test_runtime_localhost_binds_numeric_loopback_without_name_resolution(self):
+        real_bind, observed = socket.socket.bind, []
+
+        def bind(sock, address):
+            observed.append(address)
+            return real_bind(sock, address)
+
+        with patch.object(socket.socket, 'bind', new=bind):
+            with _http_server('localhost', 0, BaseHTTPRequestHandler):
+                pass
+        self.assertEqual(observed[0][0], '127.0.0.1')
+
+    def test_runtime_http_server_serves_loopback_without_reverse_dns(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'ok')
+
+            def log_message(self, *_args):
+                pass
+
+        hosts = ['127.0.0.1']
+        if socket.has_ipv6:
+            try:
+                with closing(socket.socket(socket.AF_INET6, socket.SOCK_STREAM)) as probe:
+                    probe.bind(('::1', 0))
+            except OSError:
+                pass
+            else:
+                hosts.append('::1')
+        for host in hosts:
+            with self.subTest(host=host), patch('socket.getfqdn', side_effect=AssertionError('unexpected reverse DNS')):
+                with _http_server(host, 0, Handler) as server:
+                    self.assertEqual(server.server_name, host)
+                    self.assertFalse(server.daemon_threads)
+                    self.assertTrue(server.block_on_close)
+                    thread = threading.Thread(target=server.handle_request)
+                    thread.start()
+                    try:
+                        with closing(http.client.HTTPConnection(host, server.server_port, timeout=3)) as connection:
+                            connection.request('GET', '/')
+                            response = connection.getresponse()
+                            self.assertEqual((response.status, response.read()), (200, b'ok'))
+                    finally:
+                        thread.join(timeout=3)
+                    self.assertFalse(thread.is_alive())
+
     def test_runtime_service_derives_lark_token_and_observes_secret_rotation(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -314,6 +369,656 @@ class ServiceConfigTests(TestCase):
 
 
 class RuntimeServiceTests(TestCase):
+    def test_remote_detailed_preflight_explains_non_object_root_body(self):
+        from contextlib import redirect_stdout
+        from skill2workflow.cli import main
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp); config = _service_config(root)
+            control = LocalControlPlane(config.state_dir, storage='sqlite')
+            workflow = _workflow(); workflow['nodes'][0]['on_success'] = 'call_api'
+            workflow['nodes'][1] = {'id': 'call_api', 'type': 'tool_call', 'title': 'Call', 'on_success': 'end',
+                'connector': {'id': 'http', 'kind': 'http', 'request': {'url': 'https://example.invalid',
+                    'body': 'private-body-canary', 'input_mapping': [{'from': '/input/v', 'to': '/body/v', 'required': False}]}}}
+            workflow['nodes'].append({'id': 'end', 'type': 'end', 'title': 'End'})
+            workflow['edges'] = [{'id': 'start_call', 'from': 'start', 'to': 'call_api'},
+                                 {'id': 'call_end', 'from': 'call_api', 'to': 'end'}]
+            control.publish_workflow(workflow)
+            ready, holder = threading.Event(), {}
+            thread = threading.Thread(target=serve_runtime_service, kwargs={
+                'config': config, 'ready_callback': lambda service: (holder.update({'service': service}), ready.set())}, daemon=True)
+            thread.start(); self.assertTrue(ready.wait(timeout=2))
+            host, port = holder['service'].server_address
+            try:
+                report = fetch_workflow_preflight(f'http://{host}:{port}', config.auth_token_file,
+                    'workflow_service', '0.1.0', http_mapping_checks=True)
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    status = main(['service-workflow-preflight', 'workflow_service', '--version', '0.1.0',
+                        '--service-url', f'http://{host}:{port}', '--auth-token-file', str(config.auth_token_file),
+                        '--http-mapping-checks', '--format', 'text'])
+            finally:
+                holder['service'].begin_shutdown(); thread.join(timeout=3)
+            self.assertEqual(report['issues'][0]['code'], 'http_body_parent_invalid')
+            self.assertFalse(report['ready'])
+            self.assertNotIn('private-body-canary', json.dumps(report))
+            self.assertEqual(status, 1)
+            self.assertIn('Make each HTTP body mapping parent an object', output.getvalue())
+            self.assertNotIn('private-body-canary', output.getvalue())
+            self.assertFalse(thread.is_alive())
+
+    def test_detailed_remote_preflight_omits_undeclared_input_names(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = _service_config(root)
+            control = LocalControlPlane(config.state_dir, storage='sqlite')
+            workflow = _workflow()
+            workflow['input_schema'] = {'type': 'object', 'properties': {}, 'additionalProperties': False}
+            control.publish_workflow(workflow)
+            ready, holder = threading.Event(), {}
+            thread = threading.Thread(target=serve_runtime_service, kwargs={
+                'config': config, 'ready_callback': lambda service: (holder.update({'service': service}), ready.set())}, daemon=True)
+            thread.start()
+            self.assertTrue(ready.wait(timeout=2))
+            host, port = holder['service'].server_address
+            base = f'http://{host}:{port}'
+            try:
+                report = fetch_workflow_preflight(base, config.auth_token_file, 'workflow_service', '0.1.0',
+                    input_value={'private-key-canary': 'private-value-canary'}, input_present=True, http_mapping_checks=True)
+            finally:
+                holder['service'].begin_shutdown()
+                thread.join(timeout=3)
+            self.assertEqual(report['input']['error_code'], 'input_unknown_property')
+            self.assertEqual(report['input']['error_path'], ['input'])
+            self.assertEqual(report['issues'][0]['path'], ['input'])
+            self.assertNotIn('private-key-canary', json.dumps(report))
+            self.assertNotIn('private-value-canary', json.dumps(report))
+            self.assertFalse(thread.is_alive())
+
+    def test_opt_in_remote_http_preflight_is_bounded_read_only_and_versioned(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / 'state'
+            config = _service_config(root, state_dir=state_dir)
+            control = LocalControlPlane(state_dir, storage='sqlite')
+            workflow = _workflow()
+            workflow['nodes'][0]['on_success'] = 'call_api'
+            workflow['nodes'][1] = {'id': 'call_api', 'type': 'tool_call', 'title': 'Call',
+                                    'on_success': 'end', 'connector': {'id': 'http', 'kind': 'http',
+                                    'request': {'url': 'https://example.invalid/private',
+                                                'input_mapping': [{'from': '/input/v', 'to': '/query/k' + str(i)}
+                                                                  for i in range(20)]}}}
+            workflow['nodes'].append({'id': 'end', 'type': 'end', 'title': 'End'})
+            workflow['edges'] = [{'id': 'start_call', 'from': 'start', 'to': 'call_api'},
+                                 {'id': 'call_end', 'from': 'call_api', 'to': 'end'}]
+            control.publish_workflow(workflow)
+            audit_before = control.list_audit_events()
+            ready, holder = threading.Event(), {}
+            thread = threading.Thread(target=serve_runtime_service, kwargs={
+                'config': config, 'ready_callback': lambda service: (holder.update({'service': service}), ready.set())}, daemon=True)
+            thread.start()
+            self.assertTrue(ready.wait(timeout=2))
+            host, port = holder['service'].server_address
+            base = f'http://{host}:{port}'
+            url = base + '/api/v1/workflow-preflights/workflow_service/0.1.0'
+            try:
+                with patch('skill2workflow.connectors._open_http_request') as transport, \
+                        patch('skill2workflow.connectors._apply_http_credentials') as credentials:
+                    denied_status, _ = _post_json(url, {'input': {'v': {}}, 'report_version': '0.2.0'})
+                    default_status, default = _post_json(url, {'input': {'v': {}}}, token=AUTH_TOKEN)
+                    empty_status, empty = _post_json(url, {'report_version': '0.2.0'}, token=AUTH_TOKEN)
+                    detail_status, detail = _post_json(url, {'input': {'v': {'private-canary': 1}},
+                                                           'report_version': '0.2.0'}, token=AUTH_TOKEN)
+                    bad_status, bad = _post_json(url, {'report_version': '0.4.0'}, token=AUTH_TOKEN)
+                    invalid_envelopes = [_post_json(url, envelope, token=AUTH_TOKEN) for envelope in (
+                        {'report_version': None}, {'report_version': True}, {'report_version': '0.1.0'},
+                        {'report_version': ['0.3.0']}, {'report_version': {'version': '0.3.0'}},
+                        {'report_version': '0.2.0', 'extra': 'private-canary'})]
+                    budget_status, budget = _post_json(url, {'input': {'v': 'x' * 850000},
+                                                           'report_version': '0.2.0'}, token=AUTH_TOKEN)
+                    client = fetch_workflow_preflight(base, config.auth_token_file, 'workflow_service', '0.1.0',
+                                                      input_value={'v': {}}, input_present=True,
+                                                      http_mapping_checks=True)
+                    transport.assert_not_called()
+                    credentials.assert_not_called()
+            finally:
+                holder['service'].begin_shutdown()
+                thread.join(timeout=3)
+            self.assertEqual(denied_status, 401)
+            self.assertEqual(default_status, 200)
+            self.assertEqual(default['schema_version'], 'skill2workflow-workflow-preflight-0.1.0')
+            self.assertTrue(default['ready'])
+            self.assertEqual(empty_status, 200)
+            self.assertEqual(empty['schema_version'], 'skill2workflow-workflow-preflight-0.2.0')
+            self.assertFalse(empty['input']['provided'])
+            self.assertEqual(detail_status, 200)
+            self.assertEqual(detail['schema_version'], 'skill2workflow-workflow-preflight-0.2.0')
+            self.assertFalse(detail['ready'])
+            self.assertEqual(detail['issues'][0]['code'], 'http_query_value_invalid')
+            self.assertNotIn('private-canary', json.dumps(detail))
+            self.assertEqual(client['issues'][0]['code'], 'http_query_value_invalid')
+            self.assertEqual((bad_status, bad), (400, {'error': 'workflow preflight request rejected'}))
+            self.assertTrue(all(result == (400, {'error': 'workflow preflight request rejected'})
+                                for result in invalid_envelopes))
+            self.assertEqual((budget_status, budget), (400, {'error': 'workflow preflight request rejected'}))
+            self.assertEqual(LocalControlPlane(state_dir, storage='sqlite').list_audit_events(), audit_before)
+            self.assertEqual(LocalControlPlane(state_dir, storage='sqlite').list_runs(), [])
+            self.assertFalse(thread.is_alive())
+
+    def test_webhook_alias_replays_after_incompatible_input_contract_promotion(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = _service_config(root)
+            service = RuntimeService(config)
+            control = service.control_plane
+            for version, field in (('1.0.0', 'old'), ('2.0.0', 'new')):
+                workflow = _workflow()
+                workflow['workflow']['version'] = version
+                workflow['input_schema'] = {'type': 'object', 'properties': {field: {'type': 'string'}},
+                                            'required': [field], 'additionalProperties': False}
+                control.publish_workflow(workflow)
+            control.promote_workflow('workflow_service', '1.0.0', alias='production')
+            ready = threading.Event()
+            thread = threading.Thread(target=service.serve, kwargs={'ready_callback': lambda _: ready.set()}, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(ready.wait(timeout=5))
+                host, port = service.server_address
+                url = f'http://{host}:{port}/webhooks/workflow_service/production'
+                body = {'source': 'partner', 'idempotency_key': 'alias-event', 'input': {'old': 'value'}}
+                status, first = _post_json(url, body, token=AUTH_TOKEN)
+                self.assertEqual(status, 200)
+                control.promote_workflow('workflow_service', '2.0.0', alias='production')
+                replay_status, replay = _post_json(url, body, token=AUTH_TOKEN)
+                self.assertEqual((replay_status, replay), (200, first))
+                conflict_status, conflict = _post_json(url, {**body, 'input': {'old': 'changed'}}, token=AUTH_TOKEN)
+                self.assertEqual(conflict_status, 409)
+                self.assertEqual(conflict, {'error': 'idempotency key conflicts with an existing request'})
+                invalid_status, _ = _post_json(url, {**body, 'idempotency_key': 'new-invalid'}, token=AUTH_TOKEN)
+                self.assertEqual(invalid_status, 400)
+                with closing(sqlite3.connect(config.state_dir / 'control.sqlite3')) as connection:
+                    self.assertEqual(connection.execute('select count(*) from trigger_idempotency').fetchone()[0], 1)
+                self.assertEqual(len(control.list_runs()), 1)
+            finally:
+                service.begin_shutdown()
+                thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+
+    def test_webhook_rejects_corrupt_idempotency_receipt_without_exposing_it(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = _service_config(root)
+            service = RuntimeService(config)
+            service.control_plane.publish_workflow(_workflow())
+            ready = threading.Event()
+            thread = threading.Thread(target=service.serve, kwargs={'ready_callback': lambda _: ready.set()}, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(ready.wait(timeout=5))
+                host, port = service.server_address
+                url = f'http://{host}:{port}/webhooks/workflow_service/0.1.0'
+                body = {'idempotency_key': 'receipt-001', 'source': 'partner', 'input': {'id': 'example'}}
+                status, first = _post_json(url, body, token=AUTH_TOKEN)
+                self.assertEqual(status, 200)
+                with closing(sqlite3.connect(config.state_dir / 'control.sqlite3')) as connection, connection:
+                    connection.execute('update trigger_idempotency set response_json = ?',
+                                       ('{"private_extra":"private-canary"}',))
+                replay_status, response = _post_json(url, body, token=AUTH_TOKEN)
+                self.assertEqual(replay_status, 409)
+                self.assertEqual(response, {'error': 'idempotency key has an unresolved outcome; '
+                                                     'inspect existing run and audit evidence before retrying'})
+                self.assertNotIn('private-canary', json.dumps(response))
+                self.assertEqual(len(service.control_plane.list_runs()), 1)
+                self.assertEqual(service.control_plane.list_runs()[0]['run_id'], first['run_id'])
+            finally:
+                service.begin_shutdown()
+                thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+
+    def test_remote_recurring_create_serializes_with_local_one_shot_write(self):
+        from skill2workflow import schedules as schedule_module
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = _service_config(root)
+            service = RuntimeService(config)
+            runner = LocalScheduleRunner(config.state_dir, storage='sqlite')
+            one_shot = {'schedule': {'id': 'shared', 'workflow_id': 'workflow_service', 'version': '0.1.0',
+                                     'run_at': '2099-01-01T00:00:00Z'}, 'trigger': {'input': {}}}
+            recurring = {'schema_version': 'skill2workflow-schedule-0.2.0',
+                         'schedule': {'id': 'shared', 'workflow_id': 'workflow_service', 'version': '0.1.0',
+                                      'starts_at': '2099-01-01T00:00:00Z', 'interval_seconds': 60,
+                                      'missed_run_policy': 'latest'}, 'trigger': {'input': {}}}
+            ready, entered, release, remote_done = (threading.Event() for _ in range(4))
+            results = {}
+            original_write = schedule_module._write_schedule_document
+            def blocked_write(path, content):
+                entered.set()
+                if not release.wait(timeout=5):
+                    raise RuntimeError('test did not release writer')
+                return original_write(path, content)
+            def save_local():
+                try:
+                    results['local'] = runner.add_schedule(one_shot)
+                except Exception as error:
+                    results['local_error'] = error
+            def create_remote():
+                try:
+                    host, port = service.server_address
+                    results['remote'] = _post_json(f'http://{host}:{port}/api/v1/recurring-schedules',
+                                                   {'schedule': recurring}, token=AUTH_TOKEN)
+                except Exception as error:
+                    results['remote_error'] = error
+                finally:
+                    remote_done.set()
+            server = threading.Thread(target=service.serve, kwargs={'ready_callback': lambda _: ready.set()}, daemon=True)
+            server.start()
+            local = threading.Thread(target=save_local, daemon=True)
+            remote = threading.Thread(target=create_remote, daemon=True)
+            try:
+                self.assertTrue(ready.wait(timeout=5))
+                with patch.object(schedule_module, '_write_schedule_document', side_effect=blocked_write):
+                    try:
+                        local.start()
+                        self.assertTrue(entered.wait(timeout=3))
+                        remote.start()
+                        finished_early = remote_done.wait(timeout=0.3)
+                    finally:
+                        release.set()
+                        local.join(timeout=5)
+                        if remote.ident is not None:
+                            remote.join(timeout=5)
+                self.assertFalse(finished_early)
+                self.assertFalse(local.is_alive())
+                self.assertFalse(remote.is_alive())
+                self.assertNotIn('local_error', results)
+                self.assertNotIn('remote_error', results)
+                self.assertEqual(results['local']['schedule']['id'], 'shared')
+                self.assertEqual(results['remote'], (409, {'error': 'recurring schedule already exists'}))
+                with runner.recurring_store._connection() as connection:
+                    self.assertIsNone(connection.execute("select 1 from recurring_schedules where schedule_id = 'shared'").fetchone())
+            finally:
+                release.set()
+                service.begin_shutdown()
+                server.join(timeout=5)
+            self.assertFalse(server.is_alive())
+
+    def test_remote_recurring_create_rejects_corrupt_one_shot_name_collision(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = _service_config(root)
+            service = RuntimeService(config)
+            schedules = config.state_dir / 'schedules'
+            schedules.mkdir(exist_ok=True)
+            path = schedules / 'shared.json'
+            payload = b'{"private-canary":'
+            path.write_bytes(payload)
+            definition = {
+                'schema_version': 'skill2workflow-schedule-0.2.0',
+                'schedule': {'id': 'shared', 'workflow_id': 'workflow_service', 'version': '0.1.0',
+                             'starts_at': '2099-01-01T00:00:00Z', 'interval_seconds': 60,
+                             'missed_run_policy': 'latest'},
+                'trigger': {'input': {}},
+            }
+            ready = threading.Event()
+            thread = threading.Thread(target=service.serve, kwargs={'ready_callback': lambda _: ready.set()}, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(ready.wait(timeout=5))
+                host, port = service.server_address
+                status, response = _post_json(f'http://{host}:{port}/api/v1/recurring-schedules',
+                                              {'schedule': definition}, token=AUTH_TOKEN)
+            finally:
+                service.begin_shutdown()
+                thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual((status, response), (409, {'error': 'recurring schedule already exists'}))
+            self.assertEqual(path.read_bytes(), payload)
+            audit = service.control_plane.list_audit_events()
+            self.assertFalse(any(event['type'] == 'recurring_schedule_created' for event in audit))
+            with service.scheduler.dispatcher.store._connection() as connection:
+                self.assertIsNone(connection.execute("select 1 from recurring_schedules where schedule_id = 'shared'").fetchone())
+
+    def test_service_failed_lease_renewal_clears_recovery_admission(self):
+        with TemporaryDirectory() as tmp:
+            scheduler = ServiceScheduleLoop(Path(tmp))
+            scheduler._mark_recovery_complete()
+            with patch.object(scheduler.dispatcher, 'has_current_lease', return_value=True), \
+                 patch.object(scheduler.dispatcher, 'renew', return_value=False), \
+                 patch.object(scheduler._heartbeat_stop, 'wait', side_effect=lambda _: scheduler._heartbeat_stop.set()):
+                scheduler._heartbeat()
+            self.assertFalse(scheduler._recovery_complete.is_set())
+
+    def test_service_batch_stops_after_lease_takeover_during_real_http(self):
+        self._exercise_service_batch_lease_loss('takeover')
+
+    def test_service_batch_stops_after_renewal_error_during_real_http(self):
+        self._exercise_service_batch_lease_loss('renewal_error')
+
+    def test_service_old_batch_stays_fenced_after_same_process_reacquires(self):
+        self._exercise_service_batch_lease_loss('reacquire')
+
+    def _exercise_service_batch_lease_loss(self, mode):
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                calls.append(self.path)
+                entered.set()
+                if not release.wait(timeout=8):
+                    return
+                payload = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            def log_message(self, *args):
+                pass
+        server = HTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                scheduler = ServiceScheduleLoop(root)
+                if mode in ('renewal_error', 'reacquire'):
+                    scheduler.dispatcher.lease_seconds = 0.6
+                url = 'http://127.0.0.1:' + str(server.server_address[1]) + '/effect'
+                workflow = _credential_workflow(url)
+                workflow['nodes'][1]['connector'].pop('credentials')
+                workflow['nodes'][1]['connector']['request']['timeout_ms'] = 10000
+                scheduler.dispatcher.control_plane.publish_workflow(workflow)
+                start = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+                for schedule_id in ('first', 'second'):
+                    scheduler.dispatcher.store.add({
+                        'schema_version': 'skill2workflow-schedule-0.2.0',
+                        'schedule': {'id': schedule_id, 'workflow_id': 'workflow_service_credential',
+                                     'version': '0.1.0', 'starts_at': start, 'interval_seconds': 3600,
+                                     'missed_run_policy': 'latest'},
+                        'trigger': {'input': {}},
+                    })
+                successor = RecurringScheduleDispatcher(root, owner_id='successor', lease_seconds=10)
+                scheduler.start()
+                try:
+                    self.assertTrue(entered.wait(timeout=5))
+                    if mode == 'renewal_error':
+                        def fail_renew(*args, **kwargs):
+                            raise sqlite3.OperationalError('private renewal error')
+                        scheduler.dispatcher.renew = fail_renew
+                        deadline = time.monotonic() + 5
+                        while time.monotonic() < deadline and not scheduler._last_error:
+                            time.sleep(0.01)
+                        self.assertEqual(scheduler._last_error, 'OperationalError')
+                    else:
+                        with successor.store._connection() as connection:
+                            connection.execute('update scheduler_leases set expires_at = 0')
+                    acquired = False
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and not acquired:
+                        acquired = successor.try_acquire(now_epoch=time.time())
+                        if not acquired:
+                            time.sleep(0.01)
+                    self.assertTrue(acquired)
+                    if mode == 'reacquire':
+                        deadline = time.monotonic() + 5
+                        while time.monotonic() < deadline and scheduler._recovery_complete.is_set():
+                            time.sleep(0.01)
+                        self.assertFalse(scheduler._recovery_complete.is_set())
+                        successor.release()
+                        deadline = time.monotonic() + 5
+                        while time.monotonic() < deadline and not scheduler.is_ready():
+                            time.sleep(0.01)
+                        self.assertTrue(scheduler.is_ready())
+                    release.set()
+                    deadline = time.monotonic() + 5
+                    second_status = 'claimed'
+                    while time.monotonic() < deadline and second_status == 'claimed':
+                        rows = scheduler.dispatcher.store.list_dispatches()
+                        second_status = next(row['status'] for row in rows if row['schedule_id'] == 'second')
+                        if second_status == 'claimed':
+                            time.sleep(0.01)
+                    self.assertNotEqual(second_status, 'claimed')
+                finally:
+                    release.set()
+                    scheduler.stop()
+                if mode != 'reacquire':
+                    self.assertTrue(successor.has_lease(now_epoch=time.time()))
+                self.assertEqual(calls, ['/effect'])
+                records = {item['schedule_id']: item for item in scheduler.dispatcher.store.list_dispatches()}
+                if mode == 'reacquire':
+                    self.assertIn(records['first']['status'], ('completed', 'uncertain', 'failed'))
+                else:
+                    self.assertEqual(records['first']['status'], 'completed')
+                self.assertEqual(records['second']['status'], 'uncertain')
+                self.assertEqual(len(scheduler.dispatcher.control_plane.list_runs()), 1)
+                successor.release()
+        finally:
+            release.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    def test_shutdown_batch_gate_prevents_second_real_http_effect(self):
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                calls.append(self.path)
+                entered.set()
+                if not release.wait(timeout=8):
+                    return
+                payload = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            def log_message(self, *args):
+                pass
+        server = HTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        scheduler = None
+        try:
+            with TemporaryDirectory() as tmp:
+                scheduler = ServiceScheduleLoop(Path(tmp))
+                url = 'http://127.0.0.1:' + str(server.server_address[1]) + '/effect'
+                workflow = _credential_workflow(url)
+                workflow['nodes'][1]['connector'].pop('credentials')
+                workflow['nodes'][1]['connector']['request']['timeout_ms'] = 10000
+                scheduler.dispatcher.control_plane.publish_workflow(workflow)
+                start = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+                for schedule_id in ('first', 'second'):
+                    scheduler.dispatcher.store.add({
+                        'schema_version': 'skill2workflow-schedule-0.2.0',
+                        'schedule': {'id': schedule_id, 'workflow_id': 'workflow_service_credential',
+                                     'version': '0.1.0', 'starts_at': start, 'interval_seconds': 3600,
+                                     'missed_run_policy': 'latest'},
+                        'trigger': {'input': {}},
+                    })
+                scheduler.start()
+                try:
+                    self.assertTrue(entered.wait(timeout=5))
+                    scheduler.stop_dispatching()
+                finally:
+                    release.set()
+                    scheduler.stop()
+                self.assertEqual(calls, ['/effect'])
+                records = {item['schedule_id']: item for item in scheduler.dispatcher.store.list_dispatches()}
+                self.assertEqual(records['first']['status'], 'completed')
+                self.assertEqual(records['second']['status'], 'uncertain')
+                self.assertEqual(len(scheduler.dispatcher.control_plane.list_runs()), 1)
+        finally:
+            release.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+    def test_shutdown_does_not_start_later_claims_in_admitted_batch(self):
+        with TemporaryDirectory() as tmp:
+            scheduler = ServiceScheduleLoop(Path(tmp))
+            start = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+            for schedule_id in ('first', 'second'):
+                scheduler.dispatcher.store.add({
+                    'schema_version': 'skill2workflow-schedule-0.2.0',
+                    'schedule': {'id': schedule_id, 'workflow_id': 'workflow_service', 'version': '0.1.0',
+                                 'starts_at': start, 'interval_seconds': 3600, 'missed_run_policy': 'latest'},
+                    'trigger': {'input': {}},
+                })
+            entered, release = threading.Event(), threading.Event()
+            calls = []
+            def invoke(request):
+                calls.append(request['source'])
+                if len(calls) == 1:
+                    entered.set()
+                    if not release.wait(timeout=5):
+                        raise AssertionError('first trigger was not released')
+                return {'run_id': 'run_test', 'trigger_id': 'trigger_test'}
+            with patch.object(scheduler.dispatcher.control_plane, 'trigger_workflow', side_effect=invoke):
+                scheduler.start()
+                try:
+                    self.assertTrue(entered.wait(timeout=5))
+                    self.assertEqual(len(scheduler.dispatcher.store.list_dispatches()), 2)
+                    scheduler.stop_dispatching()
+                finally:
+                    release.set()
+                    scheduler.stop()
+            self.assertEqual(calls, ['recurring-schedule:first'])
+            records = {item['schedule_id']: item for item in scheduler.dispatcher.store.list_dispatches()}
+            self.assertEqual(records['first']['status'], 'completed')
+            self.assertEqual(records['second']['status'], 'uncertain')
+            self.assertEqual(records['second']['error_type'], 'DispatchNotAdmitted')
+
+    def test_service_startup_corrupt_stale_claim_releases_listener_and_lease_without_replay(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = _service_config(root)
+            service = RuntimeService(config)
+            store = RecurringScheduleStore(config.state_dir)
+            future_start = (datetime.now(timezone.utc) + timedelta(days=365)).isoformat()
+            store.add({
+                'schema_version': 'skill2workflow-schedule-0.2.0',
+                'schedule': {'id': 'future', 'workflow_id': 'workflow_service', 'version': '0.1.0',
+                             'starts_at': future_start, 'interval_seconds': 60,
+                             'missed_run_policy': 'latest'},
+                'trigger': {'input': {}},
+            })
+            old = RecurringScheduleDispatcher(config.state_dir, owner_id='old-owner', lease_seconds=10)
+            self.assertTrue(old.try_acquire(now_epoch=1))
+            self.assertEqual(len(old.claim_due(future_start, now_epoch=1)), 1)
+            with store._connection() as connection:
+                original = connection.execute('select record_json from schedule_dispatches').fetchone()[0]
+                connection.execute("update schedule_dispatches set record_json = '{'")
+            address = service.server_address
+            with self.assertRaises(ValueError):
+                service.serve()
+            self.assertEqual(service.status, 'stopped')
+            self.assertEqual(service.control_plane.list_runs(), [])
+            with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as listener:
+                listener.bind(address)
+            successor = RecurringScheduleDispatcher(config.state_dir, owner_id='successor')
+            self.assertTrue(successor.try_acquire(now_epoch=time.time()))
+            successor.release()
+            with store._connection() as connection:
+                row = connection.execute('select status, record_json from schedule_dispatches').fetchone()
+                self.assertEqual(row, ('claimed', '{'))
+                connection.execute('update schedule_dispatches set record_json = ?', (original,))
+            restarted = RuntimeService(config)
+            ready = []
+            def stop_after_ready(instance):
+                ready.append(instance.readiness()[0])
+                instance.begin_shutdown()
+            restarted.serve(ready_callback=stop_after_ready)
+            self.assertEqual(ready, [200])
+            self.assertEqual(store.list_dispatches()[0]['status'], 'uncertain')
+            self.assertEqual(restarted.control_plane.list_runs(), [])
+
+    def test_standby_recovery_failure_stays_not_ready_and_releases_lease(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scheduler = ServiceScheduleLoop(root)
+            store = scheduler.dispatcher.store
+            future_start = (datetime.now(timezone.utc) + timedelta(days=365)).isoformat()
+            store.add({
+                'schema_version': 'skill2workflow-schedule-0.2.0',
+                'schedule': {'id': 'future', 'workflow_id': 'workflow_service', 'version': '0.1.0',
+                             'starts_at': future_start, 'interval_seconds': 60,
+                             'missed_run_policy': 'latest'},
+                'trigger': {'input': {}},
+            })
+            old = RecurringScheduleDispatcher(root, owner_id='old-owner', lease_seconds=10)
+            self.assertTrue(old.try_acquire(now_epoch=1))
+            self.assertEqual(len(old.claim_due(future_start, now_epoch=1)), 1)
+            with store._connection() as connection:
+                connection.execute("update schedule_dispatches set record_json = '{'")
+            holder = RecurringScheduleDispatcher(root, owner_id='holder')
+            self.assertTrue(holder.try_acquire(now_epoch=time.time()))
+            successor = RecurringScheduleDispatcher(root, owner_id='successor')
+            scheduler.start()
+            try:
+                self.assertFalse(scheduler.is_ready())
+                holder.release()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and not scheduler._last_error:
+                    time.sleep(0.01)
+                self.assertEqual(scheduler._last_error, 'JSONDecodeError')
+                self.assertFalse(scheduler.is_ready())
+                acquired = False
+                while time.monotonic() < deadline and not acquired:
+                    acquired = successor.try_acquire(now_epoch=time.time())
+                    if not acquired:
+                        time.sleep(0.01)
+                self.assertTrue(acquired)
+                self.assertEqual(scheduler.dispatcher.control_plane.list_runs(), [])
+                with store._connection() as connection:
+                    self.assertEqual(connection.execute('select status, record_json from schedule_dispatches').fetchone(),
+                                     ('claimed', '{'))
+            finally:
+                scheduler.stop()
+                holder.release()
+            self.assertTrue(successor.has_lease(now_epoch=time.time()))
+            successor.release()
+
+    def test_webhook_invalid_unicode_is_rejected_without_claiming_idempotency(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / 'state'
+            config = _service_config(root, state_dir=state_dir)
+            control = LocalControlPlane(state_dir, storage='sqlite')
+            control.publish_workflow(_workflow())
+            ready, holder = threading.Event(), {}
+            thread = threading.Thread(target=serve_runtime_service,
+                kwargs={'config': config, 'ready_callback': lambda service: (holder.update(service=service), ready.set())},
+                daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(ready.wait(timeout=3))
+                host, port = holder['service'].server_address
+                url = f'http://{host}:{port}/webhooks/workflow_service/0.1.0'
+                cases = [({'idempotency_key': 'safe-idem', 'input': {'x': 'private-value-canary\ud800'}},
+                          'webhook input must be valid UTF-8'),
+                         ({'idempotency_key': 'safe-idem', 'source': 'private-source-canary\ud800'},
+                          'source must be valid UTF-8'),
+                         ({'idempotency_key': 'private-key-canary\ud800'},
+                          'idempotency_key must be valid UTF-8')]
+                for payload, message in cases:
+                    with self.subTest(message=message):
+                        status, response = _post_json(url, payload, token=AUTH_TOKEN)
+                        self.assertEqual(status, 400)
+                        self.assertEqual(response, {'error': message})
+                        self.assertNotIn('private-', json.dumps(response))
+                self.assertEqual(control.list_runs(), [])
+                with closing(sqlite3.connect(state_dir / 'control.sqlite3')) as connection:
+                    self.assertEqual(connection.execute('select count(*) from trigger_idempotency').fetchone()[0], 0)
+                status, response = _post_json(url, {'idempotency_key': 'safe-idem', 'source': '合作方😀',
+                                                   'input': {'姓名': '张三😀'}}, token=AUTH_TOKEN)
+                self.assertEqual(status, 200)
+                self.assertTrue(response['run_id'].startswith('run_'))
+                self.assertEqual(response['source'], '合作方😀')
+                self.assertEqual(len(control.list_runs()), 1)
+                self.assertEqual(control.get_run(response['run_id'])['context']['input'], {'姓名': '张三😀'})
+            finally:
+                if 'service' in holder:
+                    holder['service'].begin_shutdown()
+                thread.join(timeout=3)
+            self.assertFalse(thread.is_alive())
+
     def test_standby_is_not_ready_or_dispatching_until_takeover_recovery_finishes(self):
         with TemporaryDirectory() as temporary:
             state_dir = Path(temporary)
@@ -322,11 +1027,11 @@ class RuntimeServiceTests(TestCase):
             scheduler = ServiceScheduleLoop(state_dir)
             entered, release, dispatched = threading.Event(), threading.Event(), threading.Event()
             recover = scheduler._recover_after_acquire
-            def blocked_recovery(now):
+            def blocked_recovery():
                 entered.set()
                 if not release.wait(timeout=5):
                     raise RuntimeError('test recovery release timed out')
-                recover(now)
+                recover()
             ready_during = ready_after = False
             dispatched_during = False
             with patch.object(scheduler, '_recover_after_acquire', side_effect=blocked_recovery), patch.object(
@@ -392,6 +1097,94 @@ class RuntimeServiceTests(TestCase):
 
         self.assertEqual(status, 200)
         self.assertEqual(payload["status"], "ready")
+
+    def test_idle_listener_wakes_for_shutdown_without_polling_or_an_http_request(self):
+        waiting = threading.Event()
+        errors = []
+        waits = []
+
+        class ObserveWait(selectors.DefaultSelector):
+            def select(self, timeout=None):
+                waits.append(timeout)
+                waiting.set()
+                return super().select(timeout)
+
+        with TemporaryDirectory() as tmp:
+            service = RuntimeService(_service_config(Path(tmp)))
+            address = service.server_address
+            # A timeout-based accept loop cannot exit by the test deadline.
+            service._server.timeout = 30
+
+            def serve():
+                try:
+                    service.serve()
+                except BaseException as error:
+                    errors.append(error)
+
+            with patch.object(selectors, "DefaultSelector", ObserveWait), \
+                    patch.object(socketserver, "_ServerSelector", ObserveWait), \
+                    patch.object(service._server, "get_request", wraps=service._server.get_request) as accept:
+                thread = threading.Thread(target=serve, daemon=True)
+                thread.start()
+                try:
+                    self.assertTrue(waiting.wait(3))
+                    service.begin_shutdown()
+                    service.begin_shutdown()
+                    thread.join(2)
+                    self.assertFalse(thread.is_alive(), "idle listener still waiting after drain")
+                    self.assertEqual(waits, [None])
+                    accept.assert_not_called()
+                finally:
+                    service.begin_shutdown()
+                    if thread.is_alive():
+                        # Release a regressed blocking accept without a 30-second teardown.
+                        with socket.create_connection(address, timeout=2):
+                            pass
+                        thread.join(3)
+            self.assertEqual(errors, [])
+            self.assertEqual(service.status, "stopped")
+
+    def test_listener_wakeup_sockets_close_on_ready_callback_failure_or_early_drain(self):
+        pair = socket.socketpair
+        for fail in (False, True):
+            with self.subTest(fail=fail), TemporaryDirectory() as tmp:
+                owned = []
+                def capture():
+                    sockets = pair()
+                    owned.extend(sockets)
+                    return sockets
+
+                def ready(service):
+                    if fail:
+                        raise RuntimeError("synthetic callback failure")
+                    service.begin_shutdown()
+
+                service = RuntimeService(_service_config(Path(tmp)))
+                with patch.object(socket, "socketpair", side_effect=capture):
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, "^synthetic callback failure$"):
+                            service.serve(ready_callback=ready)
+                    else:
+                        service.serve(ready_callback=ready)
+                self.assertEqual([s.fileno() for s in owned], [-1, -1])
+                self.assertEqual(service.status, "stopped")
+                service.begin_shutdown()
+
+    def test_reentrant_drain_before_ready_store_cannot_reopen_the_listener(self):
+        # A main-thread signal handler can run inside the RLock even after
+        # the ready check. Deliver the same callback at that precise boundary.
+        class DrainBeforeReadyStore(RuntimeService):
+            def __setattr__(self, name, value):
+                if name == "_status" and value == "ready":
+                    self.begin_shutdown()
+                super().__setattr__(name, value)
+
+        with TemporaryDirectory() as tmp:
+            service = DrainBeforeReadyStore(_service_config(Path(tmp)))
+            with patch.object(service, "_log_lifecycle") as lifecycle:
+                service.serve(ready_callback=lambda _: self.fail("drained service announced ready"))
+            self.assertEqual([call.args[0] for call in lifecycle.call_args_list], ["draining", "stopped"])
+            self.assertEqual(service.status, "stopped")
 
     def test_shutdown_requested_during_scheduler_start_does_not_restore_ready(self):
         with TemporaryDirectory() as tmp:
@@ -551,7 +1344,7 @@ class RuntimeServiceTests(TestCase):
             entered = threading.Event()
             release = threading.Event()
 
-            scheduler.dispatcher.has_lease = lambda now_epoch: True
+            scheduler.dispatcher.has_current_lease = lambda: True
             scheduler._recovery_complete.set()
 
             def blocking_dispatch(*_args, **_kwargs):
@@ -576,7 +1369,7 @@ class RuntimeServiceTests(TestCase):
             scheduler = ServiceScheduleLoop(Path(tmp))
             dispatched = threading.Event()
             calls = []
-            scheduler.dispatcher.has_lease = lambda now_epoch: True
+            scheduler.dispatcher.has_current_lease = lambda: True
             scheduler._recovery_complete.set()
 
             def dispatch(*args, **kwargs):
@@ -594,10 +1387,30 @@ class RuntimeServiceTests(TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][1]["max_items"], 100)
 
+    def test_held_scheduler_keeps_recovery_and_lease_without_admitting_dispatch(self):
+        with TemporaryDirectory() as tmp:
+            scheduler = ServiceScheduleLoop(Path(tmp), recurring_dispatch_enabled=False)
+            with patch.object(scheduler.dispatcher, "dispatch_due",
+                              side_effect=lambda *args, **kwargs: scheduler.stop_dispatching()) as dispatch_due:
+                try:
+                    scheduler.start()
+                    self.assertTrue(scheduler.is_ready())
+                    self.assertIsNone(scheduler._dispatch_thread)
+                    self.assertTrue(scheduler._deadline_thread.is_alive())
+                    self.assertTrue(scheduler.dispatcher.has_current_lease())
+                    scheduler._dispatch()  # Even an accidental loop invocation cannot claim work.
+                    dispatch_due.assert_not_called()
+                finally:
+                    scheduler.stop()
+            self.assertFalse(scheduler.dispatcher.has_current_lease())
+
     def test_scheduler_lease_recovery_runs_workflow_deadline_sweep(self):
         with TemporaryDirectory() as tmp:
             scheduler = ServiceScheduleLoop(Path(tmp))
-            with patch.object(scheduler.dispatcher, "recover_stale_claims", return_value=2) as recover, patch.object(
+            self.assertTrue(scheduler.dispatcher.try_acquire(now_epoch=time.time()))
+            with patch.object(
+                scheduler.dispatcher, "recover_stale_claims", return_value=2,
+            ) as recover, patch.object(
                 scheduler.dispatcher.control_plane,
                 "recover_interrupted_runs_batch",
                 return_value=([], 0),
@@ -608,16 +1421,41 @@ class RuntimeServiceTests(TestCase):
             ) as reconcile, patch.object(
                 scheduler.dispatcher.control_plane, "expire_workflow_deadlines"
             ) as expire:
-                scheduler._recover_after_acquire(123.0)
+                scheduler._recover_after_acquire()
 
-        recover.assert_called_once_with(now_epoch=123.0, max_items=100)
-        interrupted.assert_called_once_with(max_items=100)
-        reconcile.assert_called_once_with(max_items=100, after_run_id="")
+        recover.assert_called_once_with(max_items=100, after_acquire=True)
+        interrupted.assert_called_once_with(max_items=100, write_guard=ANY)
+        reconcile.assert_called_once_with(max_items=100, after_run_id="", write_guard=ANY)
         expire.assert_called_once()
+
+    def test_scheduler_deadline_cadence_and_success_signal_are_monotonic(self):
+        with TemporaryDirectory() as tmp:
+            tick = [100.0]
+            telemetry = RuntimeTelemetry(Path(tmp), monotonic=lambda: tick[0])
+            scheduler = ServiceScheduleLoop(Path(tmp), telemetry=telemetry)
+            self.assertTrue(scheduler.dispatcher.try_acquire(now_epoch=time.time()))
+            with patch(
+                "skill2workflow.service.time.monotonic", side_effect=lambda: tick[0],
+            ), patch.object(
+                scheduler.dispatcher.control_plane, "expire_workflow_deadlines",
+            ) as expire:
+                scheduler._sweep_workflow_deadlines(force=True)
+                tick[0] += 0.5
+                scheduler._sweep_workflow_deadlines()
+                self.assertEqual(expire.call_count, 1)
+                tick[0] += 2.0
+                expire.side_effect = OSError("unavailable")
+                with self.assertRaises(OSError):
+                    scheduler._sweep_workflow_deadlines()
+                self.assertEqual(telemetry.workflow_deadline_sweep_age_seconds(), 2.5)
+                expire.side_effect = None
+                scheduler._sweep_workflow_deadlines()
+                self.assertEqual(telemetry.workflow_deadline_sweep_age_seconds(), 0.0)
 
     def test_scheduler_lease_recovery_renews_between_full_stale_claim_batches(self):
         with TemporaryDirectory() as tmp:
             scheduler = ServiceScheduleLoop(Path(tmp))
+            self.assertTrue(scheduler.dispatcher.try_acquire(now_epoch=time.time()))
             with patch.object(
                 scheduler.dispatcher,
                 "recover_stale_claims",
@@ -635,7 +1473,7 @@ class RuntimeServiceTests(TestCase):
             ), patch.object(
                 scheduler.dispatcher.control_plane, "expire_workflow_deadlines"
             ):
-                scheduler._recover_after_acquire(123.0)
+                scheduler._recover_after_acquire()
 
         self.assertEqual(recover.call_count, 2)
         self.assertEqual(
@@ -647,6 +1485,7 @@ class RuntimeServiceTests(TestCase):
     def test_scheduler_lease_recovery_renews_between_full_interrupted_batches(self):
         with TemporaryDirectory() as tmp:
             scheduler = ServiceScheduleLoop(Path(tmp))
+            self.assertTrue(scheduler.dispatcher.try_acquire(now_epoch=time.time()))
             with patch.object(
                 scheduler.dispatcher, "recover_stale_claims", return_value=0
             ), patch.object(
@@ -662,7 +1501,7 @@ class RuntimeServiceTests(TestCase):
             ), patch.object(
                 scheduler.dispatcher.control_plane, "expire_workflow_deadlines"
             ):
-                scheduler._recover_after_acquire(123.0)
+                scheduler._recover_after_acquire()
 
         self.assertEqual(recover.call_count, 2)
         self.assertEqual(
@@ -674,6 +1513,7 @@ class RuntimeServiceTests(TestCase):
     def test_scheduler_lease_recovery_renews_between_full_interrupted_audit_batches(self):
         with TemporaryDirectory() as tmp:
             scheduler = ServiceScheduleLoop(Path(tmp))
+            self.assertTrue(scheduler.dispatcher.try_acquire(now_epoch=time.time()))
             with patch.object(
                 scheduler.dispatcher, "recover_stale_claims", return_value=0
             ), patch.object(
@@ -689,14 +1529,14 @@ class RuntimeServiceTests(TestCase):
             ) as renew, patch.object(
                 scheduler.dispatcher.control_plane, "expire_workflow_deadlines"
             ):
-                scheduler._recover_after_acquire(123.0)
+                scheduler._recover_after_acquire()
 
         self.assertEqual(reconcile.call_count, 2)
         self.assertEqual(
             [call.kwargs for call in reconcile.call_args_list],
             [
-                {"max_items": 100, "after_run_id": ""},
-                {"max_items": 100, "after_run_id": "run_a"},
+                {"max_items": 100, "after_run_id": "", "write_guard": ANY},
+                {"max_items": 100, "after_run_id": "run_a", "write_guard": ANY},
             ],
         )
         renew.assert_called_once()
@@ -728,6 +1568,167 @@ class RuntimeServiceTests(TestCase):
         self.assertIsNotNone(failed)
         self.assertEqual(failed["error_code"], "workflow_timeout")
         self.assertEqual(audit_tail["type"], "run_failed")
+
+    def test_deadline_expires_while_recurring_connector_is_still_in_flight(self):
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                calls.append(self.path)
+                entered.set()
+                if release.wait(timeout=8):
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        receiver = threading.Thread(target=server.serve_forever, daemon=True)
+        receiver.start()
+        try:
+            with TemporaryDirectory() as tmp:
+                scheduler = ServiceScheduleLoop(Path(tmp))
+                control = scheduler.dispatcher.control_plane
+                workflow = _credential_workflow(f"http://127.0.0.1:{server.server_port}/slow")
+                workflow["nodes"][1]["connector"].pop("credentials")
+                workflow["nodes"][1]["connector"]["request"]["timeout_ms"] = 10000
+                control.publish_workflow(workflow)
+                approval = _approval_workflow()
+                approval["policies"] = {"workflow_timeout_ms": 350}
+                control.publish_workflow(approval)
+                scheduler.dispatcher.store.add({
+                    "schema_version": "skill2workflow-schedule-0.2.0",
+                    "schedule": {"id": "slow", "workflow_id": "workflow_service_credential",
+                                 "version": "0.1.0", "starts_at": (datetime.now(timezone.utc)
+                                 - timedelta(minutes=1)).isoformat(), "interval_seconds": 3600,
+                                 "missed_run_policy": "latest"},
+                    "trigger": {"input": {}},
+                })
+                scheduler.start()
+                try:
+                    self.assertTrue(entered.wait(timeout=3))
+                    waiting = control.run_published_workflow("workflow_service_approval", "0.1.0")
+                    self.assertEqual(waiting["status"], "waiting")
+                    until = time.monotonic() + 3
+                    failed_audit = []
+                    while time.monotonic() < until:
+                        failed_audit = control.list_audit_events(
+                            run_id=waiting["run_id"], event_type="run_failed",
+                        )
+                        if failed_audit:
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(control.get_run(waiting["run_id"])["status"], "failed")
+                    self.assertEqual(len(failed_audit), 1)
+                    self.assertEqual(failed_audit[0]["error_code"], "workflow_timeout")
+                    self.assertFalse(release.is_set())
+                finally:
+                    release.set()
+                    scheduler.stop()
+                self.assertEqual(calls, ["/slow"])
+                dispatch, = scheduler.dispatcher.store.list_dispatches()
+                self.assertEqual(dispatch["status"], "completed")
+        finally:
+            release.set()
+            server.shutdown()
+            server.server_close()
+            receiver.join(timeout=3)
+
+    def test_shutdown_drains_admitted_deadline_sweep_before_releasing_lease(self):
+        with TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            scheduler = ServiceScheduleLoop(state_dir)
+            replacement = RecurringScheduleDispatcher(state_dir, owner_id="deadline-replacement")
+            entered, release = threading.Event(), threading.Event()
+
+            def blocked_sweep(*args, **kwargs):
+                entered.set()
+                self.assertTrue(release.wait(timeout=5))
+
+            scheduler.start()
+            shutdown = threading.Thread(target=scheduler.stop, daemon=True)
+            with patch.object(scheduler.dispatcher.control_plane, "expire_workflow_deadlines",
+                              side_effect=blocked_sweep) as sweep:
+                scheduler._next_workflow_deadline_sweep = 0
+                try:
+                    self.assertTrue(entered.wait(timeout=3))
+                    scheduler.stop_dispatching()
+                    shutdown.start()
+                    self.assertFalse(scheduler.is_ready())
+                    self.assertFalse(replacement.try_acquire(now_epoch=time.time()))
+                    self.assertTrue(shutdown.is_alive())
+                finally:
+                    release.set()
+                    if shutdown.ident is not None:
+                        shutdown.join(timeout=3)
+                    else:
+                        scheduler.stop()
+                sweep.assert_called_once()
+            self.assertFalse(shutdown.is_alive())
+            self.assertFalse(scheduler._deadline_thread.is_alive())
+            self.assertTrue(replacement.try_acquire(now_epoch=time.time()))
+            replacement.release()
+
+    def test_deadline_admission_rejects_stale_generation_standby_and_shutdown(self):
+        with TemporaryDirectory() as tmp:
+            scheduler = ServiceScheduleLoop(Path(tmp))
+            scheduler._recovery_generation = 2
+            scheduler._recovery_complete.set()
+            with patch.object(scheduler.dispatcher.control_plane, "expire_workflow_deadlines") as expire, \
+                 patch.object(scheduler.dispatcher, "has_current_lease", return_value=False) as owned:
+                scheduler._sweep_workflow_deadlines(generation=1)
+                owned.assert_not_called()
+                scheduler._sweep_workflow_deadlines(generation=2)
+                self.assertFalse(scheduler._recovery_complete.is_set())
+                with self.assertRaisesRegex(SchedulerLeaseError, "before deadline recovery"):
+                    scheduler._sweep_workflow_deadlines(force=True)
+                owned.return_value = True
+                scheduler._mark_recovery_complete()
+                scheduler.stop_dispatching()
+                scheduler._sweep_workflow_deadlines(generation=3)
+                scheduler._sweep_workflow_deadlines(force=True)
+                expire.assert_not_called()
+
+    def test_old_lease_probe_cannot_clear_new_scheduler_recovery(self):
+        with TemporaryDirectory() as tmp:
+            scheduler = ServiceScheduleLoop(Path(tmp))
+            scheduler._mark_recovery_complete()
+
+            def observe_old_lease():
+                scheduler._mark_recovery_complete()
+                return False
+
+            with patch.object(scheduler.dispatcher, "has_current_lease", side_effect=observe_old_lease), \
+                 patch.object(scheduler.dispatcher.control_plane, "expire_workflow_deadlines") as expire:
+                scheduler._sweep_workflow_deadlines(generation=1)
+                self.assertEqual(scheduler._recovery_generation, 2)
+                self.assertTrue(scheduler._recovery_complete.is_set())
+                expire.assert_not_called()
+
+    def test_deadline_worker_start_failure_drains_started_workers_and_lease(self):
+        original = threading.Thread.start
+
+        def start(thread):
+            if thread.name == "skill2workflow-scheduler-deadlines":
+                raise RuntimeError("deadline worker unavailable")
+            return original(thread)
+
+        with TemporaryDirectory() as tmp:
+            service = RuntimeService(_service_config(Path(tmp)))
+            with patch.object(threading.Thread, "start", new=start), \
+                 patch.object(service.scheduler.dispatcher, "dispatch_due") as dispatch:
+                with self.assertRaisesRegex(RuntimeError, "deadline worker unavailable"):
+                    service.serve()
+                dispatch.assert_not_called()
+            self.assertEqual(service.status, "stopped")
+            self.assertFalse(service.scheduler._heartbeat_thread.is_alive())
+            self.assertFalse(service.scheduler._dispatch_thread.is_alive())
+            self.assertIsNone(service.scheduler._deadline_thread)
+            self.assertFalse(service.scheduler.dispatcher.has_lease(now_epoch=time.time()))
 
     def test_lifecycle_logger_failure_cannot_break_startup_or_shutdown(self):
         class FailingLifecycleLogger:
@@ -1970,6 +2971,11 @@ class RuntimeServiceTests(TestCase):
                 manifest["created_at"] = timestamp
                 manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
                 manifest_path.chmod(0o600)
+            invalid = backup_parent / "customer-private-ambiguous"
+            create_state_backup(state_dir, invalid)
+            manifest_path = invalid / "manifest.json"
+            original = manifest_path.read_text(encoding="utf-8")
+            manifest_path.write_text(original.replace("{", '{"database_count": 3,', 1), encoding="utf-8")
             ready = threading.Event()
             holder = {}
             thread = threading.Thread(
@@ -2011,11 +3017,13 @@ class RuntimeServiceTests(TestCase):
         self.assertEqual(denied, {"error": "authentication required"})
         self.assertEqual(first_status, 200)
         self.assertEqual(first["schema_version"], "skill2workflow-remote-backup-inventory-page-0.1.0")
-        self.assertEqual(first["total"], 3)
+        self.assertEqual(first["total"], 4)
         self.assertEqual(first["window"]["returned"], 2)
+        self.assertEqual([item["status"] for item in first["backups"]], ["valid", "valid"])
         self.assertTrue(first["window"]["has_more"])
         self.assertEqual(second_status, 200)
-        self.assertEqual(second["window"]["returned"], 1)
+        self.assertEqual(second["window"]["returned"], 2)
+        self.assertEqual([item["status"] for item in second["backups"]], ["valid", "invalid"])
         self.assertFalse(second["window"]["has_more"])
         serialized = json.dumps({"first": first, "second": second}, ensure_ascii=False)
         self.assertNotIn("customer-private", serialized)
@@ -2992,6 +4000,8 @@ class RuntimeServiceTests(TestCase):
             "text/plain; version=0.0.4; charset=utf-8",
         )
         self.assertIn("skill2workflow_service_ready 1", first_metrics)
+        self.assertIn("skill2workflow_workflow_deadline_due_runs 0\n", first_metrics)
+        self.assertRegex(first_metrics, r"(?m)^skill2workflow_workflow_deadline_sweep_age_seconds [0-9]+\.[0-9]{3}$")
         self.assertIn(
             'skill2workflow_http_requests_total{route="metrics",status_class="4xx"} 1',
             first_metrics,
@@ -3189,6 +4199,106 @@ class RuntimeServiceTests(TestCase):
         self.assertTrue(dispatch_alive)
         self.assertFalse(scheduler.is_ready())
 
+    def test_dispatch_disk_io_failure_is_fail_closed_and_releases_lease(self):
+        with TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            scheduler = ServiceScheduleLoop(state_dir)
+            replacement = RecurringScheduleDispatcher(
+                state_dir, owner_id="replacement-owner", lease_seconds=10
+            )
+
+            def fail_dispatch(*_args, **_kwargs):
+                raise sqlite3.OperationalError("disk I/O error")
+
+            scheduler.dispatcher.dispatch_due = fail_dispatch
+            scheduler.start()
+            acquired = False
+            try:
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    if scheduler._last_error:
+                        acquired = replacement.try_acquire(now_epoch=time.time())
+                        if acquired:
+                            break
+                    time.sleep(0.02)
+                ready_after_error = scheduler.is_ready()
+            finally:
+                scheduler.stop()
+                if acquired:
+                    replacement.release()
+
+        self.assertEqual(scheduler._last_error, "OperationalError")
+        self.assertFalse(ready_after_error)
+        self.assertTrue(acquired)
+
+    def test_dispatch_disk_io_failure_keeps_service_live_but_readiness_closed(self):
+        with TemporaryDirectory() as tmp:
+            service = RuntimeService(_service_config(Path(tmp)))
+            ready = threading.Event()
+
+            def fail_dispatch(*_args, **_kwargs):
+                raise sqlite3.OperationalError("private-storage-detail")
+
+            service.scheduler.dispatcher.dispatch_due = fail_dispatch
+            thread = threading.Thread(
+                target=service.serve,
+                kwargs={"ready_callback": lambda _service: ready.set()},
+                daemon=True,
+            )
+            thread.start()
+            try:
+                self.assertTrue(ready.wait(timeout=2))
+                deadline = time.monotonic() + 2
+                while not service.scheduler._last_error and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(service.scheduler._last_error, "OperationalError")
+                host, port = service.server_address
+                health_status, health = _get_json(f"http://{host}:{port}/healthz")
+                ready_status, readiness = _get_json(f"http://{host}:{port}/readyz")
+            finally:
+                service.begin_shutdown()
+                thread.join(timeout=3)
+
+        self.assertEqual(health_status, 200)
+        self.assertEqual(health, {"service": "skill2workflow", "status": "ok"})
+        self.assertEqual(ready_status, 503)
+        self.assertEqual(readiness, {"service": "skill2workflow", "status": "not_ready"})
+        self.assertNotIn("private-storage-detail", json.dumps(readiness))
+        self.assertFalse(thread.is_alive())
+
+    def test_deadline_sweep_storage_failure_keeps_readiness_closed(self):
+        with TemporaryDirectory() as tmp:
+            service = RuntimeService(_service_config(Path(tmp)))
+            started = threading.Event()
+            thread = threading.Thread(
+                target=service.serve,
+                kwargs={"ready_callback": lambda _service: started.set()},
+                daemon=True,
+            )
+            thread.start()
+            try:
+                self.assertTrue(started.wait(timeout=2))
+
+                def fail_sweep(*_args, **_kwargs):
+                    raise sqlite3.OperationalError("private-run-store-detail")
+
+                service.scheduler.dispatcher.control_plane.expire_workflow_deadlines = fail_sweep
+                service.scheduler._next_workflow_deadline_sweep = 0
+                deadline = time.monotonic() + 3
+                while not service.scheduler._last_error and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(service.scheduler._last_error, "OperationalError")
+                host, port = service.server_address
+                status, readiness = _get_json(f"http://{host}:{port}/readyz")
+            finally:
+                service.begin_shutdown()
+                thread.join(timeout=3)
+
+        self.assertEqual(status, 503)
+        self.assertEqual(readiness, {"service": "skill2workflow", "status": "not_ready"})
+        self.assertNotIn("private-run-store-detail", json.dumps(readiness))
+        self.assertFalse(thread.is_alive())
+
     def test_service_dispatches_recurring_schedule_and_persists_record(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -3242,6 +4352,22 @@ class RuntimeServiceTests(TestCase):
         self.assertEqual(dispatches[0]["run_id"], runs[0]["run_id"])
 
     def test_only_lease_owner_is_ready_and_standby_takes_over_after_shutdown(self):
+        recorded_failures = []
+        original_record_failure = ServiceScheduleLoop._record_failure
+
+        def capture_failure(loop, error):
+            known = {"database is locked", "database table is locked", "database schema is locked",
+                     "disk I/O error", "unable to open database file", "attempt to write a readonly database"}
+            message = str(error)
+            frames = [(Path(frame.filename).name, frame.name, frame.lineno)
+                      for frame in traceback.extract_tb(error.__traceback__)]
+            recorded_failures.append((loop, message if message in known else type(error).__name__,
+                                      getattr(error, "sqlite_errorname", None), frames))
+            return original_record_failure(loop, error)
+
+        patcher = patch.object(ServiceScheduleLoop, "_record_failure", new=capture_failure)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             state_dir = root / "state"
@@ -3318,11 +4444,23 @@ class RuntimeServiceTests(TestCase):
                 if takeover_status == 200:
                     break
                 time.sleep(0.05)
+            takeover_diagnostics = {
+                "service_status": standby.status,
+                "scheduler_error_type": standby.scheduler._last_error,
+                "recorded_failures": [
+                    ("standby" if loop is standby.scheduler else "active", message, code, frames)
+                    for loop, message, code, frames in recorded_failures
+                ],
+                "heartbeat_alive": standby.scheduler._heartbeat_thread.is_alive(),
+                "dispatch_alive": standby.scheduler._dispatch_thread.is_alive(),
+                "recovery_complete": standby.scheduler._recovery_complete.is_set(),
+                "active_thread_alive": active_thread.is_alive(),
+            }
             standby.begin_shutdown()
             standby_thread.join(timeout=3)
 
         self.assertEqual(sorted((first_status, second_status)), [200, 503])
-        self.assertEqual(takeover_status, 200)
+        self.assertEqual(takeover_status, 200, repr(takeover_diagnostics))
         self.assertFalse(first_thread.is_alive())
         self.assertFalse(second_thread.is_alive())
 

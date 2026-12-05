@@ -46,7 +46,7 @@ body:
     id: reproduce
     attributes:
       label: Reproduction steps
-      description: Include commands, input files, and relevant output.
+      description: Include commands, input files, and relevant output. For contributor demo, authoring-delivery, quickstart/package, interrupted-recovery, service-soak or production-baseline checks, use a fresh dedicated work directory; preserve old unmarked artifacts and never add a safety marker to an unrelated folder to force reset. If already in use, wait for the owner; do not delete the lock. Remove secrets and private paths.
       value: |
         1.
         2.
@@ -65,5 +65,5 @@ body:
     id: logs
     attributes:
       label: Logs or workflow snippets
-      description: Paste minimal logs, validation output, or Workflow DSL snippets. Remove secrets, credentials, customer data, and private paths.
+      description: Paste minimal logs, validation output, or Workflow DSL snippets. Remove secrets, credentials, customer data, and private paths. For intermittent baseline unit failures, --unit-test-diagnostics retains a private non-redacted log. The checkout Quickstart drill's --package-diagnostics likewise retains raw private stderr. Review and redact minimal excerpts locally; never upload either diagnostics directory.
       render: text

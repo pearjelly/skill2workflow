@@ -29,8 +29,9 @@ payloads, or environment values.
 
 ## Check a downloaded wheel
 
-Obtain the published manifest through a trusted release channel. Use a trusted
-copy of the verification script and keep the original wheel filename.
+Use a trusted copy of the verifier and keep the manifest you obtained from
+a trusted release channel. Pass that manifest to `--verify`, not `--output`.
+Use your actual download and manifest filenames:
 
 ```bash
 python3 scripts/release_manifest.py \
@@ -38,17 +39,13 @@ python3 scripts/release_manifest.py \
   --verify dist/skill2workflow-0.1.1-py3-none-any.manifest.json
 ```
 
-The verifier checks the filename, byte length and SHA-256 before opening the
-wheel as a ZIP. It then rebuilds the manifest from the same bytes and compares
-the distribution metadata and every ordered file entry. JSON object key order
-and whitespace may differ. The manifest must be a regular UTF-8 JSON file of
-at most 8 MiB.
-
-Success prints a JSON summary with `status` set to `verified`, the archive
-digest and the file count. A mismatch or unreadable input returns a nonzero
-exit code. Verification reads both files in place and leaves their contents
-intact. For releases with a different packaged asset inventory, use the
-trusted verifier from that release.
+Exit 0 with `"status": "verified"` means the wheel matches the entire
+receipt, including its original filename, archive hash, distribution metadata,
+and every ordered file entry. Verification checks the filename, size and
+SHA-256 before inspecting any ZIP members. JSON indentation and object-key order need
+not match. A mismatch or invalid receipt exits 1 without writing either
+file. Use a regular UTF-8 JSON receipt up to 8 MiB with no duplicate keys.
+Generating a new receipt from the same download does not establish trust. Use the trusted verifier from the corresponding release when asset inventories differ.
 
 ## Contract
 
@@ -65,6 +62,17 @@ The generator rejects traversal or duplicate member names, symlinks and
 private/state-like paths, unexpected top-level trees, mismatched `dist-info`
 identity, and runtime dependencies outside the package's zero-dependency
 contract.
+
+Historical wheels need their own complete data inventory, not the current
+editor assets. For example, a wheel built before the JSON reader may contain
+`editor-helper.js` alone; no known layout added `editor-json.js` first.
+The retry Skill and its two generated workflow fixtures arrived together.
+Only recorded layouts are recognized, not arbitrary subsets. A wheel from
+before packaged data existed can still have no data area.
+
+Qualifying a **new build** additionally requires the latest inventory and
+compares every declared data asset and Python module with the checkout.
+Passing `--verify` against an old receipt is not a current release pass.
 
 ## Verification boundary
 

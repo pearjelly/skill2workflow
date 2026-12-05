@@ -48,8 +48,9 @@ class QuickstartInputTests(TestCase):
         checks = {name: True for name in ('custom_input_waiting', 'invalid_input_no_workspace',
                   'network_prefix_refused', 'custom_input_approved_http', 'custom_input_compact_result',
                   'quickstart_preview_no_workspace', 'required_mapping_no_workspace',
-                  'custom_input_rejected_without_http', 'unconfigured_action_refused')}
-        for result in (checks, dict(checks, network_prefix_refused=False),
+                  'custom_input_rejected_without_http', 'unconfigured_action_refused', 'reviewed_first_run')}
+        for result in (checks, dict(checks, network_prefix_refused=False), dict(checks, reviewed_first_run=False),
+                       {k: v for k, v in checks.items() if k != 'reviewed_first_run'},
                        dict(checks, custom_input_rejected_without_http=False),
                        dict(checks, unconfigured_action_refused=False),
                        {key: value for key, value in checks.items()
@@ -87,11 +88,58 @@ class QuickstartInputTests(TestCase):
                 token = Mock(return_value='q' * 48)
                 with self.assertRaisesRegex(ValueError, 'Invalid Skill step annotation') as failure:
                     initialize_quickstart_workspace(root, skill_path=source, token_factory=token, dry_run=dry_run)
+                self.assertIn('Source field: /nodes/2/connector/request (recorded Skill line 3).', str(failure.exception))
                 self.assertNotIn('private-command-canary', str(failure.exception))
                 self.assertNotIn(str(source), str(failure.exception))
                 self.assertFalse(root.exists())
                 token.assert_not_called()
                 transport.assert_not_called()
+
+    def test_first_refusal_follows_execution_order_and_can_be_corrected_in_the_same_skill(self):
+        from tests.test_quickstart_handoff import _cli
+        gate = 'Review <!-- skill2workflow: human_gate -->'
+        placeholder = 'Run private-command-canary'
+        action = 'Submit <!-- skill2workflow: http {"request":{"url":"https://private-url-canary.invalid/"}} -->'
+        with TemporaryDirectory() as temporary, patch('skill2workflow.connectors._open_http_request') as transport, \
+                patch('skill2workflow.quickstart._provision_service_workspace') as provision:
+            parent = Path(temporary).resolve()
+            skill, root = parent / 'private-source-canary.md', parent / 'workspace'
+            for steps, reason, pointer in (
+                    ([placeholder, gate], 'before the first human gate', '/nodes/1 (recorded Skill line 4)'),
+                    ([gate, placeholder], 'unconfigured HTTP action', '/nodes/2/connector/request (recorded Skill line 5)'),
+                    ([gate, action], None, None)):
+                skill.write_text('\n## Steps\n\n' + ''.join(f'{i}. {step}\n' for i, step in enumerate(steps, 1)),
+                                 encoding='utf-8')
+                for mode in ('json', 'text'):
+                    args = ['quickstart', '--root', str(root), '--skill', str(skill), '--dry-run', '--format', mode]
+                    status, out, err = _cli(*args)
+                    if reason:
+                        self.assertEqual((status, out), (1, ''))
+                        self.assertIn(reason, err)
+                        self.assertIn('Source field: ' + pointer + '.', err)
+                        self.assertNotIn('private-', err)
+                        self.assertNotIn(temporary, err)
+                    else:
+                        self.assertEqual((status, err), (0, ''))
+                        self.assertTrue(json.loads(out)['ready'] if mode == 'json' else out.startswith('READY\n'))
+                    self.assertFalse(root.exists())
+            provision.assert_not_called()
+            transport.assert_not_called()
+
+    def test_gate_location_uses_the_compiled_index_not_visit_order_or_source_strings(self):
+        from skill2workflow.quickstart import _require_pre_effect_gate
+        workflow = {'entry': 'start', 'nodes': [
+            {'id': 'private-action', 'type': 'tool_call', 'connector': {'id': 'http'},
+             'metadata': {'source': {'kind': 'ordered_step', 'line': 'private-line', 'file': 'private-file'}}},
+            {'id': 'gate', 'type': 'human_gate'},
+            {'id': 'start', 'type': 'start', 'on_success': 'private-action'},
+        ]}
+        with self.assertRaises(ValueError) as failure:
+            _require_pre_effect_gate(workflow)
+        message = str(failure.exception)
+        self.assertTrue(message.endswith('Source field: /nodes/0.'))
+        self.assertNotIn('recorded Skill line', message)
+        self.assertNotIn('private-', message)
 
     def test_cli_refuses_unconfigured_action_without_source_or_workspace(self):
         for dry_run in (False, True):

@@ -298,9 +298,9 @@ def _matches_type(schema_type: object, value: object) -> bool:
     if schema_type == "boolean":
         return isinstance(value, bool)
     if schema_type == "integer":
-        return isinstance(value, int) and not isinstance(value, bool)
+        return _valid_int(value)
     if schema_type == "number":
-        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+        return _valid_number(value)
     if schema_type == "string":
         return isinstance(value, str)
     if schema_type == "object":
@@ -325,7 +325,8 @@ def _valid_int(value: object) -> bool:
 
 
 def _valid_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+    # Integers are finite without conversion; preserve their exact value for bounds.
+    return _valid_int(value) or (isinstance(value, float) and math.isfinite(value))
 
 
 def _json_equal(left: object, right: object) -> bool:

@@ -1,11 +1,21 @@
 """Build a checkout wheel with a fresh setuptools build tree."""
 
+import importlib.util
 import os
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+
+_guard_path = Path(__file__).resolve().parents[1] / "scripts/skill2workflow_testing/_smoke_workspace.py"
+_spec = importlib.util.spec_from_file_location("_skill2workflow_smoke_workspace_guard", _guard_path)
+if _spec is None or _spec.loader is None:
+    raise RuntimeError("wheel build workspace guard unavailable")
+_guard = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_guard)
+prepare_smoke_workspace = _guard.prepare_smoke_workspace
+smoke_workspace_session = _guard.smoke_workspace_session
 
 BUILD_WHEELHOUSE_ENV = "SKILL2WORKFLOW_BUILD_WHEELHOUSE"
 BUILD_TOOL_REQUIREMENTS = ("pip>=23.1", "setuptools>=77.0.1")

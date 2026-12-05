@@ -40,10 +40,11 @@ read-only Doctor directly:
 
 ```bash
 skill2workflow service-doctor \
-  --config /srv/skill2workflow/team-a/config/service.json
+  --config /srv/skill2workflow/team-a/config/service.json --format text
 ```
 
-Proceed only when every fixed check is `passed` and `status` is `ready`. A
+Proceed only when the Doctor reports `READY`. Without `--format text`, the
+same result is `status: "ready"` in JSON. A
 failed check does not modify the workspace. Correct configuration, permission,
 credential-directory, state, or bind problems first; see
 [Service Doctor](service-doctor.md).
@@ -112,10 +113,48 @@ workspace at once.
 
 ## 4. Verify the running service
 
-After the service is started under your reviewed supervisor, use the composite
-read-only gate to run the checks in the safe order. It runs the local Doctor,
-then the unauthenticated fixed Probe, and only then reads the protected
-operational readiness report:
+After starting the service under your reviewed supervisor, wait for the
+configured listener to be ready:
+
+```bash
+skill2workflow service-wait \
+  --config /srv/skill2workflow/team-a/config/service.json \
+  --timeout-seconds 60
+```
+
+This wait uses only the public probes; it does not open the token or state
+files. Continue only on exit `0`. If the wait times out, check the supervisor
+logs and use the [probe result](service-probe.md#fixed-contract) to distinguish
+a service that is not ready from a listener that cannot be verified.
+
+Next use the composite read-only gate. It runs the local Doctor, then the
+unauthenticated fixed Probe, and only then reads the protected operational
+readiness report:
+
+```bash
+skill2workflow service-go-live-check \
+  --config /srv/skill2workflow/team-a/config/service.json \
+  --configured-instance --format text
+```
+
+Use `--format text` for a terminal checklist with `READY`, `BLOCKED`, or
+`UNAVAILABLE`, the stages that were skipped, and a next step for each known
+blocker. Omit it or use `--format json` for the unchanged machine report.
+The format does not change check order, network calls, or exit codes.
+
+Use `--configured-instance` when running on the same host and filesystem
+namespace as the service. It derives the loopback address and token file from
+the exact configuration checked by Doctor and requires a nonzero configured
+port. It returns `configured_instance.status: "matched"` only after the
+running service confirms the state directory checked by Doctor and opened
+at service startup. The client and service recheck that identity before
+accepting the report. Use the current client and service for both checks.
+A different workspace is `mismatch`, even when the port and token happen
+to match. A directory change detected by Doctor or an unavailable directory
+also prevents a match. Older services without the workspace-check route
+fail closed. No path, inode, token or proof is printed.
+
+For an explicit remote or reverse-proxied endpoint, use the original form:
 
 ```bash
 skill2workflow service-go-live-check \
@@ -124,10 +163,20 @@ skill2workflow service-go-live-check \
   --auth-token-file /srv/skill2workflow/team-a/secrets/ingress-token
 ```
 
-The command exits `0` only for `status: "ready"`. If the local Doctor is not
-ready, it does not access the service or token file. If the Probe is not ready,
-it does not access the protected operational-readiness route. Its output is a
-fixed, value-free summary; it contains no paths, credentials, workflow content,
+The explicit form checks the local configuration and remote target
+independently; it does not prove that they refer to the same workspace.
+Do not combine explicit address or token options with
+`--configured-instance`. A workspace match is a point-in-time check, not a
+security attestation or proof that a changed configuration has been reloaded.
+It is not a lock on the filesystem. Stop the service before moving or
+replacing its workspace, then restart and check again.
+
+The command exits `0` only for `status: "ready"`. Doctor checks the configured
+token file locally. If Doctor or the Probe is not ready, the command does not
+send an authenticated request. A successful
+Probe or matching workspace is not enough: if the protected report contradicts
+its individual checks, the command reports `UNAVAILABLE` and exits nonzero.
+Its output is a fixed, value-free summary: no paths, credentials, workflow content,
 inputs, or raw errors. Because this command runs after the service starts, its
 local Doctor report marks only the port-bind check as `skipped` with
 `running_service`; the Probe is the authoritative running-service check. The
@@ -145,6 +194,65 @@ skill2workflow service-probe --service-url http://127.0.0.1:8080
 it does not prove provider availability or external side effects. A deployment
 exposed beyond loopback needs an operator-managed TLS and network boundary as
 described in [Service](service.md).
+
+### Require complete run audit coverage after recovery
+
+Before returning traffic to a restored instance, keep it isolated and
+[hold automatic recurring dispatch](service.md#hold-automatic-recurring-dispatch-during-a-cutover)
+before startup. The audit check does not pause schedules. Then require the
+additional same-host check:
+
+```bash
+skill2workflow service-go-live-check \
+  --config /srv/skill2workflow/team-a/config/service.json \
+  --configured-instance --require-recurring-dispatch-held \
+  --require-clean-run-audit --format text
+```
+
+`--require-recurring-dispatch-held` requires the local configuration to disable
+recurring dispatch and the matching running process to explicitly confirm it
+loaded the hold. A file edit without restart cannot pass. The optional stage
+adds `recurring_dispatch.status` to JSON: `held`, `enabled` (still running),
+`not_configured` (local setting enables it), `unavailable`, or `not_checked`.
+Only `held` can pass this stage. Text explains the next action without exposing
+configuration values. An older service that cannot confirm the mode is refused;
+the client never falls back to a workspace-only check. The option requires
+`--configured-instance`; both it and `--require-clean-run-audit` are read-only.
+
+The run-audit stage runs only after the protected operational report is ready
+and confirms the configured local workspace. It opens existing run and audit
+databases read-only and compares expected versus observed event counts in
+batches of up to 32 runs, up to 100 batches. It does not create state, acquire
+a lease, repair history, or use an unverified remote workspace. The local
+workspace identity is tied to the preceding check; an observed file replacement
+or run/audit commit during the scan invalidates its result. Scheduler lease
+renewals alone do not invalidate the two-database read.
+
+JSON adds only `run_audit.status`, `checked_runs`, and `attention_runs`, with
+no IDs, paths, or continuation cursor. `clean` requires complete coverage and
+no differences. `attention` (differences), `incomplete` (batch limit),
+`unavailable` (read failed or state changed), and `not_checked` (an earlier
+gate did not pass) cannot produce exit `0`. Counts are null if the scan did
+not yield a stable observation. Ctrl+C in this mode exits `130` without a
+passing report. Without the option, the command and report are unchanged.
+The same interruption behavior applies to `--require-recurring-dispatch-held`.
+
+The mode confirmation extends only the opt-in matched-workspace response to
+[`skill2workflow-workspace-readiness-0.2.0`](../schemas/workspace-readiness-0.2.0.schema.json).
+It retains the challenge, directory match and operational report, and adds the
+fixed loaded mode. Workspace-only requests retain their `0.1.0` response; the
+ordinary readiness GET is unchanged. Requests still fit the 256-byte bound
+and responses the 16 KiB bound. A successful observation does not freeze a
+process or its supervisor: recheck after every restart, and apply the hold to
+every standby. This check is for isolated recovery review, not a normal
+requirement for enabling production schedules.
+
+Keep traffic off on any refusal. For details or a workspace too large for
+the live check, use the [offline audit scan on a stopped copy](run-audit-consistency.md#scan-a-stopped-restored-copy)
+and retain its complete evidence before a separately reviewed cutover. Do
+not bypass a required policy, or infer that a provider action succeeded or
+should be replayed. The live scan is a point-in-time check, not a writer lock
+or a substitute for the [staged restore guard](backup-restore.md#require-a-clean-run-audit-before-publishing).
 
 ## 5. Review authenticated operational readiness
 
@@ -165,6 +273,11 @@ inputs, credentials, paths, or audit payloads. See
 
 For normal go-live verification, prefer the preceding `service-go-live-check`
 command so this protected read cannot run before the Doctor and Probe succeed.
+After an interrupted run, also check run-to-audit coverage. Use the
+[same-host cutover check](#require-complete-run-audit-coverage-after-recovery)
+or [remote audit diagnostics](remote-audit-consistency.md#check-coverage-without-exporting-run-identities).
+A valid audit chain and a ready service do not prove that every run event was
+recorded across both databases.
 
 ## 6. Publish and operate deliberately
 

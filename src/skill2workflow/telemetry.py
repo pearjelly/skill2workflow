@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import json
 import math
-import sqlite3
 import sys
 import threading
 import time
 from collections import Counter
-from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Optional, TextIO
+
+from ._sqlite_access import sqlite_connection
+from .storage import count_due_workflow_deadlines
 
 
 TELEMETRY_EVENT_SCHEMA_VERSION = "skill2workflow-operational-event-0.1.0"
@@ -32,6 +33,8 @@ _ROUTES = (
     "audit_integrity",
     "runtime_info",
     "recurring_schedule_list",
+    "recurring_schedule_edit_state",
+    "recurring_schedule_update_receipt",
     "recurring_schedule_create",
     "recurring_schedule_action",
     "recurring_schedule_update",
@@ -40,6 +43,7 @@ _ROUTES = (
     "recurring_schedule_dispatch_list",
     "recurring_schedule_dispatch_page",
     "recurring_schedule_dispatch_review",
+    "recurring_schedule_dispatch_run_review",
     "audit_consistency",
     "support_bundle",
     "run_list",
@@ -47,6 +51,8 @@ _ROUTES = (
     "audit_event_list",
     "run_detail",
     "workflow_trigger",
+    "trigger_receipt",
+    "trigger_run_review",
     "workflow_release",
     "workflow_release_target_review",
     "workflow_promotion",
@@ -79,10 +85,15 @@ _METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
 class RuntimeTelemetry:
     """Render aggregate runtime state in Prometheus text exposition format."""
 
-    def __init__(self, state_dir: Path, monotonic: Callable[[], float] = time.monotonic):
+    def __init__(
+        self, state_dir: Path, monotonic: Callable[[], float] = time.monotonic, *,
+        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ):
         self.state_dir = Path(state_dir)
         self._monotonic = monotonic
+        self._now = now
         self._started_at = monotonic()
+        self._last_deadline_sweep_at = self._started_at
         self._http_counts = Counter()
         # This is deliberately process-local and route-free.  The metrics
         # handler itself is excluded so a scrape reports the workload that was
@@ -145,6 +156,18 @@ class RuntimeTelemetry:
         with self._lock:
             return int(self._inflight_scheduler_dispatches)
 
+    def observe_workflow_deadline_sweep_completed(self) -> None:
+        """Record completion only after expiry and terminal audit repair succeed."""
+
+        with self._lock:
+            self._last_deadline_sweep_at = self._monotonic()
+
+    def workflow_deadline_sweep_age_seconds(self) -> float:
+        """Time since the last successful local sweep, or process startup."""
+
+        with self._lock:
+            return max(0.0, self._monotonic() - self._last_deadline_sweep_at)
+
     def aggregate(self, *, service_status: str, ready: bool, scheduler_lease_owned: bool) -> Dict[str, object]:
         """Return the fixed, value-free persisted aggregates used by snapshots.
 
@@ -187,7 +210,8 @@ class RuntimeTelemetry:
             "http_requests": http_requests,
         }
 
-    def render(self, *, service_status: str, ready: bool, scheduler_lease_owned: bool) -> str:
+    def render(self, *, service_status: str, ready: bool, scheduler_lease_owned: bool,
+               recurring_dispatch_enabled: bool = True) -> str:
         aggregate = self.aggregate(
             service_status=service_status,
             ready=ready,
@@ -203,6 +227,8 @@ class RuntimeTelemetry:
         http_requests = aggregate["http_requests"]
         inflight_requests = self.inflight_requests()
         inflight_scheduler_dispatches = self.inflight_scheduler_dispatches()
+        with self._connection("runs.sqlite3") as connection:
+            due_deadlines = count_due_workflow_deadlines(connection, self._now().isoformat())
         lines = [
             "# HELP skill2workflow_service_ready Whether the service is ready to accept workflow traffic.",
             "# TYPE skill2workflow_service_ready gauge",
@@ -210,6 +236,9 @@ class RuntimeTelemetry:
             "# HELP skill2workflow_scheduler_lease_owned Whether this process owns the scheduler lease.",
             "# TYPE skill2workflow_scheduler_lease_owned gauge",
             f"skill2workflow_scheduler_lease_owned {int(bool(scheduler_lease_owned))}",
+            "# HELP skill2workflow_recurring_dispatch_enabled Whether this process is configured to dispatch recurring schedules.",
+            "# TYPE skill2workflow_recurring_dispatch_enabled gauge",
+            f"skill2workflow_recurring_dispatch_enabled {int(bool(recurring_dispatch_enabled))}",
             "# HELP skill2workflow_service_uptime_seconds Monotonic process uptime in seconds.",
             "# TYPE skill2workflow_service_uptime_seconds gauge",
             f"skill2workflow_service_uptime_seconds {uptime:.3f}",
@@ -219,11 +248,20 @@ class RuntimeTelemetry:
             "# HELP skill2workflow_scheduler_dispatch_inflight Number of admitted recurring scheduler dispatches currently in flight.",
             "# TYPE skill2workflow_scheduler_dispatch_inflight gauge",
             f"skill2workflow_scheduler_dispatch_inflight {inflight_scheduler_dispatches}",
+            "# HELP skill2workflow_workflow_deadline_sweep_age_seconds Seconds since the last successful local deadline sweep or startup.",
+            "# TYPE skill2workflow_workflow_deadline_sweep_age_seconds gauge",
+            f"skill2workflow_workflow_deadline_sweep_age_seconds {self.workflow_deadline_sweep_age_seconds():.3f}",
             "# HELP skill2workflow_service_state Current service lifecycle state.",
             "# TYPE skill2workflow_service_state gauge",
         ]
         for status in ("starting", "ready", "draining", "stopped", "unknown"):
             lines.append(f'skill2workflow_service_state{{status="{status}"}} {int(status == lifecycle)}')
+        if due_deadlines is not None:
+            lines.extend([
+                "# HELP skill2workflow_workflow_deadline_due_runs Due waiting runs, capped at one sweep batch plus one.",
+                "# TYPE skill2workflow_workflow_deadline_due_runs gauge",
+                f"skill2workflow_workflow_deadline_due_runs {due_deadlines}",
+            ])
         lines.extend(self._status_metric("skill2workflow_workflows", workflow_counts))
         lines.extend(self._status_metric("skill2workflow_runs", run_counts))
         lines.extend(
@@ -271,7 +309,7 @@ class RuntimeTelemetry:
 
     def _connection(self, database: str):
         path = (self.state_dir / database).resolve()
-        return closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True))
+        return sqlite_connection(path, mode="ro")
 
     @staticmethod
     def _status_metric(name: str, counts):

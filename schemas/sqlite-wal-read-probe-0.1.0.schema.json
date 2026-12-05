@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/sqlite-wal-read-probe-0.1.0.schema.json",
+  "title": "skill2workflow disposable SQLite WAL read probe",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "outcome", "python_version", "sqlite_version", "sqlite_source_id", "cold_read", "live_snapshot", "failure"],
+  "properties": {
+    "schema_version": {"const": "skill2workflow-sqlite-wal-read-probe-0.1.0"},
+    "outcome": {"enum": ["no_failure_observed", "error_observed", "probe_unavailable"]},
+    "python_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+    "sqlite_version": {"type": "string", "minLength": 1, "maxLength": 64},
+    "sqlite_source_id": {"type": ["string", "null"], "pattern": "^[0-9A-Za-z: .+\\-]{1,128}$"},
+    "cold_read": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "wal_present_before", "shm_present_before", "failure"],
+      "properties": {
+        "status": {"$ref": "#/$defs/status"},
+        "wal_present_before": {"type": ["boolean", "null"]},
+        "shm_present_before": {"type": ["boolean", "null"]},
+        "failure": {"$ref": "#/$defs/failure"}
+      }
+    },
+    "live_snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "snapshot_stable", "fresh_read_sees_commit", "integrity", "failure"],
+      "properties": {
+        "status": {"$ref": "#/$defs/status"},
+        "snapshot_stable": {"type": ["boolean", "null"]},
+        "fresh_read_sees_commit": {"type": ["boolean", "null"]},
+        "integrity": {"enum": ["ok", "failed", "not_checked"]},
+        "failure": {"$ref": "#/$defs/failure"}
+      }
+    },
+    "failure": {"$ref": "#/$defs/failure"}
+  },
+  "$defs": {
+    "status": {"enum": ["passed", "failed", "not_checked"]},
+    "failure": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["operation", "category", "sqlite_errorcode", "indicator", "indicator_source"],
+      "properties": {
+        "operation": {"enum": ["setup", "cold_read", "live_snapshot", "writer_setup", "writer_commit"]},
+        "category": {"enum": ["sqlite_operational_error", "sqlite_database_error", "sqlite_error", "os_error", "other_error"]},
+        "sqlite_errorcode": {"type": ["integer", "null"], "minimum": 0, "maximum": 2147483647},
+        "indicator": {"enum": ["sqlite_io_error", "sqlite_lock_contention", "other_or_unknown"]},
+        "indicator_source": {"enum": ["error_code", "standard_message", "unavailable"]}
+      }
+    }
+  }
+}

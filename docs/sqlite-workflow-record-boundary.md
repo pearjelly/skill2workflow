@@ -25,6 +25,18 @@ alias updates likewise serialize all changed records before the update batch.
 Record fields, version lookup, alias semantics, artifact checksums, and the
 complete-list compatibility API remain unchanged.
 
+The SQLite alias index contains workflow IDs, alias names, and registry
+keys only. It is updated in the same transaction as registry publication,
+promotion, deprecation and replacement. Resolution decodes at most two
+matching published records to detect ambiguity, checks their metadata, and
+still uses the immutable artifact for execution.
+
+On first writable open of an older current-layout database, the service
+builds the index in one transaction without rewriting registry records.
+Read-only alias lookup can still scan the selected workflow on an older
+database without creating the index. Stop old writers before opening the
+upgraded workspace; mixed-version writes are not supported.
+
 ## Safety boundary
 
 The bound protects one durable SQLite registry document and its decode-time

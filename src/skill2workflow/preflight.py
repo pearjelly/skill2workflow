@@ -479,6 +479,37 @@ def _http_mapping_error_code(message: str) -> str:
     return "http_mapping_invalid"
 
 
+def check_scoped_http_requests(bindings, input_value, *, issue_fields=None):
+    """Check validated HTTP bindings once; optional field tokens stay out of the wire report."""
+    if not bindings:
+        return []
+    input_value = normalize_preflight_input(input_value)
+    issues, mapped = {}, {}
+    count = 0
+    for node_id, binding in bindings.items():
+        status = _http_request_status(binding, None)  # standalone; no service policy to infer
+        issue, fields = (None, ()) if status == "configured" else HTTP_REQUEST_PREFLIGHT_ISSUES[status]
+        if issue is not None and issue_fields is not None:
+            issue_fields[node_id] = fields
+        issues[node_id] = issue
+        if issue is None:
+            request = binding["request"]
+            mappings = request.get("input_mapping", [])
+            if len(mappings) > MAX_WORKFLOW_PREFLIGHT_MAPPINGS:
+                raise ValueError("gate HTTP request check exceeds the per-node mapping limit")
+            if mappings:
+                mapped[node_id] = request
+                count += len(mappings)
+    _check_mapping_budget(input_value, count)
+    for node_id, request in mapped.items():
+        issue, index = _http_mapping_failure(request, input_value)
+        issues[node_id] = issue
+        if issue is not None and issue_fields is not None:
+            issue_fields[node_id] = _mapping_failure_field(issue, index)
+    return [{"node_id": node_id, "status": "blocked" if issue else "passed", "issue": issue}
+            for node_id, issue in issues.items()]
+
+
 def build_workflow_release_preflight(workflow: Dict[str, object]) -> Dict[str, object]:
     """Validate one unpublished Workflow DSL document without storing it.
 
@@ -600,6 +631,7 @@ def _validate_target_record(
 def render_workflow_preflight_text(
     preflight: Dict[str, object], *, input_schema: object = None, local_nodes: Sequence[Dict[str, object]] = (),
     local_input: Optional[Dict[str, object]] = None, mapping_hints: Optional[MappingHints] = None,
+    generated_skill_step: bool = False,
 ) -> str:
     """Render a validated report, with optional hints from the exact local draft and input."""
 
@@ -619,6 +651,9 @@ def render_workflow_preflight_text(
             input_report["unknown_property_count"],
         ),
     ]
+    if generated_skill_step:
+        lines.insert(1, "Skill: no authored steps were selected. The only process step is the generated review step. "
+                        "Use --require-ordered-steps to reject it and see how to fix the source.")
     if input_report["status"] == "invalid":
         path = input_report.get("error_path")
         if not isinstance(path, list) or not 1 <= len(path) <= 16 or path[0] != "input":

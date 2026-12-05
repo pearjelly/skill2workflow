@@ -18,7 +18,7 @@ Start with the task paths below rather than reading every boundary in sequence.
 - [Skill workflow versions](skill-workflow-versions.md) — edit a Skill, compare and publish a new immutable version without editing generated JSON
 - [Examples](examples.md) — scenario gallery and repeatable inspection commands
 - [Workflow DSL contract](workflow-dsl-contract.md) — execution truth and schema
-- [Workflow bundles](workflow-bundles.md) — deterministic shareable artifacts
+- [Workflow bundles](workflow-bundles.md) — share an archive, verify what was reviewed, and publish it locally or to a service
 
 ## Operate one self-hosted instance
 

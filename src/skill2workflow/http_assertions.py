@@ -155,7 +155,10 @@ def skill_http_assertion_binding(config):
         if set(request) - {"url", "method", "headers", "timeout_ms", "allowed_origins", "input_mapping", "response_mode"}:
             raise ValueError()
         url = request.get("url")
-        if not isinstance(url, str) or len(url.encode("utf-8")) > 16384 or any(c in url for c in "\r\n\x00"):
+        if isinstance(url, str) and not url.startswith(("http://", "https://")) and url.lower().startswith(("http://", "https://")):
+            raise SkillHttpSchemeError()
+        if (not isinstance(url, str) or not url.startswith(("http://", "https://"))
+                or len(url.encode("utf-8")) > 16384 or any(c in url for c in "\r\n\x00")):
             raise ValueError()
         parsed = urlsplit(url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None or parsed.password is not None:

@@ -4,8 +4,10 @@ WORKDIR /build
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 COPY web ./web
+COPY schemas/service-config-0.2.0.schema.json ./schemas/service-config-0.2.0.schema.json
 COPY examples/control-plane-snapshot.json ./examples/control-plane-snapshot.json
 COPY examples/workflows ./examples/workflows
+COPY examples/skills ./examples/skills
 RUN python -m pip install --no-cache-dir "setuptools>=77.0.1" \
     && python -m pip wheel --no-deps --no-build-isolation --wheel-dir /wheelhouse .
 

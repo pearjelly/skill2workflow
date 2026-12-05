@@ -9,13 +9,35 @@ skill2workflow service-token-rotate \
   --config /srv/skill2workflow/config/service.json
 ```
 
-The command reads and validates the configured token file, creates a new
-cryptographically random token in the same private directory, and publishes it
-with an atomic `os.replace` after rechecking the original file identity. The
-replacement remains owner-only (`0600`) and the parent directory must remain a
-private, non-symlink directory. The old token is not returned and is invalid
-on the next request. The running service rereads the file per request, so no
-restart is required.
+The command acquires an exclusive, nonblocking lock on the private token
+directory, then reads and validates the configured token file. It creates a
+new cryptographically random token in the same directory and publishes it
+with an atomic `os.replace` after rechecking the original file identity and
+metadata. The replacement remains owner-only (`0600`), and the parent must
+remain a private, non-symlink directory. The old token is not returned and is
+invalid on the next request. The running service rereads the file per request,
+so no restart is required.
+
+Use a trusted, stable local directory on a host that supports directory locks
+and directory-relative publication. On Linux and macOS the lock is on the
+directory itself, so no lock file needs removal. If another rotation holds
+the directory lock, the command reports `service auth token rotation is already in progress`
+and exits without replacing the token. Coordinate the handoff with the other
+operator before attempting a separate rotation. There is no unlocked fallback
+and the lock does not coordinate external writers that do not use this command.
+
+If the directory sync fails after the replacement, the command reports that
+the token was already replaced but durability could not be confirmed. A
+change to the visible directory at publication is also reported separately.
+Inspect the current protected file and service before retrying; a failure exit
+does not mean the old token is still valid. Do not rename the directory while
+a rotation is running.
+
+If a request overlaps rotation and the token changes during the file read,
+authentication fails closed for that request. A subsequent request can use the
+new token. Rotation does not undo a request that already passed authentication
+and is executing; if a decision outcome is uncertain, inspect the run and audit
+evidence before submitting another decision.
 
 The command prints only this fixed result shape:
 

@@ -33,6 +33,38 @@ when the flag is omitted.
 The equivalent `control-runs --limit N` form uses the same bound for published
 workflow runs.
 
+## Local SQLite run discovery
+
+If you have an existing workspace but do not know the run ID, find waiting
+runs without starting the service or loading the full run state:
+
+```bash
+skill2workflow control-run-page \
+  --state-dir /srv/skill2workflow/quickstart/state \
+  --status waiting --max-items 25
+```
+
+This command uses the same
+[0.2.0 page contract](../schemas/run-list-0.2.0.schema.json) as the authenticated
+filtered route below. Use `--workflow-id` to narrow the search, and pass
+`window.next_cursor` as `--cursor` with the same filters to continue.
+`--max-items` accepts 1–100 (default 100). One SQLite read snapshot keeps
+the filtered total, counts and rows consistent within each page; subsequent
+pages see live changes, not a frozen inventory.
+
+The command requires a trusted, stable path to existing current-layout SQLite
+state. It opens only `runs.sqlite3` in read-only mode and does not initialize,
+migrate, acquire a lease or open the control/audit database. SQLite may use
+its ordinary WAL sidecars. The page contains identifiers, statuses and counts,
+not trigger values, full workflow documents, results, or credentials. A
+storage failure, invalid page filter or cursor, or printed output over 64 KiB
+exits one with `local run page unavailable` and no partial JSON. Try a smaller
+page when the output is too large. Legacy `control-runs` output is unchanged.
+
+Use the returned `run_id` with [redacted local review](run-detail.md#local-sqlite-review)
+to inspect the current gate before any decision. The listing does not prove
+which waiting event is current or grant approval authority.
+
 ## Authenticated service discovery
 
 Operators can discover run identifiers through the bounded read-only service
@@ -87,6 +119,7 @@ and returns the same redacted summaries with explicit `filters` and a bounded
 `window.next_cursor`. Pass that opaque cursor back as `cursor` to continue the
 same filtered view. Pages are ordered by durable update time and run ID; the
 total and fixed status counts describe the filter, not only the current page.
+Counts and rows share one SQLite read snapshot per page, not across pages.
 Supported statuses are `created`, `running`, `waiting`, `completed`, `failed`,
 `cancelled`, and `interrupted`. The route is read-only, requires no scheduler
 lease, rejects unknown or duplicate query fields, and remains capped at 100

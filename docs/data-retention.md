@@ -84,9 +84,22 @@ The apply path is copy-on-write:
 4. Recompute eligibility against the exact snapshot.
 5. Enable SQLite `secure_delete`, delete the fixed eligible rows, and run `VACUUM` on all three databases so removed payload bytes do not remain in the published database pages.
 6. Rebuild the retained SQLite audit chain after intentional audit-row deletion, then verify table layouts, integrity, workflow artifact checksums, marker, and empty lease state through a second private backup.
-7. Atomically rename the retained state into the requested output path.
+7. Atomically rename the retained state into the requested output path without
+   replacing an existing entry.
 
-Any failure before the final rename leaves the requested output absent and the source unchanged. Temporary full copies may have existed on the underlying filesystem; filesystem/SSD secure-erasure guarantees remain an infrastructure responsibility.
+A failure does not publish output or change the source. If another process
+created the output path after preflight, retention leaves that entry intact.
+Use a destination with the same atomic publication support required by
+[backup and restore](backup-restore.md#create-and-verify). Temporary full copies
+may have existed on the underlying filesystem; filesystem/SSD secure-erasure
+guarantees remain an infrastructure responsibility.
+
+The staged purge explicitly enables SQLite URI handling on the parent
+connection before attaching the retained run database with `mode=ro`. This
+does not depend on a build-time `USE_URI` default. Reserved/non-ASCII path
+characters are encoded in that attachment, and it remains read-only while
+audit rows are selected for deletion. Policy eligibility, recent/nonterminal
+preservation, copy-on-write publication and audit rebuilding are unchanged.
 
 ## Cutover, Rollback, And Actual Disposal
 

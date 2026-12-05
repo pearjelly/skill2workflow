@@ -85,6 +85,14 @@ SQLite chain verification itself also streams the ordered audit rows after a
 count-only query, so `audit-verify`, backup validation, and remote audit
 diagnostics do not materialize the complete history in memory. Opening a legacy
 audit table rebuilds its integrity columns through the same cursor path.
+The schema, count and streamed rows come from one SQLite read snapshot, so a
+concurrent append cannot make the reported count refer to a different chain
+head. A caller's existing transaction is neither committed nor rolled back by
+verification. Without one, the verifier releases its own read transaction on
+success or failure. The report describes that snapshot, not later changes;
+long verification may delay writers depending on SQLite journal mode.
+For `audit-evidence`, the bounded page is also read in that same snapshot; see
+[audit evidence export](audit-evidence.md).
 
 ## Boundary
 

@@ -39,7 +39,7 @@
           </label>
           <input id="filter-input" type="search" placeholder="Filter" aria-label="Filter rows" />
         </div>
-        <div id="status-pill" class="status-pill">Idle</div>
+        <div id="status-pill" class="status-pill" role="status" aria-live="polite" aria-atomic="true">Idle</div>
       </header>
 
       <section class="summary-band" aria-label="Summary">
@@ -68,6 +68,10 @@
       <section id="snapshot-scope" class="snapshot-scope" aria-live="polite">
         <strong id="snapshot-scope-title">No valid snapshot</strong>
         <span id="snapshot-scope-detail">Load an example or snapshot file to inspect its scope.</span>
+        <div id="pending-run-actions" class="pending-run-actions" hidden>
+          <span id="pending-run-action-status" role="status" aria-live="polite"></span>
+          <button id="review-pending-run" type="button">Review next run</button>
+        </div>
         <span id="service-status" class="service-status">Live service: static mode</span>
         <span id="run-page-status" class="run-page-status" aria-live="polite"></span>
         <span id="audit-page-status" class="run-page-status" aria-live="polite"></span>
@@ -302,14 +306,19 @@
             <strong>Human gate</strong>
             <p id="human-gate-status">Select a waiting live run to decide.</p>
             <div class="human-gate-buttons">
-              <button id="approve-run" type="button">Approve run</button>
-              <button id="reject-run" type="button">Reject run</button>
+              <button id="approve-run" type="button" aria-describedby="human-gate-status">Approve run</button>
+              <button id="reject-run" type="button" aria-describedby="human-gate-status">Reject run</button>
             </div>
           </section>
           <section id="run-cancel-actions" class="run-cancel-actions" hidden aria-live="polite">
             <strong>Run control</strong>
             <p id="run-cancel-status">Cancel is cooperative and may wait for the current connector attempt.</p>
             <button id="cancel-run" type="button">Cancel run</button>
+          </section>
+          <section id="run-action-review" class="run-cancel-actions" hidden aria-live="polite">
+            <strong>Run action outcome unknown</strong>
+            <p id="run-action-review-status">Review live run and audit evidence before enabling another action.</p>
+            <button id="review-run-action" type="button">I have reviewed the outcome</button>
           </section>
           <section id="workflow-explanation-actions" class="workflow-explanation-actions" hidden aria-live="polite">
             <strong>Workflow review</strong>

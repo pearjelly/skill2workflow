@@ -13,13 +13,12 @@ import tempfile
 import zipfile
 from email.parser import Parser
 from io import BytesIO
+from itertools import accumulate
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional
 
 
 MANIFEST_SCHEMA_VERSION = "skill2workflow-release-artifact-manifest-0.1.0"
-_MAX_RECEIPT_BYTES = 8 * 1024 * 1024
-_MISMATCH = "wheel does not match the expected release manifest"
 _PACKAGE_ROOT = "skill2workflow"
 _FORBIDDEN_PARTS = {"__pycache__", "pilot-evidence", "private", "secrets"}
 _FORBIDDEN_SUFFIXES = {
@@ -33,39 +32,56 @@ _FORBIDDEN_SUFFIXES = {
     ".sqlite3",
     ".token",
 }
-PACKAGED_UI_DATA_FILES = frozenset(
-    {
-        "data/share/skill2workflow/web/app.js",
-        "data/share/skill2workflow/web/control.css",
-        "data/share/skill2workflow/web/control.html",
-        "data/share/skill2workflow/web/control.js",
-        "data/share/skill2workflow/web/index.html",
-        "data/share/skill2workflow/web/editor-helper.js",
-        "data/share/skill2workflow/web/input-review.js",
-        "data/share/skill2workflow/web/styles.css",
-        "data/share/skill2workflow/web/vendor/litegraph-0.7.18/LICENSE",
-        "data/share/skill2workflow/web/vendor/litegraph-0.7.18/README.md",
-        "data/share/skill2workflow/web/vendor/litegraph-0.7.18/litegraph.css",
-        "data/share/skill2workflow/web/vendor/litegraph-0.7.18/litegraph.min.js",
-        "data/share/skill2workflow/examples/control-plane-snapshot.json",
-        "data/share/skill2workflow/examples/workflows/approval-flow.litegraph.json",
-        "data/share/skill2workflow/examples/workflows/approval-flow.workflow.json",
-        "data/share/skill2workflow/examples/workflows/customer-service-escalation.litegraph.json",
-        "data/share/skill2workflow/examples/workflows/customer-service-escalation.workflow.json",
-        "data/share/skill2workflow/examples/workflows/http-connector.litegraph.json",
-        "data/share/skill2workflow/examples/workflows/http-connector.workflow.json",
-        "data/share/skill2workflow/examples/workflows/http-action-flow.litegraph.json",
-        "data/share/skill2workflow/examples/workflows/http-action-flow.workflow.json",
-        "data/share/skill2workflow/examples/workflows/operations-analysis.litegraph.json",
-        "data/share/skill2workflow/examples/workflows/operations-analysis.workflow.json",
-        "data/share/skill2workflow/examples/workflows/risk-review.litegraph.json",
-        "data/share/skill2workflow/examples/workflows/risk-review.workflow.json",
-        "data/share/skill2workflow/examples/workflows/risk-routing.litegraph.json",
-        "data/share/skill2workflow/examples/workflows/risk-routing.workflow.json",
-        "data/share/skill2workflow/examples/workflows/sales-follow-up.litegraph.json",
-        "data/share/skill2workflow/examples/workflows/sales-follow-up.workflow.json",
-    }
+_MAX_RECEIPT_BYTES = 8 * 1024 * 1024
+_MISMATCH = "wheel does not match the expected release manifest"
+
+
+def _assets(*paths: str):
+    return frozenset("data/share/skill2workflow/" + path for path in paths)
+
+
+def _workflows(*names: str):
+    return _assets(*(f"examples/workflows/{name}.{kind}.json"
+                     for name in names for kind in ("workflow", "litegraph")))
+
+
+def _skills(*names: str):
+    return _assets(*(f"examples/skills/{name}/SKILL.md" for name in names))
+
+
+_INITIAL_SKILLS = _skills("approval-flow", "customer-service-escalation", "http-action-flow", "operations-analysis",
+                          "risk-review", "sales-follow-up", "two-stage-http")
+_RETRY_SKILL = _skills("http-operation-retry")
+PACKAGED_EXAMPLE_SKILL_FILES = _INITIAL_SKILLS | _RETRY_SKILL
+PACKAGED_SERVICE_CONFIG_SCHEMA = "data/share/skill2workflow/schemas/service-config-0.2.0.schema.json"
+
+# Append complete, observed data-area changes in order; never infer an old
+# wheel by subtracting optional files from today's allowlist. Within each
+# pair the first group is public UI data; the second is for the local CLI.
+_NONE = frozenset()
+_DATA_ADDITIONS = (
+    (_assets("web/app.js", "web/control.css", "web/control.html", "web/index.html", "web/styles.css",
+             "examples/control-plane-snapshot.json") |
+     _workflows("approval-flow", "customer-service-escalation", "http-connector", "operations-analysis",
+                "risk-review", "sales-follow-up"), _NONE),
+    (_assets(*(f"web/vendor/litegraph-0.7.18/{name}"
+               for name in ("LICENSE", "README.md", "litegraph.css", "litegraph.min.js"))), _NONE),
+    (_assets("web/control.js"), _NONE),
+    (_workflows("http-action-flow"), _NONE),
+    (_assets("web/input-review.js"), _NONE),
+    (_workflows("two-stage-http"), _INITIAL_SKILLS),
+    (_NONE, frozenset({PACKAGED_SERVICE_CONFIG_SCHEMA})),
+    (_workflows("http-operation-retry"), _RETRY_SKILL),
+    (_assets("web/editor-helper.js"), _NONE),
+    (_assets("web/editor-json.js"), _NONE),
 )
+_DATA_LAYOUTS = tuple(accumulate((ui | cli for ui, cli in _DATA_ADDITIONS), frozenset.union))
+# The DSL 0.2 mainline shipped the risk-routing example before the CLI example pack.
+_MAINLINE_UI_LAYOUT = (_DATA_LAYOUTS[4] | _workflows("risk-routing")
+                       | _assets("web/editor-helper.js"))
+_DATA_LAYOUTS += (_MAINLINE_UI_LAYOUT, _DATA_LAYOUTS[-1] | _MAINLINE_UI_LAYOUT)
+PACKAGED_DATA_FILES = _DATA_LAYOUTS[-1]
+PACKAGED_UI_DATA_FILES = frozenset().union(_MAINLINE_UI_LAYOUT, *(ui for ui, _ in _DATA_ADDITIONS))
 
 
 def _read_regular_bytes(path: Path, *, limit=None, expected_size=None):
@@ -92,11 +108,7 @@ def build_release_manifest(wheel: Path, *, expected_artifact=None) -> Dict[str, 
             if expected_artifact.get("filename") != wheel.name or type(expected_size) is not int or expected_size < 0:
                 raise RuntimeError(_MISMATCH)
         raw_wheel = _read_regular_bytes(wheel, expected_size=expected_size)
-        artifact = {
-            "filename": wheel.name,
-            "size_bytes": len(raw_wheel),
-            "sha256": hashlib.sha256(raw_wheel).hexdigest(),
-        }
+        artifact = {"filename": wheel.name, "size_bytes": len(raw_wheel), "sha256": hashlib.sha256(raw_wheel).hexdigest()}
         if expected_artifact is not None and artifact != expected_artifact:
             raise RuntimeError(_MISMATCH)
         # Bind the archive digest and member digests to the very same bytes,
@@ -124,7 +136,9 @@ def build_release_manifest(wheel: Path, *, expected_artifact=None) -> Dict[str, 
                     for name in names
                     if name.startswith(f"{data_root}/")
                 }
-                if data_members != PACKAGED_UI_DATA_FILES:
+                # Provenance for an existing wheel uses its original inventory.
+                # The current build qualifier separately requires all current assets.
+                if data_members not in _DATA_LAYOUTS:
                     raise RuntimeError("wheel data area contains unexpected or missing members")
 
             metadata_name = f"{dist_info}/METADATA"
@@ -183,7 +197,7 @@ def verify_current_wheel_sources(manifest: Dict[str, object], repo: Path) -> Non
             {key for key in entries if key.startswith(_PACKAGE_ROOT + "/")} != modules.keys()):
         raise RuntimeError("wheel runtime module inventory differs from checkout")
     prefix = f"{_PACKAGE_ROOT}-{manifest['distribution']['version']}.data/"
-    assets = {prefix + name: repo / name.removeprefix("data/share/skill2workflow/") for name in PACKAGED_UI_DATA_FILES}
+    assets = {prefix + name: repo / name.removeprefix("data/share/skill2workflow/") for name in PACKAGED_DATA_FILES}
     if {key for key in entries if key.startswith(prefix)} != assets.keys():
         raise RuntimeError("wheel is missing packaged assets required by the current checkout")
     for name, path in {**modules, **assets}.items():
@@ -222,7 +236,6 @@ def write_release_manifest(output: Path, manifest: Dict[str, object]) -> None:
 
 def verify_release_manifest(wheel: Path, expected: Path) -> Dict[str, object]:
     """Compare the whole receipt, including file order, without rewriting it."""
-
     def unique_object(pairs):
         obj = dict(pairs)
         if len(obj) != len(pairs):
@@ -239,13 +252,8 @@ def verify_release_manifest(wheel: Path, expected: Path) -> Dict[str, object]:
 
     try:
         raw = _read_regular_bytes(expected, limit=_MAX_RECEIPT_BYTES)
-        saved = json.loads(
-            raw.decode("utf-8"),
-            object_pairs_hook=unique_object,
-            parse_int=bounded_integer,
-            parse_float=non_integer,
-            parse_constant=non_integer,
-        )
+        saved = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                           parse_int=bounded_integer, parse_float=non_integer, parse_constant=non_integer)
         canonical = json.dumps(saved, sort_keys=True)
     except (OSError, ValueError, RecursionError):
         raise ValueError("invalid or unreadable expected manifest: use a regular UTF-8 JSON file up to 8 MiB") from None
@@ -261,31 +269,18 @@ def verify_release_manifest(wheel: Path, expected: Path) -> Dict[str, object]:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="release_manifest",
-        description="Create or verify a provenance manifest for one wheel.",
+        description="Create a value-free provenance manifest for one wheel.",
     )
     parser.add_argument("--wheel", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--output", type=Path, help="Write a new manifest")
-    mode.add_argument(
-        "--verify",
-        type=Path,
-        metavar="MANIFEST",
-        help="Compare with an existing trusted manifest without writing files",
-    )
+    mode.add_argument("--verify", type=Path, metavar="MANIFEST", help="Compare with an existing trusted manifest without writing files")
     args = parser.parse_args(argv)
     try:
         if args.verify is not None:
             manifest = verify_release_manifest(args.wheel, args.verify)
-            print(
-                json.dumps(
-                    {
-                        "status": "verified",
-                        "artifact_sha256": manifest["artifact"]["sha256"],
-                        "file_count": len(manifest["files"]),
-                    },
-                    indent=2,
-                )
-            )
+            print(json.dumps({"status": "verified", "artifact_sha256": manifest["artifact"]["sha256"],
+                              "file_count": len(manifest["files"])}, indent=2))
             return 0
         manifest = build_release_manifest(args.wheel)
         if args.output:

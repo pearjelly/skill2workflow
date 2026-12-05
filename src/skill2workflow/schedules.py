@@ -3,30 +3,49 @@
 from __future__ import annotations
 
 import copy
+import errno
 import heapq
 import hashlib
 import json
+import os
+import re
 import secrets
 import sqlite3
+import stat
+import threading
 import time
 from collections import deque
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
+from ._sqlite_access import sqlite_connection
 from .control_plane import LocalControlPlane
 from .state_layout import ensure_current_state_layout
-from .triggers import normalize_trigger_input
+from .triggers import (
+    MAX_IDEMPOTENCY_KEY_BYTES, normalize_trigger_input, trigger_request_fingerprint,
+    valid_trigger_idempotency_key,
+)
 
 
 SCHEDULE_SCHEMA_VERSION = "skill2workflow-schedule-0.1.0"
 RECURRING_SCHEDULE_SCHEMA_VERSION = "skill2workflow-schedule-0.2.0"
 LOCAL_SCHEDULE_LIST_SCHEMA_VERSION = "skill2workflow-local-schedule-list-0.1.0"
 LOCAL_SCHEDULE_DISPATCH_LIST_SCHEMA_VERSION = "skill2workflow-local-schedule-dispatch-list-0.1.0"
+RECURRING_DISPATCH_RUN_REVIEW_SCHEMA_VERSION = "skill2workflow-recurring-dispatch-run-review-0.1.0"
+RECURRING_SCHEDULE_EDIT_STATE_SCHEMA_VERSION = "skill2workflow-recurring-schedule-edit-state-0.1.0"
+MAX_RECURRING_SCHEDULE_EDIT_STATE_BYTES = 16 * 1024
+RECURRING_SCHEDULE_UPDATE_RECEIPT_SCHEMA_VERSION = "skill2workflow-recurring-schedule-update-receipt-0.1.0"
+MAX_RECURRING_SCHEDULE_UPDATE_RECEIPT_BYTES = 4096
+MAX_RECURRING_SCHEDULE_UPDATE_RECEIPTS = 1024
+_RECURRING_REVISION = re.compile(r"schedrev_[0-9a-f]{32}")
+_RECURRING_UPDATE_OPERATION = re.compile(r"schedop_[0-9a-f]{32}")
 MAX_LOCAL_SCHEDULE_LIST_ITEMS = 1000
 MAX_LOCAL_SCHEDULE_DISPATCH_LIST_ITEMS = 1000
 MAX_SCHEDULE_RUN_DUE_ITEMS = 100
+# The recurring formatter emits whole-second UTC with a +00:00 offset.
+MAX_RECURRING_KEY_PREFIX_BYTES = MAX_IDEMPOTENCY_KEY_BYTES - len(":2000-01-01T00:00:00+00:00")
 # An uncertain dispatch is never replayed automatically.  These fixed labels
 # let an operator persist what they learned while keeping the scheduler state
 # explicitly uncertain and requiring any follow-up action to remain manual.
@@ -46,7 +65,23 @@ ScheduleRunResult = Dict[str, object]
 
 
 class SchedulerLeaseError(ValueError):
-    """Raised when dispatch is attempted without the persisted scheduler lease."""
+    """Raised when a lease-owned scheduler operation cannot be admitted."""
+
+
+class ScheduleTriggerKeyError(ValueError):
+    """A schedule write would leave an unusable trigger idempotency key."""
+
+
+class ScheduleKeyRepairConflict(ValueError):
+    """A repair would replace an already usable key prefix."""
+
+
+class ScheduleRevisionConflict(ValueError):
+    """The observed recurring configuration has changed."""
+
+
+class ScheduleUpdateOperationConflict(ValueError):
+    """The update operation identifier already has a durable receipt."""
 
 
 class LocalScheduleStore:
@@ -66,7 +101,7 @@ class LocalScheduleStore:
             raise ValueError(
                 f"schedule file exceeds {MAX_SCHEDULE_FILE_BYTES} bytes"
             )
-        path.write_text(serialized, encoding="utf-8")
+        _write_schedule_document(path, serialized)
         return schedule
 
     def get_schedule(self, schedule_id: str) -> Schedule:
@@ -74,13 +109,13 @@ class LocalScheduleStore:
         if not path.exists():
             raise ValueError(f"schedule not found: {schedule_id}")
         return normalize_schedule_definition(
-            _read_schedule_document(path)
+            _read_schedule_document(path), persisted=True,
         )
 
     def list_schedules(self) -> List[Schedule]:
         schedules = []
         for path in sorted(self.schedules_dir.glob("*.json")):
-            schedules.append(normalize_schedule_definition(_read_schedule_document(path)))
+            schedules.append(normalize_schedule_definition(_read_schedule_document(path), persisted=True))
         return schedules
 
     def list_compact_bounded(self, max_items: int) -> Dict[str, object]:
@@ -95,7 +130,7 @@ class LocalScheduleStore:
         # avoidable memory pressure on large local schedule directories.
         for path in self.schedules_dir.glob("*.json"):
             schedule = normalize_schedule_definition(
-                _read_schedule_document(path)
+                _read_schedule_document(path), persisted=True,
             )
             total += 1
             compact, sort_key = _compact_schedule(schedule, "one_shot")
@@ -136,31 +171,28 @@ class LocalScheduleRunner:
                 raise ValueError("recurring schedules requires sqlite storage")
             schedule_id = str(definition.get("schedule", {}).get("id", ""))
             if schedule_id:
-                try:
-                    self.store.get_schedule(schedule_id)
-                except ValueError:
-                    pass
-                else:
+                if _path_entry_exists(self.store._schedule_path(schedule_id)):
                     raise ValueError(f"schedule already exists: {schedule_id}")
             return self.recurring_store.add(definition)
         if self.recurring_store is not None and isinstance(definition, dict):
             schedule_id = str(definition.get("schedule", {}).get("id", ""))
             if schedule_id:
-                try:
-                    self.recurring_store.get(schedule_id)
-                except ValueError:
-                    pass
-                else:
-                    raise ValueError(f"schedule already exists: {schedule_id}")
+                # Serialize the existence check and one-shot write with
+                # recurring creation on the shared scheduler database.
+                with self.recurring_store._connection() as connection:
+                    connection.execute("begin immediate")
+                    if connection.execute(
+                        "select 1 from recurring_schedules where schedule_id = ?",
+                        (schedule_id,),
+                    ).fetchone() is not None:
+                        raise ValueError(f"schedule already exists: {schedule_id}")
+                    return self.store.save(definition)
         return self.store.save(definition)
 
     def get_schedule(self, schedule_id: str) -> Schedule:
-        try:
+        if self.recurring_store is None or _path_entry_exists(self.store._schedule_path(schedule_id)):
             return self.store.get_schedule(schedule_id)
-        except ValueError:
-            if self.recurring_store is None:
-                raise
-            return self.recurring_store.get(schedule_id)
+        return self.recurring_store.get(schedule_id)
 
     def list_schedules(self) -> List[Schedule]:
         schedules = self.store.list_schedules()
@@ -271,7 +303,7 @@ class LocalScheduleRunner:
             selected = []
             for path in self.store.schedules_dir.glob("*.json"):
                 schedule = normalize_schedule_definition(
-                    _read_schedule_document(path)
+                    _read_schedule_document(path), persisted=True,
                 )
                 if not _is_due(schedule, now_at):
                     continue
@@ -294,7 +326,7 @@ class LocalScheduleRunner:
         due = []
         for path in sorted(self.store.schedules_dir.glob("*.json")):
             schedule = normalize_schedule_definition(
-                _read_schedule_document(path)
+                _read_schedule_document(path), persisted=True,
             )
             if not _is_due(schedule, now_at):
                 continue
@@ -313,24 +345,32 @@ class LocalScheduleRunner:
         if max_items is not None:
             _validate_dispatch_limit(max_items)
         dispatcher = None
-        lease_now = time.time() if lease_now_epoch is None else float(lease_now_epoch)
         if self.recurring_store is not None:
             dispatcher = RecurringScheduleDispatcher(
                 self.state_dir,
                 credential_provider=self.credential_provider,
                 lease_seconds=60,
             )
-            if not dispatcher.try_acquire(now_epoch=lease_now):
+            if not dispatcher.try_acquire(now_epoch=lease_now_epoch):
                 raise SchedulerLeaseError("scheduler lease is held by another dispatcher")
-            dispatcher.recover_stale_claims(now_epoch=lease_now)
         runs = []
         skipped = 0
         failures = 0
         processed = 0
+        lease_keeper = None
         try:
+            if dispatcher is not None:
+                lease_keeper = _ManualSchedulerLease(dispatcher, lease_now_epoch)
+                lease_keeper.start()
+                dispatcher.recover_stale_claims(now_epoch=lease_now_epoch, after_acquire=True)
+                lease_keeper.ensure_owned()
             for schedule in self.list_due_schedules(now_at, max_items=max_items):
+                if lease_keeper is not None:
+                    lease_keeper.ensure_owned()
                 trigger = _trigger_request(schedule)
                 response = self.control_plane.trigger_workflow(trigger)
+                if lease_keeper is not None:
+                    lease_keeper.ensure_owned()
                 updated = copy.deepcopy(schedule)
                 updated_schedule = updated["schedule"]
                 updated_schedule["status"] = "completed"
@@ -346,16 +386,21 @@ class LocalScheduleRunner:
 
             remaining = None if max_items is None else max_items - processed
             if dispatcher is not None and (remaining is None or remaining > 0):
+                lease_keeper.ensure_owned()
                 recurring_result = dispatcher.dispatch_due(
                     now_at,
-                    now_epoch=time.time() if lease_now_epoch is None else lease_now,
+                    now_epoch=lease_keeper.transaction_epoch(),
                     max_items=remaining,
+                    admit_trigger=lease_keeper.admit_trigger,
                 )
+                lease_keeper.ensure_owned()
                 runs.extend(recurring_result["runs"])
                 skipped = int(recurring_result["skipped"])
                 failures = int(recurring_result["failures"])
                 processed += int(recurring_result.get("processed", len(recurring_result["runs"])))
         finally:
+            if lease_keeper is not None:
+                lease_keeper.stop()
             if dispatcher is not None:
                 dispatcher.release()
 
@@ -375,22 +420,134 @@ class LocalScheduleRunner:
         return result
 
 
+class _ManualSchedulerLease:
+    """Renew one manual operation's lease and fail closed after renewal loss."""
+
+    def __init__(self, dispatcher, initial_epoch, *, purpose: str = "due processing"):
+        self.dispatcher = dispatcher
+        self.initial_epoch = None if initial_epoch is None else float(initial_epoch)
+        self.purpose = purpose
+        self.initial_monotonic = time.monotonic()
+        self._stop = threading.Event()
+        self._lost = threading.Event()
+        self._thread = None
+
+    def transaction_epoch(self) -> Optional[float]:
+        # In live operation the writer must sample its own time. An explicit
+        # historical clock remains available to deterministic local callers.
+        if self.initial_epoch is None:
+            return None
+        return self.initial_epoch + (time.monotonic() - self.initial_monotonic)
+
+    def start(self):
+        self._thread = threading.Thread(target=self._renew, name="skill2workflow-manual-lease", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join()
+
+    def _renew(self):
+        while not self._stop.wait(self.dispatcher.lease_seconds / 3):
+            try:
+                if not self.dispatcher.renew(now_epoch=self.transaction_epoch()):
+                    self._lost.set()
+                    return
+            except Exception:
+                self._lost.set()
+                return
+
+    def ensure_owned(self):
+        try:
+            owned = not self._lost.is_set() and self.dispatcher.has_lease(now_epoch=self.transaction_epoch())
+        except Exception:
+            owned = False
+        if not owned or self._lost.is_set():
+            self._lost.set()
+            raise SchedulerLeaseError(f"scheduler lease lost during {self.purpose}") from None
+
+    def admit_trigger(self):
+        try:
+            self.ensure_owned()
+            return True
+        except SchedulerLeaseError:
+            return False
+
+
+def _path_entry_exists(path: Path) -> bool:
+    """Include dangling symlinks and propagate filesystem access failures."""
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _write_schedule_document(path: Path, serialized: str) -> None:
+    """Update the existing inode only after the opened object is regular."""
+    try:
+        details = path.stat()
+    except FileNotFoundError:
+        details = None
+    if details is not None and not stat.S_ISREG(details.st_mode):
+        raise ValueError("schedule file must be a regular file")
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        descriptor = os.open(path, flags, 0o666)
+    except OSError as error:
+        # A FIFO with no reader reports ENXIO under nonblocking open.
+        if error.errno == errno.ENXIO and getattr(os, "O_NONBLOCK", 0):
+            raise ValueError("schedule file must be a regular file") from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError("schedule file must be a regular file")
+        os.ftruncate(descriptor, 0)
+        stream = os.fdopen(descriptor, "w", encoding="utf-8")
+        descriptor = None
+        with stream:
+            stream.write(serialized)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
 def _read_schedule_document(path: Path) -> object:
     """Read one local schedule JSON document through a bounded byte window."""
 
-    size = path.stat().st_size
-    if size > MAX_SCHEDULE_FILE_BYTES:
+    details = path.stat()
+    if not stat.S_ISREG(details.st_mode):
+        raise ValueError("schedule file must be a regular file")
+    if details.st_size > MAX_SCHEDULE_FILE_BYTES:
         raise ValueError(f"schedule file exceeds {MAX_SCHEDULE_FILE_BYTES} bytes")
-    # The stat is only an early rejection.  Re-check the actual read so a
-    # file that grows between stat/open cannot bypass the parser boundary.
-    with path.open("rb") as stream:
-        raw = stream.read(MAX_SCHEDULE_FILE_BYTES + 1)
+    # A checked path can be replaced before open.  Nonblocking open avoids
+    # waiting on a substituted FIFO where the platform supports it; validate
+    # the opened object before reading.  Regular-file symlinks remain valid.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    descriptor = os.open(path, flags)
+    try:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError("schedule file must be a regular file")
+        if opened.st_size > MAX_SCHEDULE_FILE_BYTES:
+            raise ValueError(f"schedule file exceeds {MAX_SCHEDULE_FILE_BYTES} bytes")
+        stream = os.fdopen(descriptor, "rb")
+        descriptor = None
+        with stream:
+            raw = stream.read(MAX_SCHEDULE_FILE_BYTES + 1)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
     if len(raw) > MAX_SCHEDULE_FILE_BYTES:
         raise ValueError(f"schedule file exceeds {MAX_SCHEDULE_FILE_BYTES} bytes")
-    return json.loads(raw.decode("utf-8"))
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise ValueError("schedule file cannot be decoded as JSON") from None
 
 
-def normalize_schedule_definition(definition: object) -> Schedule:
+def normalize_schedule_definition(definition: object, *, persisted: bool = False) -> Schedule:
     """Validate and normalize a one-shot local schedule document."""
 
     if not isinstance(definition, dict):
@@ -426,6 +583,15 @@ def normalize_schedule_definition(definition: object) -> Schedule:
         trigger_input = {}
     if not isinstance(trigger_input, dict):
         raise ValueError("schedule trigger input must be a JSON object")
+    key = (_optional_text(trigger_section, "idempotency_key") if persisted
+           else trigger_section.get("idempotency_key"))
+    if key is None or key == "":
+        key = f"{schedule_id}:{run_at}"
+    if not persisted and not valid_trigger_idempotency_key(key):
+        raise ScheduleTriggerKeyError(
+            f"trigger.idempotency_key must use 1-{MAX_IDEMPOTENCY_KEY_BYTES} ASCII letters, digits, "
+            "_, ., :, +, or -; set an explicit key if the schedule ID cannot be used"
+        )
     normalized_input = normalize_trigger_input(trigger_input, "schedule trigger input")
 
     return {
@@ -443,8 +609,7 @@ def normalize_schedule_definition(definition: object) -> Schedule:
         },
         "trigger": {
             "source": _schedule_source(schedule_id, _optional_text(trigger_section, "source")),
-            "idempotency_key": _optional_text(trigger_section, "idempotency_key")
-            or f"{schedule_id}:{run_at}",
+            "idempotency_key": key,
             "input": normalized_input,
         },
     }
@@ -733,7 +898,9 @@ class RecurringScheduleStore:
             raise ValueError(f"recurring schedule already exists: {schedule_id}")
         return normalized
 
-    def add_with_result(self, definition: object) -> Tuple[Schedule, bool]:
+    def add_with_result(
+        self, definition: object, *, lease_guard: Optional[Callable[[sqlite3.Connection], None]] = None,
+    ) -> Tuple[Schedule, bool]:
         """Create one recurring schedule, or replay an identical definition.
 
         The transaction is serialized with dispatcher claims.  An identical
@@ -744,8 +911,7 @@ class RecurringScheduleStore:
 
         normalized = normalize_recurring_schedule_definition(definition)
         schedule_id = str(normalized["schedule"]["id"])
-        with self._connection() as connection:
-            connection.execute("begin immediate")
+        with self._operator_write(lease_guard) as connection:
             retired = connection.execute(
                 "select 1 from recurring_schedule_tombstones where schedule_id = ?",
                 (schedule_id,),
@@ -761,11 +927,15 @@ class RecurringScheduleStore:
                 if _json_text(existing) == _json_text(normalized):
                     return existing, False
                 raise ValueError(f"recurring schedule already exists: {schedule_id}")
+            one_shot_path = self.state_dir / "schedules" / f"{_safe_schedule_id(schedule_id)}.json"
+            if _path_entry_exists(one_shot_path):
+                raise ValueError(f"schedule already exists: {schedule_id}")
             connection.execute(
                 "insert into recurring_schedules (schedule_id, definition_json, updated_at) values (?, ?, ?)",
                 (schedule_id, _json_text(normalized), _utc_now()),
             )
             _upsert_recurring_schedule_summary(connection, normalized)
+            _rotate_recurring_revision(connection, schedule_id)
         return normalized, True
 
     def update_with_result(
@@ -774,19 +944,22 @@ class RecurringScheduleStore:
         definition: object,
         *,
         expected_next_run_at: str,
+        expected_revision: Optional[str] = None,
+        operation_id: Optional[str] = None,
+        lease_guard: Optional[Callable[[sqlite3.Connection], None]] = None,
     ) -> Tuple[Schedule, bool]:
         """Update one definition without resetting durable dispatch progress.
 
         The caller must provide the ``next_run_at`` value it last observed.
         ``BEGIN IMMEDIATE`` serializes this compare-and-swap with scheduler
-        claims, so a stale operator cannot silently move a schedule backwards
-        or overwrite a concurrent update.  Runtime progress fields are always
-        copied from the persisted row; only author-controlled definition and
-        trigger fields are replaced.
+        claims, and an optional revision guards concurrent definition edits.
+        Runtime progress fields are copied from the persisted row; only
+        author-controlled definition and trigger fields are replaced.
         """
 
         normalized_id = str(schedule_id)
         _safe_schedule_id(normalized_id)
+        _validate_recurring_edit_operation(normalized_id, operation_id, expected_revision, expected_next_run_at)
         if not isinstance(expected_next_run_at, str) or not expected_next_run_at:
             raise ValueError("expected_next_run_at must be an ISO-8601 timestamp")
         expected = _normalize_aware_timestamp(
@@ -801,8 +974,7 @@ class RecurringScheduleStore:
         normalized = normalize_recurring_schedule_definition(definition)
         if str(normalized["schedule"]["id"]) != normalized_id:
             raise ValueError("recurring schedule definition id does not match path")
-        with self._connection() as connection:
-            connection.execute("begin immediate")
+        with self._operator_write(lease_guard, operation_id=operation_id) as connection:
             row = connection.execute(
                 "select definition_json from recurring_schedules where schedule_id = ?",
                 (normalized_id,),
@@ -813,6 +985,7 @@ class RecurringScheduleStore:
             current_next_run_at = str(existing["schedule"]["next_run_at"])
             if current_next_run_at != expected:
                 raise ValueError("recurring schedule update precondition failed")
+            _check_recurring_revision(connection, normalized_id, expected_revision)
 
             effective = copy.deepcopy(normalized)
             existing_schedule = existing["schedule"]
@@ -825,12 +998,8 @@ class RecurringScheduleStore:
             ):
                 effective_schedule[state_key] = existing_schedule[state_key]
             changed = _json_text(existing) != _json_text(effective)
-            if changed:
-                connection.execute(
-                    "update recurring_schedules set definition_json = ?, updated_at = ? where schedule_id = ?",
-                    (_json_text(effective), _utc_now(), normalized_id),
-                )
-                _upsert_recurring_schedule_summary(connection, effective)
+            _persist_recurring_edit(connection, normalized_id, effective, changed=changed,
+                                    operation_id=operation_id, expected_revision=expected_revision)
         return effective, changed
 
     def patch_with_result(
@@ -839,6 +1008,9 @@ class RecurringScheduleStore:
         patch: object,
         *,
         expected_next_run_at: str,
+        expected_revision: Optional[str] = None,
+        operation_id: Optional[str] = None,
+        lease_guard: Optional[Callable[[sqlite3.Connection], None]] = None,
     ) -> Tuple[Schedule, bool]:
         """Patch author-controlled schedule fields without accepting trigger data.
 
@@ -846,12 +1018,13 @@ class RecurringScheduleStore:
         therefore merges only the safe schedule fields into the persisted
         definition and keeps the trigger and durable dispatch progress intact.
         The compare-and-swap token is checked in the same ``BEGIN IMMEDIATE``
-        transaction as the write, so a stale operator cannot overwrite a
-        concurrent scheduler or operator update.
+        transaction as the write. The cursor fences dispatch progress; an
+        optional revision also fences concurrent definition edits.
         """
 
         normalized_id = str(schedule_id)
         _safe_schedule_id(normalized_id)
+        _validate_recurring_edit_operation(normalized_id, operation_id, expected_revision, expected_next_run_at)
         if not isinstance(expected_next_run_at, str) or not expected_next_run_at:
             raise ValueError("expected_next_run_at must be an ISO-8601 timestamp")
         expected = _normalize_aware_timestamp(
@@ -874,8 +1047,7 @@ class RecurringScheduleStore:
                 "recurring schedule patch has unknown fields: "
                 + ", ".join(sorted(unknown))
             )
-        with self._connection() as connection:
-            connection.execute("begin immediate")
+        with self._operator_write(lease_guard, operation_id=operation_id) as connection:
             row = connection.execute(
                 "select definition_json from recurring_schedules where schedule_id = ?",
                 (normalized_id,),
@@ -886,6 +1058,7 @@ class RecurringScheduleStore:
             current_next_run_at = str(existing["schedule"]["next_run_at"])
             if current_next_run_at != expected:
                 raise ValueError("recurring schedule patch precondition failed")
+            _check_recurring_revision(connection, normalized_id, expected_revision)
 
             candidate = copy.deepcopy(existing)
             candidate_schedule = candidate["schedule"]
@@ -896,20 +1069,53 @@ class RecurringScheduleStore:
                     "active" if patch["enabled"] else "disabled"
                 )
             effective = normalize_recurring_schedule_definition(candidate, persisted=True)
+            if effective["schedule"]["enabled"]:
+                validate_recurring_key_prefix(effective["trigger"]["idempotency_key_prefix"])
             changed = _json_text(existing) != _json_text(effective)
-            if changed:
-                connection.execute(
-                    "update recurring_schedules set definition_json = ?, updated_at = ? where schedule_id = ?",
-                    (_json_text(effective), _utc_now(), normalized_id),
-                )
-                _upsert_recurring_schedule_summary(connection, effective)
+            _persist_recurring_edit(connection, normalized_id, effective, changed=changed,
+                                    operation_id=operation_id, expected_revision=expected_revision)
         return effective, changed
+
+    def repair_key_prefix_with_result(
+        self, schedule_id: str, prefix: str, *, expected_next_run_at: str,
+        expected_revision: Optional[str] = None,
+        operation_id: Optional[str] = None,
+        lease_guard: Optional[Callable[[sqlite3.Connection], None]] = None,
+    ) -> Tuple[Schedule, bool]:
+        """Replace only an unusable prefix, or replay the same completed repair."""
+        schedule_id = _safe_schedule_id(schedule_id)
+        _validate_recurring_edit_operation(schedule_id, operation_id, expected_revision, expected_next_run_at)
+        validate_recurring_key_prefix(prefix)
+        if not isinstance(expected_next_run_at, str) or not expected_next_run_at:
+            raise ValueError("expected_next_run_at must be an ISO-8601 timestamp")
+        expected = _normalize_aware_timestamp(expected_next_run_at, "expected_next_run_at")
+        with self._operator_write(lease_guard, operation_id=operation_id) as connection:
+            row = connection.execute(
+                "select definition_json from recurring_schedules where schedule_id = ?", (schedule_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"recurring schedule not found: {schedule_id}")
+            definition = _load_recurring_definition(row[0])
+            if definition["schedule"]["next_run_at"] != expected:
+                raise ValueError("recurring schedule patch precondition failed")
+            _check_recurring_revision(connection, schedule_id, expected_revision)
+            existing = definition["trigger"]["idempotency_key_prefix"]
+            changed = existing != prefix
+            if changed and _valid_recurring_key_prefix(existing):
+                raise ScheduleKeyRepairConflict("recurring schedule key prefix is already usable")
+            if changed:
+                definition["trigger"]["idempotency_key_prefix"] = prefix
+            _persist_recurring_edit(connection, schedule_id, definition, changed=changed,
+                                    operation_id=operation_id, expected_revision=expected_revision)
+        return definition, changed
 
     def delete_with_result(
         self,
         schedule_id: str,
         *,
         expected_next_run_at: str,
+        expected_revision: Optional[str] = None,
+        lease_guard: Optional[Callable[[sqlite3.Connection], None]] = None,
     ) -> bool:
         """Retire one disabled schedule without deleting dispatch history.
 
@@ -928,8 +1134,9 @@ class RecurringScheduleStore:
             expected_next_run_at,
             "expected_next_run_at",
         )
-        with self._connection() as connection:
-            connection.execute("begin immediate")
+        with self._operator_write(lease_guard) as connection:
+            if expected_revision is not None:
+                validate_recurring_schedule_revision(expected_revision)
             tombstone = connection.execute(
                 "select 1 from recurring_schedule_tombstones where schedule_id = ?",
                 (normalized_id,),
@@ -946,6 +1153,7 @@ class RecurringScheduleStore:
             current_schedule = existing["schedule"]
             if str(current_schedule["next_run_at"]) != expected:
                 raise ValueError("recurring schedule delete precondition failed")
+            _check_recurring_revision(connection, normalized_id, expected_revision)
             if bool(current_schedule.get("enabled")) or str(
                 current_schedule.get("status", "")
             ) != "disabled":
@@ -964,11 +1172,40 @@ class RecurringScheduleStore:
                 "delete from recurring_schedule_summaries where schedule_id = ?",
                 (normalized_id,),
             )
+            connection.execute("delete from recurring_schedule_revisions where schedule_id = ?", (normalized_id,))
             connection.execute(
                 "delete from recurring_schedules where schedule_id = ?",
                 (normalized_id,),
             )
         return True
+
+    def get_edit_state(self, schedule_id: str) -> Optional[Dict[str, object]]:
+        """Read redacted configuration and both guards from one SQLite snapshot."""
+        schedule_id = _safe_schedule_id(schedule_id)
+        with sqlite_connection(self.db_path, mode="ro") as connection:
+            row = connection.execute(
+                """
+                select d.schedule_id,
+                       case when length(cast(s.workflow_id as blob)) <= 4096 then s.workflow_id end,
+                       case when length(cast(s.workflow_version as blob)) <= 4096 then s.workflow_version end,
+                       s.status, s.enabled,
+                       s.starts_at, s.next_run_at, s.interval_seconds, s.missed_run_policy, r.revision
+                from recurring_schedules d
+                left join recurring_schedule_summaries s using (schedule_id)
+                left join recurring_schedule_revisions r using (schedule_id)
+                where d.schedule_id = ?
+                """,
+                (schedule_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        report = dict(zip(("schedule_id", "workflow_id", "workflow_version", "status", "enabled",
+                           "starts_at", "next_run_at", "interval_seconds", "missed_run_policy", "revision"), row))
+        validate_recurring_schedule_revision(report["revision"])
+        if report["enabled"] not in (0, 1):
+            raise ValueError("recurring schedule edit state is invalid")
+        report["enabled"] = bool(report["enabled"])
+        return {"schema_version": RECURRING_SCHEDULE_EDIT_STATE_SCHEMA_VERSION, **report}
 
     def get(self, schedule_id: str) -> Schedule:
         with self._connection() as connection:
@@ -979,6 +1216,32 @@ class RecurringScheduleStore:
         if row is None:
             raise ValueError(f"recurring schedule not found: {schedule_id}")
         return _load_recurring_definition(row[0])
+
+    def get_update_receipt(self, operation_id: str) -> Optional[Dict[str, object]]:
+        """Read a recent outcome without reading the definition or acquiring a lease."""
+        validate_recurring_schedule_update_operation_id(operation_id)
+        with sqlite_connection(self.db_path, mode="ro") as connection:
+            row = connection.execute(
+                """
+                select schedule_id, previous_revision, revision, changed, committed_at
+                from recurring_schedule_update_receipts where operation_id = ?
+                """,
+                (operation_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        schedule_id, previous_revision, revision, changed, committed_at = row
+        if type(changed) is not int or changed not in (0, 1):
+            raise ValueError("recurring schedule update receipt is invalid")
+        report = {
+            "schema_version": RECURRING_SCHEDULE_UPDATE_RECEIPT_SCHEMA_VERSION,
+            "operation_id": operation_id, "schedule_id": schedule_id,
+            "previous_revision": previous_revision, "revision": revision,
+            "changed": bool(changed), "committed_at": committed_at,
+        }
+        if not valid_recurring_schedule_update_receipt(report, operation_id):
+            raise ValueError("recurring schedule update receipt is invalid")
+        return report
 
     def list(self) -> List[Schedule]:
         with self._connection() as connection:
@@ -1053,6 +1316,9 @@ class RecurringScheduleStore:
         enabled: bool,
         *,
         expected_next_run_at: Optional[str] = None,
+        expected_revision: Optional[str] = None,
+        operation_id: Optional[str] = None,
+        lease_guard: Optional[Callable[[sqlite3.Connection], None]] = None,
     ) -> Tuple[Schedule, bool]:
         """Set one recurring schedule state and report whether it changed.
 
@@ -1066,6 +1332,8 @@ class RecurringScheduleStore:
 
         if not isinstance(enabled, bool):
             raise ValueError("schedule enabled state must be a boolean")
+        normalized_id = str(schedule_id)
+        _validate_recurring_edit_operation(normalized_id, operation_id, expected_revision, expected_next_run_at)
         expected = None
         if expected_next_run_at is not None:
             if not isinstance(expected_next_run_at, str) or not expected_next_run_at:
@@ -1074,11 +1342,10 @@ class RecurringScheduleStore:
                 expected_next_run_at,
                 "expected_next_run_at",
             )
-        with self._connection() as connection:
-            connection.execute("begin immediate")
+        with self._operator_write(lease_guard, operation_id=operation_id) as connection:
             row = connection.execute(
                 "select definition_json from recurring_schedules where schedule_id = ?",
-                (str(schedule_id),),
+                (normalized_id,),
             ).fetchone()
             if row is None:
                 raise ValueError(f"recurring schedule not found: {schedule_id}")
@@ -1087,16 +1354,16 @@ class RecurringScheduleStore:
                 definition["schedule"]["next_run_at"]
             ) != expected:
                 raise ValueError("recurring schedule action precondition failed")
+            _check_recurring_revision(connection, normalized_id, expected_revision)
+            if enabled:
+                validate_recurring_key_prefix(definition["trigger"]["idempotency_key_prefix"])
             previous_enabled = bool(definition["schedule"].get("enabled", False))
             changed = previous_enabled != enabled
             if changed:
                 definition["schedule"]["enabled"] = enabled
                 definition["schedule"]["status"] = "active" if enabled else "disabled"
-                connection.execute(
-                    "update recurring_schedules set definition_json = ?, updated_at = ? where schedule_id = ?",
-                    (_json_text(definition), _utc_now(), str(schedule_id)),
-                )
-                _upsert_recurring_schedule_summary(connection, definition)
+            _persist_recurring_edit(connection, normalized_id, definition, changed=changed,
+                                    operation_id=operation_id, expected_revision=expected_revision)
         return definition, changed
 
     def list_dispatches(self, schedule_id: str = "") -> List[Dict[str, object]]:
@@ -1249,6 +1516,7 @@ class RecurringScheduleStore:
         *,
         expected_completed_at: str,
         outcome: str,
+        lease_guard: Optional[Callable[[sqlite3.Connection], None]] = None,
     ) -> Tuple[Dict[str, object], bool]:
         """Persist one explicit operator review without changing dispatch state.
 
@@ -1264,8 +1532,7 @@ class RecurringScheduleStore:
             expected_completed_at, "expected_completed_at"
         )
         normalized_outcome = _validate_dispatch_review_outcome(outcome)
-        with self._connection() as connection:
-            connection.execute("begin immediate")
+        with self._operator_write(lease_guard) as connection:
             row = connection.execute(
                 "select record_json from schedule_dispatches where dispatch_id = ?",
                 (normalized_id,),
@@ -1321,14 +1588,51 @@ class RecurringScheduleStore:
             raise ValueError("recurring dispatch review not found")
         return _dispatch_review_projection(record, changed=False)
 
+    def lookup_dispatch_trigger_binding(self, dispatch_id: str) -> Optional[Tuple[str, str]]:
+        """Read the private claim-time scope without loading any trigger input."""
+        normalized = _safe_dispatch_id(dispatch_id)
+        with sqlite_connection(self.db_path, mode="ro") as connection:
+            row = connection.execute(
+                """
+                select b.workflow_id, b.request_fingerprint
+                from dispatch_trigger_bindings b join schedule_dispatches d using (dispatch_id)
+                where b.dispatch_id = ? and d.status in ('claimed', 'completed', 'failed', 'uncertain')
+                  and length(cast(b.workflow_id as blob)) between 1 and 512
+                  and length(cast(b.request_fingerprint as blob)) = 64
+                """,
+                (normalized,),
+            ).fetchone()
+        if row is None or not all(isinstance(item, str) for item in row):
+            return None
+        workflow_id, fingerprint = row
+        if any(char not in "0123456789abcdef" for char in fingerprint):
+            return None
+        return workflow_id, fingerprint
+
     def _initialize(self) -> None:
         with self._connection() as connection:
+            connection.execute("begin immediate")
             connection.execute(
                 """
                 create table if not exists recurring_schedules (
                     schedule_id text primary key,
                     definition_json text not null,
                     updated_at text not null
+                )
+                """
+            )
+            _initialize_recurring_revisions(connection)
+            connection.execute(
+                """
+                create table if not exists recurring_schedule_update_receipts (
+                    sequence integer primary key,
+                    operation_id text not null unique check(length(operation_id) = 40),
+                    schedule_id text not null check(length(schedule_id) between 1 and 128),
+                    previous_revision text not null check(length(previous_revision) = 41),
+                    revision text not null check(length(revision) = 41),
+                    changed integer not null check(changed in (0, 1)),
+                    committed_at text not null check(length(committed_at) = 25),
+                    check((previous_revision <> revision) = changed)
                 )
                 """
             )
@@ -1411,6 +1715,16 @@ class RecurringScheduleStore:
             )
             connection.execute(
                 """
+                create table if not exists dispatch_trigger_bindings (
+                    dispatch_id text primary key not null,
+                    workflow_id text not null,
+                    request_fingerprint text not null,
+                    foreign key (dispatch_id) references schedule_dispatches(dispatch_id) on delete cascade
+                )
+                """
+            )
+            connection.execute(
+                """
                 create table if not exists scheduler_leases (
                     lease_name text primary key,
                     owner_id text not null,
@@ -1422,38 +1736,38 @@ class RecurringScheduleStore:
     def _connection(self):
         return _scheduler_connection(self.db_path)
 
+    @contextmanager
+    def _operator_write(
+        self, lease_guard: Optional[Callable[[sqlite3.Connection], None]], *, operation_id: Optional[str] = None,
+    ):
+        with self._connection() as connection:
+            connection.execute("begin immediate")
+            if lease_guard is not None:
+                lease_guard(connection)
+            if operation_id is not None and connection.execute(
+                "select 1 from recurring_schedule_update_receipts where operation_id = ?", (operation_id,),
+            ).fetchone() is not None:
+                raise ScheduleUpdateOperationConflict("recurring schedule update operation already recorded")
+            yield connection
 
-class RecurringScheduleDispatcher:
-    """Claim and execute recurring occurrences under one persisted SQLite lease."""
+
+class _SchedulerLease:
+    """Own the shared SQLite scheduler lease without initializing run execution."""
 
     LEASE_NAME = "recurring-dispatcher"
 
-    def __init__(
-        self,
-        state_dir: Path,
-        credential_provider=None,
-        owner_id: str = "",
-        lease_seconds: int = 10,
-        connector_runtime=None,
-    ):
+    def __init__(self, state_dir: Path, *, owner_id: str = "", lease_seconds: int = 10):
         self.state_dir = Path(state_dir)
         self.store = RecurringScheduleStore(self.state_dir)
         self.owner_id = str(owner_id or f"owner_{secrets.token_hex(8)}")
         if isinstance(lease_seconds, bool) or not isinstance(lease_seconds, int) or lease_seconds < 2:
             raise ValueError("scheduler lease_seconds must be an integer of at least 2")
         self.lease_seconds = lease_seconds
-        self.control_plane = LocalControlPlane(
-            self.state_dir,
-            storage="sqlite",
-            credential_provider=credential_provider,
-            connector_runtime=connector_runtime,
-            execution_owner=self.owner_id,
-        )
 
-    def try_acquire(self, now_epoch: float) -> bool:
-        now_value = float(now_epoch)
+    def try_acquire(self, now_epoch: Optional[float] = None) -> bool:
         with self.store._connection() as connection:
             connection.execute("begin immediate")
+            now_value = _scheduler_epoch(now_epoch)
             row = connection.execute(
                 "select owner_id, expires_at from scheduler_leases where lease_name = ?",
                 (self.LEASE_NAME,),
@@ -1472,9 +1786,10 @@ class RecurringScheduleDispatcher:
             )
         return True
 
-    def renew(self, now_epoch: float) -> bool:
-        now_value = float(now_epoch)
+    def renew(self, now_epoch: Optional[float] = None) -> bool:
         with self.store._connection() as connection:
+            connection.execute("begin immediate")
+            now_value = _scheduler_epoch(now_epoch)
             cursor = connection.execute(
                 """
                 update scheduler_leases
@@ -1485,13 +1800,18 @@ class RecurringScheduleDispatcher:
             )
         return cursor.rowcount == 1
 
-    def has_lease(self, now_epoch: float) -> bool:
+    def has_lease(self, now_epoch: Optional[float] = None) -> bool:
         with self.store._connection() as connection:
-            row = connection.execute(
-                "select owner_id, expires_at from scheduler_leases where lease_name = ?",
-                (self.LEASE_NAME,),
-            ).fetchone()
-        return bool(row and str(row[0]) == self.owner_id and float(row[1]) > float(now_epoch))
+            return self._owns_lease(connection, now_epoch)
+
+    def has_current_lease(self) -> bool:
+        """Check expiry after reading the lease, not before a possible lock wait."""
+        return self.has_lease()
+
+    def require_current_lease(self, connection: sqlite3.Connection) -> None:
+        """Verify ownership after the caller takes the SQLite writer lock."""
+        if not self._owns_lease(connection, None):
+            raise SchedulerLeaseError("scheduler lease is not held by this dispatcher")
 
     def release(self) -> None:
         with self.store._connection() as connection:
@@ -1500,15 +1820,56 @@ class RecurringScheduleDispatcher:
                 (self.LEASE_NAME, self.owner_id),
             )
 
+    def _owns_lease(self, connection, now_epoch: Optional[float]) -> bool:
+        row = connection.execute(
+            "select owner_id, expires_at from scheduler_leases where lease_name = ?",
+            (self.LEASE_NAME,),
+        ).fetchone()
+        now = _scheduler_epoch(now_epoch)
+        return bool(row and str(row[0]) == self.owner_id and float(row[1]) > now)
+
+
+def _scheduler_epoch(now_epoch: Optional[float]) -> float:
+    return time.time() if now_epoch is None else float(now_epoch)
+
+
+class RecurringScheduleDispatcher(_SchedulerLease):
+    """Claim and execute recurring occurrences under one persisted SQLite lease."""
+
+    def __init__(
+        self,
+        state_dir: Path,
+        credential_provider=None,
+        owner_id: str = "",
+        lease_seconds: int = 10,
+        connector_runtime=None,
+    ):
+        super().__init__(state_dir, owner_id=owner_id, lease_seconds=lease_seconds)
+        self.control_plane = LocalControlPlane(
+            self.state_dir,
+            storage="sqlite",
+            credential_provider=credential_provider,
+            connector_runtime=connector_runtime,
+            execution_owner=self.owner_id,
+        )
+
     def claim_due(
-        self, now: str, now_epoch: float, max_items: int = None
+        self, now: str, now_epoch: Optional[float] = None, max_items: int = None,
     ) -> List[Dict[str, object]]:
+        return [record for record, _ in self._claim_due_with_bindings(now, now_epoch, max_items=max_items)]
+
+    def _claim_due_with_bindings(
+        self, now: str, now_epoch: Optional[float], max_items: int = None, *,
+        claim_guard: Optional[Callable[[], None]] = None,
+    ) -> List[Tuple[Dict[str, object], str]]:
         now_at = _normalize_timestamp(now, "now")
-        now_value = float(now_epoch)
         if max_items is not None:
             _validate_dispatch_limit(max_items)
         with self.store._connection() as connection:
             connection.execute("begin immediate")
+            if claim_guard is not None:
+                claim_guard()
+            now_value = _scheduler_epoch(now_epoch)
             if not self._owns_lease(connection, now_value):
                 raise SchedulerLeaseError("scheduler lease is not held by this dispatcher")
             rows = connection.execute(
@@ -1566,6 +1927,17 @@ class RecurringScheduleDispatcher:
                     )
                 except sqlite3.IntegrityError:
                     continue
+                fingerprint = ""
+                if status == "claimed":
+                    request = _recurring_trigger_request(definition, scheduled_for)
+                    fingerprint = trigger_request_fingerprint(request)
+                    connection.execute(
+                        """
+                        insert into dispatch_trigger_bindings (dispatch_id, workflow_id, request_fingerprint)
+                        values (?, ?, ?)
+                        """,
+                        (record["dispatch_id"], request["workflow_id"], fingerprint),
+                    )
                 schedule["next_run_at"] = next_run_at
                 schedule["last_scheduled_for"] = scheduled_for
                 connection.execute(
@@ -1573,26 +1945,47 @@ class RecurringScheduleDispatcher:
                     (_json_text(definition), _utc_now(), str(schedule_id)),
                 )
                 _upsert_recurring_schedule_summary(connection, definition)
-                claimed.append(record)
+                claimed.append((record, fingerprint))
                 if max_items is not None and len(claimed) >= max_items:
                     break
+            if claimed:
+                if now_epoch is None:
+                    self.require_current_lease(connection)
+                if claim_guard is not None:
+                    claim_guard()
         return claimed
 
     def dispatch_due(
-        self, now: str, now_epoch: float, max_items: int = None
+        self, now: str, now_epoch: Optional[float] = None, max_items: int = None, admit_trigger=None, *,
+        claim_guard: Optional[Callable[[], None]] = None,
     ) -> ScheduleRunResult:
         if max_items is not None:
             _validate_dispatch_limit(max_items)
-        claims = self.claim_due(now, now_epoch, max_items=max_items)
+        claims = self._claim_due_with_bindings(
+            now, now_epoch, max_items=max_items, claim_guard=claim_guard,
+        )
         runs = []
         skipped = 0
         failures = 0
-        for claim in claims:
+        admission_closed = False
+        for claim, fingerprint in claims:
             if claim["status"] == "skipped":
                 skipped += int(claim["coalesced_occurrences"])
                 continue
-            schedule = self.store.get(str(claim["schedule_id"]))
-            request = _recurring_trigger_request(schedule, str(claim["scheduled_for"]))
+            if admission_closed or (admit_trigger is not None and not admit_trigger()):
+                admission_closed = True
+                self._finish_claim(claim, "uncertain", error_type="DispatchNotAdmitted")
+                continue
+            try:
+                schedule = self.store.get(str(claim["schedule_id"]))
+                request = _recurring_trigger_request(schedule, str(claim["scheduled_for"]))
+                matches = trigger_request_fingerprint(request) == fingerprint
+            except (OSError, sqlite3.Error, TypeError, ValueError, RecursionError):
+                self._finish_claim(claim, "uncertain", error_type="DispatchRequestUnavailable")
+                continue
+            if not matches:
+                self._finish_claim(claim, "uncertain", error_type="DispatchRequestChanged")
+                continue
             try:
                 response = self.control_plane.trigger_workflow(request)
             except Exception as error:
@@ -1626,15 +2019,21 @@ class RecurringScheduleDispatcher:
             result["processed"] = len(claims)
         return result
 
-    def recover_stale_claims(self, now_epoch: float, max_items: int = None) -> int:
-        now_value = float(now_epoch)
+    def recover_stale_claims(
+        self, now_epoch: Optional[float] = None, max_items: int = None, *, after_acquire: bool = False,
+    ) -> int:
+        """Recover expired claims, or all preexisting claims before activating a newly held lease."""
+
         if max_items is not None:
             _validate_dispatch_limit(max_items)
         with self.store._connection() as connection:
             connection.execute("begin immediate")
+            now_value = _scheduler_epoch(now_epoch)
             if not self._owns_lease(connection, now_value):
                 raise SchedulerLeaseError("scheduler lease is not held by this dispatcher")
-            rows = _iter_stale_claim_rows(connection, now_value)
+            # Before activation, no claim can belong to the new generation.
+            # The former owner's claim deadline can outlive its global lease.
+            rows = _iter_stale_claim_rows(connection, now_value, after_acquire=after_acquire)
             recovered = 0
             for dispatch_id, raw_record in rows:
                 record = json.loads(str(raw_record))
@@ -1647,6 +2046,8 @@ class RecurringScheduleDispatcher:
                 recovered += 1
                 if max_items is not None and recovered >= max_items:
                     break
+            if recovered and now_epoch is None:
+                self.require_current_lease(connection)
         return recovered
 
     def _finish_claim(
@@ -1679,6 +2080,9 @@ class RecurringScheduleDispatcher:
             )
             if cursor.rowcount != 1:
                 return
+            if status == "uncertain":
+                # As in stale-claim recovery, retain the prior last-run fields.
+                return
             definition = self.store.get(str(claim["schedule_id"]))
             schedule = definition["schedule"]
             if str(schedule["last_scheduled_for"]) == str(claim["scheduled_for"]):
@@ -1690,15 +2094,16 @@ class RecurringScheduleDispatcher:
                 )
                 _upsert_recurring_schedule_summary(connection, definition)
 
-    def _owns_lease(self, connection, now_epoch: float) -> bool:
-        row = connection.execute(
-            "select owner_id, expires_at from scheduler_leases where lease_name = ?",
-            (self.LEASE_NAME,),
-        ).fetchone()
-        return bool(
-            row
-            and str(row[0]) == self.owner_id
-            and float(row[1]) > float(now_epoch)
+def _valid_recurring_key_prefix(prefix: object) -> bool:
+    return (isinstance(prefix, str) and len(prefix) <= MAX_RECURRING_KEY_PREFIX_BYTES
+            and "+" not in prefix and valid_trigger_idempotency_key(prefix))
+
+
+def validate_recurring_key_prefix(prefix: object) -> None:
+    if not _valid_recurring_key_prefix(prefix):
+        raise ScheduleTriggerKeyError(
+            f"trigger.idempotency_key_prefix must use 1-{MAX_RECURRING_KEY_PREFIX_BYTES} ASCII letters, "
+            "digits, _, ., :, or -; set an explicit prefix if the schedule ID cannot be used"
         )
 
 
@@ -1753,14 +2158,16 @@ def normalize_recurring_schedule_definition(definition: object, persisted: bool 
         _required_text(schedule, "starts_at", "schedule.starts_at"),
         "schedule.starts_at",
     )
-    prefix = str(trigger.get("idempotency_key_prefix") or schedule_id)
-    if (
-        not 1 <= len(prefix) <= 128
-        or any(not (char.isalnum() or char in {"-", "_", ".", ":"}) for char in prefix)
-    ):
-        raise ValueError(
-            "trigger.idempotency_key_prefix must contain 1-128 safe characters"
-        )
+    if persisted:
+        # Keep historically accepted values readable for inspection, disable,
+        # and explicit repair. Never silently choose a replacement key.
+        prefix = str(trigger.get("idempotency_key_prefix") or schedule_id)
+        if (not 1 <= len(prefix) <= 128
+                or any(not (char.isalnum() or char in {"-", "_", ".", ":"}) for char in prefix)):
+            raise ValueError("recurring schedule stored key prefix is invalid")
+    else:
+        prefix = trigger.get("idempotency_key_prefix", schedule_id)
+        validate_recurring_key_prefix(prefix)
     input_value = trigger.get("input", {})
     if not isinstance(input_value, dict):
         raise ValueError("recurring schedule trigger input must be an object")
@@ -1817,9 +2224,13 @@ def _recurring_trigger_request(schedule: Schedule, scheduled_for: str) -> Dict[s
     }
 
 
-def _iter_stale_claim_rows(connection, now_epoch: float):
+def _iter_stale_claim_rows(connection, now_epoch: float, *, after_acquire: bool = False):
     """Return a cursor for stale claims without materializing the result set."""
 
+    if after_acquire:
+        return connection.execute(
+            "select dispatch_id, record_json from schedule_dispatches where status = 'claimed'"
+        )
     return connection.execute(
         """
         select dispatch_id, record_json from schedule_dispatches
@@ -1856,6 +2267,173 @@ def _dispatch_id(schedule_id: str, scheduled_for: str) -> str:
 
 def _json_text(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def validate_recurring_schedule_revision(value: object) -> None:
+    if not isinstance(value, str) or _RECURRING_REVISION.fullmatch(value) is None:
+        raise ValueError("expected_revision must be an opaque recurring schedule revision")
+
+
+def validate_recurring_schedule_update_operation_id(value: object) -> None:
+    if not isinstance(value, str) or _RECURRING_UPDATE_OPERATION.fullmatch(value) is None:
+        raise ValueError("operation_id must be an opaque recurring schedule update identifier")
+
+
+def validate_recurring_schedule_update_operation(
+    operation_id: object, expected_revision: object, expected_next_run_at: object,
+) -> None:
+    validate_recurring_schedule_update_operation_id(operation_id)
+    if expected_revision is None:
+        raise ValueError("operation_id requires expected_revision")
+    if expected_next_run_at is None:
+        raise ValueError("operation_id requires expected_next_run_at")
+    validate_recurring_schedule_revision(expected_revision)
+
+
+def _validate_recurring_edit_operation(
+    schedule_id: str, operation_id: Optional[str], expected_revision: Optional[str], expected_next_run_at: Optional[str],
+) -> None:
+    if operation_id is not None:
+        validate_recurring_schedule_update_operation(operation_id, expected_revision, expected_next_run_at)
+        _safe_schedule_id(schedule_id)
+        if len(schedule_id) > 128:
+            raise ValueError("schedule_id is too long for an update receipt")
+
+
+def valid_recurring_schedule_update_receipt(report: object, operation_id: str) -> bool:
+    if not isinstance(report, dict) or set(report) != {
+        "schema_version", "operation_id", "schedule_id", "previous_revision",
+        "revision", "changed", "committed_at",
+    }:
+        return False
+    if (report["schema_version"] != RECURRING_SCHEDULE_UPDATE_RECEIPT_SCHEMA_VERSION
+            or report["operation_id"] != operation_id or type(report["changed"]) is not bool
+            or report["changed"] != (report["previous_revision"] != report["revision"])):
+        return False
+    schedule_id, committed_at = report["schedule_id"], report["committed_at"]
+    if (not isinstance(schedule_id, str) or not 1 <= len(schedule_id) <= 128
+            or not isinstance(committed_at, str) or len(committed_at) != 25):
+        return False
+    try:
+        _safe_schedule_id(schedule_id)
+        validate_recurring_schedule_update_operation_id(operation_id)
+        validate_recurring_schedule_revision(report["previous_revision"])
+        validate_recurring_schedule_revision(report["revision"])
+        return _normalize_aware_timestamp(committed_at, "committed_at") == committed_at
+    except (ValueError, OverflowError):
+        return False
+
+
+def valid_recurring_schedule_edit_state(report: object, schedule_id: str) -> bool:
+    if not isinstance(report, dict) or set(report) != {
+        "schema_version", "schedule_id", "workflow_id", "workflow_version", "status", "enabled",
+        "starts_at", "next_run_at", "interval_seconds", "missed_run_policy", "revision",
+    }:
+        return False
+    if (report["schema_version"] != RECURRING_SCHEDULE_EDIT_STATE_SCHEMA_VERSION
+            or report["schedule_id"] != schedule_id or not isinstance(report["enabled"], bool)
+            or report["status"] != ("active" if report["enabled"] else "disabled")
+            or type(report["interval_seconds"]) is not int or not 1 <= report["interval_seconds"] <= 31536000
+            or report["missed_run_policy"] not in ("latest", "skip")):
+        return False
+    for field, limit in (("workflow_id", 4096), ("workflow_version", 4096), ("starts_at", 64), ("next_run_at", 64)):
+        value = report[field]
+        if (not isinstance(value, str) or not 1 <= len(value) <= limit or any(
+            ord(char) < 0x20 or ord(char) == 0x7f or 0xd800 <= ord(char) <= 0xdfff for char in value
+        )):
+            return False
+    try:
+        validate_recurring_schedule_revision(report["revision"])
+        return all(_normalize_aware_timestamp(report[field], field) == report[field]
+                   for field in ("starts_at", "next_run_at"))
+    except (ValueError, OverflowError):
+        return False
+
+
+def _initialize_recurring_revisions(connection) -> None:
+    if connection.execute(
+        "select 1 from sqlite_master where type = 'table' and name = 'recurring_schedule_revisions'"
+    ).fetchone() is not None:
+        return
+    connection.execute(
+        """
+        create table recurring_schedule_revisions (
+            schedule_id text primary key not null,
+            revision text not null check(length(revision) = 41),
+            foreign key (schedule_id) references recurring_schedules(schedule_id) on delete cascade
+        )
+        """
+    )
+    # Backfill once in the caller's writer transaction without reading private definitions.
+    connection.execute(
+        """
+        insert into recurring_schedule_revisions (schedule_id, revision)
+        select schedule_id, 'schedrev_' || lower(hex(randomblob(16))) from recurring_schedules
+        """
+    )
+
+
+def _rotate_recurring_revision(connection, schedule_id: str) -> str:
+    revision = "schedrev_" + secrets.token_hex(16)
+    connection.execute(
+        """
+        insert into recurring_schedule_revisions (schedule_id, revision) values (?, ?)
+        on conflict(schedule_id) do update set revision = excluded.revision
+        """,
+        (schedule_id, revision),
+    )
+    return revision
+
+
+def _record_recurring_schedule_update_receipt(
+    connection, operation_id: str, schedule_id: str, previous_revision: str, revision: str, changed: bool,
+) -> None:
+    connection.execute(
+        """
+        insert into recurring_schedule_update_receipts (
+            operation_id, schedule_id, previous_revision, revision, changed, committed_at
+        ) values (?, ?, ?, ?, ?, ?)
+        """,
+        (operation_id, schedule_id, previous_revision, revision, int(changed), _format_timestamp(datetime.now(timezone.utc))),
+    )
+    connection.execute(
+        """
+        delete from recurring_schedule_update_receipts
+        where sequence <= (select sequence from recurring_schedule_update_receipts
+                           order by sequence desc limit 1 offset ?)
+        """,
+        (MAX_RECURRING_SCHEDULE_UPDATE_RECEIPTS,),
+    )
+
+
+def _persist_recurring_edit(
+    connection, schedule_id: str, definition: Schedule, *, changed: bool,
+    operation_id: Optional[str], expected_revision: Optional[str],
+) -> None:
+    """Persist an edit and any requested receipt using the same writer."""
+    resulting_revision = expected_revision
+    if changed:
+        connection.execute(
+            "update recurring_schedules set definition_json = ?, updated_at = ? where schedule_id = ?",
+            (_json_text(definition), _utc_now(), schedule_id),
+        )
+        _upsert_recurring_schedule_summary(connection, definition)
+        resulting_revision = _rotate_recurring_revision(connection, schedule_id)
+    if operation_id is not None:
+        _record_recurring_schedule_update_receipt(
+            connection, operation_id, schedule_id, expected_revision, resulting_revision, changed,
+        )
+
+
+def _check_recurring_revision(connection, schedule_id: str, expected_revision: Optional[str]) -> None:
+    if expected_revision is None:
+        return
+    validate_recurring_schedule_revision(expected_revision)
+    row = connection.execute(
+        "select revision from recurring_schedule_revisions where schedule_id = ?", (schedule_id,),
+    ).fetchone()
+    if row is None or row[0] != expected_revision:
+        raise ScheduleRevisionConflict("recurring schedule revision precondition failed")
 
 
 def _upsert_recurring_schedule_summary(connection, definition: Schedule) -> None:
@@ -1912,8 +2490,5 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-@contextmanager
 def _scheduler_connection(path: Path):
-    with closing(sqlite3.connect(path, timeout=5)) as connection:
-        with connection:
-            yield connection
+    return sqlite_connection(path)

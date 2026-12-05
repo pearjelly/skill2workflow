@@ -4,10 +4,12 @@ import sys
 import threading
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
+from tests.http_fixtures import HTTPServer
 
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.executor import LocalExecutor
@@ -18,6 +20,73 @@ AUTH_TOKEN = "loop48-cancellation-bearer-token-0123456789abcdef"
 
 
 class CancellationTests(TestCase):
+    def test_cancel_during_malformed_http_response_prevents_retry(self):
+        started, release = threading.Event(), threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.server.calls += 1
+                started.set()
+                if release.wait(timeout=8):
+                    self.connection.sendall(b'private-provider-canary\r\n\r\n')
+                self.close_connection = True
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(('127.0.0.1', 0), Handler)
+        server.calls = 0
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        worker = None
+        errors, result = [], {}
+        try:
+            with TemporaryDirectory() as tmp:
+                state_dir = Path(tmp)
+                executor = LocalExecutor(state_dir, storage='sqlite')
+                workflow = _connector_workflow(retries=3)
+                workflow['nodes'][1]['connector'] = {
+                    'id': 'http', 'kind': 'http',
+                    'request': {'method': 'POST', 'url': 'http://127.0.0.1:' + str(server.server_address[1]) + '/',
+                                'body': {'operation': 'example'}, 'timeout_ms': 10000},
+                }
+
+                def run():
+                    try:
+                        result.update(executor.run(workflow))
+                    except Exception as error:
+                        errors.append(error)
+
+                worker = threading.Thread(target=run, daemon=True)
+                worker.start()
+                self.assertTrue(started.wait(timeout=5), 'HTTP request did not reach the receiver')
+                runs = LocalExecutor(state_dir, storage='sqlite').list_runs()
+                self.assertEqual(len(runs), 1)
+                requested = LocalExecutor(state_dir, storage='sqlite').cancel(runs[0]['run_id'])
+                self.assertEqual(requested['status'], 'cancel_requested')
+                release.set()
+                worker.join(timeout=8)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(errors, [])
+                persisted = LocalExecutor(state_dir, storage='sqlite').get_run(result['run_id'])
+                for state in (result, persisted):
+                    self.assertEqual(state['status'], 'cancelled')
+                    events = [event['type'] for event in state['events']]
+                    self.assertIn('run_cancelled', events)
+                    self.assertNotIn('node_retrying', events)
+                    self.assertNotIn('end', state['node_results'])
+                    self.assertNotIn('private-provider-canary', json.dumps(state))
+                self.assertEqual(server.calls, 1)
+        finally:
+            release.set()
+            if worker is not None:
+                worker.join(timeout=8)
+            server.shutdown()
+            server.server_close()
+            server_thread.join(timeout=3)
+        self.assertFalse(server_thread.is_alive())
+
     def test_real_process_smoke_proves_concurrent_and_durable_cancellation(self):
         with TemporaryDirectory() as tmp:
             result = subprocess.run(

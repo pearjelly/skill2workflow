@@ -55,26 +55,51 @@ class _RecordingConnectorRuntime:
 
 
 class InterruptedRunRecoveryTests(TestCase):
-    def test_real_process_crash_smoke_proves_takeover_without_replay(self):
+    def test_real_process_crash_smoke_proves_takeover_and_diagnostic_restore_without_replay(self):
         with TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "smoke"
             result = subprocess.run(
                 [
                     sys.executable,
                     "scripts/interrupted_recovery_smoke.py",
                     "--work-dir",
-                    str(Path(tmp) / "smoke"),
+                    str(work_dir),
                 ],
                 cwd=Path(__file__).resolve().parents[1],
                 capture_output=True,
                 text=True,
                 timeout=30,
             )
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+            report = json.loads((work_dir / "interrupted-recovery-smoke.json").read_text(encoding="utf-8"))
 
-        self.assertEqual(result.returncode, 0, result.stderr)
         evidence = json.loads(result.stdout)
+        self.assertEqual(evidence, report)
         self.assertEqual(evidence["status"], "passed")
         self.assertTrue(all(evidence["checks"].values()))
+        for check in ("trigger_reply_unconfirmed", "receipt_remains_unconfirmed", "find_run_reports_interrupted",
+                      "event_page_explains_unconfirmed_attempt",
+                      "find_run_text_guides_recovery", "read_only_lookups_preserve_state", "original_key_replay_refused"):
+            self.assertIs(evidence["checks"][check], True)
+        for check in ("scheduled_dispatch_was_claimed", "scheduled_dispatch_remains_uncertain",
+                      "scheduled_run_marked_interrupted", "scheduled_find_run_reports_interrupted",
+                      "scheduled_find_run_text_guides_recovery", "scheduled_lookup_read_only",
+                      "scheduled_review_does_not_replay", "scheduled_provider_called_once"):
+            self.assertIs(evidence["checks"][check], True)
+        for check in ("post_crash_backup_verified", "audit_guard_refused_crash_gap",
+                      "restored_offline_audit_preserved", "diagnostic_service_matches_restored_workspace",
+                      "diagnostic_go_live_audit_blocks_cutover",
+                      "restored_trigger_lookup_preserved", "restored_dispatch_lookup_preserved",
+                      "restored_recovery_state_preserved", "diagnostic_restore_left_source_unchanged",
+                      "diagnostic_restore_did_not_replay"):
+            self.assertIs(evidence["checks"].get(check), True, check)
+        for check in ("cold_backup_blocked_while_lease_live", "cold_backup_verified_after_lease_expired",
+                      "cold_restore_preserved_unrecovered_state", "cold_restore_guard_refused_crash_gap",
+                      "cold_restore_first_takeover_fenced_both_runs", "cold_restore_claim_became_uncertain",
+                      "cold_restore_lookups_preserved", "cold_restore_did_not_change_source_or_replay"):
+            self.assertIs(evidence["checks"].get(check), True, check)
         self.assertEqual(evidence["provider_attempts"], 1)
+        self.assertEqual(evidence["scheduled_provider_attempts"], 1)
         self.assertEqual(evidence["successor_attempts"], 0)
 
     def test_takeover_marks_foreign_active_run_interrupted_and_fences_old_writer(self):
@@ -560,10 +585,11 @@ class InterruptedRunRecoveryTests(TestCase):
             calls = []
             original = second.dispatcher.control_plane.recover_interrupted_runs_batch
 
-            def record_recovery(*, max_items):
+            def record_recovery(*, max_items, write_guard):
+                result = original(max_items=max_items, write_guard=write_guard)
                 calls.append("recovered")
                 recovered.set()
-                return original(max_items=max_items)
+                return result
 
             second.dispatcher.control_plane.recover_interrupted_runs_batch = record_recovery
             first.start()

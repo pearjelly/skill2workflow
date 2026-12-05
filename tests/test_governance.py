@@ -12,6 +12,35 @@ SECURITY_POLICY_URL = (
 
 
 class OpenSourceGovernanceContractTests(TestCase):
+    def test_first_use_harness_safety_is_documented_without_approval_overclaim(self):
+        readme = ' '.join((ROOT / 'README.md').read_text(encoding='utf-8').lower().split())
+        authoring = ' '.join((ROOT / 'docs/authoring.md').read_text(encoding='utf-8').lower().split())
+        self.assertTrue('previously demo-marked' in readme)
+        self.assertTrue('automatically resumes' in readme)
+        for phrase in ('demo_bootstrap.py', '.skill2workflow-authoring-delivery-smoke',
+                       '--no-reset', 'already in use', 'do not delete', 'stderr',
+                       'unchanged'):
+            self.assertTrue(phrase in authoring, 'authoring safety guidance missing: ' + phrase)
+
+    def test_busy_workspace_guidance_does_not_suggest_lock_removal(self):
+        for relative in ('CONTRIBUTING.md', 'docs/quickstart.md',
+                         'docs/release-artifact-qualification.md',
+                         '.github/ISSUE_TEMPLATE/bug_report.yml'):
+            text = ' '.join((ROOT / relative).read_text(encoding='utf-8').lower().split())
+            with self.subTest(relative=relative):
+                for phrase in ('already in use', 'lock', 'do not delete'):
+                    self.assertTrue(phrase in text, relative + ': missing ' + phrase)
+
+    def test_evidence_directory_migration_guidance_is_aligned(self):
+        for relative in ('CONTRIBUTING.md', 'docs/quickstart.md',
+                         'docs/release-artifact-qualification.md', 'docs/stability.md',
+                         '.github/ISSUE_TEMPLATE/bug_report.yml'):
+            text = ' '.join((ROOT / relative).read_text(encoding='utf-8').lower().split())
+            with self.subTest(relative=relative):
+                self.assertIn('unmarked', text)
+                self.assertIn('fresh', text)
+                self.assertIn('marker', text)
+
     def test_security_policy_defines_private_reporting_and_product_boundary(self):
         policy = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
         normalized = " ".join(policy.split())

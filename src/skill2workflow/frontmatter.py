@@ -10,6 +10,10 @@ from typing import Dict, List, Tuple
 ERROR = "Invalid SKILL.md frontmatter"
 DIAGNOSTIC_VERSION = 'skill2workflow-skill-compile-diagnostic-0.1.0'
 EXTENDED_DIAGNOSTIC_VERSION = 'skill2workflow-skill-compile-diagnostic-0.2.0'
+HTTP_DIAGNOSTIC_VERSION = 'skill2workflow-skill-compile-diagnostic-0.3.0'
+TARGET_DIAGNOSTIC_VERSION = 'skill2workflow-skill-compile-diagnostic-0.4.0'
+COMMENT_DIAGNOSTIC_VERSION = 'skill2workflow-skill-compile-diagnostic-0.5.0'
+NUMBER_DIAGNOSTIC_VERSION = 'skill2workflow-skill-compile-diagnostic-0.6.0'
 _DIAGNOSTIC_CODES = frozenset({'frontmatter_duplicate_key', 'frontmatter_invalid', 'frontmatter_unsupported'})
 _BLOCK = re.compile(r'^([|>])([1-9][+-]?|[+-][1-9]?|)$')
 
@@ -26,9 +30,9 @@ class FrontmatterError(ValueError):
 class SkillHttpUrlError(ValueError):
     """Keep the library refusal stable and carry a source line for the CLI."""
 
-    def __init__(self):
+    def __init__(self, line=None):
         super().__init__('Invalid Skill step annotation')
-        self.line = None
+        self.line = line
 
 
 class SkillHttpSchemeError(SkillHttpUrlError):
@@ -56,16 +60,40 @@ class SkillFenceError(ValueError):
         self.line = line
 
 
-def skill_compile_diagnostic(error: Exception, *, extended: bool = False) -> Dict[str, object]:
+class SkillCommentError(ValueError):
+    """Carry fixed comment failure evidence without source text."""
+
+    def __init__(self, message: str, code: str, line=None):
+        super().__init__(message)
+        self.code = code
+        self.line = line
+
+
+def skill_compile_diagnostic(error: Exception, *, extended: bool = False, http_extended: bool = False,
+                             target_extended: bool = False, comment_extended: bool = False,
+                             number_extended: bool = False) -> Dict[str, object]:
     code, line = 'skill_invalid', None
     if isinstance(error, FrontmatterError) and type(error.code) is str and error.code in _DIAGNOSTIC_CODES:
         code = error.code
         if type(error.line) is int and 1 <= error.line <= 2 * 1024 * 1024 + 1:
             line = error.line
-    elif extended and isinstance(error, SkillFenceError):
+    elif (extended or http_extended or target_extended or comment_extended or number_extended) and isinstance(error, SkillFenceError):
         if type(error.line) is int and 1 <= error.line <= 2 * 1024 * 1024 + 1:
             code, line = 'unclosed_fence', error.line
-    return {'schema_version': EXTENDED_DIAGNOSTIC_VERSION if extended else DIAGNOSTIC_VERSION,
+    elif (http_extended or target_extended or comment_extended or number_extended) and isinstance(error, SkillHttpSchemeError):
+        if type(error.line) is int and 1 <= error.line <= 2 * 1024 * 1024 + 1:
+            code, line = 'http_scheme_case', error.line
+    elif (target_extended or comment_extended or number_extended) and isinstance(error, SkillHttpTargetError):
+        if type(error.line) is int and 1 <= error.line <= 2 * 1024 * 1024 + 1:
+            code, line = 'http_target_unescaped', error.line
+    elif (comment_extended or number_extended) and isinstance(error, SkillCommentError):
+        if (type(error.code) is str and error.code in {'unclosed_html_comment', 'ambiguous_html_comment'}
+                and type(error.line) is int and 1 <= error.line <= 2 * 1024 * 1024 + 1):
+            code, line = error.code, error.line
+    elif number_extended and isinstance(error, SkillNumberPrecisionError):
+        if type(error.line) is int and 1 <= error.line <= 2 * 1024 * 1024 + 1:
+            code, line = 'number_precision_loss', error.line
+    return {'schema_version': NUMBER_DIAGNOSTIC_VERSION if number_extended else COMMENT_DIAGNOSTIC_VERSION if comment_extended else TARGET_DIAGNOSTIC_VERSION if target_extended else HTTP_DIAGNOSTIC_VERSION if http_extended else EXTENDED_DIAGNOSTIC_VERSION if extended else DIAGNOSTIC_VERSION,
             'code': code, 'line': line}
 
 
@@ -82,6 +110,10 @@ def format_number_precision_error(error: SkillNumberPrecisionError) -> str:
 def format_skill_http_url_error(error: SkillHttpUrlError) -> str:
     correction = SkillHttpSchemeError.correction if isinstance(error, SkillHttpSchemeError) else SkillHttpTargetError.correction
     return 'Invalid Skill step annotation' + _line_location(error.line) + '. ' + correction
+
+
+format_http_scheme_error = format_skill_http_url_error
+format_http_target_error = format_skill_http_url_error
 
 
 def format_frontmatter_error(error: FrontmatterError) -> str:

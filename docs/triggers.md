@@ -37,6 +37,32 @@ Supported fields:
 
 `input` must be a JSON object when supplied. Trigger input keys are normalized as strings. The canonical UTF-8 JSON representation of the object is capped at **1 MiB (1,048,576 bytes)** before it is copied into durable run state or used to compute a SQLite idempotency fingerprint. CLI, one-shot schedule, and recurring schedule paths share this limit and reject oversized input with a fixed `ValueError`. The webhook parser maps that validation failure to HTTP 400; its earlier transport body bound may reject the larger wire request with HTTP 413. The limit bounds durable context and fingerprint work; it is not a confidentiality or redaction feature.
 
+Input strings and trigger metadata must be encodable as UTF-8. Unpaired
+surrogates are rejected with a fixed field-level error before trigger execution
+or idempotency admission; the error does not include the submitted value. Valid
+international text, including non-ASCII characters and emoji, is preserved.
+
+Fresh HTTP JSON requests must also have unique field names in each object.
+The service, local Webhook and UI helper/proxy reject repeated fields before
+trigger or operation admission, even when values agree or a name uses an
+equivalent JSON escape. A Webhook returns its existing fixed HTTP 400
+`webhook body must be valid JSON` response; no submitted key/value is echoed.
+Separate objects may reuse the same name, and valid numeric types and Unicode
+remain unchanged. Authentication audit may still record an authenticated
+attempt, but a duplicate-body refusal does not claim an idempotency key, create
+a run, publish a version or execute a connector. This does not rewrite history
+or recover fields already discarded by an external decoder.
+
+Input numbers must also be finite, even when the workflow has no input schema.
+`NaN` and positive/negative infinity receive the fixed
+`trigger input must be JSON serializable` refusal before idempotency claims,
+run creation, audit emission or connector execution; values are not echoed.
+Valid input keeps its prior canonical bytes and key-normalization behavior.
+A request rejected at this admission boundary can be corrected and retried with
+the same key. This does not repair historical input or prove the outcome of an
+older request: investigate any existing run or unresolved side effects before
+changing keys or replaying it.
+
 If the published workflow declares `input_schema`, the same trigger boundary
 also validates the normalized object against that optional, bounded contract.
 The root is an object and the supported subset is documented in
@@ -45,6 +71,10 @@ before SQLite idempotency claims, run-state creation, audit emission, and
 connector execution. Invalid values receive a fixed error with a JSON path;
 the rejected value is not included in the error. Workflows without
 `input_schema` keep the historical open-object behavior.
+For both `integer` and `number` fields, integer literals within the existing
+JSON limits are compared with bounds without rounding. A one-unit difference
+still matters for admission and idempotency. Nonfinite floating-point input
+remains invalid.
 
 Do not put secrets, credentials, access tokens, private keys, or long confidential documents in trigger input. Connector credentials should use the separate local credential-provider boundary documented in `docs/credential-boundary.md`. The current runtime does not provide secret redaction, encryption, or IAM.
 
@@ -90,11 +120,12 @@ The command prints a compact response:
 
 Use `--storage sqlite` when the control plane is using SQLite-backed metadata and run storage.
 
-For SQLite, retry the same request with the same key to receive the original
-compact response without starting another run. Reusing that key with a
-different source or input is rejected with a fixed conflict. A request whose
-first execution outcome is unresolved remains fail-closed; choose a new key
-only after investigating the original run.
+For SQLite, a completed claim can replay the original compact response with
+the same request and key without starting another run. If the request never
+reached admission, resubmission can start a run. Reusing a key with a different
+source or input is rejected with a fixed conflict. An unresolved claim stays
+blocked. Inspect the original run and audit evidence; a new key is a new
+request and may repeat the original effect.
 
 ## Stable Workflow Version Aliases
 
@@ -137,12 +168,20 @@ one `BEGIN IMMEDIATE` transaction, so concurrent stale promotions cannot
 overwrite a newer target. JSON remains the local-evaluation mode without
 cross-process transaction coordination.
 
-Alias resolution happens before input validation and execution. For SQLite
-idempotency, the requested alias is the durable scope: retrying the same key
-after a later promotion replays the original compact response (and does not
-run the new version), while a new key resolves and runs the newly promoted
-version. Webhooks and both schedule formats use the same trigger boundary, so
-their version field can use an alias as well.
+Alias resolution and published-version eligibility precede execution. In
+SQLite, exact-version precedence and the indexed alias lookup use one read
+snapshot; a selected alias holder must still match its registry record.
+Legacy ambiguous aliases are refused rather than choosing a version.
+For SQLite idempotency, the requested alias is the durable scope: a completed
+identical retry replays its original compact response even if a later promotion
+changed the input contract. A new key must pass the currently resolved
+version's input validation before it is claimed or run. JSON storage and
+requests without an idempotency key always validate the current version.
+Webhooks and both schedule formats use the same trigger boundary, so their
+version field can use an alias as well. An unavailable alias is still rejected.
+For the self-hosted service, [receipt-only lookup](remote-trigger.md#recover-a-receipt-without-starting-a-run)
+can recover a matching original receipt after the alias is removed or its
+version is deprecated, without resubmitting the trigger.
 
 Inspect the run context:
 
@@ -172,7 +211,8 @@ Triggered run details include:
 
 The local webhook adapter exposes the same trigger boundary over a dependency-free local HTTP server. It is intended for local pilot integration testing, not hosted ingress.
 It accepts only loopback bind hosts (`127.0.0.1`, `::1`, or `localhost`) and
-rejects public-interface bindings.
+rejects public-interface bindings. `localhost` binds to IPv4 `127.0.0.1`;
+use `::1` for IPv6 loopback and connect to the matching address.
 
 Start the local server:
 
@@ -297,8 +337,20 @@ Supported schedule fields:
 | `schedule.run_at` | Yes | ISO-8601 timestamp used by deterministic due checks. |
 | `schedule.enabled` | No | Boolean flag. Defaults to `true`. |
 | `trigger.source` | No | Optional source suffix. The runtime prefixes it with `local-schedule:<schedule.id>`. |
-| `trigger.idempotency_key` | No | Defaults to `<schedule.id>:<normalized run_at>`. It is recorded only. |
+| `trigger.idempotency_key` | No | Defaults to `<schedule.id>:<normalized run_at>`. JSON storage records the key; SQLite enforces it as described below. |
 | `trigger.input` | No | JSON object copied into durable run context. Responses and audit events expose only keys. |
+
+One-shot configuration validates the effective trigger key before saving.
+If the key is omitted, use a schedule ID of at
+most **102 ASCII bytes**: the default key appends `:` and the 25-byte normalized
+UTC timestamp, reaching the trigger API's 128-byte maximum. A longer or
+non-ASCII ID can instead use an explicit valid ASCII `trigger.idempotency_key`
+of at most 128 bytes. The trigger API accepts letters, digits, `_`, `.`, `:`,
+`+`, and `-`. Existing invalid definitions remain readable but still fail when
+due execution is attempted, without starting a run. Correct the definition
+and use `schedule-add` with the same schedule ID; there is no automatic
+replacement key. JSON storage records the key without deduplication; SQLite
+enforces it. Review prior run evidence before choosing a replacement key.
 
 Add a schedule:
 
@@ -339,6 +391,31 @@ PYTHONPATH=src python3 -m skill2workflow.cli schedule-run-due \
 ```
 
 `schedule-run-due` does not sleep, poll, or manage cron. It selects enabled schedules whose `run_at` is less than or equal to `--now`, triggers each due workflow through `LocalControlPlane.trigger_workflow`, and marks each successful one-shot schedule as `completed`.
+
+If a trigger completes but saving the one-shot schedule status fails, the
+schedule can remain `pending`. If that schedule file remains intact, retrying
+the same unchanged schedule with SQLite reuses a completed idempotency receipt
+and finishes the schedule update without running the workflow again. An unresolved or conflicting claim
+still fails closed, and this does not establish exactly-once provider effects.
+With JSON storage, the key is not enforced: retrying can execute the workflow
+and its external actions again. Inspect the existing run and provider evidence
+before retrying; do not assume a failed schedule update means no effect occurred.
+The one-shot file write is not atomic; failure after writing begins can leave
+the file incomplete. Protect and inspect the file and state before repair.
+Unreadable JSON, invalid UTF-8, or JSON exceeding the decoder's limits stops
+one-shot schedule inspection and due processing with a fixed error. The file
+is not repaired or removed automatically. Examine the state and provider
+evidence before repairing it or retrying, because an earlier trigger may have
+already caused an external effect.
+One-shot schedule reads and writes require a regular file; symbolic links to
+regular files remain supported. Writes update the existing file rather than
+replacing its inode, preserving normal link, ownership, and permission
+semantics. On platforms with nonblocking file open, a FIFO substituted between
+the path check and open is rejected instead of waiting for another process.
+These checks are not a defense against all path replacement races or unsafe
+devices: keep the schedule directory trusted and protected from other writers.
+They do not make writes atomic or undo effects from an already triggered run.
+
 For a controlled operator batch, add `--max-items 1` through `--max-items 100`:
 
 ```bash
@@ -400,9 +477,23 @@ The fixed behavior is:
   conflict. The runtime never guesses whether an external effect occurred and
   never automatically replays that key.
 
+Before replaying a completed receipt, the control plane checks the existing
+compact response shape and its stable request fields. Missing, extra,
+unencodable, or mismatched fields produce the same unresolved conflict; the
+stored record is not rewritten and the workflow is not rerun. This check does
+not prove a receipt is authentic or verify that its run still exists. Inspect
+run, audit and provider evidence before deciding how to recover. Do not use a
+new key to retry an unresolved request.
+Receipts exceeding 64 KiB are rejected in the SQLite query before their contents
+are transferred to Python. This bounds application-side receipt transfer, not
+SQLite's internal memory use when inspecting an already-corrupt database.
+Alias replay returns the original resolved workflow version after a promotion;
+the fingerprint still rejects changed input, source, or key scope.
+
 The service maps idempotency conflicts to HTTP `409` with one of the fixed
 messages `idempotency key conflicts with an existing request` or `idempotency
-key has an unresolved outcome; use a new key`. The ledger is inside the
+key has an unresolved outcome; inspect existing run and audit evidence before
+retrying`. The ledger is inside the
 verified SQLite backup boundary, so replay safety survives a stopped-service
 backup and restore.
 

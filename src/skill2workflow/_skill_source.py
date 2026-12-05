@@ -16,9 +16,9 @@ def recorded_skill_line(node: dict) -> Optional[int]:
     return line if type(line) is int and 1 <= line <= MAX_SKILL_FILE_BYTES else None
 
 
-def source_field_hint(node: dict, index: int, *fields: str) -> str:
+def source_field_hint(node: dict, index: int, *fields: str, include_line: bool = True) -> str:
     """Locate a compiled node using only DSL field names and array indices from the caller."""
     pointer = "/".join(("", "nodes", str(index), *fields))
-    line = recorded_skill_line(node)
+    line = recorded_skill_line(node) if include_line else None
     origin = f" (recorded Skill line {line})" if line is not None else ""
     return f"Source field: {pointer}{origin}."

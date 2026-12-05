@@ -45,6 +45,8 @@ EXACT_ROUTES = {('GET', '/healthz'): ('_handle_health', ()),
 # Ordered as in the original dispatcher. The boolean preserves each parser's
 # distinction between an empty valid selector and an invalid selector.
 PARAMETER_ROUTES = [
+    (('GET',), re.compile('/api/v1/recurring-schedule-update-receipts/[^/]*'), '_recurring_schedule_update_receipt_id', '_handle_recurring_schedule_update_receipt', False, 'normal'),
+    (('GET',), re.compile('/api/v1/recurring-schedules/[^/]*'), '_recurring_schedule_update', '_handle_recurring_schedule_edit_state', False, 'normal'),
     (('GET',), re.compile('/api/v1/workflow-explanations/[^/]*/[^/]*'), '_workflow_explanation_parts', '_handle_workflow_explanation', True, 'normal'),
     (('POST',), re.compile('/api/v1/workflow-preflights/[^/]*/[^/]*'), '_workflow_preflight_parts', '_handle_workflow_preflight', True, 'normal'),
     (('GET',), re.compile('/api/v1/workflow-diffs/[^/]*/[^/]*/[^/]*'), '_workflow_diff_parts', '_handle_workflow_diff', True, 'normal'),
@@ -65,6 +67,15 @@ PARAMETER_ROUTES = [
 def dispatch(handler, method, path):
     from .. import service as service_module
 
+    if method == "POST" and path == "/api/v1/operational-readiness":
+        return handler._handle_operational_readiness(check_workspace=True)
+    for route, find_run in ((service_module._TRIGGER_RECEIPT_PATH, False),
+                            (service_module._TRIGGER_RUN_REVIEW_PATH, True)):
+        if path == route or path.startswith(route + "/"):
+            return handler._handle_trigger_lookup(service_module._trigger_lookup_parts(path, route), find_run=find_run)
+    dispatch_id = service_module._recurring_schedule_dispatch_id(path, "run")
+    if dispatch_id:
+        return handler._handle_recurring_dispatch_run_review(dispatch_id)
     exact = EXACT_ROUTES.get((method, path))
     if exact is not None:
         name, arguments = exact

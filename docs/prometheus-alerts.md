@@ -25,6 +25,12 @@ The rules intentionally use only the service's fixed labels:
   the alert is not permission to replay the task.
 - `Skill2WorkflowBusinessRequestSaturation` fires when all 16 fixed request
   admission slots remain occupied for five minutes.
+- `Skill2WorkflowDeadlineSweepBacklog` fires on the lease owner after one
+  minute with more than one batch of due runs, or with due runs and no
+  successful sweep for over ten seconds. Check the due count, sweep age,
+  scheduler lease, recovery, and storage health together. Deadline sweeps
+  run separately from recurring connectors; the signal is not
+  permission to retry a run.
 - `Skill2WorkflowHttp5xxResponses` fires after any server-class response in the
   last five minutes.
 
@@ -40,6 +46,8 @@ credentials, workflow values, run identifiers, or provider payloads.
 The fixed request-admission threshold is 16, matching
 `MAX_CONCURRENT_BUSINESS_REQUESTS`. If a future compatible release changes that
 constant, update this starter pack and its operator review together.
+The deadline backlog threshold matches the 256-run sweep batch; adjust the
+alert duration for the deployment without treating it as a per-run SLA.
 
 ## Verification
 

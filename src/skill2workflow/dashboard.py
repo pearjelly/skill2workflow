@@ -5,15 +5,18 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from ._visit_limit import recorded_visit_limit
 from .control_plane import (
     LocalControlPlane,
     WORKFLOW_ARTIFACT_REPORT_SCHEMA_VERSION,
 )
 from .visualizer import run_overlay_for_nodes
+from .storage import SqliteControlStore, SqliteRunStore
 
 
 SNAPSHOT_SCHEMA_VERSION = "skill2workflow-control-snapshot-0.1.0"
@@ -36,6 +39,9 @@ MAX_RECENT_EVENTS = 5
 MAX_LIVE_SNAPSHOT_BYTES = 1024 * 1024
 MAX_OFFLINE_SNAPSHOT_ITEMS = 1000
 MAX_RUN_DETAIL_EVENTS = 50
+MAX_RUN_DETAIL_TEXT_CHARS = 256
+MAX_LOCAL_RUN_REVIEW_BYTES = 64 * 1024
+MAX_LOCAL_RUN_PAGE_BYTES = 64 * 1024
 MAX_RUN_LIST_ITEMS = 100
 MAX_RUN_PAGE_ITEMS = 100
 MAX_AUDIT_EVENT_LIST_ITEMS = 100
@@ -312,6 +318,41 @@ def build_run_detail(
     return build_run_detail_from_control(control, run_id, max_events=max_events)
 
 
+class _LocalRunReview:
+    """Only the two existing read methods needed by the fixed detail projector."""
+
+    def __init__(self, state_dir: Path):
+        self.executor = SqliteRunStore(state_dir, read_only=True)
+        self._audit = SqliteControlStore(state_dir, read_only=True)
+
+    def list_audit_events(self, *, run_id: str, limit: int):
+        return self._audit.list_audit_events(run_id=run_id, limit=limit)
+
+
+def build_local_run_review(
+    state_dir: Path, run_id: str, *, storage: str = "sqlite"
+) -> Dict[str, object]:
+    """Read existing SQLite compact evidence without runtime initialization."""
+
+    if storage != "sqlite":
+        raise ValueError("redacted local run review requires sqlite storage")
+    try:
+        reader = _LocalRunReview(Path(state_dir))
+    except (OSError, ValueError, sqlite3.Error):
+        raise ValueError("local run review unavailable") from None
+    try:
+        report = build_run_detail_from_control(reader, run_id)
+        # Match the CLI's pretty-printed UTF-8 output, including its newline.
+        encoded = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if len(encoded) > MAX_LOCAL_RUN_REVIEW_BYTES:
+            raise ValueError("local run review unavailable")
+        return report
+    except FileNotFoundError:
+        raise FileNotFoundError("run not found") from None
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        raise ValueError("local run review unavailable") from None
+
+
 def build_run_list(
     state_dir: Path,
     storage: str = "json",
@@ -374,6 +415,35 @@ def build_run_page_from_control(
 ) -> Dict[str, object]:
     """Build a filtered, cursor-paged redacted run projection for SQLite service use."""
 
+    return _build_run_page(getattr(control.executor, "run_page", None),
+                           max_items=max_items, cursor=cursor, status=status, workflow_id=workflow_id)
+
+
+def build_local_run_page(
+    state_dir: Path,
+    *,
+    max_items: int = MAX_RUN_PAGE_ITEMS,
+    cursor: str = "",
+    status: str = "",
+    workflow_id: str = "",
+) -> Dict[str, object]:
+    """Discover runs using only an existing SQLite run database in read-only mode."""
+
+    def read_page(limit, **filters):
+        return SqliteRunStore(Path(state_dir), read_only=True).run_page(limit, **filters)
+
+    try:
+        report = _build_run_page(read_page, max_items=max_items, cursor=cursor,
+                                 status=status, workflow_id=workflow_id)
+        encoded = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if len(encoded) > MAX_LOCAL_RUN_PAGE_BYTES:
+            raise ValueError("local run page exceeds output limit")
+        return report
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        raise ValueError("local run page unavailable") from None
+
+
+def _build_run_page(read_page, *, max_items, cursor, status, workflow_id) -> Dict[str, object]:
     if (
         isinstance(max_items, bool)
         or not isinstance(max_items, int)
@@ -388,9 +458,9 @@ def build_run_page_from_control(
     if len(normalized_workflow_id) > 128:
         raise ValueError("run page workflow_id is too long")
     before_updated_at, before_run_id = _decode_run_page_cursor(cursor)
-    if not hasattr(control.executor, "run_page"):
+    if read_page is None:
         raise ValueError("run pages require sqlite storage")
-    page = control.executor.run_page(
+    page = read_page(
         max_items,
         before_updated_at=before_updated_at,
         before_run_id=before_run_id,
@@ -857,6 +927,8 @@ def build_support_bundle_from_control(
     http_requests = dict(observability.get("http_requests", {}))
     http_requests.pop("audit_consistency", None)
     http_requests.pop("recurring_schedule_list", None)
+    http_requests.pop("recurring_schedule_edit_state", None)
+    http_requests.pop("recurring_schedule_update_receipt", None)
     http_requests.pop("recurring_schedule_create", None)
     http_requests.pop("recurring_schedule_action", None)
     http_requests.pop("recurring_schedule_update", None)
@@ -865,6 +937,7 @@ def build_support_bundle_from_control(
     http_requests.pop("recurring_schedule_dispatch_list", None)
     http_requests.pop("recurring_schedule_dispatch_page", None)
     http_requests.pop("recurring_schedule_dispatch_review", None)
+    http_requests.pop("recurring_schedule_dispatch_run_review", None)
     http_requests.pop("workflow_artifact_report", None)
     http_requests.pop("backup_readiness", None)
     http_requests.pop("backup_inventory", None)
@@ -882,6 +955,8 @@ def build_support_bundle_from_control(
     http_requests.pop("workflow_diff", None)
     http_requests.pop("workflow_explanation", None)
     http_requests.pop("workflow_preflight", None)
+    http_requests.pop("trigger_receipt", None)
+    http_requests.pop("trigger_run_review", None)
     http_requests.pop("run_page", None)
     http_requests.pop("audit_event_list", None)
     observability = dict(observability)
@@ -1159,11 +1234,21 @@ def build_run_detail_from_control(
         total_event_count = len(events)
     returned_events = events[-max_events:]
     start_index = max(0, total_event_count - len(returned_events))
-    safe_events = [
-        _safe_run_event(event, sequence=start_index + index + 1)
-        for index, event in enumerate(returned_events)
-        if isinstance(event, dict)
-    ]
+    safe_events = []
+    for index, event in enumerate(returned_events):
+        if not isinstance(event, dict):
+            continue
+        safe_event = redacted_run_event(event, sequence=start_index + index + 1)
+        # Deadline events carry a fixed code rather than error text. Use
+        # the bounded event tail even for legacy SQLite overlays, without
+        # publishing the code or treating a declared rejection as an error.
+        if event.get("type") == "run_failed" and event.get("error_code") in (
+            "workflow_timeout", "execution_timeout", "node_timeout",
+        ):
+            node_id = event.get("node_id")
+            if isinstance(node_id, str) and node_id in safe_overlays:
+                safe_overlays[node_id]["has_error"] = True
+        safe_events.append(safe_event)
     return {
         "schema_version": RUN_DETAIL_SCHEMA_VERSION,
         "run": {
@@ -1337,13 +1422,16 @@ def _safe_compact_run_overlays(
     return projected
 
 
-def _safe_run_event(event: Dict[str, object], sequence: int) -> Dict[str, object]:
+def redacted_run_event(event: Dict[str, object], sequence: int) -> Dict[str, object]:
     """Project one event using a fixed allowlist; never copy arbitrary payloads."""
 
     safe: Dict[str, object] = {"sequence": _safe_non_negative_int(sequence)}
     for field in _RUN_EVENT_FIELDS[1:]:
         if field == "has_error":
-            safe[field] = bool(event.get("error") or event.get("last_error"))
+            safe[field] = bool(event.get("error") or event.get("last_error")
+                               or (event.get("type") == "run_failed" and event.get("error_code") in
+                                   ("workflow_timeout", "execution_timeout", "node_timeout"))
+                               or recorded_visit_limit(event) is not None)
         elif field == "branch_index" and field in event:
             value = event[field]
             if value is None or (type(value) is int and value >= 0):
@@ -1395,7 +1483,7 @@ def _safe_audit_event(event: object, sequence: object) -> Dict[str, object]:
     }
 
 
-def _safe_string(value: object, limit: int = 256) -> str:
+def _safe_string(value: object, limit: int = MAX_RUN_DETAIL_TEXT_CHARS) -> str:
     """Return only bounded primitive text; never stringify nested provider data."""
 
     if not isinstance(value, str):

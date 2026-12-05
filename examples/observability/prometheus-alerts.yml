@@ -42,6 +42,19 @@ groups:
           summary: skill2workflow business request admission is saturated
           description: All fixed business-request admission slots have been occupied for five minutes; inspect slow handlers, connector timeouts, and external traffic before increasing capacity.
 
+      - alert: Skill2WorkflowDeadlineSweepBacklog
+        expr: >-
+          ((skill2workflow_workflow_deadline_due_runs > 0
+          and skill2workflow_workflow_deadline_sweep_age_seconds > 10)
+          or skill2workflow_workflow_deadline_due_runs > 256)
+          and skill2workflow_scheduler_lease_owned == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: skill2workflow has overdue workflow deadlines
+          description: Due runs persist without successful sweeps or exceed one sweep batch; inspect scheduler lease, recovery, and storage before taking action.
+
       - alert: Skill2WorkflowHttp5xxResponses
         expr: increase(skill2workflow_http_requests_total{status_class="5xx"}[5m]) > 0
         for: 1m

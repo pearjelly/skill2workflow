@@ -8,10 +8,11 @@ from typing import Any, Dict, List, Set
 from urllib.parse import urlsplit
 
 from ._skill_source import source_field_hint
+from ._json_values import encode_finite_json
 from .connectors import MAX_HTTP_ALLOWED_ORIGINS, MAX_HTTP_ORIGIN_BYTES, default_connector_binding
 from .input_schema import validate_input_schema_contract
 from .http_assertions import validate_http_assertion_binding, skill_http_assertion_binding
-from .skill_http import skill_http_action_binding
+from .skill_http import skill_http_action_binding, skill_http_retry
 from .skill_input import skill_input_schema_contract
 from .skill_version import skill_workflow_version
 from .inference import infer_legacy_step, infer_step
@@ -69,6 +70,11 @@ def compile_ir_to_workflow(ir: SkillIR, *, legacy_inference: bool = False) -> Wo
         node_id = f"node_{index:03d}_{_slugify(title)}"
         explicit_type = step.get("node_type")
         explicit_connector = step.get("connector")
+        retry = {"max_attempts": 0}
+        if "http_retry" in step:
+            if not isinstance(explicit_connector, dict) or explicit_connector.get("kind") not in {"http", "http_assert"}:
+                raise ValueError("Invalid Skill step annotation")
+            retry = skill_http_retry(step["http_retry"])
         agent = skill_agent_config(step["agent"]) if step.get("agent") is not None else None
         if agent is not None:
             if explicit_type != "tool_call" or explicit_connector != {"id": agent["connector"], "kind": "agent"}:
@@ -110,7 +116,7 @@ def compile_ir_to_workflow(ir: SkillIR, *, legacy_inference: bool = False) -> Wo
             "produces": [f"{node_id}_result"],
             "guard": None,
             "action": _action_for_node(node_type, _format_instruction(title, detail)),
-            "retry": {"max_attempts": 0},
+            "retry": retry,
             "metadata": {"source": source},
         }
         connector = copy.deepcopy(explicit_connector) if explicit_connector is not None else default_connector_binding(node_type)
@@ -310,6 +316,15 @@ def validate_workflow_structured(workflow: object) -> List[ValidationError]:
     if "input_schema" in workflow:
         errors.extend(validate_input_schema_contract(workflow.get("input_schema"), ["input_schema"]))
 
+    try:
+        encode_finite_json(workflow, label="workflow document")
+    except ValueError:
+        # Preserve already-specific schema diagnostics without continuing into
+        # graph checks or echoing arbitrary invalid values and extension keys.
+        return errors or [_validation_error(
+            "workflow_invalid", "workflow document must be finite UTF-8 JSON", [],
+        )]
+
     workflow_meta = workflow.get("workflow")
     if not isinstance(workflow_meta, dict):
         errors.append(
@@ -319,6 +334,23 @@ def validate_workflow_structured(workflow: object) -> List[ValidationError]:
                 ["workflow"],
             )
         )
+    else:
+        for key in ("id", "name", "version"):
+            value = workflow_meta.get(key)
+            if not isinstance(value, str) or not value:
+                errors.append(_validation_error(
+                    "workflow_metadata_invalid", f"workflow.{key} must be a non-empty string", ["workflow", key],
+                ))
+        status = workflow_meta.get("status")
+        if not isinstance(status, str) or status not in {"draft", "published", "deprecated"}:
+            errors.append(_validation_error(
+                "workflow_metadata_invalid", "workflow.status must be draft, published, or deprecated",
+                ["workflow", "status"],
+            ))
+        if "description" in workflow_meta and not isinstance(workflow_meta["description"], str):
+            errors.append(_validation_error(
+                "workflow_metadata_invalid", "workflow.description must be a string", ["workflow", "description"],
+            ))
 
     shape_errors = validate_workflow_shapes(workflow)
     if shape_errors:
@@ -332,6 +364,12 @@ def validate_workflow_structured(workflow: object) -> List[ValidationError]:
     if not isinstance(edges, list):
         errors.append(_validation_error("edges_not_list", "workflow.edges must be a list", ["edges"]))
         return errors
+
+    shape_errors = _validate_graph_field_shapes(workflow, nodes, edges)
+    if shape_errors:
+        # Indexing, set membership and reachability require string graph keys.
+        # Report source locations before attempting topology; never coerce keys.
+        return errors + shape_errors
 
     node_ids = [node.get("id") for node in nodes if isinstance(node, dict)]
     if len(node_ids) != len(set(node_ids)):
@@ -438,6 +476,55 @@ def validate_workflow_structured(workflow: object) -> List[ValidationError]:
 
     _validate_policies(workflow.get("policies"), errors)
 
+    return errors
+
+
+def _validate_graph_field_shapes(workflow: Workflow, nodes: list, edges: list) -> List[ValidationError]:
+    """Admit graph keys before topology and connector-id set membership."""
+    errors: List[ValidationError] = []
+
+    entry = workflow.get("entry")
+    if not isinstance(entry, str) or not entry:
+        errors.append(_validation_error("entry_missing",
+                                       "workflow.entry must reference an existing node", ["entry"]))
+    for index, node in enumerate(nodes):
+        if not isinstance(node, dict):
+            continue  # The existing object-shape diagnostic remains below.
+        path = ["nodes", index]
+        node_id, node_type = node.get("id"), node.get("type")
+        if not isinstance(node_id, str) or not node_id:
+            errors.append(_validation_error("node_id_invalid", "node id must be a non-empty string",
+                                           path + ["id"]))
+        if not isinstance(node_type, str) or not node_type:
+            errors.append(_validation_error("node_type_invalid", "node type must be a non-empty string",
+                                           path + ["type"]))
+        for key in _TRANSITION_KEYS:
+            # Keep omitted/null optional transitions and existing empty-string
+            # transition diagnostics; only non-string declared targets are new.
+            target = node.get(key)
+            if target is not None and not isinstance(target, str):
+                errors.append(_validation_error("node_transition_target_invalid",
+                                               f"{key} must be a string or null", path + [key]))
+        connector = node.get("connector")
+        if (isinstance(connector, dict) and connector.get("id") is not None
+                and not isinstance(connector["id"], str)):
+            # Missing/null/empty connector ids retain connector_binding_missing.
+            errors.append(_validation_error("connector_id_invalid", "connector.id must be a string",
+                                           path + ["connector", "id"]))
+    for index, edge in enumerate(edges):
+        if not isinstance(edge, dict):
+            continue
+        path = ["edges", index]
+        edge_id, source, target = edge.get("id"), edge.get("from"), edge.get("to")
+        if not isinstance(edge_id, str) or not edge_id:
+            errors.append(_validation_error("edge_id_invalid", "edge id must be a non-empty string",
+                                           path + ["id"]))
+        if not isinstance(source, str) or not source:
+            errors.append(_validation_error("edge_source_invalid", "edge.from must be a non-empty string",
+                                           path + ["from"]))
+        if not isinstance(target, str) or not target:
+            errors.append(_validation_error("edge_target_invalid", "edge.to must be a non-empty string",
+                                           path + ["to"]))
     return errors
 
 
@@ -1022,6 +1109,7 @@ def _step_records_from_ir(ir: SkillIR) -> List[Dict[str, Any]]:
                     "decision": item.get("decision"),
                     "next": item.get("next"),
                     "agent": item.get("agent"),
+                    **({"http_retry": item["http_retry"]} if "http_retry" in item else {}),
                 }
             )
         return records

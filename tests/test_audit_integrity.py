@@ -1,4 +1,5 @@
 import json
+import shutil
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -10,12 +11,139 @@ from skill2workflow.cli import main
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.schedules import RecurringScheduleStore
 from skill2workflow.storage import (
+    _append_audit_connection,
+    _audit_page_from_connection,
     _rebuild_audit_integrity_connection,
     _verify_audit_integrity_connection,
+    verify_audit_integrity,
 )
 
 
 class AuditIntegrityTests(TestCase):
+    def test_audit_verification_uses_one_snapshot_across_concurrent_append(self):
+        for caller_transaction in (False, True):
+            with self.subTest(caller_transaction=caller_transaction), TemporaryDirectory() as tmp:
+                state = Path(tmp) / "state"
+                control = LocalControlPlane(state, storage="sqlite")
+                control.publish_workflow(_workflow())
+                database = state / "control.sqlite3"
+                with closing(sqlite3.connect(database)) as setup:
+                    self.assertEqual(setup.execute("pragma journal_mode=wal").fetchone()[0], "wal")
+                before = control.verify_audit_integrity()
+                calls = []
+
+                def append():
+                    with closing(sqlite3.connect(database)) as writer, writer:
+                        _append_audit_connection(writer, {"type":"concurrent_event", "timestamp":"2026-01-01T00:00:00Z"})
+                    calls.append(True)
+
+                with closing(sqlite3.connect(database)) as reader:
+                    if caller_transaction:
+                        reader.execute("begin")
+                    result = _verify_audit_integrity_connection(_AfterCountConnection(reader, append))
+                    self.assertEqual(reader.in_transaction, caller_transaction)
+                    if caller_transaction:
+                        reader.rollback()
+                after = control.verify_audit_integrity()
+                self.assertEqual(calls, [True])
+                self.assertEqual(result, before)
+                self.assertEqual(after["event_count"], before["event_count"] + 1)
+                self.assertNotEqual(after["head_digest"], before["head_digest"])
+
+    def test_audit_verification_releases_only_its_own_transaction_on_failure(self):
+        for caller_transaction in (False, True):
+            with self.subTest(caller_transaction=caller_transaction), TemporaryDirectory() as tmp:
+                state = Path(tmp) / "state"
+                LocalControlPlane(state, storage="sqlite").publish_workflow(_workflow())
+                with closing(sqlite3.connect(state / "control.sqlite3")) as reader:
+                    if caller_transaction:
+                        reader.execute("begin")
+                    with self.assertRaisesRegex(RuntimeError, "synthetic read failure"):
+                        _verify_audit_integrity_connection(_AfterCountConnection(
+                            reader, lambda: (_ for _ in ()).throw(RuntimeError("synthetic read failure"))))
+                    self.assertEqual(reader.in_transaction, caller_transaction)
+                    if caller_transaction:
+                        reader.rollback()
+
+    def test_audit_verification_retains_caller_uncommitted_writes(self):
+        with TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            control = LocalControlPlane(state, storage="sqlite")
+            control.publish_workflow(_workflow())
+            before = control.verify_audit_integrity()
+            with closing(sqlite3.connect(state / "control.sqlite3")) as writer:
+                writer.execute("begin immediate")
+                _append_audit_connection(writer, {"type":"uncommitted_event"})
+                result = _verify_audit_integrity_connection(writer)
+                self.assertTrue(writer.in_transaction)
+                self.assertEqual(result["status"], "valid")
+                self.assertEqual(result["event_count"], before["event_count"] + 1)
+                writer.rollback()
+            self.assertEqual(control.verify_audit_integrity(), before)
+
+    def test_audit_page_count_and_rows_share_snapshot_during_concurrent_append(self):
+        with TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            control = LocalControlPlane(state, storage="sqlite")
+            control.publish_workflow(_workflow())
+            database = state / "control.sqlite3"
+            with closing(sqlite3.connect(database)) as setup:
+                self.assertEqual(setup.execute("pragma journal_mode=wal").fetchone()[0], "wal")
+            expected = control.audit_page(10)
+
+            def append():
+                with closing(sqlite3.connect(database)) as writer, writer:
+                    _append_audit_connection(writer, {"type":"concurrent_event"})
+
+            with closing(sqlite3.connect(database)) as reader:
+                page = _audit_page_from_connection(_AfterCountConnection(reader, append), 10)
+                self.assertFalse(reader.in_transaction)
+            self.assertEqual(page, expected)
+            self.assertEqual(control.audit_page(10)["total"], expected["total"] + 1)
+
+    def test_readonly_audit_verification_releases_snapshot_without_writing(self):
+        with TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            control = LocalControlPlane(state, storage="sqlite")
+            control.publish_workflow(_workflow())
+            database = state / "control.sqlite3"
+            before = database.read_bytes()
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as reader:
+                result = _verify_audit_integrity_connection(reader)
+                self.assertEqual(result["status"], "valid")
+                self.assertFalse(reader.in_transaction)
+                with self.assertRaises(sqlite3.OperationalError):
+                    reader.execute("create table readonly_canary (value integer)")
+            self.assertEqual(database.read_bytes(), before)
+
+    def test_readonly_audit_verification_treats_uri_characters_as_literal_path(self):
+        for suffix in ("?private", "#fragment", "%25", " space 中文"):
+            with self.subTest(suffix=suffix), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                control = LocalControlPlane(root / "state", storage="sqlite")
+                control.publish_workflow(_workflow())
+                database = root / ("audit" + suffix + ".sqlite3")
+                shutil.copy2(root / "state" / "control.sqlite3", database)
+                result = verify_audit_integrity(database)
+                self.assertEqual(result["status"], "valid")
+                self.assertFalse((root / "audit").exists())
+
+    def test_missing_literal_path_never_opens_or_creates_uri_truncated_database(self):
+        for suffix in ("?private", "#fragment", "%25"):
+            with self.subTest(suffix=suffix), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                control = LocalControlPlane(root / "state", storage="sqlite")
+                control.publish_workflow(_workflow())
+                decoy = root / "audit"
+                shutil.copy2(root / "state" / "control.sqlite3", decoy)
+                before = decoy.read_bytes()
+                missing = root / ("audit" + suffix)
+                with self.assertRaises(sqlite3.OperationalError):
+                    verify_audit_integrity(missing)
+                self.assertFalse(missing.exists())
+                self.assertEqual(decoy.read_bytes(), before)
+                self.assertEqual(set(root.iterdir()), {root / "state", decoy})
+
     def test_sqlite_audit_chain_is_valid_and_detects_payload_tampering(self):
         with TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "state"
@@ -202,6 +330,38 @@ class _NoAuditFetchAllConnection:
         if "from audit_events order by sequence" in normalized:
             return _NoAuditFetchAllCursor(cursor)
         return cursor
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+
+class _AfterCountCursor:
+    def __init__(self, cursor, callback):
+        self._cursor = cursor
+        self._callback = callback
+
+    def fetchone(self):
+        row = self._cursor.fetchone()
+        self._callback()
+        return row
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
+class _AfterCountConnection:
+    def __init__(self, connection, callback):
+        self._connection = connection
+        self._callback = callback
+
+    def execute(self, query, parameters=()):
+        cursor = self._connection.execute(query, parameters)
+        if " ".join(str(query).lower().split()) == "select count(*) from audit_events":
+            return _AfterCountCursor(cursor, self._callback)
+        return cursor
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
 
 
 def _workflow():

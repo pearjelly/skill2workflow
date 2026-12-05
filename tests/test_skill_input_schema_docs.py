@@ -29,11 +29,11 @@ class SkillInputSchemaDocumentationTests(TestCase):
         self.assertEqual(workflow['nodes'][1]['type'], 'human_gate')
         self.assertEqual(workflow['nodes'][2]['connector']['request']['response_mode'], 'metadata')
 
-    def test_installed_gate_rejects_the_old_four_case_evidence(self):
-        for count in (4, 7):
+    def test_installed_gate_rejects_incomplete_http_action_evidence(self):
+        for count in (4, 7, 9):
             result = json.dumps({'ok': True, 'installed': True, 'cases_verified': count})
             with self.subTest(count=count), patch('scripts.package_smoke._run', return_value=result):
-                if count == 4:
+                if count != 9:
                     with self.assertRaisesRegex(RuntimeError, 'qualification failed'):
                         _qualify_installed_skill_http_actions(ROOT, Path('/test/skill2workflow'), Path('/test'))
                 else:

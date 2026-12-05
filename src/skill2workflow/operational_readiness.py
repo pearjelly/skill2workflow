@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import time
+import hashlib
+import stat
 from pathlib import Path
-from typing import Dict
+from typing import Dict, List
 
 from .backup import build_state_backup_readiness_report
 from .dashboard import (
@@ -17,19 +18,64 @@ from .state_layout import CURRENT_STATE_LAYOUT_VERSION, inspect_state_layout
 OPERATIONAL_READINESS_SCHEMA_VERSION = (
     "skill2workflow-operational-readiness-0.1.0"
 )
-_LIFECYCLE_STATUSES = {"starting", "ready", "draining", "stopped"}
-_ARTIFACT_STATUSES = {"clean", "attention", "unavailable"}
-_AUDIT_STATUSES = {"valid", "invalid", "legacy_unsealed", "unavailable"}
-_BACKUP_STATUSES = {"ready", "blocked", "unavailable"}
-_BLOCKING_REASONS = {
-    "service_not_ready",
-    "state_layout_not_current",
-    "workflow_artifacts_attention",
-    "workflow_artifacts_unavailable",
-    "audit_integrity_not_valid",
-    "audit_integrity_unavailable",
-    "offline_backup_unavailable",
-}
+WORKSPACE_READINESS_SCHEMA_VERSION = "skill2workflow-workspace-readiness-0.1.0"
+WORKSPACE_DISPATCH_READINESS_SCHEMA_VERSION = "skill2workflow-workspace-readiness-0.2.0"
+MAX_WORKSPACE_READINESS_REQUEST_BYTES = 256
+WORKSPACE_READINESS_MISMATCH = "operational readiness workspace mismatch"
+
+
+def workspace_readiness_proof(state_dir: Path, challenge: str) -> str:
+    """Compare same-host directory identity without transferring a path or inode."""
+    return _workspace_proof_for_identity(_workspace_directory_identity(state_dir), challenge)
+
+
+def _workspace_directory_identity(state_dir: Path) -> tuple[int, int]:
+    identity = state_dir.lstat()
+    if not stat.S_ISDIR(identity.st_mode) or not identity.st_ino:
+        raise ValueError("workspace identity unavailable")
+    return identity.st_dev, identity.st_ino
+
+
+def _workspace_proof_for_identity(identity: tuple[int, int], challenge: str) -> str:
+    if not _workspace_hex(challenge, 32):
+        raise ValueError("workspace readiness challenge is invalid")
+    device, inode = identity
+    material = f"{WORKSPACE_READINESS_SCHEMA_VERSION}:{challenge}:{device}:{inode}"
+    return hashlib.sha256(material.encode("ascii")).hexdigest()
+
+
+def validate_workspace_readiness_request(payload):
+    required = {"challenge", "workspace_proof"}
+    if (not isinstance(payload, dict) or set(payload) not in (required, required | {"include_recurring_dispatch"})
+            or ("include_recurring_dispatch" in payload and payload["include_recurring_dispatch"] is not True)
+            or not _workspace_hex(payload["challenge"], 32) or not _workspace_hex(payload["workspace_proof"], 64)):
+        raise ValueError("operational readiness workspace check rejected")
+    return payload["challenge"], payload["workspace_proof"]
+
+
+def _workspace_hex(value, size):
+    return isinstance(value, str) and len(value) == size and all(char in "0123456789abcdef" for char in value)
+
+
+def _operational_readiness_blockers(*, service_ready: bool, state_layout: str,
+                                    artifacts: str, audit: str, backup: str) -> List[str]:
+    """Derive the fixed aggregate reasons from the individual observations."""
+    reasons = []
+    if not service_ready:
+        reasons.append("service_not_ready")
+    if state_layout != CURRENT_STATE_LAYOUT_VERSION:
+        reasons.append("state_layout_not_current")
+    if artifacts == "attention":
+        reasons.append("workflow_artifacts_attention")
+    elif artifacts == "unavailable":
+        reasons.append("workflow_artifacts_unavailable")
+    if audit in {"invalid", "legacy_unsealed"}:
+        reasons.append("audit_integrity_not_valid")
+    elif audit == "unavailable":
+        reasons.append("audit_integrity_unavailable")
+    if backup == "unavailable":
+        reasons.append("offline_backup_unavailable")
+    return reasons
 
 
 def build_operational_readiness_report(service) -> Dict[str, object]:
@@ -37,37 +83,26 @@ def build_operational_readiness_report(service) -> Dict[str, object]:
 
     state_dir = Path(service.config.state_dir)
     state_layout = inspect_state_layout(state_dir)
-    readiness_status, _ = service.readiness()
-    service_ready = readiness_status == 200
-    scheduler_lease_owned = bool(
-        service.scheduler.dispatcher.has_lease(now_epoch=time.time())
-    )
-
     artifact = _artifact_check(service)
     audit = _audit_check(service)
     backup = _backup_check(state_dir)
 
-    blocking_reasons = []
-    if not service_ready:
-        blocking_reasons.append("service_not_ready")
-    if state_layout != CURRENT_STATE_LAYOUT_VERSION:
-        blocking_reasons.append("state_layout_not_current")
-    if artifact["status"] == "attention":
-        blocking_reasons.append("workflow_artifacts_attention")
-    elif artifact["status"] == "unavailable":
-        blocking_reasons.append("workflow_artifacts_unavailable")
-    if audit["status"] in {"invalid", "legacy_unsealed"}:
-        blocking_reasons.append("audit_integrity_not_valid")
-    elif audit["status"] == "unavailable":
-        blocking_reasons.append("audit_integrity_unavailable")
-    if backup["status"] == "unavailable":
-        blocking_reasons.append("offline_backup_unavailable")
+    # The scans can outlast a shutdown or lease transition. Check the live
+    # admission facts after them, and never call a known contradiction ready.
+    readiness_status, _ = service.readiness()
+    scheduler_lease_owned = bool(service.scheduler.dispatcher.has_lease())
+    lifecycle_status = service.status
+    service_ready = readiness_status == 200 and scheduler_lease_owned and lifecycle_status == "ready"
+    blocking_reasons = _operational_readiness_blockers(
+        service_ready=service_ready, state_layout=state_layout, artifacts=artifact["status"],
+        audit=audit["status"], backup=backup["status"],
+    )
 
     return {
         "schema_version": OPERATIONAL_READINESS_SCHEMA_VERSION,
         "status": "ready" if not blocking_reasons else "attention",
         "service": {
-            "status": service.status,
+            "status": lifecycle_status,
             "ready": service_ready,
             "storage": service.config.storage,
             "state_layout_version": state_layout,

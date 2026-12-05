@@ -1,17 +1,19 @@
 import io
+import http.client
 import json
 import socket
 import threading
 import urllib.error
 import urllib.request
 from email.message import Message
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler
 from tests.http_fixtures import HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.webhooks import (
@@ -26,6 +28,89 @@ from skill2workflow.webhooks import (
 
 
 class WebhookTests(TestCase):
+    def test_unencodable_webhook_input_is_rejected_before_control_plane(self):
+        for value in ({'payload': 'private-value-canary\ud800'}, {'private-key-canary\ud800': 'value'}):
+            control = SimpleNamespace(trigger_workflow=Mock())
+            with self.subTest(kind=list(value.keys())[0][:7]):
+                body = json.dumps({'input': value}).encode('utf-8')
+                with self.assertRaises(WebhookError) as error:
+                    handle_webhook_request(control, 'POST', '/webhooks/workflow_demo/0.1.0', body)
+                self.assertEqual(error.exception.status_code, 400)
+                self.assertEqual(str(error.exception), 'webhook input must be valid UTF-8')
+                self.assertNotIn('private-', str(error.exception))
+                control.trigger_workflow.assert_not_called()
+
+    def test_localhost_binds_numeric_loopback_without_name_resolution(self):
+        class Ready(Exception):
+            pass
+
+        real_bind, observed = socket.socket.bind, []
+
+        def bind(sock, address):
+            observed.append(address)
+            return real_bind(sock, address)
+
+        with patch.object(socket.socket, 'bind', new=bind):
+            with self.assertRaises(Ready):
+                serve_webhook_requests('LOCALHOST', 0, None, True,
+                                       lambda _server: (_ for _ in ()).throw(Ready()))
+        self.assertEqual(observed[0][0], '127.0.0.1')
+
+    def test_loopback_servers_handle_requests_without_reverse_dns(self):
+        class Control:
+            def __init__(self):
+                self.requests = []
+
+            def trigger_workflow(self, request):
+                self.requests.append(request)
+                return {'accepted': True}
+
+        hosts = ['127.0.0.1']
+        if socket.has_ipv6:
+            try:
+                with closing(socket.socket(socket.AF_INET6, socket.SOCK_STREAM)) as probe:
+                    probe.bind(('::1', 0))
+            except OSError:
+                pass
+            else:
+                hosts.append('::1')
+        for host in hosts:
+            for once in (True, False):
+                with self.subTest(host=host, once=once):
+                    ready, observed, control = threading.Event(), {}, Control()
+
+                    def on_ready(server):
+                        observed['server'] = server
+                        server.timeout = 2
+                        ready.set()
+
+                    def run():
+                        try:
+                            serve_webhook_requests(host, 0, control, once, on_ready)
+                        except Exception as error:
+                            observed['error'] = error
+                            ready.set()
+
+                    with patch('socket.getfqdn', side_effect=AssertionError('unexpected reverse DNS')):
+                        thread = threading.Thread(target=run, daemon=True)
+                        thread.start()
+                        self.assertTrue(ready.wait(3))
+                        self.assertNotIn('error', observed)
+                        server = observed['server']
+                        try:
+                            with closing(http.client.HTTPConnection(host, server.server_port, timeout=3)) as connection:
+                                connection.request('POST', '/webhooks/workflow_demo/1.0.0',
+                                                   body='{"input":{"ticket_id":"demo"}}',
+                                                   headers={'Content-Type': 'application/json'})
+                                response = connection.getresponse()
+                                self.assertEqual((response.status, json.loads(response.read())), (200, {'accepted': True}))
+                        finally:
+                            if not once:
+                                server.shutdown()
+                            thread.join(3)
+                        self.assertFalse(thread.is_alive())
+                        self.assertEqual(control.requests[0]['input'], {'ticket_id': 'demo'})
+
     def test_read_request_body_rejects_early_eof_without_returning_partial_bytes(self):
         headers = Message()
         headers["Content-Length"] = "5"

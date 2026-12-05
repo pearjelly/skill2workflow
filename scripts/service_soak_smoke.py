@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -24,6 +23,9 @@ if str(SRC) not in sys.path:
 
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.service import SERVICE_SCHEMA_VERSION
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.skill2workflow_testing._smoke_workspace import smoke_workspace_session
 
 
 SOAK_EVIDENCE_SCHEMA_VERSION = "skill2workflow-service-soak-evidence-0.1.0"
@@ -46,14 +48,12 @@ def run_soak(
     """Run a bounded, local-only service cutover drill and return redacted evidence."""
 
     _validate_options(cycles, triggers_per_cycle)
-    work_dir = Path(work_dir).resolve()
-    _reset_work_dir(work_dir)
-    work_dir.mkdir(parents=True, exist_ok=True)
-    (work_dir / WORK_DIR_MARKER).write_text(
-        "skill2workflow service soak work directory\n", encoding="utf-8"
-    )
-    (work_dir / WORK_DIR_MARKER).chmod(0o644)
+    with smoke_workspace_session(ROOT, work_dir, kind='service-soak', reset=True) as workspace:
+        workspace.chmod(0o700)
+        return _run_soak_in_workspace(workspace, cycles=cycles, triggers_per_cycle=triggers_per_cycle)
 
+
+def _run_soak_in_workspace(work_dir: Path, *, cycles: int, triggers_per_cycle: int) -> Dict[str, object]:
     state_dir = work_dir / "state"
     config_path = work_dir / "service.json"
     token_file = work_dir / "ingress.token"
@@ -229,25 +229,6 @@ def _validate_options(cycles: int, triggers_per_cycle: int) -> None:
             "cycles multiplied by triggers_per_cycle must not exceed "
             f"{MAX_TOTAL_TRIGGERS}"
         )
-
-
-def _reset_work_dir(work_dir: Path) -> None:
-    if work_dir == ROOT or ROOT in work_dir.parents:
-        raise ValueError("service soak work_dir must be outside the repository")
-    if work_dir == Path(work_dir.anchor):
-        raise ValueError("service soak work_dir cannot be a filesystem root")
-    if not work_dir.exists():
-        return
-    if work_dir.is_symlink() or not work_dir.is_dir():
-        raise ValueError("service soak work_dir must be a dedicated directory")
-    marker = work_dir / WORK_DIR_MARKER
-    try:
-        marker_value = marker.read_text(encoding="utf-8")
-    except OSError as error:
-        raise ValueError("service soak work_dir must contain its safety marker") from error
-    if marker_value != "skill2workflow service soak work directory\n":
-        raise ValueError("service soak work_dir must contain its safety marker")
-    shutil.rmtree(work_dir)
 
 
 def _start_service(config_path: Path):

@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import secrets
 import shutil
 import stat
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, Tuple
 
 from .connectors import normalize_http_allowed_origins
 from .credentials import validate_lark_tenant_access_token_config
-from .service import SERVICE_SCHEMA_VERSION, read_service_bearer_token
+from .service import MAX_AUTH_TOKEN_BYTES, SERVICE_SCHEMA_VERSION, read_service_bearer_token
 
 
 SERVICE_BOOTSTRAP_RESULT_SCHEMA_VERSION = (
@@ -22,6 +24,10 @@ SERVICE_TOKEN_ROTATION_RESULT_SCHEMA_VERSION = (
     "skill2workflow-service-token-rotation-result-0.1.0"
 )
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+_TOKEN_ROTATION_DIR_FD = (
+    {os.open, os.rename, os.stat, os.unlink} <= os.supports_dir_fd
+    and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
+)
 
 
 def validate_service_workspace_location(
@@ -60,7 +66,26 @@ def initialize_service_workspace(
     lark_app_secret_handle: Optional[str] = None,
 ) -> Dict[str, object]:
     """Create one complete, non-overwriting, owner-only service workspace."""
+    with _provision_service_workspace(
+        root, host=host, port=port, token_factory=token_factory,
+        http_allowed_origins=http_allowed_origins, lark_app_id=lark_app_id,
+        lark_app_secret_handle=lark_app_secret_handle,
+    ) as (result, _verify_workspace):
+        return result
 
+
+@contextmanager
+def _provision_service_workspace(
+    root: Path,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    token_factory: Optional[Callable[[], str]] = None,
+    http_allowed_origins: object = None,
+    lark_app_id: Optional[str] = None,
+    lark_app_secret_handle: Optional[str] = None,
+):
+    """Hold one workspace identity until all first-run provisioning succeeds."""
     normalized_http_allowed_origins = normalize_http_allowed_origins(
         http_allowed_origins,
         label="service bootstrap http_allowed_origins",
@@ -83,10 +108,23 @@ def initialize_service_workspace(
 
     created = False
     workspace_fd = None
+    pin_matches = False
     try:
         workspace.mkdir(mode=0o700)
         created = True
+        identity = _workspace_path_identity(workspace)
         workspace_fd = _pin_workspace(workspace)
+        if workspace_fd is not None:
+            opened = os.fstat(workspace_fd)
+            if (opened.st_dev, opened.st_ino) != identity:
+                raise OSError("service workspace changed during initialization")
+            pin_matches = True
+
+        def verify_workspace() -> None:
+            if _workspace_path_identity(workspace) != identity:
+                raise OSError("service workspace changed during initialization")
+
+        verify_workspace()
         _owner_only_directory(workspace)
         config_dir = _private_directory(workspace / "config")
         state_dir = _private_directory(workspace / "state")
@@ -127,24 +165,32 @@ def initialize_service_workspace(
         )
         os.replace(temporary_config, config_file)
         os.chmod(config_file, 0o600)
-    except Exception as error:
-        if created and not _cleanup_workspace(workspace, workspace_fd):
+        verify_workspace()
+        yield ({
+            "schema_version": SERVICE_BOOTSTRAP_RESULT_SCHEMA_VERSION,
+            "status": "initialized",
+            "root": str(workspace),
+            "config_file": str(config_file),
+            "state_dir": str(state_dir),
+            "backup_directory": str(backup_parent_dir),
+            "token_file": str(token_file),
+            "credential_directory": str(credential_dir),
+        }, verify_workspace)
+        verify_workspace()
+    except BaseException as error:
+        if created and not _cleanup_workspace(workspace, workspace_fd if pin_matches else None):
             _mark_cleanup_unconfirmed(error)
         raise
     finally:
         if workspace_fd is not None:
             os.close(workspace_fd)
 
-    return {
-        "schema_version": SERVICE_BOOTSTRAP_RESULT_SCHEMA_VERSION,
-        "status": "initialized",
-        "root": str(workspace),
-        "config_file": str(config_file),
-        "state_dir": str(state_dir),
-        "backup_directory": str(backup_parent_dir),
-        "token_file": str(token_file),
-        "credential_directory": str(credential_dir),
-    }
+
+def _workspace_path_identity(path: Path) -> Tuple[int, int]:
+    current = path.lstat()
+    if not stat.S_ISDIR(current.st_mode):
+        raise OSError("service workspace is not a directory")
+    return current.st_dev, current.st_ino
 
 
 def _pin_workspace(path: Path) -> Optional[int]:
@@ -192,7 +238,7 @@ def _cleanup_workspace(path: Path, descriptor: Optional[int]) -> bool:
         return False
 
 
-def _mark_cleanup_unconfirmed(error: Exception) -> None:
+def _mark_cleanup_unconfirmed(error: BaseException) -> None:
     """Keep the original exception while signaling a potentially retained root."""
     try:
         error.workspace_cleanup_unconfirmed = True
@@ -217,34 +263,13 @@ def rotate_service_token(
     path = Path(token_file)
     if not path.is_absolute():
         raise ValueError("service auth token file must be an absolute path")
-    parent = path.parent
-    _require_private_directory(parent, "service auth token directory")
-    original = _require_private_token_file(path)
-    # Read and validate the current value before replacing it.  This keeps a
-    # broken or operator-replaced file fail-closed instead of silently
-    # recovering from an unknown credential state.
-    read_service_bearer_token(path)
-
-    token = (token_factory or _new_ingress_token)()
-    _validate_token(token)
-    temporary = parent / f".{path.name}.rotate-{secrets.token_hex(8)}"
-    try:
-        _write_private_file(temporary, token + "\n")
-        current = path.lstat()
-        if (
-            stat.S_ISLNK(current.st_mode)
-            or not stat.S_ISREG(current.st_mode)
-            or current.st_dev != original.st_dev
-            or current.st_ino != original.st_ino
-        ):
-            raise ValueError("service auth token file changed while being rotated")
-        os.replace(temporary, path)
-        _fsync_directory(parent)
-    finally:
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
+    with _locked_token_directory(path.parent) as (directory_fd, identity):
+        original = _require_private_token_file(path.name, directory_fd)
+        read_service_bearer_token(path)
+        token = (token_factory or _new_ingress_token)()
+        _validate_token(token)
+        _require_rotation_directory(path.parent, directory_fd, identity)
+        _publish_rotated_token(path, directory_fd, identity, original, (token + "\n").encode("utf-8"))
 
     return {
         "schema_version": SERVICE_TOKEN_ROTATION_RESULT_SCHEMA_VERSION,
@@ -260,10 +285,13 @@ def _new_ingress_token() -> str:
 def _validate_token(token: object) -> None:
     if not isinstance(token, str):
         raise ValueError("service bootstrap token factory must return a string")
-    if len(token.encode("utf-8")) < 32 or "\r" in token or "\n" in token:
+    size = len(token.encode("utf-8"))
+    if size < 32 or "\r" in token or "\n" in token:
         raise ValueError(
             "service bootstrap token must be one line with at least 32 UTF-8 bytes"
         )
+    if size + 1 > MAX_AUTH_TOKEN_BYTES:
+        raise ValueError("service bootstrap token exceeds the size limit")
 
 
 def _private_directory(path: Path) -> Path:
@@ -276,7 +304,7 @@ def _owner_only_directory(path: Path) -> None:
     os.chmod(path, 0o700)
 
 
-def _require_private_directory(path: Path, label: str) -> None:
+def _require_private_directory(path: Path, label: str) -> os.stat_result:
     try:
         details = Path(path).lstat()
     except OSError as error:
@@ -285,11 +313,12 @@ def _require_private_directory(path: Path, label: str) -> None:
         raise ValueError(f"{label} must be a non-symlink directory")
     if stat.S_IMODE(details.st_mode) & 0o077:
         raise ValueError(f"{label} must not be accessible by group or others")
+    return details
 
 
-def _require_private_token_file(path: Path):
+def _require_private_token_file(name: str, directory_fd: int) -> os.stat_result:
     try:
-        details = path.lstat()
+        details = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
     except OSError as error:
         raise ValueError("service auth token file is unavailable") from error
     if stat.S_ISLNK(details.st_mode) or not stat.S_ISREG(details.st_mode):
@@ -299,17 +328,93 @@ def _require_private_token_file(path: Path):
     return details
 
 
-def _fsync_directory(path: Path) -> None:
-    if os.name == "nt":
-        return
-    flags = os.O_RDONLY
-    if hasattr(os, "O_DIRECTORY"):
-        flags |= os.O_DIRECTORY
-    descriptor = os.open(path, flags)
+def _rotation_inode(info: os.stat_result) -> tuple:
+    return info.st_dev, info.st_ino, info.st_mode
+
+
+def _rotation_file_identity(info: os.stat_result) -> tuple:
+    return _rotation_inode(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _require_rotation_directory(parent: Path, fd: int, identity: tuple) -> None:
     try:
-        os.fsync(descriptor)
+        if _rotation_inode(os.fstat(fd)) == _rotation_inode(parent.lstat()) == identity:
+            return
+    except OSError:
+        pass
+    raise ValueError("service auth token directory changed while rotating")
+
+
+@contextmanager
+def _locked_token_directory(parent: Path):
+    unavailable = "service auth token rotation requires a local filesystem with directory locking"
+    try:
+        import fcntl
+    except ImportError:
+        raise ValueError(unavailable) from None
+    if not _TOKEN_ROTATION_DIR_FD:
+        raise ValueError(unavailable)
+    identity = _rotation_inode(_require_private_directory(parent, "service auth token directory"))
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _require_rotation_directory(parent, fd, identity)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise ValueError("service auth token rotation is already in progress") from None
+            raise ValueError(unavailable) from None
+        _require_rotation_directory(parent, fd, identity)
+        yield fd, identity
     finally:
-        os.close(descriptor)
+        os.close(fd)
+
+
+def _publish_rotated_token(
+    path: Path, directory_fd: int, identity: tuple, original: os.stat_result, payload: bytes,
+) -> None:
+    temporary = f".{path.name}.rotate-{secrets.token_hex(8)}"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd)
+    published = False
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb", closefd=False) as staged:
+            staged.write(payload)
+        os.fsync(fd)
+        _require_rotation_directory(path.parent, directory_fd, identity)
+        current = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
+        if _rotation_file_identity(current) != _rotation_file_identity(original):
+            raise ValueError("service auth token file changed while being rotated")
+        if _rotation_file_identity(os.stat(temporary, dir_fd=directory_fd, follow_symlinks=False)) != (
+            _rotation_file_identity(os.fstat(fd))
+        ):
+            raise ValueError("staged service auth token changed while being rotated")
+        os.replace(temporary, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        published = True
+        try:
+            os.fsync(directory_fd)
+        except OSError:
+            raise ValueError(
+                "service auth token was replaced but directory sync could not be confirmed; inspect before retrying"
+            ) from None
+        try:
+            _require_rotation_directory(path.parent, directory_fd, identity)
+        except ValueError:
+            raise ValueError(
+                "service auth token was replaced in the original directory but its path changed; inspect before retrying"
+            ) from None
+    finally:
+        try:
+            if not published:
+                current = os.stat(temporary, dir_fd=directory_fd, follow_symlinks=False)
+                if _rotation_inode(current)[:2] == _rotation_inode(os.fstat(fd))[:2]:
+                    os.unlink(temporary, dir_fd=directory_fd)
+        except OSError:
+            # Preserve the original failure. An unconfirmed temporary file
+            # remains private and is never used as the ingress token.
+            pass
+        finally:
+            os.close(fd)
 
 
 def _write_private_file(path: Path, value: str) -> None:

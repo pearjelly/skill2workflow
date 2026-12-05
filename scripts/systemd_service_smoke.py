@@ -15,6 +15,15 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_ROOT = REPO_ROOT / "src"
+if str(SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(SRC_ROOT))
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
+
+
 DEFAULT_WORK_DIR = Path("/tmp/skill2workflow-systemd-service-loop56")
 
 
@@ -29,8 +38,13 @@ def main(argv=None) -> int:
     )
     args = parser.parse_args(argv)
 
-    work_dir = args.work_dir.resolve()
-    _prepare_work_dir(work_dir, reset=not args.no_reset)
+    return run_smoke_workspace_cli(
+        REPO_ROOT, args.work_dir, kind='systemd-service', reset=not args.no_reset, require_new=args.no_reset,
+        exercise=lambda work: _run_in_workspace(work, verify=args.systemd_analyze_verify),
+    )
+
+
+def _run_in_workspace(work_dir: Path, *, verify: bool) -> dict:
     port = _available_port()
     workspace = work_dir / "workspace"
     executable = _write_wrapper(work_dir / "bin" / "skill2workflow")
@@ -44,7 +58,7 @@ def main(argv=None) -> int:
     config_file = Path(initialized["config_file"])
     token = Path(initialized["token_file"]).read_text(encoding="utf-8").strip()
     unit_file = work_dir / "skill2workflow-team-a.service"
-    service_user = "root" if args.systemd_analyze_verify else "skill2workflow"
+    service_user = "root" if verify else "skill2workflow"
     generated = _run_cli(
         "systemd-unit",
         "--config",
@@ -73,7 +87,7 @@ def main(argv=None) -> int:
     )
 
     systemd_verification = None
-    if args.systemd_analyze_verify:
+    if verify:
         systemd_verification = _verify_systemd_unit(unit_file)
 
     checks = {
@@ -118,8 +132,7 @@ def main(argv=None) -> int:
     }
     if systemd_verification is not None:
         evidence["systemd_analyze_verify"] = systemd_verification
-    print(json.dumps(evidence, ensure_ascii=False, indent=2))
-    return 0 if evidence["status"] == "passed" else 1
+    return evidence
 
 
 def _write_wrapper(path: Path) -> Path:
@@ -183,16 +196,6 @@ def _available_port() -> int:
         return int(listener.getsockname()[1])
     finally:
         listener.close()
-
-
-def _prepare_work_dir(work_dir: Path, *, reset: bool) -> None:
-    if work_dir == Path(work_dir.anchor) or work_dir == REPO_ROOT or REPO_ROOT in work_dir.parents:
-        raise ValueError("systemd service work directory must be outside the repository")
-    if work_dir.exists():
-        if not reset:
-            raise ValueError("systemd service work directory already exists")
-        shutil.rmtree(work_dir)
-    work_dir.mkdir(mode=0o700, parents=True)
 
 
 if __name__ == "__main__":

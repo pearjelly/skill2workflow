@@ -3,18 +3,30 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+from scripts.skill2workflow_testing._smoke_workspace import WORKSPACE_LOCK_NAME
 from scripts.production_baseline_smoke import (
     EVIDENCE_SCHEMA_VERSION,
     WORK_DIR_MARKER,
     WORK_DIR_MARKER_VALUE,
     _normalize_result,
-    _reset_work_dir,
     _suite,
     run_baseline,
 )
 
 
 class ProductionBaselineSmokeTests(TestCase):
+    def test_private_unit_diagnostics_are_opt_in_and_documented_without_redaction_claim(self):
+        root = Path(__file__).resolve().parents[1]
+        guide = (root / 'docs/production-baseline-evidence.md').read_text(encoding='utf-8')
+        contributing = (root / 'CONTRIBUTING.md').read_text(encoding='utf-8')
+        issue = (root / '.github/ISSUE_TEMPLATE/bug_report.yml').read_text(encoding='utf-8')
+        for phrase in ('--unit-test-diagnostics', 'failures.log', 'summary.json',
+                       '1 MiB', '0600', '0700', 'not redacted', 'fresh',
+                       '240', '600', 'capture_error'):
+            self.assertIn(phrase, guide)
+        self.assertIn('--unit-test-diagnostics', contributing)
+        self.assertIn('--unit-test-diagnostics', issue)
+
     def test_suite_is_fixed_bounded_and_uses_redacted_check_names(self):
         with TemporaryDirectory() as temporary:
             work_dir = Path(temporary) / "baseline"
@@ -43,7 +55,7 @@ class ProductionBaselineSmokeTests(TestCase):
             self.assertEqual(evidence["passed_count"], 19)
             self.assertEqual(
                 set(path.name for path in work_dir.iterdir()),
-                {WORK_DIR_MARKER, "production-baseline-evidence.json"},
+                {WORK_DIR_MARKER, WORKSPACE_LOCK_NAME, "production-baseline-evidence.json"},
             )
             serialized = json.dumps(evidence, ensure_ascii=False)
             self.assertNotIn(str(work_dir), serialized)
@@ -73,11 +85,27 @@ class ProductionBaselineSmokeTests(TestCase):
         with TemporaryDirectory() as temporary:
             work_dir = Path(temporary) / "existing"
             work_dir.mkdir()
+            artifact = work_dir / 'unrelated-data'
+            artifact.write_text('keep', encoding='utf-8')
             with self.assertRaises(ValueError):
-                _reset_work_dir(work_dir)
+                run_baseline(work_dir, command_runner=lambda *args: self.fail('unmarked directory admitted'))
+            self.assertEqual(artifact.read_text(), 'keep')
+            self.assertFalse((work_dir / WORKSPACE_LOCK_NAME).exists())
             (work_dir / WORK_DIR_MARKER).write_text(WORK_DIR_MARKER_VALUE, encoding="utf-8")
-            _reset_work_dir(work_dir)
-            self.assertFalse(work_dir.exists())
+            self.assertEqual(run_baseline(work_dir, command_runner=lambda *args: 0)['passed_count'], 19)
+            self.assertFalse(artifact.exists())
+
+    def test_fresh_only_refuses_to_reset_even_a_marked_evidence_directory(self):
+        with TemporaryDirectory() as temporary:
+            work_dir = Path(temporary) / 'baseline'
+            first = run_baseline(work_dir, command_runner=lambda *args: 7, require_new_work_dir=True)
+            self.assertEqual(first['status'], 'failed')
+            evidence_file = work_dir / 'production-baseline-evidence.json'
+            before = evidence_file.read_bytes()
+            with self.assertRaisesRegex(ValueError, 'already exists'):
+                run_baseline(work_dir, command_runner=lambda *args: self.fail('existing evidence reused'),
+                             require_new_work_dir=True)
+            self.assertEqual(evidence_file.read_bytes(), before)
 
     def test_normalize_result_rejects_ambiguous_runner_values(self):
         self.assertEqual(_normalize_result(0), (0, False))
