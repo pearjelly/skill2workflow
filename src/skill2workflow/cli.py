@@ -218,6 +218,8 @@ def _main(argv=None) -> int:
         help="Show a bounded, side-effect-free execution plan for a Workflow DSL file",
     )
     explain_cmd.add_argument("workflow", type=Path)
+    explain_cmd.add_argument("--draft-review", action="store_true",
+                             help="Read a legacy draft with an omitted HTTP request")
     explain_cmd.add_argument("--format", choices=["json", "text"], default="json")
 
     preflight_cmd = subparsers.add_parser(
@@ -1423,7 +1425,11 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 def cmd_explain(args: argparse.Namespace) -> int:
     workflow = _load_json(args.workflow)
-    explanation = build_workflow_explanation(workflow)
+    if getattr(args, "draft_review", False):
+        from .explain import build_draft_explanation
+        explanation = build_draft_explanation(workflow)
+    else:
+        explanation = build_workflow_explanation(workflow)
     if args.format == "text":
         print(render_workflow_explanation_text(explanation), end="")
     else:
