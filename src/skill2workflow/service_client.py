@@ -368,17 +368,25 @@ def fetch_run_detail(
     service_url: str,
     token_file: Path,
     run_id: str,
+    *, detail_version: Optional[str] = None,
 ) -> Dict[str, object]:
     """Fetch one authenticated, redacted operator detail projection."""
 
     normalized_run_id = _validate_run_id(run_id)
+    path = f"/runs/{normalized_run_id}"
+    if detail_version is not None:
+        if detail_version not in ("0.1.0", "0.2.0"):
+            raise ValueError("unsupported run detail version")
+        path += "?detail_version=" + detail_version
     payload = _get_json(
         service_url,
         token_file,
-        f"/runs/{normalized_run_id}",
+        path,
         conflict_message="run detail unavailable",
     )
     _validate_run_detail(payload, normalized_run_id)
+    if detail_version is not None and payload["schema_version"] != "skill2workflow-run-detail-" + detail_version:
+        raise ServiceActionError("service returned a different run detail version")
     return payload
 
 
@@ -1661,9 +1669,7 @@ def _validate_run_detail(payload: Dict[str, object], run_id: str) -> None:
         or set(event) - {
             "sequence", "type", "node_id", "timestamp", "approved", "attempt", "max_attempts",
             "connector_id", "connector_kind", "connector_status", "has_error",
-            "execution",
-            "branch_index",
-        }
+        } - ({"execution", "branch_index"} if execution_fields else set())
         or not isinstance(event.get("sequence"), int) or isinstance(event.get("sequence"), bool)
         or not isinstance(event.get("type"), str) or not isinstance(event.get("has_error"), bool)
         or ("execution" in event and event.get("execution") not in {"", "descriptive", "enforced"})
