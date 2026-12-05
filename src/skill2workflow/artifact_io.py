@@ -28,20 +28,6 @@ def validate_expected_candidate_checksum(value: object) -> str:
     return value
 
 
-def workflow_content_checksum(workflow: object) -> str:
-    """Digest the canonical JSON of a finite Workflow DSL object."""
-    return hashlib.sha256(encode_finite_json(workflow, label="workflow document")).hexdigest()
-
-
-def publication_candidate_checksum(workflow: dict) -> str:
-    """Use the status projection applied by immutable publication."""
-    metadata = workflow.get("workflow")
-    if not isinstance(metadata, dict):
-        raise ValueError("workflow.workflow must be an object")
-    candidate = {**workflow, "workflow": {**metadata, "status": "published"}}
-    return workflow_content_checksum(candidate)
-
-
 def encode_workflow_artifact(value: object) -> bytes:
     """Serialize one published artifact without exceeding its byte boundary."""
 

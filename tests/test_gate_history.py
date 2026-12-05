@@ -93,7 +93,7 @@ class GateHistoryTests(TestCase):
             gate = next(n for n in w["nodes"] if n["type"] == "human_gate")
             gate["on_success"] = gate["id"]
             run = executor.run(w)
-            args = ["show", run["run_id"], "--state-dir", directory, "--list-gates"]
+            args = ["show", run["run_id"], "--state-dir", directory, "--storage", "json", "--list-gates"]
             seqs = [len(run["events"])]
             for _ in range(11):
                 seqs.append(len(executor.resume(run["run_id"])["events"]))

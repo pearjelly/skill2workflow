@@ -77,3 +77,30 @@ def review_http_target(request: object) -> Tuple[Optional[str], str]:
         return None, _validated_http_request_host(url)
     except ConnectorExecutionError:
         return "invalid_url", ""
+
+
+def http_review_document(workflow: dict) -> dict:
+    """Allow the read-only profile to diagnose malformed request fields itself.
+
+    Validate all other DSL fields and graph semantics normally. The report
+    inspects the original binding. Publication always validates the original DSL.
+    """
+    if not isinstance(workflow, dict):
+        return workflow
+    nodes = workflow.get("nodes")
+    if not isinstance(nodes, list):
+        return workflow
+    checked = []
+    for node in nodes:
+        binding = node.get("connector") if isinstance(node, dict) else None
+        if (isinstance(binding, dict) and node.get("type") == "tool_call"
+                and binding.get("id") in ("http", "http_assert")):
+            request = binding.get("request")
+            review = request if isinstance(request, dict) else {}
+            malformed = [key for key, kind in (("url", str), ("method", str), ("headers", dict))
+                         if key in review and not isinstance(review[key], kind)]
+            if malformed or review is not request:
+                review = {key: value for key, value in review.items() if key not in malformed}
+                node = {**node, "connector": {**binding, "request": review}}
+        checked.append(node)
+    return {**workflow, "nodes": checked}

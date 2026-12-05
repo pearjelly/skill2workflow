@@ -873,7 +873,7 @@ name: authoring-publish
 
         self.assertEqual(exit_code, 0)
         self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file, "run_remote_1")
+        fetch.assert_called_once_with("https://service.example", token_file, "run_remote_1", detail_version=None)
 
     def test_service_runs_command_prints_redacted_run_list(self):
         stdout = StringIO()

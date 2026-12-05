@@ -17,7 +17,7 @@ class ExplanationPageTests(TestCase):
             skill, saved = root / "private.md", root / "saved.json"
             skill.write_text("## Steps\n" + "1. Record private item\n" * 999 +
                              "1. Run private command\n", encoding="utf-8")
-            self.assertEqual(invoke("compile", skill, "-o", saved)[0], 0)
+            self.assertEqual(invoke("compile", skill, "--legacy-inference", "-o", saved)[0], 0)
             doc = json.loads(saved.read_text())
             digest = workflow_content_checksum(doc)
             for options in ([], ["--format", "text", "--execution-notes"]):
@@ -36,7 +36,7 @@ class ExplanationPageTests(TestCase):
                 self.assertEqual(first["review_index"]["http_target_issues"],
                                  {"count": 1, "first_index": 1000, "next_index": 1000})
                 args = ["--node-page", "51", "--expected-workflow-checksum", digest]
-                code, raw, err = invoke("explain", "--skill", skill, *args)
+                code, raw, err = invoke("explain", "--skill", skill, "--legacy-inference", *args)
                 self.assertEqual((code, err), (0, ""))
                 last = json.loads(raw)
                 self.assertIsNone(last["next_page"])
@@ -132,7 +132,7 @@ class ExplanationPageTests(TestCase):
             found, pin, page_number = [], None, 1
             while page_number is not None:
                 args = ["--expected-workflow-checksum", pin] if pin else []
-                code, raw, err = invoke("explain", "--skill", path, "--node-page", str(page_number), *args)
+                code, raw, err = invoke("explain", "--skill", path, "--legacy-inference", "--node-page", str(page_number), *args)
                 self.assertEqual((code, err), (0, ""))
                 page = json.loads(raw)
                 pin = page["workflow_checksum"]
@@ -172,7 +172,7 @@ class ExplanationPageTests(TestCase):
     def test_boundaries_and_provenance_do_not_imply_readiness(self):
         doc = _workflow()
         node = doc["nodes"][2]
-        doc["nodes"][1]["connector"] = {"id": "http", "kind": "http"}
+        doc["nodes"][1]["connector"] = {"id": "http", "kind": "http", "request": {}}
         node["on_fallback"] = node["on_failure"]
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "w.json"

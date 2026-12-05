@@ -463,7 +463,7 @@ def _validate_workflow_document(workflow: object) -> List[ValidationError]:
     return errors
 
 
-def _legacy_shape_diagnostics(workflow: Workflow, shape_errors: List[ValidationError]) -> List[ValidationError]:
+def _legacy_shape_diagnostics(workflow: Dict[str, Any], shape_errors: List[ValidationError]) -> List[ValidationError]:
     """Translate overlapping diagnostics without changing the admission decision."""
     errors: List[ValidationError] = []
     workflow_meta = workflow.get("workflow")
@@ -494,7 +494,7 @@ def _legacy_shape_diagnostics(workflow: Workflow, shape_errors: List[ValidationE
     return translated + [error for error in shape_errors if tuple(error["path"]) not in translated_paths]
 
 
-def _validate_graph_field_shapes(workflow: Workflow, nodes: list, edges: list) -> List[ValidationError]:
+def _validate_graph_field_shapes(workflow: Dict[str, Any], nodes: list, edges: list) -> List[ValidationError]:
     """Admit graph keys before topology and connector-id set membership."""
     errors: List[ValidationError] = []
 

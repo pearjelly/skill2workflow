@@ -13,7 +13,7 @@ import json
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from ._array_index import bounded_array_index
-from ._http_target_review import local_url_correction, review_http_target
+from ._http_target_review import http_review_document, local_url_correction, review_http_target
 from ._skill_source import recorded_skill_line, source_field_hint
 from ._operator_text import operator_text as _operator_text
 from .artifact_io import publication_candidate_checksum
@@ -159,31 +159,6 @@ def release_preflight_matches_input(
     return matches
 
 
-def _http_review_document(workflow: dict) -> dict:
-    """Allow the read-only profile to diagnose malformed request fields itself.
-
-    Validate all other DSL fields and graph semantics normally. The report
-    inspects the original binding. Publication always validates the original DSL.
-    """
-    nodes = workflow.get("nodes")
-    if not isinstance(nodes, list):
-        return workflow
-    checked = []
-    for node in nodes:
-        binding = node.get("connector") if isinstance(node, dict) else None
-        if (isinstance(binding, dict) and node.get("type") == "tool_call"
-                and binding.get("id") in ("http", "http_assert")):
-            request = binding.get("request")
-            review = request if isinstance(request, dict) else {}
-            malformed = [key for key, kind in (("url", str), ("method", str), ("headers", dict))
-                         if key in review and not isinstance(review[key], kind)]
-            if malformed or review is not request:
-                review = {key: value for key, value in review.items() if key not in malformed}
-                node = {**node, "connector": {**binding, "request": review}}
-        checked.append(node)
-    return {**workflow, "nodes": checked}
-
-
 def _preflight_for_input(
     workflow: Dict[str, object], input_value: Optional[Dict[str, object]], *,
     input_present: bool, http_mapping_checks: bool,
@@ -195,7 +170,7 @@ def _preflight_for_input(
     detailed_checks = http_mapping_checks or http_request_checks
     if not isinstance(workflow, dict):
         raise ValueError("workflow document must be a JSON object")
-    errors = validate_workflow_structured(_http_review_document(workflow) if http_request_checks else workflow)
+    errors = validate_workflow_structured(http_review_document(workflow) if http_request_checks else workflow)
     if errors:
         raise ValueError(str(errors[0]["message"]))
     raw_nodes = workflow.get("nodes", [])

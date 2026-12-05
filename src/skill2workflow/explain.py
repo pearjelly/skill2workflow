@@ -9,9 +9,9 @@ not copied into the result.
 from __future__ import annotations
 
 import json
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
-from ._http_target_review import review_http_target
+from ._http_target_review import http_review_document, review_http_target
 from ._operator_text import operator_text as _operator_text
 from ._skill_source import recorded_skill_line
 from .compiler import validate_workflow_structured
@@ -183,12 +183,14 @@ def render_workflow_explanation_text(explanation: Dict[str, object]) -> str:
 def render_workflow_execution_notes(workflow: Dict[str, object], *, include_plan: bool = True,
                                     fresh_step_annotations: Optional[Dict[int, bool]] = None) -> str:
     """Explain built-in dispatch semantics without changing the JSON contract."""
+    review = http_review_document(workflow)
     if include_plan:
-        explanation = build_workflow_explanation(workflow)
+        explanation = build_workflow_explanation(review)
         nodes = workflow['nodes']
         lines = [render_workflow_explanation_text(explanation).rstrip('\n'), '']
     else:
-        nodes, _ = _validated_explanation_graph(workflow)
+        _validated_explanation_graph(review)
+        nodes = workflow['nodes']
         lines = []
     lines.append('Execution notes (static; built-in runtime):')
     if fresh_step_annotations is not None:

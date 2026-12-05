@@ -101,6 +101,8 @@ class RequiredSkillStepsTests(TestCase):
             source.write_text("## Steps\n1. Run private command\n")
             candidate = Path(tmp) / "candidate.json"
             self.assertEqual(invoke("compile", source, REQUIRE, "-o", candidate), (0, "", ""))
+            self.assertEqual(invoke("preflight", candidate, "--http-request-checks")[0], 0)
+            self.assertEqual(invoke("compile", source, "--legacy-inference", REQUIRE, "-o", candidate), (0, "", ""))
             self.assertEqual(invoke("preflight", candidate, "--http-request-checks")[0], 1)
 
     def test_existing_parse_errors_still_take_priority(self):

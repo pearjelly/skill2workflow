@@ -264,6 +264,8 @@ def _add_authoring_output(group, help_text):
 
 
 def _add_local_review_source(parser) -> None:
+    parser.add_argument("--legacy-inference", action="store_true",
+                        help="Compile the selected Skill with the original substring-based inference rules")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("workflow", type=Path, nargs="?", help="Saved Workflow DSL JSON")
     source.add_argument("--skill", type=Path, metavar="SKILL.md", help="Compile a local Skill in memory for review")
@@ -1716,6 +1718,8 @@ def _main(argv=None) -> int:
     else:
         parser = _command_parser()
     args = parser.parse_args(argv)
+    if args.command in ("explain", "preflight") and args.legacy_inference and args.workflow is not None:
+        parser.error("--legacy-inference requires --skill or --example")
     if args.command == 'preflight' and args.require_ordered_steps and args.workflow is not None:
         parser.error('--require-ordered-steps requires --skill or --example; saved DSL has no original Skill to check')
     if args.command == 'write-back' and args.explain_mismatch and args.check_export is None:
@@ -3511,6 +3515,7 @@ def _load_review_workflow(args, *, locate_steps=False):
         return load_verified_workflow_bundle(args.bundle, expected_bundle_sha256=args.expected_bundle_sha256), None
     if args.workflow is None:
         return _compile_review_skill(args.skill, example=args.example, locate_steps=locate_steps,
+                                     legacy_inference=args.legacy_inference,
                                      paged=getattr(args, "node_page", None) is not None)
     return _load_json(args.workflow), None
 
@@ -3535,12 +3540,12 @@ def _load_preflight_workflow(args):
     if args.command == "preflight" and args.workflow is None:
         ir = _read_review_skill(args.skill, args.example, require_ordered_steps=args.require_ordered_steps)
         from .compiler import compile_ir_to_workflow
-        return compile_ir_to_workflow(ir), not ir["ordered_step_details"]
+        return compile_ir_to_workflow(ir, legacy_inference=args.legacy_inference), not ir["ordered_step_details"]
     workflow, _ = _load_review_workflow(args)
     return workflow, False
 
 
-def _compile_review_skill(path, *, example=None, locate_steps=False, paged=False):
+def _compile_review_skill(path, *, example=None, locate_steps=False, paged=False, legacy_inference=False):
     from .compiler import compile_ir_to_workflow
     ir = _read_review_skill(path, example)
     if paged:
@@ -3548,7 +3553,7 @@ def _compile_review_skill(path, *, example=None, locate_steps=False, paged=False
         if len(ir["ordered_step_details"]) > MAX_PAGE_GRAPH_NODES:
             raise ValueError(f"node-page review supports at most {MAX_PAGE_GRAPH_NODES} nodes")
     origins = {step["line"]: "node_type" in step for step in ir["ordered_step_details"]} if locate_steps else None
-    workflow = compile_ir_to_workflow(ir)
+    workflow = compile_ir_to_workflow(ir, legacy_inference=legacy_inference)
     if paged:
         _check_compiled_review_size(workflow, "Skill", "node-page")
     return workflow, origins

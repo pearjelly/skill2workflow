@@ -217,8 +217,8 @@ class LocalExecutor:
         self._execution_guard = execution_guard
         self._clock = clock or _now
         self._sleep = sleeper or time.sleep
-        self._execution_ids = ContextVar("skill2workflow_execution_ids", default=None)
-        self._request_execution_guard = ContextVar("skill2workflow_request_execution_guard", default=None)
+        self._execution_ids: ContextVar[Optional[Dict[str, str]]] = ContextVar("skill2workflow_execution_ids", default=None)
+        self._request_execution_guard: ContextVar[Optional[Callable[[], None]]] = ContextVar("skill2workflow_request_execution_guard", default=None)
 
     @contextmanager
     def bind_execution_guard(self, guard: Callable[[], None]):
@@ -294,7 +294,7 @@ class LocalExecutor:
                 self._execution_ids.reset(execution_token)
 
     def resume(
-        self, run_id: str, approved: bool = True, *, expected_state: RunState = None
+        self, run_id: str, approved: bool = True, *, expected_state: Optional[RunState] = None
     ) -> RunState:
         if expected_state is None:
             state = self._load(run_id)
@@ -1040,7 +1040,9 @@ class LocalExecutor:
                 pass  # A malformed active deadline fails closed.
             current_id = str(state.get("current_node", ""))
             budget = _non_negative_int(execution.get(budget_key))
-            state.update(status="failed", error_code=code, error=reason)
+            state["status"] = "failed"
+            state["error_code"] = code
+            state["error"] = reason
             self._clear_execution_window(state)
             self._clear_workflow_window(state)
             self._event(state, "run_failed", current_id, {"error_code": code, "timeout_ms": budget})

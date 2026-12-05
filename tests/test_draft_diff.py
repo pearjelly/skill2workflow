@@ -80,7 +80,7 @@ class DraftDiffTests(TestCase):
             b.write_text(b.read_text(encoding='utf-8').replace('2. Run command', '2. Send result'), encoding='utf-8')
             text = invoke('--skills', a, b, '--format', 'text')[1]
             self.assertIn('Removed node "node_002_run_command"', text)
-            self.assertIn('Before line 3: HTTP action; request missing', text)
+            self.assertIn('Before line 3: records progress only', text)
             self.assertIn('Added node "node_002_send_result"', text)
             self.assertIn('After line 4: records progress only', text)
             self.assertNotIn('No other structural changes', text)

@@ -74,7 +74,7 @@ class GateTraceTests(TestCase):
                                      sleeper=lambda _: during.append(_invoke(args)))
             for approved in (True, False):
                 s = executor.run(workflow, context={"input": {"operation_id": "private-key", "title": "private-title"}})
-                args = ["show", s["run_id"], "--state-dir", temp, "--gate-trace", str(len(s["events"]))]
+                args = ["show", s["run_id"], "--state-dir", temp, "--storage", "json", "--gate-trace", str(len(s["events"]))]
                 executor.resume(s["run_id"], approved=approved)
                 code, raw, err = _invoke(args)
                 self.assertEqual((code, err), (0, ""))

@@ -116,7 +116,7 @@ class ExecutionNotesTests(TestCase):
         self.assertIn('records progress only', notes)
 
     def test_notes_distinguish_recording_decisions_and_missing_http_requests(self):
-        workflow = compile_ir_to_workflow(parse_skill_text(SKILL))
+        workflow = compile_ir_to_workflow(parse_skill_text(SKILL), legacy_inference=True)
         before = copy.deepcopy(workflow)
         with patch('skill2workflow.connectors._open_http_request') as transport, \
              patch('skill2workflow.connectors._apply_http_credentials') as credentials:
@@ -141,7 +141,6 @@ class ExecutionNotesTests(TestCase):
             ('step', 'http', 'Connector metadata on this node type is not dispatched.'),
             ('verification', 'http', 'does not verify business results'),
             ('instruction', 'http', 'does not execute the instruction'),
-            ('unknown_type', 'http', 'records progress only'),
         ):
             workflow = _workflow()
             workflow['nodes'][2]['type'] = node_type
@@ -153,6 +152,9 @@ class ExecutionNotesTests(TestCase):
                                 'private-body', 'private-credential', 'do-not-copy'):
                     self.assertNotIn(private, text)
         self.assertIn('availability, credentials and provider results are not checked', text)
+        workflow['nodes'][2]['type'] = 'unknown_type'
+        with self.assertRaises(ValueError):
+            explain.render_workflow_execution_notes(workflow)
 
     def test_notes_identify_a_missing_http_url_without_claiming_full_request_validation(self):
         for request in ({}, {'url': ''}, {'url': None}):
@@ -270,7 +272,7 @@ class ExecutionNotesTests(TestCase):
             self.assertEqual(errors.getvalue(), 'workflow execution notes exceed 65536 bytes\n')
 
     def test_notes_match_real_recording_pause_and_refused_placeholder(self):
-        workflow = compile_ir_to_workflow(parse_skill_text(SKILL))
+        workflow = compile_ir_to_workflow(parse_skill_text(SKILL), legacy_inference=True)
         call = next(node for node in workflow['nodes'] if node['type'] == 'tool_call')
         call.pop('retry', None)
         workflow['policies']['default_retry'] = {'max_attempts': 2, 'backoff_ms': 125}
@@ -319,6 +321,11 @@ class ExecutionNotesTests(TestCase):
             path = root / (name + '.workflow.json')
             original = path.read_bytes()
             workflow = json.loads(original)
+            for node in workflow['nodes']:
+                binding = node.get('connector', {})
+                if binding.get('id') == 'http':
+                    self.assertIn('attempts the declared HTTP request', explain.render_workflow_execution_notes(workflow))
+                    del binding['request']  # Recreate the legacy placeholder from the shipped example.
             provider = Mock()
             with self.subTest(scenario=name), TemporaryDirectory() as temporary, \
                  patch('skill2workflow.connectors._open_http_request') as transport:

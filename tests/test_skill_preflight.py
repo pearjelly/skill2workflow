@@ -81,7 +81,7 @@ class SkillPreflightTests(unittest.TestCase):
             skill = Path(tmp) / 'SKILL.md'
             for step, ready in (
                     ('Review skill guidance', True),  # Same title as the generated fallback.
-                    ('Run CRM update command', False),
+                    ('Run CRM update command', True),
                     ('Update CRM <!-- skill2workflow: http {"request":{"url":"https://example.invalid/changes"}} -->', True)):
                 skill.write_text('## Checklist\n1. ' + step + '\n', encoding='utf-8')
                 for fmt in ('text', 'json'):
@@ -111,31 +111,31 @@ class SkillPreflightTests(unittest.TestCase):
             self.assertEqual((code, out), (2, ''))
             self.assertIn('unrecognized arguments: --require-ordered-steps', err)
 
-    def test_shipped_placeholder_and_edited_source_use_the_same_report_as_compile_then_preflight(self):
+    def test_legacy_placeholder_and_shipped_source_use_the_same_report_as_compile_then_preflight(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             skill, dsl = root / 'SKILL.md', root / 'compiled.json'
             code, source, err = invoke('example-skill', 'sales-follow-up')
             self.assertEqual((code, err), (0, ''))
-            skill.write_text(source, encoding='utf-8')
+            line = next(line for line in source.splitlines() if 'Run CRM update command' in line)
+            legacy_source = source.replace(line, line.split(' <!-- skill2workflow:', 1)[0])
+            skill.write_text(legacy_source, encoding='utf-8')
             args = ['--http-request-checks']
             for fixed in (False, True):
                 if fixed:
-                    step = next(s for s in source.splitlines() if 'Run CRM update command' in s)
-                    annotation = ' <!-- skill2workflow: http {"request":{"method":"POST","url":"https://example.invalid/changes"}} -->'
-                    skill.write_text(source.replace(step, step + annotation), encoding='utf-8')
-                self.assertEqual(invoke('compile', skill, '-o', dsl), (0, '', ''))
+                    skill.write_text(source, encoding='utf-8')
+                self.assertEqual(invoke('compile', skill, '--legacy-inference', '-o', dsl), (0, '', ''))
                 code, result, err = invoke('preflight', dsl, *args)
                 self.assertEqual((code, err), (0 if fixed else 1, ''))
-                self.assertEqual(invoke('preflight', '--skill', skill, *args), (code, result, err))
+                self.assertEqual(invoke('preflight', '--skill', skill, '--legacy-inference', *args), (code, result, err))
                 report = json.loads(result)
                 self.assertIs(report['ready'], fixed)
                 self.assertEqual([r['status'] for r in report['http_requests']], ['configured' if fixed else 'missing_request'])
-                _, guidance, _ = invoke('preflight', '--skill', skill, *args, '--format', 'text')
+                _, guidance, _ = invoke('preflight', '--skill', skill, '--legacy-inference', *args, '--format', 'text')
                 if fixed:
                     self.assertNotIn('Skill correction:', guidance)
+                    self.assertEqual(invoke('preflight', '--example', 'sales-follow-up', '--legacy-inference', *args), (code, result, err))
                 else:
-                    self.assertEqual(invoke('preflight', '--example', 'sales-follow-up', *args), (code, result, err))
                     self.assertIn('recorded Skill line 19', guidance)
                     self.assertIn('DSL /nodes/4/connector/request', guidance)
                     self.assertIn('Skill correction:', guidance)

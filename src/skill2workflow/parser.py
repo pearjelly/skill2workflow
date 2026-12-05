@@ -231,7 +231,7 @@ def _strip_inline_comments(line: str):
     """Remove ordinary inline comments without touching code spans or annotations."""
     if '<!--' not in line:
         return line, False
-    runs = {}
+    runs: Dict[int, array[int]] = {}
     for match in re.finditer(r'`+', line):
         runs.setdefault(len(match.group()), array('I')).append(match.start())
     pieces = []

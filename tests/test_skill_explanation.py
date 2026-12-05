@@ -47,8 +47,12 @@ class SkillExplanationTests(TestCase):
             code, text, err = invoke('explain', '--skill', path, *NOTES)
             self.assertEqual((code, err), (0, ''))
             row, = [r for r in text.splitlines() if '[Skill line 3; inferred from text]' in r]
-            self.assertIn('HTTP request is missing', row)
-            self.assertEqual(invoke('preflight', '--skill', path, '--http-request-checks')[0], 1)
+            self.assertIn('records progress only', row)
+            self.assertEqual(invoke('preflight', '--skill', path, '--http-request-checks')[0], 0)
+            legacy = invoke('explain', '--skill', path, '--legacy-inference', *NOTES)
+            self.assertEqual((legacy[0], legacy[2]), (0, ''))
+            self.assertIn('HTTP request is missing', legacy[1])
+            self.assertEqual(invoke('preflight', '--skill', path, '--legacy-inference', '--http-request-checks')[0], 1)
             path.write_text('## Steps\n1. Ask for approval\n\n2. Submit <!-- skill2workflow: http '
                             '{"request":{"url":"https://example.invalid/review"}} -->\n', encoding='utf-8')
             code, text, err = invoke('explain', '--skill', path, *NOTES)

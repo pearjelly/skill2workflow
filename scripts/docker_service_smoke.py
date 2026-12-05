@@ -676,7 +676,7 @@ def main() -> int:
                 return docker("exec", container, "skill2workflow", *arguments)
 
             state_identity = None
-            for _cycle in range(2):
+            for cycle in range(2):
                 docker(
                     "run", "--detach", "--name", container,
                     *_runtime_args(workspace), image,

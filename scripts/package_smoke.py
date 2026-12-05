@@ -2132,7 +2132,7 @@ def _require_installed_process_compile(compiled, section: str, source_file: str,
         "human_gate_count": 1,
         "verification_node_count": 1,
         "hard_gate_count": 0,
-        "notices": [],
+        "notices": ["inferred_node:1:step:", "inferred_node:3:verification:verify"],
     }
     if not isinstance(compiled, dict) or compiled.get("review") != expected_review:
         raise RuntimeError("installed Skill compile did not preserve process step counts and gates")
@@ -2162,6 +2162,8 @@ def _require_installed_process_compile(compiled, section: str, source_file: str,
             "index": index,
             "line": index + source_offset,
             "section": section,
+            **({"inferred_type": "step", "matched_term": None} if index == 1 else
+               {"inferred_type": "verification", "matched_term": "verify"} if index == 3 else {}),
         }:
             raise RuntimeError("installed Skill compile did not preserve process source provenance")
 

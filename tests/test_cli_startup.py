@@ -65,8 +65,8 @@ class CliStartupTests(TestCase):
                 report = self.observe('call=invoke(' + repr(args) + ')\n'
                                       'print(json.dumps({"call":call,"after":loaded_service_runtime()}))\n')
                 self.assertEqual(report['after'], [])
-                self.assertEqual((report['call']['status'], report['call']['stderr']), (1, ''))
-                self.assertEqual(json.loads(report['call']['stdout'])['http_requests'][0]['status'], 'missing_request')
+                self.assertEqual((report['call']['status'], report['call']['stderr']), (0, ''))
+                self.assertEqual(json.loads(report['call']['stdout'])['http_requests'][0]['status'], 'configured')
 
     def test_skill_explanation_stays_offline_without_input_or_a_workspace(self):
         for source in (['--skill', str(ROOT / 'examples/skills/http-action-flow/SKILL.md')],
@@ -176,7 +176,7 @@ print(json.dumps({{"after":loaded_service_runtime(),"call":call,"export":exporte
         self.assertEqual(report["after"], [])
         self.assertEqual((report["export"]["status"], report["export"]["stderr"]), (0, ""))
         self.assertEqual((report["call"]["status"], report["call"]["stderr"]), (0, ""))
-        self.assertIn("HTTP request is missing", report["call"]["stdout"])
+        self.assertIn("attempts the declared HTTP request", report["call"]["stdout"])
 
     def observe(self, script):
         with TemporaryDirectory() as temporary:

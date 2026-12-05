@@ -28,7 +28,7 @@ class Response(BytesIO):
 
 class HttpAssertionTests(TestCase):
     def test_protocol_failure_is_value_free_and_follows_failure_transition(self):
-        workflow = compile_ir_to_workflow(parse_skill_text('## Steps\n1. Run status probe\n2. Deliver output\n'))
+        workflow = compile_ir_to_workflow(parse_skill_text('## Steps\n1. Run status probe\n2. Deliver output\n'), legacy_inference=True)
         workflow['nodes'][1]['connector'] = copy.deepcopy(node()['connector'])
         self.assertEqual(validate_workflow(workflow), [])
         with TemporaryDirectory() as temporary:
@@ -119,7 +119,7 @@ class HttpAssertionTests(TestCase):
             self.assertEqual(execute_connector(candidate)['status'], 'completed')
 
     def test_validator_rejects_bad_binding_and_runtime_obeys_failure_transition(self):
-        workflow = compile_ir_to_workflow(parse_skill_text('## Steps\n1. Run status probe\n2. Deliver output\n'))
+        workflow = compile_ir_to_workflow(parse_skill_text('## Steps\n1. Run status probe\n2. Deliver output\n'), legacy_inference=True)
         workflow['nodes'][1]['connector'] = copy.deepcopy(node()['connector'])
         workflow['nodes'][1]['type'] = 'tool_call'
         self.assertEqual(validate_workflow(workflow), [])

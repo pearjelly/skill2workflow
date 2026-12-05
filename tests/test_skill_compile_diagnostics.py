@@ -285,7 +285,7 @@ class SkillCompileDiagnosticTests(TestCase):
                 self.assertEqual(stdout.getvalue(), '')
                 self.assertIn('line 2', stderr.getvalue())
                 self.assertIn('percent-encode', stderr.getvalue().lower())
-                self.assertIn('remove tabs', stderr.getvalue().lower())
+                self.assertIn('remove literal tabs', stderr.getvalue().lower())
                 self.assertNotIn('private-value-canary', stderr.getvalue())
                 self.assertNotIn(temporary, stderr.getvalue())
                 self.assertFalse((root / 'workspace').exists())

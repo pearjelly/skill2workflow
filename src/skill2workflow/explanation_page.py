@@ -2,6 +2,7 @@
 
 import json
 
+from ._http_target_review import http_review_document
 from ._skill_source import recorded_skill_line
 from .artifact_io import workflow_content_checksum
 from .compiler import validate_workflow_structured
@@ -26,7 +27,7 @@ def build_explanation_page(workflow, page, *, expected_checksum=None, fresh_step
             items = workflow.get(key)
             if isinstance(items, list) and len(items) > limit:
                 raise ValueError(f"node-page review supports at most {limit} {key}")
-    errors = validate_workflow_structured(workflow)
+    errors = validate_workflow_structured(http_review_document(workflow))
     if errors:
         # Validator messages and paths can contain arbitrary node or property names.
         raise ValueError(f"invalid Workflow DSL ({errors[0]['code']}); use validate for details")

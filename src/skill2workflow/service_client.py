@@ -2859,31 +2859,6 @@ def _validate_workflow_preflight_response(
         raise ServiceActionError()
 
 
-def _validate_http_request_reviews(reviews, nodes):
-    """Verify ordered coverage of every built-in HTTP tool node and derive its issue."""
-    http_nodes = [
-        node for node in nodes if node["type"] == "tool_call" and node["connector"]
-        and node["connector"]["id"] in {"http", "http_assert"}
-    ]
-    if not isinstance(reviews, list) or len(reviews) != len(http_nodes):
-        raise ServiceActionError()
-    blocked = {}
-    for review, node in zip(reviews, http_nodes):
-        if (
-            not isinstance(review, dict) or set(review) != {"node_id", "status"}
-            or review["node_id"] != node["id"] or not isinstance(review["status"], str)
-        ):
-            raise ServiceActionError()
-        status = review["status"]
-        if status == "configured":
-            continue
-        if status not in HTTP_REQUEST_PREFLIGHT_ISSUES:
-            raise ServiceActionError()
-        code, path = HTTP_REQUEST_PREFLIGHT_ISSUES[status]
-        blocked[node["id"]] = {"code": code, "severity": "error", "node_id": node["id"], "path": list(path)}
-    return blocked
-
-
 def _validate_workflow_release_preflight_response(
     payload: Dict[str, object],
     *,

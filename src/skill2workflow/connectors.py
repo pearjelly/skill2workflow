@@ -840,48 +840,6 @@ def _is_http_token(value: str) -> bool:
     return all(33 <= ord(character) <= 126 and character not in separators for character in value)
 
 
-def _validated_http_request_host(url: str) -> str:
-    """Validate the host that urllib will hand to the transport, without I/O."""
-    try:
-        # Request unquotes the authority. The connection constructor then
-        # splits the port and validates the host without opening a socket.
-        authority = urllib.request.Request(url).host
-        connection = http.client.HTTPConnection(authority)
-        if not connection.host or not 0 <= connection.port <= 65535:
-            raise ValueError
-        if not connection.host.isascii():
-            connection.host.encode("idna")
-    except (http.client.InvalidURL, TypeError, ValueError):
-        raise ConnectorExecutionError("http connector request metadata is invalid") from None
-    return authority
-
-
-def _http_wire_header_error(
-    headers: Dict[str, str], request_host: str, pending_names: Iterable[str] = (),
-) -> Optional[str]:
-    """Return the failing field, deferring values supplied by unresolved handles."""
-    pending = dict.fromkeys(pending_names)
-    projected = {**headers, **pending} if pending else headers
-    # Credential writes replace exact keys first. urllib.Request then folds
-    # each name in order; a later differently cased key can still win.
-    effective = {name.capitalize(): value for name, value in projected.items()}
-    # The direct urllib handler inserts Host if absent, and always replaces
-    # Connection with a fixed ASCII value.
-    if "Host" not in effective:
-        try:
-            request_host.encode("latin-1")
-        except UnicodeEncodeError:
-            return "url"
-    effective.pop("Connection", None)
-    try:
-        for value in effective.values():
-            if value is not None:
-                value.encode("latin-1")
-    except UnicodeEncodeError:
-        return "headers"
-    return None
-
-
 def normalize_http_allowed_origins(
     value: object,
     *,
@@ -1137,31 +1095,6 @@ def _mapped_http_request(request_spec: Dict[str, Any], context: object):
     }
 
 
-def _replace_query_parameter(parts, key, value):
-    return [(name, existing) for name, existing in parts if name != key] + [(key, value)]
-
-
-def _bounded_query_url(parsed, parts):
-    """Encode the final query incrementally under the existing URL limit."""
-    base = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, '', parsed.fragment))
-    size = len(base.encode('utf-8')) + (1 if parts else 0)
-    encoded_parts = []
-    for key, value in parts:
-        # Percent encoding never produces fewer bytes than source characters.
-        # This avoids encoding a single arbitrarily large mapped value first.
-        if len(key) > MAX_HTTP_URL_BYTES or len(value) > MAX_HTTP_URL_BYTES:
-            raise ConnectorExecutionError(f"http connector request URL exceeds {MAX_HTTP_URL_BYTES} bytes")
-        try:
-            encoded = urlencode([(key, value)], doseq=True)
-        except UnicodeError:
-            raise ConnectorExecutionError("http connector query input mapping must be valid UTF-8") from None
-        size += len(encoded) + (1 if encoded_parts else 0)
-        if size > MAX_HTTP_URL_BYTES:
-            raise ConnectorExecutionError(f"http connector request URL exceeds {MAX_HTTP_URL_BYTES} bytes")
-        encoded_parts.append(encoded)
-    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, '&'.join(encoded_parts), parsed.fragment))
-
-
 def _normalize_input_mapping(input_mapping: object) -> List[Dict[str, Any]]:
     if not isinstance(input_mapping, list):
         raise ConnectorExecutionError("connector.request.input_mapping must be a list")
@@ -1223,107 +1156,6 @@ def _query_string_value(value: object) -> str:
 
 
 _MISSING = object()
-
-
-def _plain_unaliased_json_tree(value):
-    """Identify JSON trees without Python-only alias or subclass semantics."""
-    pending, seen = [value], set()
-    while pending:
-        current = pending.pop()
-        if type(current) in (dict, list):
-            identity = id(current)
-            if identity in seen:
-                return False
-            seen.add(identity)
-            if type(current) is dict:
-                if any(type(key) is not str for key in current):
-                    return False
-                pending.extend(current.values())
-            else:
-                pending.extend(current)
-        elif current is not None and type(current) not in (str, int, float, bool):
-            return False
-    return True
-
-
-class _BodyMappingOverlay:
-    """Copy-on-write view used to size a body before copying mapped values."""
-
-    def __init__(self, base):
-        self.base = base
-        self.changes = {}
-        self.invalid_token = None
-
-    def set(self, tokens, value):
-        current = self
-        for token in tokens[:-1]:
-            existing = current.changes.get(token, _MISSING)
-            if existing is _MISSING:
-                existing = current.base.get(token)
-            if existing is None:
-                existing = _BodyMappingOverlay({})
-            elif isinstance(existing, dict):
-                existing = _BodyMappingOverlay(existing)
-            elif not isinstance(existing, _BodyMappingOverlay):
-                self.invalid_token = token
-                return False
-            current.changes[token] = existing
-            current = existing
-        current.changes[tokens[-1]] = value
-        return True
-
-    def items(self):
-        for key, value in self.base.items():
-            yield key, self.changes.get(key, value)
-        for key, value in self.changes.items():
-            if key not in self.base:
-                yield key, value
-
-
-def _body_overlay_json_chunks(overlay):
-    """Emit runtime-compatible JSON without materializing the mapped body."""
-    stack = [[iter(overlay.items()), True]]
-    yield '{'
-    while stack:
-        try:
-            key, value = next(stack[-1][0])
-        except StopIteration:
-            stack.pop()
-            yield '}'
-            continue
-        if not stack[-1][1]:
-            yield ', '
-        stack[-1][1] = False
-        # json.dumps permits numeric, boolean and null keys by converting them
-        # to JSON strings. Keep direct Python connector calls compatible too.
-        yield (json.dumps(key, ensure_ascii=False) if isinstance(key, str)
-               else json.dumps({key: None}, ensure_ascii=False)[1:-7])
-        yield ': '
-        if isinstance(value, _BodyMappingOverlay):
-            yield '{'
-            stack.append([iter(value.items()), True])
-        else:
-            yield json.dumps(value, ensure_ascii=False)
-
-
-def _materialize_body_overlay(overlay):
-    """Copy only final values after the bounded JSON size check succeeds."""
-    result = {}
-    stack = [(result, iter(overlay.items()))]
-    while stack:
-        target, items = stack[-1]
-        try:
-            key, value = next(items)
-        except StopIteration:
-            stack.pop()
-            continue
-        if isinstance(value, _BodyMappingOverlay):
-            child = {}
-            target[key] = child
-            stack.append((child, iter(value.items())))
-        else:
-            target[key] = copy.deepcopy(value)
-    return result
 
 
 def _json_pointer_get(root: object, pointer: str):

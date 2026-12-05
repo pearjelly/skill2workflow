@@ -20,6 +20,8 @@ pipeline command” becomes an HTTP tool placeholder. Provide a valid HTTP
 request before publishing such a placeholder. Explicit annotations retain
 their declared behavior. Normal compilation uses the current inference
 rules. Published versions and waiting runs use their saved Workflow DSL.
+The same flag is available on `explain` and `preflight` with `--skill` or
+`--example` to review the resulting legacy draft in memory.
 
 ## Compile A Local SKILL.md
 
