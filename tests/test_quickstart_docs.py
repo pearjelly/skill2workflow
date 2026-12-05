@@ -38,7 +38,7 @@ class InstalledQuickstartDocumentationTests(TestCase):
 
     def test_drill_package_supervision_limits_and_cleanup_are_explicit(self):
         guide = ' '.join((ROOT / 'docs/quickstart.md').read_text(encoding='utf-8').split())
-        for phrase in ('60-second', '1 MiB', 'SIGKILL', 'five seconds', 'Linux/macOS',
+        for phrase in ('180-second', '1 MiB', 'SIGKILL', 'five seconds', 'Linux/macOS',
                        'before resetting', 'cleanup could not be confirmed', 'detached',
                        '22 passing checks'):
             self.assertIn(phrase, guide)

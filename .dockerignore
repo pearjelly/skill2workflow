@@ -23,6 +23,7 @@ examples/skills/**
 !examples/skills/http-operation-retry/SKILL.md
 !examples/skills/operations-analysis/SKILL.md
 !examples/skills/risk-review/SKILL.md
+!examples/skills/risk-routing/SKILL.md
 !examples/skills/sales-follow-up/SKILL.md
 !examples/skills/two-stage-http/SKILL.md
 **/__pycache__/

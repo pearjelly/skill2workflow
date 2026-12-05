@@ -33,7 +33,7 @@ class VisualizerTests(TestCase):
             self.assertTrue(validate_workflow(workflow))
             graph = workflow_to_litegraph(workflow)
             graph["nodes"][2]["properties"]["connector"]["request"]["body"] = {"reviewed": True}
-            actual = apply_litegraph_edits_to_workflow(workflow, graph)["nodes"][2]["connector"]["request"]
+            actual = apply_litegraph_edits_to_workflow(workflow, graph, preserve_http_draft=True)["nodes"][2]["connector"]["request"]
             for key in ("method", "url", "headers"):
                 self.assertIs(type(actual[key]), type(value))
                 self.assertEqual(actual[key], value)

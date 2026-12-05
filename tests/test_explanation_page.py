@@ -201,8 +201,8 @@ class ExplanationPageTests(TestCase):
     def test_maximum_graph_has_no_off_by_one_at_the_last_full_page(self):
         from skill2workflow.explanation_page import MAX_PAGE_GRAPH_NODES, build_explanation_page
         size = MAX_PAGE_GRAPH_NODES
-        nodes = [{"id": str(i), "type": "step", "on_success": str(i + 1)} for i in range(size - 1)]
-        nodes.append({"id": str(size - 1), "type": "end"})
+        nodes = [{"id": str(i), "title": str(i), "type": "step", "on_success": str(i + 1)} for i in range(size - 1)]
+        nodes.append({"id": str(size - 1), "title": "End", "type": "end"})
         edges = [{"id": f"e{i}", "from": str(i), "to": str(i + 1)} for i in range(size - 1)]
         # Array order is neither entry order nor execution order.
         nodes[0], nodes[-1] = nodes[-1], nodes[0]

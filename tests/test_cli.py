@@ -3416,6 +3416,7 @@ name: authoring-publish
         expected = {
             "valid": False,
             "schema_version": None,
+            "notices": [],
             "errors": [{
                 "code": "workflow_not_object",
                 "message": "workflow document must be a JSON object",
@@ -3444,7 +3445,7 @@ name: authoring-publish
                     self.assertEqual(list(Path(tmp).iterdir()), [workflow_path])
 
     def test_validate_json_object_reports_preserve_schema_and_validator_results(self):
-        from skill2workflow.compiler import validate_workflow_structured
+        from skill2workflow.compiler import validate_workflow_structured, validate_workflow_notices
         unsupported = _workflow()
         unsupported["schema_version"] = "unsupported"
         for workflow in (_workflow(), {}, unsupported):
@@ -3461,6 +3462,7 @@ name: authoring-publish
                     "valid": not errors,
                     "schema_version": workflow.get("schema_version"),
                     "errors": errors,
+                    "notices": validate_workflow_notices(workflow),
                 })
 
     def test_schedule_commands_add_list_and_run_due(self):
