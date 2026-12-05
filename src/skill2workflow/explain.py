@@ -21,6 +21,20 @@ MAX_WORKFLOW_EXPLANATION_EDGES = 2000
 MAX_WORKFLOW_EXPLANATION_INPUT_PROPERTIES = 128
 
 
+def build_draft_explanation(workflow: Dict[str, object]) -> Dict[str, object]:
+    """Review old HTTP placeholders through a temporary validation copy."""
+    if isinstance(workflow, dict) and isinstance(workflow.get("nodes"), list):
+        nodes = []
+        for node in workflow["nodes"]:
+            connector = node.get("connector") if isinstance(node, dict) else None
+            if (isinstance(connector, dict) and node.get("type") == "tool_call"
+                    and connector.get("id") in ("http", "http_assert") and "request" not in connector):
+                node = {**node, "connector": {**connector, "request": {}}}
+            nodes.append(node)
+        workflow = {**workflow, "nodes": nodes}
+    return build_workflow_explanation(workflow)
+
+
 def build_workflow_explanation(workflow: Dict[str, object]) -> Dict[str, object]:
     """Build a deterministic redacted plan for a valid Workflow DSL document."""
 
