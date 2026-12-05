@@ -371,14 +371,19 @@ class SkillCompileDiagnosticTests(TestCase):
         match = re.search(r'const KNOWN_WORKFLOW_VALIDATION_CODES = new Set\(\[(.*?)\]\);', source, re.S)
         self.assertIsNotNone(match)
         displayed = set(re.findall(r'"([a-z0-9_]+)"', match.group(1)))
-        codes = {'workflow_invalid'}
-        for filename, function in [('compiler.py', '_validation_error'), ('input_schema.py', '_error')]:
+        codes = {'workflow_invalid', 'workflow_field_invalid', 'node_title_invalid',
+                 'agent_dependency_missing', 'agent_dependency_not_dominating'}
+        for filename, function in [('compiler.py', '_validation_error'), ('input_schema.py', '_error'),
+                                   ('decisions.py', 'error'), ('agent_protocol.py', 'error')]:
             tree = ast.parse((root / 'src' / 'skill2workflow' / filename).read_text(encoding='utf-8'))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == function:
+                    if filename == "compiler.py" and isinstance(node.args[0], ast.Name):
+                        self.assertEqual(node.args[0].id, "code")  # Closed dependency codes above.
+                        continue
                     self.assertTrue(node.args and isinstance(node.args[0], ast.Constant), filename)
                     code = node.args[0].value
-                    if filename == 'compiler.py' or code.startswith('input_schema_'):
+                    if filename != 'input_schema.py' or code.startswith('input_schema_'):
                         codes.add(code)
         self.assertEqual(displayed, codes)
 

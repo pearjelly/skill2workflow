@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from skill2workflow.cli import main
+from skill2workflow.compiler import validate_workflow_structured
 from skill2workflow.control_plane import LocalControlPlane
 
 
@@ -36,3 +37,16 @@ class DiagnosticContractTests(TestCase):
                 control.publish_workflow(workflow)
             self.assertEqual(control.list_workflows(), [])
             self.assertEqual(workflow, original)
+
+    def test_newer_http_errors_still_appear_with_legacy_metadata_codes(self):
+        source = Path(__file__).resolve().parents[1] / "examples/workflows/http-connector.workflow.json"
+        workflow = json.loads(source.read_bytes())
+        workflow["workflow"]["id"] = False
+        node = next(n for n in workflow["nodes"] if n.get("connector", {}).get("id") == "http")
+        node["connector"]["request"]["method"] = False
+        for legacy, metadata_code in ((False, "workflow_field_invalid"), (True, "workflow_metadata_invalid")):
+            errors = validate_workflow_structured(workflow, legacy_diagnostics=legacy)
+            self.assertEqual([(e["code"], e["path"]) for e in errors], [
+                (metadata_code, ["workflow", "id"]),
+                ("workflow_field_invalid", ["nodes", workflow["nodes"].index(node), "connector", "request", "method"]),
+            ])

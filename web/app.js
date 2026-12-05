@@ -48,6 +48,13 @@
     "retry_invalid", "retry_max_attempts_invalid", "terminal_edge_source", "terminal_transition_declared",
     "transition_edge_missing", "unreachable_nodes", "unsupported_schema_version", "workflow_invalid",
     "workflow_metadata_invalid", "workflow_not_object",
+    "agent_dependency_missing", "agent_dependency_not_dominating", "agent_instruction_missing",
+    "agent_node_type", "agent_requires_invalid", "agent_schema_version",
+    "connector_request_missing", "decision_branch_invalid", "decision_branches_invalid",
+    "decision_condition_invalid", "decision_default_missing", "decision_edge_invalid",
+    "decision_schema_version", "decision_source_missing", "decision_target_missing",
+    "decision_transition_invalid", "node_title_invalid", "workflow_cycle",
+    "workflow_field_invalid",
   ]);
   const SKILL_COMPILE_REVIEW_NOTICES = {
     checklist_not_found: "No supported ordered steps were found. This draft uses the compiler's generic review step.",

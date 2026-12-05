@@ -383,11 +383,12 @@ The existing metadata schema requires non-empty string `workflow.id`,
 `published` or `deprecated`. An optional `workflow.description` must be a string
 when present; it may be empty. Additional metadata properties remain open.
 
-Malformed or missing declared fields produce `workflow_metadata_invalid` with
+Malformed or missing declared fields produce `workflow_field_invalid` with
 the exact path, such as `["workflow", "id"]`, and a fixed message that never
 includes the rejected value. Required-field findings are collected in id/name/
 version/status order, followed by description, before graph diagnostics.
-The existing whole-object error at `["workflow"]` is unchanged. CLI validation,
+The whole-object error at `["workflow"]` uses `workflow_metadata_invalid`. With
+`validate --legacy-diagnostics`, overlapping per-field errors also use that legacy code. CLI validation,
 explanation, preflight, publication and validated CLI execution share this
 boundary. CLI run rejects these errors before initializing JSON/SQLite run
 state; an already-constructed control plane may have initialized its workspace,
@@ -423,25 +424,18 @@ Before indexing nodes or checking topology, the validator checks the string
 shape of graph identities, references and dispatch metadata. Invalid shapes
 produce fixed messages and precise paths without echoing rejected values:
 
-| Field | Invalid-shape code |
-| --- | --- |
-| `entry` | `entry_missing` |
-| Node `id` | `node_id_invalid` |
-| Node `type` | `node_type_invalid` |
-| Node `on_success`, `on_failure`, `on_fallback` | `node_transition_target_invalid` |
-| Declared non-null `connector.id` | `connector_id_invalid` |
-| Edge `id` | `edge_id_invalid` |
-| Edge `from` | `edge_source_invalid` |
-| Edge `to` | `edge_target_invalid` |
+| Field | Default example code | Code in legacy diagnostics for a wrong type |
+| --- | --- | --- |
+| `entry` | `entry_missing` | `entry_missing` |
+| Node `id`, `type` | `node_id_invalid`, `node_type_invalid` | Same codes |
+| Node transitions | `workflow_field_invalid` | `node_transition_target_invalid` |
+| Connector ID (nonempty object) | `connector_binding_invalid` | `connector_id_invalid` |
+| Edge `id`, `from`, `to` | `workflow_field_invalid` | `edge_id_invalid`, `edge_source_invalid`, `edge_target_invalid` |
 
-Entry, node/edge ids, edge endpoints and node types must be non-empty strings.
-No coercion, trimming or normalization is applied: ordinary Unicode,
-punctuation and whitespace inside a non-empty identifier remain literal.
-Optional null transitions and existing empty-string transition diagnostics
-are retained. Missing, null or empty connector ids keep the existing
-`connector_binding_missing` error. String node types and connector ids retain
-their existing validation behavior; shape admission does not add executable
-node types or install connectors.
+Graph identifiers retain their literal strings, including Unicode and spaces.
+A declared transition requires a nonempty string. Omit optional transitions
+when they have no target. Nodes require a supported type. Both diagnostic
+profiles apply the same validation rules.
 
 Shape findings are collected in a fixed order: entry, nodes in array order
 (id, type, transitions, connector id), then edges in array order (id, from, to).

@@ -53,10 +53,10 @@ def _routes(*, cycle=False):
     nodes = [
         node("start", "start", "gate"),
         node("gate", "human_gate", "prepare", "notify"),
-        node("prepare", "tool_call", "join", "decoy", on_fallback="backup", connector={"id": "http"},
+        node("prepare", "tool_call", "join", "decoy", on_fallback="backup", connector={"id": "http", "request": {}},
              retry={"max_attempts": 0}),
         node("backup", "tool_call", "prepare" if cycle else "join", connector=external),
-        node("join", "step", "next", "decoy", connector={"id": "http"}),
+        node("join", "step", "next", "decoy", connector={"id": "http", "request": {}}),
         node("next", "human_gate", "end", "failed"),
         node("notify", "tool_call", "gate", "failed", connector=external),
         node("decoy", "tool_call", "end", connector=external),
@@ -246,7 +246,7 @@ class BundleGatePreviewTests(TestCase):
                 approve, reject = report["branches"]["approve"], report["branches"]["reject"]
                 self.assertEqual([c["node_id"] for c in approve["connector_nodes"]], ["prepare", "backup"])
                 self.assertEqual([c["attempt_limit_per_visit"] for c in approve["connector_nodes"]], [1, 3])
-                self.assertEqual(approve["connector_nodes"][0]["http_target_issue"], "missing_request")
+                self.assertEqual(approve["connector_nodes"][0]["http_target_issue"], "missing_url")
                 self.assertEqual(approve["next_gates"], ["next"])
                 self.assertEqual(approve["terminal_states"], ["failed"])
                 self.assertEqual(approve["may_repeat_nodes"], cycle)

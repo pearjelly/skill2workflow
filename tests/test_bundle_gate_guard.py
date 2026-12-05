@@ -98,7 +98,7 @@ class BundleGateGuardTests(TestCase):
         rows["notify"]["connector"] = {"id": "http", "request": {"url": "http://127.0.0.1:1",
             "input_mapping": [{"from": "/input/case_id", "to": "/query/q"}]}}
         rows["prepare"]["connector"] = {"id": "http", "request": {"url": "http://127.0.0.1:1"}}
-        rows["backup"]["connector"] = {"id": "http"}  # possible via on_fallback, even if prepare would succeed
+        rows["backup"]["connector"] = {"id": "http", "request": {}}  # possible via on_fallback, even if prepare would succeed
         with TemporaryDirectory() as tmp:
             _, _, decide = _start(self, Path(tmp), "json", workflow, payload={"case_id": [PRIVATE]})
             from skill2workflow import preflight
@@ -113,7 +113,7 @@ class BundleGateGuardTests(TestCase):
                 code, out, err = _invoke([*decide, GUARD])
                 self.assertEqual((code, out), (1, ""))
                 self.assertIn("backup", err)
-                self.assertIn("http_request_missing", err)
+                self.assertIn("http_url_missing", err)
                 self.assertEqual(checks.call_count, 2)
 
     def test_guard_uses_locked_state_not_first_read_and_refuses_over_budget_or_interrupted_checks(self):
