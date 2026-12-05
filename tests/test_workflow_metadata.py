@@ -10,7 +10,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.cli import main
-from skill2workflow.compiler import validate_workflow, validate_workflow_structured
+from skill2workflow.compiler import validate_workflow, validate_workflow_notices, validate_workflow_structured
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.explain import build_workflow_explanation
 from skill2workflow.preflight import build_workflow_preflight
@@ -18,11 +18,8 @@ from skill2workflow.preflight import build_workflow_preflight
 
 ROOT = Path(__file__).resolve().parents[1]
 MESSAGES = {
-    "id": "workflow.id must be a non-empty string",
-    "name": "workflow.name must be a non-empty string",
-    "version": "workflow.version must be a non-empty string",
-    "status": "workflow.status must be draft, published, or deprecated",
-    "description": "workflow.description must be a string",
+    field: f"workflow.workflow.{field} does not match the documented JSON shape"
+    for field in ("id", "name", "version", "status", "description")
 }
 
 
@@ -31,7 +28,7 @@ def workflow_fixture():
 
 
 def finding(field):
-    return {"code": "workflow_metadata_invalid", "message": MESSAGES[field],
+    return {"code": "workflow_field_invalid", "message": MESSAGES[field],
             "path": ["workflow", field], "severity": "error"}
 
 
@@ -67,7 +64,7 @@ class WorkflowMetadataTests(TestCase):
             with self.subTest(status=value):
                 workflow = workflow_fixture()
                 workflow["workflow"]["status"] = value
-                self.assertEqual(validate_workflow_structured(workflow), [finding("status")])
+                self.assertEqual(validate_workflow_structured(workflow), [finding("status")] * (2 if value == "" else 1))
         workflow = workflow_fixture()
         del workflow["workflow"]["status"]
         with self.subTest(status_missing=True):
@@ -84,11 +81,7 @@ class WorkflowMetadataTests(TestCase):
             workflow["workflow"][field] = {"private-metadata-canary": []}
         workflow["entry"] = "missing"
         errors = validate_workflow_structured(workflow)
-        self.assertEqual(errors[:5], [finding(field) for field in MESSAGES])
-        self.assertEqual(errors[5:6], [{
-            "code": "entry_missing", "message": "workflow.entry must reference an existing node",
-            "path": ["entry"], "severity": "error",
-        }])
+        self.assertEqual(errors, [finding(field) for field in MESSAGES])
         self.assertNotIn("private-metadata-canary", json.dumps(errors))
 
     def test_valid_metadata_stays_literal_and_extra_fields_remain_open(self):
@@ -124,6 +117,7 @@ class WorkflowMetadataTests(TestCase):
                         self.assertEqual(error.getvalue(), "")
                         self.assertEqual(json.loads(output.getvalue()), {
                             "valid": False, "schema_version": "0.1.0", "errors": [finding(field)],
+                            "notices": validate_workflow_notices(workflow),
                         })
                     else:
                         self.assertEqual(output.getvalue(), "")

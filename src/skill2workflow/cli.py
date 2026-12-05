@@ -499,6 +499,8 @@ def _build_command_parser(command_hint=None) -> argparse.ArgumentParser:
 
     validate_cmd = subparsers.add_parser("validate", help="Validate a Workflow DSL JSON file")
     validate_cmd.add_argument("workflow", type=Path)
+    validate_cmd.add_argument("--legacy-diagnostics", action="store_true",
+                              help="Use legacy metadata and graph field diagnostics for the same validation result")
     validate_cmd.add_argument("--format", choices=["text", "json"], default="text")
 
     diff_cmd = subparsers.add_parser("diff", help="Compare two local Workflow DSL drafts or Skill revisions without publishing")
@@ -1865,7 +1867,7 @@ def cmd_authoring_bundle(args: argparse.Namespace) -> int:
 
 def cmd_validate(args: argparse.Namespace) -> int:
     workflow = _load_json(args.workflow)
-    structured_errors = validate_workflow_structured(workflow)
+    structured_errors = validate_workflow_structured(workflow, legacy_diagnostics=args.legacy_diagnostics)
     if args.format == "json":
         _print_json(
             {

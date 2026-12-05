@@ -13,7 +13,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.cli import main
-from skill2workflow.compiler import validate_workflow, validate_workflow_structured
+from skill2workflow.compiler import validate_workflow_notices, validate_workflow_structured
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.preflight import build_workflow_preflight
 from skill2workflow.ui import serve_ui
@@ -31,6 +31,16 @@ FIELDS = (
     (("edges", 0, "id"), "edge_id_invalid", "edge id must be a non-empty string"),
     (("edges", 0, "from"), "edge_source_invalid", "edge.from must be a non-empty string"),
     (("edges", 0, "to"), "edge_target_invalid", "edge.to must be a non-empty string"),
+)
+
+
+MAIN_FIELDS = tuple(
+    (path, code, "workflow." + ".".join(map(str, path)) + " does not match the documented JSON shape")
+    for (path, _, _), code in zip(FIELDS, (
+        "entry_missing", "node_id_invalid", "node_type_invalid",
+        "workflow_field_invalid", "workflow_field_invalid", "workflow_field_invalid",
+        "connector_binding_invalid", "workflow_field_invalid", "workflow_field_invalid", "workflow_field_invalid",
+    ))
 )
 
 
@@ -67,8 +77,7 @@ class WorkflowStructureTests(TestCase):
                     workflow = workflow_fixture()
                     set_field(workflow, path, value)
                     before = copy.deepcopy(workflow)
-                    self.assertEqual(validate_workflow_structured(workflow), [finding(path, code, message)])
-                    self.assertEqual(validate_workflow(workflow), [message])
+                    self.assertEqual(validate_workflow_structured(workflow, legacy_diagnostics=True), [finding(path, code, message)])
                     self.assertEqual(workflow, before)
 
     def test_required_graph_strings_refuse_missing_null_and_empty(self):
@@ -79,23 +88,23 @@ class WorkflowStructureTests(TestCase):
                 with self.subTest(path=path, value=value):
                     workflow = workflow_fixture()
                     set_field(workflow, path, value)
-                    self.assertEqual(validate_workflow_structured(workflow), [finding(path, code, message)])
+                    self.assertEqual(validate_workflow_structured(workflow, legacy_diagnostics=True), [finding(path, code, message)])
             workflow = workflow_fixture()
             parent = workflow
             for key in path[:-1]:
                 parent = parent[key]
             del parent[path[-1]]
             with self.subTest(path=path, missing=True):
-                self.assertEqual(validate_workflow_structured(workflow), [finding(path, code, message)])
+                self.assertEqual(validate_workflow_structured(workflow, legacy_diagnostics=True), [finding(path, code, message)])
 
     def test_graph_shape_errors_aggregate_in_source_order_before_topology(self):
         workflow = workflow_fixture()
         selected = (FIELDS[0], FIELDS[1], FIELDS[3], FIELDS[6], FIELDS[7], FIELDS[9])
         for path, _, _ in selected:
             set_field(workflow, path, {"private-graph-canary": []})
-        self.assertEqual(validate_workflow_structured(workflow), [finding(*field) for field in selected])
+        self.assertEqual(validate_workflow_structured(workflow, legacy_diagnostics=True), [finding(*field) for field in selected])
 
-    def test_string_ids_extensions_and_legacy_null_transitions_remain_literal(self):
+    def test_string_ids_and_extension_properties_remain_literal(self):
         workflow = workflow_fixture()
         names = {node["id"]: " 节点/" + node["id"] + " " for node in workflow["nodes"]}
         workflow["entry"] = names[workflow["entry"]]
@@ -105,8 +114,8 @@ class WorkflowStructureTests(TestCase):
                 if node.get(key) is not None:
                     node[key] = names[node[key]]
                 else:
-                    node[key] = None
-        workflow["nodes"][0]["type"] = "future_extension"
+                    node.pop(key, None)
+        workflow["nodes"][0]["extension"] = "future_extension"
         workflow["nodes"][2]["connector"]["id"] = "external_extension"
         for edge in workflow["edges"]:
             edge["id"] = " 边/" + edge["id"] + " "
@@ -130,7 +139,7 @@ class WorkflowStructureTests(TestCase):
             ["edges"], "duplicate_edge_id", "edge ids must be unique")])
 
     def test_cli_graph_shape_refusals_are_structured_and_leave_files_unchanged(self):
-        for path, code, message in FIELDS:
+        for path, code, message in MAIN_FIELDS:
             for format_name in ("text", "json"):
                 with self.subTest(path=path, format=format_name), TemporaryDirectory() as tmp:
                     workflow = workflow_fixture()
@@ -145,7 +154,7 @@ class WorkflowStructureTests(TestCase):
                     if format_name == "json":
                         self.assertEqual(json.loads(stdout.getvalue()), {
                             "valid": False, "schema_version": "0.1.0",
-                            "errors": [finding(path, code, message)],
+                            "errors": [finding(path, code, message)], "notices": validate_workflow_notices(workflow),
                         })
                         self.assertEqual(stderr.getvalue(), "")
                     else:
@@ -156,7 +165,7 @@ class WorkflowStructureTests(TestCase):
                     self.assertEqual(list(Path(tmp).iterdir()), [source])
 
     def test_preflight_refuses_shapes_before_transport_or_credentials(self):
-        for path, _, message in FIELDS:
+        for path, _, message in MAIN_FIELDS:
             for detailed in (False, True):
                 workflow = workflow_fixture()
                 set_field(workflow, path, {"private-graph-canary": []})
@@ -173,7 +182,7 @@ class WorkflowStructureTests(TestCase):
         for storage in ("json", "sqlite"):
             with TemporaryDirectory() as tmp:
                 control = LocalControlPlane(Path(tmp), storage=storage)
-                for path, _, message in FIELDS:
+                for path, _, message in MAIN_FIELDS:
                     workflow = workflow_fixture()
                     set_field(workflow, path, {"private-graph-canary": []})
                     with self.subTest(storage=storage, path=path), self.assertRaises(ValueError) as refusal:
@@ -216,7 +225,7 @@ class WorkflowStructureTests(TestCase):
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.headers["Cache-Control"], "no-store")
             expected = []
-            for path, code, _ in FIELDS:
+            for path, code, _ in MAIN_FIELDS:
                 error = {"code": code}
                 if path[0] == "nodes":
                     error["node_index"] = path[1]

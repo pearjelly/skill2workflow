@@ -293,8 +293,15 @@ def validate_workflow_notices(workflow: Workflow) -> List[ValidationError]:
     return notices
 
 
-def validate_workflow_structured(workflow: object) -> List[ValidationError]:
-    """Return machine-readable validation errors for a Workflow DSL document."""
+def validate_workflow_structured(workflow: object, *, legacy_diagnostics: bool = False) -> List[ValidationError]:
+    """Validate first, then optionally translate field diagnostics for older clients."""
+    errors = _validate_workflow_document(workflow)
+    if legacy_diagnostics and errors and isinstance(workflow, dict):
+        return _legacy_shape_diagnostics(workflow, errors)
+    return errors
+
+
+def _validate_workflow_document(workflow: object) -> List[ValidationError]:
     errors: List[ValidationError] = []
     if not isinstance(workflow, dict):
         return [
@@ -334,23 +341,6 @@ def validate_workflow_structured(workflow: object) -> List[ValidationError]:
                 ["workflow"],
             )
         )
-    else:
-        for key in ("id", "name", "version"):
-            value = workflow_meta.get(key)
-            if not isinstance(value, str) or not value:
-                errors.append(_validation_error(
-                    "workflow_metadata_invalid", f"workflow.{key} must be a non-empty string", ["workflow", key],
-                ))
-        status = workflow_meta.get("status")
-        if not isinstance(status, str) or status not in {"draft", "published", "deprecated"}:
-            errors.append(_validation_error(
-                "workflow_metadata_invalid", "workflow.status must be draft, published, or deprecated",
-                ["workflow", "status"],
-            ))
-        if "description" in workflow_meta and not isinstance(workflow_meta["description"], str):
-            errors.append(_validation_error(
-                "workflow_metadata_invalid", "workflow.description must be a string", ["workflow", "description"],
-            ))
 
     shape_errors = validate_workflow_shapes(workflow)
     if shape_errors:
@@ -364,12 +354,6 @@ def validate_workflow_structured(workflow: object) -> List[ValidationError]:
     if not isinstance(edges, list):
         errors.append(_validation_error("edges_not_list", "workflow.edges must be a list", ["edges"]))
         return errors
-
-    shape_errors = _validate_graph_field_shapes(workflow, nodes, edges)
-    if shape_errors:
-        # Indexing, set membership and reachability require string graph keys.
-        # Report source locations before attempting topology; never coerce keys.
-        return errors + shape_errors
 
     node_ids = [node.get("id") for node in nodes if isinstance(node, dict)]
     if len(node_ids) != len(set(node_ids)):
@@ -477,6 +461,37 @@ def validate_workflow_structured(workflow: object) -> List[ValidationError]:
     _validate_policies(workflow.get("policies"), errors)
 
     return errors
+
+
+def _legacy_shape_diagnostics(workflow: Workflow, shape_errors: List[ValidationError]) -> List[ValidationError]:
+    """Translate overlapping diagnostics without changing the admission decision."""
+    errors: List[ValidationError] = []
+    workflow_meta = workflow.get("workflow")
+    if isinstance(workflow_meta, dict):
+        for key in ("id", "name", "version"):
+            value = workflow_meta.get(key)
+            if not isinstance(value, str) or not value:
+                errors.append(_validation_error(
+                    "workflow_metadata_invalid", f"workflow.{key} must be a non-empty string", ["workflow", key],
+                ))
+        status = workflow_meta.get("status")
+        if not isinstance(status, str) or status not in {"draft", "published", "deprecated"}:
+            errors.append(_validation_error(
+                "workflow_metadata_invalid", "workflow.status must be draft, published, or deprecated",
+                ["workflow", "status"],
+            ))
+        if "description" in workflow_meta and not isinstance(workflow_meta["description"], str):
+            errors.append(_validation_error(
+                "workflow_metadata_invalid", "workflow.description must be a string", ["workflow", "description"],
+            ))
+
+    nodes, edges = workflow.get("nodes"), workflow.get("edges")
+    if isinstance(nodes, list) and isinstance(edges, list):
+        errors.extend(_validate_graph_field_shapes(workflow, nodes, edges))
+    paths = {tuple(error["path"]) for error in shape_errors}
+    translated = [error for error in errors if tuple(error["path"]) in paths]
+    translated_paths = {tuple(error["path"]) for error in translated}
+    return translated + [error for error in shape_errors if tuple(error["path"]) not in translated_paths]
 
 
 def _validate_graph_field_shapes(workflow: Workflow, nodes: list, edges: list) -> List[ValidationError]:
@@ -657,7 +672,7 @@ def _validate_connector_binding(
                 ["nodes", index, "connector", "id"],
             )
         )
-    if connector.get("id") in {"http", "http_assert"}:
+    if connector.get("id") in ("http", "http_assert"):
         _validate_http_connector_request(node, index, connector, errors)
     if connector.get("id") == "http_assert":
         message = validate_http_assertion_binding(connector)

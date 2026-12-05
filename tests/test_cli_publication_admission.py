@@ -40,8 +40,8 @@ def source_cases(root):
     metadata, graph = copy.deepcopy(fixture), copy.deepcopy(fixture)
     metadata["workflow"]["id"] = {"private-publication-canary": True}
     graph["nodes"][0]["id"] = {"private-publication-canary": True}
-    cases.extend([("metadata.json", json.dumps(metadata).encode(), "workflow.id must be a non-empty string"),
-                  ("graph.json", json.dumps(graph).encode(), "node id must be a non-empty string")])
+    cases.extend([("metadata.json", json.dumps(metadata).encode(), "workflow.workflow.id does not match the documented JSON shape"),
+                  ("graph.json", json.dumps(graph).encode(), "workflow.nodes.0.id does not match the documented JSON shape")])
     for name, data, message in cases:
         path = root / name
         if data is not None:

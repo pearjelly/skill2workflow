@@ -306,8 +306,12 @@ transaction; see [local admission](workflow-dsl-contract.md#local-publication-ad
 Declared Workflow metadata now follows its existing schema shapes during
 validation, not only after publication or storage begins: id/name/version are
 non-empty strings, status is draft/published/deprecated, and a present
-description is a string. Invalid fields use the existing
-`workflow_metadata_invalid` code and precise paths without value echo.
+description is a string. The default validator reports mainline field errors.
+For example, a boolean workflow ID produces one `workflow_field_invalid`
+at `["workflow", "id"]`. Clients using older field codes can run
+`validate FILE --format json --legacy-diagnostics` to receive
+`workflow_metadata_invalid` at the same path. Both profiles enforce the same
+admission rules. Publication always uses the default validator.
 Legacy documents relying on omitted required fields or implicit conversion
 of numbers/containers are now refused. Correct them explicitly, and use a new
 immutable version when replacing a published artifact; validation never edits
