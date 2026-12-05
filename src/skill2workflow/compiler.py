@@ -11,7 +11,7 @@ from ._skill_source import source_field_hint
 from .connectors import MAX_HTTP_ALLOWED_ORIGINS, MAX_HTTP_ORIGIN_BYTES, default_connector_binding
 from .input_schema import validate_input_schema_contract
 from .http_assertions import validate_http_assertion_binding, skill_http_assertion_binding
-from .skill_http import skill_http_action_binding
+from .skill_http import skill_http_action_binding, skill_http_retry
 from .skill_input import skill_input_schema_contract
 from .skill_version import skill_workflow_version
 from .inference import infer_legacy_step, infer_step
@@ -69,6 +69,11 @@ def compile_ir_to_workflow(ir: SkillIR, *, legacy_inference: bool = False) -> Wo
         node_id = f"node_{index:03d}_{_slugify(title)}"
         explicit_type = step.get("node_type")
         explicit_connector = step.get("connector")
+        retry = {"max_attempts": 0}
+        if "http_retry" in step:
+            if not isinstance(explicit_connector, dict) or explicit_connector.get("kind") not in {"http", "http_assert"}:
+                raise ValueError("Invalid Skill step annotation")
+            retry = skill_http_retry(step["http_retry"])
         agent = skill_agent_config(step["agent"]) if step.get("agent") is not None else None
         if agent is not None:
             if explicit_type != "tool_call" or explicit_connector != {"id": agent["connector"], "kind": "agent"}:
@@ -110,7 +115,7 @@ def compile_ir_to_workflow(ir: SkillIR, *, legacy_inference: bool = False) -> Wo
             "produces": [f"{node_id}_result"],
             "guard": None,
             "action": _action_for_node(node_type, _format_instruction(title, detail)),
-            "retry": {"max_attempts": 0},
+            "retry": retry,
             "metadata": {"source": source},
         }
         connector = copy.deepcopy(explicit_connector) if explicit_connector is not None else default_connector_binding(node_type)
@@ -1022,6 +1027,7 @@ def _step_records_from_ir(ir: SkillIR) -> List[Dict[str, Any]]:
                     "decision": item.get("decision"),
                     "next": item.get("next"),
                     "agent": item.get("agent"),
+                    **({"http_retry": item["http_retry"]} if "http_retry" in item else {}),
                 }
             )
         return records
