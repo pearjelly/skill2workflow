@@ -227,7 +227,7 @@ def check_checklist_capacity(directory, journey):
     # The compiler adds start/failure/end to the ordered steps.
     source = "## Steps\n" + "".join(f"{i}. Record item {i}\n" for i in range(1, 998))
     skill.write_text(source + "998. Run synthetic command\n", encoding='utf-8')
-    installed_command(case, 'compile', 'SKILL.md', '-o', 'over-limit.workflow.json')
+    installed_command(case, 'compile', 'SKILL.md', '--legacy-inference', '-o', 'over-limit.workflow.json')
     skill.write_text(source, encoding='utf-8')
     installed_command(case, 'compile', 'SKILL.md', '-o', 'expected.workflow.json')
     if journey(directory=str(case), checklistCapacity=True) != {'canvas_limit_checked': True}:

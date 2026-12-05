@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import socketserver
@@ -491,7 +492,7 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
             )
         )
         or not isinstance(compile_review.get("notices"), list)
-        or len(compile_review["notices"]) > 3
+        or len(compile_review["notices"]) > compile_review["executable_node_count"] + 3
         or not all(isinstance(notice, str) for notice in compile_review["notices"])
         or any(
             notice
@@ -499,7 +500,7 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
                 "checklist_not_found",
                 "human_gate_not_inferred",
                 "verification_not_inferred",
-            }
+            } and not re.fullmatch(r"inferred_node:[1-9][0-9]*:(step|human_gate|verification):[^:\r\n]*", notice)
             for notice in compile_review["notices"]
         )
         or len(set(compile_review["notices"])) != len(compile_review["notices"])
