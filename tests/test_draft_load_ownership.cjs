@@ -361,8 +361,9 @@ test('HTTP status considers each pending node and preserves unchanged source URL
 
 test('late DSL validation never marks or downloads a changed draft',async()=>{
   for(const action of ['validate','save'])for(const result of ['valid',404,405,501,'failure']){
-    const slow=deferred();let signal;const ui=setup(async(_url,options)=>{signal=options.signal;return slow.promise;});
+    const slow=deferred(), started=deferred();let signal;const ui=setup(async(_url,options)=>{signal=options.signal;started.resolve();return slow.promise;});
     const pending=action==='validate'?ui.api.validateCurrentWorkflow():ui.api.saveWorkflow();
+    await started.promise;
     const node=ui.api.graph._nodes.find(n=>n.properties.node_type==='step');ui.api.renderInspector(node);
     ui.elements.get('node-title').value='Edited';ui.elements.get('node-title').emit('input');ui.elements.get('node-form').emit('input');
     const before=ui.snapshot();
@@ -385,7 +386,7 @@ test('DSL validation deadline fails closed on a stalled request or response and 
       const r=reply(validDslReport());r.body=new ReadableStream({start(){},cancel(){cancelled=true;return new Promise(()=>{});}});
       const getReader=r.body.getReader.bind(r.body);r.body.getReader=()=>{reading=true;return getReader();};return r;};
     const ui=setup(fetcher,clock);const before=ui.snapshot();const run=()=>action==='validate'?ui.api.validateCurrentWorkflow():ui.api.saveWorkflow();
-    const pending=run();for(let i=0;i<30&&(!fire||mode==='stream'&&!reading);i++)await new Promise(done=>setTimeout(done,0));
+    const pending=run();for(let i=0;i<30&&(!signal||!fire||mode==='stream'&&!reading);i++)await new Promise(done=>setTimeout(done,0));
     assert.ok(fire);fire();await pending;
     assert.equal(signal.aborted,true);assert.equal(cleared,true);assert.equal(ui.snapshot(),before);assert.equal(ui.downloads.length,0);
     assert.match(ui.elements.get('validation-list').children.map(n=>n.textContent).join(' '),/timed out.*retry/i);
@@ -400,8 +401,9 @@ test('DSL validation deadline fails closed on a stalled request or response and 
 
 test('superseded stalled DSL validation settles without downloading or overwriting newer results',async()=>{
   let fire,cleared=0,calls=0;const clock={setTimeout(fn){fire=fn;return calls;},clearTimeout(){cleared++;}};
-  const ui=setup(async()=>++calls===1?new Promise(()=>{}):reply(validDslReport()),clock);
-  const first=ui.api.saveWorkflow();await ui.api.validateCurrentWorkflow();await first;
+  const started=deferred();
+  const ui=setup(async()=>{if(++calls===1){started.resolve();return new Promise(()=>{});}return reply(validDslReport());},clock);
+  const first=ui.api.saveWorkflow();await started.promise;await ui.api.validateCurrentWorkflow();await first;
   assert.ok(fire);assert.equal(cleared,2);assert.equal(ui.downloads.length,0);
   assert.equal(ui.elements.get('status-pill').textContent,'Workflow valid');
 });
@@ -536,7 +538,7 @@ test('compiler-backed HTTP handoff separates DSL validity from request readiness
 test('newer DSL validation owns the result and layout changes also fence pending saves',async()=>{
   const old=deferred(),current=deferred();let calls=0,firstSignal;
   const ui=setup(async(_url,options)=>{if(++calls===1){firstSignal=options.signal;return old.promise;}return current.promise;});
-  const first=ui.api.validateCurrentWorkflow();const second=ui.api.validateCurrentWorkflow();
+  const first=ui.api.validateCurrentWorkflow();await new Promise(resolve=>setImmediate(resolve));const second=ui.api.validateCurrentWorkflow();
   assert.equal(firstSignal.aborted,true);current.resolve(reply(validDslReport()));await second;
   assert.equal(ui.elements.get('status-pill').textContent,'Workflow valid');
   old.reject(new Error('private-stale-canary'));await first;
@@ -1179,7 +1181,7 @@ test('isolated node changes clear real input-review results and fence late respo
     await review.check();assert.equal(elements.status.dataset.state,'ready',action);
     let pending;
     if(phase==='inflight'){
-      delay=true;pending=review.check();assert.equal(elements.status.dataset.state,'checking',action);
+      delay=true;pending=review.check();assert.equal(elements.status.dataset.state,'checking',action);await new Promise(resolve=>setImmediate(resolve));
     }
     if(action==='add')ui.api.graph.add(node);else ui.api.graph.remove(node);
     if(phase==='inflight'){
@@ -1661,10 +1663,8 @@ function openHttpInspector(ui) {
 
 test('all input checks use the visible repaired HTTP form on the first click, just like DSL export', async () => {
   for (const mode of ['basic','mapping','requests']) {
-    const ui = setup(), {node,url,body} = openHttpInspector(ui);
-    const {elements,review} = attachInputReview(ui);
     const sent = [];
-    ui.context.fetch = async (route, options) => {
+    const ui = setup(async (route, options) => {
       const {workflow,input,report_version:version} = JSON.parse(options.body);
       sent.push({route,workflow,input,version});
       const result = {schema_version:'skill2workflow-workflow-preflight-' + (version || '0.1.0'),
@@ -1674,7 +1674,9 @@ test('all input checks use the visible repaired HTTP form on the first click, ju
         safety:{side_effect_free:true,connector_calls:false,credentials_resolved:false,raw_values_included:false}};
       if (version === '0.3.0') result.http_requests = [{node_id:node.properties.workflow_node_id,status:'configured'}];
       return reply(result);
-    };
+    });
+    const {node,url,body} = openHttpInspector(ui);
+    const {elements,review} = attachInputReview(ui);
     elements.httpChecks.checked = mode === 'mapping';
     elements.input.value = '{"id":"tab-only"}';
     body.value = '{'; body.emit('input');
@@ -2034,7 +2036,7 @@ test('a failed newer import cancels an in-flight compile but keeps the Skill ret
   const old=deferred();let signal,calls=0;const ui=setup(async(_url,options)=>{
     if(++calls===1){signal=options.signal;return old.promise;}return reply(compiled('Retry'));
   });
-  await ui.stage();const compiling=ui.api.compileStagedSkill();await ui.json('{bad');
+  await ui.stage();const compiling=ui.api.compileStagedSkill();await new Promise(resolve=>setImmediate(resolve));await ui.json('{bad');
   assert.equal(signal.aborted,true);assert.equal(ui.elements.get('compile-skill').disabled,false);
   const before=ui.snapshot();old.resolve(reply(compiled('Obsolete')));await compiling;assert.equal(ui.snapshot(),before);
   await ui.api.compileStagedSkill();assert.equal(ui.api.source.workflow.name,'Retry');
@@ -2112,7 +2114,7 @@ test('a rejected new Skill cancels the prior compile while leaving that Skill re
     if(++calls===1){signal=options.signal;return old.promise;}
     sent=JSON.parse(options.body).skill_markdown;return reply(compiled('Retried'));
   });
-  const previous='## Steps\n1. Previous\n';await ui.stage(previous);const compiling=ui.api.compileStagedSkill();
+  const previous='## Steps\n1. Previous\n';await ui.stage(previous);const compiling=ui.api.compileStagedSkill();await new Promise(resolve=>setImmediate(resolve));
   await ui.api.stageSelectedSkill({target:{value:'',files:[{size:0}]}});
   assert.equal(signal.aborted,true);assert.equal(ui.elements.get('compile-skill').disabled,false);
   const before=ui.snapshot();old.resolve(reply(compiled('Obsolete')));await compiling;assert.equal(ui.snapshot(),before);

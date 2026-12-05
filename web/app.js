@@ -3767,7 +3767,15 @@
       const output = from.outputs[row.origin_slot], input = to.inputs[row.target_slot];
       if (row.type !== "flow" || output.type !== "flow" || input.type !== "flow") return false;
       const branch = output.name;
-      if (TERMINAL_TYPES.has(source.type) || source["on_" + branch] !== to.properties.workflow_node_id) return false;
+      let destination = source["on_" + branch];
+      if (source.type === "decision") {
+        if (!Array.isArray(source.branches)) return false;
+        const slot = row.origin_slot;
+        const declared = decisionOutputs(source)[slot];
+        if (!declared || branch !== declared.name) return false;
+        destination = branch === "default" ? source.default : source.branches[slot]?.to;
+      }
+      if (TERMINAL_TYPES.has(source.type) || destination !== to.properties.workflow_node_id) return false;
       countBranch(counts, source.id, to.properties.workflow_node_id, branch);
     }
     return sameBranchCounts(workflowBranchCounts(workflow), counts);
