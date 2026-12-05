@@ -324,7 +324,7 @@ The service never receives ZIP bytes or the manifest. The existing 1 MiB
 request-envelope limit still applies to the DSL and optional test input.
 Publishing does not promote an alias or start a run. If the receipt is
 unconfirmed, repeat the read-only target review before deciding whether to
-retry. See the [remote release contract](remote-workflow-release.md).
+retry. See the [remote release contract](api-reference.md#remote-workflow-release).
 
 ## Run a reviewed bundle
 

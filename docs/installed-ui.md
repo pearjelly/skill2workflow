@@ -384,7 +384,7 @@ page memory, with a limit of 128 unresolved reviews and no silent eviction.
 Reloading the whole page or using another tab loses this page-local guard;
 review the persisted service evidence before choosing another conclusion.
 The service's immutable, same-conclusion-idempotent review remains authoritative.
-Use the documented [review read command](remote-schedule-dispatch-reviews.md)
+Use the documented [review read command](api-reference.md#remote-schedule-dispatch-reviews)
 when reconciling an outcome: the dispatch page itself does not include saved
 review conclusions. A timeout is not cancellation, and no browser action
 automatically resubmits or replays a dispatch. Actual HTTP `409` conflicts

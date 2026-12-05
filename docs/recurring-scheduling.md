@@ -48,7 +48,7 @@ Previously stored invalid prefixes remain readable and can be disabled or
 retired. They are never rewritten automatically. Enabling one, or applying an
 ordinary patch that leaves it enabled, is refused until the prefix is fixed.
 An already-active legacy definition can still produce a failed dispatch without
-starting a run. Use [prefix-only repair](remote-schedule-patch.md#repair-only-an-unusable-key-prefix)
+starting a run. Use [prefix-only repair](api-reference.md#remote-schedule-patch--repair-only-an-unusable-key-prefix)
 with the observed `next_run_at` and `revision` to preserve input and dispatch
 progress without overwriting another configuration edit.
 The installed client safely encodes a previously stored non-ASCII schedule
@@ -99,7 +99,7 @@ already have happened. Inspect workflow and provider evidence before taking a
 new manual action.
 
 When the dispatch record lacks a run ID, use
-[read-only run lookup](remote-schedule-dispatch-reviews.md#find-the-run-behind-a-dispatch).
+[read-only run lookup](api-reference.md#remote-schedule-dispatch-reviews--find-the-run-behind-a-dispatch).
 It does not change the dispatch or substitute for provider evidence.
 The [real-process crash drill](interrupted-recovery.md#fault-drill) covers
 this recovery path from an in-flight scheduled request through read-only
@@ -156,12 +156,12 @@ During graceful shutdown, a request admitted while ready can finish while
 the same lease remains valid; new remote writes are refused. Read-only
 schedule inventory and edit-state reads remain available on a standby.
 After a refusal, wait for the active service to become ready and re-read
-[the edit state](remote-schedule-update.md#read-the-revision-before-editing)
-or [dispatch evidence](remote-schedule-dispatch-reviews.md) before resubmitting.
+[the edit state](api-reference.md#remote-schedule-update--read-the-revision-before-editing)
+or [dispatch evidence](api-reference.md#remote-schedule-dispatch-reviews) before resubmitting.
 Other failures can still occur after a commit; a generic `503` or disconnect
 does not by itself prove that an edit was not applied.
 For a guarded update, patch, prefix repair or enable/disable action, opt in to a
-[durable outcome receipt](remote-schedule-update.md#recover-an-unconfirmed-update)
+[durable outcome receipt](api-reference.md#remote-schedule-update--recover-an-unconfirmed-update)
 before sending the request so you can check it without resubmitting the definition.
 
 This applies to remote operator writes to the scheduler database. It does

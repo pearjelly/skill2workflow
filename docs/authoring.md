@@ -432,7 +432,7 @@ list reordering alone does not set `changed`. It is not a file equality test.
 `to.candidate_checksum` uses the existing publication projection (status set
 to `published`); it can pin the reviewed candidate on
 [local publication](workflow-releases.md#publish-a-reviewed-local-draft) or
-[service publication](remote-workflow-release.md#publish-the-reviewed-candidate).
+[service publication](api-reference.md#remote-workflow-release--publish-the-reviewed-candidate).
 It is not a Bundle digest, release preflight, or approval.
 
 Both changed and unchanged reviews exit zero. A refused comparison exits
@@ -847,10 +847,10 @@ for optional non-secret trigger input and `--format text` for guidance.
 If blocked, the text identifies declared input fields and required mapping
 positions using the submitted candidate. It does not print input values or
 undeclared field names.
-See [candidate request preflight](remote-workflow-release.md#http-request-check-before-publication).
+See [candidate request preflight](api-reference.md#remote-workflow-release--http-request-check-before-publication).
 Pass its `candidate_checksum` (or the target review's checksum) to the third
 command as `--expected-candidate-checksum` to
-[publish only the reviewed candidate](remote-workflow-release.md#publish-the-reviewed-candidate).
+[publish only the reviewed candidate](api-reference.md#remote-workflow-release--publish-the-reviewed-candidate).
 If the authoring set is regenerated with different content, review the new
 checksum before publishing it.
 

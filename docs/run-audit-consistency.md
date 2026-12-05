@@ -76,7 +76,7 @@ mutating commands stopped, and keep the directory stable. These checks are
 not a writer lock or protection against hostile filesystem changes. SQLite
 may use its usual WAL coordination sidecars; the scan makes no database writes.
 
-The command uses the same [scan report and exit codes](remote-audit-consistency.md#scan-a-bounded-range-automatically)
+The command uses the same [scan report and exit codes](api-reference.md#remote-audit-consistency--scan-a-bounded-range-automatically)
 as remote scanning. If the page budget is exhausted, resume with `--cursor`
 against the same unchanged copy and retain the earlier reports. A refusal
 because the state changed produces no report; restart from the beginning on a

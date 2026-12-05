@@ -739,7 +739,7 @@ checks workflow-declared allowed origins, and the authenticated service also
 checks its active runtime allowlist. Workflow DSL, deployment configuration,
 publication rules, exact-origin matching, and legacy report shapes are unchanged.
 The authenticated release preflight also accepts a separate opt-in candidate
-report, [release preflight 0.2.0](remote-workflow-release.md#http-request-check-before-publication).
+report, [release preflight 0.2.0](api-reference.md#remote-workflow-release--http-request-check-before-publication).
 It applies the 0.3.0 request check to submitted DSL without publishing and
 does not change the default release report or publication rules.
 Remote publication can optionally require a reviewed candidate checksum.

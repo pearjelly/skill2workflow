@@ -154,7 +154,7 @@ For each interrupted run:
 
 If the original trigger reply was lost, first look up its receipt with the
 same original arguments. When the receipt cannot be confirmed, use
-[`service-trigger --find-run --format text`](remote-trigger.md#find-a-run-when-the-receipt-was-not-saved)
+[`service-trigger --find-run --format text`](api-reference.md#remote-trigger--find-a-run-when-the-receipt-was-not-saved)
 to locate the exact request's saved run. An interrupted run remains an
 unknown external outcome. Neither lookup submits a trigger; do not retry
 under a new key based on a missing receipt or a found run.

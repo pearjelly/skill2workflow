@@ -179,7 +179,7 @@ version's input validation before it is claimed or run. JSON storage and
 requests without an idempotency key always validate the current version.
 Webhooks and both schedule formats use the same trigger boundary, so their
 version field can use an alias as well. An unavailable alias is still rejected.
-For the self-hosted service, [receipt-only lookup](remote-trigger.md#recover-a-receipt-without-starting-a-run)
+For the self-hosted service, [receipt-only lookup](api-reference.md#remote-trigger--recover-a-receipt-without-starting-a-run)
 can recover a matching original receipt after the alias is removed or its
 version is deprecated, without resubmitting the trigger.
 

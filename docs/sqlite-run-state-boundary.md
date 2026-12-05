@@ -32,7 +32,7 @@ upgraded workspace; mixed-version writes to one workspace are not supported.
 For new keyed SQLite triggers, the first run write also saves a private,
 indexed request-to-run binding. This commit precedes connector execution;
 neither a failed first write nor a conflicting binding can start a connector.
-[Run lookup](remote-trigger.md#find-a-run-when-the-receipt-was-not-saved) reads
+[Run lookup](api-reference.md#remote-trigger--find-a-run-when-the-receipt-was-not-saved) reads
 only the matching run's identifiers and status, not the complete document or
 the separate receipt ledger. Existing runs are not inferred or backfilled.
 The optional table travels with the database in backups. Retention removes

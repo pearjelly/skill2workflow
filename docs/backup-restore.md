@@ -319,8 +319,8 @@ or did not commit the request.
 
 The snapshot preserves saved request-to-run and dispatch-to-run bindings, as
 well as uncertain dispatches and their recorded reviews. Use the existing
-[manual trigger lookups](remote-trigger.md#find-a-run-when-the-receipt-was-not-saved)
-and [scheduled dispatch lookup](remote-schedule-dispatch-reviews.md#find-the-run-behind-a-dispatch) on the
+[manual trigger lookups](api-reference.md#remote-trigger--find-a-run-when-the-receipt-was-not-saved)
+and [scheduled dispatch lookup](api-reference.md#remote-schedule-dispatch-reviews--find-the-run-behind-a-dispatch) on the
 authoritative service, or on a deliberately isolated diagnostic instance.
 An `interrupted` run still has an unknown external outcome. A missing binding
 on an older snapshot may mean the request was recorded after the backup; it

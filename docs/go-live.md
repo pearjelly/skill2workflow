@@ -275,7 +275,7 @@ For normal go-live verification, prefer the preceding `service-go-live-check`
 command so this protected read cannot run before the Doctor and Probe succeed.
 After an interrupted run, also check run-to-audit coverage. Use the
 [same-host cutover check](#require-complete-run-audit-coverage-after-recovery)
-or [remote audit diagnostics](remote-audit-consistency.md#check-coverage-without-exporting-run-identities).
+or [remote audit diagnostics](api-reference.md#remote-audit-consistency--check-coverage-without-exporting-run-identities).
 A valid audit chain and a ready service do not prove that every run event was
 recorded across both databases.
 

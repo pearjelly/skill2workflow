@@ -401,9 +401,9 @@ A `READY` result for either profile is not a per-node HTTP request check.
 Default JSON reports and the `service-trigger --require-ready-input` guard are unchanged.
 For a local Bundle, [require the HTTP check before creating a run](workflow-bundles.md#require-http-checks-before-creating-a-run).
 To require this report to pass before submitting a run, use
-[`service-trigger --require-ready-http-request`](remote-trigger.md#also-require-http-request-configuration).
+[`service-trigger --require-ready-http-request`](api-reference.md#remote-trigger--also-require-http-request-configuration).
 For a candidate not yet published, use
-[`service-workflow-release-preflight --http-request-checks`](remote-workflow-release.md#http-request-check-before-publication)
+[`service-workflow-release-preflight --http-request-checks`](api-reference.md#remote-workflow-release--http-request-check-before-publication)
 to apply the service policy without saving it.
 
 ## Published service check
@@ -452,7 +452,7 @@ On a running service, the workflow status in the report comes from the
 registry, not the immutable artifact's publication-time status. A deprecated
 version can still have ready input but cannot start a new run. To make a ready
 report a condition for submission with the same input, see
-[`service-trigger --require-ready-input`](remote-trigger.md#check-input-before-starting).
+[`service-trigger --require-ready-input`](api-reference.md#remote-trigger--check-input-before-starting).
 
 The report includes per-node mapping status (`not_applicable`, `ready`,
 `skipped`, or `blocked`), connector and credential-handle counts, and a fixed
