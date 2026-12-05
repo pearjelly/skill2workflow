@@ -52,8 +52,8 @@ def _validated_explanation_graph(workflow: Dict[str, object]) -> tuple[List[Dict
     return raw_nodes, raw_edges
 
 
-def build_draft_explanation(workflow: Dict[str, object]) -> Dict[str, object]:
-    """Review old HTTP placeholders through a temporary validation copy."""
+def draft_review_document(workflow: Dict[str, object]) -> Dict[str, object]:
+    """Represent omitted legacy HTTP requests as empty objects for read-only review."""
     if isinstance(workflow, dict) and isinstance(workflow.get("nodes"), list):
         nodes = []
         for node in workflow["nodes"]:
@@ -63,7 +63,11 @@ def build_draft_explanation(workflow: Dict[str, object]) -> Dict[str, object]:
                 node = {**node, "connector": {**connector, "request": {}}}
             nodes.append(node)
         workflow = {**workflow, "nodes": nodes}
-    return build_workflow_explanation(workflow)
+    return workflow
+
+
+def build_draft_explanation(workflow: Dict[str, object]) -> Dict[str, object]:
+    return build_workflow_explanation(draft_review_document(workflow))
 
 
 def build_workflow_explanation(workflow: Dict[str, object]) -> Dict[str, object]:

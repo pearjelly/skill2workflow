@@ -228,13 +228,28 @@ def _validate_bundle_pin(pin: Optional[str], prefix: str = "") -> None:
 def _load_verified_contents(
     bundle: Path, expected_bundle_sha256: Optional[str],
 ) -> Tuple[Dict[str, object], bytes, Dict[str, object]]:
+    workflow, payload, report = _read_inspected_contents(bundle, expected_bundle_sha256)
+    return workflow, payload, _finalize_verification_report(report, workflow)
+
+
+def load_bundle_for_draft_review(
+    bundle: Path, *, expected_bundle_sha256: Optional[str] = None,
+) -> Dict[str, object]:
+    """Read the original DSL for a static explanation, checking the original member bytes and optional pin."""
+    workflow, _, _ = _read_inspected_contents(bundle, expected_bundle_sha256, draft_review=True)
+    return workflow
+
+
+def _read_inspected_contents(
+    bundle: Path, expected_bundle_sha256: Optional[str], *, draft_review: bool = False,
+) -> Tuple[Dict[str, object], bytes, Dict[str, object]]:
     _validate_bundle_pin(expected_bundle_sha256)
     report = _new_verification_report()
     try:
         raw = _read_bundle_bytes(Path(bundle))
         report["bundle_bytes"] = len(raw)
         report["bundle_sha256"] = _sha256(raw)
-        inspected = _inspect_bundle(raw, report)
+        inspected = _inspect_bundle(raw, report, draft_review=draft_review)
     except (
         OSError,
         ValueError,
@@ -255,7 +270,7 @@ def _load_verified_contents(
     if expected_bundle_sha256 is not None and report["bundle_sha256"] != expected_bundle_sha256:
         raise ValueError("workflow bundle does not match the reviewed archive SHA-256")
     workflow, payload = inspected
-    return workflow, payload, _finalize_verification_report(report, workflow)
+    return workflow, payload, report
 
 
 def export_bundle_dsl(
@@ -348,7 +363,7 @@ def _compare_verified_bundles(from_bundle, to_bundle, expected_from_bundle_sha25
     return result, from_workflow, to_workflow
 
 
-def _inspect_bundle(raw: bytes, report: Dict[str, object]) -> Optional[Tuple[Dict[str, object], bytes]]:
+def _inspect_bundle(raw: bytes, report: Dict[str, object], *, draft_review: bool = False) -> Optional[Tuple[Dict[str, object], bytes]]:
     archive = zipfile.ZipFile(io.BytesIO(raw), "r")
 
     try:
@@ -384,7 +399,11 @@ def _inspect_bundle(raw: bytes, report: Dict[str, object]) -> Optional[Tuple[Dic
         manifest_error = _validate_manifest(manifest, workflow, member_data["workflow.json"])
         if manifest_error:
             return _invalid(report, manifest_error[0], manifest_error[1])
-        workflow_errors = validate_workflow_structured(workflow)
+        document = workflow
+        if draft_review:
+            from .explain import draft_review_document
+            document = draft_review_document(workflow)
+        workflow_errors = validate_workflow_structured(document)
         if workflow_errors:
             return _invalid(report, "invalid_workflow", "$.workflow")
         if _workflow_has_absolute_local_source_path(workflow):

@@ -178,12 +178,14 @@ extracting it, obtaining credentials, or starting a run:
 skill2workflow bundle-explain review.s2w --format text --execution-notes
 ```
 
-The notes distinguish steps that only record progress, human decisions, and
-connector calls. For example, the Operations Analysis fixture's “Run metrics
-query command” step actually has an unconfigured HTTP connector; the notes
-identify that missing request. The runtime does not execute its prose as a
-shell command. Exit zero means the plan was explained, **not** that it is
-ready to run.
+The notes distinguish recorded steps, human decisions, and connector calls.
+For an older bundle whose HTTP action omits `connector.request`, use
+`skill2workflow bundle-explain review.s2w --draft-review`. Add
+`--format text --execution-notes` to locate the missing request or
+`--expected-bundle-sha256 HEX` to pin the reviewed archive. Draft review
+checks the manifest and member digests against the original bytes and
+prints a read-only plan. Ordinary verification reports `invalid_workflow`
+and exits 1 for this bundle. Running or publishing it requires a corrected bundle.
 
 Omit `--execution-notes` for a compact plan, or omit both options for the
 same [JSON explanation](workflow-explanation.md#local-cli) as ordinary DSL.

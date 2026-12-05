@@ -292,6 +292,7 @@ def _add_local_review_source(parser) -> None:
 
 
 def _add_explanation_options(parser) -> None:
+    parser.add_argument("--draft-review", action="store_true", help="Read a legacy draft with an omitted HTTP request")
     parser.add_argument("--format", choices=["json", "text"], default="json")
     parser.add_argument(
         "--execution-notes", action="store_true",
@@ -537,8 +538,6 @@ def _build_command_parser(command_hint=None) -> argparse.ArgumentParser:
                     "to see what runs; Skill inputs also show source lines and explicit versus inferred steps.",
     )
     _add_local_review_source(explain_cmd)
-    explain_cmd.add_argument("--draft-review", action="store_true",
-                             help="Read a legacy draft with an omitted HTTP request")
     _add_explanation_options(explain_cmd)
     explain_cmd.add_argument("--node-page", type=_positive_page_decimal, metavar="N",
                              help="Review 20 nodes in DSL order, starting with page 1; includes execution behavior")
@@ -3535,6 +3534,9 @@ def _load_service_release_candidate(args):
 
 def _load_review_workflow(args, *, locate_steps=False):
     """Return authoritative DSL and optional line origins from the very same Skill read."""
+    if args.command == "bundle-explain" and args.draft_review:
+        from .bundles import load_bundle_for_draft_review
+        return load_bundle_for_draft_review(args.bundle, expected_bundle_sha256=args.expected_bundle_sha256), None
     if args.command in {"bundle-explain", "bundle-preflight"}:
         return load_verified_workflow_bundle(args.bundle, expected_bundle_sha256=args.expected_bundle_sha256), None
     if args.workflow is None:

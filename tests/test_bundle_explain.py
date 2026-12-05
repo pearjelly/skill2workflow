@@ -1,6 +1,8 @@
 """Read-only behavioral review of the workflow in a portable Bundle."""
 
+import hashlib
 import json
+import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -13,7 +15,69 @@ from tests.test_approval_review import _invoke
 FIXTURES = Path(__file__).resolve().parents[1] / "examples/workflows"
 
 
+LEGACY_BUNDLE = Path(__file__).parent / "fixtures/legacy-http-placeholder.s2w"
+
+
 class BundleExplainTests(TestCase):
+    def test_explicit_review_of_legacy_bundle_is_read_only_and_pinned(self):
+        # Produced by the older CLI from Sales Follow-Up with connector.request omitted.
+        original = LEGACY_BUNDLE.read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "received.s2w"
+            bundle.write_bytes(original)
+            strict = _invoke(["bundle-verify", str(bundle)])
+            self.assertEqual((strict[0], strict[2]), (1, ""))
+            self.assertEqual(json.loads(strict[1])["errors"], [{"code": "invalid_workflow", "path": "$.workflow"}])
+            self.assertFalse(json.loads(strict[1])["valid"])
+            self.assertEqual(_invoke(["bundle-explain", str(bundle)])[:2], (1, ""))
+            review = ["bundle-explain", str(bundle), "--draft-review"]
+            with zipfile.ZipFile(bundle) as archive:
+                source = root / "source.json"
+                source.write_bytes(archive.read("workflow.json"))
+            for options in ([], ["--format", "text", "--execution-notes"]):
+                expected = _invoke(["explain", str(source), "--draft-review", *options])
+                self.assertEqual(expected[0], 0)
+                self.assertEqual(_invoke([*review, "--expected-bundle-sha256", digest, *options]), expected)
+            self.assertEqual(_invoke([*review, "--expected-bundle-sha256", "0" * 64])[:2], (1, ""))
+            self.assertEqual(_invoke(["bundle-publish", str(bundle), "--state-dir", str(root / "state")])[:2], (1, ""))
+            self.assertEqual(_invoke(["bundle-run", str(bundle), "--state-dir", str(root / "state")])[:2], (1, ""))
+            self.assertEqual(_invoke(["bundle-verify", str(bundle)]), strict)
+            self.assertEqual(bundle.read_bytes(), original)
+            self.assertEqual(set(root.iterdir()), {bundle, source})
+            with zipfile.ZipFile(bundle) as archive:
+                manifest = archive.read("manifest.json")
+            with zipfile.ZipFile(bundle, "w") as archive:
+                archive.writestr("manifest.json", manifest)
+                archive.writestr("workflow.json", source.read_bytes() + b" ")
+            self.assertEqual(_invoke(review), (1, "", "workflow bundle verification failed\n"))
+
+    def test_draft_review_checks_other_faults_even_with_matching_member_digest(self):
+        with zipfile.ZipFile(LEGACY_BUNDLE) as archive:
+            source = archive.read("workflow.json")
+            manifest = json.loads(archive.read("manifest.json"))
+        with TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "received.s2w"
+            for fault in ("entry", "method", "absolute_path"):
+                with self.subTest(fault=fault):
+                    workflow = json.loads(source)
+                    node = next(n for n in workflow["nodes"] if (n.get("connector") or {}).get("id") == "http")
+                    if fault == "entry":
+                        workflow["entry"] = "missing_node"
+                    elif fault == "method":
+                        node["connector"]["request"] = {"method": False}
+                    else:
+                        node["metadata"]["source"]["file"] = "/private/source/SKILL.md"
+                    payload = json.dumps(workflow).encode()
+                    for record in (manifest["workflow"], manifest["files"][0]):
+                        record.update(bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest())
+                    with zipfile.ZipFile(bundle, "w") as archive:
+                        archive.writestr("manifest.json", json.dumps(manifest))
+                        archive.writestr("workflow.json", payload)
+                    self.assertEqual(_invoke(["bundle-explain", str(bundle), "--draft-review"]),
+                                     (1, "", "workflow bundle verification failed\n"))
+
     def test_explanation_and_notes_match_dsl_without_disclosing_requests_or_extracting(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
