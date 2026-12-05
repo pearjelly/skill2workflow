@@ -75,7 +75,9 @@ git diff --check
 The package smoke output includes the generated
 `release-artifact-manifest.json` and `release-artifact-sbom.json`; attach or
 publish both companion files with a release when users need an independently
-verifiable wheel hash, member inventory, and SPDX package inventory. See
+verifiable wheel hash, member inventory, and SPDX package inventory. Consumers
+can [check a downloaded wheel](release-artifact-manifest.md#check-a-downloaded-wheel)
+using the published manifest. See
 [`release-artifact-manifest.md`](release-artifact-manifest.md) and
 [`release-artifact-sbom.md`](release-artifact-sbom.md).
 
