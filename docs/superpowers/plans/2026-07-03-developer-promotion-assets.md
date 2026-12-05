@@ -279,25 +279,47 @@ rg -n "pre-alpha|bootstrap-stage|not the runtime authority|Do not claim hosted c
 
 Expected: The promotion page and contributor guide include maturity and boundary language.
 
-- [ ] **Step 3: Run whitespace verification**
+- [ ] **Step 3: Check referenced files exist**
 
 Run:
 
 ```bash
-git diff --check
+set -e
+for path in \
+  docs/promotion/developer-announcement.md \
+  README.md \
+  CONTRIBUTING.md \
+  docs/assets/skill2workflow-editor.jpg \
+  docs/assets/skill2workflow-system-design.svg \
+  docs/examples.md \
+  ROADMAP.md \
+  docs/stability.md
+do
+  test -f "$path"
+done
 ```
 
 Expected: No output and exit code 0.
 
-- [ ] **Step 4: Review final commit history**
+- [ ] **Step 4: Run committed-range whitespace verification**
 
 Run:
 
 ```bash
-git log --oneline -n 4
+git diff --check d882cac..HEAD
 ```
 
-Expected: The latest commits include developer promotion design, developer promotion copy, README developer quick loop, and developer contribution entry.
+Expected: No output and exit code 0. This checks whitespace in the committed promotion branch changes, not just the current worktree diff.
+
+- [ ] **Step 5: Review promotion commit history**
+
+Run:
+
+```bash
+git log --oneline --reverse d882cac..HEAD
+```
+
+Expected: The range includes developer promotion design, developer promotion assets plan, developer promotion copy, README developer quick loop, and developer contribution entry.
 
 ## Out Of Scope
 

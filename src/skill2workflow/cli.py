@@ -150,6 +150,8 @@ def _main(argv=None) -> int:
 
     compile_cmd = subparsers.add_parser("compile", help="Compile SKILL.md into Workflow DSL")
     compile_cmd.add_argument("skill", type=Path)
+    compile_cmd.add_argument("--legacy-inference", action="store_true",
+                             help="Use original substring rules for unannotated steps in this draft")
     compile_cmd.add_argument("-o", "--output", type=Path)
     compile_cmd.add_argument(
         "--review",
@@ -1335,7 +1337,7 @@ def cmd_parse(args: argparse.Namespace) -> int:
 
 def cmd_compile(args: argparse.Namespace) -> int:
     ir = parse_skill_file(args.skill)
-    workflow = compile_ir_to_workflow(ir)
+    workflow = compile_ir_to_workflow(ir, legacy_inference=args.legacy_inference)
     review = summarize_skill_compile(ir, workflow)
     if args.output:
         args.output.write_text(json.dumps(workflow, ensure_ascii=False, indent=2), encoding="utf-8")

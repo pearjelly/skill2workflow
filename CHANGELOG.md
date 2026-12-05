@@ -8,6 +8,10 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ### Changed
 
+- Compile older Skills with the original approval and tool inference rules by
+  passing `--legacy-inference` to `compile`. Existing published workflows
+  continue to execute the DSL stored for their version.
+
 - Check a downloaded wheel against a trusted release manifest with
   `python3 scripts/release_manifest.py --wheel WHEEL --verify MANIFEST`.
 

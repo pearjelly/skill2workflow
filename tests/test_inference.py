@@ -61,3 +61,39 @@ class InferenceTests(TestCase):
         self.assertIn("inferred_node:1:step:", notices)
         self.assertIn("inferred_node:3:human_gate:approval", notices)
         self.assertNotIn("private-title-canary", str(notices))
+
+    def test_legacy_compile_is_explicit_and_published_gate_survives_recompile(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from skill2workflow.cli import main
+        from skill2workflow.control_plane import LocalControlPlane
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill, output = root / "SKILL.md", root / "draft.json"
+            skill.write_text("## Steps\n1. Generate a human-readable summary\n", encoding="utf-8")
+            compile_args = ["compile", str(skill), "-o", str(output)]
+            self.assertEqual(main([*compile_args, "--legacy-inference"]), 0)
+            legacy = json.loads(output.read_text())
+            self.assertEqual(legacy["nodes"][1]["type"], "human_gate")
+            control = LocalControlPlane(root / "state", storage="sqlite")
+            record = control.publish_workflow(legacy)
+            self.assertEqual(main(compile_args), 0)
+            self.assertEqual(json.loads(output.read_text())["nodes"][1]["type"], "step")
+            self.assertEqual(control.run_published_workflow(record["workflow_id"], record["version"])["status"], "waiting")
+
+    def test_legacy_inferred_http_still_requires_configuration_for_publication(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from skill2workflow.control_plane import LocalControlPlane
+
+        ir = parse_skill_text("## Steps\n1. Run the pipeline command\n2. Fetch the latest contest results\n")
+        legacy = compile_ir_to_workflow(ir, legacy_inference=True)
+        self.assertEqual([node["type"] for node in legacy["nodes"][1:3]], ["tool_call", "verification"])
+        self.assertEqual(legacy["nodes"][1]["connector"], {"id": "http", "kind": "http"})
+        with TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "request"):
+                LocalControlPlane(Path(tmp)).publish_workflow(legacy)

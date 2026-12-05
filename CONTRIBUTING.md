@@ -22,6 +22,8 @@ Thank you for helping improve `skill2workflow`. The project is currently at
 Self-hosted Beta maturity, so the most valuable contributions are scoped,
 runnable, and easy to verify without overstating the production boundary.
 
+If you arrived from a developer post, start by running the fresh-checkout CLI smoke below. Then pick a contribution lane that ends in a focused test, fixture, or documentation artifact.
+
 ## Project Direction
 
 Keep README focused on a safe first run and a short product boundary, not a
@@ -398,7 +400,7 @@ http://localhost:4173/web/control.html
 
 ## Contribution Lanes
 
-Good first contribution lanes:
+Good first contribution lanes for developers:
 
 - Parser coverage for real-world `SKILL.md` formats
 - Workflow node types and compiler rules

@@ -26,6 +26,9 @@ def inspect_state_layout(state_dir: Path) -> str:
     root = Path(state_dir)
     if root.is_symlink():
         raise ValueError("state directory must not be a symbolic link")
+    # Initializers publish the marker before creating a database. Observe the
+    # databases first so a concurrently initialized store cannot look legacy.
+    has_database = any((root / name).exists() or (root / name).is_symlink() for name in _DATABASES)
     marker_path = root / STATE_LAYOUT_MARKER
     if marker_path.is_symlink():
         raise ValueError("state layout marker must be a regular non-symlink file")
@@ -35,7 +38,7 @@ def inspect_state_layout(state_dir: Path) -> str:
         if version != CURRENT_STATE_LAYOUT_VERSION:
             raise ValueError(f"unsupported state layout: {version}")
         return CURRENT_STATE_LAYOUT_VERSION
-    if any((root / name).exists() or (root / name).is_symlink() for name in _DATABASES):
+    if has_database:
         return LEGACY_STATE_LAYOUT_VERSION
     return EMPTY_STATE_LAYOUT
 

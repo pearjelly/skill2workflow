@@ -20,6 +20,8 @@ from skill2workflow.state_layout import (
     MAX_STATE_LAYOUT_MARKER_BYTES,
     STATE_LAYOUT_MARKER,
     ensure_service_state_layout,
+    inspect_state_layout,
+    write_state_layout_marker,
     mark_service_state_initialized,
     validate_current_state_marker,
 )
@@ -36,6 +38,21 @@ class StateMigrationTests(TestCase):
 
         self.assertEqual(marker["state_layout_version"], CURRENT_STATE_LAYOUT_VERSION)
         self.assertEqual(state_mode, 0o700)
+
+    def test_database_seen_during_initialization_uses_the_published_marker(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            database = root / "control.sqlite3"
+            exists = Path.exists
+
+            def exists_while_initializing(path):
+                if path == database and not exists(database):
+                    write_state_layout_marker(root)
+                    database.touch()
+                return exists(path)
+
+            with patch.object(Path, "exists", exists_while_initializing):
+                self.assertEqual(inspect_state_layout(root), CURRENT_STATE_LAYOUT_VERSION)
 
     def test_concurrent_fresh_sqlite_initialization_never_reads_partial_marker(self):
         with TemporaryDirectory() as tmp:
