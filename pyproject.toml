@@ -71,6 +71,7 @@ warn_unused_ignores = true
 check_untyped_defs = true
 
 [tool.setuptools.data-files]
+"share/skill2workflow/schemas" = ["schemas/service-config-0.2.0.schema.json"]
 "share/skill2workflow/web" = [
   "web/app.js",
   "web/control.css",
@@ -79,6 +80,8 @@ check_untyped_defs = true
   "web/index.html",
   "web/editor-helper.js",
   "web/input-review.js",
+  "web/editor-helper.js",
+  "web/editor-json.js",
   "web/styles.css",
 ]
 "share/skill2workflow/web/vendor/litegraph-0.7.18" = [
@@ -93,3 +96,12 @@ check_untyped_defs = true
 "share/skill2workflow/examples/workflows" = [
   "examples/workflows/*.json",
 ]
+"share/skill2workflow/examples/skills/approval-flow" = ["examples/skills/approval-flow/SKILL.md"]
+"share/skill2workflow/examples/skills/customer-service-escalation" = ["examples/skills/customer-service-escalation/SKILL.md"]
+"share/skill2workflow/examples/skills/http-action-flow" = ["examples/skills/http-action-flow/SKILL.md"]
+"share/skill2workflow/examples/skills/http-operation-retry" = ["examples/skills/http-operation-retry/SKILL.md"]
+"share/skill2workflow/examples/skills/operations-analysis" = ["examples/skills/operations-analysis/SKILL.md"]
+"share/skill2workflow/examples/skills/risk-review" = ["examples/skills/risk-review/SKILL.md"]
+"share/skill2workflow/examples/skills/risk-routing" = ["examples/skills/risk-routing/SKILL.md"]
+"share/skill2workflow/examples/skills/sales-follow-up" = ["examples/skills/sales-follow-up/SKILL.md"]
+"share/skill2workflow/examples/skills/two-stage-http" = ["examples/skills/two-stage-http/SKILL.md"]

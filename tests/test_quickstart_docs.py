@@ -6,6 +6,43 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class InstalledQuickstartDocumentationTests(TestCase):
+    def test_pre_service_backup_preserves_the_waiting_gate_without_initializing_old_state(self):
+        guide = ' '.join((ROOT / 'docs/quickstart.md').read_text(encoding='utf-8').split())
+        for phrase in ('before the first service start', 'empty scheduler database',
+                       'no scheduler lease', 'backup-readiness', 'backup-verify',
+                       '--require-clean-run-audit', 'does not repair existing workspaces',
+                       'does not copy credentials'):
+            self.assertIn(phrase, guide)
+
+    def test_static_execution_review_is_explicit_bounded_and_not_business_evidence(self):
+        guide = ' '.join((ROOT / 'docs/quickstart.md').read_text(encoding='utf-8').split())
+        for phrase in ('--dry-run --format text --execution-notes', 'recorded instructions',
+                       'before reading files or loading the runtime', 'only once',
+                       'limited to 64 KiB', 'before printing a partial summary',
+                       'Default JSON and ordinary text preview are unchanged',
+                       'not evidence that business work was done'):
+            self.assertIn(phrase, guide)
+        readme = (ROOT / 'README.md').read_text(encoding='utf-8')
+        self.assertIn('--dry-run --format text --execution-notes', readme)
+        self.assertIn('Remove `--dry-run` and `--execution-notes`', readme)
+
+    def test_text_preview_documents_checked_fields_without_schema_export(self):
+        guide = ' '.join((ROOT / 'docs/quickstart.md').read_text(encoding='utf-8').split())
+        for phrase in ('--dry-run --format text', 'checked JSON Pointer',
+                       'not a second file read', 'Unknown fields are not repeated',
+                       'does not gain a schema copy', 'Text omits input values'):
+            self.assertIn(phrase, guide)
+        readme = (ROOT / 'README.md').read_text(encoding='utf-8')
+        custom_preview = readme.split('## Fastest Controlled Journey', 1)[1].split('```bash', 2)[2].split('```', 1)[0]
+        self.assertIn('--dry-run --format text', custom_preview)
+
+    def test_drill_package_supervision_limits_and_cleanup_are_explicit(self):
+        guide = ' '.join((ROOT / 'docs/quickstart.md').read_text(encoding='utf-8').split())
+        for phrase in ('180-second', '1 MiB', 'SIGKILL', 'five seconds', 'Linux/macOS',
+                       'before resetting', 'cleanup could not be confirmed', 'detached',
+                       '22 passing checks'):
+            self.assertIn(phrase, guide)
+
     def test_unconfigured_inferred_action_is_documented_at_preview_and_runtime_boundary(self):
         guide = ' '.join((ROOT / 'docs/quickstart.md').read_text(encoding='utf-8').lower().split())
         compatibility = ' '.join((ROOT / 'docs/workflow-dsl-compatibility.md').read_text(encoding='utf-8').lower().split())
@@ -35,6 +72,17 @@ class InstalledQuickstartDocumentationTests(TestCase):
         self.assertIn('business input', decision)
         self.assertIn('not redacted', decision)
         self.assertIn('on_failure', decision)
+        for phrase in ('generated `approve_run`', '--expected-waiting-sequence',
+                       'one-based position', 'events array', 'Do not reuse',
+                       'execution ownership was fenced', 'ownerless',
+                       'service stopped', 'schema 0.1.0'):
+            self.assertIn(phrase, decision)
+        for phrase in ('--redacted', 'events[].sequence', '50 events', '64 KiB',
+                       'does not authorize', 'does not initialize', 'Omit `--redacted`'):
+            self.assertIn(phrase, decision)
+        for phrase in ('--summary', 'resume-summary-0.1.0', 'full run state',
+                       'does not redact', 'unknown outcome'):
+            self.assertIn(phrase, decision)
 
     def test_preview_and_real_admission_share_a_bounded_non_effectful_contract(self):
         guide = (ROOT / 'docs/quickstart.md').read_text(encoding='utf-8')

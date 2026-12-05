@@ -26,10 +26,15 @@ class ObservabilityRulesTests(TestCase):
             "Skill2WorkflowSchedulerLeaseLost",
             "Skill2WorkflowUncertainDispatch",
             "Skill2WorkflowBusinessRequestSaturation",
+            "Skill2WorkflowDeadlineSweepBacklog",
             "Skill2WorkflowHttp5xxResponses",
         ):
             self.assertIn(f"alert: {alert}", rules)
-        self.assertEqual(rules.count("- alert:"), 5)
+        self.assertEqual(rules.count("- alert:"), 6)
+        deadline_rule = rules.split("- alert: Skill2WorkflowDeadlineSweepBacklog", 1)[1].split("- alert:", 1)[0]
+        self.assertIn("skill2workflow_workflow_deadline_sweep_age_seconds > 10", deadline_rule)
+        self.assertIn("skill2workflow_workflow_deadline_due_runs > 256", deadline_rule)
+        self.assertIn("and skill2workflow_scheduler_lease_owned == 1", deadline_rule)
         self.assertIn('status="uncertain"', rules)
         self.assertIn('status_class="5xx"', rules)
         for forbidden in ("Authorization", "Bearer ", "customer", "run_id"):
@@ -46,5 +51,5 @@ class ObservabilityRulesTests(TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         evidence = json.loads(result.stdout)
         self.assertEqual(evidence["status"], "passed")
-        self.assertEqual(evidence["alert_count"], 5)
+        self.assertEqual(evidence["alert_count"], 6)
         self.assertTrue(all(evidence["checks"].values()))

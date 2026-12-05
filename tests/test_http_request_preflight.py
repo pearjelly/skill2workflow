@@ -365,6 +365,16 @@ class HttpRequestPreflightTests(TestCase):
         self.assertEqual(unchanged['issues'][0]['code'], 'http_body_too_large')
         self.assertEqual(unchanged['issues'][0]['path'], ['connector', 'request', 'input_mapping'])
 
+    def test_legacy_inferred_http_requires_configuration_before_publication(self):
+        skill = parse_skill_text("# Example\n## Steps\n1. Ask for approval\n2. Run a shell command\n")
+        workflow = compile_ir_to_workflow(skill, legacy_inference=True)
+        node = _call(workflow)
+        self.assertNotIn("request", node["connector"])
+        report = build_workflow_preflight(workflow, http_request_checks=True)
+        self.assertEqual(report["http_requests"], [{"node_id": node["id"], "status": "missing_request"}])
+        with self.assertRaisesRegex(ValueError, "requires connector.request"):
+            build_workflow_release_preflight(workflow)
+
     def test_invalid_request_has_a_blocked_review_and_is_refused_by_publication(self):
         workflow = _unconfigured_http_workflow()
         node = _call(workflow)

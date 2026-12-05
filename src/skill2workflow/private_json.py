@@ -125,6 +125,7 @@ def _read_json_at(
     *,
     owner_only: bool = False,
     max_bytes: int = 0,
+    parse_int=None,
 ):
     file_descriptor = None
     try:
@@ -155,13 +156,16 @@ def _read_json_at(
             if len(raw) > max_bytes:
                 raise ValueError("anchored JSON file exceeds its byte limit")
             try:
-                return json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                return json.loads(raw.decode("utf-8"), parse_int=parse_int)
+            except (UnicodeDecodeError, ValueError, RecursionError) as error:
                 raise ValueError("anchored JSON file is invalid") from error
         handle = os.fdopen(file_descriptor, "r", encoding="utf-8")
         file_descriptor = None
         with handle:
-            return json.load(handle)
+            try:
+                return json.load(handle, parse_int=parse_int)
+            except (UnicodeDecodeError, ValueError, RecursionError) as error:
+                raise ValueError("anchored JSON file is invalid") from error
     finally:
         _close_descriptors(file_descriptor)
 
@@ -171,6 +175,7 @@ def read_json_anchored(
     *,
     owner_only: bool = False,
     max_bytes: int = 0,
+    parse_int=None,
 ):
     _require_dir_fd_support()
     absolute = _canonicalize_root_alias(
@@ -191,6 +196,7 @@ def read_json_anchored(
             absolute.name,
             owner_only=owner_only,
             max_bytes=max_bytes,
+            parse_int=parse_int,
         )
     finally:
         _close_descriptors(parent_fd, root_fd)

@@ -13,6 +13,7 @@ from scripts.skill2workflow_testing.controlled_lark_pilot_evidence import (
     write_evidence_pack,
 )
 from scripts.skill2workflow_testing._controlled_lark_pilot_evidence_writer import (
+    read_json_anchored,
     write_private_json_anchored,
 )
 
@@ -20,6 +21,31 @@ from tests.test_controlled_lark_pilot_evidence import _valid_pack
 
 
 class ControlledLarkPilotEvidenceWriterTests(TestCase):
+    def test_anchored_reader_accepts_optional_integer_parser(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "private.json"
+            path.write_text('{"n": -123}', encoding="utf-8")
+            path.chmod(0o600)
+            for max_bytes in (0, 1024):
+                with self.subTest(max_bytes=max_bytes):
+                    self.assertEqual(read_json_anchored(path, max_bytes=max_bytes), {"n": -123})
+                    self.assertEqual(
+                        read_json_anchored(path, max_bytes=max_bytes, parse_int=lambda token: "token:" + token),
+                        {"n": "token:-123"},
+                    )
+
+    def test_anchored_reader_redacts_parser_errors_with_or_without_byte_limit(self):
+        with TemporaryDirectory(prefix="private-input-canary-") as tmp:
+            path = Path(tmp) / "private.json"
+            path.write_text("{private-value-canary", encoding="utf-8")
+            path.chmod(0o600)
+            for max_bytes in (0, 1024):
+                with self.subTest(max_bytes=max_bytes):
+                    with self.assertRaisesRegex(ValueError, "anchored JSON file is invalid") as error:
+                        read_json_anchored(path, owner_only=True, max_bytes=max_bytes)
+                    self.assertNotIn("private-value-canary", str(error.exception))
+                    self.assertNotIn(tmp, str(error.exception))
+
     def test_write_pack_retries_transient_finish_cleanup_after_durable_commit(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

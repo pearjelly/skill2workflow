@@ -5,6 +5,12 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "schedule", "trigger"],
+  "allOf": [
+    {
+      "if": {"properties": {"trigger": {"not": {"required": ["idempotency_key_prefix"]}}}},
+      "then": {"properties": {"schedule": {"properties": {"id": {"maxLength": 102}}}}}
+    }
+  ],
   "properties": {
     "schema_version": {
       "const": "skill2workflow-schedule-0.2.0"

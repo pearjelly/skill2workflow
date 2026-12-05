@@ -24,6 +24,8 @@ class ServiceDoctorDocumentationTests(TestCase):
         self.assertIn("running_service", guide)
         self.assertIn("--verify-lark-tenant-credential", guide)
         self.assertIn("[single-instance go-live checklist](go-live.md)", guide)
+        self.assertIn("sqlite-lock-probe --wal-read", guide)
+        self.assertIn("Do not fabricate or remove sidecars", guide)
 
     def test_readme_and_roadmap_publish_completed_loop_53(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")

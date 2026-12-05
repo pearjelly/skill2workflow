@@ -92,7 +92,7 @@ class OfflineBuildToolsTests(unittest.TestCase):
             self.assertEqual(
                 links, ["--find-links", pip.resolve().as_uri(), "--find-links", backend.resolve().as_uri()]
             )
-            with patch.object(tools, "run_offline_pip") as run:
+            with patch.object(smoke, "_run_offline_pip") as run:
                 smoke._install_build_tools(Path("python"), source, links)
                 args = run.call_args.args[0]
                 for flag in ("--no-deps", "--only-binary=:all:", "--force-reinstall"):

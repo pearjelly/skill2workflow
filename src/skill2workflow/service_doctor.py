@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-import socket
 import sqlite3
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Dict, List
 
 from .credentials import DirectoryCredentialProvider
+from .operational_readiness import _workspace_directory_identity
 from .service import (
     FileBearerTokenAuthenticator,
     ServiceConfig,
+    _http_server,
     _require_private_directory,
     load_service_config,
     validate_service_state_environment,
@@ -22,6 +24,31 @@ SERVICE_DOCTOR_RESULT_SCHEMA_VERSION = (
     "skill2workflow-service-doctor-result-0.1.0"
 )
 _CHECK_IDS = ("config", "auth", "credentials", "state", "bind")
+_CHECK_LABELS = {
+    "config": "Configuration",
+    "auth": "Ingress token file",
+    "credentials": "Connector credential directory",
+    "state": "SQLite state",
+    "bind": "Loopback listener",
+}
+_FAILURE_GUIDANCE = {
+    ("config", "invalid"): "Check the supplied configuration against the service configuration guide.",
+    ("auth", "unavailable"): "Check that the configured ingress token file exists and is readable by the service user.",
+    ("credentials", "unavailable"): "Restore the configured credential directory and check access for the service user.",
+    ("state", "invalid"): (
+        "Check state layout and integrity. For WAL state, use sqlite-lock-probe --wal-read "
+        "to check the interpreter. Follow the backup or upgrade guide; do not delete state to retry."
+    ),
+    ("bind", "address_unavailable"): (
+        "Check the configured loopback port or choose another one. "
+        "If the service is already running, use service-go-live-check instead."
+    ),
+}
+_COMMON_GUIDANCE = {
+    "unsafe_permissions": "Restrict the file or directory to its owner and check the service user.",
+    "unsafe_path": "Use the documented regular file or directory, not a symbolic link.",
+    "oversized": "Check the documented size limit without displaying the token.",
+}
 
 
 def diagnose_service(
@@ -30,24 +57,45 @@ def diagnose_service(
     check_bind: bool = True,
 ) -> Dict[str, object]:
     """Return a fixed, secret-free startup report without mutating the workspace."""
+    report, _, _ = _diagnose_service_with_config(config_path, check_bind=check_bind)
+    return report
 
+
+def _diagnose_service_with_config(config_path: Path, *, check_bind: bool, bind_workspace: bool = False):
+    """Retain the parsed config and, on request, the checked state directory identity."""
     try:
         config = load_service_config(config_path)
     except (OSError, ValueError):
         return _result(
             [_check("config", "failed", "invalid")]
             + [_check(check_id, "skipped", "blocked_by_config") for check_id in _CHECK_IDS[1:]]
-        )
+        ), None, None
 
     checks = [_check("config", "passed", "valid")]
     checks.append(_auth_check(config))
     checks.append(_credential_check(config))
-    checks.append(_state_check(config))
+    state, identity = _checked_state(config, bind_workspace=bind_workspace)
+    checks.append(state)
     if check_bind:
         checks.append(_bind_check(config))
     else:
         checks.append(_check("bind", "skipped", "running_service"))
-    return _result(checks, allow_running_bind_skip=not check_bind)
+    return _result(checks, allow_running_bind_skip=not check_bind), config, identity
+
+
+def _checked_state(config: ServiceConfig, *, bind_workspace: bool):
+    if not bind_workspace:
+        return _state_check(config), None
+    try:
+        before = _workspace_directory_identity(config.state_dir)
+        check = _state_check(config)
+        if check["status"] != "passed":
+            return check, None
+        if _workspace_directory_identity(config.state_dir) == before:
+            return check, before
+    except (ValueError, OSError):
+        pass
+    return _check("state", "failed", "invalid"), None
 
 
 def _auth_check(config: ServiceConfig) -> Dict[str, str]:
@@ -80,24 +128,36 @@ def _state_check(config: ServiceConfig) -> Dict[str, str]:
 
 
 def _bind_check(config: ServiceConfig) -> Dict[str, str]:
-    family = socket.AF_INET6 if config.host == "::1" else socket.AF_INET
-    listener = None
     try:
-        listener = socket.socket(family, socket.SOCK_STREAM)
-        listener.bind((config.host, config.port))
+        # Use the actual bind and listen behavior, including loopback alias
+        # handling and socket reuse, without serving or creating runtime state.
+        with _http_server(config.host, config.port, BaseHTTPRequestHandler):
+            pass
     except OSError:
         return _check("bind", "failed", "address_unavailable")
-    finally:
-        if listener is not None:
-            try:
-                listener.close()
-            except OSError:
-                pass
     return _check(
         "bind",
         "passed",
         "ephemeral_available" if config.port == 0 else "address_available",
     )
+
+
+def render_service_doctor_text(result: Dict[str, object]) -> str:
+    """Explain the fixed check results without inspecting config or error details."""
+    heading = "READY" if result["status"] == "ready" else "NOT READY"
+    lines = [f"Service pre-start checks: {heading}"]
+    badges = {"passed": "PASS", "failed": "FAIL", "skipped": "SKIP"}
+    for check in result["checks"]:
+        check_id, status, code = check["id"], check["status"], check["code"]
+        lines.append(f"{badges[status]}  {_CHECK_LABELS[check_id]} [{code}]")
+        if status == "failed":
+            guidance = _FAILURE_GUIDANCE.get((check_id, code)) or _COMMON_GUIDANCE.get(code)
+            if guidance:
+                lines.append(f"      {guidance}")
+        elif code == "initializable":
+            lines.append("      The service can initialize this state on its first start.")
+    lines.append("No service was started. The listener check does not reserve the port.")
+    return "\n".join(lines) + "\n"
 
 
 def _failure_code(error: Exception, default: str = "unavailable") -> str:

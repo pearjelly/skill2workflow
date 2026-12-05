@@ -1,6 +1,10 @@
+import ast
 import json
 from pathlib import Path
 from unittest import TestCase
+from unittest.mock import call, patch
+
+from scripts import package_smoke
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,5 +29,19 @@ class SkillHttpActionDocumentationTests(TestCase):
         self.assertEqual(workflow['nodes'][2]['connector']['request']['response_mode'], 'metadata')
         self.assertEqual(workflow['nodes'][3]['connector']['id'], 'http_assert')
         package = (ROOT / 'scripts/package_smoke.py').read_text(encoding='utf-8')
-        self.assertIn('_qualify_installed_skill_http_actions(repo_root, console_script, isolated_dir)', package)
+        calls = [node for node in ast.walk(ast.parse(package)) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == '_qualify_installed_runtime_and_trigger_boundaries']
+        self.assertTrue(calls, 'package qualification must invoke both HTTP journey gates')
+        executable, python, isolated = Path('/installed/skill2workflow'), Path('/installed/python'), Path('/isolated')
+        with patch.object(package_smoke, '_qualify_installed_http_assertions', return_value=True) as assertions, \
+             patch.object(package_smoke, '_qualify_installed_skill_http_actions', return_value=True) as actions, \
+             patch.object(package_smoke, '_qualify_installed_trigger_recovery_boundary', return_value=True) as trigger, \
+             patch.object(package_smoke, '_qualify_installed_http_execution_boundary', return_value=True) as runtime, \
+             patch.object(package_smoke, '_qualify_installed_release_preflight', return_value=True) as release:
+            self.assertTrue(package_smoke._qualify_installed_runtime_and_trigger_boundaries(ROOT, python, executable, isolated))
+        assertions.assert_called_once_with(ROOT, executable, isolated)
+        actions.assert_called_once_with(ROOT, executable, isolated)
+        trigger.assert_called_once_with(ROOT, python, isolated)
+        self.assertCountEqual(runtime.call_args_list, [call(ROOT, python, isolated, 0), call(ROOT, python, isolated, 1)])
+        release.assert_called_once_with(ROOT, python, isolated)
         self.assertIn('skill_http_action_smoke.py', package)

@@ -9,6 +9,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class BackupDocumentationTests(TestCase):
+    def test_local_readiness_text_keeps_observation_and_exit_boundaries_explicit(self):
+        guide = (ROOT / 'docs/backup-restore.md').read_text(encoding='utf-8')
+        for text in ('--format text', 'Backup preflight: READY', 'Backup preflight: BLOCKED',
+                     'not proof of process exit', 'not a writer lock', 'No backup was created',
+                     'Exit `2`', 'exits `130`', 'JSON remains the default'):
+            self.assertIn(text, guide)
+
     def test_manifest_schema_matches_runtime_contract(self):
         schema = json.loads(
             (ROOT / "schemas" / "state-backup-manifest-0.1.0.schema.json").read_text(

@@ -80,6 +80,101 @@ the scheduler lease, or expose workflow instructions, trigger input, connector
 output, credentials, or raw errors. If the projection cannot be read or would
 exceed its bound, it returns `503` with `{"error":"audit consistency unavailable"}`.
 
+<a id="remote-audit-consistency--check-coverage-without-exporting-run-identities"></a>
+### Check coverage without exporting run identities
+
+A valid [audit chain](audit-integrity.md) checks what was written; it cannot
+prove that every persisted run event reached the separate audit store. For an
+aggregate diagnostic or when the detailed window exceeds 64 KiB, use:
+
+```bash
+skill2workflow service-audit-consistency --summary \
+  --service-url https://service.example \
+  --auth-token-file /run/secrets/skill2workflow-ingress-token
+```
+
+This sends one authenticated, body-free `GET /api/v1/audit-consistency?summary=1`.
+It returns the [run-audit summary](../schemas/run-audit-summary-0.1.0.schema.json)
+within 2 KiB: total and checked runs, runs with differences, and the missing,
+duplicate, and unexpected event counts. It includes no run or workflow IDs.
+`truncated: true` means runs outside the newest 256 were not checked; it makes
+the status `attention` even when the checked runs have no differences. An
+unreadable projection in the selected window makes the summary unavailable,
+not clean. The count and run selection share one SQLite snapshot; the audit
+comparison still reads separate databases, so active writes can produce
+temporary differences. Recheck after activity settles. Neither status proves
+provider outcomes or authorizes replay or repair.
+
+`--summary` and `--run-id` are mutually exclusive. Use `--run-id` for a known
+incident, including runs outside the summary window. Older servers that do not
+return the summary contract are refused without falling back to a detailed
+response. The CLI exits zero for a retrieved diagnostic, including `attention`;
+automation should inspect the report's `status` and coverage fields.
+
+<a id="remote-audit-consistency--walk-beyond-the-recent-window"></a>
+### Walk beyond the recent window
+
+If the incident run ID is unknown or you need to check older retained runs,
+request pages rather than relying on the latest 256:
+
+```bash
+skill2workflow service-audit-consistency --page --max-items 32 \
+  --service-url https://service.example \
+  --auth-token-file /run/secrets/skill2workflow-ingress-token
+```
+
+Pass `window.next_cursor` as `--cursor` on the next call while
+`window.has_more` is true. Pages are sorted by immutable run ID, not by time,
+so changing an existing run's status or last-update time does not move it
+across the cursor. `clean` applies to the returned page only. The page can
+return fewer than `--max-items` to stay within 64 KiB; the cursor then resumes
+after the last item actually returned. A missing projection in the selected
+window produces an unavailable response rather than being skipped.
+
+The authenticated request is `GET /api/v1/audit-consistency?page=1`, with
+optional `max_items` (1–32) and `cursor`, and an empty body. It returns the
+[run-audit page](../schemas/run-audit-page-0.1.0.schema.json) contract. This mode
+cannot be combined with `--summary` or `--run-id`, and the client does not fall
+back to an older report. Each page takes one run-store snapshot; the audit
+database and subsequent pages are read separately. For complete coverage,
+walk the pages with run creation and retention paused, and review any
+differences after writes settle. New run IDs that sort before the cursor will
+not appear later in that traversal. No page grants permission to replay work.
+
+<a id="remote-audit-consistency--scan-a-bounded-range-automatically"></a>
+### Scan a bounded range automatically
+
+Use `--scan` to follow the cursors automatically and print one
+[scan report](../schemas/run-audit-scan-0.1.0.schema.json):
+
+```bash
+skill2workflow service-audit-consistency --scan --max-pages 32 \
+  --service-url https://service.example \
+  --auth-token-file /run/secrets/skill2workflow-ingress-token
+```
+
+Each invocation makes at most `--max-pages` sequential read-only requests
+(default 32, maximum 100), checking at most `--max-items` runs per page
+(default and maximum 32). The page budget bounds the number of requests,
+not the total elapsed time. Only validated pages count. A failed page is not
+retried, and a malformed cursor or report cannot advance the scan.
+
+| Exit | Report | Meaning |
+| --- | --- | --- |
+| `0` | `clean`, `end` | Reached the end of the requested range with no differences. |
+| `1` | `attention`, `end` | Reached the end and found differences. Invalid arguments can also exit nonzero without a report. |
+| `3` | `incomplete` | Stopped at the page limit or an unavailable page. Counts cover only the accepted pages, even if they include differences. |
+| `130` | `incomplete`, `interrupted` | Ctrl+C stopped the scan before the end. If no report was printed, reuse the previous cursor. |
+
+On an incomplete result, run the same command with `--cursor` set to
+`window.next_cursor`; if it is `null`, start from the beginning. A resumed
+invocation sets `started_from_cursor: true` and counts only its own range.
+Keep earlier segment reports when assessing coverage. Use
+`first_attention_run_id` with `--run-id` to inspect the first known difference.
+The scan emits no per-run details, but that ID and the continuation cursor are
+operator metadata. The same no-snapshot-across-pages limits apply; a scan is
+not proof that a live service was unchanged throughout the traversal.
+
 <a id="remote-audit-consistency--installed-client"></a>
 ### Installed Client
 
@@ -143,6 +238,9 @@ and is capped at 64 KiB. Events are returned in sequence order within each
 page. When `window.truncated` is true, pass the opaque `window.next_cursor`
 back as `cursor` to read the preceding page. The total is the count for the
 selected filter (not a count of raw payload bytes).
+Each page's count and rows use one SQLite read snapshot. Separate cursor
+requests use separate snapshots, so concurrent writes can change later totals;
+cursor paging is not a frozen multi-page export.
 
 Every event is projected through a fixed allowlist: sequence, type, safe
 workflow/run identifiers, timestamp, node/connector status, retry counters,
@@ -654,9 +752,24 @@ means one of the execution-safety checks needs operator action. The report is
 best-effort across independent read-only checks, so the individual check
 statuses are authoritative for diagnosis.
 
+The service samples lifecycle and scheduler ownership after the checks, so a
+shutdown or lease loss it has already observed cannot produce `ready`. The
+client independently checks that the overall status and blocking reasons match
+the individual checks, and rejects duplicate JSON fields. This applies to the
+ordinary read and to the configured-workspace check. An inconsistent report is
+unavailable, not a readiness pass. The report is still not a lock or an atomic
+snapshot across databases.
+
 The response is capped at 16 KiB. Authentication, body, and state failures use
 fixed `401`, `400`, and `503` responses. The stable support-bundle 0.1.0
 projection intentionally omits this route's telemetry counter.
+
+The separate same-host POST used by the [configured-instance check](go-live.md#4-verify-the-running-service)
+can opt into the loaded recurring-dispatch mode with
+`include_recurring_dispatch: true`. This selects the matched-workspace
+`0.2.0` envelope and does not change this GET report or ordinary `0.1.0`
+workspace requests. Use [the required-hold cutover option](go-live.md#require-complete-run-audit-coverage-after-recovery)
+to reject a running process that has not loaded an edited pause configuration.
 
 <a id="remote-operational-readiness--safe-operating-sequence"></a>
 ### Safe operating sequence
@@ -854,11 +967,16 @@ POST /api/v1/recurring-schedules/{schedule_id}/disable
 POST /api/v1/recurring-schedules/{schedule_id}/enable
 ```
 
-For stale-inventory protection, an operator may instead send exactly one
-`expected_next_run_at` field:
+For stale-inventory protection, send the observed `expected_next_run_at`.
+Add the optional `expected_revision` from the
+[same edit-state read](api-reference.md#remote-schedule-update--read-the-revision-before-editing)
+to also guard against a configuration change:
 
 ```json
-{"expected_next_run_at": "2026-08-11T01:00:00+00:00"}
+{
+  "expected_next_run_at": "2026-08-11T01:00:00+00:00",
+  "expected_revision": "schedrev_0123456789abcdef0123456789abcdef"
+}
 ```
 
 The value is compared with the persisted schedule inside the same
@@ -867,6 +985,12 @@ HTTP `409` with `recurring schedule action precondition failed`; malformed or
 null values return `400`. Omitting the field retains the original idempotent
 action behavior for compatibility. A successful action still returns the
 same fixed response schema and never exposes trigger input.
+
+When both guards are supplied, add a fresh `--operation-id`
+(`operation_id` in JSON) to enable
+[read-only receipt lookup](api-reference.md#remote-schedule-update--recover-an-unconfirmed-update).
+Legacy empty, cursor-only and revision-guarded requests still work without a
+receipt. The identifier does not change the action response.
 
 `schedule_id` is limited to 128 letters, numbers, `_`, `-`, and `.`. The
 service must be ready before a mutation is accepted. The response is the
@@ -883,10 +1007,11 @@ contract:
 }
 ```
 
-The write is idempotent. Repeating the same action returns `200` with
-`changed: false`; it does not create another state transition. Unknown IDs
-return a fixed `404`, malformed bodies return `400`, and authentication or
-service failures do not disclose scheduler state.
+Without an operation identifier, repeating the same action with matching
+preconditions returns `200` with `changed: false`; it does not create another
+transition. A retained operation identifier is for lookup, not resubmission.
+Unknown IDs return a fixed `404`, malformed bodies return `400`, and
+authentication or service failures do not disclose scheduler state.
 
 The transition uses the recurring store's existing `BEGIN IMMEDIATE` SQLite
 transaction, so it serializes with due-dispatch claims. The authenticated
@@ -897,10 +1022,13 @@ the source of truth for scheduler state, while the control audit records the
 operator evidence after that state transaction succeeds.
 
 If the scheduler commit succeeds but the control-audit append fails, the action
-can return `503` after the requested enabled state is already durable. Retry the
-same enable/disable endpoint after recovery. Because the transition is
-idempotent, the retry returns `200` with `changed: false` and completes the
-missing operator evidence; it never manufactures a second state transition.
+can return `503` after the requested enabled state is already durable. Read the
+original receipt first if the action opted in. Otherwise read the current edit
+state and review the outcome before retrying after recovery. With
+matching preconditions and the desired enabled state already set, a retry
+returns `200` with `changed: false` and completes the missing operator evidence
+without a second transition. An old revision is rejected rather than retried
+without protection.
 
 <a id="remote-schedule-actions--cli"></a>
 ### CLI
@@ -923,6 +1051,7 @@ PYTHONPATH=src python3 -m skill2workflow.cli service-schedule-enable \
 PYTHONPATH=src python3 -m skill2workflow.cli service-schedule-disable \
   schedule_hourly_report \
   --expected-next-run-at 2026-08-11T01:00:00+00:00 \
+  --expected-revision schedrev_0123456789abcdef0123456789abcdef \
   --service-url http://127.0.0.1:8080 \
   --auth-token-file /path/to/ingress.token
 ```
@@ -1018,6 +1147,8 @@ The request is bounded by the shared 1 MiB body/input limits and the response
 is capped at 16 KiB. Invalid JSON or a wrong wrapper returns `400`; a changed definition
 for an existing `schedule_id` returns fixed `409`; authentication,
 readiness, or storage failures do not disclose scheduler state.
+Unusable explicit or default key prefixes are rejected with `400` before
+writing. See [the 102-byte prefix rule](recurring-scheduling.md#schedule-contract).
 
 Creation is retry-safe. An identical definition returns `200` with
 `created: false`. A changed retry never resets `next_run_at` or other durable
@@ -1079,7 +1210,7 @@ makes retries safe.
 ### Contract
 
 The endpoint requires service readiness, the active scheduler lease, a Bearer
-token, and an exact confirmation body:
+token, and an exact confirmation body with optional `expected_revision`:
 
 ```text
 DELETE /api/v1/recurring-schedules/{schedule_id}
@@ -1088,6 +1219,7 @@ DELETE /api/v1/recurring-schedules/{schedule_id}
 ```json
 {
   "expected_next_run_at": "2026-08-11T01:00:00+00:00",
+  "expected_revision": "schedrev_0123456789abcdef0123456789abcdef",
   "confirm": true
 }
 ```
@@ -1096,7 +1228,10 @@ DELETE /api/v1/recurring-schedules/{schedule_id}
 compares it inside the same `BEGIN IMMEDIATE` transaction used by dispatcher
 claims. The schedule must already be disabled and there must be no active claim
 (`claimed` dispatch) for it. Stale, active, or enabled schedules return fixed `409`
-responses; unknown IDs return fixed `404` responses.
+responses; unknown IDs return fixed `404` responses. Read the cursor and
+configuration revision [together](api-reference.md#remote-schedule-update--read-the-revision-before-editing).
+A stale revision prevents retirement even if the cursor has not moved; a
+tombstone still makes a retry a no-op after retirement.
 
 The successful response is the fixed redacted
 [`recurring-schedule-delete-0.1.0`](../schemas/recurring-schedule-delete-0.1.0.schema.json)
@@ -1128,6 +1263,7 @@ no-op response.
 skill2workflow service-recurring-schedule-delete \
   schedule_hourly_report \
   --expected-next-run-at 2026-08-11T01:00:00+00:00 \
+  --expected-revision schedrev_0123456789abcdef0123456789abcdef \
   --service-url https://service.example \
   --auth-token-file /run/secrets/skill2workflow-ingress-token
 ```
@@ -1300,6 +1436,43 @@ dispatch record is retained, its status remains `uncertain`. The review does not
 identifiers, fixed outcome, and whether the write changed durable state.
 Operators must use provider-native idempotency and make any subsequent manual
 action separately.
+Only the recovered lease holder can write a review. If a request stalls
+across takeover, the [transaction-time lease check](recurring-scheduling.md#remote-operator-writes-during-takeover)
+refuses it; the review lookup does not need that lease.
+
+<a id="remote-schedule-dispatch-reviews--find-the-run-behind-a-dispatch"></a>
+### Find the run behind a dispatch
+
+A `failed` or `uncertain` dispatch can have an empty `run_id` even if a run was
+saved. With the dispatch ID from the redacted list or page, use:
+
+```bash
+skill2workflow service-recurring-dispatch-find-run dispatch_0123456789abcdef \
+  --service-url https://service.example \
+  --auth-token-file /run/secrets/skill2workflow-ingress-token --format text
+```
+
+The client sends only authenticated
+`GET /api/v1/recurring-schedule-dispatches/{dispatch_id}/run` with no body or
+query. The [run review](../schemas/recurring-dispatch-run-review-0.1.0.schema.json)
+contains the dispatch ID and the exact bound run's ID, workflow and current
+persisted status. No input, idempotency key, fingerprint, or provider data is
+returned. The lookup uses the request recorded at claim time, not the current
+schedule definition; later edits do not retarget it.
+
+There is no status update, review write, replay, or provider call. `404` means
+there is no matching retained binding/run or the service does not support the
+lookup. Skipped and older pre-upgrade dispatches have no new binding; missing
+evidence never proves there was no effect. Finding a run does not prove that a
+business action succeeded. Inspect the run and provider evidence before
+recording a review or taking another action.
+
+Text mode names the dispatch and run, points to `service-show`, and explains
+why finding an interrupted run does not establish the external outcome or
+resolve the dispatch. It never writes a review or starts a run. Omit
+`--format text` or choose `--format json` for the unchanged machine report.
+The reported status is the run's status; read the dispatch list to check the
+separate scheduler record. A zero exit confirms lookup success only.
 
 <a id="remote-schedule-dispatch-reviews--verification"></a>
 ### Verification
@@ -1440,6 +1613,8 @@ skill2workflow service-recurring-schedules \
 
 The CLI keeps the token out of argv, disables proxies and redirects, validates
 the response headers and schema, and prints only the fixed redacted contract.
+For a guarded edit, [read one schedule's revision and cursor together](api-reference.md#remote-schedule-update--read-the-revision-before-editing)
+with `service-recurring-schedule-get`; the bounded inventory is for discovery.
 Use the protected `service-schedule-enable` and `service-schedule-disable`
 commands for deliberate remote changes, or the local `schedule-enable`,
 `schedule-disable`, and `schedule-dispatches` commands on the service host.
@@ -1467,8 +1642,10 @@ updates only non-sensitive schedule fields while preserving the stored trigger
 input and durable dispatch progress. This is the safe remote alternative when
 the inventory endpoint intentionally redacts trigger metadata.
 
-The request body must contain exactly `schedule` and
-`expected_next_run_at`:
+For an ordinary field patch, the request body must contain `schedule` and
+`expected_next_run_at`, with optional `expected_revision`. Read both
+preconditions from the [edit state](api-reference.md#remote-schedule-update--read-the-revision-before-editing)
+to guard against concurrent configuration changes as well as dispatch progress:
 
 ```json
 {
@@ -1479,7 +1656,8 @@ The request body must contain exactly `schedule` and
     "missed_run_policy": "latest",
     "enabled": true
   },
-  "expected_next_run_at": "2026-08-11T00:01:00+00:00"
+  "expected_next_run_at": "2026-08-11T00:01:00+00:00",
+  "expected_revision": "schedrev_0123456789abcdef0123456789abcdef"
 }
 ```
 
@@ -1491,24 +1669,63 @@ authoritative. The server merges the patch inside the same `BEGIN IMMEDIATE`
 transaction as the `expected_next_run_at` compare-and-swap check, so a stale
 inventory is rejected with `409` and the response
 `{ "error": "recurring schedule patch precondition failed" }`.
+Legacy schedules with an unusable trigger key may be disabled with an ordinary
+patch, but an ordinary patch leaving the schedule enabled returns `400`.
 
 The response is the fixed redacted contract
 `skill2workflow-recurring-schedule-patch-0.1.0`, described by
 [`schemas/recurring-schedule-patch-0.1.0.schema.json`](../schemas/recurring-schedule-patch-0.1.0.schema.json).
 It never includes trigger input, idempotency prefixes, or audit payloads.
 
-The installed CLI accepts a JSON object containing only the safe patch fields:
+For an ordinary patch, the installed CLI accepts a JSON object containing only
+the safe schedule fields:
 
 ```bash
 skill2workflow service-recurring-schedule-patch schedule_service_report patch.json \
   --expected-next-run-at 2026-08-11T00:01:00+00:00 \
+  --expected-revision schedrev_0123456789abcdef0123456789abcdef \
   --service-url http://127.0.0.1:8080 \
   --auth-token-file /run/secrets/skill2workflow-ingress-token
 ```
 
 The operation requires the normal authenticated, ready SQLite service. It
-does not change the existing full `PUT` update contract, and it does not claim
-exactly-once provider execution.
+does not require reconstructing a full `PUT` definition, and it does not
+claim exactly-once provider execution.
+Add a fresh `--operation-id` with both observed guards to
+[look up the result without replaying the patch](api-reference.md#remote-schedule-update--recover-an-unconfirmed-update)
+if the response is lost. This does not change the PATCH response or require
+trigger input.
+
+<a id="remote-schedule-patch--repair-only-an-unusable-key-prefix"></a>
+### Repair only an unusable key prefix
+
+If a legacy schedule has a bad prefix, use the same command with a patch file
+containing only:
+
+```json
+{"repair_key_prefix": "report-hourly"}
+```
+
+Keep `--expected-next-run-at` and `--expected-revision` set to the observed
+values. In this mode the client sends `repair_key_prefix`,
+`expected_next_run_at`, and `expected_revision` if supplied in the authenticated
+PATCH body. A fresh `operation_id` is optional when both guards are present.
+Do not include `schedule`, `trigger`, or any other fields. The
+replacement must be a [usable ASCII prefix](recurring-scheduling.md#schedule-contract).
+Neither the original prefix nor the trigger input is needed in the request.
+
+The service changes only the unusable prefix. It preserves the stored input,
+workflow, enabled state, dispatch history, and progress. The same replacement
+with matching preconditions is a no-op with `changed: false`. A stale cursor,
+stale revision or a different already-usable prefix returns `409`; concurrent repairs cannot
+overwrite each other. An older service can reject the new body and the client
+never falls back to a full write. The response and audit remain redacted.
+An opted-in receipt also omits both the original and replacement prefix.
+
+Repair does not replay an occurrence. If a claim still holds the old request,
+it cannot start with the new prefix; subsequent occurrences use the repaired
+definition. Use a reviewed [full update](api-reference.md#remote-schedule-update) if you
+intentionally need to change an already-usable prefix.
 <!-- end: remote-schedule-patch -->
 
 <a id="remote-schedule-update"></a>
@@ -1520,11 +1737,47 @@ opening the service host shell or resetting dispatch progress. The operation is
 designed to preserve durable dispatch progress and complements remote creation
 and enable/disable actions.
 
+<a id="remote-schedule-update--read-the-revision-before-editing"></a>
+### Read the revision before editing
+
+First read the schedule's configuration revision and dispatch cursor together:
+
+```bash
+skill2workflow service-recurring-schedule-get schedule_hourly_report \
+  --service-url https://service.example \
+  --auth-token-file /run/secrets/skill2workflow-ingress-token
+```
+
+This is an authenticated, read-only `GET /api/v1/recurring-schedules/{schedule_id}`.
+It accepts no body or query parameters and returns a
+[bounded edit-state report](../schemas/recurring-schedule-edit-state-0.1.0.schema.json)
+of at most 16 KiB from one SQLite snapshot, with `Cache-Control: no-store`.
+It does not require the scheduler lease, append audit events, or return
+trigger input or the key prefix. A missing or retired schedule returns `404`.
+
+Use the returned `revision` as `--expected-revision` and `next_run_at` as
+`--expected-next-run-at`. The JSON field is `expected_revision`; it works with
+full updates, ordinary patches, prefix repairs, enable/disable and deletion.
+The revision changes on an actual configuration change, including changes to
+private trigger input; no-ops and ordinary dispatch progress do not rotate it.
+It is an opaque value, not a hash of the definition. The cursor separately
+guards against dispatch progress moving since the read.
+
+If either value has changed, the request returns `409` without applying the
+edit. Re-read both values and review what changed before deciding whether to
+resubmit. In particular, retrying a successful guarded configuration change
+with the old revision returns `409`; it does not apply the write again.
+Deletion keeps its existing tombstone-based no-op retry after retirement.
+Older request bodies still work without a revision, but cursor-only requests
+do not guard against configuration edits that leave the cursor unchanged.
+An older service may refuse the new field; the client never removes it or
+retries without the guard.
+
 <a id="remote-schedule-update--contract"></a>
 ### Contract
 
 The endpoint requires the service Bearer token, readiness, and one exact
-compare-and-swap body:
+compare-and-swap body with an optional revision:
 
 ```text
 PUT /api/v1/recurring-schedules/{schedule_id}
@@ -1548,7 +1801,8 @@ PUT /api/v1/recurring-schedules/{schedule_id}
       "input": {"report": "hourly-v2"}
     }
   },
-  "expected_next_run_at": "2026-08-11T01:00:00+00:00"
+  "expected_next_run_at": "2026-08-11T01:00:00+00:00",
+  "expected_revision": "schedrev_0123456789abcdef0123456789abcdef"
 }
 ```
 
@@ -1570,13 +1824,22 @@ disabled schedule.
 The response is the fixed redacted
 [`recurring-schedule-update-0.1.0`](../schemas/recurring-schedule-update-0.1.0.schema.json)
 contract. It returns scheduling metadata and `changed`, but never trigger
-input, the derived source, or the idempotency-key prefix. Identical retries
-return `200` with `changed: false`.
+input, the derived source, or the idempotency-key prefix. A matching request
+that leaves the definition unchanged returns `200` with `changed: false`.
+With both guards present, an optional `operation_id` enables
+[read-only outcome recovery](#recover-an-unconfirmed-update) without changing
+this response.
 
 The request is bounded by the shared 1 MiB body/input limit and the response is
 capped at 16 KiB. Unknown IDs return a fixed `404`; malformed bodies and
 invalid definitions return fixed `400` errors. Authenticated ingress and
 value-free definition-update evidence are written to the control-plane audit.
+For a legacy invalid key prefix, prefer
+[prefix-only repair](api-reference.md#remote-schedule-patch--repair-only-an-unusable-key-prefix)
+when the other fields should remain unchanged. This full update remains the
+operation for intentional rotation of an already-usable prefix. Reuse the
+original authored input and check existing run evidence before rotating; the
+new prefix changes the keys for subsequent occurrences.
 
 <a id="remote-schedule-update--cli"></a>
 ### CLI
@@ -1585,6 +1848,7 @@ value-free definition-update evidence are written to the control-plane audit.
 skill2workflow service-recurring-schedule-update \
   schedule_hourly_report /path/to/recurring-schedule-v2.json \
   --expected-next-run-at 2026-08-11T01:00:00+00:00 \
+  --expected-revision schedrev_0123456789abcdef0123456789abcdef \
   --service-url https://service.example \
   --auth-token-file /run/secrets/skill2workflow-ingress-token
 ```
@@ -1593,17 +1857,85 @@ The installed client validates the HTTPS-or-loopback origin, owner-only token
 file, redirect policy, request/response bounds, schedule identifier, and the
 complete response schema before printing it.
 
+<a id="remote-schedule-update--recover-an-unconfirmed-update"></a>
+### Recover an unconfirmed update
+
+For an edit that must be verifiable even if the response is lost,
+generate a fresh identifier **before** sending it and keep the identifier
+with your change record. The service accepts `schedop_` followed by 32
+lowercase hexadecimal digits; use 128 random bits and never reuse one
+identifier for another update:
+
+```bash
+operation_id=$(python3 -c 'import secrets; print("schedop_" + secrets.token_hex(16))')
+printf '%s\n' "$operation_id"
+
+skill2workflow service-recurring-schedule-update \
+  schedule_hourly_report /path/to/recurring-schedule-v2.json \
+  --expected-next-run-at 2026-08-11T01:00:00+00:00 \
+  --expected-revision schedrev_0123456789abcdef0123456789abcdef \
+  --operation-id "$operation_id" \
+  --service-url https://service.example \
+  --auth-token-file /run/secrets/skill2workflow-ingress-token
+```
+
+Use the actual guards from the edit-state read. The wire field is
+`operation_id`. It requires both `expected_revision` and
+`expected_next_run_at` for every supported command: full update,
+[safe field patch or prefix repair](api-reference.md#remote-schedule-patch), and
+[enable or disable](api-reference.md#remote-schedule-actions). Prefer a patch when you
+do not intend to replace trigger input. Creation and retirement keep their
+existing retry contracts. An older service may reject `operation_id`; the
+client does not retry without it.
+
+If the request did not return a trustworthy confirmation, look up the
+original identifier without sending the schedule definition or applying it
+again:
+
+```bash
+skill2workflow service-recurring-schedule-update-receipt "$operation_id" \
+  --service-url https://service.example \
+  --auth-token-file /run/secrets/skill2workflow-ingress-token
+```
+
+The authenticated `GET /api/v1/recurring-schedule-update-receipts/{operation_id}`
+requires an empty request (no body or query) and returns the
+[fixed receipt](../schemas/recurring-schedule-update-receipt-0.1.0.schema.json)
+with a 4 KiB limit and `Cache-Control: no-store`. It reads no definitions,
+adds no audit event, and does not require the scheduler lease. The receipt
+records the schedule ID, previous and resulting revisions, `changed`, and a
+commit timestamp, never the input, key prefix, or a fingerprint of either.
+Check that the schedule and previous revision match the submitted update.
+
+The receipt and update commit together in SQLite. A later edit or retirement
+does not change an earlier receipt. The receipt still proves the original
+result if the later control-plane audit append or response delivery failed;
+it does not repair the audit or describe current settings. A successful no-op
+records `changed: false` with the same revision. A second write using an
+identifier still in the receipt window returns `409` without changing state,
+even if the new request uses a different schedule or edit command.
+
+Only the latest 1,024 receipts are retained across all schedules in the
+service. Backups preserve the window they captured. A `404` means no receipt
+is available in the current database, not that the update never ran. If
+absent, review current state and audit evidence before taking further action;
+do not resubmit merely because the receipt is missing.
+
 <a id="remote-schedule-update--boundary-and-verification"></a>
 ### Boundary and verification
 
 This is a single-tenant recurring-definition update. It does not delete
 schedules, change one-shot schedules, publish workflows, expose trigger
-values, or claim exactly-once provider delivery. Use the existing inventory to
-obtain `next_run_at`, then retry with that value if a concurrent dispatch causes
-a `409`.
+values, or claim exactly-once provider delivery. On first writable open,
+existing scheduler databases receive the revision table without changing
+schedule definitions or dispatch history. Backup and restore preserve revisions;
+re-read the edit state after restoring. Do not mix old and new scheduler
+writers against the same database.
 
 ```bash
 PYTHONPATH=src python3 -m unittest \
+  tests.test_recurring_schedule_update_receipt \
+  tests.test_recurring_schedule_revision \
   tests.test_recurring_schedules \
   tests.test_service_client \
   tests.test_service \
@@ -1641,6 +1973,135 @@ omitted file means `{}`. Trigger inputs are durable run context, not a secret
 store, so credentials and confidential payloads must stay outside the input
 file.
 
+<a id="remote-trigger--check-input-before-starting"></a>
+### Check input before starting
+
+To check the exact published version and input immediately before submission,
+replace the alias in the command above with an exact version (for example,
+`--version 0.1.0`) and add `--require-ready-input`. The client first bounds the
+complete trigger envelope and then requests the
+[detailed HTTP mapping preflight](workflow-preflight.md#detailed-http-mapping-check).
+It submits the trigger only after a ready report for that exact, published
+version, using the input it already read. It does not reopen the input file.
+
+This option **starts the run when the check passes**. It is not a dry run or
+an approval gate. For inspection without starting a run, use
+`service-workflow-preflight --http-mapping-checks --format text`. The check
+does not establish connector credentials, provider availability, policy
+admission, or eventual workflow success. A version deprecated after the
+check is still subject to the existing server admission rules.
+
+<a id="remote-trigger--also-require-http-request-configuration"></a>
+#### Also require HTTP request configuration
+
+For a workflow with built-in HTTP actions or assertions, replace
+`--require-ready-input` with `--require-ready-http-request`. This uses the
+[0.3.0 request and mapping preflight](workflow-preflight.md#http-request-check)
+for the same exact published version and input. A missing request, missing URL,
+invalid request metadata, oversized outbound body, or rejection by a workflow
+or service HTTP origin policy stops the trigger before submission, even for
+nodes in alternate branches. An older service that cannot produce the selected
+report is not treated as ready. To inspect without
+starting a run, use `service-workflow-preflight --http-request-checks` instead.
+The client requires this report before submitting; this does not replace
+runtime policy enforcement or any approval gate. It does not test the endpoint
+or check the credentials.
+
+<a id="remote-trigger--refused-and-unconfirmed-outcomes"></a>
+#### Refused and unconfirmed outcomes
+
+If the check is blocked, the command exits nonzero with no trigger receipt
+and prints the value-free explanation on stderr. If an old service does not
+support the detailed report, the command fails without sending the trigger;
+it does not fall back. If a trigger was sent but the receipt could not be
+confirmed, [look up the original receipt](#recover-a-receipt-without-starting-a-run)
+without resubmitting it. Successful output and the default behavior without
+the flag are unchanged.
+
+<a id="remote-trigger--recover-a-receipt-without-starting-a-run"></a>
+### Recover a receipt without starting a run
+
+If the response was lost or you pressed Ctrl+C while waiting for it, repeat
+the original arguments with `--receipt-only` instead of submitting another
+trigger. Use the same service, requested version **or alias**, source,
+idempotency key and JSON input values:
+
+```bash
+skill2workflow service-trigger workflow_approval_flow \
+  --version production \
+  --service-url https://service.example \
+  --auth-token-file /run/secrets/skill2workflow-ingress-token \
+  --idempotency-key partner-event-001 --source partner-system \
+  --input /path/to/non-secret-input.json --receipt-only
+```
+
+Replace the original readiness flag (`--require-ready-input` or
+`--require-ready-http-request`) with `--receipt-only`, if used. The client sends only
+an authenticated `POST /api/v1/trigger-receipts/<workflow_id>/<version-or-alias>`
+with the same bounded JSON envelope, including all three fields `source`,
+`idempotency_key`, and `input`. The service reads the existing SQLite ledger;
+it never claims a key, starts a run, or contacts a connector. Current alias
+resolution and publication status are not consulted. A matching receipt still
+works after an alias is moved or removed, or its version is deprecated.
+
+Success returns the original compact receipt, including the status **at
+trigger time**, not the current run status. Use the returned `run_id` to
+[inspect the run](run-detail.md). `404` means no record was found or the
+service does not support lookup. `409` means the request did not match, the
+outcome is unresolved, or the saved receipt could not be verified. Neither
+status proves that no run or external effect occurred. Inspect existing run
+and audit evidence before choosing any action; do not switch to a new key or
+automatically submit a trigger. Older services never receive a fallback write.
+
+Ctrl+C exits the client with `130`. If it interrupted input preparation or the
+readiness check, the command says the trigger was not sent. Otherwise, a
+client interruption does not cancel an already admitted request: the service
+can still finish the run or save its receipt. The client suggests the read-only
+lookups without invoking them. Interrupting a lookup does not submit a trigger.
+
+<a id="remote-trigger--find-a-run-when-the-receipt-was-not-saved"></a>
+### Find a run when the receipt was not saved
+
+If `--receipt-only` cannot confirm a receipt, try `--find-run` with the same
+original workflow, requested version or alias, source, key and input. Replace
+the previous mode flag; `--find-run`, `--receipt-only`,
+`--require-ready-input`, and `--require-ready-http-request` are mutually
+exclusive.
+
+```bash
+skill2workflow service-trigger workflow_approval_flow \
+  --version production \
+  --service-url https://service.example \
+  --auth-token-file /run/secrets/skill2workflow-ingress-token \
+  --idempotency-key partner-event-001 --source partner-system \
+  --input /path/to/non-secret-input.json --find-run --format text
+```
+
+The authenticated `POST /api/v1/trigger-run-reviews/<workflow_id>/<version-or-alias>`
+accepts the same bounded request body as receipt lookup. A successful response
+is a [run review](../schemas/trigger-run-review-0.1.0.schema.json): the run ID,
+resolved workflow identity, and its **current persisted status**. This is
+evidence that the exact request has a saved run, not a reconstructed receipt
+or proof that a connector or business action succeeded. Use the run ID to
+[inspect the run](run-detail.md). Nothing is resumed, retried, or repaired.
+
+`--format text` adds a fixed next step, including the `service-show` command
+and run ID. When the run is `interrupted`, it says the external outcome is
+unknown and asks you to reconcile with the provider before taking action.
+It does not print the original source, input, retry key or token path. A
+successful lookup exits `0` even when the saved run was interrupted; that
+exit code confirms the lookup, not the business outcome. Omit `--format text`
+or use `--format json` for the existing run review report. Text is accepted
+only with `--find-run`, never with a trigger submission or receipt lookup.
+
+SQLite binds new keyed requests to their run at the first run-state commit,
+before executing any connector. The lookup does not use current publication,
+the alias's current destination, or a scan of runs or audit events. A `404`
+means no matching retained binding was found or the service is too old for
+this lookup. Runs started before upgrade have no new binding and are not
+matched by guesswork. An absent result does not establish that no effect occurred.
+Do not use a new key simply because the query did not find a run.
+
 <a id="remote-trigger--request-and-response-boundary"></a>
 ### Request and response boundary
 
@@ -1657,7 +2118,9 @@ the complete remote request is capped at the service's 1 MiB body boundary.
 Workflow IDs and versions are validated as one safe path component before URL
 quoting; aliases such as `production` are allowed.
 
-The client validates the compact existing trigger response exactly:
+The client validates the complete bounded JSON response, rejecting conflicting
+HTTP framing, mismatched declared length, or duplicate object fields. A
+successful response is the existing compact trigger receipt:
 
 ```json
 {
@@ -1678,11 +2141,18 @@ used an alias. The response contains keys rather than input values.
 <a id="remote-trigger--retry-and-failure-semantics"></a>
 ### Retry and failure semantics
 
-For SQLite service state, retrying the same workflow, requested version,
-source, idempotency key, and canonical input replays the compact response
-without starting a second run. Reusing the key with a different request, or
-retrying an unresolved external outcome, returns `409`; the client surfaces a
-fixed `trigger idempotency conflict` error. Authentication, malformed input,
+For SQLite service state, while the requested version or alias is still
+eligible, resubmitting the same workflow, requested version, source,
+idempotency key, and canonical input replays the compact response without
+starting a second run. Resubmission can start a run if the original request
+did not reach admission. Reusing the key with a different request, or retrying
+an unresolved external outcome, returns `409`; the client surfaces a fixed
+`trigger idempotency conflict` error. When submission fails without a
+trustworthy result (for example a timeout, `409`, unavailable service, or
+invalid receipt), the CLI gives the read-only `--receipt-only` and `--find-run`
+next steps on stderr. It makes no recovery request automatically and does not
+suggest a new key. A refusal from local checks or input preflight is separate: the
+trigger was not sent. Authentication, malformed input,
 oversized bodies, unavailable service, and missing workflows retain the
 existing `401`, `400`, `413`, `503`, and `404` boundaries.
 
@@ -2158,7 +2628,7 @@ POST /api/v1/workflow-releases
 Authorization: Bearer <single-team-token>
 ```
 
-The JSON body is exactly `{"workflow": <Workflow DSL object>}`. The complete
+The default JSON body is exactly `{"workflow": <Workflow DSL object>}`. The complete
 request is capped at 1 MiB, and the existing Workflow DSL validator remains the
 source of truth for schema and graph validity. Invalid requests are rejected
 before publication. Do not put credentials, access tokens, or confidential
@@ -2185,8 +2655,11 @@ uses the same 1 MiB request bound. It is a side-effect-free check for an
 *unpublished* document: the service validates the DSL, inspects the empty
 trigger shape, and returns only bounded structural counts and issue paths.
 It does not create an artifact or registry record, append an audit event,
-resolve credentials, or invoke a connector. `empty_trigger_ready: false` means
-the workflow needs trigger input; it is not a publication failure.
+resolve credentials, or invoke a connector. `empty_trigger_ready` describes
+only the empty input contract and required mapping sources, not whether an
+HTTP request is configured. A false result is not a publication failure.
+For HTTP request readiness under the active deployment policy, opt into the
+[candidate request check](#http-request-check-before-publication) below.
 
 For an HTTP request review, send `workflow`, `"report_version": "0.2.0"`
 and optionally an `input` object. The response contains `schema_version`,
@@ -2217,6 +2690,56 @@ Malformed envelopes or invalid DSL return `400`; an oversized body returns
 this route as a required staged-file check before exposing its separate publish
 confirmation, and the CLI prints the same value-free report without publishing
 the document.
+
+<a id="remote-workflow-release--http-request-check-before-publication"></a>
+#### HTTP request check before publication
+
+```bash
+skill2workflow service-workflow-release-preflight /path/to/workflow.workflow.json \
+  --service-url https://service.example \
+  --auth-token-file /run/secrets/skill2workflow-ingress-token \
+  --http-request-checks --input /path/to/non-secret-input.json --format text
+```
+
+This checks the submitted candidate against both its workflow rules and the
+service's active HTTP origin policy, before creating an immutable version.
+It uses the same [request and mapping checks](workflow-preflight.md#http-request-check)
+as the published-version guard. Omit `--input` to check empty input. The
+command exits nonzero if blocked; it neither publishes nor starts a run.
+
+On the same endpoint, the opt-in request has exactly `workflow`,
+`"report_version": "0.2.0"` and optional `input` (a JSON object). The original
+envelope and report remain the default. The new
+[`skill2workflow-workflow-release-preflight-0.2.0` schema](../schemas/workflow-release-preflight-0.2.0.schema.json)
+contains `candidate_checksum` and a nested 0.3.0 request preflight. Its
+`workflow.status` is always `draft`: it describes submitted data, not a
+registry record. The checksum covers the Workflow DSL normalized to published
+status, matching the publication-target review and receipt for the same
+candidate; it does not cover trigger input. JSON is the default output.
+
+For example, when the HTTP Action example is missing both `record_id` and
+`title`, text mode names both fields and their expected types. For missing
+required HTTP mappings it can also name the schema-declared source and type.
+The CLI uses the actual input it sent (or `{}` for omitted input); it does
+not print input values, unknown field names or enum choices.
+If an input mapping fails, text mode points to its declaration in the
+submitted candidate, with the recorded Skill step line when present.
+The client uses the mapping check it already performs to verify the returned
+findings; it sends no second request. If the service's origin policy
+blocked that node before mapping, no mapping location is shown.
+
+Before reporting ready or blocked, the client checks the returned schema and
+mapping findings against that draft and input. It uses the service's HTTP
+request statuses, so a destination blocked by the service is not treated as
+locally approved. Contradictory findings produce an error, not a readiness
+report or an automatic retry. This is a consistency check, not an input
+digest: distinct inputs can legitimately give identical findings.
+
+This review does not read or reserve the publication target, save the draft,
+write audit state, or contact a connector. A ready report is not publication
+approval or a guarantee that the policy will still match at execution. Older
+services that do not support this report fail without falling back to the
+default check.
 
 <a id="remote-workflow-release--publication-target-review"></a>
 ### Publication-target review
@@ -2255,6 +2778,42 @@ record nor an audit event. It is an advisory point-in-time result, not a lock,
 reservation, authorization, or compare-and-swap precondition: another publisher
 can win the target after the response. The subsequent immutable publish route
 remains the authoritative atomic conflict decision.
+
+<a id="remote-workflow-release--publish-the-reviewed-candidate"></a>
+#### Publish the reviewed candidate
+
+The CLI checks that a target review describes the file sent for review. On
+publication, even without a guard, it accepts a receipt only for the submitted
+ID, version and publication checksum. A mismatched receipt does not prove that
+the write failed. Review the target again before deciding whether to retry.
+These response checks do not pin a file between commands.
+
+Copy `candidate_checksum` from the release request preflight or publication
+target review. Pass that same value when you explicitly publish:
+
+```bash
+skill2workflow service-workflow-publish /path/to/workflow.workflow.json \
+  --service-url https://service.example \
+  --auth-token-file /run/secrets/skill2workflow-ingress-token \
+  --expected-candidate-checksum "$REVIEWED_CHECKSUM"
+```
+
+The client compares the candidate it read with the reviewed checksum before
+reading the token or sending a request. On the wire the only added field is
+`expected_candidate_checksum`, a 64-character lowercase SHA-256 digest.
+The server computes the checksum over the exact Workflow DSL it would
+publish, including the normalized publication status, before creating an
+artifact or registry record. A valid but nonmatching checksum receives
+`412`; review the changed candidate before trying again. Malformed values
+receive `400`. Authentication audit remains unchanged.
+
+This guard checks content, not readiness or authorization: it does not
+rerun request checks, reserve a version, or prove an operator approved it.
+A different candidate that wins the version first still causes `409`;
+an identical publication remains safe to retry. Older services refuse the
+guarded request; the client never retries without the checksum. If submission
+was sent but the receipt could not be verified, inspect the publication target
+or retry the identical guarded candidate.
 
 <a id="remote-workflow-release--fixed-response"></a>
 ### Fixed response
@@ -2310,4 +2869,15 @@ They load only the descriptor-bound bytes that pass complete authoring
 verification before using the existing authenticated service routes. Preflight,
 target review, and publication remain separate explicit actions; neither starts
 a run.
+Use `--http-request-checks` on the verified-set preflight command to apply
+the same candidate review without manually opening `workflow.json`.
+Use `--expected-candidate-checksum` with `authoring-service-publish` to require
+the reviewed candidate after verifying the authoring set again.
+
+For a portable `.s2w` instead of an authoring directory, use the
+[verified bundle handoff](workflow-bundles.md#review-and-publish-a-bundle-to-a-service):
+`bundle-service-release-preflight`, `bundle-service-release-target-review` and
+`bundle-service-publish` use these same service routes, limits and reports.
+No archive-upload endpoint or server upgrade is needed beyond support for
+the selected release operation and its options.
 <!-- end: remote-workflow-release -->

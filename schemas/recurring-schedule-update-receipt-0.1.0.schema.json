@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/recurring-schedule-update-receipt-0.1.0.schema.json",
+  "title": "skill2workflow recurring schedule update receipt",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "operation_id", "schedule_id", "previous_revision", "revision", "changed", "committed_at"],
+  "properties": {
+    "schema_version": {"const": "skill2workflow-recurring-schedule-update-receipt-0.1.0"},
+    "operation_id": {"type": "string", "minLength": 40, "maxLength": 40, "pattern": "^schedop_[0-9a-f]{32}$"},
+    "schedule_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "previous_revision": {"$ref": "#/$defs/revision"},
+    "revision": {"$ref": "#/$defs/revision"},
+    "changed": {"type": "boolean", "description": "True exactly when the previous and resulting revisions differ."},
+    "committed_at": {"type": "string", "format": "date-time", "minLength": 25, "maxLength": 25}
+  },
+  "$defs": {
+    "revision": {"type": "string", "minLength": 41, "maxLength": 41, "pattern": "^schedrev_[0-9a-f]{32}$"}
+  }
+}

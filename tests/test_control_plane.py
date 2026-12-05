@@ -21,6 +21,161 @@ from skill2workflow.triggers import TriggerIdempotencyError
 
 
 class ControlPlaneTests(TestCase):
+    def test_unavailable_alias_does_not_replay_completed_receipt(self):
+        with TemporaryDirectory() as tmp:
+            control = LocalControlPlane(Path(tmp), storage='sqlite')
+            control.publish_workflow(_workflow(version='1.0.0'))
+            control.promote_workflow('workflow_control', '1.0.0', alias='production')
+            request = {'workflow_id': 'workflow_control', 'version': 'production',
+                       'idempotency_key': 'alias-removed'}
+            control.trigger_workflow(request)
+            control.deprecate_workflow('workflow_control', '1.0.0')
+            with self.assertRaises(ValueError):
+                control.trigger_workflow(request)
+            self.assertEqual(len(control.list_runs()), 1)
+
+    def test_json_alias_trigger_still_validates_current_input_contract(self):
+        with TemporaryDirectory() as tmp:
+            control = LocalControlPlane(Path(tmp), storage='json')
+            for version, field in (('1.0.0', 'old'), ('2.0.0', 'new')):
+                workflow = _workflow(version=version)
+                workflow['input_schema'] = {'type': 'object', 'properties': {field: {'type': 'string'}},
+                                            'required': [field], 'additionalProperties': False}
+                control.publish_workflow(workflow)
+            control.promote_workflow('workflow_control', '1.0.0', alias='production')
+            request = {'workflow_id': 'workflow_control', 'version': 'production',
+                       'idempotency_key': 'key', 'input': {'old': 'value'}}
+            control.trigger_workflow(request)
+            control.promote_workflow('workflow_control', '2.0.0', alias='production')
+            with self.assertRaisesRegex(ValueError, 'required trigger input property is missing'):
+                control.trigger_workflow(request)
+            self.assertEqual(len(control.list_runs()), 1)
+
+    def test_alias_replay_ignores_new_input_contract_but_new_keys_still_validate(self):
+        server = _ConnectorTestServer()
+        try:
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                control = LocalControlPlane(root, storage='sqlite')
+                first_workflow = _connector_workflow('1.0.0', server.url)
+                second_workflow = _connector_workflow('2.0.0', server.url)
+                for workflow, field in ((first_workflow, 'old'), (second_workflow, 'new')):
+                    workflow['input_schema'] = {'type': 'object', 'properties': {field: {'type': 'string'}},
+                                                'required': [field], 'additionalProperties': False}
+                    control.publish_workflow(workflow)
+                control.promote_workflow('workflow_connector', '1.0.0', alias='production')
+                request = {'workflow_id': 'workflow_connector', 'version': 'production', 'source': 'partner',
+                           'idempotency_key': 'alias-example', 'input': {'old': 'value'}}
+                first = control.trigger_workflow(request)
+                control.promote_workflow('workflow_connector', '2.0.0', alias='production')
+                audit_before = control.list_audit_events()
+                self.assertEqual(control.trigger_workflow({**request, 'trigger_id': 'retry'}), first)
+                self.assertEqual(len(server.requests), 1)
+                self.assertEqual(control.list_audit_events(), audit_before)
+                with self.assertRaises(TriggerIdempotencyError) as changed:
+                    control.trigger_workflow({**request, 'input': {'old': 'different'}})
+                self.assertEqual(changed.exception.reason, 'conflict')
+                with self.assertRaisesRegex(ValueError, 'required trigger input property is missing'):
+                    control.trigger_workflow({**request, 'idempotency_key': 'new-invalid'})
+                with self.assertRaisesRegex(ValueError, 'required trigger input property is missing'):
+                    control.trigger_workflow({**request, 'idempotency_key': ''})
+                with closing(sqlite3.connect(root / 'control.sqlite3')) as connection:
+                    self.assertEqual(connection.execute('select count(*) from trigger_idempotency').fetchone()[0], 1)
+                with closing(sqlite3.connect(root / 'control.sqlite3')) as connection, connection:
+                    connection.execute("update trigger_idempotency set status = 'pending'")
+                with self.assertRaises(TriggerIdempotencyError) as pending:
+                    control.trigger_workflow(request)
+                self.assertEqual(pending.exception.reason, 'unresolved')
+                with closing(sqlite3.connect(root / 'control.sqlite3')) as connection, connection:
+                    connection.execute("update trigger_idempotency set status = 'completed'")
+                current = control.trigger_workflow({**request, 'idempotency_key': 'new-valid', 'input': {'new': 'value'}})
+                self.assertEqual(current['workflow_version'], '2.0.0')
+                self.assertEqual(len(server.requests), 2)
+                self.assertEqual(len(control.list_runs()), 2)
+        finally:
+            server.close()
+
+    def test_validation_failure_rechecks_completed_claim_created_during_validation(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            control = LocalControlPlane(root, storage='sqlite')
+            control.publish_workflow(_workflow(version='1.0.0'))
+            request = {'workflow_id': 'workflow_control', 'version': '1.0.0', 'idempotency_key': 'race-key'}
+            first = control.trigger_workflow(request)
+            with closing(sqlite3.connect(root / 'control.sqlite3')) as connection, connection:
+                row = connection.execute('select * from trigger_idempotency').fetchone()
+                connection.execute('delete from trigger_idempotency')
+            def complete_then_refuse(*args, **kwargs):
+                with closing(sqlite3.connect(root / 'control.sqlite3')) as connection, connection:
+                    connection.execute('insert into trigger_idempotency values (?, ?, ?, ?, ?, ?, ?, ?)', row)
+                raise ValueError('synthetic schema change')
+            with patch.object(control, '_validate_trigger_input', side_effect=complete_then_refuse):
+                replay = control.trigger_workflow(request)
+            self.assertEqual(replay, first)
+            self.assertEqual(len(control.list_runs()), 1)
+
+    def test_sqlite_valid_receipt_replays_legacy_unicode_and_whitespace_metadata(self):
+        with TemporaryDirectory() as tmp:
+            control = LocalControlPlane(Path(tmp), storage='sqlite')
+            control.publish_workflow(_workflow(version='14.1.0'))
+            request = {'workflow_id': 'workflow_control', 'version': '14.1.0',
+                       'trigger_id': '  ', 'source': ' 源😀 ', 'idempotency_key': 'receipt-002',
+                       'input': {'': 'empty-name', '名称': '测试'}}
+            first = control.trigger_workflow(request)
+            replay = control.trigger_workflow({**request, 'trigger_id': 'new-trigger'})
+            self.assertEqual(replay, first)
+            self.assertEqual(first['trigger_id'], '  ')
+            self.assertEqual(first['source'], ' 源😀 ')
+            self.assertEqual(first['input_keys'], ['', '名称'])
+            self.assertEqual(len(control.list_runs()), 1)
+
+    def test_sqlite_trigger_rejects_structurally_corrupt_receipts_without_second_http_effect(self):
+        server = _ConnectorTestServer()
+        try:
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                control = LocalControlPlane(root, storage='sqlite')
+                control.publish_workflow(_connector_workflow('14.0.0', server.url))
+                request = {'workflow_id': 'workflow_connector', 'version': '14.0.0',
+                           'source': 'partner', 'idempotency_key': 'receipt-001',
+                           'input': {'customer_id': 'synthetic'}}
+                first = control.trigger_workflow(request)
+                before_audit = control.list_audit_events()
+                cases = [
+                    {},
+                    {key: value for key, value in first.items() if key != 'run_id'},
+                    {**first, 'run_id': None},
+                    {**first, 'run_id': ''},
+                    {**first, 'trigger_id': '\ud800'},
+                    {**first, 'workflow_id': 'wrong-workflow'},
+                    {**first, 'workflow_version': ''},
+                    {**first, 'run_status': 7},
+                    {**first, 'source': 'different-source'},
+                    {**first, 'idempotency_key': 'different-key'},
+                    {**first, 'input_keys': ['other']},
+                    {**first, 'private_extra': 'private-canary'},
+                ]
+                for index, corrupt in enumerate(cases):
+                    with self.subTest(case=index):
+                        raw = json.dumps(corrupt, ensure_ascii=True)
+                        with closing(sqlite3.connect(root / 'control.sqlite3')) as connection, connection:
+                            connection.execute('update trigger_idempotency set response_json = ?', (raw,))
+                        with self.assertRaises(TriggerIdempotencyError) as caught:
+                            control.trigger_workflow(request)
+                        self.assertEqual(caught.exception.reason, 'unresolved')
+                        self.assertNotIn('private-canary', str(caught.exception))
+                        self.assertEqual(len(server.requests), 1)
+                        self.assertEqual(len(control.list_runs()), 1)
+                        self.assertEqual(control.list_audit_events(), before_audit)
+                        with closing(sqlite3.connect(root / 'control.sqlite3')) as connection:
+                            self.assertEqual(connection.execute('select response_json from trigger_idempotency').fetchone()[0], raw)
+                with closing(sqlite3.connect(root / 'control.sqlite3')) as connection, connection:
+                    connection.execute('update trigger_idempotency set response_json = ?', (json.dumps(first),))
+                self.assertEqual(control.trigger_workflow(request), first)
+                self.assertEqual(len(server.requests), 1)
+        finally:
+            server.close()
+
     def test_sqlite_registry_readiness_check_does_not_load_records(self):
         with TemporaryDirectory() as tmp:
             control = LocalControlPlane(Path(tmp), storage="sqlite")
@@ -50,6 +205,43 @@ class ControlPlaneTests(TestCase):
                 )
 
         self.assertEqual(resolved, "1.0.0")
+
+    def test_sqlite_alias_lookup_and_promotion_skip_unrelated_versions(self):
+        from skill2workflow.storage import _decode_sqlite_workflow_record
+
+        with TemporaryDirectory() as tmp:
+            control = LocalControlPlane(Path(tmp), storage="sqlite")
+            for number in range(1, 13):
+                control.publish_workflow(_workflow(version=f"{number}.0.0"))
+            control.promote_workflow("workflow_control", "1.0.0", alias="production")
+            with patch("skill2workflow.storage._decode_sqlite_workflow_record",
+                       wraps=_decode_sqlite_workflow_record) as decode:
+                self.assertEqual(control.resolve_workflow_version("workflow_control", "production"), "1.0.0")
+                self.assertEqual(decode.call_count, 1)
+                decode.reset_mock()
+                control.promote_workflow("workflow_control", "12.0.0", alias="production",
+                                         expected_current_version="1.0.0")
+                decoded_versions = {
+                    _decode_sqlite_workflow_record(call.args[0])["version"] for call in decode.call_args_list
+                }
+                self.assertEqual(decoded_versions, {"1.0.0", "12.0.0"})
+            self.assertEqual(control.resolve_workflow_version("workflow_control", "production"), "12.0.0")
+
+    def test_sqlite_alias_index_rolls_back_with_failed_promotion_audit(self):
+        with TemporaryDirectory() as tmp:
+            control = LocalControlPlane(Path(tmp), storage="sqlite")
+            control.publish_workflow(_workflow(version="1.0.0"))
+            control.publish_workflow(_workflow(version="2.0.0"))
+            control.promote_workflow("workflow_control", "1.0.0", alias="production")
+            before = control.list_audit_events()
+            with patch("skill2workflow.storage._append_audit_connection", side_effect=OSError("unavailable")):
+                with self.assertRaises(OSError):
+                    control.promote_workflow("workflow_control", "2.0.0", alias="production",
+                                             expected_current_version="1.0.0")
+            self.assertEqual(control.resolve_workflow_version("workflow_control", "production"), "1.0.0")
+            self.assertEqual(control.list_audit_events(), before)
+            control.deprecate_workflow("workflow_control", "1.0.0")
+            self.assertEqual(control.resolve_workflow_version("workflow_control", "production"), "production")
 
     def test_timeout_terminal_audit_contains_fixed_error_code(self):
         clock = _TestClock()
@@ -123,6 +315,132 @@ class ControlPlaneTests(TestCase):
         self.assertEqual([event["type"] for event in events].count("run_failed"), 1)
         self.assertEqual(events[-1]["error_code"], "workflow_timeout")
         self.assertEqual(report["status"], "clean")
+
+    def test_waiting_deadline_scan_advances_past_future_deadlines_and_ignores_input_keys(self):
+        clock = _TestClock()
+        with TemporaryDirectory() as tmp:
+            control = LocalControlPlane(Path(tmp), storage="sqlite")
+            store = control.executor.store
+            future = (clock.current + timedelta(days=1)).isoformat()
+            for run_id, deadline in (("run_first", future), ("run_second", clock())):
+                store.save({"run_id": run_id, "status": "waiting", "current_node": "review",
+                            "execution": {"workflow_deadline_at": deadline, "workflow_timeout_ms": 5},
+                            "context": {"input": {"workflow_deadline_at": ""}}, "events": []})
+            self.assertEqual(control.expire_workflow_deadlines(clock(), limit=1)["expired_count"], 1)
+            self.assertEqual(control.expire_workflow_deadlines(clock(), limit=1)["expired_count"], 0)
+            self.assertEqual(store.load("run_first")["status"], "waiting")
+            self.assertEqual(store.load("run_second")["status"], "failed")
+
+    def test_deadline_sweep_does_not_decode_future_unrelated_or_already_audited_states(self):
+        from skill2workflow.storage import _decode_sqlite_run_state
+
+        clock = _TestClock()
+        with TemporaryDirectory() as tmp:
+            control = LocalControlPlane(Path(tmp), storage="sqlite")
+            store = control.executor.store
+            future = (clock.current + timedelta(days=1)).isoformat()
+            store.save({"run_id": "run_future", "status": "waiting",
+                        "execution": {"workflow_deadline_at": future}, "context": {"input": "future"}})
+            store.save({"run_id": "run_no_deadline", "status": "waiting", "context": {"input": "waiting"}})
+            store.save({"run_id": "run_other_failure", "status": "failed",
+                        "context": {"input": "workflow_timeout"}})
+            store.save({"run_id": "run_audited", "status": "failed", "error_code": "workflow_timeout",
+                        "context": {"input": "audited"}})
+            control.store.append_audit({"run_id": "run_audited", "type": "run_failed"})
+            store.save({"run_id": "run_due", "status": "waiting",
+                        "execution": {"workflow_deadline_at": clock()}, "context": {"input": "due"}})
+            with patch("skill2workflow.storage._decode_sqlite_run_state", wraps=_decode_sqlite_run_state) as decode:
+                result = control.expire_workflow_deadlines(clock())
+            self.assertEqual(result["expired_count"], 1)
+            self.assertEqual(decode.call_count, 1)
+            self.assertEqual(_decode_sqlite_run_state(decode.call_args.args[0])["run_id"], "run_due")
+
+    def test_deadline_audit_recovery_advances_after_a_committed_batch_loses_audit(self):
+        clock = _TestClock()
+        workflow = _approval_workflow("8.0.0")
+        workflow["policies"] = {"workflow_timeout_ms": 5}
+        with TemporaryDirectory() as tmp:
+            control = LocalControlPlane(Path(tmp), storage="sqlite")
+            control.publish_workflow(workflow)
+            control.executor._clock = clock
+            runs = [control.run_published_workflow("workflow_control", "8.0.0")["run_id"] for _ in range(3)]
+            clock.advance(5)
+            with patch.object(control.store, "append_audit_batch_if_missing", side_effect=OSError("unavailable")):
+                with self.assertRaises(OSError):
+                    control.expire_workflow_deadlines(clock(), limit=3)
+            self.assertTrue(all(control.get_run(run_id)["status"] == "failed" for run_id in runs))
+            restarted = LocalControlPlane(Path(tmp), storage="sqlite")
+            for _ in range(7):
+                restarted.expire_workflow_deadlines(clock(), limit=1)
+            for run_id in runs:
+                with self.subTest(run_id=run_id):
+                    events = restarted.list_audit_events(run_id=run_id, event_type="run_failed")
+                    self.assertEqual(len(events), 1)
+                    self.assertEqual(events[0]["error_code"], "workflow_timeout")
+                    self.assertEqual(restarted.inspect_run_audit(run_id)["status"], "clean")
+
+    def test_deadline_recovery_does_not_duplicate_an_existing_terminal_audit(self):
+        clock = _TestClock()
+        workflow = _connector_workflow("8.0.0", "https://unused.invalid")
+        workflow["policies"] = {"workflow_timeout_ms": 5}
+        with TemporaryDirectory() as tmp:
+            control = LocalControlPlane(Path(tmp), storage="sqlite")
+            control.publish_workflow(workflow)
+            control.executor._clock = clock
+            control.executor.connector_runtime = _AdvancingConnectorRuntime(clock)
+            def append_legacy_terminal_timestamp(events):
+                events[-1]["timestamp"] = "2026-08-13T00:00:01+00:00"
+                control.store.append_audit_batch(events)
+
+            with patch.object(control, "_append_missing_audit_events", side_effect=append_legacy_terminal_timestamp):
+                state = control.run_published_workflow("workflow_connector", "8.0.0")
+            self.assertNotEqual(state["events"][-1]["timestamp"], "2026-08-13T00:00:01+00:00")
+            existing, = control.list_audit_events(run_id=state["run_id"], event_type="run_failed")
+            self.assertEqual(existing["timestamp"], "2026-08-13T00:00:01+00:00")
+            control.expire_workflow_deadlines(clock())
+            self.assertEqual(control.list_audit_events(run_id=state["run_id"], event_type="run_failed"),
+                             [existing])
+            self.assertEqual(control.inspect_run_audit(state["run_id"])["status"], "clean")
+
+    def test_deadline_repair_budget_survives_a_full_new_expiry_batch(self):
+        clock = _TestClock()
+        with TemporaryDirectory() as tmp:
+            control = LocalControlPlane(Path(tmp), storage="sqlite")
+            for run_id in ("run_first", "run_second"):
+                control.executor.store.save({
+                    "run_id": run_id, "status": "waiting", "current_node": "review",
+                    "execution": {"workflow_deadline_at": clock(), "workflow_timeout_ms": 5}, "events": [],
+                })
+            expired, = control.executor.expire_workflow_deadlines(clock(), limit=1)
+            self.assertEqual(expired["run_id"], "run_first")
+            self.assertEqual(control.list_audit_events(run_id="run_first"), [])
+            sweep = control.expire_workflow_deadlines(clock(), limit=1)
+            self.assertEqual(sweep, {"expired_count": 1, "audit_candidate_count": 2})
+            for run_id in ("run_first", "run_second"):
+                terminal, = control.list_audit_events(run_id=run_id, event_type="run_failed")
+                self.assertEqual(terminal["error_code"], "workflow_timeout")
+
+    def test_deadline_repair_and_initial_publisher_share_terminal_evidence(self):
+        clock = _TestClock()
+        workflow = _connector_workflow("8.0.0", "https://unused.invalid")
+        workflow["policies"] = {"workflow_timeout_ms": 5}
+        with TemporaryDirectory() as tmp:
+            control = LocalControlPlane(Path(tmp), storage="sqlite")
+            recovery = LocalControlPlane(Path(tmp), storage="sqlite")
+            control.publish_workflow(workflow)
+            control.executor._clock = clock
+            control.executor.connector_runtime = _AdvancingConnectorRuntime(clock)
+            runtime_audit = control._runtime_audit_events
+
+            def repair_after_state_commit(*args, **kwargs):
+                self.assertEqual(recovery.expire_workflow_deadlines(clock(), limit=1)["audit_candidate_count"], 1)
+                return runtime_audit(*args, **kwargs)
+
+            with patch.object(control, "_runtime_audit_events", side_effect=repair_after_state_commit):
+                state = control.run_published_workflow("workflow_connector", "8.0.0")
+            terminal, = control.list_audit_events(run_id=state["run_id"], event_type="run_failed")
+            self.assertEqual(terminal["timestamp"], state["events"][-1]["timestamp"])
+            self.assertEqual(control.inspect_run_audit(state["run_id"])["status"], "clean")
 
     def test_ingress_authentication_audit_is_strictly_allowlisted(self):
         with TemporaryDirectory() as tmp:
@@ -1361,7 +1679,8 @@ class ControlPlaneTests(TestCase):
                 control.trigger_workflow(request)
 
         self.assertEqual(raised.exception.status_code, 409)
-        self.assertEqual(str(raised.exception), "idempotency key has an unresolved outcome; use a new key")
+        self.assertEqual(str(raised.exception),
+                         "idempotency key has an unresolved outcome; inspect existing run and audit evidence before retrying")
 
     def test_sqlite_trigger_idempotency_rejects_corrupt_replay_document_fail_closed(self):
         with TemporaryDirectory() as tmp:
@@ -1385,7 +1704,8 @@ class ControlPlaneTests(TestCase):
                 control.trigger_workflow(request)
 
         self.assertEqual(raised.exception.status_code, 409)
-        self.assertEqual(str(raised.exception), "idempotency key has an unresolved outcome; use a new key")
+        self.assertEqual(str(raised.exception),
+                         "idempotency key has an unresolved outcome; inspect existing run and audit evidence before retrying")
 
     def test_sqlite_trigger_idempotency_rejects_concurrent_claim_without_duplicate_run(self):
         with TemporaryDirectory() as tmp:

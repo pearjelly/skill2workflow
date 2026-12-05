@@ -16,12 +16,17 @@ on:
       - "tests/test_wheel_source_fidelity.py"
       - "tests/wheel_source_fixtures.py"
       - "scripts/package_smoke.py"
+      - "scripts/_wheel_build.py"
+      - "src/skill2workflow/_smoke_workspace.py"
       - "scripts/reproducible_build.py"
       - "scripts/production_baseline_smoke.py"
       - "scripts/service_soak_smoke.py"
       - "scripts/release_manifest.py"
       - "docs/release-artifact-manifest.md"
       - "tests/test_package_smoke.py"
+      - "tests/test_offline_build_tools.py"
+      - "tests/test_wheel_source_fidelity.py"
+      - "tests/wheel_source_fixtures.py"
       - "tests/test_reproducible_build.py"
       - "tests/test_production_baseline_smoke.py"
       - "tests/test_service_soak_smoke.py"
@@ -37,6 +42,7 @@ on:
       - "docs/api-reference.md"
       - "docs/loops/history.md"
       - "schemas/audit-event-list-0.1.0.schema.json"
+      - "schemas/service-config-0.2.0.schema.json"
       - "src/skill2workflow/dashboard.py"
       - "src/skill2workflow/service.py"
       - "src/skill2workflow/service_routes/**"
@@ -83,9 +89,25 @@ jobs:
           PY
       - name: Run release preflight dry-run
         run: |
+          baseline_dir="$RUNNER_TEMP/skill2workflow-release-baseline-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           PYTHONPATH=src python scripts/release_preflight.py \
             --version "${{ steps.package.outputs.version }}" \
             --notes "docs/releases/v${{ steps.package.outputs.version }}.md" \
             --dry-run \
             --skip-git \
-            --production-baseline
+            --production-baseline \
+            --production-baseline-work-dir "$baseline_dir"
+      - name: Show Production Baseline evidence
+        if: ${{ always() }}
+        run: |
+          report="$RUNNER_TEMP/skill2workflow-release-baseline-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/production-baseline-evidence.json"
+          {
+            printf '## Production Baseline\n\n'
+            if [[ -f "$report" && ! -L "$report" ]]; then
+              printf '%s\n' '```json'
+              cat -- "$report"
+              printf '%s\n' '```'
+            else
+              printf '%s\n' 'This attempt did not produce a completed baseline report. Check the preflight step result.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

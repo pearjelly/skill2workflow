@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/bundle-gate-preview-0.2.0.schema.json",
+  "title": "Reviewed standalone Bundle gate with local HTTP request checks",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "workflow_id", "workflow_version", "bundle_sha256", "gate_node", "waiting_event_sequence", "selected_decision", "branches", "http_request_checks"],
+  "properties": {
+    "schema_version": {"const": "skill2workflow-bundle-gate-preview-0.2.0"},
+    "run_id": {"$ref": "bundle-gate-preview-0.1.0.schema.json#/properties/run_id"},
+    "workflow_id": {"$ref": "bundle-gate-preview-0.1.0.schema.json#/$defs/id"},
+    "workflow_version": {"$ref": "bundle-gate-preview-0.1.0.schema.json#/$defs/id"},
+    "bundle_sha256": {"$ref": "bundle-gate-preview-0.1.0.schema.json#/properties/bundle_sha256"},
+    "gate_node": {"$ref": "bundle-gate-preview-0.1.0.schema.json#/$defs/id"},
+    "waiting_event_sequence": {"$ref": "bundle-gate-preview-0.1.0.schema.json#/properties/waiting_event_sequence"},
+    "selected_decision": {"$ref": "bundle-gate-preview-0.1.0.schema.json#/properties/selected_decision"},
+    "branches": {"$ref": "bundle-gate-preview-0.1.0.schema.json#/properties/branches"},
+    "http_request_checks": {
+      "type": "array", "maxItems": 1000, "uniqueItems": true,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["node_id", "status", "issue"],
+        "properties": {
+          "node_id": {"$ref": "bundle-gate-preview-0.1.0.schema.json#/$defs/id"},
+          "status": {"enum": ["passed", "blocked"]},
+          "issue": {"enum": [null, "http_request_missing", "http_url_missing", "http_url_invalid",
+            "http_request_metadata_invalid", "http_request_body_too_large", "http_workflow_origin_blocked",
+            "required_mapping_input_missing", "http_query_value_invalid", "http_body_parent_invalid",
+            "http_url_too_large", "http_body_too_large", "http_mapping_invalid"]}
+        },
+        "if": {"properties": {"status": {"const": "passed"}}},
+        "then": {"properties": {"issue": {"type": "null"}}},
+        "else": {"properties": {"issue": {"type": "string"}}}
+      }
+    }
+  }
+}

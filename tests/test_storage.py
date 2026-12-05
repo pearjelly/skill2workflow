@@ -1,12 +1,13 @@
 import os
 import sqlite3
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from skill2workflow.sqlite_lock_probe import _wal_writer
 from skill2workflow.storage import (
     JsonControlStore,
     JsonRunStore,
@@ -21,10 +22,202 @@ from skill2workflow.storage import (
     _iter_foreign_active_execution_rows,
     _iter_interrupted_run_rows,
     _iter_workflow_records_for_id,
+    _select_trigger_idempotency_row,
 )
 
 
+def _commit_alias_cutover(_connection, root):
+    SqliteControlStore(root).save_index({
+        "wf@2.0.0": {"workflow_id": "wf", "version": "2.0.0", "status": "published",
+                     "aliases": ["production"]},
+        "wf@production": {"workflow_id": "wf", "version": "production", "status": "published"},
+    })
+
+
 class StorageTests(TestCase):
+    def test_sqlite_alias_index_backfills_once_and_preserves_exact_and_ambiguous_resolution(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = SqliteControlStore(root)
+            records = {
+                "wf@1.0.0": {"workflow_id": "wf", "version": "1.0.0", "status": "published",
+                             "aliases": ["production"]},
+                "wf@2.0.0": {"workflow_id": "wf", "version": "2.0.0", "status": "published",
+                             "aliases": ["production", "1.0.0", "testing"]},
+            }
+            store.save_index(records)
+            with store._connection() as connection:
+                connection.execute("drop table if exists workflow_alias_index")
+            readonly = SqliteControlStore(root, read_only=True)
+            self.assertEqual(readonly.resolve_workflow_version("wf", "testing"), "2.0.0")
+            with store._connection() as connection:
+                self.assertIsNone(connection.execute(
+                    "select 1 from sqlite_master where name = 'workflow_alias_index'"
+                ).fetchone())
+            with patch("skill2workflow.storage._sync_workflow_alias_index",
+                       side_effect=ValueError("alias backfill interrupted")):
+                with self.assertRaisesRegex(ValueError, "alias backfill interrupted"):
+                    SqliteControlStore(root)
+            with store._connection() as connection:
+                self.assertIsNone(connection.execute(
+                    "select 1 from sqlite_master where name = 'workflow_alias_index'"
+                ).fetchone())
+            upgraded = SqliteControlStore(root)
+            self.assertEqual(upgraded.load_index(), records)
+            with patch("skill2workflow.storage._decode_sqlite_workflow_record",
+                       side_effect=AssertionError("alias index rebuilt again")):
+                SqliteControlStore(root)
+                self.assertEqual(upgraded.resolve_workflow_version("wf", "1.0.0"), "1.0.0")
+            self.assertEqual(upgraded.resolve_workflow_version("wf", "testing"), "2.0.0")
+            with self.assertRaisesRegex(ValueError, "workflow alias is ambiguous"):
+                upgraded.resolve_workflow_version("wf", "production")
+            with upgraded._connection() as connection:
+                connection.execute(
+                    "update workflow_alias_index set record_key = 'wf@1.0.0' where alias = 'testing'"
+                )
+            with self.assertRaisesRegex(ValueError, "SQLite workflow alias projection is inconsistent"):
+                upgraded.resolve_workflow_version("wf", "testing")
+
+    def test_sqlite_exact_precedence_and_alias_lookup_use_one_read_snapshot(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            writer = SqliteControlStore(root)
+            writer.save_index({
+                "wf@1.0.0": {"workflow_id": "wf", "version": "1.0.0", "status": "published",
+                             "aliases": ["production"]},
+            })
+            reader = SqliteControlStore(root, read_only=True)
+            original, changed = reader._connection, []
+
+            @contextmanager
+            def connection_with_cutover():
+                with original() as connection:
+                    def cutover(sql):
+                        if "from workflow_alias_index a" not in sql or changed:
+                            return
+                        commit(root)
+                        changed.append(True)
+                    connection.set_trace_callback(cutover)
+                    yield connection
+
+            with _wal_writer(writer.db_path, _commit_alias_cutover) as commit:
+                with patch.object(reader, "_connection", side_effect=connection_with_cutover):
+                    self.assertEqual(reader.resolve_workflow_version("wf", "production"), "1.0.0")
+                self.assertEqual(changed, [True])
+                self.assertEqual(reader.resolve_workflow_version("wf", "production"), "production")
+    def test_sqlite_deadline_projection_backfills_once_and_follows_state_transitions(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = SqliteRunStore(root)
+            now = "2026-08-13T00:00:00.000001+00:00"
+            # Equal instant across offsets; the future run differs by a microsecond.
+            waiting = {"run_id": "run_due", "status": "waiting",
+                       "execution": {"workflow_deadline_at": "2026-08-13T08:00:00.000001+08:00"}}
+            store.save(waiting)
+            store.save({"run_id": "run_later", "status": "waiting",
+                        "execution": {"workflow_deadline_at": "2026-08-13T00:00:00.000002+00:00"}})
+            store.save({"run_id": "run_failed", "status": "failed", "error_code": "workflow_timeout"})
+            with store._connection() as connection:
+                connection.execute("drop table if exists run_deadline_index")
+            with patch("skill2workflow.storage._sync_workflow_deadline_index",
+                       side_effect=ValueError("projection backfill interrupted")):
+                with self.assertRaisesRegex(ValueError, "projection backfill interrupted"):
+                    SqliteRunStore(root)
+            with store._connection() as connection:
+                self.assertIsNone(connection.execute(
+                    "select 1 from sqlite_master where name = 'run_deadline_index'"
+                ).fetchone())
+            upgraded = SqliteRunStore(root)
+            self.assertEqual(upgraded.load("run_due"), waiting)
+            with patch("skill2workflow.storage._decode_sqlite_run_state",
+                       side_effect=AssertionError("projection was backfilled again")):
+                SqliteRunStore(root)
+            self.assertEqual(upgraded.workflow_timeout_page(10, ""), (["run_failed"], ""))
+            expired, = upgraded.expire_waiting_workflow_deadlines(now, limit=1)
+            self.assertEqual(expired["run_id"], "run_due")
+            self.assertEqual(upgraded.load("run_later")["status"], "waiting")
+            self.assertEqual(upgraded.workflow_timeout_page(10, ""), (["run_due", "run_failed"], ""))
+            with upgraded._connection() as connection:
+                connection.execute("update run_deadline_index set deadline_us = -1 where run_id = 'run_later'")
+            self.assertEqual(upgraded.expire_waiting_workflow_deadlines(now), [])
+            with patch("skill2workflow.storage._decode_sqlite_run_state",
+                       side_effect=AssertionError("future deadline decoded again")):
+                self.assertEqual(upgraded.expire_waiting_workflow_deadlines(now), [])
+            upgraded.save(dict(upgraded.load("run_later"), status="cancelled"))
+            with upgraded._connection() as connection:
+                indexed = connection.execute("select run_id from run_deadline_index order by run_id").fetchall()
+            self.assertEqual(indexed, [("run_due",), ("run_failed",)])
+
+    def test_oversized_trigger_receipts_are_rejected_before_python_decoding(self):
+        with TemporaryDirectory() as tmp:
+            store = SqliteControlStore(Path(tmp) / 'sqlite')
+            store.claim_trigger_idempotency('workflow', 'production', 'key', 'fingerprint')
+            for content in ('x' * (MAX_SQLITE_TRIGGER_RESPONSE_BYTES + 1),
+                            '界' * (MAX_SQLITE_TRIGGER_RESPONSE_BYTES // 3 + 1),
+                            '{}\x00' + 'x' * MAX_SQLITE_TRIGGER_RESPONSE_BYTES,
+                            b'x' * (MAX_SQLITE_TRIGGER_RESPONSE_BYTES + 1)):
+                with self.subTest(prefix=repr(content[:4])):
+                    with store._connection() as connection:
+                        connection.execute(
+                            "update trigger_idempotency set status = 'completed', response_json = ?",
+                            (content,),
+                        )
+                        projected = _select_trigger_idempotency_row(
+                            connection, 'workflow', 'production', 'key'
+                        )
+                        self.assertIsNone(projected[2])
+                        self.assertTrue(projected[3])
+                    for read in (
+                        lambda: store.lookup_trigger_idempotency('workflow', 'production', 'key'),
+                        lambda: store.claim_trigger_idempotency('workflow', 'production', 'key', 'fingerprint'),
+                    ):
+                        with patch('skill2workflow.storage._decode_sqlite_trigger_response') as decode:
+                            with self.assertRaisesRegex(ValueError, 'SQLite trigger response exceeds'):
+                                read()
+                            decode.assert_not_called()
+                    with store._connection() as connection:
+                        self.assertEqual(connection.execute(
+                            'select status, response_json from trigger_idempotency'
+                        ).fetchone(), ('completed', content))
+
+    def test_trigger_receipt_at_byte_limit_remains_readable(self):
+        with TemporaryDirectory() as tmp:
+            store = SqliteControlStore(Path(tmp) / 'sqlite')
+            store.claim_trigger_idempotency('workflow', 'production', 'key', 'fingerprint')
+            prefix, suffix = '{"data":"', '"}'
+            content = prefix + 'x' * (MAX_SQLITE_TRIGGER_RESPONSE_BYTES - len(prefix) - len(suffix)) + suffix
+            with store._connection() as connection:
+                connection.execute(
+                    "update trigger_idempotency set status = 'completed', response_json = ?", (content,)
+                )
+            self.assertEqual(store.lookup_trigger_idempotency('workflow', 'production', 'key')['response_json'], content)
+            self.assertEqual(store.claim_trigger_idempotency('workflow', 'production', 'key', 'fingerprint')['response_json'], content)
+
+    def test_trigger_idempotency_lookup_never_recreates_removed_database(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'literal ? # percent%'
+            store = SqliteControlStore(root)
+            store.db_path.unlink()
+            with self.assertRaises(sqlite3.OperationalError):
+                store.lookup_trigger_idempotency('workflow', 'production', 'key')
+            self.assertFalse(store.db_path.exists())
+
+    def test_trigger_idempotency_lookup_is_read_only_and_does_not_claim(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'literal ? # percent%'
+            store = SqliteControlStore(root)
+            self.assertIsNone(store.lookup_trigger_idempotency('workflow', 'production', 'key'))
+            with closing(sqlite3.connect(root / 'control.sqlite3')) as connection:
+                self.assertEqual(connection.execute('select count(*) from trigger_idempotency').fetchone()[0], 0)
+            store.claim_trigger_idempotency('workflow', 'production', 'key', 'fingerprint')
+            with closing(sqlite3.connect(root / 'control.sqlite3')) as connection:
+                before = connection.execute('select * from trigger_idempotency').fetchone()
+            found = store.lookup_trigger_idempotency('workflow', 'production', 'key')
+            with closing(sqlite3.connect(root / 'control.sqlite3')) as connection:
+                after = connection.execute('select * from trigger_idempotency').fetchone()
+            self.assertEqual(found, {'status': 'pending', 'request_fingerprint': 'fingerprint', 'response_json': ''})
+            self.assertEqual(after, before)
+
     def test_sqlite_trigger_response_rejects_oversized_write_before_commit(self):
         with TemporaryDirectory() as tmp:
             store = SqliteControlStore(Path(tmp) / "sqlite")

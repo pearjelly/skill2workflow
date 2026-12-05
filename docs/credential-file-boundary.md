@@ -12,10 +12,11 @@ parsing it:
 
 1. inspects the path with `lstat` and requires one regular, non-symlink file;
 2. rejects a file already larger than the bound before opening it;
-3. opens with no-follow semantics where the platform provides them;
+3. opens with no-follow and nonblocking semantics where the platform provides
+   them, so a substituted named pipe cannot stall the read;
 4. binds the descriptor to the inspected device/inode;
 5. reads at most one byte beyond the bound and rejects growth races;
-6. rechecks the path identity and size after reading; and
+6. rechecks the path identity and size, file metadata and permissions after reading; and
 7. decodes UTF-8 JSON, failing closed with a value-free unavailable error for
    malformed, deeply nested, or non-UTF-8 input.
 

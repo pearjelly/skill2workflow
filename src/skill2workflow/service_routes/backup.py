@@ -180,7 +180,7 @@ class BackupRoutes:
             return
         try:
             body = service_module.read_request_body(self)
-            payload = service_module.json.loads(body.decode("utf-8"))
+            payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=service_module.request_json_object)
             if (
                 not isinstance(payload, dict)
                 or set(payload) != {"policy"}
@@ -238,7 +238,7 @@ class BackupRoutes:
             return
         try:
             body = service_module.read_request_body(self)
-            payload = service_module.json.loads(body.decode("utf-8"))
+            payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=service_module.request_json_object)
             if (
                 not isinstance(payload, dict)
                 or set(payload) != {"policy"}

@@ -1,39 +1,58 @@
 # skill2workflow
 
-From Agent Skills to Controlled Enterprise Workflows.
+**Compile Agent `SKILL.md` files into controlled, durable workflows.**
 
-`skill2workflow` compiles `SKILL.md` into workflows that can be validated,
-published, paused for human approval, resumed, recovered and audited.
+`skill2workflow` is an open-source, self-hosted runtime for teams that need
+to review and run agent workflows with human approval, durable state and audit
+evidence. Compile a Skill into Workflow DSL, inspect it in the visual editor,
+and publish an immutable version for execution.
 
-Current maturity is **Self-hosted Beta**: a self-hosted, single-tenant runtime
-for one team, with Python 3.9+ standard-library runtime code and SQLite
-production persistence. Workflow DSL remains the execution source of truth;
-LiteGraph is an editor and operational view. The runtime does not claim exactly-once execution,
-hosted multi-tenancy, built-in TLS or automatic reconciliation of unknown
-external side effects.
+[Quickstart](#fastest-controlled-journey) · [Editor](#use-the-editor) ·
+[Documentation](docs/) · [Examples](docs/examples.md) ·
+[Contributing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md)
 
-[Documentation](docs/) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) ·
-[Support](SUPPORT.md) · [Governance](GOVERNANCE.md) ·
-[Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md)
+![Workflow editor showing a compiled workflow and its validation results](docs/assets/skill2workflow-editor.jpg)
 
-The controlled loop is:
+## What You Can Do
+
+- **Compile and validate:** turn a supported `SKILL.md` into an inspectable
+  [Workflow DSL](docs/workflow-dsl-contract.md) artifact.
+- **Review visually:** inspect and edit workflows in a bundled LiteGraph editor;
+  the DSL remains the execution source of truth.
+- **Keep a human in control:** pause at approval gates and explicitly approve
+  or reject a waiting run.
+- **Run durably:** publish immutable versions, persist state in SQLite, and
+  inspect runs, audit events and recovery information.
+- **Connect deliberately:** configure explicit HTTP actions, input contracts,
+  credential handles and runtime policies.
+
+The controlled loop:
 
 ```text
 SKILL.md -> Skill IR -> Workflow DSL -> Immutable publication
 Authenticated service -> Durable run -> Human decision -> Audit / recovery
 ```
 
+**Status: Self-hosted Beta.** The supported deployment is a single-tenant
+runtime for one team, using Python 3.9+ and SQLite for production persistence.
+It does not claim exactly-once execution, hosted multi-tenancy, built-in TLS,
+or automatic reconciliation of unknown external side effects. See the
+[product boundary](#current-product-boundary) before deployment.
+
 ## Fastest Controlled Journey
 
-From a source checkout, install and create a new private workspace:
+Requires Python 3.9+ and a new, unused workspace path. Clone the repository,
+install from the checkout, and start the bundled example:
 
 ```bash
+git clone https://github.com/pearjelly/skill2workflow.git
+cd skill2workflow
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install .
 skill2workflow quickstart \
   --root /tmp/skill2workflow-quickstart \
-  --port 8080
+  --port 8080 --format text
 ```
 
 Use a trusted parent and keep the workspace path stable during setup and
@@ -47,12 +66,22 @@ descriptive: use a human gate to pause for approval and an explicit connector
 for an automated action or check. A completed run alone does not prove that
 the described business work was done.
 
-The JSON result contains `run_id`, `state_dir` and secret-free
-`operator_commands` arrays. Inspect the waiting run before making an explicit
-approve/reject decision. The [installed controlled quickstart](docs/quickstart.md)
-shows the exact inspection, approval and service-start commands.
-It also shows how to reject. Local inspection can display business input, so
-protect its output; the remote service view is redacted.
+The terminal handoff prints commands to inspect the waiting run, compare
+[what approval or rejection can release](docs/quickstart.md#see-what-this-gate-can-release),
+then decide explicitly and check or start the service. Inspect the redacted
+run and review the business request before choosing a decision. For automation,
+omit `--format text` to get the existing JSON with `status: "ready_for_review"`,
+`run_status: "waiting"` and `operator_commands` arrays. The
+[installed controlled quickstart](docs/quickstart.md) covers both formats and
+how to get fresh commands for a later gate. After deciding, [find a past gate by run ID](docs/run-detail.md#find-gate-visits-by-run-id) and [trace its attempts](docs/run-detail.md#trace-one-recorded-decision).
+
+Want to see an approval actually release an HTTP request? Run
+`skill2workflow rehearse two-stage-http` after installing. The
+[interactive walkthrough](docs/examples.md#rehearse-two-approvals-locally) gives you two
+decisions and shows what its local receiver got. No API account is needed.
+To see why a 200 response can still fail a workflow, try the
+[HTTP result-check rehearsal](docs/examples.md#rehearse-an-http-result-check).
+For a POST that writes before returning 503, [try a provider-deduplicated retry](docs/examples.md#rehearse-a-post-after-an-ambiguous-response).
 
 To preview your own controlled Skill and non-secret business input, use
 another unused absolute root:
@@ -62,14 +91,15 @@ skill2workflow quickstart \
   --root /tmp/skill2workflow-custom \
   --skill /absolute/path/to/SKILL.md \
   --input /absolute/path/to/input.json \
-  --port 8080 --dry-run
+  --port 8080 --dry-run --format text --execution-notes
 ```
 
-This preview creates no workspace, run or token. Remove `--dry-run` only after
-reviewing the result. A custom Skill must reach a real human gate before any
-non-manual connector on its initial success path; quickstart never inserts
-approval into an uncontrolled process. Omit `--input` only when `{}` satisfies
-the input contract and required mappings.
+This preview creates no workspace, run or token. Execution notes distinguish
+recorded steps from HTTP calls and human decisions; they do not run the workflow.
+Remove `--dry-run` and `--execution-notes` only after reviewing the result.
+A custom Skill must reach a real human gate before any non-manual connector on
+its initial success path; quickstart never inserts approval into an uncontrolled
+process. Omit `--input` only when `{}` satisfies the contract and required mappings.
 
 For executable result checks, [declare HTTP JSON assertions](docs/http-json-assertions.md).
 For API calls, [declare HTTP actions](docs/skill-http-actions.md) and
@@ -81,7 +111,10 @@ credential handles and response retention before approval.
 ### Installed wheel quickstart
 
 Already have a reviewed wheel? Install it with `python -m pip install /path/to/skill2workflow.whl`
-and use the same `quickstart` command above. See the [complete guide](docs/quickstart.md)
+and use the same `quickstart` command above. To try a [bundled Skill](docs/examples.md#preview-a-bundled-skill)
+without a checkout or intermediate file, add `--example approval-flow --dry-run`.
+For a build that predates the
+terminal format, omit `--format text`. See the [complete guide](docs/quickstart.md)
 for the non-overwrite boundary, custom input and authenticated second trigger.
 
 ### Source-checkout contributor demo
@@ -93,7 +126,9 @@ python3 scripts/demo_bootstrap.py --work-dir /tmp/skill2workflow-demo
 This **contributor demo automatically resumes its example gate** and resets
 its work directory by default. It is not the operator approval journey above.
 Use `--no-reset` to keep existing files. See [Contributing](CONTRIBUTING.md)
-for tests and [examples](docs/examples.md) for repeatable scenarios.
+for tests and [examples](docs/examples.md) for repeatable scenarios, including source Skills you can copy with `skill2workflow example-skill`.
+Use a new, empty or previously demo-marked directory; unrelated non-empty
+directories and directories already in use are refused before writes.
 
 ## Use The Editor
 
@@ -104,12 +139,21 @@ skill2workflow ui --port 4173
 Open [the editor](http://127.0.0.1:4173/web/) or
 [the control-plane inspector](http://127.0.0.1:4173/web/control.html).
 The loopback UI bundles its LiteGraph assets locally and needs no CDN.
+Received a `.s2w` file? [Open its verified workflow in the editor](docs/workflow-bundles.md#open-a-received-bundle-in-the-editor).
 
 Choose a local Skill and select **Compile SKILL**, inspect the draft and
 validate before publication. Compilation is not execution. The editor can
 check ephemeral, non-secret input, preserve newer drafts during imports and
 export allowlisted edits back through Workflow DSL validation.
-See [authoring](docs/authoring.md) and [installed UI](docs/installed-ui.md).
+To see [which Skill lines record progress, wait for approval or attempt a
+request](docs/workflow-explanation.md#review-a-skill-before-saving-a-workflow),
+run `skill2workflow explain --skill SKILL.md --format text --execution-notes`.
+Then use `skill2workflow preflight --skill SKILL.md --http-request-checks --format text`
+to check HTTP readiness; neither command needs an intermediate file.
+Try the [repair walkthrough](docs/workflow-preflight.md#check-a-skill-before-saving-a-workflow) with a bundled example.
+Before publishing, [compare two Skill revisions or saved DSL drafts](docs/authoring.md#compare-two-local-drafts).
+For Markdown, `skill2workflow diff --skills before.md after.md --format text`
+shows the affected source lines and their dispatch behavior. See [authoring](docs/authoring.md) and [installed UI](docs/installed-ui.md).
 Live operational views require an explicit service origin and protected token
 file; the token is not sent to the browser.
 
@@ -128,12 +172,6 @@ PYTHONPATH=src python3 -m skill2workflow.cli visualize /tmp/skill2workflow-workf
 See [CONTRIBUTING.md](CONTRIBUTING.md) for setup and contribution lanes.
 
 ## Visual Overview
-
-### Controlled Workflow Authoring
-
-![Workflow editor with validation and a selected HTTP connector](docs/assets/skill2workflow-editor.jpg)
-
-The graph is a review/editing surface, not a second execution authority.
 
 ### Local Control Plane And Audit Trail
 
@@ -164,7 +202,7 @@ input contracts and versions.
 | Write and review a process | [Skill input contract](docs/skill-input-boundary.md), [authoring](docs/authoring.md), [examples](docs/examples.md) |
 | Test business input without running | [Workflow preflight](docs/workflow-preflight.md), including the canonical 1 MiB input limit |
 | Publish an edited Skill as a new immutable version | [Skill workflow versions](docs/skill-workflow-versions.md), [workflow releases](docs/workflow-releases.md) |
-| Share reviewed local artifacts | [Workflow bundles](docs/workflow-bundles.md) with verification and separate execution consent |
+| Share reviewed local artifacts | [Workflow bundles](docs/workflow-bundles.md) with digest verification, [optional HTTP checks before a run](docs/workflow-bundles.md#require-http-checks-before-creating-a-run), and separate execution consent |
 | Deploy one team instance | [Secure service bootstrap](docs/service-bootstrap.md), [go-live checklist](docs/go-live.md), [Docker](docs/docker-self-host.md), [systemd](docs/systemd-service.md) |
 | Approve, trigger and schedule | [Human approval](docs/human-approval.md), [triggers](docs/triggers.md), [recurring scheduling](docs/recurring-scheduling.md) |
 | Route structured business results | [Decision/data contracts](docs/workflow-dsl-contract.md#decisions-and-data-in-020), [Agent adapter protocol](docs/connectors.md#agent-connector-protocol) |
@@ -223,6 +261,12 @@ Unreleased DSL 0.2 adds decisions and structured Agent results. Next priorities
 are executable Skill coverage, a real Agent adapter, visual authoring and
 sustained Production Baseline evidence. See `ROADMAP.md` for the
 [current goals and exit criteria](ROADMAP.md).
+
+## Community
+
+Questions and bug reports are welcome in [GitHub Issues](https://github.com/pearjelly/skill2workflow/issues).
+See [Support](SUPPORT.md), [Security](SECURITY.md), [Governance](GOVERNANCE.md),
+the [Code of Conduct](CODE_OF_CONDUCT.md), and the [Changelog](CHANGELOG.md).
 
 ## License
 

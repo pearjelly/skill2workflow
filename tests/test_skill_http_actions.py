@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from skill2workflow.cli import main
 from skill2workflow.compiler import compile_ir_to_workflow, summarize_skill_compile, validate_workflow
-from skill2workflow.connectors import ConnectorRuntime
+from skill2workflow.connectors import ConnectorExecutionError, ConnectorRuntime
 from skill2workflow.credentials import StaticCredentialProvider
 from skill2workflow.executor import LocalExecutor
 from skill2workflow.parser import parse_skill_text
@@ -41,6 +41,43 @@ def journey():
 
 
 class SkillHttpActionTests(TestCase):
+    def test_action_rejects_unescaped_path_before_compilation(self):
+        for path in ('/private-canary path', '/private-canary/界', '/private-canary\x7f',
+                     '/private-canary\tpath', '/path?q=private-canary\tvalue',
+                     '/path?q=private-canary 界'):
+            with self.subTest(path=repr(path)):
+                with self.assertRaisesRegex(ValueError, '^Invalid Skill step annotation$') as error:
+                    parse_skill_text('## Steps\n1. Send ' + declaration({'request': {'url': 'https://example.invalid' + path}}) + '\n')
+                self.assertNotIn('private-canary', str(error.exception))
+        ir = parse_skill_text('## Steps\n1. Send ' + declaration({'request': {'url': 'https://example.invalid/%E7%95%8C%20path'}}) + '\n')
+        self.assertEqual(validate_workflow(compile_ir_to_workflow(ir)), [])
+        query = {'request': {'url': 'https://example.invalid/path?q=值 空',
+                             'input_mapping': [{'from': '/input/q', 'to': '/query/q'}]}}
+        self.assertEqual(validate_workflow(compile_ir_to_workflow(parse_skill_text(
+            '## Steps\n1. Send ' + declaration(query) + '\n'))), [])
+        query['request']['url'] = 'https://example.invalid/path?q=private-canary\tvalue'
+        with self.assertRaisesRegex(ValueError, '^Invalid Skill step annotation$'):
+            parse_skill_text('## Steps\n1. Send ' + declaration(query) + '\n')
+
+    def test_action_rejects_non_executable_scheme_case_before_compilation(self):
+        for url in ('HTTP://example.invalid/path', 'Https://example.invalid/path'):
+            config = {'request': {'url': url}}
+            with self.subTest(url=url), patch('skill2workflow.connectors._open_http_request') as transport:
+                with self.assertRaisesRegex(ValueError, '^Invalid Skill step annotation$'):
+                    parse_skill_text('## Steps\n1. Send ' + declaration(config) + '\n')
+                transport.assert_not_called()
+        ir = parse_skill_text('## Steps\n1. Send ' + declaration({'request': {'url': 'https://example.invalid/path'}}) + '\n')
+        existing = compile_ir_to_workflow(ir)
+        existing['nodes'][1]['connector']['request']['url'] = 'HTTPS://example.invalid/path'
+        self.assertEqual(validate_workflow(existing), [])
+        with patch('skill2workflow.connectors._open_http_request') as transport:
+            with self.assertRaisesRegex(ConnectorExecutionError, 'must be http:// or https://'):
+                ConnectorRuntime().execute_connector(existing['nodes'][1])
+            transport.assert_not_called()
+        ir['ordered_step_details'][0]['connector']['request']['url'] = 'HTTPS://example.invalid/path'
+        with self.assertRaisesRegex(ValueError, '^Invalid Skill step annotation$'):
+            compile_ir_to_workflow(ir)
+
     def test_selected_sections_compile_typed_action_without_inference_or_io(self):
         for section in ('Checklist', 'Workflow', 'Steps'):
             with self.subTest(section=section), patch('skill2workflow.connectors._open_http_request') as transport, patch('skill2workflow.connectors._apply_http_credentials') as credentials:

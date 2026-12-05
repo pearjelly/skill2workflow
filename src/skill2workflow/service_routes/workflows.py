@@ -191,15 +191,19 @@ class WorkflowRoutes:
             return
         workflow_id, version = parts
         try:
+            workflow, publication_status = self.runtime_service.control_plane.get_workflow_with_publication_status(
+                workflow_id, version,
+            )
+            request_checks = payload.get("report_version") == "0.3.0"
             report = service_module.build_workflow_preflight(
-                self.runtime_service.control_plane.get_workflow(workflow_id, version),
+                workflow,
                 input_value=payload.get("input"),
                 input_present=input_present,
                 http_mapping_checks=payload.get("report_version") == "0.2.0",
-                http_request_checks=payload.get("report_version") == "0.3.0",
-                service_http_allowed_origins=(self.runtime_service.connector_runtime.http_allowed_origins
-                                              if payload.get("report_version") == "0.3.0" else None),
+                http_request_checks=request_checks,
+                service_http_allowed_origins=self.runtime_service.connector_runtime.http_allowed_origins if request_checks else None,
             )
+            report["workflow"]["status"] = publication_status
             encoded = service_module.json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
             if len(encoded) > service_module.MAX_WORKFLOW_PREFLIGHT_RESPONSE_BYTES:
                 raise ValueError("workflow preflight exceeds response limit")
@@ -303,7 +307,7 @@ class WorkflowRoutes:
             return
         try:
             body = service_module.read_request_body(self)
-            payload = service_module.json.loads(body.decode("utf-8"))
+            payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
             if (
                 not isinstance(payload, dict)
                 or set(payload) != {"workflow"}
@@ -386,14 +390,19 @@ class WorkflowRoutes:
         )
         try:
             body = service_module.read_request_body(self)
-            payload = service_module.json.loads(body.decode("utf-8"))
+            payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
             if (
                 not isinstance(payload, dict)
-                or set(payload) != {"workflow"}
+                or not set(payload).issubset({"workflow", "expected_candidate_checksum"})
                 or not isinstance(payload.get("workflow"), dict)
             ):
                 raise ValueError("workflow release request must contain one workflow object")
-            record = self.runtime_service.control_plane.publish_workflow(payload["workflow"])
+            options = {}
+            if "expected_candidate_checksum" in payload:
+                options["expected_candidate_checksum"] = service_module.validate_expected_candidate_checksum(
+                    payload["expected_candidate_checksum"],
+                )
+            record = self.runtime_service.control_plane.publish_workflow(payload["workflow"], **options)
             response = {
                 "schema_version": service_module.WORKFLOW_RELEASE_SCHEMA_VERSION,
                 "workflow_id": str(record.get("workflow_id", "")),
@@ -407,6 +416,8 @@ class WorkflowRoutes:
             self._send_json(200, response)
         except service_module.WebhookError as error:
             self._send_json(error.status_code, {"error": str(error)})
+        except service_module.WorkflowCandidateMismatch as error:
+            self._send_json(412, {"error": str(error)})
         except (UnicodeDecodeError, service_module.json.JSONDecodeError, TypeError, ValueError, OverflowError, RecursionError) as error:
             if "immutable" in str(error).lower():
                 self._send_json(409, {"error": "workflow version is immutable"})
@@ -452,7 +463,7 @@ class WorkflowRoutes:
         )
         try:
             body = service_module.read_request_body(self)
-            payload = service_module.json.loads(body.decode("utf-8"))
+            payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
             fields = {
                 "workflow_id",
                 "version",
@@ -544,7 +555,7 @@ class WorkflowRoutes:
         )
         try:
             body = service_module.read_request_body(self)
-            payload = service_module.json.loads(body.decode("utf-8"))
+            payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
             base_fields = {"workflow_id", "version"}
             cas_fields = base_fields | {"expected_checksum", "expected_aliases"}
             if (

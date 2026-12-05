@@ -3,8 +3,8 @@
   const VERSION = "skill2workflow-workflow-preflight-0.1.0";
   const HTTP_VERSION = "skill2workflow-workflow-preflight-0.2.0";
   const REQUEST_VERSION = "skill2workflow-workflow-preflight-0.3.0";
-  // Only local workflow policy is assessed here, never live service policy.
   const MAPPING_MEDIA = "application/vnd.skill2workflow.draft-mapping-review.v1+json";
+  // Only local workflow policy is assessed here, never live service policy.
   const REQUEST_FINDINGS = {
     missing_request: ["http_request_missing", null, "Configure an HTTP request for this node."],
     missing_url: ["http_url_missing", "url", "Enter an HTTP or HTTPS URL."],
@@ -22,7 +22,35 @@
   };
   const INPUT_BYTES = 1024 * 1024;
   const REPORT_BYTES = 64 * 1024;
+  const REQUEST_DEADLINE_MS = 60000;
   const encoder = new TextEncoder();
+  const {parseUniqueJson, DuplicateKeyError, UnicodeError} = window.skill2workflowEditorJson;
+  const HAS_JSON_CONTENT = /[^ \t\r\n]/; // Only JSON whitespace counts as omitted.
+  function testInputProblem(raw, location = "Test input JSON") {
+    if (raw.length > INPUT_BYTES || encoder.encode(raw).length > INPUT_BYTES) return "Test input JSON exceeds 1 MiB. Shorten the input and check again.";
+    if (!HAS_JSON_CONTENT.test(raw)) return null;
+    let overflow = false;
+    try {
+      const value = parseUniqueJson(raw, token => {
+        // Python decodes integer tokens exactly; only fractions and exponents
+        // use floating point. The parsed JS values are never sent to the helper.
+        if (/[.eE]/.test(token) && !Number.isFinite(Number(token))) overflow = true;
+      }, true);
+      if (!object(value)) return "Use a JSON object, such as {}, in " + location + ".";
+      if (overflow) return "Use finite JSON numbers. A decimal or exponent in " + location + " is out of range.";
+    } catch (error) {
+      if (error instanceof DuplicateKeyError) {
+        let line = 1;
+        for (let i = 0; i < error.offset; i++) {
+          if (raw[i] === "\r" || (raw[i] === "\n" && raw[i - 1] !== "\r")) line++;
+        }
+        return "Repeated field on line " + line + " of " + location + ". Keep one declaration for that field in its object.";
+      }
+      if (error instanceof UnicodeError) return "Incomplete Unicode text in " + location + ". Correct the character or its escape.";
+      return "Use valid JSON in " + location + ".";
+    }
+    return null;
+  }
   function object(value) { return value !== null && typeof value === "object" && !Array.isArray(value); }
   function count(value, max) { return Number.isInteger(value) && value >= 0 && value <= max; }
   function safePath(value) {
@@ -83,22 +111,82 @@
       + (isText ? " character" + (bound === 1 ? "" : "s") : "") + ".";
   }
 
-  async function readReport(response, limit) {
-    if (Number(response.headers.get("Content-Length")) > limit) throw new Error("invalid report");
+  function missingMappingExplanation(path, node) {
+    const prefix = "Missing required mapping source" + (node ? " · " + (node.title || node.id) : "") + ". ";
+    const mappings = node?.connector?.request?.input_mapping;
+    const index = path[3];
+    if (path.length !== 5 || path[0] !== "connector" || path[1] !== "request" || path[2] !== "input_mapping"
+      || path[4] !== "from" || !Array.isArray(mappings) || !count(index, mappings.length - 1)) {
+      return prefix + "Review the required input mappings in the draft.";
+    }
+    const entry = mappings[index], source = entry?.from;
+    if (!object(entry) || (entry.required !== undefined && entry.required !== true)) {
+      return prefix + "Review the required input mappings in the draft.";
+    }
+    if (typeof source !== "string" || !source.startsWith("/input/") || source === "/input/" || source.length > 512)
+      return prefix + "Review the source of mapping #" + (index + 1) + " in this node’s request.";
+    const tokens = source.slice("/input/".length).split("/").map(t => t.replace(/~1/g, "/").replace(/~0/g, "~"));
+    if (tokens.length === 1) return prefix + "In Test input JSON, add the top-level field " + JSON.stringify(tokens[0]) + ".";
+    // Older DSLs can use a literal tilde. Show its canonical JSON Pointer spelling.
+    const relative = "/" + tokens.map(t => t.replace(/~/g, "~0").replace(/\//g, "~1")).join("/");
+    return prefix + "In Test input JSON, this mapping expects a value at " + JSON.stringify(relative) + " (JSON Pointer).";
+  }
+
+  function cancelResponseStream(stream) {
+    try { Promise.resolve(stream.cancel()).catch(function () {}); }
+    catch (_error) { /* Cancellation is best-effort; keep the original failure. */ }
+  }
+
+  async function readReport(response, signal, limit) {
+    if (Number(response.headers.get("Content-Length")) > limit) {
+      if (response.body) cancelResponseStream(response.body);
+      throw new Error("invalid report");
+    }
     const reader = response.body.getReader();
+    const cancelOnAbort = function () { cancelResponseStream(reader); };
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let total = 0, text = "";
     try {
+      if (signal.aborted) { cancelOnAbort(); throw new Error("response aborted"); }
+      signal.addEventListener("abort", cancelOnAbort, { once: true });
       while (true) {
         const chunk = await reader.read();
+        if (signal.aborted) throw new Error("response aborted");
         if (chunk.done) break;
         total += chunk.value.byteLength;
-        if (total > limit) { await reader.cancel(); throw new Error("invalid report"); }
+        if (total > limit) throw new Error("invalid report");
         text += decoder.decode(chunk.value, { stream: true });
       }
       text += decoder.decode();
       return JSON.parse(text);
-    } finally { reader.releaseLock(); }
+    } catch (error) {
+      cancelResponseStream(reader);
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", cancelOnAbort);
+      reader.releaseLock();
+    }
+  }
+
+  function requestDeadline(controller) {
+    let timedOut = false, listener;
+    const aborted = new Promise(function (_resolve, reject) {
+      listener = function () { reject(new Error("request aborted")); };
+      controller.signal.addEventListener("abort", listener, { once: true });
+    });
+    const timer = setTimeout(function () { timedOut = true; controller.abort(); }, REQUEST_DEADLINE_MS);
+    return {
+      wait: function (promise) {
+        Promise.resolve(promise).then(function (value) {
+          if (controller.signal.aborted && value && value.body && typeof value.body.cancel === "function") {
+            cancelResponseStream(value.body);
+          }
+        }, function () {});
+        return Promise.race([promise, aborted]);
+      },
+      get timedOut() { return timedOut; },
+      close: function () { clearTimeout(timer); controller.signal.removeEventListener("abort", listener); },
+    };
   }
 
   function requestFindings(report, workflow) {
@@ -179,6 +267,8 @@
     return hasHttpMappings ? message + " HTTP mapping values were not checked." : message;
   }
 
+  // Indices are evidence from the same assessment as the report, never a
+  // server-supplied field name, UI string, or instruction to navigate.
   function mappingLocations(report, workflow, indices) {
     if (!Array.isArray(indices) || indices.length !== report.issues.length) throw new Error("invalid mapping indices");
     return report.issues.map((issue, i) => {
@@ -224,23 +314,56 @@
     });
   }
 
+  function renderRequestFinding(item, message, index, node, workflow, onInspect) {
+    const reason = document.createElement("span");
+    reason.id = "http-request-finding-" + index;
+    reason.textContent = message;
+    const name = node.title || node.id;
+    const duplicate = workflow.nodes.some(other => other.id !== node.id && (other.title || other.id) === name);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "http-notice-action";
+    button.textContent = "Inspect: " + name + (duplicate ? " (" + node.id + ")" : "");
+    button.setAttribute("aria-controls", "node-form");
+    button.setAttribute("aria-describedby", reason.id);
+    button.addEventListener("click", onInspect);
+    item.replaceChildren(reason, button);
+  }
+
+  function readFileBytes(file, signal) {
+    const reader = new FileReader();
+    const abort = () => reader.abort();
+    signal.addEventListener("abort", abort, {once:true});
+    return new Promise((resolve, reject) => {
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = reader.onabort = () => reject(new Error("file read failed"));
+      reader.readAsArrayBuffer(file.slice(0, INPUT_BYTES + 1));
+    }).finally(() => signal.removeEventListener("abort", abort));
+  }
+
   function create(options) {
     const els = options.elements;
-    let source = null, revision = 0, controller = null;
+    let source = null, revision = 0, controller = null, readingFile = false;
+    let pickerRevision = null;
     function status(message, state) {
       els.status.textContent = message;
       els.status.dataset.state = state;
     }
     function invalidate() {
       revision++;
+      readingFile = false;
       if (controller) { controller.abort(); controller = null; }
       els.issues.replaceChildren();
-      els.check.disabled = !source; if (els.requests) els.requests.disabled = !source;
+      els.check.disabled = !source;
+      if (els.requests) els.requests.disabled = !source;
       status(source ? "Not checked. Check this draft with the current input." : "Load source DSL to check input.", "unchecked");
     }
     function reset(workflow) {
       source = workflow;
       els.input.value = "";
+      if (els.loadFile) els.loadFile.disabled = !source;
+      if (els.file) { els.file.value = ""; els.file.disabled = !source; }
+      if (els.httpChecks) { els.httpChecks.checked = false; els.httpChecks.disabled = !source; }
       els.input.disabled = !source;
       els.clear.disabled = !source;
       els.fields.replaceChildren();
@@ -250,7 +373,8 @@
       const properties = object(schema) && object(schema.properties) ? schema.properties : {};
       const required = object(schema) && Array.isArray(schema.required) ? schema.required : [];
       const names = Object.keys(properties);
-      els.summary.textContent = !source ? "Source unavailable" : schema ? names.length + " fields · " + required.length + " required" : "No declared schema";
+      const fieldCount = names.length + (names.length === 1 ? " field" : " fields");
+      els.summary.textContent = !source ? "Source unavailable" : schema ? fieldCount + " · " + required.length + " required" : "No declared schema";
       els.panel.open = Boolean(schema);
       if (!schema) {
         const item = document.createElement("li");
@@ -272,86 +396,184 @@
       }
       invalidate();
     }
-    async function check(requests = false) {
+    async function loadInputFile() {
+      const file = els.file.files[0];
+      els.file.value = ""; // Allow another selection of the same file, without retaining its name.
+      const openedAt = pickerRevision;
+      pickerRevision = null;
+      if (!file || !source || (openedAt !== null && openedAt !== revision)) return;
+      invalidate();
+      const current = revision, previous = els.input.value;
+      const refuse = reason => status(reason + " Existing input was kept.", "error");
+      if (!count(file.size, INPUT_BYTES)) { refuse("Choose a UTF-8 JSON file of at most 1 MiB."); return; }
+      controller = new AbortController();
+      const signal = controller.signal, deadline = requestDeadline(controller);
+      readingFile = true; els.check.disabled = true;
+      if (els.requests) els.requests.disabled = true;
+      status("Reading input file…", "reading");
+      function ownsRead() {
+        if (current !== revision) return false;
+        if (els.input.value !== previous) { invalidate(); return false; }
+        return true;
+      }
+      try {
+        const bytes = await deadline.wait(readFileBytes(file, signal));
+        if (!ownsRead()) return;
+        if (bytes.byteLength !== file.size) { refuse("The file changed while reading. Choose it again."); return; }
+        let raw;
+        try {
+          // Preserve a BOM for JSON admission, just like CLI --input.
+          raw = new TextDecoder("utf-8", {fatal:true, ignoreBOM:true}).decode(bytes);
+        } catch (_error) { refuse("The file must be valid UTF-8. Correct its encoding and choose it again."); return; }
+        const problem = testInputProblem(raw, "the selected file");
+        if (problem || !HAS_JSON_CONTENT.test(raw)) { refuse(problem || "The file must contain a JSON object, such as {}."); return; }
+        els.input.value = raw;
+        status("Input file loaded. Not checked yet.", "unchecked");
+      } catch (_error) {
+        if (ownsRead()) refuse(deadline.timedOut ? "Reading the input file timed out. Choose it again." : "Could not read the input file. Choose it again or paste its text.");
+      } finally {
+        deadline.close();
+        if (current === revision) {
+          readingFile = false; controller = null; els.check.disabled = !source;
+          if (els.requests) els.requests.disabled = !source;
+        }
+      }
+    }
+    async function check(mode) {
+      if (readingFile) return; // Never check the previous text while replacing it.
       invalidate();
       if (!source) return;
-      const current = revision;
       let workflow, snapshot, raw;
+      const requests = mode === "requests";
+      const mappingSelected = Boolean(els.httpChecks && els.httpChecks.checked);
+      const detailed = requests || mappingSelected;
       try {
         workflow = options.getWorkflow();
-        if (!workflow) { status("Fix the draft's DSL errors, then check input again.", "error"); return; }
+        if (!workflow) { status("Fix the errors listed under Validation, then check the draft again.", "error"); return; }
         snapshot = JSON.stringify(workflow);
-        raw = els.input.value;
-        if (encoder.encode(raw).length > INPUT_BYTES) throw new Error("size");
-        if (raw.trim()) {
-          const parsed = JSON.parse(raw, (_key, value) => {
-            if (typeof value === "number" && !Number.isFinite(value)) throw new Error("finite");
-            return value;
-          });
-          if (!object(parsed)) throw new Error("object");
-        }
       } catch (_error) {
-        status("Use a finite JSON object of at most 1 MiB. Correct the input and check again.", "error");
+        status("Could not read the current workflow. Review the draft and check again.", "error");
         return;
       }
+      raw = els.input.value;
+      const problem = testInputProblem(raw);
+      if (problem) { status(problem, "error"); return; }
       // Send the original JSON text so browser number rounding never changes the payload.
-      const body = "{\"workflow\":" + snapshot + (requests ? ',"report_version":"0.3.0"' : "") + (raw.trim() ? ",\"input\":" + raw : "") + "}";
+      const body = "{\"workflow\":" + snapshot + (HAS_JSON_CONTENT.test(raw) ? ",\"input\":" + raw : "")
+        + (requests ? ',"report_version":"0.3.0"' : detailed ? ',"report_version":"0.2.0"' : "") + "}";
       if (encoder.encode(snapshot).length > 2 * INPUT_BYTES || encoder.encode(body).length > 3 * INPUT_BYTES + 1024) {
         status("This draft exceeds the local check's size limit. Use the CLI preflight.", "error"); return;
       }
+      // Reading the editor can apply a late form edit and invalidate prior
+      // results. This request owns the revision *after* that reconciliation.
+      const current = revision;
+      function stillCurrent() {
+        if (current !== revision) return false;
+        let matches = els.input.value === raw && Boolean(els.httpChecks && els.httpChecks.checked) === mappingSelected;
+        if (matches) {
+          try { matches = JSON.stringify(options.getWorkflow()) === snapshot; }
+          catch (_error) { matches = false; }
+        }
+        // The read itself may have retired us, even if the DSL is equivalent.
+        if (current !== revision) return false;
+        if (!matches) {
+          invalidate(); status("The draft or input changed. Check input again.", "unchecked");
+        }
+        return matches;
+      }
       controller = new AbortController();
-      const signal = controller.signal;
+      const requestController = controller, signal = requestController.signal;
       els.check.disabled = true;
       if (els.requests) els.requests.disabled = true;
-      status("Checking input and required mappings…", "checking");
+      status(requests ? "Checking input and HTTP request configuration…" : detailed ? "Checking input and HTTP mapping details…" : "Checking input and required mappings…", "checking");
+      let deadline;
       try {
-        const response = await window.skill2workflowEditorHelper.post(URL, {
-          headers: { "Content-Type": "application/json", Accept: requests ? MAPPING_MEDIA + ", application/json" : "application/json" }, body, signal });
+        deadline = requestDeadline(requestController);
+        const response = await deadline.wait(window.skill2workflowEditorHelper.post(URL, {
+          headers: { "Content-Type": "application/json", Accept: detailed ? MAPPING_MEDIA + ", application/json" : "application/json" }, body, signal }));
         if (current !== revision) return;
         if (!response || [404, 405, 501].includes(response.status)) {
-          status("Start skill2workflow ui to check input. Static hosting cannot run this check.", "unavailable"); return;
+          if (stillCurrent()) status("Start skill2workflow ui to check input. Static hosting cannot run this check.", "unavailable");
+          return;
         }
         if (!response.ok) throw new Error("unavailable");
         const located = (response.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase() === MAPPING_MEDIA;
-        if (located && !requests) throw new Error("unexpected mapping review");
-        const result = await readReport(response, REPORT_BYTES + (located ? 512 : 0));
-        if (located && (!object(result) || Object.keys(result).length !== 2)) throw new Error("invalid mapping review");
+        if (located && !detailed) throw new Error("unexpected mapping review");
+        const result = await deadline.wait(readReport(response, signal, REPORT_BYTES + (located ? 512 : 0)));
+        if (!stillCurrent()) return;
+        if (located && (!object(result) || Object.keys(result).length !== 2 ||
+            !object(result.report) || !Array.isArray(result.mapping_indices))) throw new Error("invalid mapping review");
         const report = located ? result.report : result;
-        const findings = validateReport(report, workflow, requests, requests);
+        const findings = validateReport(report, workflow, detailed, requests);
         const locations = located ? mappingLocations(report, workflow, result.mapping_indices) : [];
-        if (current !== revision) return;
-        if (els.input.value !== raw || JSON.stringify(options.getWorkflow()) !== snapshot) {
-          invalidate(); status("The draft or input changed. Check input again.", "unchecked"); return;
-        }
-        const readyText = requests ? "HTTP requests checked: " + report.http_requests.length + ". Input and request checks passed."
-          : "Input ready. Schema and required mapping sources pass; no workflow was run.";
-        status(report.ready ? readyText : blockedReviewMessage(report, workflow, requests, requests), report.ready ? "ready" : "blocked");
+        const requestCount = requests ? report.http_requests.length : 0;
+        const inspect = (findings.length || locations.some(Boolean)) && options.requestNavigator ? options.requestNavigator() : null;
+        status(report.ready ? (requests ? (requestCount ? "Input and " + requestCount + " HTTP request configuration" + (requestCount === 1 ? "" : "s") + " passed. Endpoints were not contacted."
+          : "Input passed. This draft has no built-in HTTP requests to check.") : detailed ? "Input ready. Schema, required sources and HTTP mapping details pass; no workflow was run."
+          : "Input ready. Schema and required mapping sources pass; no workflow was run.")
+          : blockedReviewMessage(report, workflow, detailed, requests), report.ready ? "ready" : "blocked");
         for (const [i, issue] of report.issues.entries()) {
           const item = document.createElement("li");
           const node = workflow.nodes.find(node => node.id === issue.node_id);
-          const index = issue.path[3];
-          const mapping = node && node.connector && node.connector.request && node.connector.request.input_mapping;
-          const pointer = Array.isArray(mapping) && count(index, 2000) && mapping[index] && mapping[index].from;
-          const requestMessage = findings[i] || HTTP_ISSUES[issue.code];
-          item.textContent = requestMessage ? requestMessage + " · /nodes/" + workflow.nodes.indexOf(node) + "/" + issue.path.join("/")
-            : issue.code === "input_invalid" ? inputExplanation(report.input, workflow, requests)
-            : "Missing required mapping source " + (typeof pointer === "string" ? pointer : issue.path.join(" / "))
-              + (node ? " · " + (node.title || node.id) : "");
-          if (locations[i]) item.textContent += " " + locations[i].text;
+          const finding = (i < findings.length && issue.code === "http_url_invalid" && options.requestUrlCorrection
+            && options.requestUrlCorrection(node.connector.request)) || findings[i];
+          const location = locations[i];
+          let message = finding || (issue.code === "input_invalid" ? inputExplanation(report.input, workflow, detailed)
+            : Object.prototype.hasOwnProperty.call(HTTP_ISSUES, issue.code) ? HTTP_ISSUES[issue.code] : missingMappingExplanation(issue.path, node));
+          if (finding && node) {
+            message += " · /nodes/" + workflow.nodes.indexOf(node) + "/" + issue.path.join("/");
+          }
+          if (location) message += " " + location.text;
+          if ((finding || location) && inspect) {
+            renderRequestFinding(item, message, i, node, workflow, function () {
+              if (current !== revision) return;
+              if (els.input.value === raw && Boolean(els.httpChecks && els.httpChecks.checked) === mappingSelected) {
+                const opened = location ? inspect(node.id, issue.code, location.index) : inspect(node.id, issue.code);
+                if (opened === "source-only" || opened === "review-mappings") {
+                  item.replaceChildren();
+                  item.textContent = message + " The graph’s mappings differ from the checked DSL. " + (opened === "review-mappings"
+                    ? "Use the inspector action to align the graph, or edit the source DSL to change execution."
+                    : "Review the field in the source DSL.");
+                  return;
+                }
+                if (opened) return;
+              }
+              invalidate();
+              status(requests ? "The draft or input changed. Check HTTP requests again." : "The draft or input changed. Check input again.", "unchecked");
+              (requests ? els.requests : els.check).focus();
+            });
+          } else {
+            item.textContent = message + (node && (finding || Object.prototype.hasOwnProperty.call(HTTP_ISSUES, issue.code))
+              ? " · " + (node.title || node.id) : "");
+          }
           els.issues.appendChild(item);
         }
         if (report.issues.length === 64) {
-          const item = document.createElement("li"); item.textContent = "Report limit reached. Review the draft's remaining mappings."; els.issues.appendChild(item);
+          const item = document.createElement("li"); item.textContent = requests ? "Report limit reached. Correct these issues and check again." : "Report limit reached. Review the draft's remaining mappings."; els.issues.appendChild(item);
         }
       } catch (_error) {
-        if (current === revision) status("Could not check input. Use valid JSON without duplicate keys, validate DSL, and retry with skill2workflow ui.", "error");
+        if (stillCurrent()) {
+          status(deadline && deadline.timedOut
+            ? "Input check timed out. No readiness result was produced; retry with skill2workflow ui."
+            : requests ? "Could not check HTTP requests. Use an up-to-date skill2workflow ui or CLI preflight --http-request-checks. No readiness result was produced."
+            : detailed ? "Could not run detailed HTTP mapping checks. Start an up-to-date skill2workflow ui or use CLI preflight --http-mapping-checks. No readiness result was produced."
+            : "Could not check input. Use valid JSON without duplicate keys, validate DSL, and retry with skill2workflow ui.", "error");
+        }
       } finally {
+        if (deadline) deadline.close();
         if (current === revision) { controller = null; els.check.disabled = !source; if (els.requests) els.requests.disabled = !source; }
       }
     }
     els.input.addEventListener("input", invalidate);
-    els.check.addEventListener("click", () => check());
-    if (els.requests) els.requests.addEventListener("click", () => check(true));
+    if (els.file && els.loadFile) {
+      els.loadFile.addEventListener("click", () => {
+        if (source) { pickerRevision = revision; els.file.click(); }
+      });
+      els.file.addEventListener("change", loadInputFile);
+    }
+    if (els.httpChecks) els.httpChecks.addEventListener("change", invalidate);
+    els.check.addEventListener("click", check);
+    if (els.requests) els.requests.addEventListener("click", () => check("requests"));
     els.clear.addEventListener("click", function () { els.input.value = ""; invalidate(); });
     return { reset, invalidate, check };
   }

@@ -9,9 +9,13 @@ not copied into the result.
 from __future__ import annotations
 
 import json
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
+from ._http_target_review import http_review_document, review_http_target
+from ._operator_text import operator_text as _operator_text
+from ._skill_source import recorded_skill_line
 from .compiler import validate_workflow_structured
+from .retry_policy import effective_retry_policy
 
 
 WORKFLOW_EXPLANATION_SCHEMA_VERSION = "skill2workflow-workflow-explanation-0.1.0"
@@ -21,23 +25,12 @@ MAX_WORKFLOW_EXPLANATION_EDGES = 2000
 MAX_WORKFLOW_EXPLANATION_INPUT_PROPERTIES = 128
 
 
-def build_draft_explanation(workflow: Dict[str, object]) -> Dict[str, object]:
-    """Review old HTTP placeholders through a temporary validation copy."""
-    if isinstance(workflow, dict) and isinstance(workflow.get("nodes"), list):
-        nodes = []
-        for node in workflow["nodes"]:
-            connector = node.get("connector") if isinstance(node, dict) else None
-            if (isinstance(connector, dict) and node.get("type") == "tool_call"
-                    and connector.get("id") in ("http", "http_assert") and "request" not in connector):
-                node = {**node, "connector": {**connector, "request": {}}}
-            nodes.append(node)
-        workflow = {**workflow, "nodes": nodes}
-    return build_workflow_explanation(workflow)
+class ExplanationGraphLimitExceeded(ValueError):
+    """A valid graph is too large for the full-plan view."""
 
 
-def build_workflow_explanation(workflow: Dict[str, object]) -> Dict[str, object]:
-    """Build a deterministic redacted plan for a valid Workflow DSL document."""
-
+def _validated_explanation_graph(workflow: Dict[str, object]) -> tuple[List[Dict[str, object]], List[Dict[str, object]]]:
+    """Share DSL and graph-work bounds without constructing an unused report."""
     if not isinstance(workflow, dict):
         raise ValueError("workflow document must be a JSON object")
     errors = validate_workflow_structured(workflow)
@@ -47,15 +40,40 @@ def build_workflow_explanation(workflow: Dict[str, object]) -> Dict[str, object]
     raw_nodes = workflow.get("nodes", [])
     raw_edges = workflow.get("edges", [])
     if len(raw_nodes) > MAX_WORKFLOW_EXPLANATION_NODES:
-        raise ValueError(
+        raise ExplanationGraphLimitExceeded(
             "workflow explanation supports at most "
             f"{MAX_WORKFLOW_EXPLANATION_NODES} nodes"
         )
     if len(raw_edges) > MAX_WORKFLOW_EXPLANATION_EDGES:
-        raise ValueError(
+        raise ExplanationGraphLimitExceeded(
             "workflow explanation supports at most "
             f"{MAX_WORKFLOW_EXPLANATION_EDGES} edges"
         )
+    return raw_nodes, raw_edges
+
+
+def draft_review_document(workflow: Dict[str, object]) -> Dict[str, object]:
+    """Represent omitted legacy HTTP requests as empty objects for read-only review."""
+    if isinstance(workflow, dict) and isinstance(workflow.get("nodes"), list):
+        nodes = []
+        for node in workflow["nodes"]:
+            connector = node.get("connector") if isinstance(node, dict) else None
+            if (isinstance(connector, dict) and node.get("type") == "tool_call"
+                    and connector.get("id") in ("http", "http_assert") and "request" not in connector):
+                node = {**node, "connector": {**connector, "request": {}}}
+            nodes.append(node)
+        workflow = {**workflow, "nodes": nodes}
+    return workflow
+
+
+def build_draft_explanation(workflow: Dict[str, object]) -> Dict[str, object]:
+    return build_workflow_explanation(draft_review_document(workflow))
+
+
+def build_workflow_explanation(workflow: Dict[str, object]) -> Dict[str, object]:
+    """Build a deterministic redacted plan for a valid Workflow DSL document."""
+
+    raw_nodes, raw_edges = _validated_explanation_graph(workflow)
 
     metadata = workflow.get("workflow")
     if not isinstance(metadata, dict):  # validator already reports this; keep typing narrow.
@@ -144,9 +162,11 @@ def render_workflow_explanation_text(explanation: Dict[str, object]) -> str:
     summary = explanation["summary"]
     lines = [
         "Workflow {}@{} ({})".format(
-            workflow["id"], workflow["version"], workflow["status"]
+            _operator_text(workflow["id"]),
+            _operator_text(workflow["version"]),
+            _operator_text(workflow["status"]),
         ),
-        "entry: {}".format(explanation["entry"]),
+        "entry: {}".format(_operator_text(explanation["entry"])),
         "nodes: {}; edges: {}; human gates: {}; external side effects: {}".format(
             summary["node_count"],
             summary["edge_count"],
@@ -161,29 +181,139 @@ def render_workflow_explanation_text(explanation: Dict[str, object]) -> str:
     for node in explanation["nodes"]:
         transitions = node["transitions"]
         transition_text = ", ".join(
-            "{}={}".format(key, value)
+            "{}={}".format(key, _operator_text(value))
             for key, value in transitions.items()
             if value is not None
         ) or "terminal"
         connector = node["connector"]
         connector_text = ""
         if connector is not None:
-            connector_text = " connector={}".format(connector["id"])
+            connector_text = " connector={}".format(_operator_text(connector["id"]))
         lines.append(
             "- {} [{}]{}; {}".format(
-                node["id"], node["type"], connector_text, transition_text
+                _operator_text(node["id"]), _operator_text(node["type"]),
+                connector_text, transition_text
             )
         )
     return "\n".join(lines) + "\n"
 
 
+def render_workflow_execution_notes(workflow: Dict[str, object], *, include_plan: bool = True,
+                                    fresh_step_annotations: Optional[Dict[int, bool]] = None) -> str:
+    """Explain built-in dispatch semantics without changing the JSON contract."""
+    review = http_review_document(workflow)
+    if include_plan:
+        explanation = build_workflow_explanation(review)
+        nodes = workflow['nodes']
+        lines = [render_workflow_explanation_text(explanation).rstrip('\n'), '']
+    else:
+        _validated_explanation_graph(review)
+        nodes = workflow['nodes']
+        lines = []
+    lines.append('Execution notes (static; built-in runtime):')
+    if fresh_step_annotations is not None:
+        if fresh_step_annotations:
+            count = len(fresh_step_annotations)
+            lines.append(f'Skill source: {count} ordered step{"s" if count != 1 else ""}; '
+                         f'{sum(fresh_step_annotations.values())} explicitly annotated.')
+        else:
+            lines.append('No supported ordered steps were found. The generated review step only records progress. '
+                         'Add a numbered list under ## Checklist to describe the intended steps.')
+    tool_calls = retrying_tool_calls = 0
+    for index, node in enumerate(nodes):
+        facts = node_execution_facts(node, index, workflow.get('policies'))
+        line = recorded_skill_line(node)
+        origin = ''
+        if fresh_step_annotations is not None and line in fresh_step_annotations:
+            kind = 'explicit annotation' if fresh_step_annotations[line] else 'inferred from text'
+            origin = f' [Skill line {line}; {kind}]'
+        if facts['retry'] is not None:
+            tool_calls += 1
+            retrying_tool_calls += facts['retry']['max_attempts'] > 0
+        note = describe_node_execution(facts, recorded_line=None if origin else line)
+        lines.append('- {}{}: {}'.format(_operator_text(node.get('id', '')), origin, note))
+    lines.append(f'Tool calls with retries enabled: {retrying_tool_calls} of {tool_calls}.'
+                 if tool_calls else 'No tool calls; connector retries do not apply.')
+    if retrying_tool_calls:
+        lines.append('Retries can repeat external effects. A dispatch attempt need not send a network request.')
+    lines.extend([
+        'A hard-gate declaration alone does not create an approval wait.',
+        'Completion does not prove the described business work was done.',
+        'Full request validity and service policy are not checked.',
+        'No nodes were executed; availability, credentials and provider results are not checked.',
+    ])
+    text = '\n'.join(lines) + '\n'
+    if len(text.encode('utf-8')) > MAX_WORKFLOW_EXPLANATION_BYTES:
+        raise ValueError(f'workflow execution notes exceed {MAX_WORKFLOW_EXPLANATION_BYTES} bytes')
+    return text
+
+
+_BEHAVIOR_NOTES = {
+    'wait_for_approval': 'waits for an explicit approve/reject decision.',
+    'http_action': 'attempts the declared HTTP request; it does not execute shell/code text.',
+    'http_assertion': 'attempts an HTTP request and checks the declared JSON assertions.',
+    'manual_binding_refused': 'manual connector requires a human_gate; tool-call dispatch refuses this binding.',
+    'registered_connector': ('requires an explicitly registered connector; its behavior depends on that implementation, '
+                             'not the instruction text.'),
+    'complete': 'completes run tracking.',
+    'fail': 'marks the run failed.',
+    'advance': 'advances control flow only.',
+    'record_verification': 'records progress only; does not verify business results.',
+    'record_only': 'records progress only; does not execute the instruction.',
+}
+
+
+def node_execution_facts(node, index, policies):
+    """Classify a validated node without copying text, custom IDs or request values."""
+    node_type, connector = node['type'], node.get('connector')
+    issue = pointer = retry = None
+    if node_type == 'tool_call':
+        behavior = {'http': 'http_action', 'http_assert': 'http_assertion', 'manual': 'manual_binding_refused'
+                    }.get(connector['id'], 'registered_connector')
+        if behavior in ('http_action', 'http_assertion'):
+            issue, _ = review_http_target(connector.get('request'))
+            if issue:
+                pointer = f'/nodes/{index}/connector/request' + ('' if issue == 'missing_request' else '/url')
+        retry = effective_retry_policy(node.get('retry'), policies)
+    else:
+        behavior = {'start': 'advance', 'end': 'complete', 'failure': 'fail', 'human_gate': 'wait_for_approval',
+                    'verification': 'record_verification'}.get(node_type, 'record_only')
+    return {'behavior': behavior, 'http_target_issue': issue, 'repair_pointer': pointer, 'retry': retry,
+            'connector_metadata_only': connector is not None and node_type != 'tool_call'}
+
+
+def describe_node_execution(facts, *, recorded_line=None):
+    behavior, issue = facts['behavior'], facts['http_target_issue']
+    note = _BEHAVIOR_NOTES[behavior]
+    if issue == 'missing_request':
+        note = ('HTTP request is missing; built-in dispatch refuses it before credentials or network access. '
+                'Configure an explicit HTTP action; it does not execute shell/code text.')
+    elif issue == 'missing_url':
+        note = 'HTTP URL is missing; built-in dispatch refuses it before credentials or network access. '
+        note += ('Set the assertion endpoint in the Skill or source DSL.' if behavior == 'http_assertion'
+                 else 'Configure an explicit HTTP action; it does not execute shell/code text.')
+    elif issue == 'invalid_url':
+        note = ('HTTP URL is invalid for this request. Review the HTTP(S) scheme, host, port and '
+                'request target before running it.')
+    if issue:
+        location = f' (recorded Skill line {recorded_line})' if recorded_line is not None else ''
+        note += f' Source field: {facts["repair_pointer"]}{location}.'
+    policy = facts['retry']
+    if policy is not None:
+        retries = policy['max_attempts']
+        if retries:
+            unit = 'retry' if retries == 1 else 'retries'
+            note += (f' Dispatch limit per visit: 1 initial attempt + up to {retries} {unit} '
+                     f'({policy["backoff_ms"]} ms before each retry).')
+        else:
+            note += ' Dispatch limit per visit: 1 attempt; no retries.'
+    if facts['connector_metadata_only']:
+        note += ' Connector metadata on this node type is not dispatched.'
+    return note
+
+
 def _node_explanation(node: Dict[str, object], policies: Dict[str, object]) -> Dict[str, object]:
     connector = _connector_explanation(node.get("connector"))
-    retry = node.get("retry")
-    if not isinstance(retry, dict):
-        retry = policies.get("default_retry")
-    if not isinstance(retry, dict):
-        retry = {}
     timeout = node.get("timeout_ms")
     if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, int)):
         timeout = None
@@ -199,10 +329,7 @@ def _node_explanation(node: Dict[str, object], policies: Dict[str, object]) -> D
         "external_side_effect": bool(
             node.get("type") == "tool_call" and connector is not None
         ),
-        "retry": {
-            "max_attempts": _nonnegative_int(retry.get("max_attempts"), 0),
-            "backoff_ms": _nonnegative_int(retry.get("backoff_ms"), 0),
-        },
+        "retry": effective_retry_policy(node.get("retry"), policies),
         "timeout_ms": timeout,
     }
 

@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/draft-diff-0.1.0.json",
+  "title": "skill2workflow Local Workflow Draft Diff",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "workflow_id", "from", "to", "changed", "changes", "changed_node_fields"],
+  "properties": {
+    "schema_version": {"const": "skill2workflow-draft-diff-0.1.0"},
+    "workflow_id": {"type": "string", "minLength": 1},
+    "from": {"$ref": "#/$defs/draft_record"},
+    "to": {"$ref": "#/$defs/draft_record"},
+    "changed": {"type": "boolean"},
+    "changes": {"$ref": "#/$defs/changes"},
+    "changed_node_fields": {"type": "array", "items": {"$ref": "#/$defs/node_detail"}}
+  },
+  "$defs": {
+    "draft_record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "status", "candidate_checksum"],
+      "properties": {
+        "version": {"type": "string", "minLength": 1},
+        "status": {"type": "string", "enum": ["draft", "published", "deprecated"]},
+        "candidate_checksum": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "node_detail": {
+      "type": "object",
+      "required": ["id", "fields"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "fields": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"enum": ["type", "title", "description", "on_success", "on_failure", "on_fallback", "guard", "requires", "produces", "action", "retry", "timeout_ms", "metadata", "connector", "connector.id", "connector.kind", "connector.request", "connector.credentials", "connector.assertions", "connector.other", "other"]}
+        }
+      }
+    },
+    "named_changes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["added", "removed", "changed"],
+      "properties": {
+        "added": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        "removed": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        "changed": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+      }
+    },
+    "changes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sections",
+        "workflow_changed",
+        "entry_changed",
+        "input_schema_changed",
+        "policies_changed",
+        "other_changed",
+        "nodes",
+        "edges"
+      ],
+      "properties": {
+        "sections": {
+          "type": "array",
+          "items": {"type": "string", "enum": ["workflow", "entry", "input_schema", "policies", "nodes", "edges", "other"]},
+          "uniqueItems": true
+        },
+        "workflow_changed": {"type": "boolean"},
+        "entry_changed": {"type": "boolean"},
+        "input_schema_changed": {"type": "boolean"},
+        "policies_changed": {"type": "boolean"},
+        "other_changed": {"type": "boolean"},
+        "nodes": {"$ref": "#/$defs/named_changes"},
+        "edges": {"$ref": "#/$defs/named_changes"}
+      }
+    }
+  }
+}

@@ -27,7 +27,16 @@ Create the single-team ingress token with at least 32 random bytes, store one to
 chmod 600 /run/secrets/skill2workflow-ingress-token
 ```
 
-The process refuses a short token, a symbolic-link or non-regular token path, a token above 16 KiB, or a token file accessible by group or others. Each read is bound to one no-follow regular-file descriptor and rejects path replacement between inspection and open. It rereads the file for every business request, so an atomic replacement rotates the token without restarting the service. Missing, malformed, and incorrect Bearer credentials receive HTTP 401 with the same compact response. If the token provider becomes unavailable, readiness changes to `503 not_ready` and business requests fail closed.
+The process refuses a short token, a symbolic-link or non-regular token path, a
+token above 16 KiB, or a token file accessible by group or others. Each read
+uses a no-follow regular-file descriptor and rechecks the file's identity,
+permissions and metadata after reading. A detected change makes the token
+unavailable for that attempt. Where supported, a nonblocking open prevents
+a substituted named pipe from stalling authentication. The service rereads the
+file for every business request, so atomic replacement does not require a
+restart. Missing, malformed, and incorrect Bearer credentials receive HTTP 401
+with the same compact response. If the token provider becomes unavailable,
+readiness changes to `503 not_ready` and business requests fail closed.
 
 Use the local [`service-token-rotate`](service-token-rotation.md) command for
 that replacement. It rechecks the existing file identity, publishes a new
@@ -76,6 +85,11 @@ Metrics scrapes do not append authentication audit records, so a normal scrape i
 ## External TLS Termination
 
 The Python service intentionally has no TLS listener. External TLS termination must run on the same host or in the same trusted network namespace and proxy only to the configured loopback address.
+
+For operator clients and the live snapshot proxy, an `http://localhost` service
+origin connects to IPv4 `127.0.0.1` without resolving the name. Use
+`http://[::1]` for an IPv6 loopback service. HTTPS origins retain their hostname
+for TLS certificate verification and continue to use normal name resolution.
 
 The operator boundary is:
 

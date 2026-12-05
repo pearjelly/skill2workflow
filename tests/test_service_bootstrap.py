@@ -4,7 +4,9 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -14,7 +16,7 @@ from unittest.mock import Mock
 from unittest.mock import patch
 
 from skill2workflow.cli import main
-from skill2workflow.service import FileBearerTokenAuthenticator, load_service_config
+from skill2workflow.service import FileBearerTokenAuthenticator, MAX_AUTH_TOKEN_BYTES, load_service_config
 from skill2workflow.service_bootstrap import (
     SERVICE_TOKEN_ROTATION_RESULT_SCHEMA_VERSION,
     initialize_service_workspace,
@@ -23,6 +25,45 @@ from skill2workflow.service_bootstrap import (
 
 
 class ServiceBootstrapTests(TestCase):
+    def test_workspace_replaced_before_descriptor_open_is_not_adopted_for_cleanup(self):
+        from skill2workflow.service_bootstrap import _pin_workspace
+        with TemporaryDirectory() as temporary:
+            parent = Path(temporary).resolve()
+            root, moved = parent / 'runtime', parent / 'moved'
+
+            def replace_before_pin(path):
+                path.rename(moved)
+                path.mkdir()
+                (path / 'keep.txt').write_text('unrelated-data', encoding='utf-8')
+                return _pin_workspace(path)
+
+            with patch('skill2workflow.service_bootstrap._pin_workspace', side_effect=replace_before_pin), \
+                 patch('skill2workflow.service_bootstrap._write_private_file') as write:
+                with self.assertRaises(OSError) as failure:
+                    initialize_service_workspace(root, token_factory=lambda: 't' * 48)
+            self.assertTrue(getattr(failure.exception, 'workspace_cleanup_unconfirmed', False))
+            write.assert_not_called()
+            self.assertEqual({entry.name for entry in root.iterdir()}, {'keep.txt'})
+            self.assertTrue(moved.is_dir())
+
+    def test_service_init_interrupt_cleans_a_pinned_workspace_and_returns_130(self):
+        from skill2workflow.service_bootstrap import _pin_workspace
+        with TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            descriptor = _pin_workspace(parent)
+            if descriptor is None:
+                self.skipTest('safe directory descriptors unavailable')
+            os.close(descriptor)
+            root = parent / 'private-path-canary'
+            stdout, stderr = StringIO(), StringIO()
+            with patch('skill2workflow.service_bootstrap.os.replace',
+                       side_effect=KeyboardInterrupt('private-error-canary')), \
+                 redirect_stdout(stdout), redirect_stderr(stderr):
+                status = main(['service-init', '--root', str(root)])
+            self.assertEqual((status, stdout.getvalue()), (130, ''))
+            self.assertFalse(root.exists())
+            self.assertEqual(stderr.getvalue(), 'service bootstrap interrupted\n')
+
     def test_service_init_warns_when_cleanup_cannot_be_confirmed(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / 'private-path-canary'
@@ -407,6 +448,142 @@ class ServiceBootstrapTests(TestCase):
 
             with self.assertRaisesRegex(ValueError, "changed while being rotated"):
                 rotate_service_token(token_path, token_factory=race_token_factory)
+
+    def test_concurrent_cli_rotation_cannot_both_commit_after_the_final_check(self):
+        with TemporaryDirectory() as temporary:
+            import skill2workflow
+
+            root = Path(temporary) / "runtime"
+            initialized = initialize_service_workspace(root, token_factory=lambda: "o" * 48)
+            token = Path(initialized["token_file"])
+            config = Path(initialized["config_file"])
+            real_replace = os.replace
+            at_commit, release = threading.Event(), threading.Event()
+
+            def pause_before_commit(source, destination, **kwargs):
+                if Path(destination) in (token, Path(token.name)):
+                    at_commit.set()
+                    if not release.wait(timeout=12):
+                        raise AssertionError("test did not release the first publisher")
+                return real_replace(source, destination, **kwargs)
+
+            with ThreadPoolExecutor(max_workers=1) as executor, \
+                    patch("skill2workflow.service_bootstrap.os.replace", side_effect=pause_before_commit):
+                first = executor.submit(rotate_service_token, token, token_factory=lambda: "f" * 48)
+                try:
+                    self.assertTrue(at_commit.wait(timeout=5))
+                    env = dict(os.environ, PYTHONPATH=str(Path(skill2workflow.__file__).resolve().parents[1]))
+                    contender = subprocess.run(
+                        [sys.executable, "-m", "skill2workflow.cli", "service-token-rotate",
+                         "--config", str(config)],
+                        env=env, cwd=temporary, text=True, capture_output=True, timeout=8,
+                    )
+                finally:
+                    release.set()
+                self.assertEqual(first.result(timeout=5)["status"], "rotated")
+
+            self.assertEqual((contender.returncode, contender.stdout, contender.stderr), (
+                1, "", "service auth token rotation is already in progress\n",
+            ))
+            self.assertEqual(token.read_bytes(), b"f" * 48 + b"\n")
+            self.assertEqual(set(token.parent.iterdir()), {token, Path(initialized["credential_directory"])})
+            self.assertEqual(rotate_service_token(token, token_factory=lambda: "n" * 48)["status"], "rotated")
+
+    def test_rotate_refuses_same_inode_rewrite_and_preserves_the_changed_value(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary) / "runtime"
+            initialized = initialize_service_workspace(root, token_factory=lambda: "o" * 48)
+            token = Path(initialized["token_file"])
+            inode = token.stat().st_ino
+
+            def modify_in_place():
+                token.write_bytes(b"m" * 48 + b"\n")
+                os.utime(token, ns=(1, 1))
+                return "n" * 48
+
+            with self.assertRaisesRegex(ValueError, "changed while being rotated"):
+                rotate_service_token(token, token_factory=modify_in_place)
+            self.assertEqual(token.stat().st_ino, inode)
+            self.assertEqual(token.read_bytes(), b"m" * 48 + b"\n")
+            self.assertEqual(set(token.parent.iterdir()), {token, Path(initialized["credential_directory"])})
+
+    def test_rotate_does_not_remove_a_temporary_name_that_it_did_not_create(self):
+        with TemporaryDirectory() as temporary:
+            initialized = initialize_service_workspace(Path(temporary) / "runtime", token_factory=lambda: "o" * 48)
+            token = Path(initialized["token_file"])
+            name = "a" * 16
+            occupied = token.with_name(f".{token.name}.rotate-{name}")
+            occupied.write_bytes(b"existing")
+            occupied.chmod(0o600)
+            with patch("skill2workflow.service_bootstrap.secrets.token_hex", return_value=name):
+                with self.assertRaises(FileExistsError):
+                    rotate_service_token(token, token_factory=lambda: "n" * 48)
+            self.assertEqual(occupied.read_bytes(), b"existing")
+            self.assertEqual(token.read_bytes(), b"o" * 48 + b"\n")
+
+    def test_rotate_refuses_to_publish_a_value_the_reader_would_reject(self):
+        with TemporaryDirectory() as temporary:
+            initialized = initialize_service_workspace(Path(temporary) / "runtime", token_factory=lambda: "o" * 48)
+            token = Path(initialized["token_file"])
+            with self.assertRaisesRegex(ValueError, "token exceeds the size limit"):
+                rotate_service_token(token, token_factory=lambda: "n" * MAX_AUTH_TOKEN_BYTES)
+            self.assertEqual(token.read_bytes(), b"o" * 48 + b"\n")
+            self.assertEqual(set(token.parent.iterdir()), {token, Path(initialized["credential_directory"])})
+
+    def test_rotate_sync_failure_reports_that_the_new_token_is_already_visible(self):
+        with TemporaryDirectory() as temporary:
+            initialized = initialize_service_workspace(Path(temporary) / "runtime", token_factory=lambda: "o" * 48)
+            token = Path(initialized["token_file"])
+            real_fsync = os.fsync
+            out, errors = StringIO(), StringIO()
+
+            def fail_directory_sync(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise OSError("private-sync-canary")
+                return real_fsync(fd)
+
+            with patch("skill2workflow.service_bootstrap.os.fsync", side_effect=fail_directory_sync), \
+                    patch("skill2workflow.service_bootstrap._new_ingress_token", return_value="n" * 48), \
+                    redirect_stdout(out), redirect_stderr(errors):
+                code = main(["service-token-rotate", "--config", initialized["config_file"]])
+            self.assertEqual((code, out.getvalue(), errors.getvalue()), (
+                1, "", "service auth token was replaced but directory sync could not be confirmed; inspect before retrying\n",
+            ))
+            self.assertEqual(token.read_bytes(), b"n" * 48 + b"\n")
+            self.assertEqual(set(token.parent.iterdir()), {token, Path(initialized["credential_directory"])})
+
+    def test_rotate_uses_the_pinned_directory_if_the_visible_parent_changes_at_commit(self):
+        with TemporaryDirectory() as temporary:
+            initialized = initialize_service_workspace(Path(temporary) / "runtime", token_factory=lambda: "o" * 48)
+            token = Path(initialized["token_file"])
+            saved = token.parent.with_name("moved-secrets")
+            real_replace = os.replace
+
+            def switch_parent_at_commit(source, destination, **kwargs):
+                token.parent.rename(saved)
+                token.parent.mkdir(mode=0o700)
+                token.write_bytes(b"m" * 48 + b"\n")
+                token.chmod(0o600)
+                return real_replace(source, destination, **kwargs)
+
+            with patch("skill2workflow.service_bootstrap.os.replace", side_effect=switch_parent_at_commit):
+                with self.assertRaisesRegex(ValueError, "replaced in the original directory but its path changed"):
+                    rotate_service_token(token, token_factory=lambda: "n" * 48)
+            self.assertEqual(token.read_bytes(), b"m" * 48 + b"\n")
+            self.assertEqual((saved / token.name).read_bytes(), b"n" * 48 + b"\n")
+            self.assertEqual({entry.name for entry in saved.iterdir()}, {token.name, "connectors"})
+
+    def test_rotate_has_no_unlocked_fallback(self):
+        with TemporaryDirectory() as temporary:
+            initialized = initialize_service_workspace(Path(temporary) / "runtime", token_factory=lambda: "o" * 48)
+            token = Path(initialized["token_file"])
+            factory = Mock(return_value="n" * 48)
+            with patch("skill2workflow.service_bootstrap._TOKEN_ROTATION_DIR_FD", False):
+                with self.assertRaisesRegex(ValueError, "requires a local filesystem with directory locking"):
+                    rotate_service_token(token, token_factory=factory)
+            factory.assert_not_called()
+            self.assertEqual(token.read_bytes(), b"o" * 48 + b"\n")
+            self.assertEqual(set(token.parent.iterdir()), {token, Path(initialized["credential_directory"])})
 
     def test_service_token_rotate_cli_prints_redacted_result(self):
         with TemporaryDirectory() as temporary:

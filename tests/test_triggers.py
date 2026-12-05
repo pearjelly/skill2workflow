@@ -13,6 +13,31 @@ from skill2workflow.triggers import (
 
 
 class TriggerTests(TestCase):
+    def test_trigger_rejects_unencodable_input_and_metadata_without_disclosure(self):
+        base = {'workflow_id': 'workflow_control', 'version': '1.0.0'}
+        for field in ('workflow_id', 'version', 'source', 'trigger_id', 'idempotency_key'):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ValueError, '^' + field + ' must be valid UTF-8$') as error:
+                    normalize_trigger_request(dict(base, **{field: 'private-value-canary\ud800'}))
+                self.assertNotIn('private-value-canary', str(error.exception))
+        for input_value in ({'value': 'private-value-canary\ud800'},
+                            {'private-key-canary\ud800': 'safe'},
+                            {'nested': ['private-value-canary\ud800']}):
+            with self.subTest(input_type=type(input_value).__name__):
+                with self.assertRaisesRegex(ValueError, '^trigger input must be valid UTF-8$') as error:
+                    normalize_trigger_request(dict(base, input=input_value))
+                self.assertNotIn('private-', str(error.exception))
+
+    def test_trigger_accepts_valid_international_utf8_unchanged(self):
+        request = {'workflow_id': 'workflow_control', 'version': '1.0.0',
+                   'source': '合作方😀', 'trigger_id': '任务一', 'idempotency_key': 'event-1',
+                   'input': {'姓名': '张三😀'}}
+        normalized = normalize_trigger_request(request)
+        self.assertEqual(normalized['source'], request['source'])
+        self.assertEqual(normalized['trigger_id'], request['trigger_id'])
+        self.assertEqual(normalized['input'], request['input'])
+        self.assertEqual(len(trigger_request_fingerprint(normalized)), 64)
+
     def test_normalize_trigger_request_accepts_local_envelope(self):
         normalized = normalize_trigger_request(
             {

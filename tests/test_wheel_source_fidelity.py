@@ -47,7 +47,7 @@ class WheelSourceFidelityTests(unittest.TestCase):
             module = repo / "src/skill2workflow/__init__.py"
             module.parent.mkdir(parents=True)
             module.write_bytes(members["skill2workflow/__init__.py"])
-            for relative in release_manifest.PACKAGED_UI_DATA_FILES:
+            for relative in release_manifest.PACKAGED_DATA_FILES:
                 path = repo / relative.removeprefix("data/share/skill2workflow/")
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"now")

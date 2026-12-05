@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 from unittest import TestCase
 
 
@@ -6,6 +7,32 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ControlUiContractTests(TestCase):
+    def test_pagination_and_evidence_statuses_can_wrap_in_narrow_layouts(self):
+        css = (ROOT / 'web' / 'control.css').read_text(encoding='utf-8')
+        block = re.search(r'(?s)\.run-page-status,\s*\.audit-page-status,[^{]+\{([^}]+)\}', css).group(1)
+        self.assertIn('white-space: normal;', block)
+        self.assertIn('overflow-wrap: anywhere;', block)
+        self.assertIn('min-width: 0;', block)
+
+    def test_hidden_file_inputs_stay_inside_their_actions_without_losing_keyboard_focus(self):
+        css = (ROOT / 'web' / 'control.css').read_text(encoding='utf-8')
+        self.assertRegex(css, r'(?s)\.file-action\s*\{[^}]*position:\s*relative;')
+        self.assertRegex(css, r'(?s)\.file-action input\s*\{[^}]*inset:\s*0 auto auto 0;')
+        self.assertRegex(css, r'(?s)\.file-action:focus-within\s*\{[^}]*outline:\s*2px solid var\(--blue\);')
+
+    def test_operator_status_text_has_sufficient_contrast_on_action_panels(self):
+        css = (ROOT / 'web' / 'control.css').read_text(encoding='utf-8')
+        def color(name):
+            value = re.search(r'--' + name + r':\s*#([0-9a-f]{6})\s*;', css, re.IGNORECASE).group(1)
+            channels = [int(value[index:index + 2], 16) / 255 for index in (0, 2, 4)]
+            channels = [value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4 for value in channels]
+            return sum(value * weight for value, weight in zip(channels, (0.2126, 0.7152, 0.0722)))
+        foreground = color('muted')
+        for name in ('blue-soft', 'red-soft'):
+            background = color(name)
+            with self.subTest(background=name):
+                self.assertGreaterEqual((max(foreground, background) + 0.05) / (min(foreground, background) + 0.05), 4.5)
+
     def test_operator_ui_surfaces_complete_bounded_and_truncated_scope(self):
         html = (ROOT / "web" / "control.html").read_text(encoding="utf-8")
         javascript = (ROOT / "web" / "control.js").read_text(encoding="utf-8")
@@ -177,8 +204,10 @@ class ControlUiContractTests(TestCase):
         self.assertIn("response.status === 409", javascript)
         self.assertIn("candidate.targetReview = null", javascript)
         self.assertIn("review it again before another publication", javascript)
-        self.assertIn("state.liveWorkflowPromotionConflict = true", javascript)
-        self.assertIn("state.liveWorkflowDeprecationConflict = true", javascript)
+        self.assertIn('const conflictKey = promotion ? "liveWorkflowPromotionConflict" : "liveWorkflowDeprecationConflict"', javascript)
+        self.assertIn("state[conflictKey] = conflict", javascript)
+        self.assertIn("state.liveWorkflowGovernanceNeedsReview = true", javascript)
+        self.assertIn("governanceRevision === state.liveWorkflowGovernanceRevision", javascript)
         self.assertIn("Reload Live Workflows before another promotion", javascript)
         self.assertIn("Reload Live Workflows before another deprecation", javascript)
         self.assertIn("state.liveScheduleDispatchReviewConflict = true", javascript)

@@ -3,7 +3,7 @@ from pathlib import Path
 from unittest import TestCase
 
 from skill2workflow.compiler import compile_ir_to_workflow, validate_workflow_structured
-from skill2workflow.parser import parse_skill_file
+from skill2workflow.parser import parse_skill_text, read_skill_text
 from skill2workflow.visualizer import workflow_to_litegraph
 
 
@@ -19,6 +19,15 @@ REQUIRED_ENTERPRISE_SCENARIOS = {
 
 
 class ExampleFixtureTests(TestCase):
+    def test_two_stage_example_is_in_the_explicit_wheel_data_allowlist(self):
+        from scripts.release_manifest import PACKAGED_UI_DATA_FILES
+
+        for kind in ('workflow', 'litegraph'):
+            self.assertIn(
+                f'data/share/skill2workflow/examples/workflows/two-stage-http.{kind}.json',
+                PACKAGED_UI_DATA_FILES,
+            )
+
     def test_enterprise_example_pack_contains_required_scenarios(self):
         scenario_names = {path.parent.name for path in EXAMPLE_SKILLS.glob("*/SKILL.md")}
         missing = sorted(REQUIRED_ENTERPRISE_SCENARIOS - scenario_names)
@@ -34,7 +43,8 @@ class ExampleFixtureTests(TestCase):
             fixture_path = EXAMPLE_WORKFLOWS / f"{scenario}.workflow.json"
             with self.subTest(scenario=scenario):
                 self.assertTrue(fixture_path.exists(), f"{fixture_path} is missing")
-                compiled = compile_ir_to_workflow(parse_skill_file(skill_path.relative_to(ROOT)))
+                compiled = compile_ir_to_workflow(parse_skill_text(
+                    read_skill_text(skill_path), source_path=skill_path.relative_to(ROOT).as_posix()))
                 committed = _load_json(fixture_path)
                 self.assertEqual(validate_workflow_structured(compiled), [])
                 self.assertEqual(compiled, committed)

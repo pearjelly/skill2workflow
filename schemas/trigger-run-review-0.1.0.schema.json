@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/trigger-run-review-0.1.0.schema.json",
+  "title": "Trigger run review",
+  "type": "object",
+  "required": ["schema_version", "run_id", "workflow_id", "workflow_version", "run_status"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": "skill2workflow-trigger-run-review-0.1.0"},
+    "run_id": {"type": "string", "pattern": "^run_[A-Za-z0-9_-]{1,124}$"},
+    "workflow_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "workflow_version": {"type": "string", "minLength": 1, "maxLength": 128},
+    "run_status": {"enum": ["created", "running", "waiting", "completed", "failed", "cancelled", "interrupted"]}
+  }
+}

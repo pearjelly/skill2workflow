@@ -119,6 +119,13 @@ class ContinuousIntegrationContractTests(TestCase):
         self.assertIn("--production-baseline", workflow)
         self.assertIn('"docs/api-reference.md"', workflow)
         self.assertIn('"src/skill2workflow/service_routes/**"', workflow)
+        self.assertIn('--production-baseline-work-dir "$baseline_dir"', workflow)
+        summary = workflow.split('name: Show Production Baseline evidence', 1)[1]
+        self.assertIn('if: ${{ always() }}', summary)
+        self.assertIn('$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/production-baseline-evidence.json', summary)
+        self.assertIn('$GITHUB_STEP_SUMMARY', summary)
+        self.assertNotIn('failures.log', summary)
+        self.assertNotIn('unit-test-diagnostics', summary)
 
     def test_contributor_and_release_docs_reproduce_production_boundary_drills(self):
         root = Path(__file__).resolve().parents[1]

@@ -13,7 +13,7 @@ import json
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from ._array_index import bounded_array_index
-from ._http_target_review import local_url_correction, review_http_target
+from ._http_target_review import http_review_document, local_url_correction, review_http_target
 from ._skill_source import recorded_skill_line, source_field_hint
 from ._operator_text import operator_text as _operator_text
 from .artifact_io import publication_candidate_checksum
@@ -159,31 +159,6 @@ def release_preflight_matches_input(
     return matches
 
 
-def _http_review_document(workflow: dict) -> dict:
-    """Allow the read-only profile to diagnose malformed request fields itself.
-
-    Validate all other DSL fields and graph semantics normally. The report
-    inspects the original binding. Publication always validates the original DSL.
-    """
-    nodes = workflow.get("nodes")
-    if not isinstance(nodes, list):
-        return workflow
-    checked = []
-    for node in nodes:
-        binding = node.get("connector") if isinstance(node, dict) else None
-        if (isinstance(binding, dict) and node.get("type") == "tool_call"
-                and binding.get("id") in ("http", "http_assert")):
-            request = binding.get("request")
-            review = request if isinstance(request, dict) else {}
-            malformed = [key for key, kind in (("url", str), ("method", str), ("headers", dict))
-                         if key in review and not isinstance(review[key], kind)]
-            if malformed or review is not request:
-                review = {key: value for key, value in review.items() if key not in malformed}
-                node = {**node, "connector": {**binding, "request": review}}
-        checked.append(node)
-    return {**workflow, "nodes": checked}
-
-
 def _preflight_for_input(
     workflow: Dict[str, object], input_value: Optional[Dict[str, object]], *,
     input_present: bool, http_mapping_checks: bool,
@@ -195,7 +170,7 @@ def _preflight_for_input(
     detailed_checks = http_mapping_checks or http_request_checks
     if not isinstance(workflow, dict):
         raise ValueError("workflow document must be a JSON object")
-    errors = validate_workflow_structured(_http_review_document(workflow) if http_request_checks else workflow)
+    errors = validate_workflow_structured(http_review_document(workflow) if http_request_checks else workflow)
     if errors:
         raise ValueError(str(errors[0]["message"]))
     raw_nodes = workflow.get("nodes", [])
@@ -479,6 +454,37 @@ def _http_mapping_error_code(message: str) -> str:
     return "http_mapping_invalid"
 
 
+def check_scoped_http_requests(bindings, input_value, *, issue_fields=None):
+    """Check validated HTTP bindings once; optional field tokens stay out of the wire report."""
+    if not bindings:
+        return []
+    input_value = normalize_preflight_input(input_value)
+    issues, mapped = {}, {}
+    count = 0
+    for node_id, binding in bindings.items():
+        status = _http_request_status(binding, None)  # standalone; no service policy to infer
+        issue, fields = (None, ()) if status == "configured" else HTTP_REQUEST_PREFLIGHT_ISSUES[status]
+        if issue is not None and issue_fields is not None:
+            issue_fields[node_id] = fields
+        issues[node_id] = issue
+        if issue is None:
+            request = binding["request"]
+            mappings = request.get("input_mapping", [])
+            if len(mappings) > MAX_WORKFLOW_PREFLIGHT_MAPPINGS:
+                raise ValueError("gate HTTP request check exceeds the per-node mapping limit")
+            if mappings:
+                mapped[node_id] = request
+                count += len(mappings)
+    _check_mapping_budget(input_value, count)
+    for node_id, request in mapped.items():
+        issue, index = _http_mapping_failure(request, input_value)
+        issues[node_id] = issue
+        if issue is not None and issue_fields is not None:
+            issue_fields[node_id] = _mapping_failure_field(issue, index)
+    return [{"node_id": node_id, "status": "blocked" if issue else "passed", "issue": issue}
+            for node_id, issue in issues.items()]
+
+
 def build_workflow_release_preflight(workflow: Dict[str, object]) -> Dict[str, object]:
     """Validate one unpublished Workflow DSL document without storing it.
 
@@ -600,6 +606,7 @@ def _validate_target_record(
 def render_workflow_preflight_text(
     preflight: Dict[str, object], *, input_schema: object = None, local_nodes: Sequence[Dict[str, object]] = (),
     local_input: Optional[Dict[str, object]] = None, mapping_hints: Optional[MappingHints] = None,
+    generated_skill_step: bool = False,
 ) -> str:
     """Render a validated report, with optional hints from the exact local draft and input."""
 
@@ -619,6 +626,9 @@ def render_workflow_preflight_text(
             input_report["unknown_property_count"],
         ),
     ]
+    if generated_skill_step:
+        lines.insert(1, "Skill: no authored steps were selected. The only process step is the generated review step. "
+                        "Use --require-ordered-steps to reject it and see how to fix the source.")
     if input_report["status"] == "invalid":
         path = input_report.get("error_path")
         if not isinstance(path, list) or not 1 <= len(path) <= 16 or path[0] != "input":

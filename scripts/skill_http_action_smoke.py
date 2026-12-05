@@ -6,13 +6,18 @@ import json
 import os
 import sqlite3
 from contextlib import closing
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
+
+try:
+    from .smoke_http_fixture import HTTPServer
+except ImportError:
+    from smoke_http_fixture import HTTPServer
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -71,6 +76,20 @@ def main():
                     raise RuntimeError('Skill HTTP action CLI qualification failed')
                 return json.loads(result.stdout)
             origin = 'http://127.0.0.1:' + str(server.server_port)
+            for connector in ('http', 'http_assert'):
+                invalid = {'request': {'url': 'HTTP://private-url-canary.invalid/path'}}
+                if connector == 'http_assert':
+                    invalid['assertions'] = [{'path': '/ready', 'equals': True}]
+                invalid_skill = root / 'invalid-scheme.md'
+                protected_output = root / 'existing-workflow.json'
+                invalid_skill.write_text('## Steps\n1. Check <!-- skill2workflow: ' + connector + ' '
+                                         + json.dumps(invalid) + ' -->\n', encoding='utf-8')
+                protected_output.write_text('existing-reviewed-artifact', encoding='utf-8')
+                refusal = invoke('compile', str(invalid_skill), '-o', str(protected_output))
+                if (refusal.returncode == 0 or 'private-url-canary' in refusal.stdout + refusal.stderr
+                        or protected_output.read_text(encoding='utf-8') != 'existing-reviewed-artifact'
+                        or server.events):
+                    raise RuntimeError('Skill HTTP scheme refusal qualification failed')
             action = {'request': {'method': 'POST', 'url': origin + '/tasks', 'allowed_origins': [origin],
                                   'body': {'source': 'workflow'}, 'input_mapping': [
                                       {'from': '/input/record_id', 'to': '/body/id'},
@@ -150,7 +169,7 @@ def main():
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
-    print(json.dumps({'ok': True, 'installed': bool(args.executable), 'cases_verified': 7}))
+    print(json.dumps({'ok': True, 'installed': bool(args.executable), 'cases_verified': 9}))
     return 0
 
 

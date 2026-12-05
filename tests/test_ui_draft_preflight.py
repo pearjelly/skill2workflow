@@ -50,6 +50,78 @@ def post(payload, path=PATH, headers=None, raw=None):
 
 
 class DraftInputPreflightTests(TestCase):
+    def test_editor_can_request_the_checked_mapping_index_without_changing_the_wire_report(self):
+        from skill2workflow.connectors import _mapped_http_request
+
+        draft = workflow()
+        assertion = next(n for n in draft['nodes'] if (n.get('connector') or {}).get('id') == 'http_assert')
+        request = assertion['connector']['request']
+        draft['input_schema']['properties']['lookup'] = {'type': 'object', 'properties': {'id': {'type': 'string'}}}
+        request['input_mapping'].append({'from': '/input/lookup', 'to': '/query/private-target'})
+        supplied = {'record_id': 'one', 'title': 'demo', 'lookup': {'id': 'private-value'}}
+        media = 'application/vnd.skill2workflow.draft-mapping-review.v1+json'
+        for version in ('0.2.0', '0.3.0'):
+            payload = {'workflow': draft, 'input': supplied, 'report_version': version}
+            status, headers, plain = post(payload)
+            self.assertEqual(status, 200)
+            self.assertTrue(headers['Content-Type'].startswith('application/json'))
+            with patch('skill2workflow.preflight._mapped_http_request', wraps=_mapped_http_request) as mapped, \
+                    patch('skill2workflow.connectors._open_http_request') as transport:
+                status, headers, raw = post(payload, headers={'Accept': media + ', application/json'})
+                self.assertEqual(mapped.call_count, 2)  # One pass on each of the two HTTP nodes.
+                transport.assert_not_called()
+            self.assertEqual(status, 200)
+            self.assertEqual(headers['Content-Type'].split(';')[0], media)
+            self.assertEqual(json.loads(raw), {'report': json.loads(plain), 'mapping_indices': [1]})
+            self.assertNotIn(b'private-', raw)
+            self.assertEqual(post(payload, headers={'Accept': media + ';q=0, application/json'})[2], plain)
+        request['input_mapping'][1]['from'] += '/id'
+        result = json.loads(post(payload, headers={'Accept': media})[2])
+        self.assertTrue(result['report']['ready'])
+        self.assertEqual(result['mapping_indices'], [])
+
+    def test_editor_mapping_indices_follow_the_capped_display_order(self):
+        draft = workflow()
+        draft.pop('input_schema')
+        action = next(n for n in draft['nodes'] if (n.get('connector') or {}).get('id') == 'http')
+        del action['connector']['request']  # Static issue is displayed first.
+        gate = next(n for n in draft['nodes'] if n['type'] == 'human_gate')
+        gate['connector']['request'] = {'input_mapping': [{'from': '/input/custom', 'to': '/custom'}]}
+        assertion = next(n for n in draft['nodes'] if (n.get('connector') or {}).get('id') == 'http_assert')
+        assertion['connector']['request']['input_mapping'] = [
+            {'from': '/input/missing', 'to': f'/query/q{i}'} for i in range(70)]
+        payload = {'workflow': draft, 'report_version': '0.3.0'}
+        media = 'application/vnd.skill2workflow.draft-mapping-review.v1+json'
+        raw = post(payload, headers={'Accept': media})[2]
+        result = json.loads(raw)
+        self.assertEqual(result['report'], json.loads(post(payload)[2]))
+        issues = result['report']['issues']
+        self.assertEqual([issue['node_id'] for issue in issues[:2]], [action['id'], gate['id']])
+        self.assertEqual(result['mapping_indices'], [None, None] + list(range(62)))
+        self.assertEqual([issue['path'][-2] for issue in issues[2:]], list(range(62)))
+
+    def test_array_mapping_indices_match_preflight_without_exposing_input(self):
+        cases = [('²', True, False), ('9' * 5000, True, False),
+                 ('0' * 5000, True, True), ('²', False, True)]
+        for token, required, ready in cases:
+            draft = workflow()
+            draft.pop('input_schema', None)
+            call = next(node for node in draft['nodes'] if node.get('connector', {}).get('id') == 'http')
+            call['connector']['request']['input_mapping'] = [
+                {'from': '/input/items/' + token, 'to': '/body/id', 'required': required}]
+            supplied = {'items': ['private-value-canary'], 'record_id': 'synthetic-id'}
+            before = copy.deepcopy((draft, supplied))
+            with self.subTest(token=token[:4], required=required), \
+                    patch('skill2workflow.connectors._open_http_request') as transport:
+                status, headers, raw = post({'workflow': draft, 'input': supplied})
+                self.assertEqual(status, 200)
+                self.assertEqual(headers['Cache-Control'], 'no-store')
+                self.assertEqual(json.loads(raw), build_workflow_preflight(draft, supplied, input_present=True))
+                self.assertEqual(json.loads(raw)['ready'], ready)
+                self.assertNotIn(b'private-value-canary', raw)
+                transport.assert_not_called()
+            self.assertEqual((draft, supplied), before)
+
     def test_editor_input_review_wiring_is_ephemeral_and_requires_source(self):
         page = (ROOT / 'web/index.html').read_text(encoding='utf-8')
         app = (ROOT / 'web/app.js').read_text(encoding='utf-8')
@@ -70,8 +142,11 @@ class DraftInputPreflightTests(TestCase):
 
     def test_installed_gate_requires_all_case_and_module_evidence(self):
         from scripts import package_smoke
-        complete = {'ok': True, 'installed': True, 'cases_verified': 13, 'module_served': True, 'diagnostics_verified': 8}
-        for value in (complete, {}, dict(complete, cases_verified=5), dict(complete, module_served=False), dict(complete, diagnostics_verified=0)):
+        complete = {'ok': True, 'installed': True, 'cases_verified': 26, 'module_served': True,
+                    'diagnostics_verified': 8, 'http_mapping_cases_verified': 7, 'http_request_cases_verified': 2}
+        for value in (complete, {}, dict(complete, cases_verified=17), dict(complete, module_served=False),
+                      dict(complete, diagnostics_verified=0), dict(complete, http_mapping_cases_verified=0),
+                      dict(complete, http_request_cases_verified=0)):
             with patch('scripts.package_smoke._run', return_value=json.dumps(value)):
                 if value == complete:
                     self.assertTrue(package_smoke._qualify_installed_draft_input_ui(Path('/repo'), Path('/bin/cli'), Path('/isolated')))

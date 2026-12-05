@@ -1,5 +1,14 @@
 # Interrupted Run Recovery
 
+Lease-owned approval continuations retain an invocation-local execution ticket.
+Finishing an older request for the same run cannot clear a newer thread's
+ticket; takeover still fences that newer writer and prevents its successor
+nodes from starting. A SQLite resume claim also compares the waiting snapshot
+under its existing immediate transaction, refusing an old snapshot after a
+different decision reaches another gate. These controls do not undo a provider
+effect already sent or make JSON storage concurrent; see
+[human decisions](human-approval.md) for conflict and refresh behavior.
+
 Loop 49 makes service-process loss explicit instead of leaving a run permanently
 `running`. When a replacement service acquires the persisted scheduler lease, it
 marks active executions owned by the lost process as `interrupted`. This status
@@ -18,17 +27,31 @@ Every service-owned run attempt has a row in the additive SQLite
 - `owner_id` is the process-unique owner of the scheduler lease;
 - `execution_id` is a unique execution ticket for one initial run or resume;
 - `active`, `released`, and `interrupted` are the only ticket states;
-- claim, run-state persistence, and ticket release occur in the same SQLite
-  transaction.
+- initial run creation includes its ticket, and execution state saves update
+  the ticket in the same SQLite transaction.
 
 The HTTP control plane and recurring dispatcher share one owner identity. A run
 holds an active execution ticket only while it is executing. Entering `waiting`,
 `completed`, `failed`, or `cancelled` releases the ticket. Resuming a waiting run
-claims a new ticket.
+claims a new ticket before saving the decision. If the lease is lost in
+that gap, the run still has the original waiting event and no committed
+decision. Startup admits this recoverable pair only when the latest event
+matches the waiting node. Takeover releases the abandoned ticket without
+interrupting the waiting run or recording an approval. A fresh decision
+must still be reviewed and submitted.
 
-Takeover changes every foreign active ticket and its run state before dispatch can
-resume. The long-running service applies this mutation in fixed 100-row SQLite
-transactions and renews the scheduler lease between full batches. The ticket
+Cancellation and deadline expiry of a waiting run now release a claimed but
+unsaved approval ticket in the same transaction as the terminal state. For
+older state that left the ticket active, recovery recognizes only a matching
+durable cancellation or deadline-sweep event; it releases the ticket without
+changing the outcome or adding a decision.
+
+Takeover resolves every foreign active ticket before dispatch can resume.
+It marks runs that had started executing as interrupted, and leaves verified
+waiting or terminal outcomes unchanged. The service processes at most 100
+tickets per SQLite transaction, including tickets it only releases, and renews
+the scheduler lease between full batches. It checks ownership after taking the
+run writer lock, before it can change another owner's run. The ticket
 then provides fencing: a delayed write from the old process is rejected and
 cannot replace `interrupted` with a stale success or failure snapshot. Owner
 identities and ticket values are not copied into run JSON, audit events, metrics,
@@ -36,8 +59,9 @@ or the control snapshot.
 
 Acquiring a lease alone does not make a standby ready. An internal completion
 barrier keeps readiness false and recurring dispatch inactive until takeover
-recovery and audit reconciliation finish. Lease loss, recovery failure, and
-shutdown clear activation; this introduces no automatic replay or retry.
+recovery and audit reconciliation finish. If a different owner takes the
+lease during activation, the instance returns to standby and can try takeover
+again once the lease is available. This does not retry any workflow execution.
 
 Foreign active-execution rows are read through the SQLite cursor and converted one
 at a time. Recovery therefore avoids materializing the full execution ledger or
@@ -48,9 +72,17 @@ After takeover, control-plane audit reconciliation streams the durable
 `interrupted` run states and checks each `(run_id, run_interrupted)` projection
 with a bounded existence query. The long-running service scans and repairs
 those projections in the same fixed 100-row cursor batches, renewing the
-scheduler lease between full pages. It does not reload the complete run table
+scheduler lease between full pages and checking it again after acquiring the
+audit writer lock. It does not reload the complete run table
 or audit history during service startup, so an old interrupted-run backlog
 cannot turn recovery into an unbounded diagnostic read or lease-held repair.
+
+This is not a reconstruction of all control-audit history. A decision or
+connector event can be durable in run state even when the corresponding control
+audit append did not finish. Missing control-audit rows do not prove that an
+approval or provider operation never happened. Inspect the durable run-detail
+events and provider evidence before deciding what to do; do not infer a retry
+from the missing audit row.
 
 The direct control-plane recovery method retains its complete-batch behavior
 for local compatibility. The service path uses the cursor form, and the
@@ -76,6 +108,8 @@ process's runs.
 During graceful drain, the HTTP listener waits for in-flight request threads before
 the scheduler lease is released. This lets the current connector result reach its
 normal durable state and prevents a standby from misclassifying healthy work.
+The scheduler also stops admitting deadline sweeps and drains any admitted
+sweep before stopping its heartbeat and releasing the lease.
 After `SIGKILL`, machine loss, or an unrecoverable process exit, the old lease
 expires; the standby acquires it, recovers stale schedule claims, and then marks
 foreign active executions `interrupted`.
@@ -84,6 +118,17 @@ This is crash detection, not exactly-once execution. There is an unavoidable
 interval between sending an external request and durably saving its response.
 
 ## Operator workflow
+
+On a running or standby service, start with the redacted history:
+
+```bash
+skill2workflow service-run-events "$RUN_ID" --service-url "$SERVICE_URL" \
+  --auth-token-file "$TOKEN_FILE" --format text
+```
+
+Follow the printed `--before-sequence` back to the connector start if
+necessary. A start without a finish does not tell you whether the provider
+committed. See [how to read the pages](run-detail.md#read-earlier-run-events-from-the-service).
 
 Inspect affected runs and compact audit evidence:
 
@@ -107,6 +152,13 @@ For each interrupted run:
 4. create a separately reviewed follow-up or compensation workflow when needed;
 5. do not edit the authoritative run into a guessed success state.
 
+If the original trigger reply was lost, first look up its receipt with the
+same original arguments. When the receipt cannot be confirmed, use
+[`service-trigger --find-run --format text`](api-reference.md#remote-trigger--find-a-run-when-the-receipt-was-not-saved)
+to locate the exact request's saved run. An interrupted run remains an
+unknown external outcome. Neither lookup submits a trigger; do not retry
+under a new key based on a missing receipt or a found run.
+
 `cancel-run` rejects an already interrupted run. Cancellation cannot retract an
 external request whose outcome is unknown.
 
@@ -120,6 +172,10 @@ credential, or provider response.
 
 Verified backup/restore preserves and validates the optional `run_executions`
 table. Its exact columns are checked so malformed ownership state fails closed.
+The copy also preserves saved trigger/dispatch lookup bindings and uncertain
+dispatch reviews. See [investigating a backup after an interruption](backup-restore.md#investigate-a-backup-after-an-interrupted-request)
+for the difference between a verified backup, a refused cutover and a private
+diagnostic copy.
 
 After investigation and the applicable retention period, use policy
 `skill2workflow-retention-policy-0.3.0`. It adds `interrupted` to the exact terminal
@@ -136,11 +192,59 @@ python3 scripts/interrupted_recovery_smoke.py \
   --work-dir /tmp/skill2workflow-interrupted-recovery
 ```
 
-The drill lets a local provider commit one side effect, sends `SIGKILL` to the
-service before its response is persisted, starts a standby, waits for lease
-takeover, and proves: one provider attempt, zero successor attempts, one
-`run_interrupted` event and audit record, a fenced execution ticket, preserved
-waiting work, and the fixed aggregate metric.
+Choose a new or empty dedicated directory outside the repository. Reuse is
+allowed only with the exact regular-file
+`.skill2workflow-interrupted-recovery-smoke` marker. An owned rerun clears prior
+drill outputs, so retain needed evidence separately. Old unmarked directories,
+target symlinks, root/home/repository paths and wrong markers are refused before
+token/config writes or provider/service startup; old evidence is not adopted.
+New/adopted directories use `0700` and marker/lock files `0600` on POSIX. One exclusive local
+lease remains held through process teardown and evidence publication. A busy
+runner returns `smoke work_dir is already in use` without changing its files;
+wait for the owner instead of deleting the lock. Success JSON is printed only
+after release is confirmed. Keep the path and trusted parent stable: this is
+cooperating-process and accidental-reset protection, not hostile filesystem or
+distributed locking. Never point this disposable drill at real service state.
+
+The drill waits for a local synthetic provider to receive one manual and one
+scheduled request, then sends `SIGKILL` to the service before either response
+is persisted. Before any standby starts, `backup-readiness` and `backup`
+both refuse the unexpired lease. Once it expires, a verified backup retains
+both `running` executions, their active tickets, and the `claimed` dispatch
+without copying the lease. The audit guard refuses this backup for cutover.
+A separate synthetic diagnostic copy takes over first: both runs become
+`interrupted`, the original dispatch becomes `uncertain`, and the existing
+read-only lookups find the original run IDs. The source remains unrecovered
+until its own standby starts; the copy does not change the source or send a
+provider request.
+
+The drill then starts a standby against the original workspace. Both runs get
+one `run_interrupted` event and audit record, their execution tickets are
+fenced, unrelated waiting work is preserved, and the aggregate metric reports
+both interruptions.
+It also exercises the actual CLI: the original reply is unconfirmed,
+`--receipt-only` cannot reconstruct a receipt, and `--find-run` locates the
+same interrupted run in JSON and text without changing the run or audit
+history. As a negative assertion only on the isolated fixture, the drill
+checks that resending the original key is refused and creates no second run.
+The scheduled dispatch is `uncertain`, with no run ID in its dispatch record.
+The read-only dispatch lookup locates the exact `interrupted` run in JSON and
+text. An explicit `no_conclusion` review is recorded and audited separately;
+it leaves the dispatch uncertain and does not create a run.
+
+The drill stops that standby and verifies a second backup of the recovered
+workspace. The clean-audit guard refuses to publish because the crash left
+missing audit events in both interrupted runs. The offline scan of a separate
+diagnostic restore reports the same differences. The drill also starts this
+synthetic loopback copy, checks that the running service uses the copied
+workspace, and repeats the read-only lookups. The normal readiness checks
+pass but `service-go-live-check --require-clean-run-audit` blocks cutover
+because of the two runs with missing audit evidence. Both interrupted runs, the
+unconfirmed receipt, the uncertain dispatch and its review, and the waiting
+run are preserved. The original workspace and sealed backup are unchanged by
+the restore and inspection. Across the whole drill the provider sees one
+attempt per original request and zero successor attempts. This is diagnostic
+evidence, not permission to start a real unguarded restore with live traffic.
 
 ## Explicit boundary
 

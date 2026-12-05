@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/quickstart-preview-0.1.0.schema.json",
+  "title": "Local Quickstart preview with an optional guard for initialization",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "preflight", "preview_checksum"],
+  "properties": {
+    "schema_version": {"const": "skill2workflow-quickstart-preview-0.1.0"},
+    "preflight": {"$ref": "workflow-preflight-0.1.0.schema.json"},
+    "preview_checksum": {"type": ["string", "null"]}
+  },
+  "if": {"properties": {"preflight": {"properties": {"ready": {"const": true}}}}},
+  "then": {"properties": {"preview_checksum": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64}}},
+  "else": {"properties": {"preview_checksum": {"type": "null"}}}
+}

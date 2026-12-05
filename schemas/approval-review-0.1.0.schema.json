@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/approval-review-0.1.0.schema.json",
+  "title": "Local SQLite approval review",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "status", "run", "waiting_event_sequence", "operator_commands"],
+  "properties": {
+    "schema_version": {"const": "skill2workflow-approval-review-0.1.0"},
+    "status": {"enum": ["ready_for_review", "not_waiting", "waiting_evidence_unavailable"]},
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run_id", "workflow_id", "workflow_version", "status", "current_node"],
+      "properties": {
+        "run_id": {"type": "string", "pattern": "^run_[A-Za-z0-9_-]{1,123}$"},
+        "workflow_id": {"type": "string", "maxLength": 256},
+        "workflow_version": {"type": "string", "maxLength": 256},
+        "status": {"enum": ["created", "running", "waiting", "completed", "failed", "cancelled", "interrupted"]},
+        "current_node": {"type": "string", "maxLength": 256}
+      }
+    },
+    "waiting_event_sequence": {
+      "oneOf": [{"type": "null"}, {"type": "integer", "minimum": 1, "maximum": 1000000000}]
+    },
+    "operator_commands": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["inspect_run"],
+      "properties": {
+        "inspect_run": {"$ref": "#/$defs/argv", "minItems": 8, "maxItems": 8},
+        "approve_run": {"$ref": "#/$defs/argv", "minItems": 10, "maxItems": 10},
+        "reject_run": {"$ref": "#/$defs/argv", "minItems": 11, "maxItems": 11}
+      }
+    }
+  },
+  "$defs": {
+    "argv": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 4096}}
+  },
+  "if": {"properties": {"status": {"const": "ready_for_review"}}},
+  "then": {
+    "properties": {
+      "run": {"properties": {"status": {"const": "waiting"}}},
+      "waiting_event_sequence": {"type": "integer"},
+      "operator_commands": {"required": ["approve_run", "reject_run"]}
+    }
+  },
+  "else": {
+    "properties": {
+      "waiting_event_sequence": {"type": "null"},
+      "operator_commands": {"maxProperties": 1}
+    }
+  }
+}

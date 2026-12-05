@@ -12,6 +12,23 @@ from ._json_values import encode_finite_json
 LiteGraph = Dict[str, object]
 Workflow = Dict[str, object]
 RunState = Dict[str, object]
+LITEGRAPH_FORMAT_VERSION = "skill2workflow-litegraph-0.1.0"
+_EDITOR_NUMBER = re.compile(r"(-?)([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]+))?")
+
+
+def litegraph_workflow_header(workflow: Workflow) -> Dict[str, object]:
+    """The reviewable workflow label carried alongside the graph's embedded DSL."""
+    meta = workflow.get("workflow", {})
+    if not isinstance(meta, dict):
+        meta = {}
+    return {
+        "id": meta.get("id", "workflow"),
+        "name": meta.get("name", "workflow"),
+        "version": meta.get("version", "0.1.0"),
+        "status": meta.get("status", "draft"),
+        "description": meta.get("description", ""),
+        "entry": workflow.get("entry", "start"),
+    }
 
 
 def workflow_to_litegraph(
@@ -61,9 +78,6 @@ def workflow_to_litegraph(
         _attach_output_link(graph_nodes[source_graph_id - 1], source_slot, last_link_id)
         _attach_input_link(graph_nodes[target_graph_id - 1], target_slot, last_link_id)
 
-    workflow_meta = workflow.get("workflow", {})
-    if not isinstance(workflow_meta, dict):
-        workflow_meta = {}
     extra = {
         "source_schema_version": workflow.get("schema_version"),
         "truth_source": "workflow_dsl",
@@ -73,15 +87,8 @@ def workflow_to_litegraph(
         extra["run_overlay"] = _run_overlay_summary(run_state, overlay_by_node)
 
     return {
-        "version": "skill2workflow-litegraph-0.1.0",
-        "workflow": {
-            "id": workflow_meta.get("id", "workflow"),
-            "name": workflow_meta.get("name", "workflow"),
-            "version": workflow_meta.get("version", "0.1.0"),
-            "status": workflow_meta.get("status", "draft"),
-            "description": workflow_meta.get("description", ""),
-            "entry": workflow.get("entry", "start"),
-        },
+        "version": LITEGRAPH_FORMAT_VERSION,
+        "workflow": litegraph_workflow_header(workflow),
         "last_node_id": len(graph_nodes),
         "last_link_id": last_link_id,
         "nodes": graph_nodes,
@@ -233,7 +240,7 @@ def _compact_trigger(run_state: RunState) -> Dict[str, object]:
     }
 
 
-def apply_litegraph_edits_to_workflow(workflow: Workflow, graph: LiteGraph, *, preserve_http_draft: bool = False) -> Workflow:
+def apply_litegraph_edits_to_workflow(workflow: Workflow, graph: LiteGraph, *, preserve_http_draft=False) -> Workflow:
     """Apply safe LiteGraph parameter edits back to Workflow DSL.
 
     This write-back intentionally preserves workflow topology. Node ids, edges,
@@ -244,6 +251,7 @@ def apply_litegraph_edits_to_workflow(workflow: Workflow, graph: LiteGraph, *, p
     workflow_nodes = _workflow_nodes(workflow)
     graph_nodes = _graph_nodes(graph)
     _assert_matching_node_ids(workflow_nodes, graph_nodes)
+    _assert_matching_node_types(workflow_nodes, graph_nodes)
     _assert_matching_topology(workflow, graph)
 
     graph_by_workflow_id = {
@@ -269,7 +277,7 @@ def apply_litegraph_edits_to_workflow(workflow: Workflow, graph: LiteGraph, *, p
             if "timeout_ms" in properties:
                 _apply_node_timeout_edit(node, properties.get("timeout_ms"))
             _apply_action_edits(node, properties.get("action"))
-            _apply_retry_edits(node, properties.get("retry"))
+            _apply_retry_edits(node, properties.get("retry"), declare=properties.get("declare_retry") is True)
             _apply_connector_edits(node, properties.get("connector"), preserve_http_draft)
     return updated
 
@@ -309,22 +317,36 @@ def _action_kind_supports_key(kind: object, key: str) -> bool:
     )
 
 
-def _apply_retry_edits(node: Dict[str, object], graph_retry: object) -> None:
+def _apply_retry_edits(node: Dict[str, object], graph_retry: object, *, declare: bool = False) -> None:
     retry = node.get("retry")
-    if retry is None or graph_retry is None:
+    creating = retry is None
+    if graph_retry is None:
         return
+    if creating:
+        # Values in older visual graphs never introduced a source retry policy.
+        if not declare or node.get("type") != "tool_call":
+            return
+        retry = {}
     if not isinstance(retry, dict) or not isinstance(graph_retry, dict):
         raise ValueError(f"{node['id']} retry must remain an object")
-    if "max_attempts" in graph_retry:
-        retry["max_attempts"] = _non_negative_int(graph_retry["max_attempts"], f"{node['id']} retry.max_attempts")
-    if "backoff_ms" in graph_retry:
-        backoff_ms = _non_negative_int(graph_retry["backoff_ms"], f"{node['id']} retry.backoff_ms")
-        if backoff_ms > 60000:
+    for key in ("max_attempts", "backoff_ms"):
+        if key not in graph_retry:
+            continue
+        if graph_retry[key] is None:
+            # Keep an existing legacy null, but encode a new inheritance choice
+            # as omission, as required by the published Workflow DSL schema.
+            if retry.get(key) is not None:
+                del retry[key]
+            continue
+        value = _non_negative_int(graph_retry[key], f"{node['id']} retry.{key}")
+        if key == "backoff_ms" and value > 60000:
             raise ValueError(f"{node['id']} retry.backoff_ms must be at most 60000")
-        retry["backoff_ms"] = backoff_ms
+        retry[key] = value
+    if creating and retry:
+        node["retry"] = retry
 
 
-def _apply_connector_edits(node: Dict[str, object], graph_connector: object, preserve_http_draft: bool) -> None:
+def _apply_connector_edits(node: Dict[str, object], graph_connector: object, preserve_http_draft=False) -> None:
     connector = node.get("connector")
     if connector is None or graph_connector is None:
         return
@@ -342,24 +364,24 @@ def _apply_connector_edits(node: Dict[str, object], graph_connector: object, pre
     request = connector.setdefault("request", {})
     if not isinstance(request, dict):
         raise ValueError(f"{node['id']} connector.request must remain an object")
-    for key, expected in (("method", str), ("url", str), ("headers", dict)):
+    for key in ("method", "url", "headers"):
         if key not in graph_request:
             continue
         value = graph_request[key]
-        if not isinstance(value, expected):
-            if (preserve_http_draft and key in request
-                    and encode_finite_json(value, label=key) == encode_finite_json(request[key], label=key)):
+        if not isinstance(value, dict if key == "headers" else str):
+            # Ordinary Python equality equates True and 1, even inside lists.
+            # An unchanged legacy value can pass through, but not a new one.
+            if (preserve_http_draft and key in request and type(request[key]) is type(value)
+                    and encode_finite_json(request[key], label="source HTTP field")
+                    == encode_finite_json(value, label="graph HTTP field")):
                 continue
-            required = "an object" if key == "headers" else "a string"
-            raise ValueError(f"{node['id']} connector.request.{key} must be {required}")
+            expected = "an object" if key == "headers" else "a string"
+            raise ValueError(f"{node['id']} connector.request.{key} must be {expected} when changed")
         request[key] = copy.deepcopy(value)
     if "body" in graph_request:
         request["body"] = copy.deepcopy(graph_request["body"])
     if "timeout_ms" in graph_request:
-        request["timeout_ms"] = _non_negative_int(
-            graph_request["timeout_ms"],
-            f"{node['id']} connector.request.timeout_ms",
-        )
+        _apply_http_timeout_edit(request, graph_request["timeout_ms"], f"{node['id']} connector.request.timeout_ms")
     if "response_mode" in graph_request:
         response_mode = graph_request.get("response_mode")
         if not isinstance(response_mode, str) or response_mode not in {"full", "metadata"}:
@@ -374,11 +396,51 @@ def _apply_connector_edits(node: Dict[str, object], graph_connector: object, pre
         request["allowed_origins"] = copy.deepcopy(allowed_origins)
 
 
+def _apply_http_timeout_edit(request: dict, value: object, label: str) -> None:
+    # DSL 0.1 accepts legacy scalar request timeouts. The graph also carries
+    # them on layout-only edits; do not reinterpret the runtime's source value.
+    previous = request.get("timeout_ms")
+    if ("timeout_ms" in request and type(previous) is type(value)
+            and type(value) in (type(None), bool, str, int, float)
+            and (previous.hex() == value.hex() if type(value) is float else previous == value)):
+        return
+    request["timeout_ms"] = _non_negative_int(value, label)
+
+
+def editor_integer_text(text: str) -> Optional[int]:
+    """Exact integer text accepted by the browser inspector's exactIntegerInput."""
+    if len(text) > 256:
+        return None
+    match = _EDITOR_NUMBER.fullmatch(text)
+    if not match:
+        return None
+    sign, whole, fraction, exponent = match.groups()
+    fraction = fraction or ""
+    if not (whole or fraction):
+        return None
+    digits = (whole + fraction).lstrip("0")
+    if not digits:
+        return 0  # Includes negative zero, regardless of exponent.
+    significant = digits.rstrip("0")
+    scale = int(exponent or "0") - len(fraction) + len(digits) - len(significant)
+    # Bound the result before expanding any exponent, without using a float.
+    if sign or scale < 0 or len(significant) + scale > 16:
+        return None
+    number = int(significant + "0" * scale)
+    return number if number <= 2**53 - 1 else None
+
+
 def _non_negative_int(value: object, label: str) -> int:
+    if type(value) not in (int, str, float) or (type(value) is float and not value.is_integer()):
+        raise ValueError(f"{label} must be a non-negative integer")
     try:
         integer = int(value)
     except (TypeError, ValueError):
-        raise ValueError(f"{label} must be a non-negative integer") from None
+        # Keep established integer spellings and the DSL's native int range.
+        # Portable decimal/exponent text is an additional *graph edit* syntax.
+        integer = editor_integer_text(value) if isinstance(value, str) else None
+        if integer is None:
+            raise ValueError(f"{label} must be a non-negative integer") from None
     if integer < 0:
         raise ValueError(f"{label} must be a non-negative integer")
     return integer
@@ -449,19 +511,34 @@ def _assert_matching_node_ids(
         raise ValueError("graph node set does not match workflow DSL")
 
 
-def _assert_matching_topology(workflow: Workflow, graph: LiteGraph) -> None:
+def _assert_matching_node_types(
+    workflow_nodes: List[Dict[str, object]], graph_nodes: List[Dict[str, object]]
+) -> None:
+    source = {str(node["id"]): str(node.get("type") or "step") for node in workflow_nodes}
+    for node in graph_nodes:
+        properties = node["properties"]
+        expected = source[str(properties["workflow_node_id"])]
+        graph_type = node.get("type")
+        property_type = properties.get("node_type")
+        # Older graphs may omit these view fields. Explicit contradictions are
+        # not safe to present as the source node's execution identity.
+        if (graph_type is not None and graph_type != f"skill2workflow/{expected}") or (
+            property_type is not None and property_type != expected
+        ):
+            raise ValueError("graph node type does not match workflow DSL")
+
+
+def workflow_branch_connections(workflow: Workflow) -> Iterable[Tuple[str, str, str]]:
+    """Yield one (source, target, branch) per DSL edge in its visual projection."""
     workflow_nodes = _workflow_nodes(workflow)
-    workflow_edges = _workflow_edges(workflow, workflow_nodes)
-    expected = {
-        (
-            str(edge["from"]),
-            str(edge["to"]),
-            _edge_label(edge),
-        )
-        for edge in workflow_edges
-    }
-    actual = _graph_edge_set(graph)
-    if expected != actual:
+    node_by_id = {str(node["id"]): node for node in workflow_nodes}
+    for edge in _workflow_edges(workflow, workflow_nodes):
+        source = str(edge["from"])
+        yield source, str(edge["to"]), _edge_label(edge, node_by_id.get(source, {}))
+
+
+def _assert_matching_topology(workflow: Workflow, graph: LiteGraph) -> None:
+    if set(workflow_branch_connections(workflow)) != _graph_edge_set(graph):
         raise ValueError("graph topology does not match workflow DSL")
 
 
@@ -642,11 +719,17 @@ def _source_slot(edge: Dict[str, object], source_node: Dict[str, object]) -> int
     return output_names.index(label) if label in output_names else 0
 
 
-def _edge_label(edge: Dict[str, object]) -> str:
-    label = str(edge.get("label") or "").lower()
-    if label in {"failure", "fallback", "default"} or re.fullmatch(r"branch_[0-9]+", label):
-        return label
-    return "success"
+def _edge_label(edge: Dict[str, object], source_node: Dict[str, object]) -> str:
+    """Use the same branch slot for topology checks as for visualization."""
+    if source_node.get("type") == "decision":
+        names = _decision_output_names(source_node)
+        return names[_source_slot(edge, source_node)] if names else "default"
+    names = _output_names(
+        bool(source_node.get("on_success")),
+        bool(source_node.get("on_failure")),
+        bool(source_node.get("on_fallback")),
+    )
+    return names[_source_slot(edge, source_node)] if names else "success"
 
 
 def _attach_output_link(node: Dict[str, object], source_slot: int, link_id: int) -> None:

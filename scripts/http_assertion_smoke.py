@@ -9,7 +9,35 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
+
+try:
+    from .smoke_http_fixture import HTTPServer
+except ImportError:
+    from smoke_http_fixture import HTTPServer
+
+
+CASES = (
+    ('ready', 'ready', True, 'true', True),
+    ('unready', 'ready', True, 'false', False),
+    ('decimal', 'number', 0.1, '0.1', True),
+    ('integer-decimal', 'number', 1, '1e0', True),
+    ('rounded-integer', 'number', 9007199254740992, '9007199254740993.0', False),
+    ('underflow', 'number', 0, '1e-9999', False),
+    ('rounded-fraction', 'number', 0.1, '0.10000000000000001', False),
+    ('tiny-equal', 'number', 5e-324, '5e-324', True),
+    ('source-integer', 'number', 9007199254740993, '9007199254740993.0', True),
+    ('source-negative-integer', 'number', -9007199254740993, '-9007199254740993.0', True),
+)
+SOURCE_NUMBER_LITERALS = {
+    'source-integer': '9007199254740993.0',
+    'source-negative-integer': '-9007199254740993.0',
+}
+PRECISION_REFUSALS = (
+    '## Steps\n1. private-source-canary <!-- skill2workflow: http_assert {"request":{"url":"https://example.invalid/check"},"assertions":[{"path":"/amount","equals":1e-9999}]} -->\n',
+    '## Steps\n1. private-source-canary <!-- skill2workflow: http {"request":{"url":"https://example.invalid/send","body":{"amount":1e-9999}}} -->\n',
+    '<!-- skill2workflow: input_schema {"type":"object","properties":{"amount":{"type":"number","minimum":1e-9999}}} -->\n## Steps\n1. private-source-canary\n',
+)
 
 
 CASES = (

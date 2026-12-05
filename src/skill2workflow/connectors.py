@@ -15,7 +15,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from ._array_index import bounded_array_index
 from .credentials import CredentialResolutionError
-from .http_assertions import evaluate_http_assertions, validate_http_assertion_binding
+from .http_assertions import _request_target_is_wire_safe, evaluate_http_assertions, validate_http_assertion_binding
 from .agent_protocol import AGENT_PROTOCOL_VERSION, agent_node_errors, agent_request
 from .input_schema import InputSchemaValidationError, validate_trigger_input
 
@@ -282,6 +282,8 @@ class ConnectorExecutionError(Exception):
     """Raised when a connector binding cannot be executed."""
 
     mapping_index: Optional[int] = None  # Only failures inside a single HTTP mapping have an ordinal.
+
+
 
 
 class _HTTPRedirectRejected(Exception):
@@ -678,8 +680,13 @@ def _execute_http_connector(
     response_mode = _http_response_mode(request_spec.get("response_mode"))
     headers = _string_map(request_spec.get("headers"))
     _validate_http_request_metadata(url, method, headers)
+    if not _request_target_is_wire_safe(url, include_query=False):
+        raise ConnectorExecutionError("http connector request metadata is invalid")
+    request_host = _validated_http_request_host(url)
     url, body, mapping_summary = _mapped_http_request(request_spec, context)
     _validate_http_request_metadata(url, method, headers)
+    if not _request_target_is_wire_safe(url):
+        raise ConnectorExecutionError("http connector request metadata is invalid")
     _validate_http_destination(
         url,
         service_allowed_origins,
@@ -687,13 +694,14 @@ def _execute_http_connector(
         mismatch_error="http connector request URL is not in service http_allowed_origins",
     )
     _validate_http_destination(url, request_spec.get("allowed_origins"))
-    _apply_http_credentials(binding.get("credentials", []), headers, credential_provider)
-    _validate_http_request_metadata(url, method, headers)
     data = _encode_http_request_body(body)
-    if data is not None:
-        if not any(key.lower() == "content-type" for key in headers):
-            headers["Content-Type"] = "application/json"
+    _apply_http_credentials(binding.get("credentials", []), headers, credential_provider, request_host=request_host)
     _validate_http_request_metadata(url, method, headers)
+    if data is not None and not any(key.lower() == "content-type" for key in headers):
+        headers["Content-Type"] = "application/json"
+    _validate_http_request_metadata(url, method, headers)
+    if _http_wire_header_error(headers, request_host) is not None:
+        raise ConnectorExecutionError("http connector request metadata is invalid")
 
     timeout_ms = request_spec.get("timeout_ms", 5000)
     timeout = _timeout_seconds(timeout_ms)
@@ -731,9 +739,29 @@ def _execute_http_connector(
         if isinstance(error.reason, (TimeoutError, socket.timeout)):
             raise ConnectorExecutionError("http connector timed out") from error
         raise ConnectorExecutionError("http connector request failed") from error
+    except (http.client.InvalidURL, UnicodeError):
+        # Transport and hostname encoding errors can contain request values.
+        raise ConnectorExecutionError("http connector request metadata is invalid") from None
+    except http.client.HTTPException:
+        # Protocol errors can contain provider-controlled response text.
+        raise ConnectorExecutionError("http connector request failed") from None
     except OSError as error:
         # Some transports surface a raw socket/SSL error instead of URLError.
         raise ConnectorExecutionError("http connector request failed") from error
+
+
+def _encode_http_request_body(body: object) -> Optional[bytes]:
+    """Use the existing outbound JSON representation and byte limit."""
+    if body is None:
+        return None
+    try:
+        data = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        # JSON and Unicode exception text can contain request values.
+        raise ConnectorExecutionError("http connector request.body must be JSON serializable") from None
+    if len(data) > MAX_HTTP_PAYLOAD_BYTES:
+        raise _HttpRequestBodyTooLarge()
+    return data
 
 
 def _open_http_request(request: urllib.request.Request, timeout: float):
@@ -969,8 +997,13 @@ def _string_map(value: object) -> Dict[str, str]:
     return {str(key): str(item) for key, item in value.items()}
 
 
-def _apply_http_credentials(credentials: object, headers: Dict[str, str], credential_provider) -> None:
-    for name, handle, prefix in _normalize_http_credentials(credentials):
+def _apply_http_credentials(
+    credentials: object, headers: Dict[str, str], credential_provider, *, request_host: str,
+) -> None:
+    normalized = _normalize_http_credentials(credentials)
+    if _http_wire_header_error(headers, request_host, (name for name, _, _ in normalized)) is not None:
+        raise ConnectorExecutionError("http connector request metadata is invalid")
+    for name, handle, prefix in normalized:
         if credential_provider is None:
             raise ConnectorExecutionError(f"credential handle not found: {handle}")
         try:
@@ -1181,18 +1214,6 @@ class _HttpRequestBodyTooLarge(ConnectorExecutionError):
         super().__init__(f"http connector request body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes")
 
 
-def _encode_http_request_body(body: object) -> Optional[bytes]:
-    """Use the existing outbound JSON representation and byte limit."""
-    if body is None:
-        return None
-    try:
-        data = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    except (TypeError, ValueError, OverflowError, RecursionError):
-        # JSON and Unicode exception text can contain request values.
-        raise ConnectorExecutionError("http connector request.body must be JSON serializable") from None
-    if len(data) > MAX_HTTP_PAYLOAD_BYTES:
-        raise _HttpRequestBodyTooLarge()
-    return data
 
 
 def _validated_http_request_host(url: str) -> str:

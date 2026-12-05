@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/resume-summary-0.1.0.schema.json",
+  "title": "Published run decision summary",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "status"],
+  "properties": {
+    "schema_version": {"const": "skill2workflow-resume-summary-0.1.0"},
+    "status": {"enum": ["created", "running", "waiting", "completed", "failed", "cancelled", "interrupted", "other"]}
+  }
+}

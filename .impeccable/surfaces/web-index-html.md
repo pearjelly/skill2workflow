@@ -2,10 +2,435 @@
 version: 1
 slug: "web-index-html"
 primary_target: "web/index.html"
-related_targets: ["web/app.js","web/input-review.js","web/styles.css"]
+related_targets: ["web/app.js","web/input-review.js","web/styles.css","web/control.html","web/control.css"]
 ---
 
 # Workflow Editor — Operate
+
+## Keep the draft when the compiler only generated a step
+
+Show the zero-authored-step result beside **Compile SKILL**, without replacing
+the graph or its test input. The safe keyboard action is **Keep current draft**;
+**Replace with generated step** explicitly consumes that same result. The older
+dirty-draft confirmation still applies when starting a compile. Verified both
+choices, unfinished HTTP input, and the correction path in the installed editor;
+both buttons fit at 1280, 640 and 390 px.
+
+## Stage a local test input
+
+Keep **Load input file** beside **Test input JSON**, not among the workflow
+imports or check buttons. The native picker fills the existing textarea; it
+never runs a check. A failed selection keeps the current text. Any line number
+in file feedback refers to the selected file, not the text that was kept.
+Use the panel's existing live status and secondary button styling; keep the
+picker usable by keyboard and let the label and action wrap at narrow widths.
+
+## Return to an unfinished inspector field
+
+**Go to unfinished field** belongs with Validation and appears only while a
+node has invalid pending input. Return to the selected node's first failing
+control, or the next affected node if the selection has no error. Keep the
+typed text intact and put the fixed correction beside the control, with an
+accessible error association. The URL keeps its own live guidance. Navigation
+is not a save or a request.
+
+Verified in the installed editor at 1280, 640 and 390 px: keyboard activation
+returned to Body JSON after deselection, correction cleared the error, and
+the exported DSL passed CLI validation with only the reviewed request changed.
+The existing secondary button and field feedback styles were sufficient.
+
+## Recover missing graph request fields
+
+Keep review separate from mutation. Validation's **Review incomplete HTTP
+request** selects the node; its inspector names omitted standard fields but
+does not repeat their values or extension names. **Restore missing fields
+from DSL** changes only that node's absent top-level request fields. The
+keyboard returns to its URL, and normal validation still applies. No new
+color, modal or font is needed for this recovery path.
+
+Installed browser verification at 1280, 640 and 390 px: the action and hint
+fit without page-width overflow. Restoring a missing body and input mapping
+kept the draft URL; the downloaded DSL matched the source apart from that
+intentional URL edit and passed CLI validation.
+
+## Explicit local request review (2026-11-27)
+
+Keep the live missing-URL hint and basic input check independent. The
+secondary **Check HTTP requests** button in the Workflow input panel checks
+the draft, including input mappings and locally declared origin policy. Use
+the existing status and issue list, naming the node rather than echoing input
+or request values. Changing the draft invalidates the result.
+
+Each static request finding has a native **Inspect** button, described by
+that finding. It selects by DSL node ID; repeated titles include the ID in
+the label. Use the existing secondary button style and keep assertion
+destinations read-only. Inspection is navigation, not a fix or a rerun.
+
+The installed Chrome journey used Sales Follow-Up: input passed, keyboard
+request review named the unconfigured CRM node, editing its URL cleared the
+result, and rechecking passed without contacting the target. Panel text fit
+at 1280, 640 and 390 px; no new style or design suppression was needed. The
+browser observed only local resources, including an unrelated favicon 404.
+
+## Installed HTTP draft acceptance (2026-11-27)
+
+With the original Chrome connection restored, the installed editor passed the
+missing → corrected → missing interaction, keyboard URL focus, invalid JSON
+retention across node selection and explicit discard/reload of the unchanged
+HTTP Connector example. The notice wrapped without horizontal overflow at
+1280, 640 and 390 px. Keep the verified local Avenir stack and even 1px notice
+borders; neither finding requires a suppression. The
+[reproduction steps and observed measurements](../../docs/superpowers/plans/2026-11-21-editor-http-acceptance-handoff.md)
+supersede the earlier blocked handoff. No additional visual correction was needed.
+
+## Control-console observed-gate decisions
+
+Require matching loaded run evidence before enabling the existing approval and
+rejection buttons. Name the reviewed waiting-event ordinal in the existing
+status and confirmation, not a new card or input. Loading/missing/inconsistent
+evidence asks the operator to Load Live; a refused guarded request directs
+compatibility and outcome review, never automatic unguarded retry. Preserve
+unknown-outcome, cancellation, keyboard focus, local typography, semantic
+colors and the incumbent control layout. No new assets, global design repair
+or suppression. Harden/polish and craft floor apply, with one final wide,
+390px and intermediate inspection batch and at most one correction round.
+
+The initial installed 1280x720 page loads real synthetic run evidence and exposes
+reviewed event #3. Attempting the native-confirmation path stalls in the in-app controller;
+standard-browser session observation also times out. No rendered stale-decision
+refusal/recovery, narrow review, console-log or zoom pass is claimed at that point. The
+test service shows no extra decision/effect and exits cleanly. Automated source
+and installed checks pass; the interrupted real interaction review remains
+recorded in the console-approval-precondition plan, not silently waived.
+Final full discovery passes 2,101 cases with zero failures/errors/skips and an
+empty diagnostic log; all 408 Node cases and native 22-check Quickstart pass.
+The final control-module/HTML scan is clean, with no new ignore. These passes
+do not by themselves replace the interrupted real interaction review.
+
+After the user confirms restored input, the same installed assets pass the
+recovered real interaction batch. A summary/detail gate mismatch disables
+decisions; Load Live/reselection restores reviewed event #9. Native Chrome
+confirmation submits a stale #3 decision and receives Run changed with all
+actions fenced. Fresh review permits an explicit rejection; dismissing its
+native confirmation makes no decision. Normal approval on another run performs
+only effect_one and waits at the next gate. No confirmation override or guard
+downgrade is used. Keyboard Enter/Tab, visible focus, status association and
+6.68:1 supporting-text contrast are verified. Native 1280/390/640 in-app views
+and Chrome 1746/390 views have no page-width overflow or captured warning/error.
+The synthetic captures are under the plan's private visual/ directory. True
+200% zoom is not claimed. Both viewport overrides, owned tabs and the fixture
+are cleaned up. No visual correction or new ignore is required. Final in-thread
+finish disposition: this scoped console refinement is qualified and complete;
+the broad product goal and Self-hosted Beta maturity are unchanged.
+
+## Unambiguous raw JSON refusal and correction
+
+Refuse duplicate object fields in raw imports, examples, compile replies and
+HTTP headers/body edits before graph/application. Keep the incumbent toolbar
+alert and field-validation surfaces, local fonts, semantic colors and controls.
+Fixed text says to keep one declaration per field without echoing names,
+values or filenames. Preserve active drafts, staged Skills and unfinished
+fields; stale refusals must not repaint a newer import. Corrected unique JSON
+uses the existing recovery path, with no new layout, raster or global identity.
+
+Impeccable harden/polish and craft floor govern this narrow Operate correction.
+One bounded installed rejection/recovery inspection batch covers desktop,
+mobile and intermediate layouts with at most one correction round. No new
+suppression, global design-file repair or unrelated refactor is intended.
+
+The completed installed batch confirms a repeated-field import preserves the
+seven-node draft, a corrected file passes keyboard DSL validation, and repeated
+HTTP body fields block Save Graph without changing the last applied request.
+Pending raw text survives node changes; explicit correction passes validation.
+Native 1280x720, 390x844 and 640x900 views show no page-width overflow; incumbent
+12px/18px red feedback wraps in the white header. No console warnings/errors
+or additional visual fixes. Captures are under
+`/tmp/skill2workflow-editor-unique-json.mPCYXe/` (synthetic QA only); no true
+200% magnification claim. In-thread finish disposition: ship this narrow fix.
+All 402 Node checks, the actual installed 30-case recovery/module drill and
+native 22-check Quickstart pass. One manual scan is clean; no new ignore.
+Temporary viewports, tab and preview are cleaned up. Full discovery passes all
+2,063 tests with zero failures, errors or skips under the original supervisor;
+documentation navigation and diff checks pass.
+
+## Opt-in detailed HTTP input mapping check
+
+Add one native, default-off checkbox to the existing Workflow input panel:
+Also check HTTP mapping details. Keep the incumbent local UI fonts, 14px
+control text, semantic colors and compact disclosure layout. Its short hint
+names query types, body conflicts and mapped size, never endpoint readiness.
+Use the existing 0.2.0 report only on opt-in; basic requests remain unchanged.
+Mode changes invalidate old/pending results, document replacement turns the
+option off, and wrong-version reports never produce a ready result. Fixed
+per-node corrections remain text-only and exclude submitted values.
+
+This is scoped Operate hardening/polish, not redesign. No new assets, global
+design files, hidden execution authority, provider calls, credential access or
+write-back fields. Verify the complete correction path, keyboard focus and
+desktop/mobile/intermediate wrapping in one bounded batch with at most one
+correction round; finish in-thread without spawning unrelated work.
+
+The installed path verifies basic ready, keyboard opt-in with immediate result
+invalidation, detailed query block and corrected detailed ready. Native
+1280x720, 390x844 and 640x900 views wrap without page overflow; checkbox text
+is 14px and keyboard outline 2px solid. No console warnings/errors or further
+visual correction is needed. Captures are under
+`/tmp/skill2workflow-editor-http-checks.m5BHTt/` (synthetic QA only, not shipping
+imagery). No actual 200% zoom is claimed. In-thread finish disposition: ship
+this scoped refinement. All 396 Node tests, 24 installed helper/module checks,
+22 native Quickstart checks and 2,056 full tests pass. One manual UI scan is
+clean, with no added ignore. Temporary viewport, tab and preview are cleaned up.
+
+## Graph-field error compatibility
+
+Keep the existing validation list and status pill. Seven new fixed graph-field
+codes now render through the incumbent humanized-code pattern instead of the
+unknown-code fallback. Source-free backend findings still contain only codes
+and optional checked node ordinals. Unknown codes, invalid ordinals, response
+limits, current-draft fencing and failed-save download refusal remain intact.
+No CSS, markup, control, factual copy, font, motion or layout change is added.
+
+Impeccable harden/polish and craft-floor govern this scoped Operate correction.
+The strict compiler/editor inventory test is retained: error construction uses
+literal codes, not a dynamic-code exception to the test. All 388 Node checks,
+the actual installed browser-module recovery drill and the final native
+22-check Quickstart pass. The earlier 2,012-test discovery fails the strict
+inventory check; its evidence is retained, not superseded by a native pass.
+
+The bounded installed-browser batch verifies a real array-valued edge-id
+refusal, blocked Save DSL, corrected-file import and keyboard revalidation to
+Workflow valid. Native 1280x720, 390x844 and 640x900 views have no page-width
+overflow. Existing notice text remains 13px/19.5px, Avenir, 5.75:1 contrast and
+even 1px borders. Captures are in `/tmp/skill2workflow-graph-shapes.CCJKMQ/`:
+`graph-shape-desktop.png`, `graph-shape-mobile.png`, `graph-shape-640.png` and
+`graph-shape-corrected.png`. These are synthetic QA captures, not shipping
+imagery. No true 200% zoom or browser-download completion is claimed.
+
+In-thread finish review: the scoped diagnosis/refusal/recovery path is complete,
+preserves the incumbent world and needs no further visual changes. One manual
+detector pass over the changed editor script returns `[]`; no ignores are added.
+No captured console warning/error, global design-file repair or new asset is
+introduced. Temporary viewports are reset, the tab closed and owned previews
+stopped. Final full discovery passes all 2,012 tests with zero failures, errors,
+skips, truncation or capture errors under the original 240-second supervisor;
+the earlier failed run stays separate. See
+`docs/superpowers/plans/2026-10-29-graph-field-admission.md` for authoritative
+qualification and retained failure records.
+
+## Numeric compile recovery — rendered path verified
+
+Use the existing inline compile feedback for a source-free precision reason,
+original declaration line and next edit, preserving layout, approved fonts,
+status semantics, graph ownership and stale-result fencing. The optional
+preference question has no reply. Preserve the existing inline recommendation.
+The editor now extends trusted-generic negotiation through opt-in diagnostic
+0.6.0 without changing the deadline, raw-source boundary, graph ownership,
+prior-version compatibility or public result envelopes.
+
+Earlier Chrome creation and inventory attempts timed out with controller
+resets. A separate owned in-app browser now connects successfully, and the
+current editor was inspected before UI editing. Clarify/Operate/polish guidance
+and craft-floor were read. The one batched desktop/mobile/intermediate review
+on the new installed wheel verifies all three declaration failures (lines 2/2/1),
+retained old graph and corrected-source compilation with review and hidden error.
+The 1280x720, 390x844 and 640x900 captures beneath
+`/tmp/skill2workflow-number-ui.aIaPJq/` show 12px/18px existing local Avenir
+feedback, 6.56:1 contrast, role=alert/atomic and no page-width overflow. This is
+synthetic QA evidence, not shipping imagery or proof of true 200% zoom.
+
+In-thread finish review: the scoped inline recovery needs no material visual
+fix, replacement world or extra action. Keep the native controls, existing
+supporting copy hierarchy and accessible error association. Six new Node cases
+pass with all 387 editor checks; 109 related Python checks and the installed
+30-case API/CLI/browser-module drill pass. Initial full qualification fails one
+of 1,990 tests at the unchanged package deadline; a subsequent run passes
+Quickstart but exposes the immediate-exit overflow fixture's cleanup race.
+Those failures remain in the plan. After bounded independent qualification
+overlap and fixture-only cleanup correction, final full discovery passes all
+1,993 tests with zero failures/errors/skips/capture errors under the unchanged
+240-second supervisor; native Quickstart passes all 22 checks. The scoped inline
+recovery is complete. This is local qualification, not remote CI/release status.
+The automatic design hook is enabled, so its policy
+requires no extra manual scan. No new design ignore or global design-file repair
+was added. Temporary viewport overrides were reset, the owned tab closed and
+the preview stopped. The detailed boundary and export/zoom limits are in
+`docs/superpowers/plans/2026-10-29-number-compile-diagnostic.md`.
+
+## Final current-draft HTTP recovery confirmation
+
+The real installed editor exposed a local state defect: after configuring an
+initially empty URL, clearing it while another field prevented an atomic apply
+could compare equal to the old inspector snapshot and leave a stale success
+notice. The correction reads the current selected/pending URL for the advisory
+instead of treating snapshot equality as presence. It does not rewrite the
+snapshot, change request editing/reversion, apply invalid fields or relax export.
+Two regression tests fail before the correction and pass afterward, including
+repeated correction/clearing, navigation retention and unchanged source DSL.
+
+Finish review: the scoped inline recovery is functionally complete. Preserve
+the established editor/sidebar and the user's approved local Avenir typography
+and even 1px notice borders; no additional visual-world, layout or copy redesign
+was introduced. No findings were suppressed, and none remain from the reported
+font/side-tab pair. The single final detector pass over app/index/styles and
+control HTML/CSS returns `[]`. No global design files or ignore rules were added.
+
+All 381 Node tests pass. A fresh 100-member wheel, SHA-256
+`a2d7e4ce95cfcebe0d4fb2f201db163a23c9f97bad4e1da38332df0d0b661b79`,
+passes package qualification and the installed compile-recovery drill. Its five
+affected editor/control assets byte-match source, and all 23 selected-node and
+HTTP-navigation tests pass against those actual installed assets.
+The final standalone Python discovery passes all 1,950 tests with zero skips,
+failures, errors or diagnostic capture errors under the unchanged 240-second
+supervisor. Its private summary is
+`/tmp/skill2workflow-node-execution-ui.hSpcT8/full-test-diagnostics/summary.json`.
+This is local verification, not a claim that a pending remote CI task finished.
+The documentation checker and final whitespace/diff check also pass.
+
+The bounded confirmation round on that wheel verifies pending-invalid,
+corrected and cleared URL states in Chrome. The missing warning and navigation
+action return immediately after clearing; the literal fragment URL survives
+correction. Captures beneath
+`/tmp/skill2workflow-node-execution-ui.hSpcT8/visual/` are
+`final-http-desktop.jpg` (native 1746 x 979), `final-http-mobile.jpg`
+(390 x 844), and `final-http-640.jpg` (640 x 900). All three have no page-width
+overflow. The notice uses 1px on all four sides. No console warning/error was
+captured. These are synthetic QA images, not shipping raster assets. Temporary
+viewport overrides were reset and the owned loopback preview was stopped.
+True 200% magnification remains unqualified; narrow reflow is not a zoom claim.
+
+The original CI attempt for `03aa8d1` later completed with all seven jobs
+successful and no rerun (GitHub Actions run `40440630343`, attempt 1). A fresh
+source-preview check after restored browser input confirms clearing, correction,
+literal fragment preservation, pending-error guidance, Enter-to-URL focus, and
+successful DSL validation after restoring the existing HTTP Connector example.
+The 1280px, 640px and 390px layouts have equal borders and no page-width
+overflow, and the editor reports no console warnings or errors. The separate
+example-switch click timed out in the preview, so replacement is covered by
+the passing automated regression rather than claimed as a new browser pass.
+The loopback preview was stopped; the existing design findings remain fixed
+without adding any suppression.
+
+Follow-up Chrome acceptance also completes the previously timed-out example
+switch: the native draft-discard confirmation is accepted on the synthetic
+draft, the old notice clears, and the existing HTTP Connector example passes
+DSL validation. Enter focuses the URL, clearing it restores the warning even
+with invalid body JSON, and correcting both fields preserves a literal URL
+fragment. At 1280, 640 and 390 CSS pixels the notice retains even 1px borders
+without page-width overflow; the console shares the local Avenir stack without
+web fonts. The preview logged only a missing optional favicon; the feature
+made no outbound HTTP request. The detector reports no findings or new
+suppression. All 225 focused editor tests and 33 Python checks pass.
+
+## Selected-node execution behavior
+
+Keep the current editor and add one wrapping, read-only sentence beneath Type.
+Explain the built-in recording-only steps and text verification, human decision
+waits, connector attempts and terminal tracking. Use source DSL identity/type/
+connector concordance before offering a specific explanation; graph-only or
+mismatched selections receive fixed recovery instead. This view does not run,
+publish, validate request readiness, reveal values or alter graph/DSL exports.
+
+The user was offered lightweight inline guidance, a disclosure, or review-only;
+no reply has arrived. Proceed with the minimal inline recommendation, preserving
+existing factual copy, controls, layout, fonts and semantic colors. Use the
+incumbent 12px/1.5 supporting text, no card, accent strip, animation or new action.
+Associate the Type field with a polite atomic status; clear it on deselection,
+and do not re-announce unchanged guidance on unrelated edits. Pending invalid
+fields remain pending and never become evidence of execution readiness.
+
+Verification is bounded: complete code and behavior tests first, then one
+desktop/mobile/intermediate inspection batch, at most one correction round,
+one mechanical detector pass and an in-thread finish review. Do not create
+missing global PRODUCT.md or DESIGN.md as a side effect of this narrow change.
+
+The completed inline-note review verifies ordinary step, human-gate and
+verification selections, clear/hide on deselection, Type-field description and
+visible keyboard focus. Native desktop, 390px and 640px captures are retained
+under the same visual evidence directory (`desktop-step.jpg`,
+`desktop-human.jpg`, `desktop-verification.jpg`, `verification-detail.jpg`,
+`mobile-verification.jpg`, `reflow-640.jpg`). Supporting text is 12px/18px and
+has 5.03:1 contrast against its white panel. It wraps without page overflow.
+Pending HTTP errors coexist with the note without being applied or described
+as execution readiness. The in-thread finish review found no further material
+visual fixes; the only functional correction from the first batch is recorded
+above. No additional polishing round or new detector suppression is needed.
+
+## HTTP fragment guidance and approved presentation refinement
+
+The current missing-request check treats whitespace in an unsent URL fragment
+as present, while still warning on a missing host, uppercase scheme, whitespace
+before the fragment, or CR/LF/NUL metadata controls. Preserve source and exported
+literal URLs. Pending invalid inspector fields remain pending; this advisory
+check does not validate or execute requests and does not alter Workflow DSL.
+
+The user explicitly confirmed including font and notice styling in this round
+(2026-10-28). Use the same local-first Avenir Next/Avenir UI stack in the editor
+and control console, with Windows, Linux and CJK fallbacks and no downloaded
+font assets. Preserve the 16px body, compact role scale, code fonts, layout and
+native controls. Validation notices use even 1px status borders, the existing
+semantic text/background colors and 1.5 line height instead of a 3px left strip.
+No font or notice finding was suppressed; no new detector ignore was added.
+
+Bounded local verification: all 369 Node tests, 171 related Python tests,
+26 installed-editor tests and the real installed loopback fragment test pass.
+The installed app, HTML and both changed stylesheets byte-match source.
+Chrome inspection confirms 1px borders on every side and 16px UI body text,
+no page-width overflow at 1746px, 640px and 390px in the editor, and 1746px and
+390px in the console. Status text contrast is at least 4.5:1. Desktop/mobile
+captures are `/tmp/skill2workflow-http-feedback-desktop-20261028.jpg`,
+`/tmp/skill2workflow-http-feedback-mobile-20261028.jpg`,
+`/tmp/skill2workflow-control-type-desktop-20261028.jpg` and
+`/tmp/skill2workflow-control-type-mobile-20261028.jpg`; these are synthetic QA
+evidence, not shipping imagery. True 200% magnification is not claimed.
+The final recovery confirmation also checks that invalid Body JSON keeps an
+entered fragment URL pending, correction removes the warning without rewriting
+the URL, and clearing it restores the warning. Its recovery capture is
+`/tmp/skill2workflow-http-feedback-success-desktop-20261028.jpg`; the narrow
+notice presentation is shown in the earlier mobile feedback capture above.
+
+The standalone full Python run (before the two presentation tests were added)
+ran 1,865 tests with one quickstart package-qualification timeout at its existing
+60-second bound. A separate timed package qualification passed in 58.257 seconds;
+that result does not clear the failed full-suite verdict or prove its cause.
+No timeout, qualification membership or release gate was relaxed. The resulting
+98-file wheel SHA-256 is
+`a321171cbd22ed3dc6c98c093c7633a2f0349afe1c0af08d7acf7d74032fa958`.
+
+Subsequent non-visual CLI startup work defers execution/service imports until
+argument parsing succeeds. With the existing qualification checks and deadlines
+unchanged, a fresh standalone full Python run passes all 1,871 tests in 150.923
+seconds, including the formerly failing installed quickstart test. A separate
+22-check installed quickstart drill and all four startup regressions against
+that installed wheel also pass. This follow-up changes no editor presentation
+or DSL behavior; the earlier timeout remains historical evidence, not the
+current full-suite verdict.
+
+## HTTP request recovery navigation
+
+Extend the current draft-aware HTTP notice with one native **Find missing HTTP
+request** button. Preserve the incumbent neutral/blue editor, existing notice
+copy and canvas/sidebar layout. The action selects and centers the next current
+missing request, brings a distant overview to readable scale, and focuses URL
+(or read-only Workflow ID for a source-identity mismatch). Pending invalid
+fields survive navigation; no request, credential read, DSL mutation or node
+movement occurs. Hide the action when no request is missing. Retain native
+keyboard activation, visible focus, narrow-screen wrapping and the existing
+draft/load ownership rules. This was scoped Operate recovery, not a visual
+redesign. The later explicit font/notice approval is recorded above.
+
+Local confirmation (2026-10-28): the actual pinned-vendor navigation suite
+passes all eight cases; all 366 Node tests and 23 installed editor tests pass.
+Installed app/index/styles byte-match source. Chrome confirms mouse/Enter
+activation, URL focus, correction/hide and clear/restore, visible 2px focus,
+14px action text and no horizontal overflow at native 1746px, 640px and 390px.
+Desktop/mobile review captures are `/tmp/skill2workflow-http-navigation-desktop.jpg`
+and `/tmp/skill2workflow-http-navigation-mobile.jpg`; these are synthetic QA
+evidence, not shipping imagery. True 200% magnification is not claimed.
+The standalone full Python suite passes all 1,864 tests. An earlier run that
+overlapped a second wheel build hit the existing 60-second quickstart package
+wait; no cause is claimed or time limit expanded. At that navigation checkpoint,
+global design files and inherited font/alert findings were unchanged; no new
+ignore was added.
 
 ## Current hardening (Loop 283)
 

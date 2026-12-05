@@ -1,6 +1,6 @@
 """Minimal source checkout and matching wheel payload for release-gate tests."""
 
-from scripts.release_manifest import PACKAGED_UI_DATA_FILES
+from scripts.release_manifest import PACKAGED_DATA_FILES
 
 
 def seed_wheel_sources(repo):
@@ -8,7 +8,7 @@ def seed_wheel_sources(repo):
     init.parent.mkdir(parents=True, exist_ok=True)
     init.write_bytes(b"__version__ = '0.1.0'\n")
     payload = {"skill2workflow/__init__.py": init.read_bytes()}
-    for name in sorted(PACKAGED_UI_DATA_FILES):
+    for name in sorted(PACKAGED_DATA_FILES):
         path = repo / name.removeprefix("data/share/skill2workflow/")
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():

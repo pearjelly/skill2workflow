@@ -1,0 +1,823 @@
+{
+  "version": "skill2workflow-litegraph-0.1.0",
+  "workflow": {
+    "id": "workflow_two_stage_http",
+    "name": "two-stage-http",
+    "version": "0.1.0",
+    "status": "draft",
+    "description": "Review each of two HTTP actions separately before they are sent.",
+    "entry": "start"
+  },
+  "last_node_id": 7,
+  "last_link_id": 9,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "skill2workflow/start",
+      "pos": [
+        80,
+        80
+      ],
+      "size": [
+        260,
+        110
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "title": "Start",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "success",
+          "type": "flow",
+          "links": [
+            1
+          ]
+        }
+      ],
+      "properties": {
+        "workflow_node_id": "start",
+        "node_type": "start",
+        "description": "Workflow entry point.",
+        "run_status": "not_started",
+        "source": {},
+        "requires": [],
+        "produces": [],
+        "guard": null,
+        "action": null,
+        "retry": null,
+        "connector": null
+      }
+    },
+    {
+      "id": 2,
+      "type": "skill2workflow/human_gate",
+      "pos": [
+        340,
+        80
+      ],
+      "size": [
+        260,
+        110
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "title": "Review the first action",
+      "inputs": [
+        {
+          "name": "in",
+          "type": "flow",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "success",
+          "type": "flow",
+          "links": [
+            2
+          ]
+        },
+        {
+          "name": "failure",
+          "type": "flow",
+          "links": [
+            6
+          ]
+        }
+      ],
+      "properties": {
+        "workflow_node_id": "node_001_review_the_first_action",
+        "node_type": "human_gate",
+        "description": "Review the first action",
+        "run_status": "not_started",
+        "source": {
+          "file": "examples/skills/two-stage-http/SKILL.md",
+          "kind": "ordered_step",
+          "index": 1,
+          "line": 18,
+          "section": "Steps"
+        },
+        "requires": [],
+        "produces": [
+          "node_001_review_the_first_action_result"
+        ],
+        "guard": null,
+        "action": {
+          "kind": "human_approval",
+          "prompt": "Review the first action"
+        },
+        "retry": {
+          "max_attempts": 0
+        },
+        "connector": {
+          "id": "manual",
+          "kind": "manual"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "skill2workflow/tool_call",
+      "pos": [
+        600,
+        80
+      ],
+      "size": [
+        260,
+        110
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "title": "Submit the first action",
+      "inputs": [
+        {
+          "name": "in",
+          "type": "flow",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "success",
+          "type": "flow",
+          "links": [
+            3
+          ]
+        },
+        {
+          "name": "failure",
+          "type": "flow",
+          "links": [
+            7
+          ]
+        }
+      ],
+      "properties": {
+        "workflow_node_id": "node_002_submit_the_first_action",
+        "node_type": "tool_call",
+        "description": "Submit the first action",
+        "run_status": "not_started",
+        "source": {
+          "file": "examples/skills/two-stage-http/SKILL.md",
+          "kind": "ordered_step",
+          "index": 2,
+          "line": 19,
+          "section": "Steps"
+        },
+        "requires": [],
+        "produces": [
+          "node_002_submit_the_first_action_result"
+        ],
+        "guard": null,
+        "action": {
+          "kind": "tool_call",
+          "instruction": "Submit the first action"
+        },
+        "retry": {
+          "max_attempts": 0
+        },
+        "connector": {
+          "request": {
+            "method": "POST",
+            "url": "https://example.invalid/prepare",
+            "allowed_origins": [
+              "https://example.invalid"
+            ],
+            "body": {
+              "stage": "prepare"
+            },
+            "input_mapping": [
+              {
+                "from": "/input/case_id",
+                "to": "/body/case_id"
+              }
+            ],
+            "response_mode": "metadata"
+          },
+          "id": "http",
+          "kind": "http"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "skill2workflow/human_gate",
+      "pos": [
+        860,
+        80
+      ],
+      "size": [
+        260,
+        110
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "title": "Review the second action",
+      "inputs": [
+        {
+          "name": "in",
+          "type": "flow",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "success",
+          "type": "flow",
+          "links": [
+            4
+          ]
+        },
+        {
+          "name": "failure",
+          "type": "flow",
+          "links": [
+            8
+          ]
+        }
+      ],
+      "properties": {
+        "workflow_node_id": "node_003_review_the_second_action",
+        "node_type": "human_gate",
+        "description": "Review the second action",
+        "run_status": "not_started",
+        "source": {
+          "file": "examples/skills/two-stage-http/SKILL.md",
+          "kind": "ordered_step",
+          "index": 3,
+          "line": 20,
+          "section": "Steps"
+        },
+        "requires": [],
+        "produces": [
+          "node_003_review_the_second_action_result"
+        ],
+        "guard": null,
+        "action": {
+          "kind": "human_approval",
+          "prompt": "Review the second action"
+        },
+        "retry": {
+          "max_attempts": 0
+        },
+        "connector": {
+          "id": "manual",
+          "kind": "manual"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "skill2workflow/tool_call",
+      "pos": [
+        1120,
+        80
+      ],
+      "size": [
+        260,
+        110
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "title": "Submit the second action",
+      "inputs": [
+        {
+          "name": "in",
+          "type": "flow",
+          "link": 4
+        }
+      ],
+      "outputs": [
+        {
+          "name": "success",
+          "type": "flow",
+          "links": [
+            5
+          ]
+        },
+        {
+          "name": "failure",
+          "type": "flow",
+          "links": [
+            9
+          ]
+        }
+      ],
+      "properties": {
+        "workflow_node_id": "node_004_submit_the_second_action",
+        "node_type": "tool_call",
+        "description": "Submit the second action",
+        "run_status": "not_started",
+        "source": {
+          "file": "examples/skills/two-stage-http/SKILL.md",
+          "kind": "ordered_step",
+          "index": 4,
+          "line": 21,
+          "section": "Steps"
+        },
+        "requires": [],
+        "produces": [
+          "node_004_submit_the_second_action_result"
+        ],
+        "guard": null,
+        "action": {
+          "kind": "tool_call",
+          "instruction": "Submit the second action"
+        },
+        "retry": {
+          "max_attempts": 0
+        },
+        "connector": {
+          "request": {
+            "method": "POST",
+            "url": "https://example.invalid/commit",
+            "allowed_origins": [
+              "https://example.invalid"
+            ],
+            "body": {
+              "stage": "commit"
+            },
+            "input_mapping": [
+              {
+                "from": "/input/case_id",
+                "to": "/body/case_id"
+              }
+            ],
+            "response_mode": "metadata"
+          },
+          "id": "http",
+          "kind": "http"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "skill2workflow/failure",
+      "pos": [
+        1120,
+        260
+      ],
+      "size": [
+        260,
+        110
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "title": "Failure",
+      "inputs": [
+        {
+          "name": "in",
+          "type": "flow",
+          "link": 6
+        },
+        {
+          "name": "in_2",
+          "type": "flow",
+          "link": 7
+        },
+        {
+          "name": "in_3",
+          "type": "flow",
+          "link": 8
+        },
+        {
+          "name": "in_4",
+          "type": "flow",
+          "link": 9
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "workflow_node_id": "failure",
+        "node_type": "failure",
+        "description": "Terminal failure node.",
+        "run_status": "not_started",
+        "source": {},
+        "requires": [],
+        "produces": [],
+        "guard": null,
+        "action": null,
+        "retry": null,
+        "connector": null
+      }
+    },
+    {
+      "id": 7,
+      "type": "skill2workflow/end",
+      "pos": [
+        1640,
+        80
+      ],
+      "size": [
+        260,
+        110
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "title": "End",
+      "inputs": [
+        {
+          "name": "in",
+          "type": "flow",
+          "link": 5
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "workflow_node_id": "end",
+        "node_type": "end",
+        "description": "Workflow completed.",
+        "run_status": "not_started",
+        "source": {},
+        "requires": [],
+        "produces": [],
+        "guard": null,
+        "action": null,
+        "retry": null,
+        "connector": null
+      }
+    }
+  ],
+  "links": [
+    [
+      1,
+      1,
+      0,
+      2,
+      0,
+      "flow"
+    ],
+    [
+      2,
+      2,
+      0,
+      3,
+      0,
+      "flow"
+    ],
+    [
+      3,
+      3,
+      0,
+      4,
+      0,
+      "flow"
+    ],
+    [
+      4,
+      4,
+      0,
+      5,
+      0,
+      "flow"
+    ],
+    [
+      5,
+      5,
+      0,
+      7,
+      0,
+      "flow"
+    ],
+    [
+      6,
+      2,
+      1,
+      6,
+      0,
+      "flow"
+    ],
+    [
+      7,
+      3,
+      1,
+      6,
+      1,
+      "flow"
+    ],
+    [
+      8,
+      4,
+      1,
+      6,
+      2,
+      "flow"
+    ],
+    [
+      9,
+      5,
+      1,
+      6,
+      3,
+      "flow"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "source_schema_version": "0.1.0",
+    "truth_source": "workflow_dsl",
+    "source_workflow": {
+      "schema_version": "0.1.0",
+      "workflow": {
+        "id": "workflow_two_stage_http",
+        "name": "two-stage-http",
+        "description": "Review each of two HTTP actions separately before they are sent.",
+        "version": "0.1.0",
+        "status": "draft"
+      },
+      "entry": "start",
+      "nodes": [
+        {
+          "id": "start",
+          "type": "start",
+          "title": "Start",
+          "description": "Workflow entry point.",
+          "on_success": "node_001_review_the_first_action"
+        },
+        {
+          "id": "node_001_review_the_first_action",
+          "type": "human_gate",
+          "title": "Review the first action",
+          "description": "Review the first action",
+          "requires": [],
+          "produces": [
+            "node_001_review_the_first_action_result"
+          ],
+          "guard": null,
+          "action": {
+            "kind": "human_approval",
+            "prompt": "Review the first action"
+          },
+          "retry": {
+            "max_attempts": 0
+          },
+          "metadata": {
+            "source": {
+              "file": "examples/skills/two-stage-http/SKILL.md",
+              "kind": "ordered_step",
+              "index": 1,
+              "line": 18,
+              "section": "Steps"
+            }
+          },
+          "connector": {
+            "id": "manual",
+            "kind": "manual"
+          },
+          "on_success": "node_002_submit_the_first_action",
+          "on_failure": "failure"
+        },
+        {
+          "id": "node_002_submit_the_first_action",
+          "type": "tool_call",
+          "title": "Submit the first action",
+          "description": "Submit the first action",
+          "requires": [],
+          "produces": [
+            "node_002_submit_the_first_action_result"
+          ],
+          "guard": null,
+          "action": {
+            "kind": "tool_call",
+            "instruction": "Submit the first action"
+          },
+          "retry": {
+            "max_attempts": 0
+          },
+          "metadata": {
+            "source": {
+              "file": "examples/skills/two-stage-http/SKILL.md",
+              "kind": "ordered_step",
+              "index": 2,
+              "line": 19,
+              "section": "Steps"
+            }
+          },
+          "connector": {
+            "request": {
+              "method": "POST",
+              "url": "https://example.invalid/prepare",
+              "allowed_origins": [
+                "https://example.invalid"
+              ],
+              "body": {
+                "stage": "prepare"
+              },
+              "input_mapping": [
+                {
+                  "from": "/input/case_id",
+                  "to": "/body/case_id"
+                }
+              ],
+              "response_mode": "metadata"
+            },
+            "id": "http",
+            "kind": "http"
+          },
+          "on_success": "node_003_review_the_second_action",
+          "on_failure": "failure"
+        },
+        {
+          "id": "node_003_review_the_second_action",
+          "type": "human_gate",
+          "title": "Review the second action",
+          "description": "Review the second action",
+          "requires": [],
+          "produces": [
+            "node_003_review_the_second_action_result"
+          ],
+          "guard": null,
+          "action": {
+            "kind": "human_approval",
+            "prompt": "Review the second action"
+          },
+          "retry": {
+            "max_attempts": 0
+          },
+          "metadata": {
+            "source": {
+              "file": "examples/skills/two-stage-http/SKILL.md",
+              "kind": "ordered_step",
+              "index": 3,
+              "line": 20,
+              "section": "Steps"
+            }
+          },
+          "connector": {
+            "id": "manual",
+            "kind": "manual"
+          },
+          "on_success": "node_004_submit_the_second_action",
+          "on_failure": "failure"
+        },
+        {
+          "id": "node_004_submit_the_second_action",
+          "type": "tool_call",
+          "title": "Submit the second action",
+          "description": "Submit the second action",
+          "requires": [],
+          "produces": [
+            "node_004_submit_the_second_action_result"
+          ],
+          "guard": null,
+          "action": {
+            "kind": "tool_call",
+            "instruction": "Submit the second action"
+          },
+          "retry": {
+            "max_attempts": 0
+          },
+          "metadata": {
+            "source": {
+              "file": "examples/skills/two-stage-http/SKILL.md",
+              "kind": "ordered_step",
+              "index": 4,
+              "line": 21,
+              "section": "Steps"
+            }
+          },
+          "connector": {
+            "request": {
+              "method": "POST",
+              "url": "https://example.invalid/commit",
+              "allowed_origins": [
+                "https://example.invalid"
+              ],
+              "body": {
+                "stage": "commit"
+              },
+              "input_mapping": [
+                {
+                  "from": "/input/case_id",
+                  "to": "/body/case_id"
+                }
+              ],
+              "response_mode": "metadata"
+            },
+            "id": "http",
+            "kind": "http"
+          },
+          "on_success": "end",
+          "on_failure": "failure"
+        },
+        {
+          "id": "failure",
+          "type": "failure",
+          "title": "Failure",
+          "description": "Terminal failure node."
+        },
+        {
+          "id": "end",
+          "type": "end",
+          "title": "End",
+          "description": "Workflow completed."
+        }
+      ],
+      "edges": [
+        {
+          "id": "edge_001_start_to_node_001_review_the_first_action",
+          "from": "start",
+          "to": "node_001_review_the_first_action",
+          "condition": null,
+          "label": "next"
+        },
+        {
+          "id": "edge_002_node_001_review_the_first_action_to_node_002_submit_the_first_action",
+          "from": "node_001_review_the_first_action",
+          "to": "node_002_submit_the_first_action",
+          "condition": null,
+          "label": "next"
+        },
+        {
+          "id": "edge_003_node_002_submit_the_first_action_to_node_003_review_the_second_action",
+          "from": "node_002_submit_the_first_action",
+          "to": "node_003_review_the_second_action",
+          "condition": null,
+          "label": "next"
+        },
+        {
+          "id": "edge_004_node_003_review_the_second_action_to_node_004_submit_the_second_action",
+          "from": "node_003_review_the_second_action",
+          "to": "node_004_submit_the_second_action",
+          "condition": null,
+          "label": "next"
+        },
+        {
+          "id": "edge_005_node_004_submit_the_second_action_to_end",
+          "from": "node_004_submit_the_second_action",
+          "to": "end",
+          "condition": null,
+          "label": "next"
+        },
+        {
+          "id": "edge_node_001_review_the_first_action_failure",
+          "from": "node_001_review_the_first_action",
+          "to": "failure",
+          "condition": {
+            "expr": "node.status == 'failed'"
+          },
+          "label": "failure"
+        },
+        {
+          "id": "edge_node_002_submit_the_first_action_failure",
+          "from": "node_002_submit_the_first_action",
+          "to": "failure",
+          "condition": {
+            "expr": "node.status == 'failed'"
+          },
+          "label": "failure"
+        },
+        {
+          "id": "edge_node_003_review_the_second_action_failure",
+          "from": "node_003_review_the_second_action",
+          "to": "failure",
+          "condition": {
+            "expr": "node.status == 'failed'"
+          },
+          "label": "failure"
+        },
+        {
+          "id": "edge_node_004_submit_the_second_action_failure",
+          "from": "node_004_submit_the_second_action",
+          "to": "failure",
+          "condition": {
+            "expr": "node.status == 'failed'"
+          },
+          "label": "failure"
+        }
+      ],
+      "state_schema": {},
+      "guards": [],
+      "checkpoints": [],
+      "policies": {
+        "default_retry": {
+          "max_attempts": 0
+        },
+        "default_timeout_ms": 300000
+      },
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "case_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        "required": [
+          "case_id"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+}

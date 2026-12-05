@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skill2workflow.dev/schemas/gate-trace-0.1.0.json",
+  "title": "Recorded connector attempts for one local gate decision",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "gate_node", "waiting_event_sequence", "approved", "attempts", "stop"],
+  "$defs": {
+    "node": {"type": "string", "minLength": 1, "maxLength": 512},
+    "seq": {"type": "integer", "minimum": 1, "maximum": 100000},
+    "maybeSeq": {"anyOf": [{"$ref": "#/$defs/seq"}, {"type": "null"}]}
+  },
+  "properties": {
+    "schema_version": {"const": "skill2workflow-gate-trace-0.1.0"},
+    "run_id": {"type": "string", "pattern": "^run_[A-Za-z0-9_-]{1,123}$"},
+    "gate_node": {"$ref": "#/$defs/node"},
+    "waiting_event_sequence": {"$ref": "#/$defs/seq"},
+    "approved": {"type": "boolean"},
+    "attempts": {
+      "type": "array", "maxItems": 256,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["node_id", "connector", "attempt", "start_sequence", "finish_sequence", "retry_sequence", "outcome"],
+        "properties": {
+          "node_id": {"$ref": "#/$defs/node"},
+          "connector": {"enum": ["http", "http_assert", "manual", "external"]},
+          "attempt": {"type": "integer", "minimum": 1, "maximum": 256},
+          "start_sequence": {"$ref": "#/$defs/seq"},
+          "finish_sequence": {"$ref": "#/$defs/maybeSeq"},
+          "retry_sequence": {"$ref": "#/$defs/maybeSeq"},
+          "outcome": {"enum": ["completed", "failed", "unconfirmed"]}
+        },
+        "allOf": [
+          {"if": {"properties": {"outcome": {"const": "unconfirmed"}}},
+           "then": {"properties": {"finish_sequence": {"type": "null"}}},
+           "else": {"properties": {"finish_sequence": {"$ref": "#/$defs/seq"}}}},
+          {"if": {"properties": {"outcome": {"enum": ["completed", "unconfirmed"]}}},
+           "then": {"properties": {"retry_sequence": {"type": "null"}}}}
+        ]
+      }
+    },
+    "stop": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "node_id", "sequence"],
+      "properties": {
+        "kind": {"enum": ["next_gate", "completed", "failed", "cancelled", "interrupted", "open"]},
+        "node_id": {"anyOf": [{"$ref": "#/$defs/node"}, {"type": "null"}]},
+        "sequence": {"$ref": "#/$defs/maybeSeq"}
+      },
+      "if": {"properties": {"kind": {"const": "open"}}},
+      "then": {"properties": {"node_id": {"type": "null"}, "sequence": {"type": "null"}}},
+      "else": {"properties": {"node_id": {"$ref": "#/$defs/node"}, "sequence": {"$ref": "#/$defs/seq"}}}
+    }
+  }
+}

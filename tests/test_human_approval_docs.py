@@ -26,6 +26,15 @@ class HumanApprovalDocumentationTests(TestCase):
             "skill2workflow service-cancel",
             "skill2workflow service-show",
             "disables proxy and redirect handling",
+            "expected_waiting_sequence",
+            "--expected-waiting-sequence",
+            "one-based",
+            "global audit sequence",
+            "bounded read transaction",
+            "1,000,000,000",
+            "web console always sends the reviewed waiting sequence",
+            "Older services reject",
+            "Unbound legacy requests retain the repair-only return behavior",
         ):
             self.assertIn(fragment, guide)
 

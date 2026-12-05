@@ -21,7 +21,10 @@ and migration narrative, while the changelog remains the concise history.
 Then run the full local preflight from a clean branch:
 
 ```bash
-PYTHONPATH=src python3 scripts/release_preflight.py --version 0.1.1 --notes docs/releases/v0.1.1.md --dry-run --production-baseline
+PYTHONPATH=src python3 scripts/release_preflight.py \
+  --version 0.1.1 --notes docs/releases/v0.1.1.md --dry-run \
+  --production-baseline \
+  --production-baseline-work-dir /tmp/skill2workflow-release-baseline-v0.1.1
 ```
 
 The command checks:
@@ -36,9 +39,21 @@ The command checks:
 - Python module compilation
 - an isolated wheel build, install, console-script, service-help, and validation smoke
 
-When `--production-baseline` is supplied, it also runs the fixed 19-check
-Production Baseline evidence bundle. Without that flag, the preflight keeps its
-historical artifact-only command set for faster routine checks.
+When `--production-baseline` is supplied, the fixed 19-check Production Baseline
+bundle covers the unit, compilation, installed-wheel and reproducible-wheel
+checks in one pass. Preflight reports these under `command:production_baseline`
+instead of running the same commands separately. Without that flag, it keeps
+the historical artifact-only command set for faster routine checks.
+Use `--production-baseline-work-dir` to preserve this attempt's report in a
+new absolute directory outside the checkout. An existing directory is refused,
+even if it holds earlier baseline evidence. Choose a different path on each
+attempt. The directory must have a trusted parent; see
+[workspace ownership](production-baseline-evidence.md#workspace-ownership).
+After a failed check, read `production-baseline-evidence.json` in that directory
+to identify the failed or skipped stage without rerunning the whole suite.
+A missing report is not evidence of a completed run. The release workflow
+uses a fresh path for each attempt and shows only the redacted report in its
+job summary, including after a failed preflight.
 The bundle uses a shared check-execution deadline and owned POSIX process groups;
 an unconfirmed cleanup is a failed release check with preserved artifacts, not
 permission to remove a possibly live directory. See
@@ -51,6 +66,40 @@ artifact; it does not claim that the release host runs Linux systemd.
 
 The command fails before any GitHub operation when the changelog, release
 notes, package version, module version, or tag inputs disagree.
+Only the expected Git exit code for a missing local tag permits the remote tag
+check. An unexpected local Git error fails tag availability closed and does not
+include the Git output; fix the local repository before retrying.
+
+When checks are intentionally skipped, text output says `PARTIAL` if the
+executed checks pass; skipped checks are not release evidence. For backward
+compatibility, the default exit code remains zero when no executed check fails,
+and JSON `ok` has that same meaning rather than asserting completeness. Inspect
+the individual check statuses, or add `--fail-on-skipped` when an automation
+must return nonzero for any skipped check. This option does not add checks or
+imply that an unrequested optional Production Baseline bundle was run.
+
+Verification child stdout and stderr are discarded, not included in the result
+or retained in memory. A failed check reports its command and exit code; run
+that check directly in a suitable private environment for detailed diagnostics.
+For a completed baseline, consult the stage report first and rerun only the
+named failing check if more detail is needed.
+Git stderr is discarded too; failures give an exit code and a local diagnostic
+command rather than copying Git output. The report can still contain local
+command paths and other metadata, so review it before sharing. Git stdout is
+drained in fixed chunks with at most 64 KiB retained. Oversized or invalid UTF-8
+output fails the relevant check, rather than treating a truncated result as
+clean or a tag as absent. On POSIX systems, each Git command has a 30-second
+monotonic deadline and terminal prompting is disabled. A timed-out command's
+owned process group is killed and the direct child is reaped with a five-second
+bound. If cleanup cannot be confirmed, preflight stops with a fixed error before
+later checks. This covers ordinary descendants in the group, not processes
+that deliberately detach; process startup and cleanup can add wall time. On
+non-POSIX systems the existing Git behavior remains without this deadline.
+The byte limit bounds retained output, not the total bytes Git produces.
+When POSIX and Git are available, automated qualification also exercises clean
+and dirty temporary repositories and local/remote tag conflicts against a
+temporary local Git remote; it does not contact or modify the maintainer's
+actual remote.
 
 ## Release PR Evidence
 
@@ -71,6 +120,11 @@ python3 scripts/authoring_delivery_smoke.py --work-dir /tmp/skill2workflow-relea
 python3 scripts/production_baseline_smoke.py --work-dir /tmp/skill2workflow-release-production-baseline
 git diff --check
 ```
+
+Use separate dedicated baseline evidence directories for concurrent reviews
+or to retain an earlier report. The runner refuses an in-use directory before
+reset; never delete its lock to force progress. See
+[workspace ownership](production-baseline-evidence.md#workspace-ownership).
 
 The package smoke output includes the generated
 `release-artifact-manifest.json` and `release-artifact-sbom.json`; attach or

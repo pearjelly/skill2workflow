@@ -55,9 +55,12 @@ text/plain; version=0.0.4; charset=utf-8
 | --- | --- | --- | --- |
 | `skill2workflow_service_ready` | gauge | none | `1` only when normal readiness passes |
 | `skill2workflow_scheduler_lease_owned` | gauge | none | `1` when this process currently owns the local scheduler lease |
+| `skill2workflow_recurring_dispatch_enabled` | gauge | none | `0` when the running process loaded the recurring-dispatch hold; `1` otherwise. Does not imply lease ownership or block manual actions. |
 | `skill2workflow_service_uptime_seconds` | gauge | none | Monotonic process uptime; resets at restart |
 | `skill2workflow_service_inflight_requests` | gauge | none | Admitted non-metrics handlers currently in flight; process-local and resets at restart |
 | `skill2workflow_scheduler_dispatch_inflight` | gauge | none | Admitted recurring scheduler dispatch calls currently in flight; process-local and resets at restart |
+| `skill2workflow_workflow_deadline_due_runs` | gauge | none | Eligible waiting deadlines at scrape time, capped at 257; excludes pending cancellations |
+| `skill2workflow_workflow_deadline_sweep_age_seconds` | gauge | none | Monotonic time since the last successful local expiry and audit sweep, or since startup before the first success |
 | `skill2workflow_service_state` | gauge | fixed `status` | One-hot lifecycle state: `starting`, `ready`, `draining`, `stopped`, or `unknown` |
 | `skill2workflow_workflows` | gauge | fixed `status` | SQLite workflow-version counts: `published`, `deprecated`, or `other` |
 | `skill2workflow_runs` | gauge | fixed `status` | SQLite run counts: `created`, `running`, `waiting`, `completed`, `failed`, `cancelled`, `interrupted`, or `other` |
@@ -66,9 +69,18 @@ text/plain; version=0.0.4; charset=utf-8
 | `skill2workflow_schedule_dispatches` | gauge | fixed `status` | Dispatch counts: `claimed`, `completed`, `failed`, `skipped`, `uncertain`, or `other` |
 | `skill2workflow_http_requests_total` | counter | fixed `route`, fixed `status_class` | Requests observed by this process; resets at restart |
 
-The only HTTP route labels are `health`, `readiness`, `metrics`, `control_snapshot`, `workflow_artifact_report`, `backup_readiness`, `backup_inventory`, `backup_inventory_page`, `backup_retention_plan`, `retention_readiness`, `operational_readiness`, `audit_integrity`, `runtime_info`, `workflow_inventory`, `workflow_explanation`, `workflow_preflight`, `recurring_schedule_list`, `recurring_schedule_create`, `recurring_schedule_action`, `recurring_schedule_update`, `recurring_schedule_delete`, `recurring_schedule_dispatch_list`, `recurring_schedule_dispatch_page`, `recurring_schedule_dispatch_review`, `audit_consistency`, `support_bundle`, `run_list`, `run_page`, `audit_event_list`, `run_detail`, `workflow_trigger`, `workflow_release`, `workflow_promotion`, `workflow_deprecation`, `workflow_diff`, `run_resume`, `run_cancel`, and `unknown`. The only response-class labels are `2xx`, `4xx`, and `5xx`. Unknown persisted statuses roll into `other`; user-controlled values never become label values. This fixed matrix intentionally favors safe alerting and bounded time-series count over per-workflow diagnosis.
+The only HTTP route labels are `health`, `readiness`, `metrics`, `control_snapshot`, `workflow_artifact_report`, `backup_readiness`, `backup_inventory`, `backup_inventory_page`, `backup_retention_plan`, `retention_readiness`, `operational_readiness`, `audit_integrity`, `runtime_info`, `workflow_inventory`, `workflow_explanation`, `workflow_preflight`, `recurring_schedule_list`, `recurring_schedule_edit_state`, `recurring_schedule_update_receipt`, `recurring_schedule_create`, `recurring_schedule_action`, `recurring_schedule_update`, `recurring_schedule_delete`, `recurring_schedule_dispatch_list`, `recurring_schedule_dispatch_page`, `recurring_schedule_dispatch_review`, `recurring_schedule_dispatch_run_review`, `audit_consistency`, `support_bundle`, `run_list`, `run_page`, `audit_event_list`, `run_detail`, `workflow_trigger`, `trigger_receipt`, `trigger_run_review`, `workflow_release`, `workflow_promotion`, `workflow_deprecation`, `workflow_diff`, `run_resume`, `run_cancel`, and `unknown`. The only response-class labels are `2xx`, `4xx`, and `5xx`. Unknown persisted statuses roll into `other`; user-controlled values never become label values. This fixed matrix intentionally favors safe alerting and bounded time-series count over per-workflow diagnosis.
 
 Prometheus or another compatible scraper should connect through the same externally terminated TLS and private operator boundary documented in [`security-boundary.md`](security-boundary.md). Store the Bearer token in the scraper's secret facility and do not put it in repository configuration, command history, or scrape labels.
+
+For [deadline sweeps](recurring-scheduling.md#workflow-deadline-sweep), a due
+count of 257 means **at least** 257, not an exact total. The scrape uses the
+same indexed candidate selection as the scheduler and does not load full run
+documents, expire runs or write audit. It omits the due gauge if the derived
+index is not present, rather than implying the queue is empty. The count can
+be read on a standby; evaluate sweep age alongside the lease-owned gauge,
+because a standby is not expected to sweep. These gauges are not part of the
+versioned support-bundle JSON aggregate.
 
 ## Operational NDJSON
 

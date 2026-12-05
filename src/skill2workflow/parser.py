@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import re
 import stat
+from array import array
+from bisect import bisect_right
 from pathlib import Path
 from typing import Any, Dict, List, Tuple, Optional, Iterator
 from ._skill_source import MAX_SKILL_FILE_BYTES
@@ -12,7 +14,7 @@ from .http_assertions import load_assertion_json, load_skill_json, skill_http_as
 from .skill_http import skill_http_action_binding, skill_http_retry
 from .input_schema import INPUT_SCHEMA_MAX_BYTES
 from .skill_input import SKILL_INPUT_SCHEMA_ERROR, skill_input_schema_contract
-from .frontmatter import SkillFenceError, SkillHttpUrlError, SkillNumberPrecisionError, parse_frontmatter
+from .frontmatter import SkillCommentError, SkillFenceError, SkillHttpUrlError, SkillNumberPrecisionError, parse_frontmatter
 from .skill_version import SKILL_WORKFLOW_VERSION_ERROR, skill_workflow_version
 from .inference import HUMAN_TERMS, VERIFY_TERMS, TOOL_TERMS, matched_term
 from .agent_protocol import skill_agent_config
@@ -20,12 +22,14 @@ from .agent_protocol import skill_agent_config
 
 from .models import SkillIR
 
+_RESERVED_COMMENT = re.compile(r'<!--\s*skill2workflow\b', re.IGNORECASE)
 
-def parse_skill_file(path: Path) -> SkillIR:
+
+def parse_skill_file(path: Path, *, require_ordered_steps: bool = False) -> SkillIR:
     """Parse a SKILL.md file into the project Skill IR."""
     source_path = Path(path)
     text = read_skill_text(source_path)
-    return parse_skill_text(text, source_path=str(source_path))
+    return parse_skill_text(text, source_path=str(source_path), require_ordered_steps=require_ordered_steps)
 
 
 def read_skill_text(path: Path) -> str:
@@ -34,7 +38,7 @@ def read_skill_text(path: Path) -> str:
     return _read_skill_file(Path(path))
 
 
-def parse_skill_text(text: str, *, source_path: str = "SKILL.md") -> SkillIR:
+def parse_skill_text(text: str, *, source_path: str = "SKILL.md", require_ordered_steps: bool = False) -> SkillIR:
     """Parse bounded in-memory SKILL.md text without reading a filesystem path."""
 
     if not isinstance(text, str):
@@ -47,10 +51,15 @@ def parse_skill_text(text: str, *, source_path: str = "SKILL.md") -> SkillIR:
         raise ValueError("SKILL.md text must be valid UTF-8") from error
     if len(encoded) > MAX_SKILL_FILE_BYTES:
         raise ValueError(f"SKILL.md exceeds {MAX_SKILL_FILE_BYTES} bytes")
+    # Interpret a signature only at the start, after counting its three bytes.
+    # A second mark could hide the frontmatter delimiter and change workflow identity.
+    if text.startswith("\ufeff\ufeff"):
+        raise ValueError("SKILL.md has multiple leading UTF-8 byte order marks; save with at most one")
+    text = text.removeprefix("\ufeff")
     metadata, body, body_start_line = _parse_frontmatter(text)
     body, input_schema = _extract_input_schema_declaration(body, body_start_line)
     body, workflow_version = _extract_workflow_version_declaration(body)
-    checklist_details = _extract_ordered_step_details(body, body_start_line)
+    checklist_details = _extract_ordered_step_details(body, body_start_line, require_ordered_steps=require_ordered_steps)
     checklist = [_format_step_detail(step) for step in checklist_details]
     sections = _parse_sections(body)
     declaration_lines = {
@@ -126,11 +135,30 @@ def _fence_content(line: str, *, allow_list_marker: bool):
 
 
 def _fence_aware_lines(body: str, start_line: int) -> Iterator[Tuple[int, str, bool]]:
-    """Conservatively classify top-level and simple nested fenced examples."""
+    """Classify fenced examples and supported HTML comments as inert."""
     fence_char, fence_length = '', 0
     fence_quotes, fence_indent = (), 0
     fence_start = start_line
+    html_comment = False
+    list_comment = False
+    inline_comment = False
+    comment_start = None
     for line_number, line in enumerate(body.splitlines(), start=start_line):
+        if html_comment:
+            html_comment, tail = _comment_tail(line, 0)
+            if html_comment and '-->' in line:
+                comment_start = line_number
+            if not html_comment and tail < len(line):
+                if list_comment:
+                    raise SkillCommentError('SKILL.md list comment closing line must not contain visible text', 'ambiguous_html_comment', line_number)
+                if inline_comment:
+                    raise SkillCommentError('SKILL.md inline comment closing line must not contain visible text or declarations', 'ambiguous_html_comment', line_number)
+                raise SkillCommentError('SKILL.md standalone comment must not share a line with visible text or declarations', 'ambiguous_html_comment', line_number)
+            if not html_comment:
+                list_comment = False
+                inline_comment = False
+            yield line_number, line, True
+            continue
         if fence_char:
             content, quotes, indent, _ = _fence_content(line, allow_list_marker=False)
             closing = re.fullmatch(r'([`~]{3,})[ \t]*', content)
@@ -141,6 +169,30 @@ def _fence_aware_lines(body: str, start_line: int) -> Iterator[Tuple[int, str, b
                 fence_char = ''
             yield line_number, line, True
             continue
+        if re.match(r'^ {0,3}<!--(?!\s*skill2workflow\b)', line, re.IGNORECASE):
+            html_comment, tail = _comment_tail(line, line.index('<!--') + 4)
+            if not html_comment and tail < len(line):
+                raise SkillCommentError('SKILL.md standalone comment must not share a line with visible text or declarations', 'ambiguous_html_comment', line_number)
+            if html_comment:
+                comment_start = line_number
+            yield line_number, line, True
+            continue
+        list_start = re.match(
+            r'^(?P<prefix>[ \t]*(?:[-+*][ \t]+(?:\[[ xX]\][ \t]+)?|'
+            r'\[[ xX]\][ \t]+|\d+[.)][ \t]+))<!--(?!\s*skill2workflow\b)',
+            line, re.IGNORECASE,
+        )
+        if list_start:
+            html_comment, tail = _comment_tail(line, list_start.end())
+            if html_comment:
+                list_comment = True
+                comment_start = line_number
+                yield line_number, line, True
+                continue
+            if tail == len(line):
+                yield line_number, line, True
+                continue
+            line = list_start.group('prefix') + line[tail:]
         content, quotes, indent, has_list = _fence_content(line, allow_list_marker=True)
         opening = re.match(r'^(`{3,}|~{3,})(.*)$', content)
         if opening and not (opening.group(1)[0] == '`' and '`' in opening.group(2)):
@@ -150,9 +202,72 @@ def _fence_aware_lines(body: str, start_line: int) -> Iterator[Tuple[int, str, b
             fence_start = line_number
             yield line_number, line, True
         else:
+            line, html_comment = _strip_inline_comments(line)
+            inline_comment = html_comment
+            if html_comment:
+                comment_start = line_number
             yield line_number, line, False
     if fence_char:
         raise SkillFenceError(fence_start)
+    if html_comment:
+        raise SkillCommentError('Unclosed SKILL.md HTML comment', 'unclosed_html_comment', comment_start)
+
+
+def _comment_tail(line: str, position: int):
+    """Find text after adjacent ordinary comments, preserving reserved markers."""
+    while True:
+        end = line.find('-->', position)
+        if end < 0:
+            return True, len(line)
+        position = end + 3
+        while position < len(line) and line[position] in ' \t':
+            position += 1
+        if not line.startswith('<!--', position) or _RESERVED_COMMENT.match(line, position):
+            return False, position
+        position += 4
+
+
+def _strip_inline_comments(line: str):
+    """Remove ordinary inline comments without touching code spans or annotations."""
+    if '<!--' not in line:
+        return line, False
+    runs: Dict[int, array[int]] = {}
+    for match in re.finditer(r'`+', line):
+        runs.setdefault(len(match.group()), array('I')).append(match.start())
+    pieces = []
+    cursor = 0
+    code_end = -1
+    for match in re.finditer(r'`+|<!--', line):
+        start = match.start()
+        if start < cursor or start < code_end:
+            continue
+        token = match.group()
+        if token[0] == '`':
+            if _markdown_escaped(line, start):
+                continue
+            positions = runs[len(token)]
+            next_index = bisect_right(positions, start)
+            if next_index < len(positions):
+                code_end = positions[next_index] + len(token)
+            continue
+        if _markdown_escaped(line, start):
+            continue
+        if _RESERVED_COMMENT.match(line, start):
+            break
+        pieces.append(line[cursor:start])
+        end = line.find('-->', match.end())
+        if end < 0:
+            return ''.join(pieces), True
+        cursor = end + 3
+    pieces.append(line[cursor:])
+    return ''.join(pieces), False
+
+
+def _markdown_escaped(line: str, position: int) -> bool:
+    index = position - 1
+    while index >= 0 and line[index] == '\\':
+        index -= 1
+    return (position - index - 1) % 2 == 1
 
 
 def _extract_workflow_version_declaration(body: str):
@@ -209,7 +324,10 @@ def _read_skill_file(path: Path) -> str:
     if before.st_size > MAX_SKILL_FILE_BYTES:
         raise ValueError(f"SKILL.md exceeds {MAX_SKILL_FILE_BYTES} bytes")
 
-    flags = os.O_RDONLY
+    # A checked regular file can be swapped for a FIFO before open.  On
+    # platforms with O_NONBLOCK, avoid waiting for a writer and then reject it
+    # using the descriptor identity/type check below.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     descriptor = os.open(path, flags)
@@ -273,10 +391,25 @@ def _extract_hard_gates(body: str) -> List[str]:
     return gates
 
 
-def _extract_ordered_step_details(body: str, start_line: int) -> List[Dict[str, Any]]:
-    checklist, has_checklist = _extract_checklist_details(body, start_line)
-    steps = checklist if has_checklist else _extract_process_step_details(body, start_line)
+def _extract_ordered_step_details(body: str, start_line: int, *, require_ordered_steps: bool) -> List[Dict[str, Any]]:
+    steps, checklist_line = _extract_checklist_details(body, start_line)
+    process_line = None
+    if checklist_line is None:
+        steps, process_line = _extract_process_step_details(body, start_line)
     _apply_step_annotations(body, start_line, steps)
+    # Use the same selected list and original heading positions that feed the
+    # compiler. A synthetic fallback can have the same ID as an authored step.
+    if require_ordered_steps and not steps:
+        if checklist_line is not None:
+            repair = (f"A Checklist heading at line {checklist_line} takes precedence even when empty. "
+                      "Add an item there, or rename unused Checklist headings to use numbered Steps or Workflow.")
+        elif process_line is not None:
+            repair = (f"Add a top-level numbered item under the process heading at line {process_line}, "
+                      "for example '1. Review the request'.")
+        else:
+            repair = ("Add an item under ## Checklist, or add a numbered list under ## Steps or ## Workflow, "
+                      "outside code fences and comments.")
+        raise ValueError("No supported ordered steps were found. " + repair)
     return steps
 
 
@@ -347,12 +480,12 @@ def _apply_step_annotations(body: str, start_line: int, steps: List[Dict[str, An
 
 def _extract_checklist_details(
     body: str, start_line: int
-) -> Tuple[List[Dict[str, Any]], bool]:
+) -> Tuple[List[Dict[str, Any]], Optional[int]]:
     """Read Checklist items with existing list and empty-section precedence."""
 
     items: List[Dict[str, Any]] = []
     current_section = "_root"
-    has_checklist = False
+    first_heading_line = None
 
     for line_number, raw_line, fenced in _fence_aware_lines(body, start_line):
         if fenced:
@@ -361,7 +494,8 @@ def _extract_checklist_details(
         heading = re.match(r"^(#{1,6})\s+(.+?)\s*$", raw_line)
         if heading:
             current_section = heading.group(2).strip()
-            has_checklist = has_checklist or "checklist" in current_section.lower()
+            if first_heading_line is None and "checklist" in current_section.lower():
+                first_heading_line = line_number
             continue
 
         if "checklist" not in current_section.lower():
@@ -385,15 +519,16 @@ def _extract_checklist_details(
                 }
             )
 
-    return items, has_checklist
+    return items, first_heading_line
 
 
-def _extract_process_step_details(body: str, start_line: int) -> List[Dict[str, Any]]:
+def _extract_process_step_details(body: str, start_line: int) -> Tuple[List[Dict[str, Any]], Optional[int]]:
     """Read one explicit numbered process without interpreting prose or examples."""
 
     sections = []
     current: Optional[List[Tuple[int, bool, str, int, str]]] = None
     current_section = ""
+    first_heading_line = None
     for line_number, raw_line, fenced in _fence_aware_lines(body, start_line):
         if fenced:
             continue
@@ -403,6 +538,8 @@ def _extract_process_step_details(body: str, start_line: int) -> List[Dict[str, 
             current_section = re.sub(r"[ \t]+#+[ \t]*$", "", heading.group(1) or "").strip()
             current = None
             if current_section.lower() in {"workflow", "steps"}:
+                if first_heading_line is None:
+                    first_heading_line = line_number
                 current = []
                 sections.append(current)
             continue
@@ -441,7 +578,7 @@ def _extract_process_step_details(body: str, start_line: int) -> List[Dict[str, 
             "SKILL.md has multiple Workflow or Steps sections; "
             "use one process section or an explicit Checklist"
         )
-    return populated[0] if populated else []
+    return (populated[0] if populated else []), first_heading_line
 
 
 def _clean_markdown_item(value: str) -> str:
