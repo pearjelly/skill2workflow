@@ -81,7 +81,8 @@ class EditorExportCheckTests(TestCase):
         del req['url']
         self.save()
         code, _, err = self.explain()
-        self.assertEqual(code, 1); self.assertIn('/connector/request/url (absent)', err)
+        self.assertEqual(code, 1)
+        self.assertIn("/connector/request/url (absent)", err)
         self.assertIn('Restore missing fields from DSL', err)
         req['url'] = 'https://example.invalid/private-correction'
         # The replay and embedded draft disagree only inside opaque JSON body data.

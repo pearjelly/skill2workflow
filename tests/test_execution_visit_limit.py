@@ -108,7 +108,7 @@ class ExecutionVisitLimitTests(TestCase):
                 store = c.executor.store
                 method = "save_execution" if owner else "save"
                 save, snapshots = getattr(store, method), []
-                def cancel_before_save(state, *args, **kwargs):
+                def cancel_before_save(state, *args, c=c, rid=rid, save=save, snapshots=snapshots, **kwargs):
                     if state.get("error_code") == "execution_visit_limit":
                         snapshots.append(c.get_run(rid))
                         c.cancel_published_run(rid)
@@ -131,7 +131,7 @@ class ExecutionVisitLimitTests(TestCase):
             for gated in (False, True):
                 posts = []
                 class Receiver(_FixtureHandler):
-                    def do_POST(self):
+                    def do_POST(self, posts=posts):
                         posts.append(self.path)
                         self.reply(201)
 

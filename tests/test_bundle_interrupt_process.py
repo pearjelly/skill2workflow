@@ -33,7 +33,7 @@ class BundleInterruptProcessTests(TestCase):
                 calls = []
 
                 class Provider(BaseHTTPRequestHandler):
-                    def do_POST(self):
+                    def do_POST(self, admitted=admitted, calls=calls, release=release):
                         self.rfile.read(int(self.headers["Content-Length"]))
                         calls.append(self.path)
                         admitted.set()
@@ -53,7 +53,7 @@ class BundleInterruptProcessTests(TestCase):
                 env = dict(os.environ, PYTHONPATH=str(Path(run_storage.__file__).resolve().parents[1]))
                 state = ["--state-dir", str(root / "state"), "--storage", storage]
 
-                def command(*args):
+                def command(*args, base=base, env=env, root=root, state=state):
                     return subprocess.run([*base, *args, *state], env=env, cwd=root, capture_output=True,
                                           text=True, timeout=8, check=True).stdout
 

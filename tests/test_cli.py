@@ -29,7 +29,8 @@ class CliTests(TestCase):
             report = build_workflow_preflight(workflow, supplied, input_present=True, http_mapping_checks=detailed)
             args = ['service-workflow-preflight', workflow['workflow']['id'], '--version', workflow['workflow']['version'],
                     '--service-url', 'http://127.0.0.1:8080', '--auth-token-file', '/unused', '--format', 'text']
-            if detailed: args.append('--http-mapping-checks')
+            if detailed:
+                args.append("--http-mapping-checks")
             output, error = StringIO(), StringIO()
             with patch('skill2workflow.cli.fetch_workflow_preflight', return_value=report) as fetch, redirect_stdout(output), redirect_stderr(error):
                 status = main(args)
@@ -67,7 +68,8 @@ class CliTests(TestCase):
             report['input']['status'] = {'private-canary': True}
             args = ['service-workflow-preflight', workflow['workflow']['id'], '--version', workflow['workflow']['version'],
                     '--service-url', 'http://127.0.0.1:8080', '--auth-token-file', '/unused']
-            if detailed: args.append('--http-mapping-checks')
+            if detailed:
+                args.append("--http-mapping-checks")
             output, error = StringIO(), StringIO()
             with patch('skill2workflow.service_client._post_json', return_value=report), redirect_stdout(output), redirect_stderr(error):
                 self.assertEqual(main(args), 1)

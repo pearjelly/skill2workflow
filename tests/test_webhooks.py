@@ -79,12 +79,12 @@ class WebhookTests(TestCase):
                 with self.subTest(host=host, once=once):
                     ready, observed, control = threading.Event(), {}, Control()
 
-                    def on_ready(server):
+                    def on_ready(server, observed=observed, ready=ready):
                         observed['server'] = server
                         server.timeout = 2
                         ready.set()
 
-                    def run():
+                    def run(control=control, host=host, observed=observed, once=once, ready=ready):
                         try:
                             serve_webhook_requests(host, 0, control, once, on_ready)
                         except Exception as error:

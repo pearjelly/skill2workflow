@@ -36,7 +36,7 @@ class CancellationLeaseTests(TestCase):
                 entered, resume = threading.Event(), threading.Event()
                 read_body = service.read_request_body
 
-                def pause(handler):
+                def pause(handler, entered=entered, read_body=read_body, resume=resume):
                     entered.set()
                     if not resume.wait(4):
                         raise AssertionError("request body barrier was not released")

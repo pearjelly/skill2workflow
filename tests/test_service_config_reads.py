@@ -71,7 +71,7 @@ class ServiceConfigReadTests(TestCase):
                 config.write_text(raw, encoding="utf-8")
                 unit = output.with_name(f"case-{index}.service")
                 readers = {"runtime": lambda: load_service_config(config),
-                           "systemd": lambda: self._write_unit(config, executable, unit)}
+                           "systemd": lambda unit=unit: self._write_unit(config, executable, unit)}
                 for name, reader in readers.items():
                     with self.subTest(case=index, reader=name), self.assertRaisesRegex(
                         ValueError, "^service config contains duplicate object keys$",
@@ -143,7 +143,7 @@ class ServiceConfigReadTests(TestCase):
                     read = os.read
                     touched = []
 
-                    def read_then_change(fd, size):
+                    def read_then_change(fd, size, before=before, change=change, config=config, modified=modified, read=read, touched=touched):
                         data = read(fd, size)
                         info = os.fstat(fd)
                         if (info.st_dev, info.st_ino) == (before.st_dev, before.st_ino) and not touched:

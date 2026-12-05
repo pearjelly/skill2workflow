@@ -33,7 +33,7 @@ class HttpRehearsalTests(TestCase):
                 opens, decisions = [], []
                 real_open, resume = connectors._open_http_request, LocalControlPlane.resume_published_run
 
-                def observe(request, timeout):
+                def observe(request, timeout, decisions=decisions, opens=opens, real_open=real_open):
                     url = urlsplit(request.full_url)
                     self.assertEqual((url.scheme, url.hostname, request.method), ("http", "127.0.0.1", "POST"))
                     self.assertTrue(url.port)
@@ -44,7 +44,7 @@ class HttpRehearsalTests(TestCase):
                     opens.append((url, body))
                     return real_open(request, timeout)
 
-                def decide(control, run_id, *, approved, expected_waiting_sequence):
+                def decide(control, run_id, *, approved, expected_waiting_sequence, decisions=decisions, resume=resume):
                     state = control.get_run(run_id)
                     self.assertEqual(state["status"], "waiting")
                     self.assertEqual(expected_waiting_sequence, len(state["events"]))

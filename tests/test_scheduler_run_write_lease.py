@@ -67,7 +67,7 @@ class SchedulerRunWriteLeaseTests(TestCase):
                     scheduler._mark_recovery_complete()
                 generation = None if force else scheduler._recovery_generation
 
-                def take_over(_):
+                def take_over(_, mode=mode, replacement=replacement, scheduler=scheduler):
                     if mode == "recovered_generation":
                         scheduler.dispatcher.release()
                         self.assertTrue(scheduler.dispatcher.try_acquire(now_epoch=time.time()))
@@ -78,7 +78,7 @@ class SchedulerRunWriteLeaseTests(TestCase):
                 try:
                     self._race_writer(
                         scheduler.dispatcher.control_plane.executor.store,
-                        lambda: scheduler._sweep_workflow_deadlines(force=force, generation=generation),
+                        lambda force=force, generation=generation, scheduler=scheduler: scheduler._sweep_workflow_deadlines(force=force, generation=generation),
                         take_over,
                     )
                     self.assertEqual(control.get_run(waiting["run_id"]), waiting)
@@ -98,7 +98,7 @@ class SchedulerRunWriteLeaseTests(TestCase):
                 lost_lease = threading.Event()
                 original = scheduler._recover_after_acquire
 
-                def recover():
+                def recover(lost_lease=lost_lease, original=original, replacement=replacement):
                     if not lost_lease.is_set():
                         self.assertTrue(replacement.try_acquire(now_epoch=time.time() + 20))
                         try:

@@ -47,7 +47,7 @@ class LegacyWaitingAuditTests(TestCase):
             rid = state['run_id']
             append = control._append_missing_audit_events
             for day in ('01', '02'):
-                def old_writer(rows):
+                def old_writer(rows, day=day):
                     append([*rows[:-1], dict(rows[-1], timestamp=f'2025-01-{day}T00:00:00+00:00')])
                 with patch.object(control, '_append_missing_audit_events', side_effect=old_writer):
                     state = control.resume_published_run(rid, expected_waiting_sequence=len(state['events']))
@@ -83,7 +83,7 @@ class LegacyWaitingAuditTests(TestCase):
             for prefix in ('none', 'all_but_wait'):
                 with self.subTest(storage=storage, prefix=prefix), TemporaryDirectory() as directory:
                     control, runtime, state = seed_second_gate(
-                        directory, storage, lambda rows: [] if prefix == 'none' else rows[:-1])
+                        directory, storage, lambda rows, prefix=prefix: [] if prefix == 'none' else rows[:-1])
                     rid = state['run_id']
                     before = control.list_audit_events(run_id=rid)
                     self.assertEqual(control.resume_published_run(rid, approved=False), state)

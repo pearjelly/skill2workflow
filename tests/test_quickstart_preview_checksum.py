@@ -37,7 +37,8 @@ class QuickstartPreviewChecksumTests(TestCase):
             self.assertEqual(wrapper['preflight'], json.loads(plain[1]))
             pin = wrapper['preview_checksum']
             self.assertRegex(pin, r'^[a-f0-9]{64}$')
-            self.assertNotIn('private-', output); self.assertNotIn(str(parent), output)
+            self.assertNotIn("private-", output)
+            self.assertNotIn(str(parent), output)
             with patch.object(quickstart, 'read_skill_text', wraps=quickstart.read_skill_text) as read:
                 code, text, err = invoke(*base, '--dry-run', SHOW, '--format', 'text', '--execution-notes', supplied=raw)
                 self.assertEqual((code, err), (0, ''))

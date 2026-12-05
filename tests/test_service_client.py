@@ -96,8 +96,10 @@ class ServiceClientTests(TestCase):
                                     (('safety', 'connector_calls'), 0),
                                     (('safety', 'credentials_resolved'), 0),
                                     (('safety', 'raw_values_included'), 0)):
-                bad = json.loads(json.dumps(report)); target = bad
-                for key in location[:-1]: target = target[key]
+                bad = json.loads(json.dumps(report))
+                target = bad
+                for key in location[:-1]:
+                    target = target[key]
                 target[location[-1]] = value
                 with self.subTest(detailed=detailed, location=location), patch('skill2workflow.service_client._post_json', return_value=bad):
                     with self.assertRaises(ServiceActionError) as error:
@@ -126,19 +128,33 @@ class ServiceClientTests(TestCase):
             self.assertEqual(fetch(input_value={'v': {}}, input_present=True), legacy)
             self.assertEqual(post.call_args.args[3], {'input': {'v': {}}})
         with patch('skill2workflow.service_client._post_json', return_value=report):
-            with self.assertRaises(ServiceActionError): fetch(input_value={'v': {}}, input_present=True)
+            with self.assertRaises(ServiceActionError):
+                fetch(input_value={"v": {}}, input_present=True)
         bad_reports = []
         for field, value in [('path', ['private-canary']), ('node_id', 'unknown'), ('code', 'private-canary'), ('code', ['private-canary'])]:
-            bad = json.loads(json.dumps(report)); bad['issues'][0][field] = value; bad_reports.append(bad)
-        bad = json.loads(json.dumps(report)); bad['schema_version'] = 'skill2workflow-workflow-preflight-0.1.0'; bad_reports.append(bad)
-        bad = json.loads(json.dumps(report)); bad['nodes'].append(dict(bad['nodes'][0])); bad['summary']['node_count'] += 1; bad_reports.append(bad)
-        bad = json.loads(json.dumps(report)); next(item for item in bad['nodes'] if item['id'] == node['id'])['type'] = 'step'; bad_reports.append(bad)
-        bad = json.loads(json.dumps(report)); next(item for item in bad['nodes'] if item['id'] == node['id'])['connector']['id'] = 'other'; bad_reports.append(bad)
+            bad = json.loads(json.dumps(report))
+            bad["issues"][0][field] = value
+            bad_reports.append(bad)
+        bad = json.loads(json.dumps(report))
+        bad["schema_version"] = "skill2workflow-workflow-preflight-0.1.0"
+        bad_reports.append(bad)
+        bad = json.loads(json.dumps(report))
+        bad["nodes"].append(dict(bad["nodes"][0]))
+        bad["summary"]["node_count"] += 1
+        bad_reports.append(bad)
+        bad = json.loads(json.dumps(report))
+        next(item for item in bad["nodes"] if item["id"] == node["id"])["type"] = "step"
+        bad_reports.append(bad)
+        bad = json.loads(json.dumps(report))
+        next(item for item in bad["nodes"] if item["id"] == node["id"])["connector"]["id"] = "other"
+        bad_reports.append(bad)
         for bad in bad_reports:
             with self.subTest(bad=bad), patch('skill2workflow.service_client._post_json', return_value=bad):
-                with self.assertRaises(ServiceActionError): fetch(input_value={'v': {}}, input_present=True, http_mapping_checks=True)
+                with self.assertRaises(ServiceActionError):
+                    fetch(input_value={"v": {}}, input_present=True, http_mapping_checks=True)
         with patch('skill2workflow.service_client._post_json') as post:
-            with self.assertRaises(ValueError): fetch(http_mapping_checks=1)
+            with self.assertRaises(ValueError):
+                fetch(http_mapping_checks=1)
             post.assert_not_called()
 
     def test_plain_localhost_cannot_be_redirected_by_resolver(self):
@@ -823,7 +839,7 @@ class ServiceClientTests(TestCase):
             with self.subTest(completed_at=completed_at):
                 now, paths = [0.0], []
 
-                def endpoint(_origin, path, **_options):
+                def endpoint(_origin, path, *, completed_at=completed_at, now=now, paths=paths, **_options):
                     paths.append(path)
                     if path == "/healthz":
                         return {"status": "ok", "http_status": 200}
@@ -836,8 +852,8 @@ class ServiceClientTests(TestCase):
                     result = wait_for_service_ready(
                         "http://127.0.0.1:8080",
                         timeout_seconds=3,
-                        monotonic=lambda: now[0],
-                        sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+                        monotonic=lambda now=now: now[0],
+                        sleep=lambda seconds, now=now: now.__setitem__(0, now[0] + seconds),
                     )
 
                 self.assertEqual(result, {
@@ -858,7 +874,7 @@ class ServiceClientTests(TestCase):
                 seen, release = [], threading.Event()
 
                 class Handler(BaseHTTPRequestHandler):
-                    def do_GET(self):
+                    def do_GET(self, blocked=blocked, release=release, seen=seen):
                         seen.append(self.path)
                         if self.path == blocked:
                             release.wait(2.5)

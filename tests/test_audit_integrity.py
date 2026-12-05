@@ -32,7 +32,7 @@ class AuditIntegrityTests(TestCase):
                 before = control.verify_audit_integrity()
                 calls = []
 
-                def append():
+                def append(calls=calls, database=database):
                     with closing(sqlite3.connect(database)) as writer, writer:
                         _append_audit_connection(writer, {"type":"concurrent_event", "timestamp":"2026-01-01T00:00:00Z"})
                     calls.append(True)

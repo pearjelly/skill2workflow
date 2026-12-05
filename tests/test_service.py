@@ -373,9 +373,11 @@ class RuntimeServiceTests(TestCase):
         from contextlib import redirect_stdout
         from skill2workflow.cli import main
         with TemporaryDirectory() as tmp:
-            root = Path(tmp); config = _service_config(root)
+            root = Path(tmp)
+            config = _service_config(root)
             control = LocalControlPlane(config.state_dir, storage='sqlite')
-            workflow = _workflow(); workflow['nodes'][0]['on_success'] = 'call_api'
+            workflow = _workflow()
+            workflow["nodes"][0]["on_success"] = "call_api"
             workflow['nodes'][1] = {'id': 'call_api', 'type': 'tool_call', 'title': 'Call', 'on_success': 'end',
                 'connector': {'id': 'http', 'kind': 'http', 'request': {'url': 'https://example.invalid',
                     'body': 'private-body-canary', 'input_mapping': [{'from': '/input/v', 'to': '/body/v', 'required': False}]}}}
@@ -386,7 +388,8 @@ class RuntimeServiceTests(TestCase):
             ready, holder = threading.Event(), {}
             thread = threading.Thread(target=serve_runtime_service, kwargs={
                 'config': config, 'ready_callback': lambda service: (holder.update({'service': service}), ready.set())}, daemon=True)
-            thread.start(); self.assertTrue(ready.wait(timeout=2))
+            thread.start()
+            self.assertTrue(ready.wait(timeout=2))
             host, port = holder['service'].server_address
             try:
                 report = fetch_workflow_preflight(f'http://{host}:{port}', config.auth_token_file,
@@ -397,7 +400,8 @@ class RuntimeServiceTests(TestCase):
                         '--service-url', f'http://{host}:{port}', '--auth-token-file', str(config.auth_token_file),
                         '--http-mapping-checks', '--format', 'text'])
             finally:
-                holder['service'].begin_shutdown(); thread.join(timeout=3)
+                holder["service"].begin_shutdown()
+                thread.join(timeout=3)
             self.assertEqual(report['issues'][0]['code'], 'http_body_parent_invalid')
             self.assertFalse(report['ready'])
             self.assertNotIn('private-body-canary', json.dumps(report))
@@ -1149,12 +1153,12 @@ class RuntimeServiceTests(TestCase):
         for fail in (False, True):
             with self.subTest(fail=fail), TemporaryDirectory() as tmp:
                 owned = []
-                def capture():
+                def capture(owned=owned):
                     sockets = pair()
                     owned.extend(sockets)
                     return sockets
 
-                def ready(service):
+                def ready(service, fail=fail):
                     if fail:
                         raise RuntimeError("synthetic callback failure")
                     service.begin_shutdown()

@@ -162,7 +162,7 @@ def verify_editor_exports(original: dict, graph: dict, saved: dict, *, explain_m
             raise _comparison_error("graph connector configuration differs from the saved DSL", explain_mismatch,
                                     props.get("connector", _ABSENT), node.get("connector", _ABSENT), _CONNECTOR,
                                     "Graph", f"/nodes/{i}/properties/connector", f"/nodes/{j}/connector",
-                                    lambda path: _connector_tip(path, props, node))
+                                    lambda path, props=props, node=node: _connector_tip(path, props, node))
         if _encoded(_inspector_action(props.get("action"))) != _encoded(_inspector_action(node.get("action"))):
             raise _comparison_error("graph action differs from the saved DSL", explain_mismatch,
                                     props.get("action", _ABSENT), node.get("action", _ABSENT), _ACTION,

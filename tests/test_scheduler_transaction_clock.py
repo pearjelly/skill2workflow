@@ -134,7 +134,7 @@ class SchedulerTransactionClockTests(TestCase):
                 scheduler._mark_recovery_complete()
                 clock = [1009.0]
 
-                def invalidate(connection):
+                def invalidate(connection, clock=clock, reason=reason, scheduler=scheduler):
                     if reason == "new_generation":
                         clock[0] = 1011.0
                         connection.execute("update scheduler_leases set expires_at = 1021")
@@ -144,8 +144,8 @@ class SchedulerTransactionClockTests(TestCase):
                     else:
                         clock[0] = 1010.0
 
-                with patch("skill2workflow.schedules.time.time", side_effect=lambda: clock[0]), patch.object(
-                    scheduler._dispatch_stop, "wait", side_effect=lambda _: scheduler._dispatch_stop.set(),
+                with patch("skill2workflow.schedules.time.time", side_effect=lambda clock=clock: clock[0]), patch.object(
+                    scheduler._dispatch_stop, "wait", side_effect=lambda _, scheduler=scheduler: scheduler._dispatch_stop.set(),
                 ), patch.object(dispatcher.control_plane, "trigger_workflow") as trigger:
                     self._wait_on_scheduler_writer(scheduler, scheduler._dispatch, invalidate)
                     trigger.assert_not_called()

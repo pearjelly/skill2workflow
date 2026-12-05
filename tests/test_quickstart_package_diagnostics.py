@@ -29,7 +29,7 @@ class QuickstartPackageDiagnosticTests(TestCase):
             for enabled in (False, True):
                 diagnostic = root / 'diagnostic' if enabled else None
                 flags = []
-                def start(command, **kwargs):
+                def start(command, *, flags=flags, **kwargs):
                     flags.extend(command[2:])
                     return real_launch([sys.executable, '-c', code, str(ROOT), *command[2:]], **kwargs)
                 with self.subTest(enabled=enabled), patch.object(smoke.subprocess, 'Popen', side_effect=start), \
@@ -264,7 +264,7 @@ class QuickstartPackageDiagnosticTests(TestCase):
             with self.subTest(summary_failed=status), tempfile.TemporaryDirectory() as temporary:
                 real_finish = smoke._PackageDiagnostics.finish
 
-                def failed_finish(capture, outcome, code):
+                def failed_finish(capture, outcome, code, real_finish=real_finish):
                     real_finish(capture, outcome, code)
                     raise RuntimeError('capture failed')
 

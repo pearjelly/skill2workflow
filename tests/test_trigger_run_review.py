@@ -15,7 +15,7 @@ from skill2workflow.storage import SqliteControlStore, SqliteRunStore
 from tests.test_approval_review import _invoke
 from tests.test_http_json_admission import _runtime
 from tests.test_retention import _policy
-from tests.test_service import AUTH_TOKEN, _approval_workflow, _post_json, _service_config, _workflow
+from tests.test_service import _approval_workflow, _post_json, _service_config, _workflow
 
 
 WORKFLOW = 'workflow_service'

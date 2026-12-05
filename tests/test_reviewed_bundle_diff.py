@@ -37,7 +37,8 @@ class ReviewedBundleDiffTests(TestCase):
             archive.comment = b'private-delivery-note'
         second = bundles.verify_workflow_bundle(self.b)
         a, b = self.first['bundle_sha256'], second['bundle_sha256']
-        self.assertNotEqual(a, b); self.assertEqual(self.first['workflow'], second['workflow'])
+        self.assertNotEqual(a, b)
+        self.assertEqual(self.first["workflow"], second["workflow"])
         self.assertEqual(self.invoke(ARCHIVES, FROM, a, TO, a),
                          (1, '', 'to: workflow bundle does not match the reviewed archive SHA-256\n'))
         legacy = self.invoke()
@@ -46,9 +47,11 @@ class ReviewedBundleDiffTests(TestCase):
             with self.subTest(pins=pins):
                 self.assertEqual(self.invoke(*pins), legacy)
                 code, out, err = self.invoke(ARCHIVES, *pins)
-                self.assertEqual((code, err), (0, '')); self.assertNotIn('private-delivery-note', out)
+                self.assertEqual((code, err), (0, ""))
+                self.assertNotIn("private-delivery-note", out)
                 report = json.loads(out)
-                self.assertFalse(report['changed']); self.assertTrue(report.pop('archive_changed'))
+                self.assertFalse(report["changed"])
+                self.assertTrue(report.pop("archive_changed"))
                 self.assertEqual(report['from'].pop('bundle_sha256'), a)
                 self.assertEqual(report['to'].pop('bundle_sha256'), b)
                 self.assertEqual(report['schema_version'], 'skill2workflow-workflow-bundle-diff-0.2.0')
@@ -58,7 +61,8 @@ class ReviewedBundleDiffTests(TestCase):
         self.assertEqual((code, err), (0, ''))
         self.assertIn('No structural changes\n', text)
         self.assertIn('Archive bytes: different\n', text)
-        self.assertNotIn('HTTP request', text); self.assertNotIn('private-delivery-note', text)
+        self.assertNotIn("HTTP request", text)
+        self.assertNotIn("private-delivery-note", text)
         self.b.write_bytes(self.a.read_bytes())
         self.assertFalse(json.loads(self.invoke(ARCHIVES)[1])['archive_changed'])
 
@@ -92,8 +96,11 @@ class ReviewedBundleDiffTests(TestCase):
             with self.subTest(label=label, reason=reason), \
                     patch.object(bundles, '_read_bundle_bytes', wraps=bundles._read_bundle_bytes) as reader:
                 code, out, err = self.invoke(*args)
-                self.assertEqual((code, out), (1, '')); self.assertTrue(err.startswith(label + ': '), err)
-                self.assertIn(reason, err); self.assertNotIn('private-', err); self.assertNotIn(str(self.root), err)
+                self.assertEqual((code, out), (1, ""))
+                self.assertTrue(err.startswith(label + ": "), err)
+                self.assertIn(reason, err)
+                self.assertNotIn("private-", err)
+                self.assertNotIn(str(self.root), err)
                 self.assertEqual(reader.call_args_list, [call(path) for path in reads])
 
     def test_each_pin_digest_and_change_set_use_the_same_verified_read(self):
@@ -110,10 +117,12 @@ class ReviewedBundleDiffTests(TestCase):
 
         with patch.object(bundles, '_read_bundle_bytes', side_effect=receive_then_replace) as reader:
             code, out, err = self.invoke(ARCHIVES, FROM, self.first['bundle_sha256'], TO, second['bundle_sha256'])
-        self.assertEqual((code, err), (0, '')); self.assertNotIn('private-diff-target', out)
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("private-diff-target", out)
         self.assertEqual(reader.call_args_list, [call(self.a), call(self.b)])
         report = json.loads(out)
-        self.assertTrue(report['changed']); self.assertTrue(report['archive_changed'])
+        self.assertTrue(report["changed"])
+        self.assertTrue(report["archive_changed"])
         self.assertEqual(report['changes']['nodes']['changed'], [action['id']])
         for side, verified in [('from', self.first), ('to', second)]:
             self.assertEqual(report[side]['bundle_sha256'], verified['bundle_sha256'])
@@ -147,7 +156,8 @@ class ReviewedBundleDiffTests(TestCase):
         candidate = bundles.verify_workflow_bundle(self.b)
         with patch.object(bundles, '_read_bundle_bytes', wraps=bundles._read_bundle_bytes) as reader:
             code, text, err = self.invoke('--format', 'text', ARCHIVES, FROM, baseline['bundle_sha256'], TO, candidate['bundle_sha256'])
-        self.assertEqual((code, err), (0, '')); self.assertEqual(reader.call_args_list, [call(self.a), call(self.b)])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(reader.call_args_list, [call(self.a), call(self.b)])
         self.assertIn(f'Changed node "{node["id"]}": title, connector.request\n', text)
         self.assertIn('  HTTP request changed: method, url, headers, body, input_mapping, allowed_origins, timeout_ms, response_mode, other\n', text)
         self.assertIn('Archive bytes: different', text)
@@ -157,7 +167,8 @@ class ReviewedBundleDiffTests(TestCase):
         for marker in ('private', 'example.invalid', str(self.root)):
             self.assertNotIn(marker, text.lower())
         code, out, err = self.invoke('--format', 'text', TO, baseline['bundle_sha256'])
-        self.assertEqual((code, out), (1, '')); self.assertIn('to:', err)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("to:", err)
 
     def test_added_removed_and_unchanged_request_in_text(self):
         node = next(n for n in self.workflow['nodes'] if (n.get('connector') or {}).get('id') == 'http')
@@ -172,14 +183,17 @@ class ReviewedBundleDiffTests(TestCase):
             code, text, err = _invoke(['bundle-diff', str(old), str(new), '--format', 'text'])
             self.assertEqual((code, err), (0, ''))
             self.assertIn('  HTTP request changed: method, url, body, response_mode\n', text)
-            self.assertNotIn('Archive SHA-256:', text); self.assertNotIn('example.invalid', text)
+            self.assertNotIn("Archive SHA-256:", text)
+            self.assertNotIn("example.invalid", text)
         before = copy.deepcopy(self.workflow)
         node['description'] = 'private prose only'
         bundles.create_workflow_bundle(before, self.a, overwrite=True)
         bundles.create_workflow_bundle(self.workflow, self.b, overwrite=True)
         code, text, err = self.invoke('--format', 'text')
-        self.assertEqual((code, err), (0, '')); self.assertNotIn('HTTP request', text)
-        self.assertIn('description\n', text); self.assertNotIn('private prose', text)
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("HTTP request", text)
+        self.assertIn("description\n", text)
+        self.assertNotIn("private prose", text)
 
     def test_text_escapes_ids_and_rejects_oversize_without_changing_json_admission(self):
         for identity in ('审阅\n\u202e', '界' * 22000):

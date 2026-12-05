@@ -85,7 +85,8 @@ class PreflightStdinTests(TestCase):
     def test_short_reads_preserve_utf8_and_raw_size_is_byte_bounded(self):
         class ShortReads(BytesIO):
             def read(self, size):
-                if not 0 < size <= 65536: raise AssertionError("unbounded read")
+                if not 0 < size <= 65536:
+                    raise AssertionError("unbounded read")
                 return super().read(min(size, 16383))
         # Split a multibyte character across two reads.
         prefix = b'{"case_id":"'

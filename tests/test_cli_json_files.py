@@ -161,7 +161,7 @@ class CliJsonFileTests(TestCase):
                     original.replace(source)
                 real_read, changed = os.read, []
 
-                def read_then_replace(descriptor, size):
+                def read_then_replace(descriptor, size, changed=changed, linked=linked, other=other, real_read=real_read, source=source):
                     raw = real_read(descriptor, size)
                     if not changed:
                         changed.append(True)
@@ -256,7 +256,7 @@ class CliJsonFileTests(TestCase):
                 source.write_bytes(raw)
                 real_open, descriptors = os.open, []
 
-                def track_open(*args, **kwargs):
+                def track_open(*args, descriptors=descriptors, real_open=real_open, **kwargs):
                     descriptor = real_open(*args, **kwargs)
                     descriptors.append(descriptor)
                     return descriptor

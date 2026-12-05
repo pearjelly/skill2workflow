@@ -28,7 +28,9 @@ class ReleasePreflightTests(TestCase):
     @unittest.skipUnless(os.name == 'posix' and shutil.which('git'), 'POSIX and Git required')
     def test_release_preflight_checks_real_local_and_remote_git_tags(self):
         with TemporaryDirectory() as tmp:
-            parent = Path(tmp); root = parent / 'source'; root.mkdir()
+            parent = Path(tmp)
+            root = parent / "source"
+            root.mkdir()
             root = _write_release_repo(root, version='0.1.1')
             remote = parent / 'remote.git'
             env = {'PATH': os.environ.get('PATH', ''), 'HOME': str(parent),
@@ -53,7 +55,8 @@ class ReleasePreflightTests(TestCase):
                 self.assertTrue(result.ok)
                 self.assertEqual(state(result, 'git_status').status, 'passed')
                 self.assertEqual(state(result, 'tag_available').status, 'passed')
-                private = root / 'private-name-canary'; private.write_text('private-value-canary')
+                private = root / "private-name-canary"
+                private.write_text("private-value-canary")
                 dirty = check()
                 self.assertFalse(dirty.ok)
                 self.assertEqual(state(dirty, 'git_status').message, 'working tree is not clean')
@@ -78,16 +81,23 @@ class ReleasePreflightTests(TestCase):
     @unittest.skipUnless(os.name == 'posix' and hasattr(os, 'killpg') and shutil.which('git'), 'POSIX and Git required')
     def test_git_remote_timeout_against_real_unresponsive_loopback(self):
         from skill2workflow.release import _run_command
-        listener = socket.socket(); listener.bind(('127.0.0.1', 0)); listener.listen(1); listener.settimeout(3)
+
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(3)
         seen, stop = threading.Event(), threading.Event()
         def serve():
             try:
                 connection, _ = listener.accept()
                 with connection:
-                    seen.set(); stop.wait(4)
+                    seen.set()
+                    stop.wait(4)
             except OSError:
                 pass
-        thread = threading.Thread(target=serve, daemon=True); thread.start()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
         try:
             with TemporaryDirectory() as tmp:
                 result = _run_command(['git', 'ls-remote', '--exit-code',
@@ -95,7 +105,9 @@ class ReleasePreflightTests(TestCase):
             self.assertTrue(seen.is_set())
             self.assertEqual(result, CommandResult(124, '', ''))
         finally:
-            stop.set(); listener.close(); thread.join(timeout=4)
+            stop.set()
+            listener.close()
+            thread.join(timeout=4)
         self.assertFalse(thread.is_alive())
 
     @unittest.skipUnless(os.name == 'posix' and hasattr(os, 'killpg'), 'POSIX process groups required')
@@ -127,9 +139,14 @@ class ReleasePreflightTests(TestCase):
         with TemporaryDirectory() as tmp:
             self.assertEqual(_run_command([sys.executable, '-c', 'import time; time.sleep(30)'], Path(tmp),
                                           timeout_seconds=.1), CommandResult(124, '', ''))
-            spawned = []; original_popen = subprocess.Popen
+            spawned = []
+            original_popen = subprocess.Popen
+
             def launch(*args, **kwargs):
-                process = original_popen(*args, **kwargs); spawned.append(process); return process
+                process = original_popen(*args, **kwargs)
+                spawned.append(process)
+                return process
+
             try:
                 with patch('skill2workflow.release.os.killpg', side_effect=PermissionError), \
                      patch('skill2workflow.release.subprocess.Popen', side_effect=launch):
@@ -137,7 +154,8 @@ class ReleasePreflightTests(TestCase):
                         _run_command([sys.executable, '-c', 'import time; time.sleep(30)'], Path(tmp), timeout_seconds=.1)
             finally:
                 for process in spawned:
-                    if process.poll() is None: process.kill()
+                    if process.poll() is None:
+                        process.kill()
                     process.wait(timeout=3)
 
     def test_unconfirmed_git_cleanup_stops_release_before_verification(self):
@@ -169,9 +187,14 @@ class ReleasePreflightTests(TestCase):
         from skill2workflow.release import _run_command
         process = Mock(pid=12345, returncode=None)
         process.stdout.fileno.return_value = 99
-        def wait(timeout=None): process.returncode = 0; return 0
+
+        def wait(timeout=None):
+            process.returncode = 0
+            return 0
+
         process.wait.side_effect = wait
-        selector = Mock(); selector.select.return_value = [(None, None)]
+        selector = Mock()
+        selector.select.return_value = [(None, None)]
         with TemporaryDirectory() as tmp, patch('skill2workflow.release.time.monotonic', side_effect=[0, .1, .5, 1.1]), \
              patch('skill2workflow.release.subprocess.Popen', return_value=process) as launch, \
              patch('skill2workflow.release.selectors.DefaultSelector', return_value=selector), \
@@ -238,7 +261,11 @@ class ReleasePreflightTests(TestCase):
             stdout = reader
             returncode = None
             pid = 99999
-            def wait(self, timeout=None): self.returncode = 0; return 0
+
+            def wait(self, timeout=None):
+                self.returncode = 0
+                return 0
+
         class Selector:
             def register(self, *args): pass
             def select(self, timeout=None): return [(None, None)]
@@ -266,7 +293,8 @@ class ReleasePreflightTests(TestCase):
                 result = run_release_preflight(root, version='0.1.1', notes=Path('docs/releases/v0.1.1.md'),
                                                command_runner=FakeRunner(responses), skip_commands=True)
                 output = StringIO()
-                with redirect_stdout(output): _print_text_result(result)
+                with redirect_stdout(output):
+                    _print_text_result(result)
                 with self.subTest(failed=failed):
                     self.assertFalse(result.ok)
                     self.assertNotIn('private-', json.dumps(result.to_dict()) + output.getvalue())
@@ -294,7 +322,8 @@ class ReleasePreflightTests(TestCase):
                 verification_commands=[CommandSpec('unit_tests', ['python', '-m', 'unittest'])])
             report = json.dumps(result.to_dict())
             output = StringIO()
-            with redirect_stdout(output): _print_text_result(result)
+            with redirect_stdout(output):
+                _print_text_result(result)
             self.assertFalse(result.ok)
             self.assertIn('command:unit_tests', report)
             self.assertIn('exit 7', report)

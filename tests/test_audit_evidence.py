@@ -246,11 +246,23 @@ class AuditEvidenceExportTests(TestCase):
                 validate_audit_evidence(original, check_page_consistency="yes")
 
         examples = []
-        mismatch = copy.deepcopy(original); mismatch["integrity"]["event_count"] = 4; examples.append(mismatch)
-        excessive = copy.deepcopy(original); excessive["audit_page"]["window"]["total"] = 4; examples.append(excessive)
-        invalid_cursor = copy.deepcopy(original); invalid_cursor["audit_page"]["window"]["next_cursor"] = "privateCanary"; examples.append(invalid_cursor)
-        incomplete = copy.deepcopy(original); incomplete["audit_page"]["events"].pop(); incomplete["audit_page"]["window"]["returned"] = 1; examples.append(incomplete)
-        hidden = copy.deepcopy(original); hidden["audit_page"]["window"]["truncated"] = False; hidden["audit_page"]["window"]["next_cursor"] = ""; examples.append(hidden)
+        mismatch = copy.deepcopy(original)
+        mismatch["integrity"]["event_count"] = 4
+        examples.append(mismatch)
+        excessive = copy.deepcopy(original)
+        excessive["audit_page"]["window"]["total"] = 4
+        examples.append(excessive)
+        invalid_cursor = copy.deepcopy(original)
+        invalid_cursor["audit_page"]["window"]["next_cursor"] = "privateCanary"
+        examples.append(invalid_cursor)
+        incomplete = copy.deepcopy(original)
+        incomplete["audit_page"]["events"].pop()
+        incomplete["audit_page"]["window"]["returned"] = 1
+        examples.append(incomplete)
+        hidden = copy.deepcopy(original)
+        hidden["audit_page"]["window"]["truncated"] = False
+        hidden["audit_page"]["window"]["next_cursor"] = ""
+        examples.append(hidden)
         for evidence in examples:
             with self.subTest(evidence=evidence):
                 self.assertTrue(validate_audit_evidence(evidence)["valid"])
@@ -298,7 +310,8 @@ class AuditEvidenceExportTests(TestCase):
             self._seed(state)
             export_audit_evidence(state, output, max_items=1)
             original = json.loads(output.read_text(encoding="utf-8"))
-            evidence = copy.deepcopy(original); evidence["audit_page"]["window"]["returned"] = True
+            evidence = copy.deepcopy(original)
+            evidence["audit_page"]["window"]["returned"] = True
             with self.assertRaisesRegex(ValueError, "audit evidence is invalid"):
                 validate_audit_evidence(evidence)
             evidence["audit_page"]["window"]["returned"] = 1.0

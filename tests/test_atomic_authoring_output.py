@@ -119,7 +119,7 @@ class AtomicAuthoringOutputTests(TestCase):
         for name in (".s2w-example", ".s2w-stage-example", ".s2w-tmp-example"):
             with self.subTest(name=name):
                 target = self.root / name
-                def observe(_fd):
+                def observe(_fd, target=target):
                     self.assertFalse(target.exists(), "the staging file must never use the requested final name")
                 with patch("tempfile.NamedTemporaryFile", side_effect=predictable_sibling), \
                         patch("os.fsync", side_effect=observe):

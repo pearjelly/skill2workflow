@@ -131,7 +131,7 @@ run_suite(Path(sys.argv[1]), suite=unittest.defaultTestLoader.loadTestsFromTestC
                 observed = {}
                 retained = Path(temporary) / 'retained'
 
-                def fail(command, **options):
+                def fail(command, *, observed=observed, **options):
                     observed['command'] = command
                     work = Path(command[command.index('--work-dir') + 1])
                     directory = work / 'package-diagnostics'
@@ -141,7 +141,7 @@ run_suite(Path(sys.argv[1]), suite=unittest.defaultTestLoader.loadTestsFromTestC
                     observed['work'] = work
                     return subprocess.CompletedProcess(command, 1, '', 'quickstart wheel qualification failed\n')
 
-                def retain(source):
+                def retain(source, observed=observed, retained=retained, retention_fails=retention_fails):
                     self.assertTrue(source.is_dir(), 'temporary diagnostics were already removed')
                     observed['raw'] = (source / 'stderr.log').read_text()
                     if retention_fails:
@@ -272,7 +272,7 @@ raise SystemExit(0 if report['status']=='passed' else 1)
                 if enabled:
                     arguments.append('--unit-test-diagnostics')
                 outcomes = iter([1] + [0] * 18)
-                with patch.object(baseline, 'run_baseline', side_effect=lambda root, **options:
+                with patch.object(baseline, 'run_baseline', side_effect=lambda root, *, outcomes=outcomes, **options:
                                   real(root, command_runner=lambda *args: next(outcomes), **options)), \
                      contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
                     self.assertEqual(baseline.main(arguments), 1)
@@ -290,7 +290,9 @@ raise SystemExit(0 if report['status']=='passed' else 1)
             def test_error(self): raise ValueError('private-diagnostic-value-canary')
             def test_subtests(self):
                 for value in (1, 2):
-                    with self.subTest(value=value): self.fail('private-subtest-canary')
+                    with self.subTest(value=value):
+                        self.fail("private-subtest-canary")
+
             @unittest.expectedFailure
             def test_expected(self): self.fail('expected')
             @unittest.expectedFailure

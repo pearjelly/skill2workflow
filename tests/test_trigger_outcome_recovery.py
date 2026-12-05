@@ -237,7 +237,7 @@ class TriggerOutcomeRecoveryTests(TestCase):
                     seen = []
 
                     class Handler(BaseHTTPRequestHandler):
-                        def do_POST(self):
+                        def do_POST(self, reply=reply, seen=seen):
                             seen.append(self.path)
                             self.rfile.read(int(self.headers['Content-Length']))
                             if reply == 'malformed-status':

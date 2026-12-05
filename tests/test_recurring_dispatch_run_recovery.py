@@ -47,7 +47,7 @@ class RecurringDispatchRunRecoveryTests(TestCase):
                 if field == 'prefix':
                     replacement['trigger']['idempotency_key_prefix'] = 'new-prefix'
 
-                def change_after_claim():
+                def change_after_claim(replacement=replacement, store=store):
                     _, changed = _replace(store, replacement)
                     self.assertTrue(changed)
                     return True

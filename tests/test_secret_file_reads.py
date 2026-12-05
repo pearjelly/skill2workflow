@@ -82,15 +82,15 @@ class SecretFileReadTests(TestCase):
                 os.mkfifo(fifo, mode=0o600)
                 provider = DirectoryCredentialProvider(directory)
                 if reader == "ingress":
-                    operation, error = lambda: read_service_bearer_token(path), ValueError
+                    operation, error = lambda path=path: read_service_bearer_token(path), ValueError
                 elif reader == "directory":
-                    operation, error = lambda: provider.resolve(path.name), CredentialResolutionError
+                    operation, error = lambda path=path, provider=provider: provider.resolve(path.name), CredentialResolutionError
                 else:
-                    operation, error = lambda: load_credential_file(path), ValueError
+                    operation, error = lambda path=path: load_credential_file(path), ValueError
                 original = os.open
                 swapped = []
 
-                def replace_before_open(name, flags, *args, **kwargs):
+                def replace_before_open(name, flags, *args, fifo=fifo, original=original, path=path, swapped=swapped, **kwargs):
                     if Path(name) in (path, Path(path.name)):
                         self.assertTrue(flags & os.O_NONBLOCK, "a swapped FIFO must never block open")
                         fifo.replace(path)
@@ -125,7 +125,7 @@ class SecretFileReadTests(TestCase):
                 auth = FileBearerTokenAuthenticator(path)
                 inode = path.stat().st_ino
 
-                def modify():
+                def modify(change=change, old=old, path=path):
                     if change == "permissions":
                         path.chmod(0o644)
                     else:

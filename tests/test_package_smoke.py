@@ -80,7 +80,7 @@ class PackageSmokeTests(TestCase):
             with self.subTest(missing=missing, skipped=skipped), patch.object(sys, 'path', sys.path[:]), \
                     patch.object(sys, 'argv', command[3:]), patch.object(unittest, 'TextTestRunner') as runner, \
                     self.assertRaises(SystemExit) as status:
-                runner.return_value.run.side_effect = lambda suite: SimpleNamespace(
+                runner.return_value.run.side_effect = lambda suite, missing=missing, skipped=skipped: SimpleNamespace(
                     testsRun=suite.countTestCases() - missing, skipped=skipped, wasSuccessful=lambda: True,
                 )
                 exec(command[3], {})
@@ -647,7 +647,7 @@ class PackageSmokeTests(TestCase):
     def test_installed_sqlite_probe_qualification_accepts_both_reported_outcomes(self):
         with TemporaryDirectory() as temporary:
             for outcome, code in (("no_failure_observed", 0), ("error_observed", 1)):
-                def run(command, **kwargs):
+                def run(command, *, code=code, outcome=outcome, **kwargs):
                     parent = Path(command[command.index("--temp-dir") + 1])
                     self.assertEqual(parent.parent, Path(temporary))
                     self.assertNotIn("PYTHONPATH", kwargs["env"])
@@ -1259,7 +1259,7 @@ class PackageSmokeTests(TestCase):
             with self.subTest(defect=defect), TemporaryDirectory() as temporary:
                 isolated = Path(temporary)
 
-                def fake_run(command, cwd):
+                def fake_run(command, cwd, defect=defect):
                     result = _process_compile_result("Workflow", str(command[2]))
                     if defect == "fallback":
                         result["review"]["ordered_step_count"] = 0
@@ -1292,7 +1292,7 @@ class PackageSmokeTests(TestCase):
             with self.subTest(defect=defect), TemporaryDirectory() as temporary:
                 isolated = Path(temporary)
 
-                def fake_run(command, cwd):
+                def fake_run(command, cwd, defect=defect):
                     if command[1] == "compile":
                         source = Path(command[2])
                         markdown = source.read_text()
@@ -1300,7 +1300,7 @@ class PackageSmokeTests(TestCase):
                         return json.dumps(_process_compile_result(section, str(source)))
                     return json.dumps({"valid": defect != "invalid_dsl"})
 
-                def fake_request(_console, _isolated, _path, payload):
+                def fake_request(_console, _isolated, _path, payload, defect=defect):
                     markdown = payload["skill_markdown"]
                     if "## Workflow" in markdown and "## Steps" in markdown:
                         if defect == "accepted_ambiguity":

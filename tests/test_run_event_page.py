@@ -158,7 +158,7 @@ class RunEventPageTests(TestCase):
             c.publish_workflow(w)
             first = c.run_published_workflow("long_progress", "0.1.0")
             rid = first["run_id"]
-            waiting = c.resume_published_run(rid)
+            c.resume_published_run(rid)
             url = f"http://127.0.0.1:{service.server_address[1]}"
             args = ["service-run-events", rid, "--service-url", url, "--auth-token-file", str(config.auth_token_file)]
             detail = fetch_run_detail(url, config.auth_token_file, rid)

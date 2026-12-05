@@ -57,8 +57,12 @@ class OnboardingWorkspaceSafetyTests(TestCase):
                          patch.object(authoring_delivery_smoke, 'create_authoring_artifacts') as create:
                         for reset in (True, False):
                             with self.assertRaisesRegex(RuntimeError, '^smoke work_dir is already in use$'):
-                                if kind == 'demo': demo.run_demo_bootstrap(ROOT, work, reset=reset)
-                                else: authoring_delivery_smoke.run_authoring_delivery_smoke(work, reset=reset, repo_root=ROOT)
+                                if kind == "demo":
+                                    demo.run_demo_bootstrap(ROOT, work, reset=reset)
+                                else:
+                                    authoring_delivery_smoke.run_authoring_delivery_smoke(
+                                        work, reset=reset, repo_root=ROOT
+                                    )
                         parse.assert_not_called()
                         create.assert_not_called()
 
@@ -132,8 +136,10 @@ class OnboardingWorkspaceSafetyTests(TestCase):
                     with self.subTest(kind=kind, reset=reset), patch('shutil.rmtree') as remove, \
                          patch.object(Path, 'mkdir', side_effect=Reached) as create:
                         with self.assertRaises(ValueError):
-                            if kind == 'demo': demo.run_demo_bootstrap(ROOT, link, reset=reset)
-                            else: authoring_delivery_smoke.run_authoring_delivery_smoke(link, reset=reset, repo_root=ROOT)
+                            if kind == "demo":
+                                demo.run_demo_bootstrap(ROOT, link, reset=reset)
+                            else:
+                                authoring_delivery_smoke.run_authoring_delivery_smoke(link, reset=reset, repo_root=ROOT)
                         remove.assert_not_called()
                         create.assert_not_called()
                     self.assertEqual((target / 'unrelated-data').read_text(), 'keep')

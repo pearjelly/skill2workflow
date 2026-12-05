@@ -200,7 +200,7 @@ class StateBackupTests(TestCase):
                     moved = root / (relative + "-saved")
                     create_state_backup(source, backup)
 
-                    def verify_then_replace(directory):
+                    def verify_then_replace(directory, moved=moved, relative=relative):
                         manifest = original(directory)
                         member = directory / relative
                         member.rename(moved)
@@ -444,7 +444,7 @@ class StateBackupTests(TestCase):
                         candidate.chmod(0o600)
                     swaps = []
 
-                    def swap_before_open(name, flags, *args, **kwargs):
+                    def swap_before_open(name, flags, *args, candidate=candidate, swaps=swaps, **kwargs):
                         if Path(name) == path.resolve():
                             self.assertTrue(flags & os.O_NONBLOCK)
                             candidate.replace(path)
@@ -593,7 +593,7 @@ class StateBackupTests(TestCase):
                 real_connect = sqlite3.connect
                 removed = []
 
-                def disappear_during_open(database, *args, **kwargs):
+                def disappear_during_open(database, *args, mode=mode, real_connect=real_connect, removed=removed, target=target, **kwargs):
                     if str(database) == target.as_uri() + "?mode=" + mode:
                         self.assertTrue(kwargs.get("uri"))
                         target.unlink()
@@ -706,7 +706,7 @@ class StateBackupTests(TestCase):
                 _populate_state(state)
                 target = state / missing
 
-                def remove_after_validation(path, name):
+                def remove_after_validation(path, name, target=target):
                     _validate_database(path, name)
                     if name == "scheduler.sqlite3":
                         target.unlink()

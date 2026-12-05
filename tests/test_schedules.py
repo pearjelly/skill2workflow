@@ -36,7 +36,7 @@ class ScheduleTests(TestCase):
                                  'missed_run_policy': 'latest'},
                     'trigger': {'input': {}},
                 }
-                def fail_write(path, content):
+                def fail_write(path, content, partial=partial):
                     if partial:
                         path.write_bytes(b'{')
                     raise OSError('synthetic write failure')
@@ -69,18 +69,18 @@ class ScheduleTests(TestCase):
                 entered, release, second_done = threading.Event(), threading.Event(), threading.Event()
                 outcomes = {}
                 original_write, original_exists = schedules._write_schedule_document, schedules._path_entry_exists
-                def blocked_write(path, content):
+                def blocked_write(path, content, entered=entered, original_write=original_write, release=release):
                     entered.set()
                     if not release.wait(timeout=5):
                         raise RuntimeError('test did not release one-shot writer')
                     return original_write(path, content)
-                def blocked_exists(path):
+                def blocked_exists(path, entered=entered, original_exists=original_exists, release=release):
                     value = original_exists(path)
                     entered.set()
                     if not release.wait(timeout=5):
                         raise RuntimeError('test did not release recurring writer')
                     return value
-                def worker(name, operation):
+                def worker(name, operation, outcomes=outcomes, second_done=second_done):
                     try:
                         outcomes[name] = ('ok', operation())
                     except Exception as error:
@@ -88,8 +88,12 @@ class ScheduleTests(TestCase):
                     finally:
                         if name == 'second':
                             second_done.set()
-                one_operation = lambda: one_shot.add_schedule(_schedule_definition(schedule_id='shared'))
-                recurring_operation = lambda: recurring.recurring_store.add_with_result(definition)
+                def one_operation(one_shot=one_shot):
+                    return one_shot.add_schedule(_schedule_definition(schedule_id='shared'))
+
+                def recurring_operation(definition=definition, recurring=recurring):
+                    return recurring.recurring_store.add_with_result(definition)
+
                 first_operation, second_operation = ((one_operation, recurring_operation) if first_kind == 'one_shot'
                                                      else (recurring_operation, one_operation))
                 target, side_effect = (('_write_schedule_document', blocked_write) if first_kind == 'one_shot'
@@ -559,10 +563,10 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
                 corrupt = root / 'schedules' / 'broken.json'
                 corrupt.write_bytes(raw)
                 operations = (
-                    lambda: runner.store.get_schedule('broken'),
+                    lambda runner=runner: runner.store.get_schedule('broken'),
                     runner.store.list_schedules,
-                    lambda: runner.list_schedules_bounded(1),
-                    lambda: runner.run_due('2026-07-06T00:00:00Z'),
+                    lambda runner=runner: runner.list_schedules_bounded(1),
+                    lambda runner=runner: runner.run_due('2026-07-06T00:00:00Z'),
                 )
                 for operation in operations:
                     with self.assertRaises(ValueError) as caught:

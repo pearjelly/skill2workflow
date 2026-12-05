@@ -71,7 +71,7 @@ class DeadlineCheckpointTests(TestCase):
                 w = _plan("http://127.0.0.1:1", "node_timeout")
                 w["policies"].update(workflow_timeout_ms=workflow_ms, default_timeout_ms=5)
                 c.publish_workflow(w)
-                def respond(*args, **kwargs):
+                def respond(*args, clock=clock, **kwargs):
                     clock.advance(5)
                     return {"status": "completed"}
                 with patch.object(c.executor.connector_runtime, "execute_connector", side_effect=respond) as runtime:
@@ -136,7 +136,7 @@ class DeadlineCheckpointTests(TestCase):
                     with self.subTest(storage=storage, owner=owner, code=code, backoff=backoff), TemporaryDirectory() as tmp:
                         clock, calls = _TestClock(), []
                         class Runtime:
-                            def execute_connector(self, node, **kwargs):
+                            def execute_connector(self, node, *, backoff=backoff, calls=calls, clock=clock, **kwargs):
                                 calls.append(node["id"])
                                 if backoff:
                                     return {"status": "failed", "error": "HTTP 503", "output": {"status_code": 503}}
@@ -144,11 +144,11 @@ class DeadlineCheckpointTests(TestCase):
                                 return {"status": "completed", "output": {"status_code": 201}}
 
                         c = LocalControlPlane(Path(tmp), storage=storage, execution_owner=owner, connector_runtime=Runtime())
-                        c.executor._clock, c.executor._sleep = clock, lambda s: clock.advance(int(s * 1000))
+                        c.executor._clock, c.executor._sleep = clock, lambda s, clock=clock: clock.advance(int(s * 1000))
                         w = _plan("http://127.0.0.1:1", code, retry=backoff)
                         c.publish_workflow(w)
                         snapshots, save = [], c.executor._save
-                        def save_and_observe(state):
+                        def save_and_observe(state, c=c, save=save, snapshots=snapshots):
                             save(state)
                             if state["status"] == "failed":
                                 snapshots.append(c.get_run(state["run_id"]))
@@ -175,7 +175,7 @@ class DeadlineCheckpointTests(TestCase):
                 with self.subTest(owner=owner, backoff=backoff), TemporaryDirectory() as tmp:
                     clock, calls = _TestClock(), []
                     class Runtime:
-                        def execute_connector(self, node, **kwargs):
+                        def execute_connector(self, node, *, backoff=backoff, calls=calls, clock=clock, **kwargs):
                             calls.append(node["id"])
                             if backoff:
                                 return {"status": "failed", "error": "HTTP 503"}
@@ -183,12 +183,12 @@ class DeadlineCheckpointTests(TestCase):
                             return {"status": "completed", "output": {"status_code": 201}}
 
                     c = LocalControlPlane(Path(tmp), storage="sqlite", execution_owner=owner, connector_runtime=Runtime())
-                    c.executor._clock, c.executor._sleep = clock, lambda s: clock.advance(int(s * 1000))
+                    c.executor._clock, c.executor._sleep = clock, lambda s, clock=clock: clock.advance(int(s * 1000))
                     c.publish_workflow(_plan("http://127.0.0.1:1", "node_timeout", retry=backoff, gated=True))
                     first = c.run_published_workflow("slow", "0.1.0")
                     rid = first["run_id"]
                     prefix, save = [], c.executor._save
-                    def cancel_first(state):
+                    def cancel_first(state, c=c, prefix=prefix, rid=rid, save=save):
                         if state["status"] == "failed":
                             prefix.extend(c.get_run(rid)["events"])
                             self.assertEqual(c.cancel_published_run(rid)["status"], "cancel_requested")

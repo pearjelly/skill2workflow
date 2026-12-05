@@ -117,10 +117,14 @@ class SmokeWorkspaceLockingTests(TestCase):
                 lock.unlink()
                 outside = Path(temporary) / 'outside'
                 outside.write_bytes(b'1')
-                if kind == 'symlink': lock.symlink_to(outside)
-                elif kind == 'fifo': os.mkfifo(lock)
-                elif kind == 'directory': lock.mkdir()
-                else: os.link(outside, lock)
+                if kind == "symlink":
+                    lock.symlink_to(outside)
+                elif kind == "fifo":
+                    os.mkfifo(lock)
+                elif kind == "directory":
+                    lock.mkdir()
+                else:
+                    os.link(outside, lock)
                 with self.assertRaises(ValueError):
                     with guard.smoke_workspace_session(ROOT, work, kind='package', reset=True):
                         self.fail('invalid lock accepted')
@@ -150,7 +154,8 @@ class SmokeWorkspaceLockingTests(TestCase):
                     with guard.smoke_workspace_session(ROOT, work, kind='package', reset=True):
                         self.fail('failed acquisition entered workspace')
             for descriptor in descriptors:
-                with self.assertRaises(OSError): os.fstat(descriptor)
+                with self.assertRaises(OSError):
+                    os.fstat(descriptor)
             self.assertEqual((work / 'canary').read_text(), 'keep')
 
     def test_release_failure_closes_descriptor_and_is_fixed(self):
@@ -163,15 +168,19 @@ class SmokeWorkspaceLockingTests(TestCase):
                 descriptors.append(result[0])
                 return result
             def fail_release(descriptor, backend, *, release=False):
-                if release: raise OSError('private-canary')
+                if release:
+                    raise OSError("private-canary")
                 return real_change(descriptor, backend, release=release)
             with patch.object(guard, '_open_lock', side_effect=observe), \
                  patch.object(guard, '_change_lock', side_effect=fail_release):
                 with self.assertRaisesRegex(RuntimeError, '^smoke workspace lock release could not be confirmed$'):
-                    with guard.smoke_workspace_session(ROOT, work, kind='package', reset=True): pass
+                    with guard.smoke_workspace_session(ROOT, work, kind="package", reset=True):
+                        pass
             for descriptor in descriptors:
-                with self.assertRaises(OSError): os.fstat(descriptor)
-            with guard.smoke_workspace_session(ROOT, work, kind='package', reset=False): pass
+                with self.assertRaises(OSError):
+                    os.fstat(descriptor)
+            with guard.smoke_workspace_session(ROOT, work, kind="package", reset=False):
+                pass
 
     def test_windows_dispatch_uses_nonblocking_one_byte_range_at_offset_zero(self):
         from unittest.mock import Mock

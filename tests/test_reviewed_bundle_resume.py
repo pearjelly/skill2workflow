@@ -77,7 +77,7 @@ class ReviewedBundleResumeTests(TestCase):
                 run = first["run_id"]
                 decide = ["resume", run, *args, *review]
 
-                def lookup(argv, sequence, recorded, expected):
+                def lookup(argv, sequence, recorded, expected, run=run):
                     with patch.object(bundle_runs, "LocalExecutor") as executor, \
                             patch.object(bundle_runs, "_decision_lock") as lock, \
                             patch("skill2workflow.cli._credential_provider") as credentials, \
@@ -226,7 +226,7 @@ class ReviewedBundleResumeTests(TestCase):
                 decide = ["resume", run, *args, *review]
                 resume = bundle_runs.LocalExecutor.resume
 
-                def after_save(executor, *arguments, **options):
+                def after_save(executor, *arguments, resume=resume, **options):
                     resume(executor, *arguments, **options)
                     raise KeyboardInterrupt
 
@@ -381,7 +381,7 @@ class ReviewedBundleResumeTests(TestCase):
                 first, review, args = self.start(Path(tmp), storage)
                 run = first["run_id"]
                 lock = bundle_runs._decision_lock
-                def advance(directory):
+                def advance(directory, args=args, first=first, lock=lock, run=run):
                     # Model a winning decision between initial admission and ownership.
                     code, out, err = _invoke(["resume", run, *args])
                     self.assertEqual((code, err), (0, ""))

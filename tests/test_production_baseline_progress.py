@@ -131,7 +131,7 @@ class BaselineProgressTests(TestCase):
             for enabled in (False, True):
                 output, errors = io.StringIO(), io.StringIO()
                 arguments = ["--work-dir", str(self.workspace())] + (["--progress"] if enabled else [])
-                with patch.object(baseline, "run_baseline", side_effect=lambda root, **options:
+                with patch.object(baseline, "run_baseline", side_effect=lambda root, *, outcome=outcome, **options:
                                   real_run(root, command_runner=lambda *args: outcome, **options)), \
                      contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
                     self.assertEqual(baseline.main(arguments), 0 if outcome == 0 else 1)

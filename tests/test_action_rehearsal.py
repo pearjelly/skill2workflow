@@ -30,7 +30,7 @@ class ActionRehearsalTests(TestCase):
                 admitted, calls = [], []
                 real_open, resume = connectors._open_http_request, LocalControlPlane.resume_published_run
 
-                def decide(control, run_id, *, approved, expected_waiting_sequence):
+                def decide(control, run_id, *, approved, expected_waiting_sequence, admitted=admitted, resume=resume):
                     self.assertTrue(approved)
                     run = control.get_run(run_id)
                     self.assertEqual(expected_waiting_sequence, len(run["events"]))
@@ -38,7 +38,7 @@ class ActionRehearsalTests(TestCase):
                     admitted.append(run_id)
                     return resume(control, run_id, approved=approved, expected_waiting_sequence=expected_waiting_sequence)
 
-                def transport(request, timeout):
+                def transport(request, timeout, admitted=admitted, calls=calls, real_open=real_open):
                     self.assertEqual(len(admitted), 1)
                     url = urlsplit(request.full_url)
                     self.assertEqual((url.scheme, url.hostname), ("http", "127.0.0.1"))

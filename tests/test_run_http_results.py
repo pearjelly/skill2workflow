@@ -84,12 +84,12 @@ class RunHttpResultTests(TestCase):
             requests = []
 
             class Handler(_FixtureHandler):
-                def do_POST(self):
+                def do_POST(self, requests=requests):
                     self.bounded_json()
                     requests.append("POST")
                     self.reply(201)
 
-                def do_GET(self):
+                def do_GET(self, requests=requests, response=response):
                     requests.append("GET")
                     self.reply(response, PRIVATE.encode("ascii"))
 
@@ -134,13 +134,13 @@ class RunHttpResultTests(TestCase):
             calls = []
 
             class Provider(_FixtureHandler):
-                def do_POST(self):
+                def do_POST(self, calls=calls):
                     self.bounded_json()
                     code = 503 if not calls else 201
                     calls.append(("POST", code))
                     self.reply(code, PRIVATE.encode())
 
-                def do_GET(self):
+                def do_GET(self, calls=calls):
                     ready = any(method == "GET" for method, _ in calls)
                     calls.append(("GET", 200))
                     self.reply(200, b'{"ready":true}' if ready else b'{"ready":false}')
@@ -151,11 +151,12 @@ class RunHttpResultTests(TestCase):
                     if node["id"] in (post, check):
                         node["retry"] = {"max_attempts": 1, "backoff_ms": 1}
                 backoffs = []
+                args = []
                 executor = LocalExecutor(Path(temp), storage=storage, connector_runtime=ConnectorRuntime(http_allowed_origins=[origin]),
                                          credential_provider=StaticCredentialProvider({"task_api_token": "retry-test-only"}),
-                                         sleeper=lambda _: backoffs.append(_invoke([*args, "--format", "text"])))
+                                         sleeper=lambda _, args=args, backoffs=backoffs: backoffs.append(_invoke([*args, "--format", "text"])))
                 run = executor.run(workflow, context={"input": {"record_id": PRIVATE, "title": "Example task"}})
-                args = ["show", run["run_id"], "--http-results", "--state-dir", temp, "--storage", storage]
+                args.extend(["show", run["run_id"], "--http-results", "--state-dir", temp, "--storage", storage])
                 executor.resume(run["run_id"], approved=True)
                 self.assertEqual(len(backoffs), 2)
                 for code, snapshot, err in backoffs:

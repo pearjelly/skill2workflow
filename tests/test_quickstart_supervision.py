@@ -139,7 +139,7 @@ class QuickstartSupervisionTests(TestCase):
     def test_success_and_nonzero_keep_stdout_but_discard_child_stderr(self):
         real_popen = subprocess.Popen
         for code in (0, 7):
-            def launch(command, **kwargs):
+            def launch(command, *, code=code, **kwargs):
                 return real_popen([sys.executable, '-c',
                                   'import sys;print("synthetic-report");print("private-canary",file=sys.stderr);sys.exit(' + str(code) + ')'],
                                  **kwargs)
@@ -156,7 +156,7 @@ class QuickstartSupervisionTests(TestCase):
         real_popen = subprocess.Popen
         for payload, message in ((b'x' * 33, 'report exceeds byte limit'), (b'\xff', 'report is not UTF-8')):
             observed = []
-            def launch(command, **kwargs):
+            def launch(command, *, observed=observed, payload=payload, **kwargs):
                 # Keep the overflow leader alive until the supervisor stops it.
                 # A just-exited group may legitimately reject killpg on macOS;
                 # that separate fail-closed path is covered by the stop tests.

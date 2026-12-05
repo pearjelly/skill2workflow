@@ -412,7 +412,7 @@ Do not complete the review before an operator approves it.
     )
     reviewed_gate = [event for event in reviewed.get('events', [])
                      if event.get('type') == 'human_gate_waiting']
-    if (reviewed.get('schema_version') != 'skill2workflow-run-detail-0.1.0'
+    if (reviewed.get('schema_version') != 'skill2workflow-run-detail-0.2.0'
             or reviewed.get('run', {}).get('run_id') != initialized['run_id']
             or reviewed.get('run', {}).get('status') != 'waiting'
             or not reviewed_gate or reviewed_gate[-1].get('sequence') != waiting_sequence
@@ -667,7 +667,7 @@ def _qualify_input_quickstart(console: Path, isolated: Path, environment: Dict[s
             [str(console)] + initialized['operator_commands']['inspect_run'][1:], isolated, environment,
         )
         waiting_ok = (waiting.get('status') == 'waiting' and waiting.get('context', {}).get('input') == payload
-                      and reviewed.get('schema_version') == 'skill2workflow-run-detail-0.1.0'
+                      and reviewed.get('schema_version') == 'skill2workflow-run-detail-0.2.0'
                       and reviewed.get('run', {}).get('status') == 'waiting'
                       and reviewed.get('run', {}).get('run_id') == initialized['run_id']
                       and payload['customer_id'] not in raw_review
@@ -691,7 +691,7 @@ def _qualify_input_quickstart(console: Path, isolated: Path, environment: Dict[s
             'custom_input_rejected_without_http': rejected_without_http,
         }
         if not all(checks.values()):
-            raise RuntimeError('installed input-aware quickstart qualification failed')
+            raise RuntimeError('installed input-aware quickstart qualification failed: ' + ', '.join(key for key, ok in checks.items() if not ok))
         return checks
     finally:
         server.shutdown()

@@ -76,7 +76,7 @@ class RecurringScheduleWriteLeaseTests(TestCase):
                 entered, resume = threading.Event(), threading.Event()
                 read_body = service.read_request_body
 
-                def wait_for_takeover(handler):
+                def wait_for_takeover(handler, entered=entered, read_body=read_body, resume=resume):
                     entered.set()
                     if not resume.wait(4):
                         raise AssertionError("body barrier was not released")
@@ -169,7 +169,7 @@ class RecurringScheduleWriteLeaseTests(TestCase):
                 entered, resume = threading.Event(), threading.Event()
                 read_body = service.read_request_body
 
-                def pause(handler):
+                def pause(handler, entered=entered, read_body=read_body, resume=resume):
                     entered.set()
                     if not resume.wait(4):
                         raise AssertionError("body barrier was not released")

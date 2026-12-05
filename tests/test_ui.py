@@ -64,12 +64,12 @@ class UiTests(TestCase):
                 ready = threading.Event()
                 observed = {}
 
-                def on_ready(server):
+                def on_ready(server, observed=observed, ready=ready):
                     observed['server'] = server
                     server.timeout = 2
                     ready.set()
 
-                def run():
+                def run(observed=observed, once=once, ready=ready):
                     try:
                         serve_ui(host='::1', port=0, once=once, ready_callback=on_ready)
                     except Exception as error:
@@ -103,7 +103,7 @@ class UiTests(TestCase):
             with self.subTest(once=once):
                 seen = []
 
-                def ready(server):
+                def ready(server, seen=seen):
                     seen.append((server.server_name, server.server_port))
                     raise Ready()
 
@@ -428,7 +428,7 @@ class UiTests(TestCase):
                 with self.subTest(cursor_length=len(value)), patch("skill2workflow.ui.fetch_run_page", return_value=page) as fetch:
                     ready, observed = threading.Event(), {}
 
-                    def on_ready(server):
+                    def on_ready(server, observed=observed, ready=ready):
                         server.timeout = 2
                         observed["server"] = server
                         ready.set()

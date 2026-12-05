@@ -68,15 +68,19 @@ class BundleDslExportTests(TestCase):
                 self.bundle.write_bytes(bad)
                 with patch('skill2workflow._atomic_publish.tempfile.NamedTemporaryFile', side_effect=AssertionError('early write')):
                     code, out, err = self.export(*(['--expected-bundle-sha256', pin] if pin else []))
-                self.assertEqual((code, out), (1, '')); self.assertIn(message, err)
-                self.assertNotIn('private-', err); self.assertEqual(set(self.root.iterdir()), {self.bundle})
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(message, err)
+                self.assertNotIn("private-", err)
+                self.assertEqual(set(self.root.iterdir()), {self.bundle})
 
     def test_existing_output_and_late_destination_are_never_replaced(self):
         raw = self.bundle.read_bytes()
         self.output.symlink_to(self.bundle)
         code, out, err = self.export()
-        self.assertEqual((code, out), (1, '')); self.assertIn('already exists', err)
-        self.assertTrue(self.output.is_symlink()); self.assertEqual(self.bundle.read_bytes(), raw)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("already exists", err)
+        self.assertTrue(self.output.is_symlink())
+        self.assertEqual(self.bundle.read_bytes(), raw)
         self.output.unlink()
         link = os.link
 
@@ -86,7 +90,8 @@ class BundleDslExportTests(TestCase):
 
         with patch.object(bundles.os, 'link', side_effect=competing_writer):
             code, out, err = self.export()
-        self.assertEqual((code, out), (1, '')); self.assertIn('already exists', err)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("already exists", err)
         self.assertEqual(self.output.read_bytes(), b'newer local draft')
         self.assertEqual(set(self.root.iterdir()), {self.bundle, self.output})
 
@@ -105,9 +110,11 @@ class BundleDslExportTests(TestCase):
     def test_staging_failure_and_missing_parent_leave_no_partial_output(self):
         with patch.object(bundles.os, 'fsync', side_effect=OSError('private-error')):
             code, out, err = self.export()
-        self.assertEqual((code, out), (1, '')); self.assertNotIn('private-error', err)
+        self.assertEqual((code, out), (1, ""))
+        self.assertNotIn("private-error", err)
         self.assertEqual(set(self.root.iterdir()), {self.bundle})
         self.output = self.root / 'missing' / 'private-file'
         code, out, err = self.export()
-        self.assertEqual((code, out), (1, '')); self.assertNotIn('private-file', err)
+        self.assertEqual((code, out), (1, ""))
+        self.assertNotIn("private-file", err)
         self.assertFalse(self.output.parent.exists())

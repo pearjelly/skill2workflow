@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
-import os
+import os as os
 import re
 import selectors
 import signal
@@ -22,7 +22,7 @@ from typing import Callable, Dict, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__ as __version__
-from ._json_values import DuplicateJsonKeyError, request_json_object, unique_json_object
+from ._json_values import DuplicateJsonKeyError, request_json_object as request_json_object, unique_json_object
 from ._secret_file import read_secret_file, read_stable_regular_file
 from .backup import (
     MAX_REMOTE_BACKUP_INVENTORY_ITEMS,
@@ -34,12 +34,12 @@ from .backup import (
     inspect_state_backup_readiness,
     normalize_backup_retention_policy as normalize_backup_retention_policy,
 )
-from .artifact_io import WorkflowCandidateMismatch, validate_expected_candidate_checksum
-from .approval_review import _approval_outcome_report
+from .artifact_io import WorkflowCandidateMismatch as WorkflowCandidateMismatch, validate_expected_candidate_checksum as validate_expected_candidate_checksum
+from .approval_review import _approval_outcome_report as _approval_outcome_report
 from .control_plane import (
-    LocalControlPlane, MAX_RUN_AUDIT_PAGE_ITEMS, MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES,
-    MAX_RUN_AUDIT_SUMMARY_RESPONSE_BYTES, RUN_AUDIT_SUMMARY_SCHEMA_VERSION,
-    WaitingAuditConflict, last_recorded_approval, normalize_expected_waiting_sequence, run_audit_page_position,
+    LocalControlPlane, MAX_RUN_AUDIT_PAGE_ITEMS, MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES as MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES,
+    MAX_RUN_AUDIT_SUMMARY_RESPONSE_BYTES as MAX_RUN_AUDIT_SUMMARY_RESPONSE_BYTES, RUN_AUDIT_SUMMARY_SCHEMA_VERSION as RUN_AUDIT_SUMMARY_SCHEMA_VERSION,
+    WaitingAuditConflict as WaitingAuditConflict, last_recorded_approval as last_recorded_approval, normalize_expected_waiting_sequence, run_audit_page_position,
 )
 from .connectors import ConnectorRuntime, normalize_http_allowed_origins
 from .credentials import (
@@ -52,7 +52,7 @@ from .explain import (
     build_workflow_explanation as build_workflow_explanation,
 )
 from .preflight import (
-    HttpMappingPreflightBudgetError,
+    HttpMappingPreflightBudgetError as HttpMappingPreflightBudgetError,
     MAX_WORKFLOW_PREFLIGHT_BYTES,
     MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS as MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS,
     build_workflow_preflight as build_workflow_preflight,
@@ -95,11 +95,11 @@ from .dashboard import (
     build_support_bundle_from_control as build_support_bundle_from_control,
 )
 from .schedules import (
-    MAX_RECURRING_SCHEDULE_EDIT_STATE_BYTES, RECURRING_DISPATCH_RUN_REVIEW_SCHEMA_VERSION,
-    MAX_RECURRING_SCHEDULE_UPDATE_RECEIPT_BYTES,
-    RecurringScheduleDispatcher, ScheduleKeyRepairConflict, ScheduleRevisionConflict,
-    ScheduleTriggerKeyError, SchedulerLeaseError, ScheduleUpdateOperationConflict,
-    valid_recurring_schedule_edit_state, validate_recurring_schedule_revision,
+    MAX_RECURRING_SCHEDULE_EDIT_STATE_BYTES as MAX_RECURRING_SCHEDULE_EDIT_STATE_BYTES, RECURRING_DISPATCH_RUN_REVIEW_SCHEMA_VERSION as RECURRING_DISPATCH_RUN_REVIEW_SCHEMA_VERSION,
+    MAX_RECURRING_SCHEDULE_UPDATE_RECEIPT_BYTES as MAX_RECURRING_SCHEDULE_UPDATE_RECEIPT_BYTES,
+    RecurringScheduleDispatcher, ScheduleKeyRepairConflict as ScheduleKeyRepairConflict, ScheduleRevisionConflict as ScheduleRevisionConflict,
+    ScheduleTriggerKeyError as ScheduleTriggerKeyError, SchedulerLeaseError, ScheduleUpdateOperationConflict as ScheduleUpdateOperationConflict,
+    valid_recurring_schedule_edit_state as valid_recurring_schedule_edit_state, validate_recurring_schedule_revision,
     validate_recurring_schedule_update_operation, validate_recurring_schedule_update_operation_id,
 )
 from .retention import (
@@ -107,15 +107,15 @@ from .retention import (
     normalize_retention_policy as normalize_retention_policy,
 )
 from .operational_readiness import (
-    MAX_WORKSPACE_READINESS_REQUEST_BYTES,
-    WORKSPACE_READINESS_MISMATCH,
-    WORKSPACE_READINESS_SCHEMA_VERSION,
-    WORKSPACE_DISPATCH_READINESS_SCHEMA_VERSION,
+    MAX_WORKSPACE_READINESS_REQUEST_BYTES as MAX_WORKSPACE_READINESS_REQUEST_BYTES,
+    WORKSPACE_READINESS_MISMATCH as WORKSPACE_READINESS_MISMATCH,
+    WORKSPACE_READINESS_SCHEMA_VERSION as WORKSPACE_READINESS_SCHEMA_VERSION,
+    WORKSPACE_DISPATCH_READINESS_SCHEMA_VERSION as WORKSPACE_DISPATCH_READINESS_SCHEMA_VERSION,
     OPERATIONAL_READINESS_SCHEMA_VERSION as OPERATIONAL_READINESS_SCHEMA_VERSION,
     build_operational_readiness_report as build_operational_readiness_report,
     _workspace_directory_identity,
     _workspace_proof_for_identity,
-    validate_workspace_readiness_request,
+    validate_workspace_readiness_request as validate_workspace_readiness_request,
 )
 from .state_layout import ensure_service_state_layout, mark_service_state_initialized
 from .state_layout import (
@@ -837,8 +837,8 @@ class ServiceScheduleLoop:
                         self.dispatcher.dispatch_due(
                             datetime.now(timezone.utc).isoformat(),
                             max_items=MAX_SERVICE_SCHEDULER_BATCH,
-                            admit_trigger=lambda: self._admit_scheduler_work(generation),
-                            claim_guard=lambda: self._require_dispatch_generation(generation),
+                            admit_trigger=lambda generation=generation: self._admit_scheduler_work(generation),
+                            claim_guard=lambda generation=generation: self._require_dispatch_generation(generation),
                         )
                     finally:
                         if self.telemetry is not None:

@@ -29,7 +29,7 @@ class TwoStageHttpExampleTests(TestCase):
                 requests = []
 
                 class Handler(BaseHTTPRequestHandler):
-                    def do_POST(self):
+                    def do_POST(self, requests=requests):
                         length = int(self.headers['Content-Length'])
                         requests.append((self.path, json.loads(self.rfile.read(length))))
                         self.send_response(200)
