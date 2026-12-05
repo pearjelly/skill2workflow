@@ -3,6 +3,7 @@
 import copy
 import json
 
+from .retry_policy import MAX_RETRY_BACKOFF_MS
 from .frontmatter import SkillHttpUrlError
 from .http_assertions import _validate_skill_http_url
 from .connectors import (
@@ -13,6 +14,17 @@ from .connectors import (
     _validate_http_request_metadata,
     normalize_http_allowed_origins,
 )
+
+
+def skill_http_retry(value):
+    """Accept only an explicit, bounded source opt-in; never clamp or coerce."""
+    if not isinstance(value, dict) or set(value) - {"max_attempts", "backoff_ms"}:
+        raise ValueError("Invalid Skill step annotation")
+    retries, delay = value.get("max_attempts"), value.get("backoff_ms", 0)
+    if (type(retries) is not int or not 0 <= retries <= 3
+            or type(delay) is not int or not 0 <= delay <= MAX_RETRY_BACKOFF_MS):
+        raise ValueError("Invalid Skill step annotation")
+    return dict(value)
 
 
 def skill_http_action_binding(config):

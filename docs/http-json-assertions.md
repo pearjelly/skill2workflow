@@ -15,7 +15,7 @@ the connector and transitions for you:
 
 Replace the example endpoint with your reviewed result endpoint. `request`
 and `assertions` are required; optional `credentials` contain header handle
-descriptors, never resolved values. Request options include GET, headers,
+descriptors, never resolved values. The optional [retry policy](skill-http-actions.md#declare-a-retry) applies to the assertion node. Request options include GET, headers,
 timeout, allowed origins, query input mapping, and full response mode. The
 declaration rejects unknown configuration/request fields, malformed or
 duplicate-key JSON, invalid scalar checks, and literal comment delimiters
