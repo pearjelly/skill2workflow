@@ -536,7 +536,7 @@ test('compile deadline releases a stalled fetch or stream and retains the draft 
       const getReader=r.body.getReader.bind(r.body);r.body.getReader=()=>{reading=true;return getReader();};return r;};
     const ui=setup(fetcher,false,false,clock);const before=JSON.stringify(ui.api.source);
     await ui.stage('## Steps\n1. Review\n');const pending=ui.api.compileStagedSkill();
-    for(let i=0;i<30&&(!fire||mode==='extended-fetch'&&calls<2||mode.endsWith('stream')&&!reading);i++)await new Promise(done=>setTimeout(done,0));
+    for(let i=0;i<30&&(!calls||!fire||mode==='extended-fetch'&&calls<2||mode.endsWith('stream')&&!reading);i++)await new Promise(done=>setTimeout(done,0));
     assert.ok(fire,mode);fire();await pending;
     assert.equal(signal.aborted,true,mode);assert.equal(cleared,true,mode);assert.equal(JSON.stringify(ui.api.source),before,mode);
     assert.equal(ui.elements.get('compile-skill').disabled,false,mode);assert.match(ui.issues(),/timed out.*retry/i,mode);

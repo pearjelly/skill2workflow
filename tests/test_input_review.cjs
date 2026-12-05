@@ -46,7 +46,7 @@ test('checked mapping ordinals point to the right declaration; old servers keep 
   r.schema_version='skill2workflow-workflow-preflight-0.2.0';
   r.issues=[{code:'http_query_value_invalid',severity:'error',node_id:node.id,path:['connector','request','input_mapping']}];
   let indices = [1], negotiated = true, requests = 0;
-  context.fetch = async (_url, opts) => {
+  context.mockPost = async (_url, opts) => {
     requests++;
     assert.ok(opts.headers.Accept.includes(mappingMedia));
     const res = response(negotiated ? {report:r,mapping_indices:indices} : r);
@@ -83,7 +83,7 @@ test('mapping review distinguishes a source field, literal body, aggregate reque
   const r = report(context.workflow,false), issue = r.issues[0];
   r.schema_version = 'skill2workflow-workflow-preflight-0.2.0';
   let index;
-  context.fetch = async () => {
+  context.mockPost = async () => {
     const res = response({report:r,mapping_indices:[index]}), get = res.headers.get;
     res.headers.get = key => key === 'Content-Type' ? mappingMedia : get(key);
     return res;
@@ -121,7 +121,8 @@ function setup(fetcher, clock={setTimeout,clearTimeout}, reviewOptions={}) {
   const elements = Object.fromEntries(['panel', 'summary', 'fields', 'schema', 'schemaDetails', 'input', 'file', 'loadFile', 'httpChecks', 'requests', 'check', 'clear', 'status', 'issues'].map(key => [key, new Element()]));
   const context = { window: {}, document: { createElement: () => new Element() }, TextEncoder, TextDecoder,
     AbortController, setTimeout:clock.setTimeout, clearTimeout:clock.clearTimeout,
-    fetch: fetcher || (async () => response(report(context.workflow))), workflow: draft() };
+    mockPost: fetcher || (async () => response(report(context.workflow))), workflow: draft() };
+  context.fetch = (url, options) => context.mockPost(url, options);
   vm.createContext(context);
   require('./load_editor_json.js')(context);
   require('./load_editor_helper.cjs')(context);
@@ -235,6 +236,7 @@ test('selecting input retires a running preflight even if its result arrives aft
   let release, signal;
   const ui=setup((_url,opts)=>{signal=opts.signal;return new Promise(done=>{release=done;});});
   fileReader(ui); const pending=ui.review.check();
+  await new Promise(setImmediate);
   await chooseInput(ui,new Blob(['{"id":"new"}']));
   release(response(report(ui.context.workflow))); await pending;
   assert.equal(signal.aborted,true); assert.equal(ui.elements.status.dataset.state,'unchecked');
@@ -247,7 +249,7 @@ test('Check HTTP requests uses the current input, reports a missing request and 
   Object.assign(node, {type:'tool_call', connector:{id:'http'}});
   elements.input.value = '{"id":"example"}';
   let calls = 0, reply = 'blocked';
-  context.fetch = async (_url, options) => {
+  context.mockPost = async (_url, options) => {
     calls++;
     const sent = JSON.parse(options.body);
     assert.equal(sent.report_version, '0.3.0'); assert.deepEqual(sent.input, {id:'example'});
@@ -281,7 +283,7 @@ test('a static finding opens its exact node, disambiguates titles and retires st
     issues:context.workflow.nodes.map(n => ({node_id:n.id,severity:'error',code:'http_request_missing',path:['connector','request']}))});
   Object.assign(r.summary,{node_count:2,issue_count:2,blocked_node_count:2});
   let fetches = 0;
-  context.fetch = async () => { fetches++; return response(r); };
+  context.mockPost = async () => { fetches++; return response(r); };
   await review.check('requests');
   const [reason,action] = elements.issues.children[1].children;
   assert.equal(action.type,'button'); assert.equal(action.textContent,'Inspect: <same title> (second)');
@@ -309,7 +311,7 @@ test('only invalid URL findings use a correction from the checked request, with 
       issues:nodes.map((n,i) => ({node_id:n.id,severity:'error',code:i<2?'http_url_invalid':'http_request_metadata_invalid',
         path:i<2?['connector','request','url']:['connector','request']}))});
     Object.assign(r.summary,{node_count:3,connector_node_count:3,issue_count:3,blocked_node_count:3});
-    context.fetch = async () => response(r);
+    context.mockPost = async () => response(r);
     await review.check('requests');
     assert.equal(elements.status.dataset.state,'blocked');
     assert.deepEqual(seen,urls.slice(0,2));
@@ -343,7 +345,7 @@ test('detailed reviews distinguish missing mapping sources from unchecked HTTP m
   context.workflow.input_schema.required = [];
   const result = report(context.workflow, false);
   result.nodes = [{id:node.id, input_mapping:{status:'blocked', missing_required_count:1}}];
-  context.fetch = async () => response(result);
+  context.mockPost = async () => response(result);
   await review.check();
   assert.doesNotMatch(elements.status.textContent, /mapping values were not checked/i);
   assert.match(text(elements.issues), /Test input JSON.*top-level field "id"/);
@@ -366,6 +368,7 @@ test('an edit retires a pending request check; changing the draft never leaves a
   let finish;
   const {context,elements,review} = setup(() => new Promise(done => {finish = done;}));
   const pending = elements.requests.events.click();
+  await new Promise(setImmediate);
   assert.equal(elements.requests.disabled,true);
   elements.input.value = '{"id":"new"}'; elements.input.dispatch('input');
   finish(response({...report(context.workflow),schema_version:'skill2workflow-workflow-preflight-0.3.0',http_requests:[]}));
@@ -382,7 +385,7 @@ test('a capped request report remains blocked even if the input issue falls beyo
     http_requests:context.workflow.nodes.map(n => ({node_id:n.id,status:'missing_request'})),
     issues:context.workflow.nodes.slice(0,64).map(n => ({node_id:n.id,severity:'error',code:'http_request_missing',path:['connector','request']}))});
   Object.assign(r.summary,{node_count:65,blocked_node_count:65,issue_count:64});
-  context.fetch = async () => response(r);
+  context.mockPost = async () => response(r);
   await elements.requests.events.click();
   assert.equal(elements.status.dataset.state,'blocked'); assert.equal(elements.issues.children.length,65);
   assert.match(text(elements.issues.children.at(-1)), /limit reached/);
@@ -482,12 +485,13 @@ test('changing the detail option invalidates a pending or completed check', asyn
   let resolve;
   const {context, elements, review} = setup(() => new Promise(done => {resolve=done;}));
   const pending = review.check();
+  await new Promise(setImmediate);
   elements.httpChecks.checked = true; elements.httpChecks.dispatch('change');
   resolve(response(report(context.workflow)));
   await pending;
   assert.equal(elements.status.dataset.state, 'unchecked');
   assert.equal(elements.check.disabled, false);
-  context.fetch = async () => response({...report(context.workflow), schema_version:'skill2workflow-workflow-preflight-0.2.0'});
+  context.mockPost = async () => response({...report(context.workflow), schema_version:'skill2workflow-workflow-preflight-0.2.0'});
   await review.check(); assert.equal(elements.status.dataset.state, 'ready');
   elements.httpChecks.checked = false; elements.httpChecks.dispatch('change');
   assert.equal(elements.status.dataset.state, 'unchecked');
@@ -496,11 +500,11 @@ test('changing the detail option invalidates a pending or completed check', asyn
 test('unannounced detail changes and old helper refusals never become ready', async () => {
   let resolve;
   const {context, elements, review} = setup(() => new Promise(done => {resolve=done;}));
-  const pending = review.check(); elements.httpChecks.checked = true;
+  const pending = review.check(); await new Promise(setImmediate); elements.httpChecks.checked = true;
   resolve(response(report(context.workflow))); await pending;
   assert.equal(elements.status.dataset.state, 'unchecked');
   let requests = 0;
-  context.fetch = async () => { requests++; return response({error:'private-provider-canary'}, 400); };
+  context.mockPost = async () => { requests++; return response({error:'private-provider-canary'}, 400); };
   await review.check();
   assert.equal(requests, 1);
   assert.equal(elements.status.dataset.state, 'error');
@@ -643,7 +647,7 @@ test('unbound mapping issues do not present remote paths or unrelated fields as 
     entry.from = '/input/unrelated-key';
     const result = report(context.workflow, false);
     change(result.issues[0], entry);
-    context.fetch = async () => response(result);
+    context.mockPost = async () => response(result);
     await review.check();
     assert.equal(elements.status.dataset.state, 'blocked');
     assert.doesNotMatch(text(elements.issues), /private-remote|unrelated-key|top-level field/);
@@ -815,7 +819,7 @@ test('a timed-out input check preserves input and never reports readiness',async
       const r=response(report(context.workflow));r.body=new ReadableStream({start(){},cancel(){cancelled=true;return new Promise(()=>{});}});
       const getReader=r.body.getReader.bind(r.body);r.body.getReader=()=>{reading=true;return getReader();};return r;},clock);
     elements.input.value='{"id":"private-canary"}';const before=JSON.stringify(context.workflow);
-    const pending=review.check();for(let i=0;i<30&&(!fire||mode==='stream'&&!reading);i++)await new Promise(done=>setTimeout(done,0));
+    const pending=review.check();for(let i=0;i<30&&(!signal||!fire||mode==='stream'&&!reading);i++)await new Promise(done=>setTimeout(done,0));
     assert.ok(fire);fire();await pending;
     assert.equal(signal.aborted,true);assert.equal(cleared,true);assert.equal(elements.check.disabled,false);
     assert.equal(elements.status.dataset.state,'error');assert.match(elements.status.textContent,/timed out.*retry/i);
@@ -874,6 +878,7 @@ test('a stale static-host response cannot replace unchecked feedback for a newer
     let resolve;
     const {elements,review} = setup(() => new Promise(done => {resolve=done;}));
     const pending = review.check('requests');
+    await new Promise(setImmediate);
     elements.input.value = '{"id":"changed-without-event"}';
     resolve(response({},status)); await pending;
     assert.equal(elements.status.dataset.state,'unchecked',status);
@@ -891,6 +896,7 @@ test('reconciling a late but equivalent edit at response time still retires the 
     },
   });
   const pending = review.check();
+  await new Promise(setImmediate);
   resolve(response(report(context.workflow))); await pending;
   assert.equal(elements.status.dataset.state,'unchecked');
   assert.equal(elements.check.disabled,false); assert.equal(elements.requests.disabled,false);
