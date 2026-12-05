@@ -30,7 +30,7 @@ class WorkflowPreflightDocumentationTests(TestCase):
         self.assertEqual(fragment, 'issues/items')
         self.assertTrue(schema_path.with_name(path).is_file())
         guide = (ROOT / 'docs' / 'workflow-preflight.md').read_text(encoding='utf-8')
-        release = (ROOT / 'docs' / 'remote-workflow-release.md').read_text(encoding='utf-8')
+        release = (ROOT / 'docs' / 'api-reference.md').read_text(encoding='utf-8')
         self.assertIn(schema_path.name, guide)
         self.assertIn('"report_version": "0.3.0"', guide)
         self.assertIn('workflow-preflight.md#http-request-check', release)

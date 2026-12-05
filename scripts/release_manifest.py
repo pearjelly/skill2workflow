@@ -52,7 +52,7 @@ def _skills(*names: str):
 _INITIAL_SKILLS = _skills("approval-flow", "customer-service-escalation", "http-action-flow", "operations-analysis",
                           "risk-review", "sales-follow-up", "two-stage-http")
 _RETRY_SKILL = _skills("http-operation-retry")
-PACKAGED_EXAMPLE_SKILL_FILES = _INITIAL_SKILLS | _RETRY_SKILL
+PACKAGED_EXAMPLE_SKILL_FILES = _INITIAL_SKILLS | _RETRY_SKILL | _skills("risk-routing")
 PACKAGED_SERVICE_CONFIG_SCHEMA = "data/share/skill2workflow/schemas/service-config-0.2.0.schema.json"
 
 # Append complete, observed data-area changes in order; never infer an old
@@ -79,7 +79,7 @@ _DATA_LAYOUTS = tuple(accumulate((ui | cli for ui, cli in _DATA_ADDITIONS), froz
 # The DSL 0.2 mainline shipped the risk-routing example before the CLI example pack.
 _MAINLINE_UI_LAYOUT = (_DATA_LAYOUTS[4] | _workflows("risk-routing")
                        | _assets("web/editor-helper.js"))
-_DATA_LAYOUTS += (_MAINLINE_UI_LAYOUT, _DATA_LAYOUTS[-1] | _MAINLINE_UI_LAYOUT)
+_DATA_LAYOUTS += (_MAINLINE_UI_LAYOUT, _DATA_LAYOUTS[-1] | _MAINLINE_UI_LAYOUT | _skills("risk-routing"))
 PACKAGED_DATA_FILES = _DATA_LAYOUTS[-1]
 PACKAGED_UI_DATA_FILES = frozenset().union(_MAINLINE_UI_LAYOUT, *(ui for ui, _ in _DATA_ADDITIONS))
 

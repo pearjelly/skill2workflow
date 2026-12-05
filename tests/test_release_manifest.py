@@ -129,6 +129,8 @@ class ReleaseManifestTests(TestCase):
         # Fingerprints of the *sorted names*, independently read from the
         # release manifests at 1550f91 .. cf7532c and from retained wheels.
         fingerprints = {
+            44: "bd9a836196212da9b193f80e63d99827e35daa2316ac362e2f5e599bbad64560",
+            29: "fc9c1ae3c21da1dd21d3cc0f2c10e8346e4a041e382a55a619d0bdefb8fd43de",
             18: "151aa9b5a088eb499031dc7db00ab77d37edcab3b0db642873e7aaed6da7d1db",
             22: "12d4cb1b7ed1752bd009d2ffc4f37157363d08d4733144f91d50372b69c4001e",
             23: "6f098da1d82295a73ebe26987c7e67f3a12b12cf27234013fa1f34d5bd50f70f",

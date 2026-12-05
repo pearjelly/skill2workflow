@@ -30,6 +30,7 @@ def run_cli(cwd, *args, stdin=None):
 class ExampleSkillTests(TestCase):
     def test_printed_sample_inputs_check_their_shipped_workflows_without_a_checkout(self):
         expected = {
+            "risk-routing": {"amount"},
             "http-action-flow": {"record_id", "title"},
             "http-connector": {"customer_id"},  # Required by a mapping, not the schema.
             "http-operation-retry": {"operation_id", "title"},
@@ -115,13 +116,13 @@ class ExampleSkillTests(TestCase):
                         self.assertEqual(named, preview(root, *local, *mode))
                         if not mode:  # Keep the example guide's no-input handoff honest.
                             status, out, err = named
-                            if name in ('approval-flow', 'http-action-flow', 'http-operation-retry', 'two-stage-http'):
-                                ready = name == 'approval-flow'
-                                self.assertEqual((status, json.loads(out)['ready'], err), (0 if ready else 1, ready, ''))
+                            if name in ("operations-analysis", "risk-routing"):
+                                self.assertEqual((status, out), (1, ""))
+                                self.assertIn("before the first human gate", err)
                             else:
-                                self.assertEqual((status, out), (1, ''))
-                                self.assertIn('before the first human gate' if name == 'operations-analysis'
-                                              else 'unconfigured HTTP action', err)
+                                requires_input = name in ("http-action-flow", "http-operation-retry", "two-stage-http")
+                                self.assertEqual((status, json.loads(out)["ready"], err),
+                                                 (1 if requires_input else 0, not requires_input, ""))
             self.assertFalse(root.exists())
             request.assert_not_called()
             credentials.assert_not_called()
