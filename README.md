@@ -113,6 +113,20 @@ See [authoring](docs/authoring.md) and [installed UI](docs/installed-ui.md).
 Live operational views require an explicit service origin and protected token
 file; the token is not sent to the browser.
 
+### Developer verification
+
+From the repository root, run the test suite and compile, validate, and visualize
+the approval-flow example.
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+PYTHONPATH=src python3 -m skill2workflow.cli compile examples/skills/approval-flow/SKILL.md -o /tmp/skill2workflow-workflow.json
+PYTHONPATH=src python3 -m skill2workflow.cli validate /tmp/skill2workflow-workflow.json --format json
+PYTHONPATH=src python3 -m skill2workflow.cli visualize /tmp/skill2workflow-workflow.json -o /tmp/skill2workflow-litegraph.json
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup and contribution lanes.
+
 ## Visual Overview
 
 ### Controlled Workflow Authoring
