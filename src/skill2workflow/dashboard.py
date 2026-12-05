@@ -1088,6 +1088,7 @@ def build_run_detail_from_control(
     control: LocalControlPlane,
     run_id: str,
     max_events: int = MAX_RUN_DETAIL_EVENTS,
+    *, detail_version: str = "0.2.0",
 ) -> Dict[str, object]:
     """Project one run into a fixed safe contract for authenticated operators.
 
@@ -1164,8 +1165,16 @@ def build_run_detail_from_control(
         for index, event in enumerate(returned_events)
         if isinstance(event, dict)
     ]
+    if detail_version == "0.1.0":
+        for overlay in safe_overlays.values():
+            overlay.pop("execution", None)
+        for event in safe_events:
+            event.pop("execution", None)
+            event.pop("branch_index", None)
+    elif detail_version != "0.2.0":
+        raise ValueError("unsupported run detail version")
     return {
-        "schema_version": RUN_DETAIL_SCHEMA_VERSION,
+        "schema_version": "skill2workflow-run-detail-" + detail_version,
         "run": {
             "run_id": _safe_string(state.get("run_id", "")),
             "workflow_id": _safe_string(state.get("workflow_id", "")),
