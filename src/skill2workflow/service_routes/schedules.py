@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .. import service as service_module
+from ..schedules import ScheduleTriggerKeyError
 
 
 class ScheduleRoutes:
@@ -76,6 +77,8 @@ class ScheduleRoutes:
                 400,
                 {"error": "recurring schedule create body must be valid JSON"},
             )
+        except ScheduleTriggerKeyError as error:
+            self._send_json(400, {"error": str(error)})
         except ValueError as error:
             message = str(error)
             if "already exists" in message:
@@ -213,6 +216,8 @@ class ScheduleRoutes:
                 400,
                 {"error": "recurring schedule update body must be valid JSON"},
             )
+        except ScheduleTriggerKeyError as error:
+            self._send_json(400, {"error": str(error)})
         except ValueError as error:
             message = str(error)
             if "not found" in message:

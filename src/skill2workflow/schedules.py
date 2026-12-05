@@ -17,7 +17,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .control_plane import LocalControlPlane
 from .state_layout import ensure_current_state_layout
-from .triggers import normalize_trigger_input
+from .triggers import MAX_IDEMPOTENCY_KEY_BYTES, normalize_trigger_input
 
 
 SCHEDULE_SCHEMA_VERSION = "skill2workflow-schedule-0.1.0"
@@ -43,6 +43,23 @@ MAX_SCHEDULE_FILE_BYTES = 2 * 1024 * 1024
 
 Schedule = Dict[str, object]
 ScheduleRunResult = Dict[str, object]
+
+
+# Dispatch appends ":" and a normalized UTC timestamp with whole seconds.
+MAX_RECURRING_KEY_PREFIX_BYTES = MAX_IDEMPOTENCY_KEY_BYTES - len(":2000-01-01T00:00:00+00:00")
+
+
+class ScheduleTriggerKeyError(ValueError):
+    """A newly supplied prefix cannot form a usable occurrence key."""
+
+
+def validate_recurring_key_prefix(prefix: object) -> None:
+    if (not isinstance(prefix, str) or not 1 <= len(prefix) <= MAX_RECURRING_KEY_PREFIX_BYTES
+            or not prefix.isascii() or any(not (ch.isalnum() or ch in "_.:-") for ch in prefix)):
+        raise ScheduleTriggerKeyError(
+            f"trigger.idempotency_key_prefix must contain 1-{MAX_RECURRING_KEY_PREFIX_BYTES} ASCII letters, "
+            "digits, _, ., :, or -. If the schedule ID is too long, set an explicit prefix."
+        )
 
 
 class SchedulerLeaseError(ValueError):
@@ -1753,14 +1770,19 @@ def normalize_recurring_schedule_definition(definition: object, persisted: bool 
         _required_text(schedule, "starts_at", "schedule.starts_at"),
         "schedule.starts_at",
     )
-    prefix = str(trigger.get("idempotency_key_prefix") or schedule_id)
-    if (
-        not 1 <= len(prefix) <= 128
-        or any(not (char.isalnum() or char in {"-", "_", ".", ":"}) for char in prefix)
-    ):
-        raise ValueError(
-            "trigger.idempotency_key_prefix must contain 1-128 safe characters"
-        )
+    if persisted:
+        # Keep all historically accepted definitions readable until an explicit edit.
+        prefix = str(trigger.get("idempotency_key_prefix") or schedule_id)
+        if (
+            not 1 <= len(prefix) <= 128
+            or any(not (char.isalnum() or char in {"-", "_", ".", ":"}) for char in prefix)
+        ):
+            raise ValueError(
+                "trigger.idempotency_key_prefix must contain 1-128 safe characters"
+            )
+    else:
+        prefix = trigger.get("idempotency_key_prefix", schedule_id)
+        validate_recurring_key_prefix(prefix)
     input_value = trigger.get("input", {})
     if not isinstance(input_value, dict):
         raise ValueError("recurring schedule trigger input must be an object")

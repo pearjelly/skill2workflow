@@ -8,6 +8,9 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ### Changed
 
+- Reject unusable recurring trigger key prefixes at creation. The maximum is
+  102 ASCII characters. Stored schedules can be read and explicitly repaired.
+
 - Compile older Skills with the original approval and tool inference rules by
   passing `--legacy-inference` to `compile`. Existing published workflows
   continue to execute the DSL stored for their version.
