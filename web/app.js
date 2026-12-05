@@ -132,6 +132,7 @@
     els.nodeForm = document.getElementById("node-form");
     els.fitView = document.getElementById("fit-view");
     els.validateGraph = document.getElementById("validate-graph");
+    els.exportDraft = document.getElementById("export-http-draft");
     els.saveWorkflow = document.getElementById("save-workflow");
     els.saveGraph = document.getElementById("save-graph");
     els.status = document.getElementById("status-pill");
@@ -176,6 +177,7 @@
     els.loadSample.addEventListener("click", loadSample);
     els.fitView.addEventListener("click", fitGraph);
     els.validateGraph.addEventListener("click", validateCurrentWorkflow);
+    els.exportDraft.addEventListener("click", exportHttpDraft);
     els.saveWorkflow.addEventListener("click", saveWorkflow);
     els.saveGraph.addEventListener("click", saveGraph);
     els.fileInput.addEventListener("change", loadSelectedFile);
@@ -1264,7 +1266,7 @@
     let sourceWorkflow = null;
     try {
       if (currentWorkflowDsl) {
-        sourceWorkflow = workflowDslFromGraph();
+        sourceWorkflow = workflowDslFromGraph(true);
       } else {
         const syncResult = syncInspectorToSelectedNode(true);
         if (!syncResult.ok) throw new Error(syncResult.error);
@@ -1295,6 +1297,13 @@
     });
     downloadJson(graphJson, (currentWorkflow.name || "workflow") + ".litegraph.json");
     setStatus("Graph saved", "valid");
+  }
+
+  function exportHttpDraft() {
+    const workflow = workflowFromEditor(true);
+    if (!workflow) return;
+    downloadJson(workflow, (currentWorkflow.name || "workflow") + ".draft.json");
+    setStatus("Recovery draft exported", "idle");
   }
 
   async function saveWorkflow() {
@@ -1330,7 +1339,7 @@
     renderWorkflowValidation(validation);
   }
 
-  function workflowFromEditor() {
+  function workflowFromEditor(preserveHttpDraft = false) {
     const graphErrors = validateGraph();
     if (graphErrors.length) return null;
     if (!currentWorkflowDsl) {
@@ -1340,13 +1349,13 @@
     }
     let workflow;
     try {
-      workflow = workflowDslFromGraph();
+      workflow = workflowDslFromGraph(preserveHttpDraft);
     } catch (error) {
       renderValidation([error.message]);
       setStatus("Invalid DSL", "invalid");
       return null;
     }
-    const workflowErrors = validateWorkflowDsl(workflow);
+    const workflowErrors = validateWorkflowDsl(workflow, preserveHttpDraft);
     if (workflowErrors.length) {
       renderValidation(workflowErrors);
       setStatus("Invalid DSL", "invalid");
@@ -1432,7 +1441,7 @@
     setStatus("Invalid DSL", "invalid");
   }
 
-  function workflowDslFromGraph() {
+  function workflowDslFromGraph(preserveHttpDraft = false) {
     const syncResult = syncInspectorToSelectedNode(true);
     if (!syncResult.ok) {
       throw new Error(syncResult.error);
@@ -1454,16 +1463,16 @@
       if (description || Object.prototype.hasOwnProperty.call(node, "description")) {
         node.description = description;
       }
-      applyAuthoringProperties(node, graphNode.properties || {});
+      applyAuthoringProperties(node, graphNode.properties || {}, preserveHttpDraft);
     });
     return workflow;
   }
 
-  function applyAuthoringProperties(node, props) {
+  function applyAuthoringProperties(node, props, preserveHttpDraft) {
     applyNodeTimeoutProperties(node, props.timeout_ms);
     applyActionProperties(node, props.action);
     applyRetryProperties(node, props.retry);
-    applyConnectorProperties(node, props.connector);
+    applyConnectorProperties(node, props.connector, preserveHttpDraft);
   }
 
   function applyNodeTimeoutProperties(node, graphTimeout) {
@@ -1516,7 +1525,7 @@
     }
   }
 
-  function applyConnectorProperties(node, graphConnector) {
+  function applyConnectorProperties(node, graphConnector, preserveHttpDraft) {
     if (!node.connector || !graphConnector) {
       return;
     }
@@ -1530,9 +1539,15 @@
       ? node.connector.request
       : {};
     const request = graphConnector.request;
-    if (request.method !== undefined) node.connector.request.method = String(request.method || "");
-    if (request.url !== undefined) node.connector.request.url = String(request.url || "");
-    if (request.headers !== undefined) node.connector.request.headers = deepClone(request.headers);
+    for (const key of ["method", "url", "headers"]) {
+      if (!Object.prototype.hasOwnProperty.call(request, key)) continue;
+      const value = request[key];
+      if (key === "headers" ? !plainObject(value) : typeof value !== "string") {
+        if (preserveHttpDraft && JSON.stringify(value) === JSON.stringify(node.connector.request[key])) continue;
+        throw new Error(node.id + " connector.request." + key + " has an invalid type. Correct it or export a recovery draft.");
+      }
+      node.connector.request[key] = deepClone(value);
+    }
     if (request.body !== undefined) node.connector.request.body = deepClone(request.body);
     if (request.timeout_ms !== undefined) {
       const timeout = Number(request.timeout_ms);
@@ -1543,7 +1558,7 @@
     }
   }
 
-  function validateWorkflowDsl(workflow) {
+  function validateWorkflowDsl(workflow, preserveHttpDraft = false) {
     const errors = [];
     if (!workflow || !Array.isArray(workflow.nodes) || !Array.isArray(workflow.edges)) {
       return ["Workflow DSL must contain nodes and edges arrays."];
@@ -1613,7 +1628,12 @@
         }
       }
       if (node.connector && node.connector.id === "http" && node.connector.request) {
-        if (node.connector.request.headers !== undefined && !plainObject(node.connector.request.headers)) {
+        for (const key of ["method", "url"]) {
+          if (!preserveHttpDraft && key in node.connector.request && typeof node.connector.request[key] !== "string") {
+            errors.push(node.id + " connector.request." + key + " must be a string.");
+          }
+        }
+        if (!preserveHttpDraft && node.connector.request.headers !== undefined && !plainObject(node.connector.request.headers)) {
           errors.push(node.id + " connector.request.headers must be an object.");
         }
         if (node.connector.request.timeout_ms !== undefined) {

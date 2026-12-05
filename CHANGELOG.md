@@ -8,6 +8,9 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ### Changed
 
+- Preserve the JSON types of legacy HTTP request fields. Ordinary write-back
+  requires a correction. The editor and CLI can export a separate recovery draft.
+
 - Reject unusable recurring trigger key prefixes at creation. The maximum is
   102 ASCII characters. Stored schedules can be read and explicitly repaired.
 
