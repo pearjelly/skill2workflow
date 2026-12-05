@@ -28,6 +28,8 @@ def _cycle(origin, *, gated=True):
              {"id": "end", "type": "end"}, {"id": "failure", "type": "failure"}]
     if gated:
         nodes.append({"id": "gate", "type": "human_gate", "on_success": "action", "on_failure": "failure"})
+    for node in nodes:
+        node["title"] = node["id"]
     edges = [{"id": n["id"] + key, "from": n["id"], "to": n[key], "label": key}
              for n in nodes for key in ("on_success", "on_failure") if key in n]
     return {"schema_version": "0.1.0", "workflow": {"id": "cycle", "name": "cycle", "version": "0.1.0", "status": "draft"},
@@ -150,7 +152,8 @@ class ExecutionVisitLimitTests(TestCase):
                     self.assertEqual([e["type"] for e in s["events"]].count("run_failed"), 1)
                     terminal = s["events"][-1]
                     self.assertEqual(terminal, {"type": "run_failed", "error_code": "execution_visit_limit",
-                                     "visit_limit": limit, "timestamp": terminal["timestamp"], "node_id": s["current_node"]})
+                                     "visit_limit": limit, "timestamp": terminal["timestamp"], "node_id": s["current_node"],
+                                     "execution": s["node_results"][s["current_node"]]["execution"]})
                     self.assertEqual(s["events"][-2]["type"], "node_completed")
                     self.assertNotEqual(s["events"][-2]["node_id"], terminal["node_id"])
                     self.assertTrue(all(not s["execution"][k] for k in ("deadline_at", "node_deadline_at", "workflow_deadline_at")))

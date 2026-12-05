@@ -135,7 +135,7 @@ class InstalledQuickstartTests(TestCase):
 
         with TemporaryDirectory() as temporary, patch(
             'socket.getfqdn', side_effect=AssertionError('unexpected reverse DNS')
-        ), patch('skill2workflow.quickstart_smoke.subprocess.run', side_effect=Invoked):
+        ), patch('scripts.skill2workflow_testing.quickstart_smoke.subprocess.run', side_effect=Invoked):
             with self.assertRaises(Invoked):
                 _qualify_input_quickstart(Path('installed-cli'), Path(temporary), {})
 

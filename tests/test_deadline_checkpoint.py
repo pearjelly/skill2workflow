@@ -31,6 +31,8 @@ def _plan(origin, code, *, gated=False, retry=False):
     nodes = [action, dict(id="next", type="end"), dict(id="fail", type="failure")]
     if gated:
         nodes.insert(0, dict(id="gate", type="human_gate", on_success="write", on_failure="fail"))
+    for node in nodes:
+        node["title"] = node["id"]
     return {"schema_version": "0.1.0", "workflow": {"id": "slow", "name": "Slow provider", "version": "0.1.0",
             "status": "draft"}, "entry": nodes[0]["id"], "nodes": nodes, "policies": policies,
             "edges": [{"id": n["id"] + k, "from": n["id"], "to": n[k], "label": k}
@@ -54,7 +56,7 @@ class DeadlineCheckpointTests(TestCase):
                     patch.object(c.executor.connector_runtime, "execute_connector", side_effect=AssertionError):
                 final = c.run_published_workflow("slow", "0.1.0")
             self.assertEqual(final["node_results"]["write"], {
-                "status": "failed", "title": "write", "error_code": "node_timeout",
+                "status": "failed", "title": "write", "error_code": "node_timeout", "execution": "enforced",
                 "timestamp": final["events"][-1]["timestamp"],
             })
             self.assertEqual([event["type"] for event in final["events"]], ["run_failed"])

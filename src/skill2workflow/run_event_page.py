@@ -61,7 +61,8 @@ def build_event_page(store, run_id, *, limit, before_sequence, explain_stop=Fals
                                                  check_terminal_node=explain_stop)
     first = rows[0][0] if rows else 0
     report = {"schema_version": SCHEMA, "run_id": run_id, "run_status": status,
-              "events": [redacted_run_event(event, sequence) for sequence, event in rows],
+              "events": [{key: value for key, value in redacted_run_event(event, sequence).items() if key in _FIELDS}
+                         for sequence, event in rows],
               "window": {"limit": limit, "before_sequence": before_sequence, "total": total,
                          "next_before_sequence": first if first > 1 else None}}
     if explain_stop:

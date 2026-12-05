@@ -169,7 +169,9 @@ class RunEventPageTests(TestCase):
                 code, raw, err = _invoke(args + ["--limit", "50"])
                 self.assertEqual((code, err), (0, ""))
                 page = json.loads(raw)
-                self.assertEqual(page["events"], detail["events"])
+                legacy_rows = [{k: v for k, v in event.items() if k not in {"execution", "branch_index"}}
+                               for event in detail["events"]]
+                self.assertEqual(page["events"], legacy_rows)
             cursor = page["window"]["next_before_sequence"]
             self.assertEqual(cursor, 20)
             self.assertEqual(c.list_audit_events(run_id=rid), audit)

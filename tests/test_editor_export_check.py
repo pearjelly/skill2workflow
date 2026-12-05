@@ -25,8 +25,8 @@ class EditorExportCheckTests(TestCase):
         self.corrected = copy.deepcopy(self.original)
         node = next(n for n in self.corrected['nodes'] if n.get('connector', {}).get('id') == 'http')
         self.node_id = node['id']
-        node['connector']['request'] = {'url': 'https://example.invalid/private-correction',
-                                        'body': {'private-key': True}}
+        node['connector']['request'].update({'url': 'https://example.invalid/private-correction',
+                                        'body': {'private-key': True}})
         self.visual = workflow_to_litegraph(self.corrected)
         self.props = next(n['properties'] for n in self.visual['nodes']
                           if n['properties']['workflow_node_id'] == self.node_id)

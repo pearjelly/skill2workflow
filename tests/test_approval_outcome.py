@@ -84,7 +84,7 @@ class ApprovalOutcomeTests(TestCase):
         with TemporaryDirectory(prefix='private-outcome-') as tmp:
             state = Path(tmp) / 'missing'
             base = ['resume-published', 'run_example', '--state-dir', str(state), '--outcome-only']
-            for extra in (['--storage', 'sqlite'], ['--expected-waiting-sequence', '7']):
+            for extra in (['--storage', 'sqlite'], ['--storage', 'json', '--expected-waiting-sequence', '7']):
                 with self.subTest(extra=extra), self.assertRaises(SystemExit) as exit:
                     _invoke(base + extra)
                 self.assertEqual(exit.exception.code, 2)

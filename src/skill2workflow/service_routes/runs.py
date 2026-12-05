@@ -37,7 +37,7 @@ class RunRoutes:
                 {"error": "run detail request must not include a body"},
             )
             return
-        from .run_event_page import EventCursorError, build_event_page, parse_event_query
+        from ..run_event_page import EventCursorError, build_event_page, parse_event_query
         try:
             options = parse_event_query(service_module.urlsplit(self.path).query)
         except ValueError:

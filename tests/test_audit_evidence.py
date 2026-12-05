@@ -341,7 +341,7 @@ class AuditEvidenceExportTests(TestCase):
             path.write_text("{}", encoding="utf-8")
             for failure in (ValueError("private-parser-canary"), RecursionError("private-parser-canary")):
                 with self.subTest(failure=type(failure).__name__), patch(
-                        "skill2workflow._controlled_lark_pilot_evidence_writer.json.loads", side_effect=failure):
+                        "scripts.skill2workflow_testing._controlled_lark_pilot_evidence_writer.json.loads", side_effect=failure):
                     with self.assertRaisesRegex(ValueError, "anchored JSON file is invalid") as error:
                         verify_audit_evidence_file(path)
                     self.assertNotIn("private-parser-canary", str(error.exception))
