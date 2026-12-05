@@ -22,9 +22,9 @@ from scripts import _wheel_build
 
 
 # Wheel qualification builds an isolated virtual environment. On a busy CI
-# worker, dependency installation alone can exceed the old 25-second limit.
+# worker, dependency installation and installed CLI checks can exceed a minute.
 # Keep a finite bound so an actual stalled build still fails visibly.
-PACKAGE_QUALIFICATION_TIMEOUT_SECONDS = 60
+PACKAGE_QUALIFICATION_TIMEOUT_SECONDS = 180
 
 
 def run_quickstart_smoke(

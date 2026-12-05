@@ -350,9 +350,8 @@ Do not execute before a designated reviewer approves.
                 cwd=Path(__file__).resolve().parents[1],
                 capture_output=True,
                 text=True,
-                # The drill builds an isolated wheel and starts a real service;
-                # slower Linux hosts can exceed 30 seconds without a hang.
-                timeout=90,
+                # Allow the bounded package qualification plus the service drill.
+                timeout=240,
             )
 
         self.assertEqual(completed.returncode, 0, completed.stderr)
