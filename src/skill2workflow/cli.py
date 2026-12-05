@@ -311,6 +311,8 @@ def _main(argv=None) -> int:
     write_back_cmd.add_argument("workflow", type=Path)
     write_back_cmd.add_argument("litegraph", type=Path)
     write_back_cmd.add_argument("-o", "--output", type=Path)
+    write_back_cmd.add_argument("--export-draft", action="store_true",
+                                help="Export a recovery draft preserving existing ill-typed HTTP fields. Use a new output file.")
 
     run_cmd = subparsers.add_parser("run", help="Run a Workflow DSL JSON file")
     run_cmd.add_argument("workflow", type=Path)
@@ -1549,12 +1551,14 @@ def cmd_visualize(args: argparse.Namespace) -> int:
 
 def cmd_write_back(args: argparse.Namespace) -> int:
     try:
-        updated = _write_back_workflow(_load_json(args.workflow), _load_json(args.litegraph))
+        updated = _write_back_workflow(_load_json(args.workflow), _load_json(args.litegraph), export_draft=args.export_draft)
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 1
     if args.output:
-        args.output.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+        document = json.dumps(updated, ensure_ascii=False, indent=2, allow_nan=False)
+        with args.output.open("x" if args.export_draft else "w", encoding="utf-8") as stream:
+            stream.write(document)
     else:
         _print_json(updated)
     return 0
@@ -2864,9 +2868,19 @@ def _bundle_run_summary(state: dict) -> dict:
     }
 
 
-def _write_back_workflow(workflow, graph):
-    updated = apply_litegraph_edits_to_workflow(workflow, graph)
-    errors = validate_workflow(updated)
+def _write_back_workflow(workflow, graph, *, export_draft=False):
+    updated = apply_litegraph_edits_to_workflow(workflow, graph, preserve_http_draft=export_draft)
+    errors = []
+    for error in validate_workflow_structured(updated):
+        path = error["path"]
+        if (export_draft and error["code"] == "workflow_field_invalid" and len(path) == 5
+                and path[0] == "nodes" and path[2:4] == ["connector", "request"]
+                and path[4] in ("method", "url", "headers")
+                and updated["nodes"][path[1]]["connector"].get("id") == "http"):
+            # The projector accepts an ill-typed value only when it is identical
+            # to the source. All other DSL diagnostics still apply to a draft.
+            continue
+        errors.append(str(error["message"]))
     if errors:
         raise ValueError("; ".join(errors))
     return updated

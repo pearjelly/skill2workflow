@@ -233,7 +233,7 @@ def _compact_trigger(run_state: RunState) -> Dict[str, object]:
     }
 
 
-def apply_litegraph_edits_to_workflow(workflow: Workflow, graph: LiteGraph) -> Workflow:
+def apply_litegraph_edits_to_workflow(workflow: Workflow, graph: LiteGraph, *, preserve_http_draft: bool = False) -> Workflow:
     """Apply safe LiteGraph parameter edits back to Workflow DSL.
 
     This write-back intentionally preserves workflow topology. Node ids, edges,
@@ -270,7 +270,7 @@ def apply_litegraph_edits_to_workflow(workflow: Workflow, graph: LiteGraph) -> W
                 _apply_node_timeout_edit(node, properties.get("timeout_ms"))
             _apply_action_edits(node, properties.get("action"))
             _apply_retry_edits(node, properties.get("retry"))
-            _apply_connector_edits(node, properties.get("connector"))
+            _apply_connector_edits(node, properties.get("connector"), preserve_http_draft)
     return updated
 
 
@@ -324,7 +324,7 @@ def _apply_retry_edits(node: Dict[str, object], graph_retry: object) -> None:
         retry["backoff_ms"] = backoff_ms
 
 
-def _apply_connector_edits(node: Dict[str, object], graph_connector: object) -> None:
+def _apply_connector_edits(node: Dict[str, object], graph_connector: object, preserve_http_draft: bool) -> None:
     connector = node.get("connector")
     if connector is None or graph_connector is None:
         return
@@ -342,13 +342,17 @@ def _apply_connector_edits(node: Dict[str, object], graph_connector: object) -> 
     request = connector.setdefault("request", {})
     if not isinstance(request, dict):
         raise ValueError(f"{node['id']} connector.request must remain an object")
-    for key in ("method", "url"):
-        if key in graph_request:
-            request[key] = str(graph_request.get(key) or "")
-    if "headers" in graph_request:
-        if not isinstance(graph_request["headers"], dict):
-            raise ValueError(f"{node['id']} connector.request.headers must be an object")
-        request["headers"] = copy.deepcopy(graph_request["headers"])
+    for key, expected in (("method", str), ("url", str), ("headers", dict)):
+        if key not in graph_request:
+            continue
+        value = graph_request[key]
+        if not isinstance(value, expected):
+            if (preserve_http_draft and key in request
+                    and encode_finite_json(value, label=key) == encode_finite_json(request[key], label=key)):
+                continue
+            required = "an object" if key == "headers" else "a string"
+            raise ValueError(f"{node['id']} connector.request.{key} must be {required}")
+        request[key] = copy.deepcopy(value)
     if "body" in graph_request:
         request["body"] = copy.deepcopy(graph_request["body"])
     if "timeout_ms" in graph_request:
