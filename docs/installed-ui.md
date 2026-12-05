@@ -626,3 +626,15 @@ The same assets are available from a source checkout with the existing
 `python3 -m http.server 4173` command. The installed command is the preferred
 path for wheel users because it validates that the UI and example assets came
 from the installed artifact.
+
+### Recover a legacy HTTP draft
+
+If a historical HTTP action has a non-text method or URL, or its headers are
+not an object, **Save DSL** refuses the write. Correct the field to save a
+valid workflow. **Export recovery draft** downloads a separate
+`.draft.json` with the original field values and your other graph edits.
+Validation and publication still report the invalid fields until you fix them.
+
+The CLI offers the same choice. To export a recovery copy, use
+`skill2workflow write-back source.json graph.json --export-draft -o recovered.draft.json`.
+Choose a new output file. Without `-o`, the CLI prints the draft to stdout.

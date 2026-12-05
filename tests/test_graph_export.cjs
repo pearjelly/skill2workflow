@@ -37,7 +37,7 @@ function setup() {
   };
   context.Blob = class {constructor(parts) { this.parts = parts; }};
   context.URL = {createObjectURL(value) { blob = value; return 'blob:local-test'; }, revokeObjectURL() {}};
-  const expose = `window.graphTest = {cacheElements, registerNodeTypes, saveGraph, renderInspector, updateSelectedNode, workflowDslFromGraph, workflowFromEditor, exactIntegerInput,
+  const expose = `window.graphTest = {cacheElements, registerNodeTypes, saveGraph, saveWorkflow, exportHttpDraft, renderInspector, updateSelectedNode, workflowDslFromGraph, workflowFromEditor, exactIntegerInput,
     get graph() {return graph;}, get source() {return currentWorkflowDsl;},
     addType(type) {const node=LiteGraph.createNode('skill2workflow/'+type);
       node.properties.workflow_node_id='test_'+type; graph.add(node); return node;},
@@ -553,4 +553,28 @@ test('repairing a URL preserves literal node text across inspector, export and C
   ui.api.updateSelectedNode();
   Object.assign(edited, {title: step.title, description: step.description, action: step.action});
   checkRoundTrip();
+});
+
+test('legacy HTTP field types require explicit draft export and survive unrelated edits', async () => {
+  const ui = setup();
+  const workflow = JSON.parse(fs.readFileSync(path.join(root, 'examples/workflows/http-action-flow.workflow.json'), 'utf8'));
+  const step = workflow.nodes.find(node => node.connector?.id === 'http');
+  Object.assign(step.connector.request, {method:false, headers:null});
+  ui.api.load(workflow);
+  const edited = ui.node(step.id);
+  edited.title = 'Edited only the title';
+  await ui.api.saveWorkflow();
+  assert.equal(ui.downloads.length, 0);
+  ui.api.exportHttpDraft();
+  assert.equal(ui.downloads.length, 1);
+  const exported = ui.downloads[0];
+  assert.match(exported.filename, /\.draft\.json$/);
+  const actual = exported.document.nodes.find(node => node.id === step.id);
+  assert.strictEqual(actual.connector.request.method, false);
+  assert.strictEqual(actual.connector.request.headers, null);
+  assert.equal(actual.title, edited.title);
+  assert.deepEqual(clone(ui.api.source), workflow);
+  edited.properties.connector.request.method = 0;
+  ui.api.exportHttpDraft();
+  assert.equal(ui.downloads.length, 1);
 });

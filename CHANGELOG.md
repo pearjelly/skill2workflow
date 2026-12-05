@@ -533,6 +533,15 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ### Changed
 
+- Preserve the JSON types of legacy HTTP request fields. Ordinary write-back
+  requires a correction. The editor and CLI can export a separate recovery draft.
+
+- Reject unusable recurring trigger key prefixes at creation. The maximum is
+  102 ASCII characters. Stored schedules can be read and explicitly repaired.
+
+- Allow explicit HTTP actions and assertions in Skill source to declare a bounded
+  node retry policy. The default remains zero retries.
+
 - Compile older Skills with the original approval and tool inference rules by
   passing `--legacy-inference` to `compile`. Existing published workflows
   continue to execute the DSL stored for their version.
