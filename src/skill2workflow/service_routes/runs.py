@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import parse_qsl
+
 from .. import service as service_module
 
 
@@ -38,8 +40,16 @@ class RunRoutes:
             )
             return
         from ..run_event_page import EventCursorError, build_event_page, parse_event_query
+        query = service_module.urlsplit(self.path).query
+        params = parse_qsl(query, keep_blank_values=True)
+        detail_version = "0.2.0"
+        if any(key == "detail_version" for key, _ in params):
+            if len(params) != 1 or params[0][1] not in ("0.1.0", "0.2.0"):
+                self._send_json(400, {"error": "invalid run detail version"})
+                return
+            detail_version = params[0][1]
         try:
-            options = parse_event_query(service_module.urlsplit(self.path).query)
+            options = parse_event_query(query)
         except ValueError:
             self._send_json(400, {"error": "invalid run event page query"})
             return
@@ -76,6 +86,7 @@ class RunRoutes:
                 self.runtime_service.control_plane,
                 run_id,
                 max_events=service_module.MAX_RUN_DETAIL_EVENTS,
+                detail_version=detail_version,
             )
             encoded = service_module.json.dumps(detail, ensure_ascii=False, indent=2).encode("utf-8")
             if len(encoded) > service_module.MAX_RUN_DETAIL_RESPONSE_BYTES:

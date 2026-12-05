@@ -314,7 +314,7 @@ class LocalRunReviewTests(TestCase):
             status, output, errors = _inspect(root, waiting['run_id'], '--redacted')
             self.assertEqual((status, errors), (0, ''))
             detail = json.loads(output)
-            self.assertEqual(detail['schema_version'], 'skill2workflow-run-detail-0.1.0')
+            self.assertEqual(detail['schema_version'], 'skill2workflow-run-detail-0.2.0')
             self.assertEqual(set(detail), {'schema_version', 'run', 'events', 'window'})
             gate = [event for event in detail['events'] if event['type'] == 'human_gate_waiting'][-1]
             self.assertEqual((gate['sequence'], gate['node_id']), (_sequence(waiting), waiting['current_node']))
@@ -389,7 +389,7 @@ class LocalRunReviewTests(TestCase):
             root = Path(directory) / 'not-created'
             output, errors = StringIO(), StringIO()
             with redirect_stdout(output), redirect_stderr(errors):
-                self.assertEqual(main(['control-run', PRIVATE, '--state-dir', str(root), '--redacted']), 1)
+                self.assertEqual(main(['control-run', PRIVATE, '--state-dir', str(root), '--storage', 'json', '--redacted']), 1)
             self.assertEqual(errors.getvalue(), 'redacted local run review requires sqlite storage\n')
             self.assertFalse(root.exists())
             control, _, _ = _control(root)

@@ -37,6 +37,11 @@ GET /runs/{run_id}
 Authorization: Bearer <service-ingress-token>
 ```
 
+An unversioned request returns 0.2.0. To request the closed legacy report, use
+`GET /runs/{run_id}?detail_version=0.1.0` or `service-show --detail-version 0.1.0`.
+The selector must be the only query parameter. A client requesting a specific version
+checks the returned version. Without a selector the current client also accepts 0.1.0 from older services.
+
 The current response is versioned as
 `skill2workflow-run-detail-0.2.0` and follows
 [`schemas/run-detail-0.2.0.schema.json`](../schemas/run-detail-0.2.0.schema.json).

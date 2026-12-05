@@ -1141,6 +1141,8 @@ def _build_command_parser(command_hint=None) -> argparse.ArgumentParser:
         description="Show the latest run detail. For earlier numbered events, use service-run-events.",
     )
     service_show_cmd.add_argument("run_id")
+    service_show_cmd.add_argument("--detail-version", choices=("0.1.0", "0.2.0"),
+                                  help="Require this version of the run detail report")
     service_show_cmd.add_argument("--service-url", required=True)
     service_show_cmd.add_argument("--auth-token-file", type=Path, required=True)
 
@@ -2659,6 +2661,7 @@ def cmd_service_show(args: argparse.Namespace) -> int:
             args.service_url,
             args.auth_token_file,
             args.run_id,
+            detail_version=args.detail_version,
         )
     )
 
