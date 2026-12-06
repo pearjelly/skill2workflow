@@ -2,7 +2,6 @@
 
 import copy
 import json
-from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,6 +14,7 @@ from skill2workflow.example_skills import read_example_skill
 from skill2workflow.executor import LocalExecutor
 from skill2workflow.parser import parse_skill_text
 from skill2workflow.rehearsal import _FixtureHandler, _serving
+from tests.support.cli import invoke_cli
 
 
 def _source(kind, **options):
@@ -26,21 +26,19 @@ def _source(kind, **options):
 
 class SkillHttpRetryTests(TestCase):
     def test_installed_rehearsal_needs_a_decision_and_reports_observed_effects(self):
-        from skill2workflow.cli import main
         for choice, expected_status, summary in [
                 ("approve\n", 0, "2 POST requests; 1 provider write"),
                 ("reject\n", 0, "0 POST requests; 0 provider writes"),
                 ("quit\n", 0, "No decision submitted"), ("", 1, "No decision submitted")]:
-            out, err = StringIO(), StringIO()
-            with patch("sys.stdin", StringIO(choice)), redirect_stdout(out), redirect_stderr(err):
-                status = main(["rehearse", "http-operation-retry"])
-            self.assertEqual((status, err.getvalue()), (expected_status, ""))
-            self.assertIn(summary, out.getvalue())
-            self.assertIn("one retry", out.getvalue())
+            with patch("sys.stdin", StringIO(choice)):
+                status, out, err = invoke_cli("rehearse", "http-operation-retry")
+            self.assertEqual((status, err), (expected_status, ""))
+            self.assertIn(summary, out)
+            self.assertIn("one retry", out)
             if choice == "approve\n":
-                self.assertIn("attempt 1 failed: HTTP 503", out.getvalue())
+                self.assertIn("attempt 1 failed: HTTP 503", out)
             else:
-                self.assertNotIn("attempt 1 failed", out.getvalue())
+                self.assertNotIn("attempt 1 failed", out)
 
     def test_policy_compiles_to_node_only_without_changing_source_or_other_steps(self):
         with patch("skill2workflow.connectors._open_http_request", side_effect=AssertionError):

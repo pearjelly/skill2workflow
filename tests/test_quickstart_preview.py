@@ -597,10 +597,9 @@ class QuickstartPreviewTests(QuickstartCase):
             self.assertEqual(set(parent.iterdir()), {source})
 
     def test_cli_preview_preserves_fixed_filesystem_failure(self):
-        output, errors = StringIO(), StringIO()
         with patch('skill2workflow.cli.initialize_quickstart_workspace',
-                   side_effect=OSError('private-filesystem-canary')), redirect_stdout(output), redirect_stderr(errors):
-            status = main(['quickstart', '--root', '/unused/root', '--dry-run'])
+                   side_effect=OSError('private-filesystem-canary')):
+            status, output, errors = invoke_cli('quickstart', '--root', '/unused/root', '--dry-run')
         self.assertEqual(status, 1)
-        self.assertEqual(output.getvalue(), '')
-        self.assertEqual(errors.getvalue(), 'quickstart operation failed\n')
+        self.assertEqual(output, '')
+        self.assertEqual(errors, 'quickstart operation failed\n')

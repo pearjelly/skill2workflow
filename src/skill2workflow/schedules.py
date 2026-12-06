@@ -29,7 +29,7 @@ from ._sqlite_access import SQLiteRuntimeConnections, sqlite_connection, sqlite_
 from .control_plane import LocalControlPlane
 from .domain import recurring
 from .domain.recurring import MAX_SCHEDULE_FILE_BYTES as MAX_SCHEDULE_FILE_BYTES
-from .scheduler import calendar_fields
+from .scheduler import DISPATCH_ID_FIELDS, DISPATCH_RESULT_FIELDS, DISPATCH_STATUSES, calendar_fields
 from .triggers import (
     MAX_IDEMPOTENCY_KEY_BYTES, normalize_trigger_input, trigger_request_fingerprint,
     valid_trigger_idempotency_key,
@@ -71,7 +71,6 @@ _SCHEDULE_FIELDS = ("workflow_id", "workflow_version", "status", "enabled", "sta
                     "interval_seconds", "missed_run_policy", "last_activity_at", "last_scheduled_for",
                     "last_run_id", "last_trigger_id")
 _SCHEDULE_STATUSES = ("active", "pending", "completed", "disabled", "other")
-_DISPATCH_FIELDS = ("dispatch_id", "schedule_id", "scheduled_for", "status", "run_id", "trigger_id", "error_type", "completed_at")
 _CALENDAR_FIELDS = ("cron", "timezone", "jitter_seconds", "concurrency_policy")
 _SCHEDULE_UPSERT = schema.projection_upsert("recurring_schedule_summaries", "schedule_id", (*_SCHEDULE_FIELDS, "updated_at"))
 _CALENDAR_UPSERT = schema.projection_upsert("schedule_calendars", "schedule_id", _CALENDAR_FIELDS)
@@ -535,7 +534,7 @@ def _calendar_projection(row):
 def _compact_dispatch(record: object) -> Dict[str, object]:
     if not isinstance(record, dict):
         raise ValueError("schedule dispatch record must be an object")
-    fields = {key: _optional_text(record, key) for key in _DISPATCH_FIELDS}
+    fields = {key: _optional_text(record, key) for key in (*DISPATCH_ID_FIELDS, *DISPATCH_RESULT_FIELDS)}
     return {**fields, "coalesced_occurrences": _non_negative_int(record.get("coalesced_occurrences", 0))}
 
 
@@ -1173,7 +1172,7 @@ class RecurringScheduleStore(SQLWorkspaceStore):
                 order=("scheduled_for", "dispatch_id"), limit=max_items,
                 before=(before_scheduled_for, before_dispatch_id), label="dispatch",
                 filters=(("schedule_id", schedule_id),), decode=lambda row: json.loads(str(row[0])),
-                buckets=("claimed", "completed", "failed", "skipped", "uncertain", "other"),
+                buckets=DISPATCH_STATUSES,
             )
 
     def review_uncertain_dispatch_with_result(

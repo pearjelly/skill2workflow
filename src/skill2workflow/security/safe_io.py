@@ -9,10 +9,16 @@ from pathlib import Path
 
 
 _READ_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+_DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _DIRECTORY_RELATIVE = (
     os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
     and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
 )
+
+
+def open_directory_fd(path, *, dir_fd=None):
+    """Open a directory without following the leaf on platforms that support it."""
+    return os.open(path, _DIRECTORY_FLAGS, dir_fd=dir_fd)
 
 
 def directory_identity(info):
@@ -104,7 +110,7 @@ def read_stable_regular_file(
                     raise ValueError("credential directory must be a private non-symlink directory")
                 parent_identity = directory_identity(parent)
                 if _DIRECTORY_RELATIVE:
-                    dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    dir_fd = open_directory_fd(path.parent)
                     stack.callback(os.close, dir_fd)
                     if directory_identity(os.fstat(dir_fd)) != parent_identity:
                         raise ValueError(changed)

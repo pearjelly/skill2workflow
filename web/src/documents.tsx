@@ -94,7 +94,7 @@ export function Documents({
   onSave(): void;
 }) {
   const [sample, setSample] = useState(examples[0]);
-  const { busy, error, setError, perform, signal } = useAction();
+  const { busy, error, setError, perform } = useAction();
   const [candidate, setCandidate] = useState<{
     draft: Workflow;
     reason: string;
@@ -103,7 +103,7 @@ export function Documents({
   const current = useRef({ workflow, dirty });
   current.current = { workflow, dirty };
   function open(file?: File) {
-    return perform(async () => {
+    return perform(async signal => {
       const starting = workflow;
       setError("");
       setCandidate(null);

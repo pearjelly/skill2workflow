@@ -367,15 +367,13 @@ class WorkflowPreflightTests(unittest.TestCase):
             workflow_path, input_path = root / 'workflow.json', root / 'input.json'
             workflow_path.write_text(json.dumps(workflow))
             input_path.write_text(json.dumps({'v': {'private-value-canary': 1}}))
-            stdout, stderr = StringIO(), StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(['preflight', str(workflow_path), '--input', str(input_path), '--http-mapping-checks'])
+            status, stdout, stderr = invoke_cli('preflight', str(workflow_path), '--input', str(input_path), '--http-mapping-checks')
             self.assertEqual(status, 1)
-            self.assertEqual(stderr.getvalue(), '')
-            report = json.loads(stdout.getvalue())
+            self.assertEqual(stderr, '')
+            report = json.loads(stdout)
             self.assertEqual(report['issues'][0]['code'], 'http_query_value_invalid')
-            self.assertNotIn('private-value-canary', stdout.getvalue())
-            self.assertNotIn(temporary, stdout.getvalue())
+            self.assertNotIn('private-value-canary', stdout)
+            self.assertNotIn(temporary, stdout)
 
     def test_opt_in_preflight_reports_existing_contract_errors_first(self):
         workflow = copy.deepcopy(self.workflow)

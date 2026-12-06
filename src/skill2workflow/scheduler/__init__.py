@@ -1,6 +1,15 @@
 """Calendar scheduling for durable workflow triggers."""
 
 
+from typing import Literal, get_args
+
+DispatchStatus = Literal["claimed", "completed", "failed", "skipped", "uncertain", "other"]
+DISPATCH_STATUSES = get_args(DispatchStatus)
+# Both public dispatch views omit the claim owner, lease, binding, and operator notes.
+DISPATCH_ID_FIELDS = ("dispatch_id", "schedule_id", "scheduled_for", "status")
+DISPATCH_RESULT_FIELDS = ("run_id", "trigger_id", "error_type", "completed_at")
+
+
 def calendar_fields(schedule):
     return {key: schedule[key] for key in ("cron", "timezone", "jitter_seconds", "concurrency_policy") if key in schedule}
 

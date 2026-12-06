@@ -10,8 +10,7 @@ import subprocess
 import sys
 import time
 from scripts.skill2workflow_testing.service import linear_workflow
-from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
-from io import StringIO
+from contextlib import closing, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from tests.support.sqlite import state_database
@@ -48,19 +47,16 @@ from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringSched
 
 
 from skill2workflow.state_layout import SPLIT_STATE_LAYOUT_VERSION, runtime_database
+from tests.support.cli import invoke_cli
 
 
 def _backup_readiness(state, *options):
-    from skill2workflow.cli import main
-    output, error = StringIO(), StringIO()
-    with redirect_stdout(output), redirect_stderr(error):
-        status = main(["backup-readiness", "--state-dir", str(state), *options])
-    return status, output.getvalue(), error.getvalue()
+    status, output, error = invoke_cli("backup-readiness", "--state-dir", str(state), *options)
+    return status, output, error
 
 
 class StateBackupTests(StateWorkspaceTestCase):
     def test_offline_workspace_backup_round_trips_file_backed_state(self):
-        from skill2workflow.cli import main
         from skill2workflow.schedules import LocalScheduleRunner
 
         for split in (False, True):
@@ -89,15 +85,13 @@ class StateBackupTests(StateWorkspaceTestCase):
                 external = self.root / f"external-{split}.json"
                 linked.rename(external)
                 linked.symlink_to(external)
-                output, error = StringIO(), StringIO()
-                with redirect_stdout(output), redirect_stderr(error):
-                    status = main(["state", "backup", "--include-workspace-files", "--state-dir", str(source),
-                                   "--output-dir", str(backup)])
-                self.assertEqual((status, error.getvalue()), (0, ""))
-                created = json.loads(output.getvalue())
+                status, output, error = invoke_cli("state", "backup", "--include-workspace-files", "--state-dir", str(source),
+                                   "--output-dir", str(backup))
+                self.assertEqual((status, error), (0, ""))
+                created = json.loads(output)
                 self.assertEqual(created["schema_version"], "skill2workflow-state-backup-0.2.0")
                 self.assertEqual((created["local_schedule_count"], created["connector_inventory"]), (3, True))
-                self.assertNotIn("workspace-backup-test", output.getvalue())
+                self.assertNotIn("workspace-backup-test", output)
                 self.assertEqual(verify_state_backup(backup), {**created, "status": "valid"})
                 self.assertEqual(restore_state_backup(backup, destination), {**created, "status": "restored"})
                 self.assertTrue(linked.is_symlink())
@@ -748,22 +742,20 @@ class StateBackupTests(StateWorkspaceTestCase):
         self.assertEqual(verify_state_backup(backup)["status"], "valid")
 
     def test_cli_refuses_unsupported_publication_without_partial_output(self):
-        from skill2workflow.cli import main
 
         root = self.root
         source, output = root / "source", root / "backup"
         _populate_state(source)
-        stdout, stderr = StringIO(), StringIO()
         with patch(
             "skill2workflow._directory_publish._rename_noreplace",
             side_effect=OSError(errno.EOPNOTSUPP, str(output)),
-        ), redirect_stdout(stdout), redirect_stderr(stderr):
-            status = main(["backup", "--state-dir", str(source), "--output-dir", str(output)])
+        ):
+            status, stdout, stderr = invoke_cli("backup", "--state-dir", str(source), "--output-dir", str(output))
 
         self.assertEqual(status, 1)
-        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stdout, "")
         self.assertEqual(
-            stderr.getvalue(),
+            stderr,
             "backup output directory requires a local filesystem and platform supporting "
             "atomic directory rename without replacement\n",
         )
@@ -913,7 +905,6 @@ class StateBackupTests(StateWorkspaceTestCase):
                 self.assertFalse(target.exists())
 
     def test_cli_backup_verification_reports_database_disappearance_without_recreating_or_leaking_path(self):
-        from skill2workflow.cli import main
         with TemporaryDirectory(prefix="private-parent-canary-") as tmp:
             root = Path(tmp)
             state, backup = root / "state", root / "backup"
@@ -921,14 +912,12 @@ class StateBackupTests(StateWorkspaceTestCase):
             create_state_backup(state, backup)
             target = backup / "control.sqlite3"
 
-            stdout, stderr = StringIO(), StringIO()
-            with _remove_after_schema_check(target), \
-                    redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(["backup-verify", "--backup-dir", str(backup)])
+            with _remove_after_schema_check(target):
+                status, stdout, stderr = invoke_cli("backup-verify", "--backup-dir", str(backup))
             self.assertEqual(status, 1)
-            self.assertEqual(stdout.getvalue(), "")
-            self.assertEqual(stderr.getvalue(), "state backup operation failed\n")
-            self.assertNotIn(tmp, stderr.getvalue())
+            self.assertEqual(stdout, "")
+            self.assertEqual(stderr, "state backup operation failed\n")
+            self.assertNotIn(tmp, stderr)
             self.assertFalse(target.exists())
 
     def test_backup_inventory_marks_disappeared_database_invalid_without_recreating_it(self):

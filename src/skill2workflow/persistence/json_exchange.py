@@ -19,7 +19,7 @@ from ..backup import _create_state_backup, _validate_runtime_state
 from ..domain.backup import MAX_CONNECTOR_INVENTORY_BYTES, workflow_artifact_path
 from ..control_plane import LocalControlPlane, _safe_artifact_reference
 from ..schedules import MAX_SCHEDULE_FILE_BYTES, RecurringScheduleStore, normalize_schedule_definition
-from ..security.safe_io import file_identity, read_stable_regular_file, stable_descriptor
+from ..security.safe_io import file_identity, open_directory_fd, read_stable_regular_file, stable_descriptor
 from ..state_layout import CURRENT_STATE_LAYOUT_VERSION, UNIFIED_DATABASE
 from ..storage import (MAX_JSON_CONTROL_INDEX_BYTES, MAX_JSON_RUN_STATE_BYTES, MAX_AUDIT_EVENT_BYTES,
                        _decode_audit_event, _retention_links, upgrade_run_checkpoints, validate_run_checkpoints)
@@ -193,8 +193,7 @@ def _file_records(root, *, follow_schedule_links=False):
     with ExitStack() as stack:
         directory = schedule_fd = None
         if _DIRECTORY_FDS:
-            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-            directory = os.open(root, flags)
+            directory = open_directory_fd(root)
             stack.callback(os.close, directory)
         schedules = root / "schedules"
         try:
@@ -205,7 +204,7 @@ def _file_records(root, *, follow_schedule_links=False):
             if not stat.S_ISDIR(before.st_mode):
                 raise ValueError("unsafe schedule directory")
             if directory is not None:
-                schedule_fd = os.open("schedules", flags, dir_fd=directory)
+                schedule_fd = open_directory_fd("schedules", dir_fd=directory)
                 stack.callback(os.close, schedule_fd)
                 if file_identity(os.fstat(schedule_fd)) != file_identity(before):
                     raise ValueError("schedule directory changed during snapshot")

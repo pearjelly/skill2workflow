@@ -10,10 +10,11 @@ from datetime import datetime
 from itertools import pairwise
 from pathlib import Path
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, get_args
 
 from ._cursors import decode_cursor, encode_cursor
-from .scheduler import calendar_fields
+from .models import ExecutionStatus
+from .scheduler import DISPATCH_ID_FIELDS, DISPATCH_RESULT_FIELDS, DISPATCH_STATUSES, calendar_fields
 from .persistence.windows import status_inventory
 from ._visit_limit import recorded_visit_limit
 from .control_plane import (
@@ -288,7 +289,7 @@ def build_run_list_from_control(
     window = control.executor.snapshot_window(max_items)
     total = int(window["total"])
     selected = window["items"]
-    status_counts = _fixed_run_status_counts(window.get("status_counts", {}))
+    status_counts = _fixed_status_counts(window.get("status_counts", {}).items(), _RUN_STATUS_VALUES, _safe_non_negative_int)
     runs = [_safe_run_summary(run) for run in selected if isinstance(run, dict)]
     return {
         "schema_version": RUN_LIST_SCHEMA_VERSION,
@@ -370,20 +371,14 @@ def _build_run_page(read_page, *, max_items, cursor, status, workflow_id) -> Dic
         "schema_version": RUN_PAGE_SCHEMA_VERSION,
         "summary": {
             "total": total,
-            "status_counts": _fixed_run_status_counts(page.get("status_counts", {})),
+            "status_counts": _fixed_status_counts(page.get("status_counts", {}).items(), _RUN_STATUS_VALUES, _safe_non_negative_int),
         },
         "filters": {
             "status": normalized_status,
             "workflow_id": normalized_workflow_id,
         },
         "runs": runs,
-        "window": {
-            "max_items": max_items,
-            "total": total,
-            "returned": len(runs),
-            "has_more": bool(page.get("has_more")),
-            "next_cursor": next_cursor,
-        },
+        "window": _page_window(max_items, total, runs, has_more=bool(page.get("has_more")), next_cursor=next_cursor),
     }
 
 
@@ -396,9 +391,7 @@ def build_recurring_schedule_list_from_store(
     _validate_limit(max_items, MAX_RECURRING_SCHEDULE_LIST_ITEMS, "max_items")
     bounded = schedule_store.list_compact_bounded(max_items)
     total = int(bounded["total"])
-    status_counts = {"active": 0, "disabled": 0, "other": 0}
-    for status, count in bounded["status_counts"].items():
-        status_counts[status if status in status_counts else "other"] += int(count)
+    status_counts = _fixed_status_counts(bounded["status_counts"].items(), ("active", "disabled", "other"), int)
     projected = []
     for schedule in bounded["items"]:
         if not isinstance(schedule, dict):
@@ -430,7 +423,7 @@ def build_recurring_schedule_dispatch_list_from_store(
     normalized_schedule_id = _safe_string(schedule_id)
     bounded = schedule_store.list_dispatches_bounded(max_items, schedule_id=normalized_schedule_id)
     total = int(bounded["total"])
-    status_counts = _fixed_dispatch_status_counts(bounded["status_counts"])
+    status_counts = _dispatch_counts(bounded["status_counts"])
     projected = [_safe_dispatch_summary(row) for row in bounded["items"] if isinstance(row, dict)]
     return status_inventory(RECURRING_SCHEDULE_DISPATCH_LIST_SCHEMA_VERSION, "dispatches", projected,
                             total=total, counts=status_counts, limit=max_items, schedule_id=normalized_schedule_id)
@@ -471,47 +464,21 @@ def build_recurring_schedule_dispatch_page_from_store(
         "schedule_id": normalized_schedule_id,
         "summary": {
             "total": total,
-            "status_counts": _fixed_dispatch_status_counts(page.get("status_counts", {})),
+            "status_counts": _dispatch_counts(page.get("status_counts", {})),
         },
         "dispatches": projected,
-        "window": {
-            "max_items": max_items,
-            "total": total,
-            "returned": len(projected),
-            "has_more": has_more,
-            "next_cursor": next_cursor,
-        },
+        "window": _page_window(max_items, total, projected, has_more=has_more, next_cursor=next_cursor),
     }
 
 
 def _safe_dispatch_summary(record: Dict[str, object]) -> Dict[str, object]:
-    status = _safe_string(record.get("status", ""))
-    normalized_status = status if status in {
-        "claimed", "completed", "failed", "skipped", "uncertain"
-    } else "other"
-    return {
-        "dispatch_id": _safe_string(record.get("dispatch_id", "")),
-        "schedule_id": _safe_string(record.get("schedule_id", "")),
-        "scheduled_for": _safe_string(record.get("scheduled_for", "")),
-        "status": normalized_status,
-        "coalesced_occurrences": _safe_non_negative_int(
-            record.get("coalesced_occurrences", 0)
-        ),
-        "run_id": _safe_string(record.get("run_id", "")),
-        "trigger_id": _safe_string(record.get("trigger_id", "")),
-        "error_type": _safe_dispatch_error_type(record.get("error_type", "")),
-        "completed_at": _safe_string(record.get("completed_at", "")),
-    }
-
-
-def _fixed_dispatch_status_counts(value: object) -> Dict[str, int]:
-    statuses = ("claimed", "completed", "failed", "skipped", "uncertain", "other")
-    counts = {status: 0 for status in statuses}
-    if isinstance(value, dict):
-        for status, count in value.items():
-            normalized = str(status) if str(status) in statuses else "other"
-            counts[normalized] += _safe_non_negative_int(count)
-    return counts
+    row = {key: _safe_string(record.get(key)) for key in DISPATCH_ID_FIELDS}
+    if row["status"] not in DISPATCH_STATUSES:
+        row["status"] = "other"
+    row["coalesced_occurrences"] = _safe_non_negative_int(record.get("coalesced_occurrences"))
+    row.update((key, _safe_string(record.get(key))) for key in DISPATCH_RESULT_FIELDS)
+    row["error_type"] = _safe_dispatch_error_type(record.get("error_type"))
+    return row
 
 
 def build_workflow_artifact_report_from_control(
@@ -546,10 +513,8 @@ def build_workflow_inventory_from_control(
     total = int(window["workflow_total"])
     selected = window["workflows"]
     raw_counts = window["workflow_status_counts"]
-    status_counts = {"published": 0, "deprecated": 0, "other": 0}
-    for status, count in (raw_counts.items() if isinstance(raw_counts, dict) else ()):
-        normalized = status if status in {"published", "deprecated"} else "other"
-        status_counts[normalized] += _safe_non_negative_int(count)
+    status_counts = _fixed_status_counts(raw_counts.items() if isinstance(raw_counts, dict) else (),
+                                        ("published", "deprecated", "other"), _safe_non_negative_int)
 
     versions = []
     for record in selected:
@@ -655,16 +620,7 @@ def build_support_bundle_from_control(
     }
 
 
-_RUN_STATUS_VALUES = (
-    "created",
-    "running",
-    "waiting",
-    "completed",
-    "failed",
-    "cancelled",
-    "interrupted",
-    "other",
-)
+_RUN_STATUS_VALUES = (*get_args(ExecutionStatus), "other")
 
 
 def _safe_run_summary(run: Dict[str, object]) -> Dict[str, object]:
@@ -684,12 +640,17 @@ def _safe_run_summary(run: Dict[str, object]) -> Dict[str, object]:
     }
 
 
-def _fixed_run_status_counts(value: dict) -> Dict[str, int]:
-    counts = {status: 0 for status in _RUN_STATUS_VALUES}
-    for status, count in value.items():
-        normalized = status if status in _RUN_STATUS_VALUES[:-1] else "other"
-        counts[normalized] += _safe_non_negative_int(count)
+def _fixed_status_counts(items, buckets, normalize):
+    """Retain empty status buckets and combine unknown durable labels into other."""
+    counts = dict.fromkeys(buckets, 0)
+    for status, count in items:
+        counts[status if status in counts else "other"] += normalize(count)
     return counts
+
+
+def _dispatch_counts(raw):
+    items = ((str(key), count) for key, count in raw.items()) if isinstance(raw, dict) else ()
+    return _fixed_status_counts(items, DISPATCH_STATUSES, _safe_non_negative_int)
 
 
 def _ordered_page_fields(value, stamp, identifier, label, *, allow_naive=False):
@@ -877,13 +838,7 @@ def build_audit_event_page_from_control(
         "schema_version": AUDIT_EVENT_LIST_SCHEMA_VERSION,
         "filters": filters,
         "events": events,
-        "window": {
-            "max_items": max_items,
-            "total": total,
-            "returned": len(events),
-            "truncated": bool(has_more),
-            "next_cursor": next_cursor,
-        },
+        "window": _page_window(max_items, total, events, truncated=bool(has_more), next_cursor=next_cursor),
     }
 
 
@@ -1018,6 +973,10 @@ def _tail(items: List[object], max_items: Optional[int]) -> List[object]:
 def _validate_limit(value: int, maximum: int, field: str) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
         raise ValueError(f"{field} must be a positive bounded integer")
+
+
+def _page_window(limit, total, items, **continuation):
+    return {"max_items": limit, "total": total, "returned": len(items), **continuation}
 
 
 def _window(total: int, returned: int) -> Dict[str, object]:

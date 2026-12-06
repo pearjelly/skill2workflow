@@ -29,6 +29,39 @@ from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES, TriggerIdempotencyE
 
 
 class ScheduleTests(TestCase):
+    def test_local_and_http_dispatch_fields_keep_distinct_historical_disclosure(self):
+        from skill2workflow.dashboard import (
+            build_recurring_schedule_dispatch_list_from_store,
+            build_recurring_schedule_dispatch_page_from_store,
+        )
+
+        with TemporaryDirectory() as tmp:
+            runner = LocalScheduleRunner(Path(tmp))
+            record = {
+                "dispatch_id": "dispatch_1", "schedule_id": "schedule_1",
+                "scheduled_for": "2026-01-01T00:00:00+00:00", "status": "legacy",
+                "owner_id": "private-owner", "run_id": {"private": "provider"},
+                "error_type": "private provider message", "coalesced_occurrences": "4",
+                "trigger_id": "t" * 257,
+            }
+            with runner.recurring_store._writer() as db:
+                db.execute("insert into schedule_dispatches values(?, ?, ?, ?, ?, ?, ?)",
+                           (record["dispatch_id"], record["schedule_id"], record["scheduled_for"],
+                            record["status"], record["owner_id"], 10, json.dumps(record)))
+            local = runner.list_dispatches_bounded(1)["dispatches"][0]
+            self.assertEqual((local["status"], local["coalesced_occurrences"], local["error_type"]),
+                             ("legacy", 4, "private provider message"))
+            self.assertEqual(local["trigger_id"], "t" * 257)
+            self.assertNotIn("owner_id", local)
+            for read in (build_recurring_schedule_dispatch_list_from_store,
+                         build_recurring_schedule_dispatch_page_from_store):
+                report = read(runner.recurring_store, max_items=1)
+                remote = report["dispatches"][0]
+                self.assertEqual((remote["status"], remote["coalesced_occurrences"], remote["run_id"],
+                                  remote["error_type"], remote["trigger_id"]), ("other", 0, "", "", "t" * 256))
+                self.assertEqual(report["summary"]["status_counts"]["other"], 1)
+                self.assertNotIn("private", json.dumps(report))
+
     def test_cross_kind_lock_releases_on_failed_one_shot_write(self):
         for partial in (False, True):
             with self.subTest(partial=partial), TemporaryDirectory() as tmp:

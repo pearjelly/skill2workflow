@@ -174,8 +174,25 @@ async (page, {origin, directory, url, bundleDsl}) => {
     .locator(":scope > pre");
   const endpoint = "**/api/v1/draft-input-preflights";
   const raw = '{"amount":9007199254740993,"offset":-0.0,"typed":1.0,"private":"private-input-canary"}';
-  await scope.selectOption("0.2.0");
+  // A file chosen first must not overwrite JSON typed while its real bytes are being read.
+  await page.evaluate(() => {
+    const read = File.prototype.arrayBuffer;
+    File.prototype.arrayBuffer = async function () {
+      File.prototype.arrayBuffer = read;
+      const bytes = await read.call(this);
+      await new Promise(resolve => { window.finishInputRead = resolve; });
+      return bytes;
+    };
+  });
+  await page.getByLabel("Open input JSON").setInputFiles(directory + "/expression.dsl.json");
+  await page.waitForFunction(() => !!window.finishInputRead);
   await testInput.fill(raw);
+  await page.evaluate(async () => {
+    window.finishInputRead();
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  if (await testInput.inputValue() !== raw) throw Error("an earlier file replaced typed preflight input");
+  await scope.selectOption("0.2.0");
   async function checkCurrent(expectedVersion) {
     const reply = page.waitForResponse(endpoint);
     await button("Check input").click();

@@ -1,7 +1,6 @@
 import { useAction } from "./use-action";
-import { useState, useRef, useMemo } from "preact/hooks";
+import { useState, useMemo } from "preact/hooks";
 import {
-  message,
   request,
   type Snapshot,
   type RunDetail,
@@ -24,13 +23,12 @@ import { Select } from "./select";
 export function Monitor({ role }: { role: WorkspaceRole }) {
   const [remote, setRemote] = useState<Snapshot | null>(null);
   const [id, setId] = useState("");
-  const [refresh, setRefresh] = useState(0),
-    [error, setError] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  const {error, setError, clear, read} = useAction();
   const [source, setSource] = useState("live"),
     [operator, setOperator] = useState(false);
   const live = source === "live";
   const [local, setLocal] = useState<Snapshot | null>(null);
-  const upload = useRef(0);
   const snapshot = source === "file" ? local : remote;
   useReads([refresh, source], setError, (signal, receive) => {
     if (source === "file") return;
@@ -39,23 +37,16 @@ export function Monitor({ role }: { role: WorkspaceRole }) {
       result => setRemote(readSnapshot(result)));
   });
   function changeSource(next: string) {
-    upload.current++;
+    clear();
     setSource(next);
     setRemote(null);
     setId("");
     setOperator(false);
-    setError("");
   }
-  async function loadFile(file: File) {
+  function loadFile(file: File) {
     changeSource("file");
     setLocal(null);
-    const rev = upload.current;
-    try {
-      const text = await readFile(file, 8, "snapshot");
-      if (rev === upload.current) setLocal(readSnapshot(JSON.parse(text)));
-    } catch (e) {
-      if (rev === upload.current) setError(message(e));
-    }
+    read(() => readFile(file, 8, "snapshot"), text => setLocal(readSnapshot(JSON.parse(text))));
   }
   return (
     <section class="studio-monitor">
@@ -187,10 +178,10 @@ function RunInspector({ id, role, refresh, reload, fail }: {
 function CancelRun({ id, onReview }: { id: string; onReview: () => void }) {
   const [confirm, setConfirm] = useState(false),
     [attempted, setAttempted] = useState(false);
-  const { error, perform, signal } = useAction();
+  const { error, perform } = useAction();
   function cancel() {
     if (attempted) return;
-    return perform(async () => {
+    return perform(async signal => {
       setAttempted(true);
       const result = await request<{ run_id: string; status: string }>(
         "/runs/" + encodeURIComponent(id) + "/cancel",

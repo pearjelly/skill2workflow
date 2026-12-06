@@ -66,24 +66,10 @@ const emptyRows: Row[] = [];
 function usePages(path: string, field: string) {
   const [result, setResult] = useState<{ path: string; page: Page; rows: Row[] } | null>(null);
   const current = result?.path === path ? result : null;
-  const [busy, setBusy] = useState(false), [error, setError] = useState("");
-  const active = useRef<AbortController | null>(null);
-  useEffect(() => () => active.current?.abort(), []);
-
-  async function run<T>(fetch: (signal: AbortSignal) => Promise<T>, apply: (value: T) => void) {
-    active.current?.abort();
-    const controller = new AbortController();
-    active.current = controller;
-    setBusy(true);
-    setError("");
-    try {
-      const result = await fetch(controller.signal);
-      if (!controller.signal.aborted) apply(result);
-    } catch (e) {
-      if (!controller.signal.aborted) setError(message(e));
-    } finally {
-      if (!controller.signal.aborted) setBusy(false);
-    }
+  const {busy, error, setError, clear, read} = useAction();
+  function run<T>(fetch: (signal: AbortSignal) => Promise<T>, apply: (value: T) => void) {
+    clear();
+    return read(fetch, apply);
   }
   function load(cursor = "") {
     const suffix = cursor ? (path.includes("?") ? "&" : "?") + "cursor=" + encodeURIComponent(cursor) : "";
@@ -205,14 +191,14 @@ function Version({
   const [input, setInput] = useState("{}"),
     [target, setTarget] = useState(""),
     [data, setData] = useState<unknown>(null);
-  const { busy, error, setError, perform, signal } = useAction();
+  const { busy, error, setError, perform } = useAction();
   const [ready, setReady] = useState(false),
     [pending, setPending] = useState("");
   const [run, setRun] = useState("");
   const key = useRef(crypto.randomUUID());
   const [job, setJob] = useState("");
   function act(action: string) {
-    return perform(async () => {
+    return perform(async signal => {
       setError("");
       setPending("");
       let response;

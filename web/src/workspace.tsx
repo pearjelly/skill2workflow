@@ -44,14 +44,12 @@ function Workspace() {
     [draft, setDraft] = useState<string | null>(null);
   const [feedback, setFeedback] = useState("");
   const { busy: acting, error, setError, perform } = useAction();
-  const currentCheck = useRef<AbortController | null>(null);
-  const [checking, setChecking] = useState(false);
-  const busy = acting || checking;
-  useEffect(() => () => currentCheck.current?.abort(), []);
   const [validation, setValidation] = useState<Validation | null>(null);
   const [review, setReview] = useState<ReleaseReview | null>(null);
   const [input, setInput] = useState("{}"),
     [preview, setPreview] = useState<{report: unknown} | {error: string} | null>(null);
+  const check = useAction(), inputFile = useAction();
+  const busy = acting || check.busy;
   const [role, setRole] = useState<WorkspaceRole>(null);
   const needsAccess = tab === "Control plane" || review !== null;
   useReads([needsAccess], () => setRole(null), (signal, receive) => {
@@ -60,9 +58,7 @@ function Workspace() {
   });
   const generation = useRef(0);
   function invalidatePreflight() {
-    currentCheck.current?.abort();
-    currentCheck.current = null;
-    setChecking(false);
+    check.clear();
     setPreview(null);
   }
   const [checkMode, setCheckMode] = useState("0.1.0");
@@ -88,6 +84,7 @@ function Workspace() {
   }
   function edit(next: Workflow) {
     generation.current++;
+    inputFile.clear();
     setWorkflow(next);
     setEdited(true);
     setReview(null);
@@ -123,25 +120,18 @@ function Workspace() {
     }, 240);
     return () => clearTimeout(timer);
   });
-  async function checkInput() {
-    if (!workflow || draft !== null || acting || currentCheck.current) return;
-    const owner = new AbortController();
-    currentCheck.current = owner;
-    setChecking(true);
+  function changeInput(value: string) {
+    inputFile.clear();
+    setInput(value);
+    invalidatePreflight();
+  }
+  function checkInput() {
+    if (!workflow || draft !== null || acting) return;
     setFeedback("");
     setError("");
-    try {
-      const result = await inputRequest("/api/v1/draft-input-preflights",
-        { workflow, ...(checkMode === "0.1.0" ? {} : { report_version: checkMode }) }, input, owner.signal);
-      if (!owner.signal.aborted) setPreview({report: result});
-    } catch (e) {
-      if (!owner.signal.aborted) setPreview({error: message(e)});
-    } finally {
-      if (!owner.signal.aborted) {
-        currentCheck.current = null;
-        setChecking(false);
-      }
-    }
+    check.read(signal => inputRequest("/api/v1/draft-input-preflights",
+      { workflow, ...(checkMode === "0.1.0" ? {} : { report_version: checkMode }) }, input, signal),
+    report => setPreview({report}), e => setPreview({error: message(e)}));
   }
   function operate(mode: "review" | "publish") {
     if (!workflow || draft !== null) return;
@@ -376,24 +366,14 @@ function Workspace() {
                   Test input
                   <textarea
                     value={input}
-                    onInput={(e) => {
-                      setInput(e.currentTarget.value);
-                      invalidatePreflight();
-                    }}
+                    onInput={e => changeInput(e.currentTarget.value)}
                   />
                 </label>
-                <FilePicker label="Open input JSON" disabled={busy} open={async file => {
-                  const rev = generation.current;
-                  try {
-                    const source = await readFile(file, 1, "JSON input");
-                    if (rev === generation.current) {
-                      setInput(source);
-                      invalidatePreflight();
-                    }
-                  } catch (e) {
-                    if (rev === generation.current) setError(message(e));
-                  }
-                }} />
+                <FilePicker label="Open input JSON" disabled={busy}
+                  open={file => {
+                    inputFile.clear();
+                    inputFile.read(() => readFile(file, 1, "JSON input"), changeInput, e => setError(message(e)));
+                  }} />
                 <button
                   disabled={busy || !validation?.valid || draft !== null}
                   onClick={checkInput}

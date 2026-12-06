@@ -11,7 +11,7 @@ import sys
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 import skill2workflow.audit_evidence as audit_evidence
@@ -39,6 +39,37 @@ def _tamper_wal_audit(connection):
 
 
 class AuditEvidenceExportTests(TestCase):
+    @skipUnless(hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd,
+                "requires directory-relative file operations")
+    def test_anchored_evidence_read_holds_a_fixed_number_of_directory_descriptors(self):
+        from skill2workflow.private_json import read_json_anchored
+
+        real_open, real_close = os.open, os.close
+        directories = set()
+        peak = 0
+
+        def track_open(*args, **options):
+            nonlocal peak
+            fd = real_open(*args, **options)
+            if args[1] & os.O_DIRECTORY:
+                directories.add(fd)
+                peak = max(peak, len(directories))
+            return fd
+
+        def track_close(fd):
+            directories.discard(fd)
+            real_close(fd)
+
+        with TemporaryDirectory() as temporary:
+            evidence = Path(temporary).joinpath(*(f"level-{i}" for i in range(20)), "audit.json")
+            evidence.parent.mkdir(parents=True)
+            evidence.write_text('{"used": true}', encoding="utf-8")
+            with (patch.object(os, "supports_dir_fd", os.supports_dir_fd | {track_open}),
+                  patch.object(os, "open", track_open), patch.object(os, "close", track_close)):
+                self.assertEqual(read_json_anchored(evidence), {"used": True})
+        self.assertEqual(directories, set())
+        self.assertLessEqual(peak, 3)
+
     def _seed(self, state_dir: Path) -> None:
         control = LocalControlPlane(state_dir, storage="sqlite")
         for event_type in ("run_started", "connector_failed", "run_completed"):

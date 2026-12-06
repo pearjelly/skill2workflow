@@ -12,7 +12,7 @@ from .ops.bootstrap import write_new_file as _write_private_file
 from ._directory_publish import publish_directory, staged_directory
 from ._json_values import json_equal
 from .ops.bundle import file_manifest, parse_member, workflow_manifest
-from .security.safe_io import read_stable_regular_file
+from .security.safe_io import open_directory_fd, read_stable_regular_file
 from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from .compiler import (
     compile_review,
@@ -303,12 +303,7 @@ def _read_artifact_members(directory: Path) -> Dict[str, bytes]:
     before = directory.lstat()
     if stat.S_ISLNK(before.st_mode) or not stat.S_ISDIR(before.st_mode):
         raise _ArtifactVerificationError("artifact_directory_unsafe")
-    flags = os.O_RDONLY
-    if hasattr(os, "O_DIRECTORY"):
-        flags |= os.O_DIRECTORY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(directory, flags)
+    descriptor = open_directory_fd(directory)
     try:
         metadata = os.fstat(descriptor)
         if (

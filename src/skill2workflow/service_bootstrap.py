@@ -15,7 +15,7 @@ from typing import Callable, Dict, Optional, Tuple
 from .ops.bootstrap import write_new_file as _write_private_file
 from .connectors import normalize_http_allowed_origins
 from .credentials import validate_lark_tenant_access_token_config
-from .security.safe_io import directory_identity as _rotation_inode, file_identity as _rotation_file_identity, regular_file_info, require_private_directory as _require_private_directory
+from .security.safe_io import directory_identity as _rotation_inode, file_identity as _rotation_file_identity, open_directory_fd, regular_file_info, require_private_directory as _require_private_directory
 from .service import MAX_AUTH_TOKEN_BYTES, SERVICE_SCHEMA_VERSION, read_service_bearer_token
 
 
@@ -202,7 +202,7 @@ def _pin_workspace(path: Path) -> Optional[int]:
         return None
     descriptor = None
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        descriptor = open_directory_fd(path)
         opened = os.fstat(descriptor)
         current = path.lstat()
         if not stat.S_ISDIR(opened.st_mode) or not stat.S_ISDIR(current.st_mode):
@@ -332,7 +332,7 @@ def _locked_token_directory(parent: Path):
     if not _TOKEN_ROTATION_DIR_FD:
         raise ValueError(unavailable)
     identity = _rotation_inode(_require_private_directory(parent, "service auth token directory"))
-    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = open_directory_fd(parent)
     try:
         _require_rotation_directory(parent, fd, identity)
         try:

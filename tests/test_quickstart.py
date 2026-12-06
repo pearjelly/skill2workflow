@@ -2,15 +2,12 @@ import subprocess
 import json
 import os
 import shutil
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
 from tests.support.workspace_ownership import WorkspaceOwnershipChecks
-from skill2workflow.cli import main
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.quickstart import initialize_quickstart_workspace
 from tests.support.cli import invoke_cli
@@ -90,16 +87,14 @@ class InstalledQuickstartTests(WorkspaceOwnershipChecks, TestCase):
     def test_quickstart_scheduler_initialization_failure_cleans_owned_workspace(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / 'quickstart'
-            output, error = StringIO(), StringIO()
             with patch('skill2workflow.quickstart.RecurringScheduleStore',
                        side_effect=OSError('private-scheduler-canary')), \
                     patch.object(LocalControlPlane, 'publish_workflow', autospec=True,
-                                 side_effect=LocalControlPlane.publish_workflow) as publish, \
-                    redirect_stdout(output), redirect_stderr(error):
-                status = main(['quickstart', '--root', str(root), '--port', '0'])
-            self.assertEqual((status, output.getvalue()), (1, ''))
-            self.assertIn('quickstart operation failed', error.getvalue())
-            self.assertNotIn('private-scheduler-canary', error.getvalue())
+                                 side_effect=LocalControlPlane.publish_workflow) as publish:
+                status, output, error = invoke_cli('quickstart', '--root', str(root), '--port', '0')
+            self.assertEqual((status, output), (1, ''))
+            self.assertIn('quickstart operation failed', error)
+            self.assertNotIn('private-scheduler-canary', error)
             publish.assert_not_called()
             self.assertFalse(root.exists())
 
@@ -116,20 +111,18 @@ class InstalledQuickstartTests(WorkspaceOwnershipChecks, TestCase):
                 (root / 'keep.txt').write_text('unrelated-data', encoding='utf-8')
                 return store
 
-            output, error = StringIO(), StringIO()
             with patch('skill2workflow.quickstart.RecurringScheduleStore', new=initialize_then_replace), \
                     patch.object(LocalControlPlane, 'publish_workflow', autospec=True,
-                                 side_effect=LocalControlPlane.publish_workflow) as publish, \
-                    redirect_stdout(output), redirect_stderr(error):
-                status = main(['quickstart', '--root', str(root), '--port', '0'])
-            self.assertEqual((status, output.getvalue()), (1, ''))
+                                 side_effect=LocalControlPlane.publish_workflow) as publish:
+                status, output, error = invoke_cli('quickstart', '--root', str(root), '--port', '0')
+            self.assertEqual((status, output), (1, ''))
             publish.assert_not_called()
             self.assertEqual({p.name for p in root.iterdir()}, {'keep.txt'})
             self.assertEqual((root / 'keep.txt').read_text(), 'unrelated-data')
             self.assertTrue((moved / 'state/state.sqlite3').is_file())
             self.assertTrue((moved / 'secrets/ingress-token').is_file())
-            self.assertIn('workspace cleanup could not be confirmed', error.getvalue())
-            self.assertNotIn(str(root), error.getvalue())
+            self.assertIn('workspace cleanup could not be confirmed', error)
+            self.assertNotIn(str(root), error)
 
     def test_input_qualification_receiver_starts_without_reverse_dns(self):
         from scripts.skill2workflow_testing.quickstart_smoke import _qualify_input_quickstart
@@ -189,33 +182,29 @@ class InstalledQuickstartTests(WorkspaceOwnershipChecks, TestCase):
     def test_quickstart_warns_when_cleanup_cannot_be_confirmed(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / 'private-path-canary'
-            stdout, stderr = StringIO(), StringIO()
             with patch('skill2workflow.service_bootstrap._pin_workspace', return_value=None), \
                  patch('skill2workflow.quickstart.LocalControlPlane.publish_workflow',
-                       side_effect=OSError('private-error-canary')), \
-                 redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(['quickstart', '--root', str(root)])
+                       side_effect=OSError('private-error-canary')):
+                status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
             self.assertEqual(status, 1)
-            self.assertEqual(stdout.getvalue(), '')
-            self.assertIn('quickstart operation failed', stderr.getvalue())
-            self.assertIn('workspace cleanup could not be confirmed', stderr.getvalue())
-            self.assertIn('ingress secret', stderr.getvalue())
-            self.assertNotIn('private-path-canary', stderr.getvalue())
-            self.assertNotIn('private-error-canary', stderr.getvalue())
+            self.assertEqual(stdout, '')
+            self.assertIn('quickstart operation failed', stderr)
+            self.assertIn('workspace cleanup could not be confirmed', stderr)
+            self.assertIn('ingress secret', stderr)
+            self.assertNotIn('private-path-canary', stderr)
+            self.assertNotIn('private-error-canary', stderr)
             self.assertTrue((root / 'secrets' / 'ingress-token').is_file())
 
     def test_quickstart_reports_unconfirmed_bootstrap_cleanup(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / 'private-path-canary'
-            stdout, stderr = StringIO(), StringIO()
             with patch('skill2workflow.service_bootstrap._pin_workspace', return_value=None), \
-                 patch('skill2workflow.service_bootstrap.os.replace', side_effect=OSError('private-error-canary')), \
-                 redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(['quickstart', '--root', str(root)])
+                 patch('skill2workflow.service_bootstrap.os.replace', side_effect=OSError('private-error-canary')):
+                status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
             self.assertEqual(status, 1)
-            self.assertIn('workspace cleanup could not be confirmed', stderr.getvalue())
-            self.assertNotIn('private-path-canary', stderr.getvalue())
-            self.assertNotIn('private-error-canary', stderr.getvalue())
+            self.assertIn('workspace cleanup could not be confirmed', stderr)
+            self.assertNotIn('private-path-canary', stderr)
+            self.assertNotIn('private-error-canary', stderr)
             self.assertTrue((root / 'secrets' / 'ingress-token').exists())
 
     def test_quickstart_preinitialization_refusal_has_no_cleanup_warning(self):
@@ -229,21 +218,18 @@ class InstalledQuickstartTests(WorkspaceOwnershipChecks, TestCase):
     def test_quickstart_value_error_keeps_message_and_warns_about_residual_workspace(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / 'workspace'
-            stdout, stderr = StringIO(), StringIO()
             with patch('skill2workflow.service_bootstrap._pin_workspace', return_value=None), \
                  patch('skill2workflow.quickstart.LocalControlPlane.publish_workflow',
-                       side_effect=ValueError('publication refused')), \
-                 redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(['quickstart', '--root', str(root)])
+                       side_effect=ValueError('publication refused')):
+                status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
             self.assertEqual(status, 1)
-            self.assertTrue(stderr.getvalue().startswith('publication refused\n'))
-            self.assertIn('workspace cleanup could not be confirmed', stderr.getvalue())
+            self.assertTrue(stderr.startswith('publication refused\n'))
+            self.assertIn('workspace cleanup could not be confirmed', stderr)
 
     def test_quickstart_refuses_a_replacement_at_the_service_bootstrap_handoff(self):
         with TemporaryDirectory() as temporary:
             parent = Path(temporary).resolve()
             root, moved = parent / 'quickstart', parent / 'moved'
-            stdout, stderr = StringIO(), StringIO()
             chmod = os.chmod
 
             def replace_after_config(path, mode, *args, **kwargs):
@@ -255,22 +241,20 @@ class InstalledQuickstartTests(WorkspaceOwnershipChecks, TestCase):
 
             with patch('skill2workflow.service_bootstrap.os.chmod', side_effect=replace_after_config), \
                  patch('skill2workflow.quickstart.LocalControlPlane.publish_workflow',
-                       side_effect=OSError('private-publication-error')) as publish, \
-                 redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(['quickstart', '--root', str(root)])
+                       side_effect=OSError('private-publication-error')) as publish:
+                status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
             self.assertEqual((root / 'keep.txt').read_text(encoding='utf-8'), 'unrelated-data')
             self.assertEqual({entry.name for entry in root.iterdir()}, {'keep.txt'})
             self.assertTrue((moved / 'secrets' / 'ingress-token').is_file())
             publish.assert_not_called()
-            self.assertEqual((status, stdout.getvalue()), (1, ''))
-            self.assertIn('workspace cleanup could not be confirmed', stderr.getvalue())
-            self.assertNotIn(str(root), stderr.getvalue())
+            self.assertEqual((status, stdout), (1, ''))
+            self.assertIn('workspace cleanup could not be confirmed', stderr)
+            self.assertNotIn(str(root), stderr)
 
     def test_quickstart_does_not_report_success_if_initial_run_moves_the_root(self):
         with TemporaryDirectory() as temporary:
             parent = Path(temporary).resolve()
             root, moved = parent / 'quickstart', parent / 'moved'
-            stdout, stderr = StringIO(), StringIO()
             run = LocalControlPlane.run_published_workflow
 
             def move_after_run(control, *args, **kwargs):
@@ -280,28 +264,25 @@ class InstalledQuickstartTests(WorkspaceOwnershipChecks, TestCase):
                 (root / 'keep.txt').write_text('unrelated-data', encoding='utf-8')
                 return result
 
-            with patch.object(LocalControlPlane, 'run_published_workflow', new=move_after_run), \
-                 redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(['quickstart', '--root', str(root)])
-            self.assertEqual((status, stdout.getvalue()), (1, ''))
+            with patch.object(LocalControlPlane, 'run_published_workflow', new=move_after_run):
+                status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
+            self.assertEqual((status, stdout), (1, ''))
             self.assertEqual({entry.name for entry in root.iterdir()}, {'keep.txt'})
             self.assertTrue((moved / 'state' / 'state.sqlite3').is_file())
-            self.assertIn('workspace cleanup could not be confirmed', stderr.getvalue())
+            self.assertIn('workspace cleanup could not be confirmed', stderr)
 
     def test_quickstart_interrupt_preserves_unverified_root_and_prints_fixed_warning(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / 'private-path-canary'
-            stdout, stderr = StringIO(), StringIO()
             with patch('skill2workflow.service_bootstrap._pin_workspace', return_value=None), \
-                 patch.object(LocalControlPlane, 'publish_workflow', side_effect=KeyboardInterrupt('private-error-canary')), \
-                 redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(['quickstart', '--root', str(root)])
-            self.assertEqual((status, stdout.getvalue()), (130, ''))
+                 patch.object(LocalControlPlane, 'publish_workflow', side_effect=KeyboardInterrupt('private-error-canary')):
+                status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
+            self.assertEqual((status, stdout), (130, ''))
             self.assertTrue((root / 'secrets' / 'ingress-token').is_file())
-            self.assertIn('quickstart interrupted', stderr.getvalue())
-            self.assertIn('workspace cleanup could not be confirmed', stderr.getvalue())
-            self.assertNotIn('private-path-canary', stderr.getvalue())
-            self.assertNotIn('private-error-canary', stderr.getvalue())
+            self.assertIn('quickstart interrupted', stderr)
+            self.assertIn('workspace cleanup could not be confirmed', stderr)
+            self.assertNotIn('private-path-canary', stderr)
+            self.assertNotIn('private-error-canary', stderr)
 
     def test_quickstart_compiles_publishes_and_waits_at_a_real_human_gate(self):
         with TemporaryDirectory() as temporary:

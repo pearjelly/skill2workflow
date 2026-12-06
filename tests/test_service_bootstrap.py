@@ -65,30 +65,26 @@ class ServiceBootstrapTests(WorkspaceOwnershipChecks, TestCase):
                 self.skipTest('safe directory descriptors unavailable')
             os.close(descriptor)
             root = parent / 'private-path-canary'
-            stdout, stderr = StringIO(), StringIO()
             with patch('skill2workflow.service_bootstrap.os.replace',
-                       side_effect=KeyboardInterrupt('private-error-canary')), \
-                 redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(['service-init', '--root', str(root)])
-            self.assertEqual((status, stdout.getvalue()), (130, ''))
+                       side_effect=KeyboardInterrupt('private-error-canary')):
+                status, stdout, stderr = invoke_cli('service-init', '--root', str(root))
+            self.assertEqual((status, stdout), (130, ''))
             self.assertFalse(root.exists())
-            self.assertEqual(stderr.getvalue(), 'service bootstrap interrupted\n')
+            self.assertEqual(stderr, 'service bootstrap interrupted\n')
 
     def test_service_init_warns_when_cleanup_cannot_be_confirmed(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / 'private-path-canary'
-            stdout, stderr = StringIO(), StringIO()
             with patch('skill2workflow.service_bootstrap._pin_workspace', return_value=None), \
-                 patch('skill2workflow.service_bootstrap.os.replace', side_effect=OSError('private-error-canary')), \
-                 redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(['service-init', '--root', str(root)])
+                 patch('skill2workflow.service_bootstrap.os.replace', side_effect=OSError('private-error-canary')):
+                status, stdout, stderr = invoke_cli('service-init', '--root', str(root))
             self.assertEqual(status, 1)
-            self.assertEqual(stdout.getvalue(), '')
-            self.assertIn('service bootstrap operation failed', stderr.getvalue())
-            self.assertIn('workspace cleanup could not be confirmed', stderr.getvalue())
-            self.assertIn('ingress secret', stderr.getvalue())
-            self.assertNotIn('private-path-canary', stderr.getvalue())
-            self.assertNotIn('private-error-canary', stderr.getvalue())
+            self.assertEqual(stdout, '')
+            self.assertIn('service bootstrap operation failed', stderr)
+            self.assertIn('workspace cleanup could not be confirmed', stderr)
+            self.assertIn('ingress secret', stderr)
+            self.assertNotIn('private-path-canary', stderr)
+            self.assertNotIn('private-error-canary', stderr)
             self.assertTrue((root / 'secrets' / 'ingress-token').is_file())
 
     def test_initialization_preserves_exception_type_and_marks_uncertain_cleanup(self):
@@ -471,7 +467,6 @@ class ServiceBootstrapTests(WorkspaceOwnershipChecks, TestCase):
             initialized = initialize_service_workspace(Path(temporary) / "runtime", token_factory=lambda: "o" * 48)
             token = Path(initialized["token_file"])
             real_fsync = os.fsync
-            out, errors = StringIO(), StringIO()
 
             def fail_directory_sync(fd):
                 if stat.S_ISDIR(os.fstat(fd).st_mode):
@@ -479,10 +474,9 @@ class ServiceBootstrapTests(WorkspaceOwnershipChecks, TestCase):
                 return real_fsync(fd)
 
             with patch("skill2workflow.service_bootstrap.os.fsync", side_effect=fail_directory_sync), \
-                    patch("skill2workflow.service_bootstrap._new_ingress_token", return_value="n" * 48), \
-                    redirect_stdout(out), redirect_stderr(errors):
-                code = main(["service-token-rotate", "--config", initialized["config_file"]])
-            self.assertEqual((code, out.getvalue(), errors.getvalue()), (
+                    patch("skill2workflow.service_bootstrap._new_ingress_token", return_value="n" * 48):
+                code, out, errors = invoke_cli("service-token-rotate", "--config", initialized["config_file"])
+            self.assertEqual((code, out, errors), (
                 1, "", "service auth token was replaced but directory sync could not be confirmed; inspect before retrying\n",
             ))
             self.assertEqual(token.read_bytes(), b"n" * 48 + b"\n")

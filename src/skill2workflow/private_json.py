@@ -4,10 +4,10 @@ import json
 import os
 import secrets
 import stat
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 
-from .security.safe_io import read_stable_regular_file
+from .security.safe_io import open_directory_fd, read_stable_regular_file
 
 
 def _canonicalize_root_alias(path: Path) -> Path:
@@ -28,14 +28,9 @@ def _canonicalize_root_alias(path: Path) -> Path:
 
 
 @contextmanager
-def _directory(path, *, create):
-    if not (hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd):
-        raise ValueError("secure directory-fd evidence writes are not supported")
-    absolute = _canonicalize_root_alias(Path(os.path.abspath(os.fspath(path))))
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    with ExitStack() as stack:
-        fd = os.open(absolute.anchor, flags)
-        stack.callback(os.close, fd)
+def _walk_directory(absolute, *, create=False, initial=False):
+    fd = open_directory_fd(absolute.anchor)
+    try:
         for name in absolute.parts[1:]:
             if create:
                 try:
@@ -43,21 +38,30 @@ def _directory(path, *, create):
                 except FileExistsError:
                     pass
             try:
-                fd = os.open(name, flags, dir_fd=fd)
+                child = open_directory_fd(name, dir_fd=fd)
             except FileNotFoundError:
                 raise
             except OSError as error:
+                if not initial:
+                    raise
                 raise ValueError("evidence path component must not be a symbolic link or non-directory") from error
-            stack.callback(os.close, fd)
+            previous, fd = fd, child
+            os.close(previous)
         yield fd
-        # Repeat the no-follow traversal to detect replacement of any ancestor.
-        current = os.open(absolute.anchor, flags)
-        stack.callback(os.close, current)
-        for name in absolute.parts[1:]:
-            current = os.open(name, flags, dir_fd=current)
-            stack.callback(os.close, current)
-        if not os.path.samestat(os.fstat(current), os.fstat(fd)):
-            raise ValueError("declared evidence directory changed")
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _directory(path, *, create):
+    if not (hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd):
+        raise ValueError("secure directory-fd evidence writes are not supported")
+    absolute = _canonicalize_root_alias(Path(os.path.abspath(os.fspath(path))))
+    with _walk_directory(absolute, create=create, initial=True) as fd:
+        yield fd
+        with _walk_directory(absolute) as current:
+            if not os.path.samestat(os.fstat(current), os.fstat(fd)):
+                raise ValueError("declared evidence directory changed")
 
 
 def _read_json_at(

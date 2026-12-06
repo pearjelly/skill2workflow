@@ -27,7 +27,7 @@ from .domain.inventory import BackupInventory, BackupPage
 from .domain.operations import BackupPlanCounts, BackupRetentionPlan
 from .persistence.windows import read_snapshot, validate_limit
 from .persistence import schema, snapshot_shapes
-from .security.safe_io import (existing_directory, file_identity, new_output_path, path_has_symlink_component,
+from .security.safe_io import (existing_directory, file_identity, new_output_path, open_directory_fd, path_has_symlink_component,
                                read_stable_regular_file, regular_file_info, require_private_directory, stable_descriptor)
 from ._directory_publish import publish_directory, staged_directory
 from ._cursors import decode_cursor, encode_cursor
@@ -713,9 +713,8 @@ def _verify_backup_payload(root, manifest, *, copy_from=None):
 
 @contextmanager
 def _open_backup_directory(path, parent_fd=None):
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
-        fd = os.open(path, flags, dir_fd=parent_fd)
+        fd = open_directory_fd(path, dir_fd=parent_fd)
     except OSError as error:
         raise ValueError("backup directory changed or could not be opened safely") from error
     try:
