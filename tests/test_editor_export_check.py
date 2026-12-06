@@ -130,6 +130,12 @@ class EditorExportCheckTests(StateWorkspaceTestCase):
                 self.assertIn('review its connections in Topology', err)
                 self.assertNotIn('private-', err)
 
+    def test_export_pair_reuses_dsl_connections_after_matching_the_saved_document(self):
+        from skill2workflow import visualizer
+        with patch.object(visualizer, "_projected_connections", wraps=visualizer._projected_connections) as project:
+            self.explain().checked_stdout(self)
+        self.assertEqual(project.call_count, 1)
+
     def test_edited_pair_matches_without_writing_even_when_layout_differs(self):
         self.visual['nodes'].reverse()
         self.visual['nodes'][0]['pos'] = [345, 678]

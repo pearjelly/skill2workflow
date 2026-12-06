@@ -2,6 +2,8 @@ import json
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
+from tests.support.backups import state_retention_policy as _policy
+from tests.support.file_races import competing_directory
 from tests.support.smoke import check_workspace_smoke
 from tests.support.sqlite import state_database
 from tests.support.state import StateWorkspaceTestCase, cancellation_workflow
@@ -259,22 +261,18 @@ class StateRetentionTests(StateWorkspaceTestCase):
         root = self.root
         source, output = root / "source", root / "retained"
         before = _populate_retention_state(source)
-        inodes = []
 
         def concurrent_publish(stage, destination, label):
-            output.mkdir()
-            inodes.append(output.stat().st_ino)
+            occupy()
             publish_directory(stage, destination, label)
 
-        with patch("skill2workflow.backup._verify_backup_directory", wraps=_verify_backup_directory) as scans, \
+        with competing_directory(self, output, source) as occupy, \
+                patch("skill2workflow.backup._verify_backup_directory", wraps=_verify_backup_directory) as scans, \
                 patch("skill2workflow.retention.publish_directory", concurrent_publish):
             with self.assertRaisesRegex(ValueError, "retention output directory must not already exist"):
                 apply_state_retention(source, output, _policy())
 
         self.assertEqual(scans.call_count, 1)  # The final database is verified in its retained directory.
-        self.assertEqual(inodes, [output.stat().st_ino])
-        self.assertEqual(list(output.iterdir()), [])
-        self.assertEqual(set(root.iterdir()), {source, output})
         self.assertEqual(_database_bytes(source), before)
 
     def test_retention_removes_timeout_projection_only_from_retained_copy(self):
@@ -423,6 +421,18 @@ class StateRetentionTests(StateWorkspaceTestCase):
                 with self.assertRaises(ValueError):
                     normalize_retention_policy(payload)
 
+    def _assert_ledger_purge(self, source, policy, run_id, ledger, *additional_counts):
+        output = self.root / "retained"
+        plan = inspect_state_retention(source, policy)
+        result = apply_state_retention(source, output, policy)
+        for counter in (ledger, *additional_counts):
+            self.assertEqual(plan["eligible_" + counter], 1, counter)
+            self.assertEqual(result["deleted_" + counter], 1, counter)
+        with state_database(output, "runs.sqlite3") as db:
+            for table in ("runs", ledger):
+                survivors = db.execute(f"select count(*) from {table} where run_id = ?", (run_id,)).fetchone()[0]
+                self.assertEqual(survivors, 0, table)
+
     def test_v2_policy_disposes_cancelled_runs_and_their_cancellation_ledger(self):
         root = self.root
         source = root / "source"
@@ -437,25 +447,7 @@ class StateRetentionTests(StateWorkspaceTestCase):
                 (waiting["run_id"],),
             )
             connection.commit()
-        output = root / "retained"
-
-        plan = inspect_state_retention(source, _policy(2))
-        result = apply_state_retention(source, output, _policy(2))
-        with state_database(output, "runs.sqlite3") as connection:
-            run_count = connection.execute(
-                "select count(*) from runs where run_id = ?", (waiting["run_id"],)
-            ).fetchone()[0]
-            cancellation_count = connection.execute(
-                "select count(*) from run_cancellations where run_id = ?",
-                (waiting["run_id"],),
-            ).fetchone()[0]
-
-        self.assertEqual(plan["eligible_terminal_runs"], 1)
-        self.assertEqual(plan["eligible_run_cancellations"], 1)
-        self.assertEqual(result["deleted_terminal_runs"], 1)
-        self.assertEqual(result["deleted_run_cancellations"], 1)
-        self.assertEqual(run_count, 0)
-        self.assertEqual(cancellation_count, 0)
+        self._assert_ledger_purge(source, _policy(2), waiting["run_id"], "run_cancellations", "terminal_runs")
 
     def test_v3_policy_disposes_interrupted_runs_and_execution_ledger(self):
         root = self.root
@@ -472,22 +464,7 @@ class StateRetentionTests(StateWorkspaceTestCase):
             db.execute("""insert into audit_events(event_type, workflow_id, workflow_version, run_id, timestamp, payload_json)
                           values ('run_interrupted', 'workflow_retention_private', '0.1.0', ?, ?, '{}')""", (run_id, timestamp))
         rebuild_audit_integrity(runtime_database(source, "control.sqlite3"))
-        output = root / "retained"
-
-        plan = inspect_state_retention(source, _policy_v3())
-        result = apply_state_retention(source, output, _policy_v3())
-        with state_database(output, "runs.sqlite3") as connection:
-            run = connection.execute(
-                "select 1 from runs where run_id = ?", (run_id,)
-            ).fetchone()
-            ticket = connection.execute(
-                "select 1 from run_executions where run_id = ?", (run_id,)
-            ).fetchone()
-
-        self.assertEqual(plan["eligible_run_executions"], 1)
-        self.assertEqual(result["deleted_run_executions"], 1)
-        self.assertIsNone(run)
-        self.assertIsNone(ticket)
+        self._assert_ledger_purge(source, _policy_v3(), run_id, "run_executions")
 
     def test_plan_is_read_only_and_reports_only_eligible_aggregate_counts(self):
         state_dir = self.root / "state"
@@ -591,22 +568,6 @@ class StateRetentionTests(StateWorkspaceTestCase):
             "retained_service_trigger",
             "private_values_absent",
         ))
-
-
-def _policy(version=1):
-    statuses = ["completed", "failed"]
-    if version >= 2:
-        statuses.append("cancelled")
-    if version >= 3:
-        statuses.append("interrupted")
-    return {
-        "schema_version": f"skill2workflow-retention-policy-0.{version}.0",
-        "retention": {
-            "delete_before": "2026-01-01T00:00:00Z",
-            "terminal_run_statuses": statuses,
-            "terminal_dispatch_statuses": ["completed", "failed", "skipped", "uncertain"],
-        },
-    }
 
 
 def _policy_v3():

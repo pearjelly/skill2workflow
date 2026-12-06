@@ -15,6 +15,7 @@ import urllib.request
 from scripts.skill2workflow_testing.service import approval_workflow, linear_workflow
 from contextlib import closing, contextmanager, ExitStack
 from pathlib import Path
+from tests.support.backups import backup_retention_policy, edit_manifest, state_retention_policy
 from tests.support.file_races import mutate_on_open
 from tests.support.smoke import check_workspace_smoke
 from tests.support.workflows import bearer_header, tool_workflow
@@ -380,11 +381,9 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         for name, timestamp in dated_backups:
             directory = config.backup_parent_dir / name
             create_state_backup(config.state_dir, directory)
-            manifest = directory / "manifest.json"
-            document = json.loads(manifest.read_text(encoding="utf-8"))
-            document["created_at"] = timestamp
-            manifest.write_text(json.dumps(document), encoding="utf-8")
-            manifest.chmod(0o600)
+            with edit_manifest(directory) as manifest:
+                manifest["created_at"] = timestamp
+            (directory / "manifest.json").chmod(0o600)
         return config
 
     def test_remote_detailed_preflight_explains_non_object_root_body(self):
@@ -1946,13 +1945,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertRedacted({"first": first, "second": second}, "customer-private", str(backup_parent))
 
     def test_backup_retention_plan_is_authenticated_aggregate_and_redacted(self):
-        policy = {
-            "schema_version": "skill2workflow-backup-retention-policy-0.1.0",
-            "retention": {
-                "expire_before": "2026-08-14T00:00:03Z",
-                "minimum_keep": 1,
-            },
-        }
+        policy = backup_retention_policy(minimum_keep=1)
         config = self.service_with_backups((
             ("customer-private-old", "2026-08-14T00:00:01+00:00"),
             ("customer-private-new", "2026-08-14T00:00:04+00:00"),
@@ -1969,14 +1962,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertRedacted(accepted, "customer-private", str(backup_parent))
 
     def test_retention_readiness_is_authenticated_bounded_and_blocks_live_service(self):
-        policy = {
-            "schema_version": "skill2workflow-retention-policy-0.3.0",
-            "retention": {
-                "delete_before": "2026-01-01T00:00:00Z",
-                "terminal_run_statuses": ["completed", "failed", "cancelled", "interrupted"],
-                "terminal_dispatch_statuses": ["completed", "failed", "skipped", "uncertain"],
-            },
-        }
+        policy = state_retention_policy(3)
         config = self.config
         accepted = self.read_policy_report(config, "/api/v1/retention-readiness", policy, "retention readiness rejected")
 

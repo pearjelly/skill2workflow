@@ -1,6 +1,5 @@
 """Exercise publication evidence through the offline SQLite boundaries."""
-import hashlib
-import json
+from tests.support.backups import rehash_member
 from contextlib import closing
 
 from scripts.skill2workflow_testing.service import linear_workflow
@@ -32,11 +31,7 @@ class BackupArtifactIntegrityTests(StateWorkspaceTestCase):
                     path = root / record["artifact"]
                     raw = path.read_bytes().replace(b"{", b'{"workflow": null,', 1)
                     path.write_bytes(raw)
-                manifest_path = archive / "manifest.json"
-                manifest = json.loads(manifest_path.read_bytes())
-                member = next(item for item in manifest["files"] if item["kind"] == "workflow_artifact")
-                member.update(size_bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
-                manifest_path.write_text(json.dumps(manifest))
+                rehash_member(archive, record["artifact"])
                 with closing(LocalControlPlane(source)) as control:
                     self.assertEqual(control.inspect_workflow_artifacts()["summary"]["invalid_json"], 1)
                 for operation, args in ((inspect_state_backup_readiness, (source,)), (verify_state_backup, (archive,)),

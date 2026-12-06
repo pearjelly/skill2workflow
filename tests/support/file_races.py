@@ -10,6 +10,21 @@ from unittest.mock import patch
 
 
 @contextmanager
+def competing_directory(case, destination, *siblings):
+    """Create a real competing destination at the caller's publication boundary."""
+    inodes = []
+
+    def occupy(*_args):
+        destination.mkdir()
+        inodes.append(destination.stat().st_ino)
+
+    yield occupy
+    case.assertEqual(inodes, [destination.stat().st_ino])
+    case.assertEqual(list(destination.iterdir()), [])
+    case.assertEqual(set(destination.parent.iterdir()), {destination, *siblings})
+
+
+@contextmanager
 def mutate_on_open(path, mutate=None, *, allow_basename=False, nonblocking=False):
     real_open = os.open
     changed = False

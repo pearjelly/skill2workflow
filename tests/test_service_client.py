@@ -14,6 +14,7 @@ from unittest.mock import patch
 from scripts.skill2workflow_testing.service import linear_workflow
 from tests.http_fixtures import HTTPServer
 from tests.support.http import LoopbackServer, authenticated_peer, bearer_file, json_peer, request_peer, send_json as _send_json
+from tests.support.backups import state_retention_policy
 from tests.support.service_reports import (
     filtered_run_page, probe_report, run_listing, run_status_counts, schedule_deleted, schedule_write, workflow_diff, workflow_inventory, workflow_receipt,
     artifact_report, audit_consistency, backup_inventory, backup_page, backup_plan, backup_readiness, dispatch_review,
@@ -691,7 +692,7 @@ class ServiceClientTests(TestCase):
         self.assert_oversize_refused(fetch_backup_retention_plan, MAX_REMOTE_BACKUP_RETENTION_PLAN_RESPONSE_BYTES, {}, method='POST')
 
     def test_retention_readiness_posts_policy_and_validates_fixed_contract(self):
-        policy = _retention_policy()
+        policy = state_retention_policy(3, cutoff="2026-01-01T00:00:00+00:00")
         payload = {
             "schema_version": "skill2workflow-retention-readiness-0.1.0",
             "status": "blocked",
@@ -719,7 +720,7 @@ class ServiceClientTests(TestCase):
         )
 
     def test_retention_readiness_rejects_oversized_response(self):
-        policy = _retention_policy()
+        policy = state_retention_policy(3, cutoff="2026-01-01T00:00:00+00:00")
         self.assert_oversize_refused(fetch_retention_readiness, MAX_RETENTION_READINESS_RESPONSE_BYTES,
                                      policy, method="POST")
 
@@ -966,17 +967,6 @@ def _support_bundle_payload():
 
 def _workflow_document():
     return linear_workflow('workflow_remote_release', 'Remote release', '1.2.3')
-
-
-def _retention_policy():
-    return {
-        "schema_version": "skill2workflow-retention-policy-0.3.0",
-        "retention": {
-            "delete_before": "2026-01-01T00:00:00+00:00",
-            "terminal_run_statuses": ["completed", "failed", "cancelled", "interrupted"],
-            "terminal_dispatch_statuses": ["completed", "failed", "skipped", "uncertain"],
-        },
-    }
 
 
 def _recurring_definition():

@@ -6,9 +6,10 @@ from math import isfinite
 
 from ._json_values import encode_finite_json
 from .compiler import validate_workflow
+from .visualizer import apply_litegraph_edits_to_workflow as apply_litegraph_edits_to_workflow
 from .visualizer import (
-    LITEGRAPH_FORMAT_VERSION, apply_litegraph_edits_to_workflow, editor_integer_text, litegraph_workflow_header,
-    _replay_graph_edits, workflow_branch_connections,
+    LITEGRAPH_FORMAT_VERSION, editor_integer_text, litegraph_workflow_header,
+    _assert_matching_topology, _replay_graph_edits, workflow_branch_connections,
 )
 
 
@@ -32,6 +33,12 @@ _NODE = {**dict.fromkeys(("id", "type", "title", "description", "timeout_ms", "o
 _DSL = {"schema_version": None, "workflow": dict.fromkeys(("id", "name", "version", "status", "description")),
         "entry": None, "nodes": [_NODE], "edges": [dict.fromkeys(("id", "from", "to", "label"))],
         "input_schema": None, "policies": None}
+
+
+_INSPECTOR_FIELDS = (
+    ("connector", _CONNECTOR, "connector configuration", "Open the saved DSL, review this connector in Source, then choose Save graph."),
+    ("action", _ACTION, "action", "Review the prompt or instruction in the intended draft and save both exports again."),
+)
 
 
 def _encoded(document):
@@ -77,13 +84,13 @@ def _comparison_error(message, explain, left, right, shape, left_label, left_pat
 
 def import_editor_graph(graph, workflow):
     """Replay an embedded draft's allowlisted fields after checking both ends of every wire."""
-    return _replay_graph_edits(workflow, graph, verify_graph_wiring, preserve_http_draft=True)
+    return _replay_graph_edits(workflow, graph, _verify_graph_wiring, preserve_http_draft=True)
 
 
 def _inspector_action(action):
     if not isinstance(action, dict):
         return action
-    return {key: action[key] for key in ("kind", "prompt", "instruction") if key in action} or None
+    return {key: action[key] for key in _ACTION if key in action} or None
 
 
 def verify_editor_exports(original: dict, graph: dict, saved: dict, *, explain_mismatch: bool = False) -> None:
@@ -122,7 +129,8 @@ def verify_editor_exports(original: dict, graph: dict, saved: dict, *, explain_m
                                     "Use the intended workflow's graph and DSL; do not relabel a different release.")
 
     try:
-        replay = apply_litegraph_edits_to_workflow(original, graph)
+        connections = Counter(workflow_branch_connections(original))
+        replay = _replay_graph_edits(original, graph, _assert_matching_topology, False, connections)
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError):
         # Ordinary write-back diagnostics can contain node IDs or request data.
         message = "graph cannot be written back to the original Workflow DSL"
@@ -144,44 +152,11 @@ def verify_editor_exports(original: dict, graph: dict, saved: dict, *, explain_m
         if not isinstance(key, str) or key not in nodes:
             raise ValueError("graph cannot be written back to the original Workflow DSL")
         j, node = nodes[key]
-        if _encoded(props.get("connector")) != _encoded(node.get("connector")):
-            raise _comparison_error("graph connector configuration differs from the saved DSL", explain_mismatch,
-                                    props.get("connector", _ABSENT), node.get("connector", _ABSENT), _CONNECTOR,
-                                    "Graph", f"/nodes/{i}/properties/connector", f"/nodes/{j}/connector",
-                                    "Open the saved DSL, review this connector in Source, then choose Save graph.")
-        if _encoded(_inspector_action(props.get("action"))) != _encoded(_inspector_action(node.get("action"))):
-            raise _comparison_error("graph action differs from the saved DSL", explain_mismatch,
-                                    props.get("action", _ABSENT), node.get("action", _ABSENT), _ACTION,
-                                    "Graph", f"/nodes/{i}/properties/action", f"/nodes/{j}/action",
-                                    "Review the prompt or instruction in the intended draft and save both exports again.")
-        # A represented value already went through the timeout parser in replay.
-        # An omitted value inherits silently there, but looks blank on the canvas.
-        if "timeout_ms" not in props and node.get("timeout_ms") is not None:
-            raise _comparison_error("graph node timeout differs from the saved DSL", explain_mismatch,
-                                    _ABSENT, node["timeout_ms"], None, "Graph", f"/nodes/{i}/properties/timeout_ms",
-                                    f"/nodes/{j}/timeout_ms", "Reopen the graph with its embedded DSL and save both exports again.")
-        # Replay has already applied every active retry edit. If the saved node
-        # still inherits its whole policy, a concrete visual override is dormant.
-        if node.get("retry") is None and isinstance(props.get("retry"), dict):
-            for field in _RETRY:
-                if props["retry"].get(field) is not None:
-                    raise _comparison_error("graph shows an unused node retry override", explain_mismatch,
-                                            props["retry"][field], node.get("retry", _ABSENT), None,
-                                            "Graph", f"/nodes/{i}/properties/retry/{field}", f"/nodes/{j}/retry",
-                                            "Open the saved DSL and choose Save graph to regenerate its inherited retry policy.")
-        # Ordinary write-back still accepts historical Python integer strings.
-        # Don't certify those spellings as an editable browser handoff.
-        numeric = [("timeout_ms", props.get("timeout_ms"), node.get("timeout_ms"))]
-        if isinstance(node.get("retry"), dict) and isinstance(props.get("retry"), dict):
-            numeric.extend(("retry/" + key, props["retry"].get(key), node["retry"].get(key)) for key in _RETRY)
-        for path, shown, actual in numeric:
-            if isinstance(shown, str) and editor_integer_text(shown) is None:
-                raise _comparison_error("graph numeric field is not a portable editor integer", explain_mismatch,
-                                        shown, actual, None, "Graph", f"/nodes/{i}/properties/{path}", f"/nodes/{j}/{path}",
-                                        "Use the saved DSL integer if the browser can preserve it exactly. Otherwise keep this graph in a CLI-only workflow.")
+        _check_inspector(props, node, i, j, explain_mismatch)
     where = [] if explain_mismatch else None
     try:
-        verify_graph_wiring(graph, saved, where)
+        # Replay preserves routes, and its full encoded document matched saved above.
+        _verify_graph_wiring(graph, connections, where)
     except ValueError as error:
         if where is None or str(error) not in (_WIRING_ERROR, _BRANCH_ERROR):
             raise
@@ -191,6 +166,44 @@ def verify_editor_exports(original: dict, graph: dict, saved: dict, *, explain_m
         else:
             tip = "Open the saved DSL, review its connections in Topology, then choose Save graph."
         raise ValueError(f"{error}\nGraph: {pointer}\n{tip}") from None
+
+
+def _check_inspector(props, node, i, j, explain_mismatch):
+    def mismatch(message, path, shape, shown, actual, advice, *, saved_path=None):
+        return _comparison_error(message, explain_mismatch, shown, actual, shape, "Graph",
+                                 f"/nodes/{i}/properties/{path}", f"/nodes/{j}/{saved_path or path}", advice)
+
+    for field, shape, label, advice in _INSPECTOR_FIELDS:
+        shown, actual = props.get(field), node.get(field)
+        if field == "action":
+            shown, actual = _inspector_action(shown), _inspector_action(actual)
+            # Text-only, equal inspector values have identical canonical JSON.
+            if (isinstance(shown, dict) and isinstance(actual, dict)
+                    and all(type(v) is str for v in (*shown.values(), *actual.values())) and shown == actual):
+                continue
+        if shown is not actual and _encoded(shown) != _encoded(actual):
+            raise mismatch(f"graph {label} differs from the saved DSL", field, shape,
+                           props.get(field, _ABSENT), node.get(field, _ABSENT), advice)
+    # Replay inherits an omitted timeout and may ignore dormant retry overrides.
+    if "timeout_ms" not in props and node.get("timeout_ms") is not None:
+        raise mismatch("graph node timeout differs from the saved DSL", "timeout_ms", None, _ABSENT,
+                       node["timeout_ms"], "Reopen the graph with its embedded DSL and save both exports again.")
+    if node.get("retry") is None and isinstance(props.get("retry"), dict):
+        for field in _RETRY:
+            if props["retry"].get(field) is not None:
+                raise mismatch("graph shows an unused node retry override", "retry/" + field, None,
+                               props["retry"][field], node.get("retry", _ABSENT),
+                               "Open the saved DSL and choose Save graph to regenerate its inherited retry policy.",
+                               saved_path="retry")
+    # Ordinary write-back still accepts historical Python integer strings.
+    # Don't certify those spellings as an editable browser handoff.
+    numeric = [("timeout_ms", props.get("timeout_ms"), node.get("timeout_ms"))]
+    if isinstance(node.get("retry"), dict) and isinstance(props.get("retry"), dict):
+        numeric.extend(("retry/" + key, props["retry"].get(key), node["retry"].get(key)) for key in _RETRY)
+    for path, shown, actual in numeric:
+        if isinstance(shown, str) and editor_integer_text(shown) is None:
+            raise mismatch("graph numeric field is not a portable editor integer", path, None, shown, actual,
+                           "Use the saved DSL integer if the browser can preserve it exactly. Otherwise keep this graph in a CLI-only workflow.")
 
 
 def _wire_id(value):
@@ -233,53 +246,53 @@ def _list_or_empty(value):
 
 def verify_graph_wiring(graph, saved, where=None):
     """Join each link row to one output and one input, without relying on row order."""
+    _verify_graph_wiring(graph, Counter(workflow_branch_connections(saved)), where)
+
+
+def _verify_graph_wiring(graph, expected, where=None):
+    if not isinstance(expected, Counter):
+        expected = Counter(expected)
     sources, targets, node_ids = {}, {}, {}
-    expected = Counter(workflow_branch_connections(saved))
     accepted_ports = {(source, name) for source, _, name in expected}
-    for i, node in enumerate(graph["nodes"]):
+
+    def locate(*parts):
         if where is not None:
-            where[:] = ("nodes", i, "id")
+            where[:] = parts
+
+    for i, node in enumerate(graph["nodes"]):
+        locate("nodes", i, "id")
         node_id = _wire_id(node.get("id"))
         # LiteGraph indexes IDs as object keys: 1 and "1" cannot name two nodes.
         canvas_id = _canvas_key(node_id)
         if canvas_id in node_ids:
             raise ValueError(_WIRING_ERROR)
-        node_ids[canvas_id] = node["properties"]["workflow_node_id"]
-        if where is not None:
-            where[:] = ("nodes", i, "outputs")
-        for slot, port in enumerate(_list_or_empty(node.get("outputs"))):
-            if where is not None:
-                where[:] = ("nodes", i, "outputs", slot)
-            if not isinstance(port, dict):
-                raise ValueError(_WIRING_ERROR)
-            for key in _list_or_empty(port.get("links")):
-                key = _wire_id(key)
-                branch = port.get("name")
-                if key in sources or not isinstance(branch, str) or (node_ids[canvas_id], branch) not in accepted_ports:
+        workflow_id = node_ids[canvas_id] = node["properties"]["workflow_node_id"]
+        for side in ("outputs", "inputs"):
+            locate("nodes", i, side)
+            for slot, port in enumerate(_list_or_empty(node.get(side))):
+                locate("nodes", i, side, slot)
+                if not isinstance(port, dict):
                     raise ValueError(_WIRING_ERROR)
-                sources[key] = (node_id, slot, branch)
-        if where is not None:
-            where[:] = ("nodes", i, "inputs")
-        for slot, port in enumerate(_list_or_empty(node.get("inputs"))):
-            if where is not None:
-                where[:] = ("nodes", i, "inputs", slot)
-            if not isinstance(port, dict):
-                raise ValueError(_WIRING_ERROR)
-            if port.get("link") is not None:
-                key = _wire_id(port["link"])
-                if key in targets:
-                    raise ValueError(_WIRING_ERROR)
-                targets[key] = (node_id, slot)
+                if side == "outputs":
+                    branch = port.get("name")
+                    for link in _list_or_empty(port.get("links")):
+                        key = _wire_id(link)
+                        if key in sources or not isinstance(branch, str) or (workflow_id, branch) not in accepted_ports:
+                            raise ValueError(_WIRING_ERROR)
+                        sources[key] = (node_id, slot, branch)
+                elif port.get("link") is not None:
+                    key = _wire_id(port["link"])
+                    if key in targets:
+                        raise ValueError(_WIRING_ERROR)
+                    targets[key] = (node_id, slot)
 
-    if where is not None:
-        where[:] = ("links",)
+    locate("links")
     rows = graph.get("links")
     if not isinstance(rows, list):
         raise ValueError(_WIRING_ERROR)
     branches, link_ids = Counter(), set()
     for i, row in enumerate(rows):
-        if where is not None:
-            where[:] = ("links", i)
+        locate("links", i)
         if isinstance(row, dict):
             row = [row.get(key) for key in ("id", "origin_id", "origin_slot", "target_id", "target_slot")]
         if not isinstance(row, list) or len(row) < 5:
@@ -301,6 +314,5 @@ def verify_graph_wiring(graph, saved, where=None):
             where[:] = ("nodes", i, "outputs", slot, "links") if sources else ("nodes", i, "inputs", slot, "link")
         raise ValueError(_WIRING_ERROR)
     if branches != expected:
-        if where is not None:
-            where[:] = ("links",)
+        locate("links")
         raise ValueError(_BRANCH_ERROR)

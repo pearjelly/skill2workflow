@@ -1,7 +1,5 @@
 """The SQLite snapshot directory is derived from the run ledger across offline operations."""
 from contextlib import closing
-from hashlib import sha256
-import json
 import sqlite3
 from unittest.mock import patch
 
@@ -15,6 +13,7 @@ from skill2workflow.retention import apply_state_retention
 from skill2workflow.schedules import RecurringScheduleStore
 from skill2workflow.state_layout import SPLIT_STATE_LAYOUT_VERSION, UNIFIED_DATABASE, write_state_layout_marker
 from tests.support.sqlite import state_database
+from tests.support.backups import assert_unrestorable, rehash_member, state_retention_policy
 from tests.support.state import StateWorkspaceTestCase
 
 
@@ -88,23 +87,13 @@ class SnapshotBackupTests(StateWorkspaceTestCase):
             db.execute("update run_snapshot_shapes set event_count=event_count+1")
             for _, ddl in guards:
                 db.execute(ddl)
-        manifest_path = backup / "manifest.json"
-        manifest = json.loads(manifest_path.read_bytes())
-        member = next(row for row in manifest["files"] if row["path"] == UNIFIED_DATABASE)
-        member.update(size_bytes=database.stat().st_size, sha256=sha256(database.read_bytes()).hexdigest())
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "^SQLite snapshot projection is inconsistent$"):
-            verify_state_backup(backup)
-        with self.assertRaisesRegex(ValueError, "^SQLite snapshot projection is inconsistent$"):
-            restore_state_backup(backup, self.root / "restored")
-        self.assertFalse((self.root / "restored").exists())
+        rehash_member(backup, UNIFIED_DATABASE)
+        assert_unrestorable(self, backup, self.root / "restored", "^SQLite snapshot projection is inconsistent$")
 
     def test_retention_discards_unreferenced_shapes(self):
         state, retained = self.root / "state", self.root / "retained"
         completed, waiting = _seed(state)
-        policy = {"schema_version": "skill2workflow-retention-policy-0.1.0",
-                  "retention": {"delete_before": "2099-01-01T00:00:00Z", "terminal_run_statuses": ["completed", "failed"],
-                                "terminal_dispatch_statuses": ["completed", "failed", "skipped", "uncertain"]}}
+        policy = state_retention_policy(cutoff="2099-01-01T00:00:00Z")
         result = apply_state_retention(state, retained, policy)
         self.assertEqual(result["deleted_terminal_runs"], 1)
         self.assertEqual(_directory_ids(retained), ({waiting}, True))

@@ -16,6 +16,7 @@ from tests.support.workflows import (
     assert_numbered_skill_review, bearer_header, mapped_customer_workflow, numbered_skill_source, tool_workflow,
 )
 from tests.support.http import ConnectorPeer, authenticated_peer, json_peer
+from tests.support.backups import backup_retention_policy, state_retention_policy
 from tests.support.cli import invoke_cli
 from tests.support.service_reports import (
     filtered_run_page, run_listing, schedule_deleted, schedule_write, workflow_diff, workflow_inventory, workflow_receipt,
@@ -931,24 +932,7 @@ name: authoring-publish
         output_dir = self.root / "retained"
         workflow_path = self.write_workflow()
         policy_path = self.root / "retention.json"
-        policy_path.write_text(
-            json.dumps(
-                {
-                    "schema_version": "skill2workflow-retention-policy-0.1.0",
-                    "retention": {
-                        "delete_before": "2026-01-01T00:00:00Z",
-                        "terminal_run_statuses": ["completed", "failed"],
-                        "terminal_dispatch_statuses": [
-                            "completed",
-                            "failed",
-                            "skipped",
-                            "uncertain",
-                        ],
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
+        policy_path.write_text(json.dumps(state_retention_policy()), encoding="utf-8")
         self.assert_cli("publish", workflow_path, "--state-dir", state_dir, "--storage", "sqlite")
         RecurringScheduleStore(state_dir)
         plan_reply = self.assert_cli("state-retention-plan", policy_path, "--state-dir", state_dir)
@@ -1037,19 +1021,18 @@ name: authoring-publish
         self.assertEqual(outputs[4]["status"], "restored")
         self.assertEqual(restored_workflows[0]["workflow_id"], "workflow_demo")
 
-    def create_inventory_backup(self, state_dir, backup_dir):
+    def create_inventory_backup(self):
+        state_dir, parent = self.root / "state", self.root / "backups"
+        parent.mkdir()
+        parent.chmod(0o700)
         workflow_path = self.write_workflow()
         self.assert_cli("publish", workflow_path, "--state-dir", state_dir, "--storage", "sqlite")
         RecurringScheduleStore(state_dir)
-        self.assert_cli("backup", "--state-dir", state_dir, "--output-dir", backup_dir)
+        self.assert_cli("backup", "--state-dir", state_dir, "--output-dir", parent / "backup-2026-08-14")
+        return parent
 
     def test_backup_list_command_reports_bounded_verified_inventory(self):
-        state_dir = self.root / "state"
-        backup_parent = self.root / "backups"
-        backup_dir = backup_parent / "backup-2026-08-14"
-        backup_parent.mkdir()
-        backup_parent.chmod(0o700)
-        self.create_inventory_backup(state_dir, backup_dir)
+        backup_parent = self.create_inventory_backup()
         reply = self.assert_cli("backup-list", "--parent-dir", backup_parent, "--limit", "1")
 
         inventory = json.loads(reply.stdout)
@@ -1058,25 +1041,9 @@ name: authoring-publish
         self.assertEqual(inventory["backups"][0]["status"], "valid")
 
     def test_backup_retention_plan_command_is_read_only_and_bounded(self):
-        state_dir = self.root / "state"
-        backup_parent = self.root / "backups"
-        backup_dir = backup_parent / "backup-2026-08-14"
         policy_path = self.root / "backup-retention.json"
-        backup_parent.mkdir()
-        backup_parent.chmod(0o700)
-        policy_path.write_text(
-            json.dumps(
-                {
-                    "schema_version": "skill2workflow-backup-retention-policy-0.1.0",
-                    "retention": {
-                        "expire_before": "2026-08-14T00:00:03Z",
-                        "minimum_keep": 1,
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        self.create_inventory_backup(state_dir, backup_dir)
+        policy_path.write_text(json.dumps(backup_retention_policy(minimum_keep=1)), encoding="utf-8")
+        backup_parent = self.create_inventory_backup()
         before = sorted(path.name for path in backup_parent.iterdir())
         reply = self.assert_cli("backup-retention-plan", policy_path, "--parent-dir", backup_parent)
         after = sorted(path.name for path in backup_parent.iterdir())

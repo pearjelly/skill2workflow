@@ -20,7 +20,6 @@ from unittest.mock import patch
 from skill2workflow import backup as backup_module
 from skill2workflow.backup import (
     BACKUP_RETENTION_PLAN_SCHEMA_VERSION,
-    BACKUP_RETENTION_POLICY_SCHEMA_VERSION,
     BACKUP_LIST_SCHEMA_VERSION,
     BACKUP_SCHEMA_VERSION,
     REMOTE_BACKUP_INVENTORY_SCHEMA_VERSION,
@@ -47,8 +46,9 @@ from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringSched
 
 
 from skill2workflow.state_layout import SPLIT_STATE_LAYOUT_VERSION, runtime_database
+from tests.support.backups import assert_unrestorable, backup_retention_policy, edit_manifest, rehash_member
 from tests.support.cli import invoke_cli
-from tests.support.file_races import append_bytes, mutate_on_open, mutate_on_read
+from tests.support.file_races import append_bytes, competing_directory, mutate_on_open, mutate_on_read
 
 
 def _backup_readiness(state, *options):
@@ -199,11 +199,8 @@ class StateBackupTests(StateWorkspaceTestCase):
         self.assertEqual(set(self.root.iterdir()), {state})
 
     def test_inventory_reuses_verified_members_and_detects_same_size_content_changes(self):
-        state, parent = self.root / "state", self.root / "backups"
-        parent.mkdir(mode=0o700)
-        _populate_state(state)
+        parent = _backup_inventory(self.root, "copy")
         backup = parent / "copy"
-        create_state_backup(state, backup)
         original = backup_module._verify_backup_member
         with patch.object(backup_module, "_verify_backup_member", wraps=original) as verify:
             self.assertEqual(build_remote_backup_inventory(parent)["backups"][0]["status"], "valid")
@@ -220,11 +217,8 @@ class StateBackupTests(StateWorkspaceTestCase):
             self.assertGreater(verify.call_count, count)
 
     def test_cold_inventory_parses_only_the_selected_manifest_and_refuses_a_changed_manifest(self):
-        state, parent = self.root / "state", self.root / "backups"
-        parent.mkdir(mode=0o700)
-        _populate_state(state)
+        parent = _backup_inventory(self.root, "copy")
         backup = parent / "copy"
-        create_state_backup(state, backup)
         manifest = backup / "manifest.json"
         parse = backup_module._parse_backup_manifest
         with patch.object(backup_module, "_parse_backup_manifest", wraps=parse) as opened:
@@ -545,12 +539,8 @@ class StateBackupTests(StateWorkspaceTestCase):
             verify_state_backup(output)
 
     def test_backup_manifest_byte_limit_applies_to_create_verify_restore_and_inventory(self):
-        root = self.root
-        source, parent = root / "source", root / "backups"
-        parent.mkdir(mode=0o700)
-        output, restore = parent / "backup", root / "restore"
-        _populate_state(source)
-        create_state_backup(source, output)
+        parent = _backup_inventory(self.root, "backup", source_name="source")
+        source, output, restore = self.root / "source", parent / "backup", self.root / "restore"
         manifest = output / "manifest.json"
         limit = manifest.stat().st_size
 
@@ -558,17 +548,11 @@ class StateBackupTests(StateWorkspaceTestCase):
             self.assertEqual(verify_state_backup(output)["status"], "valid")
             with manifest.open("ab") as handle:
                 handle.write(b" ")
-            for operation in (
-                lambda: verify_state_backup(output),
-                lambda: restore_state_backup(output, restore),
-            ):
-                with self.assertRaisesRegex(ValueError, "backup manifest exceeds"):
-                    operation()
+            assert_unrestorable(self, output, restore, "backup manifest exceeds")
             self.assertEqual(list_state_backups(parent)["backups"][0]["status"], "invalid")
             self.assertEqual(
                 build_remote_backup_inventory_page(parent)["backups"][0]["status"], "invalid",
             )
-        self.assertFalse(restore.exists())
 
         with patch.object(backup_module, "MAX_BACKUP_MANIFEST_BYTES", 128):
             with self.assertRaisesRegex(ValueError, "backup manifest exceeds"):
@@ -576,13 +560,8 @@ class StateBackupTests(StateWorkspaceTestCase):
         self.assertEqual(list(parent.iterdir()), [output])
 
     def test_bad_manifest_shape_and_ambiguous_json_do_not_break_inventory(self):
-        root = self.root
-        source, parent = root / "source", root / "backups"
-        parent.mkdir(mode=0o700)
-        _populate_state(source)
-        valid, invalid = parent / "valid", parent / "invalid"
-        create_state_backup(source, valid)
-        create_state_backup(source, invalid)
+        parent = _backup_inventory(self.root, "valid", "invalid", source_name="source")
+        invalid = parent / "invalid"
         path = invalid / "manifest.json"
         raw = path.read_text(encoding="utf-8")
         manifest = json.loads(raw)
@@ -643,41 +622,30 @@ class StateBackupTests(StateWorkspaceTestCase):
         root = self.root
         source, output = root / "source", root / "backup"
         _populate_state(source)
-        inodes = []
 
-        def create_output(_stage, _manifest):
-            output.mkdir()
-            inodes.append(output.stat().st_ino)
-
-        with _after_verification(create_output):
+        with competing_directory(self, output, source) as occupy, \
+                _after_verification(occupy):
             with self.assertRaisesRegex(ValueError, "backup output directory must not already exist"):
                 create_state_backup(source, output)
 
-        self.assertEqual(inodes, [output.stat().st_ino])
-        self.assertEqual(list(output.iterdir()), [])
-        self.assertEqual(set(root.iterdir()), {source, output})
 
     def test_restore_does_not_replace_destination_created_after_verification(self):
         root = self.root
         source, backup, output = root / "source", root / "backup", root / "restore"
         _populate_state(source)
         create_state_backup(source, backup)
-        inodes = []
 
         def verify_then_create(state_dir, **kwargs):
             result = _validate_runtime_state(state_dir, **kwargs)
             if state_dir.name.startswith(".restore.restore-"):
-                output.mkdir()
-                inodes.append(output.stat().st_ino)
+                occupy()
             return result
 
-        with patch.object(backup_module, "_validate_runtime_state", side_effect=verify_then_create):
+        with competing_directory(self, output, source, backup) as occupy, \
+                patch.object(backup_module, "_validate_runtime_state", side_effect=verify_then_create):
             with self.assertRaisesRegex(ValueError, "restore state directory must not already exist"):
                 restore_state_backup(backup, output)
 
-        self.assertEqual(inodes, [output.stat().st_ino])
-        self.assertEqual(list(output.iterdir()), [])
-        self.assertEqual(set(root.iterdir()), {source, backup, output})
         self.assertEqual(verify_state_backup(backup)["status"], "valid")
 
     def test_cli_refuses_unsupported_publication_without_partial_output(self):
@@ -831,9 +799,7 @@ class StateBackupTests(StateWorkspaceTestCase):
     def test_cli_backup_verification_reports_database_disappearance_without_recreating_or_leaking_path(self):
         with TemporaryDirectory(prefix="private-parent-canary-") as tmp:
             root = Path(tmp)
-            state, backup = root / "state", root / "backup"
-            _populate_state(state)
-            create_state_backup(state, backup)
+            backup = _fixture_backup(root)
             target = backup / "control.sqlite3"
 
             with _remove_after_schema_check(target):
@@ -845,12 +811,8 @@ class StateBackupTests(StateWorkspaceTestCase):
             self.assertFalse(target.exists())
 
     def test_backup_inventory_marks_disappeared_database_invalid_without_recreating_it(self):
-        root = self.root
-        state, parent = root / "state", root / "backups"
-        parent.mkdir(mode=0o700)
-        _populate_state(state)
+        parent = _backup_inventory(self.root, "backup#literal")
         backup = parent / "backup#literal"
-        create_state_backup(state, backup)
         target = backup / "scheduler.sqlite3"
 
         with _remove_after_schema_check(target):
@@ -1082,34 +1044,20 @@ class StateBackupTests(StateWorkspaceTestCase):
         )
 
     def test_tampering_is_rejected_before_restore_creates_destination(self):
-        root = self.root
-        backup_dir = _fixture_backup(root)
-        restored_dir = root / "restored"
+        backup_dir = _fixture_backup(self.root)
+        restored_dir = self.root / "restored"
         with (backup_dir / "runs.sqlite3").open("ab") as handle:
             handle.write(b"tampered")
 
-        with self.assertRaisesRegex(ValueError, "size|checksum"):
-            verify_state_backup(backup_dir)
-        with self.assertRaisesRegex(ValueError, "size|checksum"):
-            restore_state_backup(backup_dir, restored_dir)
-
-        self.assertFalse(restored_dir.exists())
+        assert_unrestorable(self, backup_dir, restored_dir, "size|checksum")
 
     def test_rehashed_workflow_tampering_still_conflicts_with_control_checksum(self):
-        root = self.root
-        backup_dir = _fixture_backup(root)
-        manifest_path = backup_dir / "manifest.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        workflow_entry = next(
-            entry for entry in manifest["files"] if entry["kind"] == "workflow_artifact"
-        )
-        workflow_path = backup_dir / workflow_entry["path"]
+        backup_dir = _fixture_backup(self.root)
+        workflow_path, = (backup_dir / "workflows").rglob("*.json")
         workflow = json.loads(workflow_path.read_text(encoding="utf-8"))
         workflow["workflow"]["name"] = "tampered but rehashed"
         workflow_path.write_text(json.dumps(workflow), encoding="utf-8")
-        workflow_entry["size_bytes"] = workflow_path.stat().st_size
-        workflow_entry["sha256"] = hashlib.sha256(workflow_path.read_bytes()).hexdigest()
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        rehash_member(backup_dir, workflow_path.relative_to(backup_dir).as_posix())
 
         with self.assertRaisesRegex(ValueError, "workflow artifact checksum"):
             verify_state_backup(backup_dir)
@@ -1127,30 +1075,23 @@ class StateBackupTests(StateWorkspaceTestCase):
             inspect_state_backup_readiness(state_dir)
 
     def test_restore_rejects_existing_destination_and_unsafe_manifest_path(self):
-        root = self.root
-        backup_dir = _fixture_backup(root)
-        existing = root / "existing"
+        backup_dir = _fixture_backup(self.root)
+        existing = self.root / "existing"
         existing.mkdir()
 
         with self.assertRaisesRegex(ValueError, "must not already exist"):
             restore_state_backup(backup_dir, existing)
 
-        manifest_path = backup_dir / "manifest.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest["files"][0]["path"] = "../escape.sqlite3"
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with edit_manifest(backup_dir) as manifest:
+            manifest["files"][0]["path"] = "../escape.sqlite3"
         with self.assertRaisesRegex(ValueError, "unsafe backup path"):
             verify_state_backup(backup_dir)
 
     def test_manifest_requires_the_current_sqlite_state_layout(self):
-        root = self.root
-        backup_dir = _fixture_backup(root)
-        manifest_path = backup_dir / "manifest.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-
-        self.assertEqual(manifest["state_layout_version"], SPLIT_STATE_LAYOUT_VERSION)
-        manifest["state_layout_version"] = "unsupported-layout"
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        backup_dir = _fixture_backup(self.root)
+        with edit_manifest(backup_dir) as manifest:
+            self.assertEqual(manifest["state_layout_version"], SPLIT_STATE_LAYOUT_VERSION)
+            manifest["state_layout_version"] = "unsupported-layout"
 
         with self.assertRaisesRegex(ValueError, "state_layout_version"):
             verify_state_backup(backup_dir)
@@ -1174,29 +1115,21 @@ class StateBackupTests(StateWorkspaceTestCase):
         _populate_state(state)
         (state / STATE_LAYOUT_MARKER).unlink()
         create_state_backup(state, backup)
-        path = backup / "manifest.json"
-        manifest = json.loads(path.read_bytes())
-        path.write_text(json.dumps({**manifest, "scheduler_database_synthesized": True}), encoding="utf-8")
-        for check in (verify_state_backup, partial(restore_state_backup, state_dir=destination)):
-            with self.assertRaisesRegex(ValueError, "synthesized scheduler database must be empty"):
-                check(backup)
-        self.assertFalse(destination.exists())
+        with edit_manifest(backup) as manifest:
+            manifest["scheduler_database_synthesized"] = True
+        assert_unrestorable(self, backup, destination, "synthesized scheduler database must be empty")
 
     def test_manifest_cannot_claim_synthesized_scheduler_for_current_layout(self):
-        root = self.root
-        backup_dir = _fixture_backup(root)
-        manifest_path = backup_dir / "manifest.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest["scheduler_database_synthesized"] = True
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        backup_dir = _fixture_backup(self.root)
+        with edit_manifest(backup_dir) as manifest:
+            manifest["scheduler_database_synthesized"] = True
 
         with self.assertRaisesRegex(ValueError, "synthesized scheduler"):
             verify_state_backup(backup_dir)
 
     def test_restore_rechecks_each_copied_file_and_remains_atomic_on_race(self):
-        root = self.root
-        backup_dir = _fixture_backup(root)
-        restored_dir = root / "restored"
+        backup_dir = _fixture_backup(self.root)
+        restored_dir = self.root / "restored"
         original_copy = backup_module._copy_backup_member
 
         def copy_then_tamper(backup, relative, size, destination):
@@ -1210,7 +1143,7 @@ class StateBackupTests(StateWorkspaceTestCase):
                 restore_state_backup(backup_dir, restored_dir)
 
         self.assertFalse(restored_dir.exists())
-        self.assertEqual(list(root.glob(".restored.restore-*")), [])
+        self.assertEqual(list(self.root.glob(".restored.restore-*")), [])
 
     def test_backup_is_owner_only_and_clears_expired_lease_from_snapshot(self):
         root = self.root
@@ -1244,8 +1177,7 @@ class StateBackupTests(StateWorkspaceTestCase):
         self.assertEqual(file_modes, {0o600})
 
     def test_verify_rejects_overexposed_backup_subdirectory(self):
-        root = self.root
-        backup_dir = _fixture_backup(root)
+        backup_dir = _fixture_backup(self.root)
         (backup_dir / "workflows").chmod(0o755)
 
         with self.assertRaisesRegex(ValueError, "group or others"):
@@ -1321,7 +1253,7 @@ class StateBackupTests(StateWorkspaceTestCase):
     def test_backup_retention_plan_passes_the_fixed_scan_guard(self):
         parent = self.root / "backups"
         parent.mkdir(mode=0o700)
-        policy = _retention_policy(minimum_keep=1)
+        policy = backup_retention_policy(minimum_keep=1)
         with patch(
             "skill2workflow.backup._select_backups",
             wraps=backup_module._select_backups,
@@ -1405,7 +1337,7 @@ class StateBackupTests(StateWorkspaceTestCase):
 
         result = build_backup_retention_plan(
             parent,
-            _retention_policy(minimum_keep=2),
+            backup_retention_policy(minimum_keep=2),
         )
 
         self.assertEqual(result["schema_version"], BACKUP_RETENTION_PLAN_SCHEMA_VERSION)
@@ -1424,14 +1356,8 @@ class StateBackupTests(StateWorkspaceTestCase):
         self.assertEqual(preserved["broken"], "invalid_backup")
 
     def test_backup_retention_plan_blocks_truncated_inventory_and_rejects_policy_shape(self):
-        root = self.root
-        state_dir = root / "state"
-        parent = root / "backups"
-        parent.mkdir(mode=0o700)
-        _populate_state(state_dir)
-        for name in ("backup_old", "backup_new"):
-            create_state_backup(state_dir, parent / name)
-        policy = _retention_policy(minimum_keep=1)
+        parent = _backup_inventory(self.root, "backup_old", "backup_new")
+        policy = backup_retention_policy(minimum_keep=1)
         with patch.object(backup_module, "_verify_inventory_snapshot",
                           wraps=backup_module._verify_inventory_snapshot) as verify:
             result = build_backup_retention_plan(parent, policy, limit=1)
@@ -1445,8 +1371,8 @@ class StateBackupTests(StateWorkspaceTestCase):
 
         for invalid_policy in (
             {},
-            _retention_policy(minimum_keep=0),
-            _retention_policy(minimum_keep=1, cutoff='2026-08-14T00:00:03'),
+            backup_retention_policy(minimum_keep=0),
+            backup_retention_policy(minimum_keep=1, cutoff='2026-08-14T00:00:03'),
         ):
             with self.assertRaisesRegex(ValueError, "backup retention"):
                 normalize_backup_retention_policy(invalid_policy)
@@ -1457,7 +1383,7 @@ class StateBackupTests(StateWorkspaceTestCase):
             ("earlier", "2026-08-14T02:59:59+03:00"), ("broken-newest", "2027-03-01T00:00:00Z"),
         ))
         (parent / "broken-newest" / "runs.sqlite3").write_bytes(b"corrupt")
-        policy = _retention_policy(minimum_keep=1, cutoff="2026-09-01T00:00:00Z")
+        policy = backup_retention_policy(minimum_keep=1, cutoff="2026-09-01T00:00:00Z")
         local = build_backup_retention_plan(parent, policy)
         remote = build_remote_backup_retention_plan(parent, policy)
         self.assertEqual(local["summary"], remote["summary"])
@@ -1470,7 +1396,7 @@ class StateBackupTests(StateWorkspaceTestCase):
             ("private-old", "2026-08-14T00:00:01+00:00"),
             ("private-new", "2026-08-14T00:00:04+00:00"),
         ))
-        policy = _retention_policy(minimum_keep=1)
+        policy = backup_retention_policy(minimum_keep=1)
         result = build_remote_backup_retention_plan(parent, policy)
 
         self.assertEqual(result["schema_version"], REMOTE_BACKUP_RETENTION_PLAN_SCHEMA_VERSION)
@@ -1534,24 +1460,20 @@ def _fixture_backup(root):
     return backup
 
 
-def _retention_policy(*, minimum_keep, cutoff="2026-08-14T00:00:03Z"):
-    return {
-        "schema_version": BACKUP_RETENTION_POLICY_SCHEMA_VERSION,
-        "retention": {"expire_before": cutoff, "minimum_keep": minimum_keep},
-    }
+def _backup_inventory(root, *names, source_name="state"):
+    source, parent = root / source_name, root / "backups"
+    parent.mkdir(mode=0o700)
+    _populate_state(source)
+    for name in names:
+        create_state_backup(source, parent / name)
+    return parent
 
 
 def _inventory_fixture(root, entries):
-    state, parent = root / "state", root / "backups"
-    _populate_state(state)
-    parent.mkdir(mode=0o700)
+    parent = _backup_inventory(root, *(name for name, _ in entries))
     for name, timestamp in entries:
-        backup = parent / name
-        create_state_backup(state, backup)
-        path = backup / "manifest.json"
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-        manifest["created_at"] = timestamp
-        path.write_text(json.dumps(manifest), encoding="utf-8")
+        with edit_manifest(parent / name) as manifest:
+            manifest["created_at"] = timestamp
     return parent
 
 
