@@ -1,5 +1,6 @@
 """Run the unittest discovery inventory in independent module-level processes."""
 import argparse
+from binascii import crc32
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import StringIO
@@ -38,17 +39,47 @@ def discovered_modules():
     return modules
 
 
+# These process-heavy modules take about 4–30s under branch coverage despite
+# having only 1–13 methods. Units match test counts (122 service methods took 30s).
+_MODULE_COST_FLOORS = {
+    "tests.test_bundle_interrupt_process": 32,
+    "tests.test_interrupted_recovery": 128,
+    "tests.test_interrupted_workspace": 32,
+    "tests.test_production_drill_workspaces": 128,
+}
+
+
+def _module_cost(name, size):
+    return max(size, _MODULE_COST_FLOORS.get(name, 0))
+
+
+def _ranked_modules(modules):
+    return sorted(modules, key=lambda name: (-_module_cost(name, modules[name]), name))
+
+
 def select_shard(modules, index, count):
-    """Put large modules on the least-loaded shard, breaking ties by name."""
+    """Keep real test counts bounded and give similarly loaded shards stable module ownership."""
     if not 1 <= index <= count <= 32:
         raise ValueError("shard must satisfy 1 <= INDEX <= TOTAL <= 32")
-    loads = [0] * count
+    weights = {name: _module_cost(name, size) for name, size in modules.items()}
+    capacity = (sum(modules.values()) + count - 1) // count
+    average = (sum(weights.values()) + len(weights) - 1) // len(weights) if weights else 0
+    counts, loads = [0] * count, [0] * count
     selected = Counter()
-    for module, size in sorted(modules.items(), key=lambda item: (-item[1], item[0])):
-        target = min(range(count), key=loads.__getitem__)
-        loads[target] += size
+    for name in _ranked_modules(modules):
+        size = modules[name]
+        preferred = crc32(name.encode("utf-8")) % count
+        # Favor the name's shard within one average module of the lightest load.
+        lightest = min(loads)
+        target = min(range(count), key=lambda shard: (
+            max(0, counts[shard] + size - capacity),
+            max(0, loads[shard] - lightest - average),
+            (shard - preferred) % count,
+        ))
+        counts[target] += size
+        loads[target] += weights[name]
         if target + 1 == index:
-            selected[module] = size
+            selected[name] = size
     return selected
 
 
@@ -126,7 +157,8 @@ def main():
     passed = True
     executed = skipped = 0
     with ThreadPoolExecutor(max_workers=args.workers) as workers:
-        jobs = [workers.submit(isolated_module, module, count, args.coverage_file) for module, count in modules.most_common()]
+        jobs = [workers.submit(isolated_module, name, modules[name], args.coverage_file)
+                for name in _ranked_modules(modules)]
         for future in as_completed(jobs):
             count, skips, error = future.result()
             executed += count

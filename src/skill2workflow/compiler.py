@@ -279,13 +279,13 @@ def validate_workflow_notices(workflow: Workflow) -> List[ValidationError]:
 
 def validate_workflow_structured(workflow: object, *, legacy_diagnostics: bool = False) -> List[ValidationError]:
     """Validate first, then optionally translate field diagnostics for older clients."""
-    errors = _validate_workflow_document(workflow)
+    errors = _validate_workflow_document(workflow, legacy_diagnostics)
     if legacy_diagnostics and errors and isinstance(workflow, dict):
         return legacy_shape_diagnostics(workflow, errors)
     return errors
 
 
-def _validate_workflow_document(workflow: object) -> List[ValidationError]:
+def _validate_workflow_document(workflow: object, legacy_diagnostics: bool) -> List[ValidationError]:
     errors: List[ValidationError] = []
     if not isinstance(workflow, dict):
         return [
@@ -326,7 +326,7 @@ def _validate_workflow_document(workflow: object) -> List[ValidationError]:
             )
         )
 
-    shape_errors, typed_errors = validate_workflow_shapes(workflow)
+    shape_errors, typed_errors = validate_workflow_shapes(workflow, legacy_diagnostics=legacy_diagnostics)
     if shape_errors:
         return errors + shape_errors
 

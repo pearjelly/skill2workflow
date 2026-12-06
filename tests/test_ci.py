@@ -28,7 +28,7 @@ def _report_then_exit(result, module, count, coverage_file):
 class ContinuousIntegrationContractTests(TestCase):
     def test_unit_shards_partition_the_same_modules_independently_of_discovery_order(self):
         from collections import Counter
-        from scripts.test_suite import select_shard
+        from scripts.test_suite import _ranked_modules, select_shard
         modules = Counter({"slow": 20, "small": 2, "low": 6, "medium": 12, "other": 6, "tiny": 1})
         reverse = Counter(dict(reversed(list(modules.items()))))
         left, right = [select_shard(modules, n, 2) for n in (1, 2)]
@@ -36,6 +36,16 @@ class ContinuousIntegrationContractTests(TestCase):
         self.assertEqual(left + right, modules)
         self.assertEqual(select_shard(reverse, 1, 2), left)
         self.assertLessEqual(abs(sum(left.values()) - sum(right.values())), 2)
+
+        # A high process cost changes scheduling, while reported counts remain exact.
+        modules = Counter({"tests.test_interrupted_recovery": 13, "tests.test_production_drill_workspaces": 6,
+                           "short": 20, "medium": 12, "tiny": 1})
+        first, second = (select_shard(modules, i, 2) for i in (1, 2))
+        self.assertFalse(first.keys() & second.keys())
+        self.assertEqual(first + second, modules)
+        self.assertNotEqual("tests.test_interrupted_recovery" in first, "tests.test_production_drill_workspaces" in first)
+        self.assertEqual(_ranked_modules(modules)[:2],
+                         ["tests.test_interrupted_recovery", "tests.test_production_drill_workspaces"])
 
     def test_forkserver_workers_read_each_exit_status_once(self):
         from scripts import test_suite

@@ -1,0 +1,380 @@
+{
+  "chromium": "158.0.8127.108",
+  "wheels": {
+    "baseline": {
+      "revision": "2a432eb197ef34b8a945aecd6aae693e43958001",
+      "sha256": "99eb6e8e7b21ae1497d3f26035c043fdfbadbb7d20eaf42f9ea1950493a25a23"
+    },
+    "candidate": {
+      "revision": "aef6cb155b91db66617aaf2549583176122a8205",
+      "sha256": "408675e3d5d6886d6b201d24d55095319f10d0720ec66b3c2031922413f620a5"
+    }
+  },
+  "method": {
+    "origin": "OS-assigned loopback servers launched with each offline-installed wheel’s skill2workflow.ui.serve_ui (the legacy CLI has no selected-port output). Both belong to the same browser process, in separate pages.",
+    "fixture": "Same examples/control-plane-snapshot.json, 14-key run_bench_0042, 8ms typing interval, 1440x900, original input and row selectors and matching checks. Upstream scripts/bench_workspace.mjs fixes 400 rows. Additional sizes change the run count and matching summary totals; every run label is unique.",
+    "untraced": "One new Chrome process per size. Two warmups, seven paired iterations; originating page order reversed on alternating iterations. No trace collection. Original per-input-to-frame is a single requestAnimationFrame callback; only last-key-to-result has the matching DOM predicate. No compositor presentation measurement.",
+    "traces": "Separate Chrome processes for 500 and 1000, two warmups followed by three paired iterations. Chrome tracing categories toplevel, devtools.timeline, blink.user_timing, disabled-by-default-devtools.timeline.frame. User timing markers identify the renderer pid, tid and capture-phase input timestamps. The first matching row count uses MutationObserver; unchanged rows count as already matching at input. A frame callback and CDP counters were added only to the trace passes.",
+    "attribution": "For each key, intersect the interval from its capture-phase user-timing mark to the observed rAF with the union of ThreadControllerImpl::RunTask intervals on that page’s renderer main thread. The start mark runs immediately after reading performance.now() (browser clock precision ~0.1ms). The remainder is time outside those tasks and includes process scheduling and waiting for a frame. EventDispatch(input) uses the trace duration. Subtracting separately computed medians need not reproduce the median of differences. CPU and rendering category durations can overlap.",
+    "source": [
+      "2a432eb:web/control.js:331 (input triggers renderTables); :4006 (replaceChildren and rebuild); :4705 (stringify each row).",
+      "aef6cb1:web/src/record-index.ts:26 (same result identity for common prefixes and narrowing search); records.tsx:36 (only update when the matches change)."
+    ],
+    "reproduce": "Start from the two revisions above in baseline and repo. Build and install each wheel offline from the project wheelhouse and npm ci --offline --prefix repo/web. Compare with node scripts/bench_workspace.mjs 2a432eb --observe-dom unchanged at 400 rows. For the actual installed-host and additional-size variants, keep all event and timing code, use the served installed origins in open(), and set runs to the indicated count. The scratch prepare-bench.py, drive.py, instrument.py, analyze.py encode the exact steps and raw Chrome traces are retained beside this report."
+  },
+  "workloads": {
+    "400": {
+      "fixture_bytes": 865066,
+      "medians_ms": {
+        "baseline": {
+          "settled_ms": 371.9,
+          "first_key_to_result_ms": 358.3,
+          "last_key_to_result_ms": 3.8,
+          "last_key_to_matching_dom_ms": 3.4,
+          "input_to_frame_median_ms": 19.15,
+          "input_to_frame_p95_ms": 20.6,
+          "main_thread_ms": 294.26,
+          "script_ms": 127.32
+        },
+        "candidate": {
+          "settled_ms": 159.9,
+          "first_key_to_result_ms": 153.9,
+          "last_key_to_result_ms": 10.7,
+          "last_key_to_matching_dom_ms": 0.4,
+          "input_to_frame_median_ms": 9.65,
+          "input_to_frame_p95_ms": 18.5,
+          "main_thread_ms": 18.84,
+          "script_ms": 2.35
+        }
+      },
+      "per_input_speedup": 1.984,
+      "target_ms_at_20x": 0.9575,
+      "rounds_ms": {
+        "baseline": {
+          "columns": [
+            "settled_ms",
+            "first_key_to_result_ms",
+            "last_key_to_result_ms",
+            "last_key_to_matching_dom_ms",
+            "input_to_frame_median_ms",
+            "input_to_frame_p95_ms",
+            "main_thread_ms",
+            "script_ms"
+          ],
+          "rows": [
+            [377.5, 363.3, 6.1, 3.5, 19.2, 21.1, 305.304, 128.754],
+            [371.3, 355.4, 3.8, 3.4, 18.9, 19.4, 289.892, 125.207],
+            [371.9, 353.8, 3.7, 3.4, 19.15, 20.6, 294.259, 127.409],
+            [376.2, 358.7, 3.9, 3.5, 19.1, 21.1, 294.705, 127.53],
+            [365.2, 353.3, 3.7, 3.4, 19.1, 19.8, 290.494, 125.46],
+            [373.5, 359.6, 6.3, 3.4, 19.15, 20.4, 294.114, 127.315],
+            [369.9, 358.3, 3.7, 3.4, 19.2, 23.4, 294.99, 126.798]
+          ]
+        },
+        "candidate": {
+          "columns": [
+            "settled_ms",
+            "first_key_to_result_ms",
+            "last_key_to_result_ms",
+            "last_key_to_matching_dom_ms",
+            "input_to_frame_median_ms",
+            "input_to_frame_p95_ms",
+            "main_thread_ms",
+            "script_ms"
+          ],
+          "rows": [
+            [159.9, 147.4, 7.7, 0.7, 7.25, 18.9, 19.405, 2.668],
+            [164.3, 151.5, 8.2, 0.4, 8.4, 18.4, 17.56, 2.348],
+            [158.9, 141.8, 0.8, 0.3, 9.5, 15.7, 16.544, 2.219],
+            [173.6, 155.3, 12.4, 0.7, 10.1, 20.1, 20.083, 3.266],
+            [157.2, 157.2, 16.4, 0.4, 9.65, 18.5, 18.843, 2.205],
+            [157.6, 157.6, 15.2, 0.5, 10.35, 16.6, 19.598, 2.647],
+            [174.6, 153.9, 10.7, 0.3, 10.2, 18.8, 16.288, 1.771]
+          ]
+        }
+      }
+    },
+    "500": {
+      "fixture_bytes": 1079216,
+      "medians_ms": {
+        "baseline": {
+          "settled_ms": 423,
+          "first_key_to_result_ms": 407.8,
+          "last_key_to_result_ms": 7,
+          "last_key_to_matching_dom_ms": 4.4,
+          "input_to_frame_median_ms": 23.8,
+          "input_to_frame_p95_ms": 25.2,
+          "main_thread_ms": 346.96,
+          "script_ms": 156.59
+        },
+        "candidate": {
+          "settled_ms": 164.7,
+          "first_key_to_result_ms": 151.3,
+          "last_key_to_result_ms": 11.2,
+          "last_key_to_matching_dom_ms": 0.4,
+          "input_to_frame_median_ms": 8.4,
+          "input_to_frame_p95_ms": 18,
+          "main_thread_ms": 17.25,
+          "script_ms": 2.37
+        }
+      },
+      "per_input_speedup": 2.833,
+      "target_ms_at_20x": 1.19,
+      "rounds_ms": {
+        "baseline": {
+          "columns": [
+            "settled_ms",
+            "first_key_to_result_ms",
+            "last_key_to_result_ms",
+            "last_key_to_matching_dom_ms",
+            "input_to_frame_median_ms",
+            "input_to_frame_p95_ms",
+            "main_thread_ms",
+            "script_ms"
+          ],
+          "rows": [
+            [433.5, 418.6, 12.9, 4.7, 23.95, 24.4, 351.77, 157.716],
+            [422.5, 408, 6.7, 4.7, 23.95, 24.9, 347.872, 157.539],
+            [423, 407.8, 7, 4.6, 23.75, 24.3, 345.969, 156.284],
+            [422.5, 406.4, 4.5, 4.2, 23.75, 25.9, 344.713, 156.592],
+            [422.1, 405.6, 4.8, 4.4, 23.8, 25.5, 346.9, 157.15],
+            [423.2, 408.4, 10.1, 4.1, 23.8, 25.3, 346.965, 155.944],
+            [423.1, 407.2, 9.3, 4.1, 23.8, 25.2, 347.142, 155.997]
+          ]
+        },
+        "candidate": {
+          "columns": [
+            "settled_ms",
+            "first_key_to_result_ms",
+            "last_key_to_result_ms",
+            "last_key_to_matching_dom_ms",
+            "input_to_frame_median_ms",
+            "input_to_frame_p95_ms",
+            "main_thread_ms",
+            "script_ms"
+          ],
+          "rows": [
+            [166.5, 150.7, 10.4, 0.5, 8.4, 18.5, 16.497, 2.368],
+            [178.2, 154.8, 11.2, 0.4, 8.25, 16.7, 19.728, 3.181],
+            [156.2, 143.2, 6.3, 0.4, 7.25, 17.4, 17.253, 2.469],
+            [164.7, 151.3, 11.6, 0.4, 8.7, 18, 17.966, 2.029],
+            [161.1, 161.1, 19.6, 0.3, 8.65, 19.5, 16.555, 2.173],
+            [173.1, 154.6, 13.1, 0.5, 7.55, 15.6, 19.32, 2.789],
+            [154.5, 136.8, 4.4, 0.4, 8.5, 18.3, 16.195, 2.317]
+          ]
+        }
+      },
+      "trace": {
+        "baseline": {
+          "action_medians": {
+            "script_ms": 157.492,
+            "main_thread_ms": 351.781,
+            "layout_ms": 78.941,
+            "recalc_style_ms": 27.7,
+            "layout_count": 29,
+            "recalc_count": 29,
+            "Layout_trace_ms": 78.75,
+            "UpdateLayoutTree_trace_ms": 27.714,
+            "Paint_trace_ms": 22.36,
+            "PrePaint_trace_ms": 21.245
+          },
+          "first_11_key_medians_ms": {
+            "from_input_to_raf_ms": 24.1,
+            "input_dispatch_ms": 12.82,
+            "renderer_task_time_until_raf_ms": 24.081,
+            "outside_renderer_tasks_until_raf_ms": 0.015,
+            "until_matching_dom_ms": 0
+          },
+          "last_3_key_medians_ms": {
+            "from_input_to_raf_ms": 10.2,
+            "input_dispatch_ms": 4.54,
+            "renderer_task_time_until_raf_ms": 5.092,
+            "outside_renderer_tasks_until_raf_ms": 0.011,
+            "until_matching_dom_ms": 4.5
+          }
+        },
+        "candidate": {
+          "action_medians": {
+            "script_ms": 3.362,
+            "main_thread_ms": 21.277,
+            "layout_ms": 1.738,
+            "recalc_style_ms": 0.314,
+            "layout_count": 18,
+            "recalc_count": 18,
+            "Layout_trace_ms": 1.662,
+            "UpdateLayoutTree_trace_ms": 0.325,
+            "Paint_trace_ms": 5.925,
+            "PrePaint_trace_ms": 2.956
+          },
+          "first_11_key_medians_ms": {
+            "from_input_to_raf_ms": 9.5,
+            "input_dispatch_ms": 0.046,
+            "renderer_task_time_until_raf_ms": 0.251,
+            "outside_renderer_tasks_until_raf_ms": 9.361,
+            "until_matching_dom_ms": 0
+          },
+          "last_3_key_medians_ms": {
+            "from_input_to_raf_ms": 11.1,
+            "input_dispatch_ms": 0.538,
+            "renderer_task_time_until_raf_ms": 1.046,
+            "outside_renderer_tasks_until_raf_ms": 9.093,
+            "until_matching_dom_ms": 0.6
+          },
+          "successive_raf_intervals_ms": {
+            "observations": 40,
+            "min": 16.6,
+            "median": 16.7,
+            "max": 16.8
+          },
+          "last_3_input_to_matching_dom_ms": [
+            [2.1, 0.4, 0.1],
+            [2.6, 0.6, 0.2],
+            [1.9, 0.6, 0.2]
+          ]
+        }
+      },
+      "trace_gzip_sha256": "49a77827b10732a479c4a54c3b93de17e4f0607ee179380273a7fc0d9a2a73bd"
+    },
+    "1000": {
+      "fixture_bytes": 2149967,
+      "medians_ms": {
+        "baseline": {
+          "settled_ms": 735.9,
+          "first_key_to_result_ms": 721,
+          "last_key_to_result_ms": 9.4,
+          "last_key_to_matching_dom_ms": 9,
+          "input_to_frame_median_ms": 48.15,
+          "input_to_frame_p95_ms": 58.7,
+          "main_thread_ms": 704.93,
+          "script_ms": 321.32
+        },
+        "candidate": {
+          "settled_ms": 163.1,
+          "first_key_to_result_ms": 148.8,
+          "last_key_to_result_ms": 6.1,
+          "last_key_to_matching_dom_ms": 0.3,
+          "input_to_frame_median_ms": 9.4,
+          "input_to_frame_p95_ms": 16.8,
+          "main_thread_ms": 21.64,
+          "script_ms": 3.92
+        }
+      },
+      "per_input_speedup": 5.122,
+      "target_ms_at_20x": 2.4075,
+      "rounds_ms": {
+        "baseline": {
+          "columns": [
+            "settled_ms",
+            "first_key_to_result_ms",
+            "last_key_to_result_ms",
+            "last_key_to_matching_dom_ms",
+            "input_to_frame_median_ms",
+            "input_to_frame_p95_ms",
+            "main_thread_ms",
+            "script_ms"
+          ],
+          "rows": [
+            [725, 709.2, 10, 9.5, 48.0, 53.5, 692.866, 316.798],
+            [742.6, 729, 8.9, 8.5, 48.05, 73, 709.331, 333.363],
+            [729.2, 713.5, 9.4, 9, 48.25, 58.7, 699.636, 317.851],
+            [740.5, 724.9, 8.8, 8.4, 48.15, 74.6, 704.379, 331.306],
+            [735.9, 719, 9.6, 9.3, 49.2, 57.5, 704.932, 320.493],
+            [743.6, 725.3, 8.8, 8.5, 48.15, 75.1, 705.986, 330.945],
+            [735.9, 721, 9.6, 9.2, 48.95, 58.6, 706.14, 321.317]
+          ]
+        },
+        "candidate": {
+          "columns": [
+            "settled_ms",
+            "first_key_to_result_ms",
+            "last_key_to_result_ms",
+            "last_key_to_matching_dom_ms",
+            "input_to_frame_median_ms",
+            "input_to_frame_p95_ms",
+            "main_thread_ms",
+            "script_ms"
+          ],
+          "rows": [
+            [163.1, 145.3, 3, 0.3, 7.5, 18, 24.656, 3.592],
+            [164.9, 148.8, 5.8, 0.3, 9.4, 16.8, 21.639, 3.365],
+            [155.8, 155.8, 13, 0.4, 9.5, 13.8, 20.97, 3.75],
+            [162.6, 144.6, 1.3, 0.3, 6.2, 12.6, 22.609, 3.947],
+            [160.3, 160.3, 15.7, 0.2, 10.55, 18.5, 21.241, 3.92],
+            [178.4, 157, 12.7, 0.4, 9.7, 19.2, 22.731, 3.991],
+            [170.5, 146.9, 6.1, 0.4, 5.25, 14.7, 21.369, 4.045]
+          ]
+        }
+      },
+      "trace": {
+        "baseline": {
+          "action_medians": {
+            "script_ms": 314.969,
+            "main_thread_ms": 693.682,
+            "layout_ms": 158.884,
+            "recalc_style_ms": 54.732,
+            "layout_count": 29,
+            "recalc_count": 29,
+            "Layout_trace_ms": 158.64,
+            "UpdateLayoutTree_trace_ms": 54.746,
+            "Paint_trace_ms": 29.379,
+            "PrePaint_trace_ms": 45.3
+          },
+          "first_11_key_medians_ms": {
+            "from_input_to_raf_ms": 48.6,
+            "input_dispatch_ms": 25.518,
+            "renderer_task_time_until_raf_ms": 48.573,
+            "outside_renderer_tasks_until_raf_ms": 0.021,
+            "until_matching_dom_ms": 0
+          },
+          "last_3_key_medians_ms": {
+            "from_input_to_raf_ms": 10.2,
+            "input_dispatch_ms": 8.664,
+            "renderer_task_time_until_raf_ms": 9.587,
+            "outside_renderer_tasks_until_raf_ms": 0.011,
+            "until_matching_dom_ms": 8.6
+          }
+        },
+        "candidate": {
+          "action_medians": {
+            "script_ms": 4.658,
+            "main_thread_ms": 25.323,
+            "layout_ms": 2.036,
+            "recalc_style_ms": 0.325,
+            "layout_count": 18,
+            "recalc_count": 18,
+            "Layout_trace_ms": 1.948,
+            "UpdateLayoutTree_trace_ms": 0.339,
+            "Paint_trace_ms": 6.069,
+            "PrePaint_trace_ms": 4.974
+          },
+          "first_11_key_medians_ms": {
+            "from_input_to_raf_ms": 9,
+            "input_dispatch_ms": 0.048,
+            "renderer_task_time_until_raf_ms": 0.22,
+            "outside_renderer_tasks_until_raf_ms": 8.866,
+            "until_matching_dom_ms": 0
+          },
+          "last_3_key_medians_ms": {
+            "from_input_to_raf_ms": 9.7,
+            "input_dispatch_ms": 0.473,
+            "renderer_task_time_until_raf_ms": 0.706,
+            "outside_renderer_tasks_until_raf_ms": 7.976,
+            "until_matching_dom_ms": 0.4
+          },
+          "successive_raf_intervals_ms": {
+            "observations": 40,
+            "min": 16.576,
+            "median": 16.668,
+            "max": 16.8
+          },
+          "last_3_input_to_matching_dom_ms": [
+            [3.4, 0.4, 0.1],
+            [3.5, 0.5, 0.3],
+            [3.7, 0.4, 0.3]
+          ]
+        }
+      },
+      "trace_gzip_sha256": "e641a059a52cad1da9448074efd13793bf7cf60dc73cff53c159692e30208bb0"
+    }
+  }
+}
