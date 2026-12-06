@@ -235,12 +235,16 @@ class Backup(APIModel):
     total_bytes: Count
 
 
+MAX_REMOTE_BACKUP_INVENTORY_ITEMS = 100
+MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS = MAX_REMOTE_BACKUP_INVENTORY_ITEMS
+
+
 class BackupInventory(Inventory):
     schema_version: Literal["skill2workflow-remote-backup-inventory-0.1.0"]
     status: Literal["ok"]
     total: Count
     collection = "backups"
-    backups: list[Backup] = Field(max_length=100)
+    backups: list[Backup] = Field(max_length=MAX_REMOTE_BACKUP_INVENTORY_ITEMS)
     window: TruncatedWindow
 
 

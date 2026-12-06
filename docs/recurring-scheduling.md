@@ -60,7 +60,7 @@ prefix changes subsequent idempotency keys, so review the consequences and use
 the existing controlled update and recovery procedures. Do not assume an
 external effect did or did not occur merely from a failed dispatch.
 
-The public JSON Schema is [`schemas/recurring-schedule-0.2.0.schema.json`](../schemas/recurring-schedule-0.2.0.schema.json).
+The public JSON Schema, `recurring-schedule-0.2.0.schema.json`, is available in the [standalone schema export](reference.md#standalone-json-schemas).
 
 ### Cron calendars
 
@@ -74,7 +74,7 @@ The first occurrence is the first matching instant at or after `starts_at`. The 
 
 The service waits for the earliest enabled UTC cursor. An operator edit wakes the scheduling thread after commit. A scheduler owner observes edits from another process on its next lease renewal.
 
-[Calendar schedule JSON Schema](../schemas/recurring-schedule-0.3.0.schema.json)
+The [standalone schema export](reference.md#standalone-json-schemas) includes `recurring-schedule-0.3.0.schema.json`.
 
 ## Missed-run Policy
 

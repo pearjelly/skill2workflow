@@ -34,7 +34,22 @@ from skill2workflow.connectors import (
 from skill2workflow.credentials import StaticCredentialProvider
 
 
+UNUSED_URL = "http://127.0.0.1:1/not-called"
+
+
 class ConnectorTests(TestCase):
+    def assert_http_refused(self, node, diagnostic, **execution):
+        with patch("skill2workflow.connectors._open_http_request") as transport:
+            with self.assertRaisesRegex(ConnectorExecutionError, diagnostic):
+                execute_connector(node, **execution)
+        transport.assert_not_called()
+
+    def check_request_metadata(self, cases):
+        for fields, diagnostic in cases:
+            with self.subTest(diagnostic=diagnostic):
+                binding = {"id": "http", "kind": "http", "request": {"url": UNUSED_URL, **fields}}
+                self.assert_http_refused({"id": "call_api", "type": "tool_call", "connector": binding}, diagnostic)
+
     def test_oversized_repeated_query_mappings_stop_before_full_url_encoding(self):
         from urllib.parse import urlencode as real_urlencode
         value = 'private-query-canary' + 'x' * 1000
@@ -636,40 +651,13 @@ class ConnectorTests(TestCase):
             )
 
     def test_external_connector_rejects_oversized_normalized_result(self):
-        fixture = _load_local_echo_fixture()
-
-        def execute(_binding, credential_provider=None, context=None):
-            return {
-                "status": "completed",
-                "connector": {"id": "local_echo", "kind": "local_echo"},
-                "output": {"payload": "x" * MAX_EXTERNAL_CONNECTOR_RESULT_BYTES},
-            }
-
-        runtime = ConnectorRuntime([ExternalConnector(fixture.MANIFEST, execute)])
-
-        with self.assertRaisesRegex(
-            ConnectorExecutionError,
-            f"external connector result exceeds {MAX_EXTERNAL_CONNECTOR_RESULT_BYTES} bytes",
-        ):
-            runtime.execute_connector(_local_echo_node())
+        diagnostic = f"external connector result exceeds {MAX_EXTERNAL_CONNECTOR_RESULT_BYTES} bytes"
+        with self.assertRaisesRegex(ConnectorExecutionError, diagnostic):
+            _echo_reply({"payload": "x" * MAX_EXTERNAL_CONNECTOR_RESULT_BYTES})
 
     def test_external_connector_rejects_non_json_normalized_result(self):
-        fixture = _load_local_echo_fixture()
-
-        def execute(_binding, credential_provider=None, context=None):
-            return {
-                "status": "completed",
-                "connector": {"id": "local_echo", "kind": "local_echo"},
-                "output": {"not_json": object()},
-            }
-
-        runtime = ConnectorRuntime([ExternalConnector(fixture.MANIFEST, execute)])
-
-        with self.assertRaisesRegex(
-            ConnectorExecutionError,
-            "external connector result must be JSON serializable",
-        ):
-            runtime.execute_connector(_local_echo_node())
+        with self.assertRaisesRegex(ConnectorExecutionError, "external connector result must be JSON serializable"):
+            _echo_reply({"not_json": object()})
 
     def test_external_connector_normalizes_unexpected_executor_failures(self):
         fixture = _load_local_echo_fixture()
@@ -688,46 +676,18 @@ class ConnectorTests(TestCase):
         self.assertNotIn(private_marker, str(raised.exception))
 
     def test_external_connector_direct_failed_result_keeps_immediate_contract(self):
-        fixture = _load_local_echo_fixture()
         private_marker = "provider-detail-visible-to-direct-caller"
-
-        def execute(_binding, credential_provider=None, context=None):
-            return {
-                "status": "failed",
-                "connector": {"id": "local_echo", "kind": "local_echo"},
-                "error": private_marker,
-                "output": {},
-            }
-
-        runtime = ConnectorRuntime([ExternalConnector(fixture.MANIFEST, execute)])
-        result = runtime.execute_connector(_local_echo_node())
+        result = _echo_reply({}, status="failed", error=private_marker)
 
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error"], private_marker)
         self.assertNotEqual(EXTERNAL_CONNECTOR_DURABLE_FAILURE, result["error"])
 
     def test_external_connector_direct_metadata_keeps_immediate_contract(self):
-        fixture = _load_local_echo_fixture()
         private_marker = "provider-payload-visible-to-direct-caller"
-
-        def execute(_binding, credential_provider=None, context=None):
-            return {
-                "status": "completed",
-                "connector": {"id": "local_echo", "kind": "local_echo"},
-                "output": {"provider_message": private_marker},
-                "audit": {"raw_provider_message": private_marker},
-                "input_mapping": {
-                    "status": "applied",
-                    "input_keys": [private_marker],
-                },
-                "credentials": {
-                    "status": "resolved",
-                    "handles": [private_marker],
-                },
-            }
-
-        runtime = ConnectorRuntime([ExternalConnector(fixture.MANIFEST, execute)])
-        result = runtime.execute_connector(_local_echo_node())
+        result = _echo_reply({"provider_message": private_marker}, audit={"raw_provider_message": private_marker},
+                             input_mapping={"status": "applied", "input_keys": [private_marker]},
+                             credentials={"status": "resolved", "handles": [private_marker]})
 
         self.assertEqual(result["output"]["provider_message"], private_marker)
         self.assertEqual(result["audit"]["raw_provider_message"], private_marker)
@@ -790,173 +750,62 @@ class ConnectorTests(TestCase):
         self.assertNotIn("unavailable", json.dumps(result))
 
     def test_http_connector_rejects_unknown_response_mode_before_network_call(self):
-        with patch("skill2workflow.connectors._open_http_request") as urlopen:
-            with self.assertRaisesRegex(
-                ConnectorExecutionError,
-                "request.response_mode must be full or metadata",
-            ):
-                execute_connector(
-                    _http_node(
-                        "http://127.0.0.1:1/not-called",
-                        response_mode="raw",
-                    )
-                )
-        urlopen.assert_not_called()
+        node = _http_node(UNUSED_URL, response_mode="raw")
+        self.assert_http_refused(node, "request.response_mode must be full or metadata")
 
     def test_http_connector_maps_context_input_into_body_without_mutating_binding(self):
-        server = LoopbackServer(_ConnectorRequestHandler)
-        node = _http_node(
-            server.url("/success"),
-            method="POST",
-            body={"source": "static"},
-            input_mapping=[
-                {"from": "/input/customer_id", "to": "/body/customer_id", "required": True},
-                {"from": "/input/account/tier", "to": "/body/account/tier", "required": True},
-            ],
-        )
-
-        try:
-            result = execute_connector(
-                node,
-                context={
-                    "input": {
-                        "customer_id": "customer_123",
-                        "account": {"tier": "gold"},
-                    }
-                },
-            )
-        finally:
-            server.close()
+        with LoopbackServer(_ConnectorRequestHandler) as server:
+            fields = {"customer_id": "customer_123", "account": {"tier": "gold"}}
+            mappings = [_mapping(name, "/body/" + name) for name in ("customer_id", "account/tier")]
+            node = _http_node(server.url("/success"), method="POST", body={"source": "static"}, input_mapping=mappings)
+            result = execute_connector(node, context={"input": fields})
 
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(
-            server.requests[0]["body"],
-            {
-                "source": "static",
-                "customer_id": "customer_123",
-                "account": {"tier": "gold"},
-            },
-        )
+        self.assertEqual(server.requests[0]["body"],
+                         {"source": "static", "customer_id": "customer_123", "account": {"tier": "gold"}})
         self.assertEqual(result["input_mapping"], {"status": "applied", "input_keys": ["account", "customer_id"]})
         self.assertEqual(node["connector"]["request"]["body"], {"source": "static"})
 
     def test_http_connector_maps_scalar_context_input_into_query_without_mutating_binding(self):
-        server = LoopbackServer(_ConnectorRequestHandler)
-        node = _http_node(
-            server.url("/success?existing=1"),
-            method="GET",
-            input_mapping=[
-                {"from": "/input/existing", "to": "/query/existing", "required": True},
-                {"from": "/input/customer_id", "to": "/query/customer_id", "required": True},
-                {"from": "/input/page", "to": "/query/page", "required": True},
-                {"from": "/input/active", "to": "/query/active", "required": True},
-            ],
-        )
-
-        try:
-            result = execute_connector(
-                node,
-                context={
-                    "input": {
-                        "existing": 2,
-                        "customer_id": "customer 123",
-                        "page": 2,
-                        "active": True,
-                    }
-                },
-            )
-        finally:
-            server.close()
+        with LoopbackServer(_ConnectorRequestHandler) as server:
+            path = "/success?existing=1"
+            fields = {"existing": 2, "customer_id": "customer 123", "page": 2, "active": True}
+            mappings = [_mapping(name, "/query/" + name) for name in fields]
+            node = _http_node(server.url(path), method="GET", input_mapping=mappings)
+            result = execute_connector(node, context={"input": fields})
 
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(
-            server.requests[0]["path"],
-            "/success?existing=2&customer_id=customer+123&page=2&active=true",
-        )
-        self.assertEqual(
-            result["input_mapping"],
-            {"status": "applied", "input_keys": ["active", "customer_id", "existing", "page"]},
-        )
-        self.assertEqual(node["connector"]["request"]["url"], server.url("/success?existing=1"))
+        self.assertEqual(server.requests[0]["path"], "/success?existing=2&customer_id=customer+123&page=2&active=true")
+        self.assertEqual(result["input_mapping"],
+                         {"status": "applied", "input_keys": ["active", "customer_id", "existing", "page"]})
+        self.assertEqual(node["connector"]["request"]["url"], server.url(path))
 
     def test_http_connector_rejects_non_scalar_query_mapping_value_before_network_call(self):
         with LoopbackServer(_ConnectorRequestHandler) as server:
-            with self.assertRaisesRegex(
-                ConnectorExecutionError,
-                "query input mapping value must be a string, number, or boolean",
-            ):
-                execute_connector(
-                    _http_node(
-                        server.url("/success"),
-                        input_mapping=[
-                            {"from": "/input/filter", "to": "/query/filter", "required": True}
-                        ],
-                    ),
-                    context={"input": {"filter": {"status": "open"}}},
-                )
-
+            node = _http_node(server.url("/success"), input_mapping=[_mapping("filter", "/query/filter")])
+            diagnostic = "query input mapping value must be a string, number, or boolean"
+            with self.assertRaisesRegex(ConnectorExecutionError, diagnostic):
+                execute_connector(node, context={"input": {"filter": {"status": "open"}}})
         self.assertEqual(server.requests, [])
 
     def test_http_connector_rejects_nested_query_mapping_target(self):
-        with self.assertRaisesRegex(
-            ConnectorExecutionError,
-            "to must be /query/<name>",
-        ):
-            execute_connector(
-                _http_node(
-                    "http://127.0.0.1:1/not-called",
-                    input_mapping=[
-                        {"from": "/input/customer_id", "to": "/query/filter/customer_id", "required": True}
-                    ],
-                ),
-                context={"input": {"customer_id": "customer_123"}},
-            )
+        node = _http_node(UNUSED_URL, input_mapping=[_mapping("customer_id", "/query/filter/customer_id")])
+        self.assert_http_refused(node, "to must be /query/<name>", context={"input": {"customer_id": "customer_123"}})
 
     def test_http_connector_rejects_malformed_query_mapping_url(self):
-        with self.assertRaisesRegex(
-            ConnectorExecutionError,
-            "http connector request.url is invalid",
-        ):
-            execute_connector(
-                _http_node(
-                    "http://[invalid",
-                    input_mapping=[
-                        {"from": "/input/page", "to": "/query/page", "required": True}
-                    ],
-                ),
-                context={"input": {"page": 2}},
-            )
+        node = _http_node("http://[invalid", input_mapping=[_mapping("page", "/query/page")])
+        self.assert_http_refused(node, "http connector request.url is invalid", context={"input": {"page": 2}})
 
     def test_http_connector_missing_required_input_mapping_fails_before_network_call(self):
         with LoopbackServer(_ConnectorRequestHandler) as server:
             with self.assertRaisesRegex(ConnectorExecutionError, "required input mapping value missing: /input/customer_id"):
-                execute_connector(
-                    _http_node(
-                        server.url("/success"),
-                        method="POST",
-                        body={"source": "static"},
-                        input_mapping=[
-                            {"from": "/input/customer_id", "to": "/body/customer_id", "required": True}
-                        ],
-                    ),
-                    context={"input": {}},
-                )
+                execute_connector(_customer_body(server, required=True), context={"input": {}})
 
         self.assertEqual(server.requests, [])
 
     def test_http_connector_optional_missing_input_mapping_keeps_static_body(self):
         with LoopbackServer(_ConnectorRequestHandler) as server:
-            result = execute_connector(
-                _http_node(
-                    server.url("/success"),
-                    method="POST",
-                    body={"source": "static"},
-                    input_mapping=[
-                        {"from": "/input/customer_id", "to": "/body/customer_id", "required": False}
-                    ],
-                ),
-                context={"input": {}},
-            )
+            result = execute_connector(_customer_body(server, required=False), context={"input": {}})
 
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["input_mapping"], {"status": "skipped", "input_keys": []})
@@ -1033,20 +882,7 @@ class ConnectorTests(TestCase):
             ({"method": "bad method"}, "request.method is invalid"),
         ]
 
-        for overrides, pattern in cases:
-            request = {"url": "http://127.0.0.1:1/not-called"}
-            request.update(overrides)
-            with self.subTest(overrides=overrides):
-                with patch("skill2workflow.connectors._open_http_request") as opener:
-                    with self.assertRaisesRegex(ConnectorExecutionError, pattern):
-                        execute_connector(
-                            {
-                                "id": "call_api",
-                                "type": "tool_call",
-                                "connector": {"id": "http", "kind": "http", "request": request},
-                            }
-                        )
-                opener.assert_not_called()
+        self.check_request_metadata(cases)
 
     def test_http_connector_rejects_oversized_request_metadata_before_network_call(self):
         cases = [
@@ -1064,20 +900,7 @@ class ConnectorTests(TestCase):
             ),
         ]
 
-        for overrides, pattern in cases:
-            request = {"url": "http://127.0.0.1:1/not-called"}
-            request.update(overrides)
-            with self.subTest(pattern=pattern):
-                with patch("skill2workflow.connectors._open_http_request") as opener:
-                    with self.assertRaisesRegex(ConnectorExecutionError, pattern):
-                        execute_connector(
-                            {
-                                "id": "call_api",
-                                "type": "tool_call",
-                                "connector": {"id": "http", "kind": "http", "request": request},
-                            }
-                        )
-                opener.assert_not_called()
+        self.check_request_metadata(cases)
 
     def test_wire_invalid_static_host_and_header_fail_before_credentials_and_transport(self):
         cases = (
@@ -1141,47 +964,15 @@ class ConnectorTests(TestCase):
         self.assertNotIn("private-token-canary", detail)
 
     def test_http_connector_rejects_non_json_body_before_network_call(self):
-        with self.assertRaisesRegex(
-            ConnectorExecutionError,
-            "^http connector request.body must be JSON serializable$",
-        ):
-            execute_connector(
-                _http_node(
-                    "http://127.0.0.1:1/not-called",
-                    method="POST",
-                    body={"not_json": object()},
-                )
-            )
-
-        # An unpaired surrogate fails while encoding the JSON string, after
-        # json.dumps has already accepted the value.  It must use the same
-        # fixed message rather than exposing the encoding exception.
-        with self.assertRaisesRegex(
-            ConnectorExecutionError,
-            "^http connector request.body must be JSON serializable$",
-        ):
-            execute_connector(
-                _http_node(
-                    "http://127.0.0.1:1/not-called",
-                    method="POST",
-                    body={"private": "\ud800"},
-                )
-            )
+        # JSON encoding rejects the object immediately and the surrogate when encoding its string.
+        for body in ({"not_json": object()}, {"private": "\ud800"}):
+            with self.subTest(field=next(iter(body))):
+                self.assert_http_refused(_http_node(UNUSED_URL, method="POST", body=body),
+                                         "^http connector request.body must be JSON serializable$")
 
     def test_http_connector_rejects_oversized_request_body_before_network_call(self):
-        oversized_body = {"payload": "x" * MAX_HTTP_PAYLOAD_BYTES}
-
-        with self.assertRaisesRegex(
-            ConnectorExecutionError,
-            f"http connector request body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes",
-        ):
-            execute_connector(
-                _http_node(
-                    "http://127.0.0.1:1/not-called",
-                    method="POST",
-                    body=oversized_body,
-                )
-            )
+        node = _http_node(UNUSED_URL, method="POST", body={"payload": "x" * MAX_HTTP_PAYLOAD_BYTES})
+        self.assert_http_refused(node, f"http connector request body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes")
 
     def test_http_connector_resolves_header_credentials_without_returning_secret(self):
         with LoopbackServer(_ConnectorRequestHandler) as server:
@@ -1550,6 +1341,15 @@ def _http_node(
     }
 
 
+def _mapping(name, destination, *, required=True):
+    return {"from": "/input/" + name, "to": destination, "required": required}
+
+
+def _customer_body(server, *, required):
+    return _http_node(server.url("/success"), method="POST", body={"source": "static"},
+                      input_mapping=[_mapping("customer_id", "/body/customer_id", required=required)])
+
+
 def _credential_http_node(url, handle="demo_api_token"):
     node = _http_node(url)
     node["connector"]["credentials"] = [
@@ -1586,6 +1386,17 @@ def _local_echo_node(handle="demo_api_token"):
             ],
         },
     }
+
+
+def _echo_reply(output, *, status="completed", **fields):
+    """Exercise result normalization through a registered extension using the real fixture manifest."""
+    fixture = _load_local_echo_fixture()
+
+    def execute(_binding, credential_provider=None, context=None):
+        return {"status": status, "connector": {"id": "local_echo", "kind": "local_echo"}, "output": output, **fields}
+
+    runtime = ConnectorRuntime([ExternalConnector(fixture.MANIFEST, execute)])
+    return runtime.execute_connector(_local_echo_node())
 
 
 def _load_local_echo_fixture():

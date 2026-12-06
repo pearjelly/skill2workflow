@@ -7,7 +7,6 @@ import signal
 import subprocess
 import sys
 import time
-from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -16,6 +15,23 @@ from .._json_values import load_bounded_json
 
 MAX_FRAME = 4 * 1024 * 1024
 
+
+def _reaped_group_is_gone(process):
+    # Darwin can deny signals while the group is in exit processing, before
+    # the leader is waitable. Never wait indefinitely after a denied kill.
+    try:
+        process.wait(timeout=0.1)
+    except subprocess.TimeoutExpired:
+        return False
+    # Reaping the leader does not establish that its descendants have exited.
+    # Only probe the number after reaping: it can now be reused.
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        pass
+    return False
 
 
 class RPCProcess:
@@ -120,8 +136,13 @@ class RPCProcess:
         self.closed = True
         if self.process is not None:
             # A child that exits before the response can still leave descendants.
-            with suppress(ProcessLookupError):
+            try:
                 os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                if not _reaped_group_is_gone(self.process):
+                    raise
             self.process.wait()
             self.process.stdin.close()
             self.process.stdout.close()

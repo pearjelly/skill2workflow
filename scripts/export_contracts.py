@@ -22,6 +22,8 @@ from pydantic import TypeAdapter
 SCHEMA_DIRECTORY = ROOT / "schemas"
 # Retain the stable repository path used by offline snapshot consumers.
 SNAPSHOT_SCHEMA = "control-snapshot-0.1.0.schema.json"
+SERVICE_CONFIG_SCHEMA = "service-config-0.2.0.schema.json"
+CHECKOUT_PROJECTIONS = (SNAPSHOT_SCHEMA, SERVICE_CONFIG_SCHEMA, *WORKFLOW_SCHEMAS.values())
 
 
 def standalone(schema, filename, title):
@@ -87,14 +89,14 @@ def service_config_schema():
                       "skill2workflow self-hosted service configuration")
 
 
-def checkout_projections(response_schemas):
+def contract_projections(response_schemas):
     schemas = {SNAPSHOT_SCHEMA: response_schemas[SNAPSHOT_SCHEMA]}
     schemas.update(retention_schemas())
     schemas.update(recurring_schedule_schemas())
     schemas.update(backup_schemas())
     marker_name = "state-layout-marker-0.1.0.schema.json"
     schemas[marker_name] = standalone(MARKER.json_schema(), marker_name, "skill2workflow SQLite state layout marker")
-    schemas["service-config-0.2.0.schema.json"] = service_config_schema()
+    schemas[SERVICE_CONFIG_SCHEMA] = service_config_schema()
     for version, name in WORKFLOW_SCHEMAS.items():
         schemas[name] = workflow_schema(version)
     return schemas
@@ -124,11 +126,12 @@ def diagnostic_files():
         yield stem + version + ".schema.json", payload.encode("utf-8")
 
 
-def standalone_files(projected, response_schemas):
+def standalone_files():
+    response_schemas = responses()
     files = {path.name: path.read_bytes() for path in SCHEMA_DIRECTORY.glob("*.schema.json")}
     files.update({name: schema_bytes(schema) for name, schema in response_schemas.items()})
     files.update(diagnostic_files())
-    files.update(projected)
+    files.update({name: schema_bytes(schema) for name, schema in contract_projections(response_schemas).items()})
     return files
 
 
@@ -149,9 +152,8 @@ def main():
     if args.openapi is not None:
         args.openapi.write_bytes(openapi_bytes())
         return 0
-    response_schemas = responses()
-    checkout = {name: schema_bytes(schema) for name, schema in checkout_projections(response_schemas).items()}
-    files = standalone_files(checkout, response_schemas)
+    files = standalone_files()
+    checkout = {name: files[name] for name in CHECKOUT_PROJECTIONS}
     inventory = "".join(f"{hashlib.sha256(payload).hexdigest()}  {name}\n" for name, payload in sorted(files.items()))
     wire = openapi_bytes()
     metadata = {"openapi.sha256": digest(wire), "standalone.sha256": digest(inventory.encode("utf-8"))}

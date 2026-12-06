@@ -22,7 +22,33 @@ from skill2workflow.external_connectors import load_external_connector
 ROOT = Path(__file__).resolve().parents[1]
 
 
+PROVIDER_URL = "https://open.feishu.cn/open-apis/task/v2/tasks"
+
+
+def _http_error(code, reason, stream):
+    return urllib_error.HTTPError(PROVIDER_URL, code, reason, {}, stream)
+
+
 class LarkTaskConnectorTests(TestCase):
+    def check_transport_failure(self, transport, expected, *private, token="local-lark-secret", closed=None):
+        runtime = _runtime(transport)
+        result = _execute_live(runtime, token=token)
+        self.assert_live_failure(result, expected, token, *private)
+        self.assertTrue(result["audit"]["idempotency_key_present"])
+        self.assertFalse(result["audit"]["lark_task_id_present"])
+        if closed is not None:
+            self.assertTrue(closed.close_attempted)
+        return result
+
+    def check_stream_failure(self, token, phase, expected, *, close_fails=False):
+        reason = "raw response read failure" if phase == "read" else "raw status failure"
+        failures = {phase + "_error": ValueError(f"{reason}: {token}")}
+        if close_fails:
+            failures["close_error"] = ValueError(f"raw close failure: {token}")
+        stream = _FakeResponse(**failures)
+        self.check_transport_failure(_FakeTransport(response=stream), expected, reason, "raw close failure",
+                                     token=token, closed=stream)
+
     def assert_live_failure(self, result, provider_status, *private_values):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["audit"]["provider_status"], provider_status)
@@ -54,19 +80,12 @@ class LarkTaskConnectorTests(TestCase):
         self.assertIn("dry-run-default", connector.manifest["description"])
 
     def test_lark_task_dry_run_returns_compact_metadata_without_payload_values(self):
-        runtime = ConnectorRuntime([_load_lark_task_connector()])
+        runtime = _runtime()
 
         result = runtime.execute_connector(
             _lark_task_node(),
             credential_provider=StaticCredentialProvider({"lark_bot_access_token": "local-lark-secret"}),
-            context={
-                "input": {
-                    "title": "Renewal risk follow-up",
-                    "description": "Customer ACME needs executive review",
-                    "assignee_open_id": "ou_123456",
-                    "due_at": "2026-07-09T09:00:00Z",
-                }
-            },
+            context={"input": _execution_context()["input"]},
         )
 
         self.assertEqual(result["status"], "completed")
@@ -99,14 +118,14 @@ class LarkTaskConnectorTests(TestCase):
         self.assertNotIn("2026-07-09T09:00:00Z", encoded)
 
     def test_lark_task_rejects_live_mode_and_missing_credentials(self):
-        runtime = ConnectorRuntime([_load_lark_task_connector()])
+        runtime = _runtime()
 
         with self.assertRaisesRegex(ConnectorExecutionError, "credential handle not found: lark_bot_access_token"):
             runtime.execute_connector(_lark_task_node(), context={"input": {"title": "Task"}})
 
     def test_lark_task_live_mode_requires_exact_environment_opt_in(self):
         transport = _FakeTransport()
-        runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
+        runtime = _runtime(transport)
 
         for value in (None, "", "true", "yes", "0"):
             environment = {} if value is None else {"SKILL2WORKFLOW_LARK_TASK_LIVE": value}
@@ -185,7 +204,7 @@ class LarkTaskConnectorTests(TestCase):
 
     def test_lark_task_live_mode_sends_fixed_redacted_idempotent_request(self):
         transport = _FakeTransport()
-        runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
+        runtime = _runtime(transport)
 
         result = _execute_live(runtime)
 
@@ -232,7 +251,7 @@ class LarkTaskConnectorTests(TestCase):
 
     def test_lark_task_live_mode_resolves_only_approved_credential_handle(self):
         transport = _FakeTransport()
-        runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
+        runtime = _runtime(transport)
         node = _lark_task_node(mode="live")
         node["connector"]["credentials"].append(
             {
@@ -273,16 +292,8 @@ class LarkTaskConnectorTests(TestCase):
 
         for status, payload, expected_status in cases:
             with self.subTest(status=status, expected_status=expected_status):
-                transport = _FakeTransport(status=status, payload=payload)
-                runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
-                result = _execute_live(runtime)
-
-                self.assert_live_failure(
-                    result, expected_status,
-                    "local-lark-secret", "raw-", "not-json-provider-body",
-                )
-                self.assertTrue(result["audit"]["idempotency_key_present"])
-                self.assertFalse(result["audit"]["lark_task_id_present"])
+                result = self.check_transport_failure(_FakeTransport(status=status, payload=payload),
+                                                      expected_status, "raw-", "not-json-provider-body")
                 self.assertEqual(result["output"], result["audit"])
 
     def test_lark_task_live_mode_normalizes_timeout_and_malformed_success(self):
@@ -290,18 +301,9 @@ class LarkTaskConnectorTests(TestCase):
             (_FakeTransport(error=TimeoutError("raw timeout body")), "timeout"),
             (_FakeTransport(error=urllib_error.URLError(socket.timeout("raw socket timeout"))), "timeout"),
             (_FakeTransport(error=urllib_error.URLError("raw network failure")), "provider_unavailable"),
-            (
-                _FakeTransport(
-                    error=urllib_error.HTTPError(
-                        "https://open.feishu.cn/open-apis/task/v2/tasks",
-                        403,
-                        "raw http reason",
-                        {},
-                        io.BytesIO(b'{"code":1470403,"msg":"raw-http-body"}'),
-                    )
-                ),
-                "permission_denied",
-            ),
+            (_FakeTransport(error=_http_error(403, "raw http reason",
+                                              io.BytesIO(b'{"code":1470403,"msg":"raw-http-body"}'))),
+             "permission_denied"),
             (_FakeTransport(payload=b"not-json-success-body"), "malformed_response"),
             (_FakeTransport(payload={"code": 0, "data": {}}), "malformed_response"),
             (_FakeTransport(payload={"code": 0, "data": {"task": {"guid": ""}}}), "malformed_response"),
@@ -309,61 +311,23 @@ class LarkTaskConnectorTests(TestCase):
 
         for transport, expected_status in cases:
             with self.subTest(expected_status=expected_status):
-                runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
-                result = _execute_live(runtime)
-
-                self.assert_live_failure(
-                    result, expected_status,
-                    "local-lark-secret", "raw timeout body", "raw socket timeout", "raw network failure",
-                    "raw http reason", "raw-http-body", "not-json-success-body",
-                )
-                self.assertTrue(result["audit"]["idempotency_key_present"])
-                self.assertFalse(result["audit"]["lark_task_id_present"])
+                self.check_transport_failure(transport, expected_status, "raw timeout body", "raw socket timeout",
+                                             "raw network failure", "raw http reason", "raw-http-body",
+                                             "not-json-success-body")
 
     def test_lark_task_live_mode_normalizes_response_read_failures_and_closes(self):
-        timeout_response = _FakeResponse(
-            200,
-            {},
-            error=TimeoutError("raw response read timeout"),
-        )
-        http_error_body = _ReadErrorBody(
-            urllib_error.URLError(socket.timeout("raw http error read timeout"))
-        )
-        http_error = urllib_error.HTTPError(
-            "https://open.feishu.cn/open-apis/task/v2/tasks",
-            503,
-            "raw http error reason",
-            {},
-            http_error_body,
-        )
-        url_error_response = _FakeResponse(
-            200,
-            {},
-            error=urllib_error.URLError("raw response read network failure"),
-        )
-        cases = [
-            (_FakeTransport(response=timeout_response), timeout_response, "timeout"),
-            (_FakeTransport(error=http_error), http_error_body, "timeout"),
-            (
-                _FakeTransport(response=url_error_response),
-                url_error_response,
-                "provider_unavailable",
-            ),
-        ]
-
-        for transport, close_target, expected_status in cases:
-            with self.subTest(expected_status=expected_status):
-                runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
-                result = _execute_live(runtime)
-
-                self.assert_live_failure(
-                    result, expected_status,
-                    "local-lark-secret", "raw response read timeout", "raw http error read timeout",
-                    "raw http error reason", "raw response read network failure",
-                )
-                self.assertTrue(result["audit"]["idempotency_key_present"])
-                self.assertFalse(result["audit"]["lark_task_id_present"])
-                self.assertTrue(close_target.closed)
+        private = ("raw response read timeout", "raw http error read timeout", "raw http error reason",
+                   "raw response read network failure")
+        for failure, http_error, expected in (
+            (TimeoutError(private[0]), False, "timeout"),
+            (urllib_error.URLError(socket.timeout(private[1])), True, "timeout"),
+            (urllib_error.URLError(private[3]), False, "provider_unavailable"),
+        ):
+            with self.subTest(expected_status=expected, http_error=http_error):
+                stream = _FakeResponse(read_error=failure)
+                transport = (_FakeTransport(error=_http_error(503, private[2], stream)) if http_error
+                             else _FakeTransport(response=stream))
+                self.check_transport_failure(transport, expected, *private, closed=stream)
 
     def test_lark_task_live_mode_normalizes_ordinary_transport_failures_without_leakage(self):
         token = "dummy-transport-token"
@@ -371,30 +335,16 @@ class LarkTaskConnectorTests(TestCase):
         def transport(request, timeout):
             raise ValueError(f"raw transport failure: {request.get_header('Authorization')}")
 
-        runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
+        runtime = _runtime(transport)
         result = _execute_live(runtime, token=token)
 
         self.assert_live_failure(result, "provider_unavailable", token, "raw transport failure")
 
     def test_lark_task_live_mode_normalizes_ordinary_response_read_failures_and_closes(self):
-        token = "dummy-read-token"
-        response = _FakeResponse(200, {}, error=ValueError(f"raw response read failure: {token}"))
-        runtime = ConnectorRuntime([_load_lark_task_connector(_FakeTransport(response=response))])
-
-        result = _execute_live(runtime, token=token)
-
-        self.assert_live_failure(result, "provider_unavailable", token, "raw response read failure")
-        self.assertTrue(response.closed)
+        self.check_stream_failure("dummy-read-token", "read", "provider_unavailable")
 
     def test_lark_task_live_mode_normalizes_ordinary_status_failures_and_closes(self):
-        token = "dummy-status-token"
-        response = _StatusErrorResponse(ValueError(f"raw status failure: {token}"))
-        runtime = ConnectorRuntime([_load_lark_task_connector(_FakeTransport(response=response))])
-
-        result = _execute_live(runtime, token=token)
-
-        self.assert_live_failure(result, "malformed_response", token, "raw status failure")
-        self.assertTrue(response.closed)
+        self.check_stream_failure("dummy-status-token", "status", "malformed_response")
 
     def test_lark_task_live_mode_normalizes_request_construction_failures_without_leakage(self):
         token = "dummy-construction-token"
@@ -412,107 +362,41 @@ class LarkTaskConnectorTests(TestCase):
         self.assert_live_failure(result, "credential_failed", token, "raw request construction failure")
 
     def test_lark_task_live_mode_normalizes_read_and_close_failures_without_leakage(self):
-        token = "dummy-read-close-token"
-        response = _CloseErrorResponse(
-            read_error=ValueError(f"raw response read failure: {token}"),
-            close_error=ValueError(f"raw close failure: {token}"),
-        )
-        runtime = ConnectorRuntime([_load_lark_task_connector(_FakeTransport(response=response))])
-
-        result = _execute_live(runtime, token=token)
-
-        self.assert_live_failure(
-            result, "provider_unavailable",
-            token, "raw response read failure", "raw close failure",
-        )
-        self.assertTrue(response.close_attempted)
+        self.check_stream_failure("dummy-read-close-token", "read", "provider_unavailable", close_fails=True)
 
     def test_lark_task_live_mode_normalizes_status_and_close_failures_without_leakage(self):
-        token = "dummy-status-close-token"
-        response = _CloseErrorResponse(
-            status_error=ValueError(f"raw status failure: {token}"),
-            close_error=ValueError(f"raw close failure: {token}"),
-        )
-        runtime = ConnectorRuntime([_load_lark_task_connector(_FakeTransport(response=response))])
-
-        result = _execute_live(runtime, token=token)
-
-        self.assert_live_failure(result, "malformed_response", token, "raw status failure", "raw close failure")
-        self.assertTrue(response.close_attempted)
+        self.check_stream_failure("dummy-status-close-token", "status", "malformed_response", close_fails=True)
 
     def test_lark_task_live_mode_normalizes_http_error_code_and_close_failures_without_leakage(self):
         token = "dummy-http-close-token"
-        body = _CloseErrorBody(ValueError(f"raw close failure: {token}"))
-        error = urllib_error.HTTPError(
-            "https://open.feishu.cn/open-apis/task/v2/tasks",
-            _IntErrorCode(ValueError(f"raw http status failure: {token}")),
-            "raw http error reason",
-            {},
-            body,
-        )
-        runtime = ConnectorRuntime([_load_lark_task_connector(_FakeTransport(error=error))])
-
-        result = _execute_live(runtime, token=token)
-
-        self.assert_live_failure(
-            result, "malformed_response",
-            token, "raw http status failure", "raw close failure",
-        )
-        self.assertTrue(body.close_attempted)
+        body = _FakeResponse(close_error=ValueError(f"raw close failure: {token}"))
+        code = _IntErrorCode(ValueError(f"raw http status failure: {token}"))
+        error = _http_error(code, "raw http error reason", body)
+        self.check_transport_failure(_FakeTransport(error=error), "malformed_response", "raw http status failure",
+                                     "raw close failure", token=token, closed=body)
 
     def test_lark_task_live_mode_requires_2xx_for_provider_success(self):
-        cases = [
-            (401, "authorization_failed"),
-            (403, "permission_denied"),
-            (429, "rate_limited"),
-            (500, "provider_unavailable"),
-        ]
-
-        for status, expected_status in cases:
-            with self.subTest(status=status, expected_status=expected_status):
-                transport = _FakeTransport(
-                    status=status,
-                    payload={
-                        "code": 0,
-                        "msg": "raw false success detail",
-                        "data": {"task": {"guid": "raw-false-success-guid"}},
-                    },
-                )
-                runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
-                result = _execute_live(runtime)
-
-                self.assert_live_failure(
-                    result, expected_status,
-                    "raw false success detail", "raw-false-success-guid",
-                )
-                self.assertTrue(result["audit"]["idempotency_key_present"])
-                self.assertFalse(result["audit"]["lark_task_id_present"])
+        payload = {"code": 0, "msg": "raw false success detail", "data": {"task": {"guid": "raw-false-success-guid"}}}
+        for status, expected in ((401, "authorization_failed"), (403, "permission_denied"), (429, "rate_limited"),
+                                 (500, "provider_unavailable")):
+            with self.subTest(status=status, expected_status=expected):
+                self.check_transport_failure(_FakeTransport(status=status, payload=payload), expected,
+                                             "raw false success detail", "raw-false-success-guid")
 
     def test_lark_task_live_preflight_failures_never_call_transport(self):
         missing_execution = {"input": dict(_execution_context()["input"])}
         invalid_due = json.loads(json.dumps(_execution_context()))
         invalid_due["input"]["due_at"] = "2026-07-09T09:00:00"
-        cases = [
-            (
-                missing_execution,
-                StaticCredentialProvider({"lark_bot_access_token": "secret"}),
-                "validation_failed",
-                False,
-            ),
-            (
-                invalid_due,
-                StaticCredentialProvider({"lark_bot_access_token": "secret"}),
-                "validation_failed",
-                False,
-            ),
-            (_execution_context(), StaticCredentialProvider({}), "credential_failed", True),
-        ]
+        valid = {"lark_bot_access_token": "secret"}
+        cases = [(missing_execution, valid, "validation_failed", False),
+                 (invalid_due, valid, "validation_failed", False),
+                 (_execution_context(), {}, "credential_failed", True)]
 
         for context, provider, expected_status, idempotency_key_present in cases:
             with self.subTest(expected_status=expected_status):
                 transport = _FakeTransport()
-                runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
-                result = _execute_live(runtime, provider=provider, context=context)
+                runtime = _runtime(transport)
+                result = _execute_live(runtime, provider=StaticCredentialProvider(provider), context=context)
 
                 self.assert_live_failure(result, expected_status, "secret")
                 self.assertEqual(
@@ -524,7 +408,7 @@ class LarkTaskConnectorTests(TestCase):
 
     def test_lark_task_client_token_is_stable_per_execution_identity(self):
         transport = _FakeTransport()
-        runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
+        runtime = _runtime(transport)
 
         _execute_live(runtime)
         _execute_live(runtime)
@@ -541,7 +425,7 @@ class LarkTaskConnectorTests(TestCase):
     def test_lark_task_missing_mode_remains_dry_run(self):
         node = _lark_task_node()
         del node["connector"]["mode"]
-        runtime = ConnectorRuntime([_load_lark_task_connector()])
+        runtime = _runtime()
 
         result = runtime.execute_connector(
             node,
@@ -553,6 +437,10 @@ class LarkTaskConnectorTests(TestCase):
 
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["audit"]["mode"], "dry_run")
+
+
+def _runtime(transport=None):
+    return ConnectorRuntime([_load_lark_task_connector(transport)])
 
 
 def _execute_live(runtime, *, node=None, context=None, provider=None, token="local-lark-secret"):
@@ -589,51 +477,11 @@ def _load_lark_task_connector(transport=None, *, in_process=False):
 
 
 class _FakeResponse:
-    def __init__(self, status, payload, error=None):
-        self.status = status
-        self._payload = payload
-        self.error = error
-        self.closed = False
+    """A provider stream can fail while reading its status, its bytes or during closure."""
 
-    def read(self):
-        if self.error is not None:
-            raise self.error
-        if isinstance(self._payload, bytes):
-            return self._payload
-        return json.dumps(self._payload).encode("utf-8")
-
-    def close(self):
-        self.closed = True
-
-
-class _ReadErrorBody:
-    def __init__(self, error):
-        self.error = error
-        self.closed = False
-
-    def read(self):
-        raise self.error
-
-    def close(self):
-        self.closed = True
-
-
-class _StatusErrorResponse:
-    def __init__(self, error):
-        self.error = error
-        self.closed = False
-
-    @property
-    def status(self):
-        raise self.error
-
-    def close(self):
-        self.closed = True
-
-
-class _CloseErrorResponse:
-    def __init__(self, status=200, read_error=None, status_error=None, close_error=None):
+    def __init__(self, status=200, payload=None, *, read_error=None, status_error=None, close_error=None):
         self._status = status
+        self.payload = payload
         self.read_error = read_error
         self.status_error = status_error
         self.close_error = close_error
@@ -648,22 +496,14 @@ class _CloseErrorResponse:
     def read(self):
         if self.read_error is not None:
             raise self.read_error
-        return b"{}"
+        if isinstance(self.payload, bytes):
+            return self.payload
+        return json.dumps(self.payload).encode("utf-8")
 
     def close(self):
         self.close_attempted = True
         if self.close_error is not None:
             raise self.close_error
-
-
-class _CloseErrorBody:
-    def __init__(self, close_error):
-        self.close_error = close_error
-        self.close_attempted = False
-
-    def close(self):
-        self.close_attempted = True
-        raise self.close_error
 
 
 class _IntErrorCode:

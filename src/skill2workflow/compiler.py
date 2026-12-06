@@ -95,10 +95,12 @@ def _compile_workflow(ir, *, legacy_inference=False, invalid=None):
                 raise ValueError("Invalid Skill step annotation")
             config = {k: v for k, v in explicit_connector.items() if k not in {"id", "kind"}}
             explicit_connector = skill_http_binding(explicit_connector["id"], config)
-            errors: List[ValidationError] = []
-            _validate_connector_binding({"id": node_id, "type": explicit_type, "connector": explicit_connector}, index, errors)
-            if errors:
-                raise ValueError("Invalid Skill step annotation")
+            # HTTP actions already admitted the complete binding. The narrower
+            # assertion syntax admits query targets before checking DSL sources and origins.
+            if explicit_connector["id"] == "http_assert":
+                findings = _request_findings(explicit_connector["request"], index, node_id)
+                if next(findings, None) is not None:
+                    raise ValueError("Invalid Skill step annotation")
         elif explicit_type is not None and explicit_type not in {"human_gate", "step", "decision", "parallel", "for_each", "sub_workflow", "wait_signal", "timer"}:
             raise ValueError("Unsupported explicit Skill step type")
         inferred_type, term = classify_step(f"{title} {detail}")
@@ -340,6 +342,9 @@ def _validate_workflow_document(workflow: object, legacy_diagnostics: bool) -> L
         return errors
 
     invalid_fields = {tuple(issue["path"]) for issue in typed_errors}
+    # A successful Request shape already established all mapping fields. Revisit a
+    # rejected shape for the older DSL's field order and narrower diagnostics.
+    invalid_requests = {p[1] for p in invalid_fields if p[:1] == ("nodes",) and p[2:4] == ("connector", "request")}
     node_ids = [node.get("id") for node in nodes if isinstance(node, dict)]
     if len(node_ids) != len(set(node_ids)):
         errors.append(_validation_error("duplicate_node_id", "node ids must be unique", ["nodes"]))
@@ -412,7 +417,7 @@ def _validate_workflow_document(workflow: object, legacy_diagnostics: bool) -> L
             )
         if node.get("retry") is not None:
             _retry_diagnostics(node["retry"], ("nodes", index, "retry"), invalid_fields, errors)
-        _validate_connector_binding(node, index, errors)
+        errors.extend(_connector_findings(node, index, request_shape_checked=index not in invalid_requests))
         if isinstance(node.get("connector"), dict) and node["connector"].get("kind") == "agent":
             errors.extend(agent_node_errors(node, index, workflow.get("schema_version")))
         elif node_type == "tool_call" and workflow.get("schema_version") == "0.3.0" and "output_schema" in node:
@@ -531,52 +536,6 @@ def _validate_transition_edges(node_map, matched, decisions, indexes, errors):
                                                 ["nodes", indexes[source], field]))
 
 
-def _validate_connector_binding(
-    node: Dict[str, Any],
-    index: int,
-    errors: List[ValidationError],
-) -> None:
-    node_type = node.get("type")
-    connector = node.get("connector")
-    if node_type == "tool_call" and not connector:
-        errors.append(
-            _validation_error(
-                "connector_binding_missing",
-                f"{node.get('id')} tool_call must define connector.id",
-                ["nodes", index, "connector"],
-            )
-        )
-        return
-    if connector is None:
-        return
-    if not isinstance(connector, dict):
-        errors.append(
-            _validation_error(
-                "connector_binding_invalid",
-                f"{node.get('id')} connector must be an object",
-                ["nodes", index, "connector"],
-            )
-        )
-        return
-    if not connector.get("id"):
-        errors.append(
-            _validation_error(
-                "connector_binding_missing",
-                f"{node.get('id')} connector.id is required",
-                ["nodes", index, "connector", "id"],
-            )
-        )
-    if connector.get("id") in ("http", "http_assert"):
-        _validate_http_connector_request(node, index, connector, errors)
-    if connector.get("id") == "http_assert":
-        message = validate_http_assertion_binding(connector)
-        if node_type != "tool_call" or message:
-            errors.append(_validation_error(
-                "http_assertion_invalid", message or "http assertion requires a tool_call node",
-                ["nodes", index, "connector"],
-            ))
-
-
 _POLICY_NUMBERS = {
     "max_attempts": ("retry_max_attempts_invalid", "retry.max_attempts must be a non-negative integer"),
     "backoff_ms": ("retry_backoff_invalid", f"retry.backoff_ms must be an integer between 0 and {MAX_RETRY_BACKOFF_MS}"),
@@ -606,63 +565,67 @@ def _retry_diagnostics(retry, path, invalid_fields, errors):
             _policy_number(retry, key, path, invalid_fields, errors)
 
 
-def _validate_http_connector_request(
-    node: Dict[str, Any],
-    index: int,
-    connector: Dict[str, Any],
-    errors: List[ValidationError],
-) -> None:
-    request = connector.get("request")
-    if not isinstance(request, dict):
-        errors.append(_validation_error(
-            "connector_request_missing",
-            f"{node.get('id')} {connector.get('id')} connector requires connector.request. "
-            f"{source_field_hint(node, index, 'connector', 'request')} "
-            "Set request to an object with a url for the intended HTTP(S) endpoint.",
-            ["nodes", index, "connector", "request"],
-        ))
+def _connector_findings(node, index, *, request_shape_checked):
+    """Translate connector findings into this node's ordered DSL diagnostics."""
+    connector = node.get("connector")
+    node_id, tool = node.get("id"), node.get("type") == "tool_call"
+    if not tool and connector is None:
         return
+    path = ["nodes", index, "connector"]
+    if tool and not connector:
+        yield _validation_error("connector_binding_missing", f"{node_id} tool_call must define connector.id", path)
+        return
+    if not isinstance(connector, dict):
+        yield _validation_error("connector_binding_invalid", f"{node_id} connector must be an object", path)
+        return
+    kind = connector.get("id")
+    if not kind:
+        yield _validation_error("connector_binding_missing", f"{node_id} connector.id is required", [*path, "id"])
+    if kind in ("http", "http_assert"):
+        request = connector.get("request")
+        if not isinstance(request, dict):
+            yield _validation_error(
+                "connector_request_missing", f"{node_id} {kind} connector requires connector.request. "
+                f"{source_field_hint(node, index, 'connector', 'request')} "
+                "Set request to an object with a url for the intended HTTP(S) endpoint.", [*path, "request"],
+            )
+        else:
+            yield from _request_findings(request, index, node_id, shape_checked=request_shape_checked)
+    if kind == "http_assert":
+        message = validate_http_assertion_binding(connector)
+        if message or not tool:
+            yield _validation_error("http_assertion_invalid", message or "http assertion requires a tool_call node", path)
+
+
+def _request_findings(request, index, node_id, *, shape_checked=False):
+    path = ["nodes", index, "connector", "request"]
+    label = f"{node_id} connector.request"
     if "allowed_origins" in request:
-        _validate_http_allowed_origins(node, index, request.get("allowed_origins"), errors)
-    if "response_mode" in request:
-        response_mode = request.get("response_mode")
-        if not isinstance(response_mode, str) or response_mode not in {"full", "metadata"}:
-            errors.append(
-                _validation_error(
-                    "response_mode_invalid",
-                    f"{node.get('id')} connector.request.response_mode must be full or metadata",
-                    ["nodes", index, "connector", "request", "response_mode"],
-                )
-            )
-    if "input_mapping" not in request:
+        yield from _origin_findings(request["allowed_origins"], [*path, "allowed_origins"], label + ".allowed_origins")
+    if shape_checked:
         return
-    input_mapping = request.get("input_mapping")
-    path = ["nodes", index, "connector", "request", "input_mapping"]
-    if not isinstance(input_mapping, list):
-        errors.append(
-            _validation_error(
-                "input_mapping_invalid",
-                f"{node.get('id')} connector.request.input_mapping must be a list",
-                path,
-            )
-        )
+    mode = request.get("response_mode", "full")
+    if mode not in ("full", "metadata"):
+        yield _validation_error("response_mode_invalid", f"{label}.response_mode must be full or metadata", [*path, "response_mode"])
+    mappings = request.get("input_mapping", [])
+    path = [*path, "input_mapping"]
+    label += ".input_mapping"
+    if not isinstance(mappings, list):
+        yield _validation_error("input_mapping_invalid", f"{label} must be a list", path)
         return
-    for mapping_index, mapping in enumerate(input_mapping):
-        location = f"{node.get('id')} connector.request.input_mapping[{mapping_index}]"
+    for index, mapping in enumerate(mappings):
         for code, field, reason in http_mapping_issues(mapping):
-            suffix = [field] if field else []
-            label = location + ("." + field if field else "")
-            errors.append(_validation_error(code, f"{label} {reason}", path + [mapping_index, *suffix]))
+            location = f"{label}[{index}]" + ("." + field if field else "")
+            target = [*path, index, field] if field else [*path, index]
+            yield _validation_error(code, f"{location} {reason}", target)
 
 
-def _validate_http_allowed_origins(node, index, origins, errors):
-    path = ["nodes", index, "connector", "request", "allowed_origins"]
-    label = f"{node.get('id')} connector.request.allowed_origins"
+def _origin_findings(origins, path, label):
     if not isinstance(origins, list) or not origins:
-        errors.append(_validation_error("allowed_origins_invalid", f"{label} must be a non-empty list", path))
+        yield _validation_error("allowed_origins_invalid", f"{label} must be a non-empty list", path)
         return
     if len(origins) > MAX_HTTP_ALLOWED_ORIGINS:
-        errors.append(_validation_error("allowed_origins_too_many", f"{label} must contain at most {MAX_HTTP_ALLOWED_ORIGINS} entries", path))
+        yield _validation_error("allowed_origins_too_many", f"{label} must contain at most {MAX_HTTP_ALLOWED_ORIGINS} entries", path)
     for position, origin in enumerate(origins[:MAX_HTTP_ALLOWED_ORIGINS]):
         if isinstance(origin, str):
             try:
@@ -672,7 +635,7 @@ def _validate_http_allowed_origins(node, index, origins, errors):
                 reason = "must be an http/https origin without userinfo, query, or fragment"
         else:
             reason = "must be an origin string"
-        errors.append(_validation_error("allowed_origin_entry_invalid", f"{label}[{position}] {reason}", path + [position]))
+        yield _validation_error("allowed_origin_entry_invalid", f"{label}[{position}] {reason}", [*path, position])
 
 
 def _validation_error(code: str, message: str, path: List[object]) -> ValidationError:

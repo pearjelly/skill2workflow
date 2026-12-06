@@ -1,5 +1,4 @@
 import copy
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -7,11 +6,11 @@ from unittest import TestCase
 from jsonschema import Draft202012Validator
 from pydantic import TypeAdapter, ValidationError
 
-from scripts.export_contracts import recurring_schedule_schemas
 from skill2workflow.api.app import create_app
 from skill2workflow.domain.requests import NewSchedule, OPERATIONS
 from skill2workflow.schedules import RecurringScheduleStore, normalize_recurring_schedule_definition, normalize_schedule_definition
 from tests.support.runtime import serving_address
+from tests.support.schemas import load_schema
 from tests.test_schedules import _schedule_definition
 from tests.test_service import AUTH_TOKEN, _patch_json, _post_json, _service_config
 from tests.test_cron_schedules import _calendar
@@ -44,10 +43,7 @@ class ScheduleDefinitionContractTests(TestCase):
             ("0.3.0", _calendar("15 9 * * MON", "Asia/Shanghai", "2099-01-01T00:00:00Z"),
              ({"jitter_seconds": 60}, {"concurrency_policy": "unknown"}, {"interval_seconds": 30})),
         ):
-            filename = f"recurring-schedule-{version}.schema.json"
-            schema = json.loads((Path(__file__).resolve().parents[1]/"schemas"/filename).read_bytes())
-            self.assertEqual(schema, recurring_schedule_schemas()[filename])
-            schema = Draft202012Validator(schema)
+            schema = Draft202012Validator(load_schema(f"recurring-schedule-{version}.schema.json"))
             for patch in ({}, *changes):
                 with self.subTest(version=version, patch=patch):
                     definition = copy.deepcopy(valid)
@@ -65,14 +61,13 @@ class ScheduleDefinitionContractTests(TestCase):
     def test_openapi_create_and_replace_publish_both_standalone_versions_with_their_exact_fields(self):
         api = create_app().openapi()
         schemas = api["components"]["schemas"]
-        published = recurring_schedule_schemas()
         for method, path in (("post", "/api/v1/recurring-schedules"), ("put", "/api/v1/recurring-schedules/{schedule_id}")):
             body = api["paths"][path][method]["requestBody"]["content"]["application/json"]["schema"]
             definition = body["properties"]["schedule"]
             self.assertEqual(definition["discriminator"]["propertyName"], "schema_version")
             self.assertEqual(len(definition["oneOf"]), 2)
             for version in ("0.2.0", "0.3.0"):
-                standalone = published[f"recurring-schedule-{version}.schema.json"]
+                standalone = load_schema(f"recurring-schedule-{version}.schema.json")
                 pointer = definition["discriminator"]["mapping"][f"skill2workflow-schedule-{version}"]
                 model = schemas[pointer.rsplit("/", 1)[1]]
                 self.assertEqual(model["allOf"], standalone["allOf"])

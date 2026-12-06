@@ -23,7 +23,9 @@ from .domain.backup import (
     WORKSPACE_BACKUP_SCHEMA_VERSION, WORKSPACE_MEMBER_KINDS, BackupManifest, WorkspaceBackupManifest,
     LocalBackupInventory, LocalBackupPlan, workflow_artifact_path,
 )
-from .domain.inventory import BackupInventory, BackupPage
+from .domain.inventory import (
+    MAX_REMOTE_BACKUP_INVENTORY_ITEMS, MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS, BackupInventory, BackupPage,
+)
 from .domain.operations import BackupPlanCounts, BackupRetentionPlan
 from .persistence.windows import read_snapshot, validate_limit
 from .persistence import schema, snapshot_shapes
@@ -64,8 +66,6 @@ _BACKUP_DIR_FD = (
     and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
 )
 _BACKUP_SCAN_FD = _BACKUP_DIR_FD and os.scandir in os.supports_fd
-MAX_REMOTE_BACKUP_INVENTORY_ITEMS = 100
-MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS = 100
 STATE_LAYOUT_VERSION = CURRENT_STATE_LAYOUT_VERSION
 _DATABASES = ("control.sqlite3", "runs.sqlite3", "scheduler.sqlite3")
 # Historical split files need only the original tables. Validate newer

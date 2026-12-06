@@ -27,6 +27,7 @@ class ExportedContractTests(TestCase):
 
     def test_standalone_contracts_export_to_an_independent_directory(self):
         from skill2workflow.api.__main__ import openapi_bytes
+        from scripts.export_contracts import CHECKOUT_PROJECTIONS
         from scripts.response_schemas import responses
 
         root = Path(__file__).resolve().parents[1]
@@ -42,6 +43,14 @@ class ExportedContractTests(TestCase):
                     self.assertEqual(json.loads((destination / name).read_bytes()), contract)
             for name in ("workflow.schema.json", "service-config-0.2.0.schema.json", "skill-compile-diagnostic-0.1.0.schema.json"):
                 self.assertEqual((destination / name).read_bytes(), (root / "schemas" / name).read_bytes())
+            for name in (
+                "state-backup-manifest-0.1.0", "state-backup-manifest-0.2.0", "state-layout-marker-0.1.0",
+                "recurring-schedule-0.2.0", "recurring-schedule-0.3.0", "backup-retention-policy-0.1.0",
+                "retention-policy-0.1.0", "retention-policy-0.2.0", "retention-policy-0.3.0",
+            ):
+                filename = name + ".schema.json"
+                self.assertTrue((destination / filename).is_file())
+                self.assertNotIn(filename, CHECKOUT_PROJECTIONS)
             inventory = "".join(f"{sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
                                 for path in sorted(destination.glob("*.schema.json")))
             expected = sha256(inventory.encode("utf-8")).hexdigest() + "\n"
@@ -52,13 +61,11 @@ class ExportedContractTests(TestCase):
         from skill2workflow.domain.requests import RETENTION_POLICY
         from skill2workflow.retention import normalize_retention_policy
         from jsonschema import Draft202012Validator
-        from scripts.export_contracts import retention_schemas
-        exported = retention_schemas()
+        from tests.support.schemas import load_schema
         for minor, runs in enumerate((["completed", "failed"], ["completed", "failed", "cancelled"],
                                       ["completed", "failed", "cancelled", "interrupted"]), start=1):
             version = f"0.{minor}.0"
-            schema = json.loads((Path(__file__).resolve().parents[1] / "schemas" / f"retention-policy-{version}.schema.json").read_bytes())
-            self.assertEqual(schema, exported[f"retention-policy-{version}.schema.json"])
+            schema = load_schema(f"retention-policy-{version}.schema.json")
             policy = {"schema_version": "skill2workflow-retention-policy-" + version, "retention": {
                 "delete_before": "2030-01-01T01:00:00+01:00", "terminal_run_statuses": runs,
                 "terminal_dispatch_statuses": ["completed", "failed", "skipped", "uncertain"]}}

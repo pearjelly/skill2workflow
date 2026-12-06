@@ -6,7 +6,7 @@ This is a data-minimization primitive, not a legal retention policy generator. T
 
 ## Fixed Policy Contract
 
-The current machine-readable contract is [`schemas/retention-policy-0.3.0.schema.json`](../schemas/retention-policy-0.3.0.schema.json):
+The current machine-readable contract, `retention-policy-0.3.0.schema.json`, is available in the [standalone schema export](reference.md#standalone-json-schemas). It accepts a policy such as the following.
 
 ```json
 {

@@ -3,7 +3,7 @@ import re
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlsplit
 
-from ..backup import MAX_REMOTE_BACKUP_INVENTORY_ITEMS, MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS
+from ..domain.inventory import MAX_REMOTE_BACKUP_INVENTORY_ITEMS, MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS
 from ..domain.explanation_page import MAX_PAGE_GRAPH_NODES, PAGE_SIZE
 from ..dashboard import MAX_AUDIT_EVENT_LIST_ITEMS, MAX_RECURRING_SCHEDULE_DISPATCH_PAGE_ITEMS, MAX_RUN_PAGE_ITEMS
 

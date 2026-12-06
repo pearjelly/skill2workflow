@@ -139,10 +139,9 @@ class PublishedFieldContractTests(TestCase):
         self.check_fields("backup-retention-plan-0.1.0", [("properties/blocking_reasons/items/enum", ["inventory_truncated"])])
         self.check_fields("remote-backup-retention-plan-0.1.0", [("properties/blocking_reasons/items/const", "inventory_truncated")])
 
-    def test_committed_retention_policy_terminal_boundaries(self):
+    def test_published_retention_policy_terminal_boundaries(self):
         def retention(version):
-            path = ROOT / "schemas" / f"retention-policy-{version}.schema.json"
-            return json.loads(path.read_bytes())["properties"]["retention"]
+            return load_schema(f"retention-policy-{version}.schema.json")["properties"]["retention"]
 
         with self.subTest(schema="retention-policy-0.1.0"):
             first = retention("0.1.0")

@@ -23,7 +23,7 @@ skill2workflow state backup --include-workspace-files \
 skill2workflow backup-verify --backup-dir /var/backups/skill2workflow/workspace
 ```
 
-This option uses the [0.2.0 backup manifest](../schemas/state-backup-manifest-0.2.0.schema.json). It records the number of schedule files and whether `connectors.json` existed. An empty connector inventory stays empty when restored. A schedule link to a regular file becomes a separate owner-only file in the backup and the restored workspace. Stop the service and local writers before capturing these files. Use the current verifier and restore command for this format. Both commands also accept existing 0.1.0 backups.
+This option uses the 0.2.0 backup manifest from the [standalone schema export](reference.md#standalone-json-schemas). It records the number of schedule files and whether `connectors.json` existed. An empty connector inventory stays empty when restored. A schedule link to a regular file becomes a separate owner-only file in the backup and the restored workspace. Stop the service and local writers before capturing these files. Use the current verifier and restore command for this format. Both commands also accept existing 0.1.0 backups.
 
 ## Before Taking A Backup
 
@@ -174,8 +174,8 @@ fixed inventory limit, the plan is `blocked` with `inventory_truncated` and
 contains no deletion candidates. The output includes a policy digest, fixed
 counts/byte totals, set names, reasons, and no absolute paths or backup
 contents. This command never deletes, renames, uploads, or rewrites a backup.
-Its contracts are [`schemas/backup-retention-policy-0.1.0.schema.json`](../schemas/backup-retention-policy-0.1.0.schema.json)
-and [`schemas/backup-retention-plan-0.1.0.schema.json`](reference.md#standalone-json-schemas "backup-retention-plan-0.1.0.schema.json").
+The [standalone schema export](reference.md#standalone-json-schemas) includes
+`backup-retention-policy-0.1.0.schema.json` and `backup-retention-plan-0.1.0.schema.json`.
 
 From a source checkout, prefix each command with `PYTHONPATH=src python3 -m skill2workflow.cli`.
 
@@ -207,7 +207,7 @@ The default 0.1.0 backup contains:
 - `runs.sqlite3`: durable run state, run events, and the additive cancellation request ledger when present;
 - `scheduler.sqlite3`: recurring definitions, compact schedule summaries, and dispatch records;
 - the exact `workflows/**/*.json` artifacts referenced by `control.sqlite3`;
-- `manifest.json` using [`schemas/state-backup-manifest-0.1.0.schema.json`](../schemas/state-backup-manifest-0.1.0.schema.json).
+- `manifest.json` using `state-backup-manifest-0.1.0.schema.json` from the [standalone schema export](reference.md#standalone-json-schemas).
 
 Each declared file has a byte length and lowercase SHA-256 digest. Verification rejects unknown fields, an unsupported or mismatched state layout marker, duplicate or unsafe paths, undeclared files, missing files, size or digest mismatches, invalid workflow JSON, workflow/control checksum disagreement, missing or incompatible core table columns, a malformed optional `run_cancellations` table, an invalid current SQLite audit chain, and any SQLite `integrity_check` result other than `ok`.
 

@@ -7,7 +7,6 @@ import stat
 from pathlib import Path
 from typing import Dict, List
 
-from .backup import build_state_backup_readiness_report
 from .dashboard import (
     MAX_REMOTE_WORKFLOW_ARTIFACT_REPORT_ISSUES,
     build_workflow_artifact_report_from_control,
@@ -154,6 +153,8 @@ def _audit_check(service) -> Dict[str, object]:
 
 
 def _backup_check(state_dir: Path) -> Dict[str, object]:
+    from .backup import build_state_backup_readiness_report
+
     try:
         report = build_state_backup_readiness_report(state_dir)
         status = report["status"]

@@ -8,6 +8,24 @@ from skill2workflow.service_client import ServiceActionError
 
 
 class ClientContractTests(TestCase):
+    def test_remote_client_does_not_import_the_local_backup_runtime(self):
+        import subprocess
+        import sys
+
+        script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from skill2workflow.client import WorkflowClient
+client = WorkflowClient("http://127.0.0.1", Path("unused"))
+assert client.service_url == "http://127.0.0.1"
+assert "skill2workflow.backup" not in sys.modules
+"""
+        root = Path(__file__).resolve().parents[1]
+        result = subprocess.run([sys.executable, "-I", "-c", script, str(root / "src")],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_loopback_http_requests_do_not_initialize_https(self):
         from urllib.request import HTTPSHandler
         from skill2workflow.service_client import fetch_service_probe

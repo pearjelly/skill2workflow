@@ -23,10 +23,7 @@ from .transport import MAX_SERVICE_ACTION_RESPONSE_BYTES, ServiceActionError, _d
 from ..domain import audit, mutations, operations, resources, reviews, run_detail
 from ..domain.requests import OPERATIONS, REQUESTS, progress_timestamp, schedule_guards
 from ..domain.api import ContinuationReceipt, HTTP_RESPONSES, ResumeReceipt, TriggerReceipt
-from ..backup import (
-    MAX_REMOTE_BACKUP_INVENTORY_ITEMS,
-    MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS,
-)
+from ..domain.inventory import MAX_REMOTE_BACKUP_INVENTORY_ITEMS, MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS
 from ..operational_readiness import (
     WORKSPACE_READINESS_MISMATCH,
     _workspace_directory_identity, _workspace_proof_for_identity,

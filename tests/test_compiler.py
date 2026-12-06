@@ -71,6 +71,39 @@ class CompilerTests(TestCase):
             ("for_each_limit_invalid", ["nodes", 1, "max_items"]),
         ])
 
+    def test_compilation_reuses_mapping_shapes_but_checks_unvalidated_assertion_sources(self):
+        from unittest.mock import patch
+
+        mapping = {"from": "/input/id", "to": "/query/id"}
+        workflow = _http_mapping_workflow([])
+        binding = workflow["nodes"][1]["connector"]
+        binding["request"] = {"url": "https://example.test/", "input_mapping": [mapping]}
+        ir = {"ordered_step_details": [{"title": "Call", "node_type": "tool_call", "connector": binding}]}
+        with patch("skill2workflow.compiler.http_mapping_issues") as diagnose:
+            compiled = compile_ir_to_workflow(ir)
+            self.assertEqual(compiled["nodes"][1]["connector"]["request"]["input_mapping"], [mapping])
+            for version in ("0.1.0", "0.2.0", "0.3.0"):
+                workflow["schema_version"] = version
+                self.assertEqual(validate_workflow_structured(workflow), [])
+            diagnose.assert_not_called()
+
+        binding.update(id="http_assert", kind="http_assert", assertions=[{"path": "", "equals": 1}])
+        mapping["from"] = "/wrong"
+        with self.assertRaisesRegex(ValueError, "^Invalid Skill step annotation$"):
+            compile_ir_to_workflow(ir)
+
+    def test_source_mapping_newline_keeps_each_dsl_versions_own_diagnostic(self):
+        # A legacy nonempty pointer tail can consist solely of a newline. The
+        # stricter dot-pattern in DSL 0.3 still supplies its typed diagnostic.
+        workflow = _http_mapping_workflow([{"from": "/input/\n", "to": "/body/id"}])
+        for version in ("0.1.0", "0.2.0", "0.3.0"):
+            workflow["schema_version"] = version
+            expected = [] if version != "0.3.0" else [{
+                "code": "workflow_field_invalid", "message": "workflow.nodes.1.connector.request.input_mapping.0.from does not match the documented JSON shape",
+                "path": ["nodes", 1, "connector", "request", "input_mapping", 0, "from"], "severity": "error",
+            }]
+            self.assertEqual(validate_workflow_structured(workflow), expected)
+
     def test_http_admission_keeps_all_diagnostics_in_field_order(self):
         workflow = compile_ir_to_workflow({"ordered_steps": ["Record result"]})
         request = {"allowed_origins": [1, "https://example.test/private-path"], "input_mapping": [
