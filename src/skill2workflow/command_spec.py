@@ -296,6 +296,16 @@ def service_query(name, fetch, help, *operands, options=(), json_files=(), rende
     return command("service-" + name, help, *operands, *REMOTE, *options, operation=operation)
 
 
+def schedule_edit_command(action, method, help, cursor_help, *documents, guards=(EXPECTED_REVISION, OPERATION_ID)):
+    """Keep historical flag order and bind the edit guards to the service operation."""
+    files = tuple(argument.destination for argument in documents)
+    cursor = arg("--expected-next-run-at", required=True, help="Last observed next_run_at; " + cursor_help)
+    binding = remote(method, SCHEDULE_ID.destination, *files, optional=tuple(guard.destination for guard in guards),
+                     json_files=files)
+    return command("service-recurring-schedule-" + action, help, SCHEDULE_ID, *documents, cursor, SERVICE_URL,
+                   *guards, AUTH_TOKEN_FILE, operation=binding)
+
+
 def release_commands():
     sources = (
         ("service-workflow", WORKFLOW, "a Workflow DSL document", ()),
@@ -899,58 +909,27 @@ DECLARATIONS = (
         ),
         format_arg('Show JSON (default) or read-only guidance with --find-run'),
     ),
-    command('service-schedule-enable', 'Enable one recurring schedule through the authenticated service',
-        SCHEDULE_ID, EXPECTED_NEXT_RUN_AT, EXPECTED_REVISION, OPERATION_ID, *REMOTE,
-        operation=remote('post_recurring_schedule_state', 'schedule_id',
-                         optional=('expected_next_run_at', 'expected_revision', 'operation_id'), enabled=True)),
-    command('service-schedule-disable', 'Disable one recurring schedule through the authenticated service',
-        SCHEDULE_ID, EXPECTED_NEXT_RUN_AT, EXPECTED_REVISION, OPERATION_ID, *REMOTE,
-        operation=remote('post_recurring_schedule_state', 'schedule_id',
-                         optional=('expected_next_run_at', 'expected_revision', 'operation_id'), enabled=False)),
+    *(command("service-schedule-" + action, action.title() + " one recurring schedule through the authenticated service",
+              SCHEDULE_ID, EXPECTED_NEXT_RUN_AT, EXPECTED_REVISION, OPERATION_ID, *REMOTE,
+              operation=remote("post_recurring_schedule_state", "schedule_id",
+                               optional=("expected_next_run_at", "expected_revision", "operation_id"), enabled=enabled))
+      for action, enabled in (("enable", True), ("disable", False))),
     command(
         'service-recurring-schedule-add',
         'Create or replay one recurring schedule through the authenticated service', SCHEDULE, *REMOTE,
         operation=remote('post_recurring_schedule_create', 'schedule', json_files=('schedule',)),
     ),
-    command(
-        'service-recurring-schedule-update', 'Update one recurring schedule without resetting dispatch progress',
-        SCHEDULE_ID, SCHEDULE,
-        arg(
-            '--expected-next-run-at', required=True,
-            help='Last observed next_run_at; prevents stale updates from overwriting progress',
-        ),
-        SERVICE_URL, EXPECTED_REVISION, OPERATION_ID, AUTH_TOKEN_FILE,
-        operation=remote('put_recurring_schedule_update', 'schedule_id', 'schedule',
-                         optional=('expected_revision', 'operation_id'), json_files=('schedule',)),
-    ),
-    command(
-        'service-recurring-schedule-patch',
-        'Patch recurring schedule fields or repair an unusable key prefix without replacing input', SCHEDULE_ID,
-        path_arg(
-            'schedule',
-            help=(
-                'JSON object with repair_key_prefix alone, or safe schedule fields: workflow_id, version, '
-                'starts_at, interval_seconds, missed_run_policy, enabled'
-            ),
-        ),
-        arg(
-            '--expected-next-run-at', required=True,
-            help='Last observed next_run_at; prevents stale patches from overwriting progress',
-        ),
-        SERVICE_URL, EXPECTED_REVISION, OPERATION_ID, AUTH_TOKEN_FILE,
-        operation=remote('patch_recurring_schedule', 'schedule_id', 'schedule',
-                         optional=('expected_revision', 'operation_id'), json_files=('schedule',)),
-    ),
-    command(
-        'service-recurring-schedule-delete',
-        'Retire one disabled recurring schedule through the authenticated service', SCHEDULE_ID,
-        arg(
-            '--expected-next-run-at', required=True,
-            help='Last observed next_run_at; prevents stale deletion from removing a changed schedule',
-        ),
-        SERVICE_URL, EXPECTED_REVISION, AUTH_TOKEN_FILE,
-        operation=remote('delete_recurring_schedule', 'schedule_id', optional=('expected_revision',)),
-    ),
+    schedule_edit_command("update", "put_recurring_schedule_update",
+                          "Update one recurring schedule without resetting dispatch progress",
+                          "prevents stale updates from overwriting progress", SCHEDULE),
+    schedule_edit_command("patch", "patch_recurring_schedule",
+                          "Patch recurring schedule fields or repair an unusable key prefix without replacing input",
+                          "prevents stale patches from overwriting progress",
+                          path_arg("schedule", help="JSON object with repair_key_prefix alone, or safe schedule fields: "
+                                   "workflow_id, version, starts_at, interval_seconds, missed_run_policy, enabled")),
+    schedule_edit_command("delete", "delete_recurring_schedule",
+                          "Retire one disabled recurring schedule through the authenticated service",
+                          "prevents stale deletion from removing a changed schedule", guards=(EXPECTED_REVISION,)),
     command(
         'service-support-bundle', 'Write a bounded redacted support bundle through the authenticated service',
         *REMOTE, OUTPUT_PATH,

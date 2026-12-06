@@ -1,8 +1,11 @@
 """Forward fixed browser resource paths to the configured service origin."""
 import re
+from contextlib import nullcontext
+from http.cookiejar import CookieJar
 
 import httpx
 
+from ..adapters.http import DiscardCookies
 from ..artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from ..service_routes import ENDPOINTS
 from ..credentials import read_service_bearer_token
@@ -37,6 +40,15 @@ _RESPONSE_LIMITS = {**{resource.operation: resource.byte_limit for resource in D
 
 def gateway_operation(method, path):
     return next((name for name, verb, pattern in _ROUTES if method == verb and pattern.fullmatch(path)), None)
+
+
+def upstream_connections(enabled):
+    """Own live connections for one workspace listener without a cookie session."""
+    if not enabled:
+        return nullcontext(None)
+    return httpx.Client(trust_env=False, follow_redirects=False, timeout=30,
+                        cookies=CookieJar(policy=DiscardCookies()),
+                        limits=httpx.Limits(max_connections=None, max_keepalive_connections=32))
 
 
 def admit_local_browser(handler):
@@ -109,8 +121,7 @@ def forward_resource(handler):
         if operation == "submit_trigger":
             outgoing.extend(("Idempotency-Key", key) for key in handler.headers.get_all("Idempotency-Key", []))
         address = service_endpoint(server.live_service_url, path)
-        with httpx.Client(trust_env=False, follow_redirects=False, timeout=30) as client, client.stream(
-                handler.command, address, content=content, headers=outgoing) as upstream:
+        with server.live_client.stream(handler.command, address, content=content, headers=outgoing) as upstream:
             if 300 <= upstream.status_code < 400:
                 raise ValueError("unexpected upstream redirect")
             stream = stream and upstream.is_success

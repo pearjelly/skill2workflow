@@ -8,7 +8,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -26,11 +25,13 @@ if __package__:
     from . import _wheel_build as wheel_build
     from .quickstart_input_smoke import require_input_checks
     from .smoke_http_fixture import HTTPServer
+    from .skill2workflow_testing.service import SmokeCLI
     from .workspace_smoke import command_environment, running_workspace, workspace_response
 else:  # Direct checkout script.
     import _wheel_build as wheel_build
     from quickstart_input_smoke import require_input_checks
     from smoke_http_fixture import HTTPServer
+    from skill2workflow_testing.service import SmokeCLI
     from workspace_smoke import command_environment, running_workspace, workspace_response
 
 _run = wheel_build.run_command
@@ -710,17 +711,13 @@ def _qualify_installed_command_help(console_script: Path, isolated_dir: Path) ->
 
 def _qualify_installed_sqlite_probe(console_script: Path, isolated_dir: Path) -> bool:
     """Check the installed command contract, not the host's SQLite safety."""
-    environment = os.environ.copy()
-    environment.pop("PYTHONPATH", None)
-    environment["PYTHONNOUSERSITE"] = "1"
+    command, environment = command_environment(console_script)
+    cli = SmokeCLI(command, isolated_dir, environment)
     with tempfile.TemporaryDirectory(prefix="sqlite-probe-smoke-", dir=isolated_dir) as directory:
         parent = Path(directory)
         marker = parent / "existing-state"
         marker.write_text("untouched", encoding="utf-8")
-        completed = subprocess.run(
-            [str(console_script), "sqlite-lock-probe", "--iterations", "3", "--temp-dir", str(parent)],
-            cwd=str(isolated_dir), env=environment, text=True, capture_output=True, timeout=30,
-        )
+        completed = cli.run("sqlite-lock-probe", "--iterations", "3", "--temp-dir", parent, timeout=30)
         try:
             report = json.loads(completed.stdout)
         except (ValueError, TypeError):
@@ -751,10 +748,7 @@ def _qualify_installed_sqlite_probe(console_script: Path, isolated_dir: Path) ->
                 raise RuntimeError("installed SQLite probe returned an inconsistent failure")
         else:
             raise RuntimeError("installed SQLite probe could not complete")
-        completed = subprocess.run(
-            [str(console_script), "sqlite-lock-probe", "--wal-read", "--temp-dir", str(parent)],
-            cwd=str(isolated_dir), env=environment, text=True, capture_output=True, timeout=30,
-        )
+        completed = cli.run("sqlite-lock-probe", "--wal-read", "--temp-dir", parent, timeout=30)
         try:
             wal_report = json.loads(completed.stdout)
         except (ValueError, TypeError):
@@ -877,34 +871,14 @@ def _qualify_live_snapshot(
 ) -> bool:
     """Run the installed CLI against one strict loopback snapshot response."""
 
+    groups = ("workflows", "runs", "audit_events", "connectors", "version_comparisons")
     payload = {
         "schema_version": "skill2workflow-control-snapshot-0.1.0",
-        "summary": {
-            "workflow_count": 0,
-            "run_count": 0,
-            "audit_event_count": 0,
-            "connector_count": 0,
-            "status_counts": {},
-            "run_status_counts": {},
-        },
-        "workflows": [],
-        "runs": [],
-        "audit_events": [],
-        "connectors": [],
-        "version_comparisons": [],
+        "summary": {"workflow_count": 0, "run_count": 0, "audit_event_count": 0, "connector_count": 0,
+                    "status_counts": {}, "run_status_counts": {}},
+        **{group: [] for group in groups},
         "operator_insights": {},
-        "window": {
-            "max_items": 100,
-            "workflows": {"total": 0, "returned": 0, "truncated": False},
-            "runs": {"total": 0, "returned": 0, "truncated": False},
-            "audit_events": {"total": 0, "returned": 0, "truncated": False},
-            "connectors": {"total": 0, "returned": 0, "truncated": False},
-            "version_comparisons": {
-                "total": 0,
-                "returned": 0,
-                "truncated": False,
-            },
-        },
+        "window": {"max_items": 100, **{group: {"total": 0, "returned": 0, "truncated": False} for group in groups}},
     }
     expected_token = token_file.read_text(encoding="utf-8").strip()
     observed = {}

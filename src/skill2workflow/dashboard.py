@@ -186,14 +186,6 @@ def build_control_snapshot_from_control(
     runs = window["items"]
     run_total = window["total"]
     run_status_counts = window["status_counts"]
-    overlays_by_run = {run["run_id"]: run["node_overlays"] for run in runs}
-    for event in audit_events:
-        overlays = overlays_by_run.get(event.get("run_id"))
-        if overlays:
-            overlay = overlays.get(str(event.get("node_id", "")))
-            if overlay is not None:
-                overlay["audit_event_count"] += 1
-
     connectors = _tail(all_connectors, max_items)
     version_comparisons = _tail(all_version_comparisons, max_items)
 
@@ -212,7 +204,7 @@ def build_control_snapshot_from_control(
         "audit_events": audit_events,
         "connectors": connectors,
         "version_comparisons": version_comparisons,
-        "operator_insights": _operator_insights(runs, audit_events, version_comparisons),
+        "operator_insights": _project_snapshot_insights(runs, audit_events, version_comparisons),
     }
     if max_items is not None:
         snapshot["window"] = {
@@ -1082,51 +1074,41 @@ def _version_comparisons(
     return comparisons
 
 
-def _operator_insights(
-    runs: List[Dict[str, object]],
-    audit_events: List[Dict[str, object]],
-    version_comparisons: List[Dict[str, object]],
+def _project_snapshot_insights(
+    runs: List[Dict[str, object]], audit_events: List[Dict[str, object]], version_comparisons: List[Dict[str, object]]
 ) -> Dict[str, object]:
-    waiting_runs = [run for run in runs if str(run.get("status", "")) == "waiting"]
-    failed_runs = [run for run in runs if str(run.get("status", "")) == "failed"]
-    interrupted_runs = [
-        run for run in runs if str(run.get("status", "")) == "interrupted"
-    ]
-    connector_failures = [
-        event for event in audit_events if str(event.get("type", "")) == "connector_failed"
-    ]
-    version_changes = [
-        _version_change_summary(comparison)
-        for comparison in version_comparisons
-        if bool(comparison.get("checksum_changed"))
-    ]
+    """Count the visible audit events on each run and order attention by its public priority."""
+    groups = {"waiting": [], "failed": [], "interrupted": []}
+    overlays = {}
+    for run in runs:
+        overlays[run["run_id"]] = run["node_overlays"]
+        status = str(run.get("status", ""))
+        if status in groups:
+            severity = "warning" if status == "waiting" else "critical"
+            groups[status].append(_run_attention_item(run, f"{status}_run", severity))
 
-    attention_items: List[Dict[str, object]] = []
-    for run in waiting_runs:
-        attention_items.append(_run_attention_item(run, "waiting_run", "warning"))
-    for run in failed_runs:
-        attention_items.append(_run_attention_item(run, "failed_run", "critical"))
-    for run in interrupted_runs:
-        attention_items.append(
-            _run_attention_item(run, "interrupted_run", "critical")
-        )
-    for event in connector_failures:
-        attention_items.append(_connector_failure_attention_item(event))
+    attention = [item for group in groups.values() for item in group]
+    connectors = {}
+    for event in audit_events:
+        nodes = overlays.get(event.get("run_id"))
+        if nodes and (node := nodes.get(str(event.get("node_id", "")))) is not None:
+            node["audit_event_count"] += 1
+        kind = str(event.get("type", ""))
+        if kind.startswith("connector_"):
+            connectors[kind] = connectors.get(kind, 0) + 1
+        if kind == "connector_failed":
+            attention.append(_connector_failure_attention_item(event))
 
+    changes = [_version_change_summary(item) for item in version_comparisons if item.get("checksum_changed")]
+    counts = {f"{status}_runs": len(group) for status, group in groups.items()}
+    counts["connector_failures"] = connectors.get("connector_failed", 0)
+    counts["version_changes"] = len(changes)
     return {
-        "attention_counts": {
-            "waiting_runs": len(waiting_runs),
-            "failed_runs": len(failed_runs),
-            "interrupted_runs": len(interrupted_runs),
-            "connector_failures": len(connector_failures),
-            "version_changes": len(version_changes),
-        },
-        "attention_items": attention_items,
+        "attention_counts": counts,
+        "attention_items": attention,
         "recent_events": audit_events[-MAX_RECENT_EVENTS:],
-        "connector_event_counts": _event_counts(
-            [event for event in audit_events if str(event.get("type", "")).startswith("connector_")]
-        ),
-        "version_changes": version_changes,
+        "connector_event_counts": dict(sorted(connectors.items())),
+        "version_changes": changes,
     }
 
 
@@ -1173,11 +1155,3 @@ def _version_change_summary(comparison: Dict[str, object]) -> Dict[str, object]:
         "edge_count_delta": comparison.get("edge_count_delta", 0),
         "checksum_changed": comparison.get("checksum_changed", False),
     }
-
-
-def _event_counts(events: List[Dict[str, object]]) -> Dict[str, int]:
-    counts: Dict[str, int] = {}
-    for event in events:
-        event_type = str(event.get("type", "unknown"))
-        counts[event_type] = counts.get(event_type, 0) + 1
-    return dict(sorted(counts.items()))

@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from ._json_values import JsonPrecisionError, bounded_number as _number, decimal_key, load_bounded_json as _load_json
 from .domain.pointers import MISSING as MISSING, lookup as json_pointer_value
-from .frontmatter import SkillHttpSchemeError, SkillHttpTargetError, SkillHttpUrlError, SkillNumberPrecisionError
+from .frontmatter import SkillHttpSchemeError, SkillHttpTargetError, SkillNumberPrecisionError
 
 
 CONFIG_ERROR = "http assertion configuration is invalid"
@@ -78,52 +78,9 @@ def load_skill_json(payload):
 
 
 def skill_http_assertion_binding(config):
-    """Build one explicit binding without resolving credentials or using I/O."""
-    try:
-        if not isinstance(config, dict) or set(config) - {"request", "assertions", "credentials"}:
-            raise ValueError()
-        binding = dict(config, id="http_assert", kind="http_assert")
-        if validate_http_assertion_binding(binding):
-            raise ValueError()
-        request = config["request"]
-        if set(request) - {"url", "method", "headers", "timeout_ms", "allowed_origins", "input_mapping", "response_mode"}:
-            raise ValueError()
-        url = request.get("url")
-        if isinstance(url, str) and not url.startswith(("http://", "https://")) and url.lower().startswith(("http://", "https://")):
-            raise SkillHttpSchemeError()
-        if (not isinstance(url, str) or not url.startswith(("http://", "https://"))
-                or len(url.encode("utf-8")) > 16384 or any(c in url for c in "\r\n\x00")):
-            raise ValueError()
-        parsed = urlsplit(url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None or parsed.password is not None:
-            raise ValueError()
-        _ = parsed.port
-        _validate_skill_http_url(url, include_query=not request.get("input_mapping"))
-        if "timeout_ms" in request and (type(request["timeout_ms"]) is not int or not 0 <= request["timeout_ms"] <= 86400000):
-            raise ValueError()
-        headers = request.get("headers", {})
-        if not isinstance(headers, dict) or len(headers) > 64:
-            raise ValueError()
-        if any(not isinstance(k, str) or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", k)
-               or not isinstance(v, str) or any(c in v for c in "\r\n\x00") for k, v in headers.items()):
-            raise ValueError()
-        if sum(len((k + v).encode("utf-8")) + 2 for k, v in headers.items()) > 65536:
-            raise ValueError()
-        credentials = config.get("credentials", [])
-        if not isinstance(credentials, list) or len(credentials) > 32:
-            raise ValueError()
-        for item in credentials:
-            if (not isinstance(item, dict) or set(item) != {"target", "name", "handle"}
-                    or item["target"] != "header" or not isinstance(item["name"], str)
-                    or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", item["name"])
-                    or not isinstance(item["handle"], str) or not item["handle"]
-                    or len(item["handle"].encode("utf-8")) > 1024):
-                raise ValueError()
-        return binding
-    except SkillHttpUrlError:
-        raise
-    except (ValueError, TypeError, AttributeError, UnicodeError) as error:
-        raise ValueError("Invalid Skill step annotation") from error
+    from .skill_http import skill_http_binding
+
+    return skill_http_binding("http_assert", config)
 
 
 def evaluate_http_assertions(payload, checks):

@@ -2,6 +2,7 @@
 import argparse
 import json
 import shutil
+from itertools import pairwise
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -35,6 +36,60 @@ def saved_connector_port(workflow_path, node_id):
         return urlsplit(node["connector"]["request"]["url"]).port or 0
     except (OSError, TypeError, ValueError, AttributeError, KeyError, StopIteration):
         return 0
+
+
+def bearer_connector(kind, credential, request, **settings):
+    return {
+        "id": kind, "kind": kind, **settings, "request": request,
+        "credentials": [{"target": "header", "name": "Authorization", "handle": credential, "prefix": "Bearer "}],
+    }
+
+
+def connector_workflow(workflow_id, name, description, action, *, edge_name, version="0.1.0",
+                       review=None, start=None, end=None, failure=None):
+    """Bind node routes and their matching visual edges for the runnable connector fixture."""
+    steps = [("start", {"id": "start", "type": "start", "title": "Start", **(start or {})})]
+    if review is not None:
+        steps.append(("review", {"type": "human_gate", "connector": {"id": "manual", "kind": "manual"}, **review}))
+    steps.append((edge_name, {"type": "tool_call", **action}))
+    end_node = {"id": "end", "type": "end", "title": "End", **(end or {})}
+    steps.append(("end", end_node))
+    nodes, edges = [], []
+    for (alias, node), (next_alias, next_node) in pairwise(steps):
+        source, target = node["id"], next_node["id"]
+        nodes.append({**node, "on_success": target})
+        edges.append({"id": f"edge_{alias}_{next_alias}", "from": source, "to": target, "label": "next"})
+        if source != "start":
+            nodes[-1]["on_failure"] = "failure"
+            edges.append({"id": f"edge_{alias}_failure", "from": source, "to": "failure", "label": "failure"})
+    nodes.extend([{"id": "failure", "type": "failure", "title": "Failure", **(failure or {})}, end_node])
+    return {
+        "schema_version": "0.1.0",
+        "workflow": {"id": workflow_id, "name": name, "description": description, "version": version, "status": "draft"},
+        "entry": "start", "nodes": nodes, "edges": edges,
+        "state_schema": {}, "guards": [], "checkpoints": [],
+        "policies": {"default_retry": {"max_attempts": 0}, "default_timeout_ms": 300000},
+    }
+
+
+def http_pilot_action(node_id, title, description, instruction, url, source, event, input_mapping):
+    return {
+        "id": node_id, "title": title, "description": description,
+        "action": {"kind": "tool_call", "instruction": instruction}, "retry": {"max_attempts": 0},
+        "connector": bearer_connector("http", "pilot_api_token", {
+            "method": "POST", "url": url, "headers": {"Content-Type": "application/json"},
+            "body": {"source": source, "event": event}, "input_mapping": input_mapping, "timeout_ms": 2000,
+        }),
+    }
+
+
+def write_artifacts(directory, documents):
+    artifacts = {}
+    for key, (filename, document) in documents.items():
+        path = directory / filename
+        write_json(path, document)
+        artifacts[key] = str(path)
+    return artifacts
 
 
 def publish_fixture(repo_root, work_dir, reset, *, label, fixture, credentials, workflow):
@@ -82,11 +137,7 @@ def journey_report(control, workflow, trigger, *, command, script, lark=False, o
     if overlay:
         graph = workflow_to_litegraph(workflow, run_state=run, audit_events=events)
         documents["litegraph_overlay"] = ("workflow.overlay.litegraph.json", graph)
-    artifacts = {}
-    for key, (filename, document) in documents.items():
-        path = work / "artifacts" / filename
-        write_json(path, document)
-        artifacts[key] = str(path)
+    artifacts = write_artifacts(work / "artifacts", documents)
     return {
         "ok": True, "work_dir": str(work), "state_dir": str(control.state_dir),
         "workflow_id": workflow["workflow"]["id"], "workflow_version": workflow["workflow"]["version"],

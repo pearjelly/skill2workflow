@@ -11,8 +11,8 @@ from typing import Any, Dict, List, Tuple, Optional, Iterator, cast
 from markdown_it import MarkdownIt
 
 from ._skill_source import MAX_SKILL_FILE_BYTES
-from .http_assertions import load_assertion_json, load_skill_json, skill_http_assertion_binding
-from .skill_http import skill_http_action_binding, skill_http_retry
+from .http_assertions import load_assertion_json, load_skill_json
+from .skill_http import skill_http_binding, skill_http_retry
 from .input_schema import INPUT_SCHEMA_MAX_BYTES
 from .skill_input import SKILL_INPUT_SCHEMA_ERROR, skill_input_schema_contract
 from .frontmatter import SkillCommentError, SkillFenceError, SkillHttpUrlError, SkillNumberPrecisionError, parse_frontmatter
@@ -451,8 +451,7 @@ def _apply_step_annotations(lines: SkillLines, steps: List[Dict[str, Any]]) -> N
             else:
                 if 'retry' in config:
                     selected[line_number]['http_retry'] = skill_http_retry(config.pop('retry'))
-                factory = skill_http_action_binding if kind == 'http' else skill_http_assertion_binding
-                selected[line_number].update(node_type='tool_call', connector=factory(config))
+                selected[line_number].update(node_type='tool_call', connector=skill_http_binding(kind, config))
         except SkillHttpUrlError as error:
             error.line = line_number
             raise

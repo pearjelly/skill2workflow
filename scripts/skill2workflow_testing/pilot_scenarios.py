@@ -9,16 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List
 
-from scripts.smoke_http_fixture import recorded_posts
-from .connector_journey import reset_fixture, saved_connector_port, write_json
-
-from skill2workflow.compiler import validate_workflow
-from skill2workflow.control_plane import LocalControlPlane
-from skill2workflow.credentials import StaticCredentialProvider
-from skill2workflow.dashboard import build_control_snapshot
-from .pilot import DEFAULT_UI_URL, PILOT_SECRET, run_pilot_playbook
-from skill2workflow.visualizer import workflow_to_litegraph
-from skill2workflow.webhooks import handle_webhook_request
+from .connector_journey import connector_workflow, http_pilot_action, reset_fixture, write_json
+from .pilot import DEFAULT_UI_URL, run_http_pilot, run_pilot_playbook
 
 
 DEFAULT_PACK_WORK_DIR = Path(tempfile.gettempdir()) / "skill2workflow-pilot-pack"
@@ -107,7 +99,7 @@ def run_pilot_scenario_pack(
         work_dir=work_dir / "customer_support",
         reset=reset,
     )
-    scenarios = [_scenario_result_from_customer_support(customer_support)]
+    scenarios = [{**customer_support, "id": "customer_support"}]
     for definition in SCENARIOS:
         scenarios.append(_run_http_scenario(definition, work_dir, reset=reset))
 
@@ -145,176 +137,22 @@ def main(argv=None) -> int:
 
 
 def _run_http_scenario(definition: ScenarioDefinition, pack_work_dir: Path, reset: bool) -> Dict[str, object]:
-    scenario_dir = pack_work_dir / definition.scenario_id
-    artifacts_dir = scenario_dir / "artifacts"
-    state_dir = scenario_dir / "state"
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
-    state_dir.mkdir(parents=True, exist_ok=True)
-    workflow_path = artifacts_dir / "workflow.json"
-
-    port = saved_connector_port(workflow_path, "call_api") if not reset else 0
-    with recorded_posts(definition.endpoint_path, port) as (url, requests):
-        workflow = _scenario_workflow(definition, url)
-        errors = validate_workflow(workflow)
-        if errors:
-            raise ValueError("; ".join(errors))
-
-        control = LocalControlPlane(
-            state_dir,
-            credential_provider=StaticCredentialProvider({"pilot_api_token": PILOT_SECRET}),
-        )
-        control.publish_workflow(workflow)
-        trigger_payload = {
-            "source": "local-webhook",
-            "idempotency_key": f"{definition.scenario_id}-001",
-            "input": definition.trigger_input,
-        }
-        trigger_response = handle_webhook_request(
-            control,
-            "POST",
-            f"/webhooks/{definition.workflow_id}/0.1.0",
-            json.dumps(trigger_payload).encode("utf-8"),
-        )
-        run_id = str(trigger_response["run_id"])
-        run_state = control.get_run(run_id)
-        if run_state.get("status") == "waiting":
-            run_state = control.resume_published_run(run_id, approved=True)
-
-        audit_events = control.list_audit_events(run_id=run_id)
-        snapshot = build_control_snapshot(state_dir)
-        litegraph_overlay = workflow_to_litegraph(workflow, run_state=run_state, audit_events=audit_events)
-
-        paths = {
-            "workflow": workflow_path,
-            "trigger_response": artifacts_dir / "trigger-response.json",
-            "run": artifacts_dir / "run.json",
-            "snapshot": artifacts_dir / "control-plane-snapshot.json",
-            "litegraph_overlay": artifacts_dir / "workflow.overlay.litegraph.json",
-        }
-        write_json(paths["workflow"], workflow)
-        write_json(paths["trigger_response"], trigger_response)
-        write_json(paths["run"], run_state)
-        write_json(paths["snapshot"], snapshot)
-        write_json(paths["litegraph_overlay"], litegraph_overlay)
-
-        return {
-            "ok": True,
-            "id": definition.scenario_id,
-            "workflow_id": definition.workflow_id,
-            "workflow_version": "0.1.0",
-            "run_id": run_id,
-            "run_status": run_state.get("status", ""),
-            "trigger_response": trigger_response,
-            "snapshot_summary": snapshot.get("summary", {}),
-            "connector_request": _connector_request_summary(
-                requests[-1] if requests else {},
-                expected_body=definition.trigger_input,
-            ),
-            "artifacts": {key: str(path) for key, path in paths.items()},
-        }
+    report = run_http_pilot(pack_work_dir / definition.scenario_id, reset,
+                            lambda url: _scenario_workflow(definition, url),
+                            node_id="call_api", path=definition.endpoint_path,
+                            key=f"{definition.scenario_id}-001", payload=definition.trigger_input)
+    return {"id": definition.scenario_id, **report}
 
 
 def _scenario_workflow(definition: ScenarioDefinition, connector_url: str) -> Dict[str, object]:
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": definition.workflow_id,
-            "name": definition.workflow_name,
-            "description": definition.description,
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {
-                "id": "start",
-                "type": "start",
-                "title": "Receive pilot event",
-                "description": definition.description,
-                "on_success": "review",
-            },
-            {
-                "id": "review",
-                "type": "human_gate",
-                "title": definition.review_title,
+    return connector_workflow(
+        definition.workflow_id, definition.workflow_name, definition.description,
+        http_pilot_action("call_api", definition.tool_title, "Call the local HTTP receiver with mapped trigger input.",
+                          definition.tool_instruction, connector_url, "skill2workflow-pilot-pack",
+                          definition.event_name, definition.input_mapping),
+        edge_name="api", start={"title": "Receive pilot event", "description": definition.description},
+        review={"id": "review", "title": definition.review_title,
                 "description": "Manual approval gate for the local pilot scenario.",
-                "action": {"kind": "human_approval", "prompt": definition.review_prompt},
-                "connector": {"id": "manual", "kind": "manual"},
-                "on_success": "call_api",
-                "on_failure": "failure",
-            },
-            {
-                "id": "call_api",
-                "type": "tool_call",
-                "title": definition.tool_title,
-                "description": "Call the local HTTP receiver with mapped trigger input.",
-                "action": {"kind": "tool_call", "instruction": definition.tool_instruction},
-                "retry": {"max_attempts": 0},
-                "connector": {
-                    "id": "http",
-                    "kind": "http",
-                    "request": {
-                        "method": "POST",
-                        "url": connector_url,
-                        "headers": {"Content-Type": "application/json"},
-                        "body": {
-                            "source": "skill2workflow-pilot-pack",
-                            "event": definition.event_name,
-                        },
-                        "input_mapping": definition.input_mapping,
-                        "timeout_ms": 2000,
-                    },
-                    "credentials": [
-                        {
-                            "target": "header",
-                            "name": "Authorization",
-                            "handle": "pilot_api_token",
-                            "prefix": "Bearer ",
-                        }
-                    ],
-                },
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "Pilot scenario completed"},
-        ],
-        "edges": [
-            {"id": "edge_start_review", "from": "start", "to": "review", "label": "next"},
-            {"id": "edge_review_api", "from": "review", "to": "call_api", "label": "next"},
-            {"id": "edge_review_failure", "from": "review", "to": "failure", "label": "failure"},
-            {"id": "edge_api_end", "from": "call_api", "to": "end", "label": "next"},
-            {"id": "edge_api_failure", "from": "call_api", "to": "failure", "label": "failure"},
-        ],
-        "state_schema": {},
-        "guards": [],
-        "checkpoints": [],
-        "policies": {"default_retry": {"max_attempts": 0}, "default_timeout_ms": 300000},
-    }
-
-
-def _scenario_result_from_customer_support(result: Dict[str, object]) -> Dict[str, object]:
-    compact = dict(result)
-    compact["id"] = "customer_support"
-    return compact
-
-
-def _connector_request_summary(
-    request: Dict[str, object],
-    expected_body: Dict[str, object],
-) -> Dict[str, object]:
-    headers = request.get("headers", {}) if isinstance(request, dict) else {}
-    authorization = headers.get("Authorization") if isinstance(headers, dict) else ""
-    body = request.get("body", {}) if isinstance(request, dict) else {}
-    body = body if isinstance(body, dict) else {}
-    expected_keys = sorted(str(key) for key in expected_body.keys())
-    return {
-        "received": bool(request),
-        "method": request.get("method", "") if isinstance(request, dict) else "",
-        "path": request.get("path", "") if isinstance(request, dict) else "",
-        "authorization_present": bool(authorization),
-        "credential_header_matched": authorization == f"Bearer {PILOT_SECRET}",
-        "body_keys": sorted(str(key) for key in body.keys()),
-        "mapped_input_keys": expected_keys,
-        "mapped_body_matched": all(body.get(key) == value for key, value in expected_body.items()),
-    }
+                "action": {"kind": "human_approval", "prompt": definition.review_prompt}},
+        end={"title": "Pilot scenario completed"},
+    )

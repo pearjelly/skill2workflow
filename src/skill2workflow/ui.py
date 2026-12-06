@@ -129,7 +129,7 @@ def serve_ui(
     while the UI process reads the owner-only token file per request.
     """
 
-    from .api.ui_gateway import forward_resource
+    from .api.ui_gateway import forward_resource, upstream_connections
 
     host = loopback_host(host, "UI server")
     if (service_url is None) != (auth_token_file is None):
@@ -180,7 +180,9 @@ def serve_ui(
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 self.close_connection = True
 
-    with local_listener(host, port, QuietHandler, threaded=not once) as server:
+    with upstream_connections(service_url is not None) as live_client, local_listener(
+            host, port, QuietHandler, threaded=not once) as server:
+        server.live_client = live_client
         server.live_service_url = service_url
         server.live_auth_token_file = Path(auth_token_file) if auth_token_file else None
         if ready_callback:

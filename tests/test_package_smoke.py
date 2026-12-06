@@ -141,7 +141,7 @@ class PackageSmokeTests(TestCase):
                               "failure":None if code == 0 else {"operation":"write", "category":"sqlite_operational_error",
                                     "sqlite_errorcode":None, "indicator":"sqlite_io_error", "indicator_source":"standard_message"}}
                     return SimpleNamespace(returncode=code, stdout=json.dumps(report), stderr="")
-                with self.subTest(outcome=outcome), patch("scripts.package_smoke.subprocess.run", side_effect=run):
+                with self.subTest(outcome=outcome), patch("subprocess.run", side_effect=run):
                     self.assertTrue(package_smoke._qualify_installed_sqlite_probe(Path("installed-cli"), Path(temporary)))
             self.assertEqual(list(Path(temporary).iterdir()), [])
 
@@ -154,7 +154,7 @@ class PackageSmokeTests(TestCase):
                           "iterations_per_worker":3, "readers":2, "writers":2,
                           "reads_completed":6, "writes_completed":6, "integrity":"ok", "committed_writes_match":True,
                           "failure":None, "unexpected":extra}
-                with self.subTest(outcome=outcome, code=code, extra=extra), patch("scripts.package_smoke.subprocess.run",
+                with self.subTest(outcome=outcome, code=code, extra=extra), patch("subprocess.run",
                         return_value=SimpleNamespace(returncode=code, stdout=json.dumps(report), stderr="")):
                     with self.assertRaises(RuntimeError):
                         package_smoke._qualify_installed_sqlite_probe(Path("installed-cli"), Path(temporary))
@@ -529,7 +529,7 @@ class PackageSmokeTests(TestCase):
 
     def test_run_removes_pythonpath_and_disables_user_site_packages(self):
         with patch.dict(os.environ, {"PYTHONPATH": "/source/leak"}, clear=False), patch(
-            "scripts.package_smoke.subprocess.run"
+            "scripts._wheel_build.subprocess.run"
         ) as run:
             run.return_value.returncode = 0
             run.return_value.stdout = "ok"

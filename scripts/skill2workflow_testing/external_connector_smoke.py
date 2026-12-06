@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 from typing import Dict
 
-from .connector_journey import journey_report, publish_fixture, run_cli
+from .connector_journey import bearer_connector, connector_workflow, journey_report, publish_fixture, run_cli
 
 
 DEFAULT_WORK_DIR = Path(tempfile.gettempdir()) / "skill2workflow-external-connector"
@@ -42,54 +42,13 @@ def main(argv=None) -> int:
 
 
 def _external_connector_workflow() -> Dict[str, object]:
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_external_connector_smoke",
-            "name": "external-connector-smoke",
-            "description": "Local smoke for an explicitly loaded external connector fixture.",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "call_echo"},
-            {
-                "id": "call_echo",
-                "type": "tool_call",
-                "title": "Call local echo connector",
-                "description": "Invoke the explicitly loaded local echo external connector fixture.",
-                "connector": {
-                    "id": "local_echo",
-                    "kind": "local_echo",
-                    "request": {
-                        "body": {"source": "external-connector-smoke"},
-                        "input_mapping": [
-                            {"from": "/input/customer_id", "to": "/body/customer_id", "required": True}
-                        ],
-                    },
-                    "credentials": [
-                        {
-                            "target": "header",
-                            "name": "Authorization",
-                            "handle": "demo_api_token",
-                            "prefix": "Bearer ",
-                        }
-                    ],
-                },
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_call", "from": "start", "to": "call_echo", "label": "next"},
-            {"id": "edge_call_end", "from": "call_echo", "to": "end", "label": "next"},
-            {"id": "edge_call_failure", "from": "call_echo", "to": "failure", "label": "failure"},
-        ],
-        "state_schema": {},
-        "guards": [],
-        "checkpoints": [],
-        "policies": {"default_retry": {"max_attempts": 0}, "default_timeout_ms": 300000},
-    }
+    return connector_workflow(
+        "workflow_external_connector_smoke", "external-connector-smoke",
+        "Local smoke for an explicitly loaded external connector fixture.",
+        {"id": "call_echo", "title": "Call local echo connector",
+         "description": "Invoke the explicitly loaded local echo external connector fixture.",
+         "connector": bearer_connector("local_echo", "demo_api_token", {
+             "body": {"source": "external-connector-smoke"},
+             "input_mapping": [{"from": "/input/customer_id", "to": "/body/customer_id", "required": True}],
+         })}, edge_name="call",
+    )

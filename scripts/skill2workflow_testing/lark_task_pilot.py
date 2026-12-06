@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import Dict
 
-from .connector_journey import journey_report, publish_fixture, run_cli
+from .connector_journey import bearer_connector, connector_workflow, journey_report, publish_fixture, run_cli
 from skill2workflow.webhooks import handle_webhook_request
 
 
@@ -73,103 +73,31 @@ def build_lark_task_pilot_workflow(
     if mode not in ("dry_run", "live"):
         raise ValueError("mode must be dry_run or live")
     live = mode == "live"
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": workflow_id,
-            "name": workflow_name,
-            "description": (
-                "Controlled sales renewal risk pilot using the scoped live Lark/Feishu task connector."
-                if live
-                else "Local sales renewal risk pilot using the Lark/Feishu task dry-run connector."
-            ),
-            "version": workflow_version,
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {
-                "id": "start",
-                "type": "start",
-                "title": "Receive renewal risk",
-                "description": "Receive durable sales renewal risk trigger input.",
-                "on_success": "review_renewal_risk",
-            },
-            {
-                "id": "review_renewal_risk",
-                "type": "human_gate",
-                "title": "Review renewal risk",
-                "description": "Manual control point before creating an owner follow-up task.",
-                "action": {
-                    "kind": "human_approval",
-                    "prompt": "Approve the renewal risk follow-up task for the account owner.",
-                },
-                "connector": {"id": "manual", "kind": "manual"},
-                "on_success": "create_lark_task",
-                "on_failure": "failure",
-            },
-            {
-                "id": "create_lark_task",
-                "type": "tool_call",
-                "title": "Create owner follow-up task",
-                "description": (
-                    "Create the approved Lark/Feishu owner follow-up task through the scoped live connector."
-                    if live
-                    else "Validate a Lark/Feishu owner follow-up task request without calling the live API."
-                ),
-                "action": {
-                    "kind": "tool_call",
-                    "instruction": (
-                        "Create the approved live Lark/Feishu task for the account owner."
-                        if live
-                        else "Create a dry-run Lark/Feishu task for the account owner."
-                    ),
-                },
-                "retry": {"max_attempts": 0},
-                "connector": {
-                    "id": "lark_task",
-                    "kind": "lark_task",
-                    "operation": "create_task",
-                    "mode": mode,
-                    "request": {
-                        "body": {
-                            "source": "skill2workflow-lark-task-pilot",
-                            "scenario": "sales_renewal_risk_followup",
-                        },
-                        "input_mapping": [
-                            {"from": "/input/account_name", "to": "/body/title", "required": True},
-                            {"from": "/input/renewal_risk", "to": "/body/description", "required": True},
-                            {"from": "/input/owner_open_id", "to": "/body/assignee_open_id", "required": True},
-                            {"from": "/input/due_at", "to": "/body/due_at", "required": True},
-                        ],
-                    },
-                    "credentials": [
-                        {
-                            "target": "header",
-                            "name": "Authorization",
-                            "handle": "lark_bot_access_token",
-                            "prefix": "Bearer ",
-                        }
-                    ],
-                },
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "Renewal follow-up captured"},
-        ],
-        "edges": [
-            {"id": "edge_start_review", "from": "start", "to": "review_renewal_risk", "label": "next"},
-            {"id": "edge_review_task", "from": "review_renewal_risk", "to": "create_lark_task", "label": "next"},
-            {"id": "edge_review_failure", "from": "review_renewal_risk", "to": "failure", "label": "failure"},
-            {"id": "edge_task_end", "from": "create_lark_task", "to": "end", "label": "next"},
-            {"id": "edge_task_failure", "from": "create_lark_task", "to": "failure", "label": "failure"},
-        ],
-        "state_schema": {},
-        "guards": [],
-        "checkpoints": [],
-        "policies": {"default_retry": {"max_attempts": 0}, "default_timeout_ms": 300000},
+    description = ("Controlled sales renewal risk pilot using the scoped live Lark/Feishu task connector." if live else
+                   "Local sales renewal risk pilot using the Lark/Feishu task dry-run connector.")
+    tool_description = ("Create the approved Lark/Feishu owner follow-up task through the scoped live connector." if live else
+                        "Validate a Lark/Feishu owner follow-up task request without calling the live API.")
+    instruction = ("Create the approved live Lark/Feishu task for the account owner." if live else
+                   "Create a dry-run Lark/Feishu task for the account owner.")
+    request = {
+        "body": {"source": "skill2workflow-lark-task-pilot", "scenario": "sales_renewal_risk_followup"},
+        "input_mapping": [{"from": "/input/" + source, "to": "/body/" + target, "required": True}
+                          for source, target in (("account_name", "title"), ("renewal_risk", "description"),
+                                                 ("owner_open_id", "assignee_open_id"), ("due_at", "due_at"))],
     }
+    return connector_workflow(
+        workflow_id, workflow_name, description,
+        {"id": "create_lark_task", "title": "Create owner follow-up task", "description": tool_description,
+         "action": {"kind": "tool_call", "instruction": instruction}, "retry": {"max_attempts": 0},
+         "connector": bearer_connector("lark_task", "lark_bot_access_token", request, operation="create_task", mode=mode)},
+        version=workflow_version, edge_name="task",
+        start={"title": "Receive renewal risk", "description": "Receive durable sales renewal risk trigger input."},
+        review={"id": "review_renewal_risk", "title": "Review renewal risk",
+                "description": "Manual control point before creating an owner follow-up task.",
+                "action": {"kind": "human_approval",
+                           "prompt": "Approve the renewal risk follow-up task for the account owner."}},
+        end={"title": "Renewal follow-up captured"},
+    )
 
 
 def _trigger_summary(trigger_payload: Dict[str, object]) -> Dict[str, object]:

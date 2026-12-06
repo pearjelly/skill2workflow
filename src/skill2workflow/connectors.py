@@ -767,9 +767,7 @@ def _http_response_mode(value: object) -> str:
     )
 
 
-def _validate_http_request_metadata(url: str, method: str, headers: Dict[str, str]) -> None:
-    """Reject oversized or malformed request metadata before credential/network use."""
-
+def _validate_http_url(url: str) -> None:
     try:
         url_bytes = url.encode("utf-8")
     except UnicodeError as error:
@@ -791,6 +789,10 @@ def _validate_http_request_metadata(url: str, method: str, headers: Dict[str, st
     if parsed_url.username is not None or parsed_url.password is not None:
         raise ConnectorExecutionError("http connector request.url must not contain userinfo")
 
+
+def _validate_http_request_metadata(url: str, method: str, headers: Dict[str, str]) -> None:
+    """Reject oversized or malformed request metadata before credential/network use."""
+    _validate_http_url(url)
     try:
         method_bytes = method.encode("ascii")
     except UnicodeEncodeError as error:

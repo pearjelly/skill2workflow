@@ -22,6 +22,16 @@ def source(kind, url, mapping=None):
 
 
 class SkillHttpUrlTests(TestCase):
+    def test_literal_http_declarations_share_the_header_admission_check(self):
+        from skill2workflow.connectors import _validate_http_headers
+
+        for kind in ('http', 'http_assert'):
+            with self.subTest(kind=kind), patch('skill2workflow.connectors._validate_http_headers',
+                                                wraps=_validate_http_headers) as check:
+                ir = parse_skill_text(source(kind, 'https://example.invalid'))
+                self.assertEqual(ir['ordered_step_details'][0]['connector']['id'], kind)
+                check.assert_called_once_with({})
+
     def test_source_declarations_and_direct_ir_follow_request_target_rules(self):
         fixtures = Path(__file__).parent / 'fixtures' / 'http-url-target.json'
         cases = json.loads(fixtures.read_text(encoding='utf-8')) + [

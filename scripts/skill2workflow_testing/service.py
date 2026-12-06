@@ -1,4 +1,5 @@
 """Process and loopback lifecycle shared by checkout verification journeys."""
+from contextlib import contextmanager
 from http.client import HTTPConnection, HTTPException
 import json
 import os
@@ -18,10 +19,38 @@ def available_port():
         return listener.getsockname()[1]
 
 
-def source_environment():
+def source_environment(root=ROOT):
     env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT / "src"), env.get("PYTHONPATH"))))
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(root / "src"), env.get("PYTHONPATH"))))
     return env
+
+
+class SmokeCLI:
+    """Run a selected CLI in the source or isolated installed environment of a drill."""
+
+    def __init__(self, command, directory, environment):
+        self.command = command
+        self.directory = directory
+        self.environment = environment
+
+    def run(self, *args, timeout=10, input=None):
+        return subprocess.run([*self.command, *map(str, args)], cwd=str(self.directory), env=self.environment,
+                              input=input, capture_output=True, text=True, timeout=timeout)
+
+    @contextmanager
+    def service(self, config):
+        child = subprocess.Popen([*self.command, "service", "--config", str(config)], cwd=str(self.directory),
+                                 env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            yield child
+        finally:
+            try:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
+            finally:
+                child.stdout.close()
+                child.stderr.close()
 
 
 def start_service(config_path, *, capture_stdout=False, capture_stderr=True):

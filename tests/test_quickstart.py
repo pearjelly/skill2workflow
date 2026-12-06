@@ -1,3 +1,4 @@
+import subprocess
 import json
 import os
 import shutil
@@ -155,6 +156,36 @@ class InstalledQuickstartTests(WorkspaceOwnershipChecks, TestCase):
                     _run_installed_quickstart(workspace, {'console_script': 'installed-cli', 'quickstart_input_checks': checks})
             invoke.assert_not_called()
             self.assertEqual(list(workspace.iterdir()), [])
+
+    def test_installed_drill_refuses_unexpected_handoff_before_invoking_it(self):
+        from scripts.quickstart_input_smoke import INPUT_CHECKS
+        from scripts.skill2workflow_testing.quickstart_smoke import _run_installed_quickstart
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            token = root / "ingress.token"
+            token.write_text("local-test-token")
+            unexpected = ["skill2workflow", "control-run", "other"]
+            initialized = {"state_dir": str(root), "config_file": str(root / "service.json"), "token_file": str(token),
+                           "run_id": "one", "operator_commands": {"inspect_run": unexpected}}
+            def invoke(argv, **kwargs):
+                _, command, *args = argv
+                if command == "quickstart":
+                    workspace = Path(args[args.index("--root") + 1])
+                    if workspace.name == "custom-quickstart":
+                        (workspace / "example").mkdir(parents=True)
+                        (workspace / "example" / "workflow.json").write_text("{}")
+                    report = initialized
+                elif command == "control-run" and args[0] == "one":
+                    report = {"current_node": "gate", "events": [{"type": "human_gate_waiting", "node_id": "gate"}]}
+                else:
+                    self.fail("unexpected CLI handoff executed")
+                return subprocess.CompletedProcess(argv, 0, json.dumps(report), "")
+
+            with patch("subprocess.run", side_effect=invoke):
+                with self.assertRaisesRegex(RuntimeError, "^quickstart evidence checks failed$"):
+                    _run_installed_quickstart(root, {"console_script": "installed-cli",
+                                                     "quickstart_input_checks": dict.fromkeys(INPUT_CHECKS, True)})
 
     def test_quickstart_warns_when_cleanup_cannot_be_confirmed(self):
         with TemporaryDirectory() as temporary:

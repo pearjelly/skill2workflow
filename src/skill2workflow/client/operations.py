@@ -1034,9 +1034,7 @@ def set_schedule_enabled(
     normalized_schedule_id = schedule_identifier(schedule_id)
     action = "enable" if enabled else "disable"
     body_payload = _schedule_edit_fields(expected_revision, expected_next_run_at, operation_id, optional_progress=True)
-    with _schedule_edit_confirmation(operation_id):
-        payload = _send_schedule_edit(service_url, token_file, normalized_schedule_id, action, body_payload)
-        return validated_response(payload, mutations.ScheduleAction, schedule_id=normalized_schedule_id, enabled=enabled)
+    return _schedule_change(service_url, token_file, action, body_payload, schedule_id=normalized_schedule_id, enabled=enabled)
 
 
 post_recurring_schedule_state = _as_document(set_schedule_enabled)
@@ -1052,8 +1050,7 @@ def create_schedule(
     if not isinstance(definition, dict):
         raise ValueError("recurring schedule definition must be an object")
     normalized = normalize_recurring_schedule_definition(definition)
-    payload = _exchange(service_url, token_file, "recurring_schedule_create", {"schedule": definition})
-    return _checked_schedule_definition(payload, mutations.ScheduleCreate, normalized)
+    return _schedule_change(service_url, token_file, "create", {"schedule": definition}, definition=normalized)
 
 
 post_recurring_schedule_create = _as_document(create_schedule)
@@ -1081,9 +1078,7 @@ def update_schedule(
     if normalized["schedule"]["id"] != normalized_schedule_id:
         raise ValueError("recurring schedule definition id does not match schedule_id")
     fields = {"schedule": definition, **_schedule_edit_fields(expected_revision, expected_next_run_at, operation_id)}
-    with _schedule_edit_confirmation(operation_id):
-        payload = _send_schedule_edit(service_url, token_file, normalized_schedule_id, "update", fields)
-        return _checked_schedule_definition(payload, mutations.ScheduleUpdate, normalized)
+    return _schedule_change(service_url, token_file, "update", fields, schedule_id=normalized_schedule_id, definition=normalized)
 
 
 put_recurring_schedule_update = _as_document(update_schedule)
@@ -1114,9 +1109,7 @@ def patch_schedule(
     body_fields = dict(patch) if repair else {"schedule": patch}
     body_fields.update(_schedule_edit_fields(expected_revision, expected_next_run_at, operation_id))
     conflict = "recurring schedule key repair refused; refresh schedule evidence before retrying" if repair else None
-    with _schedule_edit_confirmation(operation_id):
-        payload = _send_schedule_edit(service_url, token_file, normalized_schedule_id, "patch", body_fields, conflict=conflict)
-        return validated_response(payload, mutations.SchedulePatch, schedule_id=normalized_schedule_id)
+    return _schedule_change(service_url, token_file, "patch", body_fields, schedule_id=normalized_schedule_id, conflict=conflict)
 
 
 patch_recurring_schedule = _as_document(patch_schedule)
@@ -1134,18 +1127,10 @@ def delete_schedule(
 
     normalized_schedule_id = schedule_identifier(schedule_id)
     fields = {"confirm": True, **_schedule_edit_fields(expected_revision, expected_next_run_at, None)}
-    payload = _send_schedule_edit(service_url, token_file, normalized_schedule_id, "delete", fields)
-    return validated_response(payload, mutations.ScheduleDelete, schedule_id=normalized_schedule_id)
+    return _schedule_change(service_url, token_file, "delete", fields, schedule_id=normalized_schedule_id)
 
 
 delete_recurring_schedule = _as_document(delete_schedule)
-
-
-def _send_schedule_edit(service_url, token_file, schedule_id, action, fields, *, conflict=None):
-    operation = "recurring_schedule_" + action
-    return _exchange(service_url, token_file, operation, fields, schedule_id=schedule_id,
-                     conflict=_schedule_edit_conflict(conflict or OPERATIONS[operation].conflict, fields.get("operation_id")),
-                     reject_duplicate_keys="operation_id" in fields or "repair_key_prefix" in fields)
 
 
 def _schedule_edit_fields(expected_revision, expected_next_run_at, operation_id, *, optional_progress=False):
@@ -1159,17 +1144,20 @@ def _schedule_edit_fields(expected_revision, expected_next_run_at, operation_id,
     return schedule_guards(fields)
 
 
-def _schedule_edit_conflict(default: str, operation_id: Optional[str]) -> str:
-    if operation_id is None:
-        return default
-    return "recurring schedule update conflict; look up the original operation receipt before retrying"
-
-
-@contextmanager
-def _schedule_edit_confirmation(operation_id: Optional[str]):
-    """Report unconfirmed writes without retrying or changing their guards."""
+def _schedule_change(service_url, token_file, action, body, *, schedule_id=None, definition=None, conflict=None, **identity):
+    """Confirm the registered mutation against the request within the same outcome boundary."""
+    operation = "recurring_schedule_" + action
+    operation_id = body.get("operation_id")
+    if operation_id is not None:
+        conflict = "recurring schedule update conflict; look up the original operation receipt before retrying"
+    target = {"schedule_id": schedule_id} if schedule_id is not None else {}
     try:
-        yield
+        payload = _exchange(service_url, token_file, operation, body, **target, conflict=conflict,
+                            reject_duplicate_keys=operation_id is not None or "repair_key_prefix" in body)
+        model = OPERATIONS[operation].responses[0]
+        if definition is not None:
+            return _checked_schedule_definition(payload, model, definition)
+        return validated_response(payload, model, **target, **identity)
     except ServiceActionError as error:
         if operation_id is not None and (
             error.status_code < 400 or error.status_code == 408 or error.status_code >= 500

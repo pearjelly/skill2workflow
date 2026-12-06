@@ -13,10 +13,12 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict
 from http.server import BaseHTTPRequestHandler
 
+from scripts.workspace_smoke import command_environment
 from scripts.skill2workflow_testing.service import (
+    SmokeCLI,
     available_port as _available_port,
     wait_until_ready as _wait_ready,
 )
@@ -304,23 +306,11 @@ def _run_installed_quickstart(work_dir: Path, package_result: dict) -> Dict[str,
     console = Path(str(package_result["console_script"]))
     isolated = work_dir / "isolated-user"
     isolated.mkdir(mode=0o700)
-    environment = os.environ.copy()
-    environment.pop("PYTHONPATH", None)
-    environment["PYTHONNOUSERSITE"] = "1"
+    command, environment = command_environment(console)
+    cli = SmokeCLI(command, isolated, environment)
     workspace = isolated / "quickstart"
     port = _available_port()
-    initialized, raw_initialize = _run_json(
-        [
-            str(console),
-            "quickstart",
-            "--root",
-            str(workspace),
-            "--port",
-            str(port),
-        ],
-        isolated,
-        environment,
-    )
+    initialized, raw_initialize = _run_json(cli, 'quickstart', '--root', workspace, '--port', port)
     custom_skill = isolated / "customer-controlled-review.SKILL.md"
     custom_skill_text = """---
 name: installed-customer-review
@@ -339,19 +329,8 @@ Do not complete the review before an operator approves it.
 """
     custom_skill.write_text(custom_skill_text, encoding="utf-8")
     custom_workspace = isolated / "custom-quickstart"
-    custom_initialized, raw_custom_initialize = _run_json(
-        [
-            str(console),
-            "quickstart",
-            "--root",
-            str(custom_workspace),
-            "--port",
-            str(_available_port()),
-            "--skill",
-            str(custom_skill),
-        ],
-        isolated,
-        environment,
+    custom_initialized, raw_custom_initialize = _run_json(cli,
+        'quickstart', '--root', custom_workspace, '--port', _available_port(), '--skill', custom_skill,
     )
     custom_workflow_path = custom_workspace / "example" / "workflow.json"
     custom_workflow = json.loads(custom_workflow_path.read_text(encoding="utf-8"))
@@ -362,11 +341,9 @@ Do not complete the review before an operator approves it.
     ingress = ingress_file.read_text(encoding="utf-8").strip()
     redacted = ingress not in raw_initialize
     operator_commands = initialized.get("operator_commands", {})
-    waiting, _ = _run_json(
-        [str(console), "control-run", str(initialized["run_id"]),
-         "--state-dir", str(state_dir), "--storage", "sqlite"],
-        isolated, environment,
-    )
+    state_args = ["--state-dir", str(state_dir), "--storage", "sqlite"]
+    run_id = str(initialized["run_id"])
+    waiting, _ = _run_json(cli, "control-run", run_id, *state_args)
     waiting_events = waiting.get('events', [])
     waiting_sequence = next((index + 1 for index in range(len(waiting_events) - 1, -1, -1)
                              if waiting_events[index].get('type') == 'human_gate_waiting'), None)
@@ -374,40 +351,11 @@ Do not complete the review before an operator approves it.
             or waiting_events[waiting_sequence - 1].get('node_id') != waiting.get('current_node')):
         raise RuntimeError('installed quickstart waiting evidence is missing')
     expected_commands = {
-        "inspect_run": [
-            "skill2workflow",
-            "control-run",
-            str(initialized["run_id"]),
-            "--state-dir",
-            str(state_dir),
-            "--storage",
-            "sqlite",
-            "--redacted",
-        ],
-        "approve_run": [
-            "skill2workflow",
-            "resume-published",
-            str(initialized["run_id"]),
-            "--state-dir",
-            str(state_dir),
-            "--storage",
-            "sqlite",
-            "--summary",
-            "--expected-waiting-sequence",
-            str(waiting_sequence),
-        ],
-        "service_doctor": [
-            "skill2workflow",
-            "service-doctor",
-            "--config",
-            str(config_file),
-        ],
-        "start_service": [
-            "skill2workflow",
-            "service",
-            "--config",
-            str(config_file),
-        ],
+        "inspect_run": ["skill2workflow", "control-run", run_id, *state_args, "--redacted"],
+        "approve_run": ["skill2workflow", "resume-published", run_id, *state_args, "--summary",
+                        "--expected-waiting-sequence", str(waiting_sequence)],
+        "service_doctor": ["skill2workflow", "service-doctor", "--config", str(config_file)],
+        "start_service": ["skill2workflow", "service", "--config", str(config_file)],
     }
     commands_safe = (
         isinstance(operator_commands, dict)
@@ -417,9 +365,9 @@ Do not complete the review before an operator approves it.
         )
         and ingress not in json.dumps(operator_commands)
     )
-    reviewed, raw_review = _run_json(
-        [str(console)] + operator_commands['inspect_run'][1:], isolated, environment,
-    )
+    if not commands_safe:
+        raise RuntimeError("quickstart evidence checks failed")
+    reviewed, raw_review = _run_json(cli, *operator_commands['inspect_run'][1:])
     reviewed_gate = [event for event in reviewed.get('events', [])
                      if event.get('type') == 'human_gate_waiting']
     if (reviewed.get('schema_version') != 'skill2workflow-run-detail-0.2.0'
@@ -431,37 +379,18 @@ Do not complete the review before an operator approves it.
             or ingress in raw_review):
         raise RuntimeError('installed quickstart redacted waiting review is invalid')
 
-    resumed, _ = _run_json(
-        [str(console)] + operator_commands['approve_run'][1:],
-        isolated,
-        environment,
-    )
-    outcome, raw_outcome = _run_json(
-        [str(console)] + operator_commands['approve_run'][1:] + ['--outcome-only'],
-        isolated,
-        environment,
-    )
+    resumed, _ = _run_json(cli, *operator_commands['approve_run'][1:])
+    outcome, raw_outcome = _run_json(cli, *operator_commands['approve_run'][1:], '--outcome-only')
     if (outcome != {'schema_version': 'skill2workflow-approval-outcome-0.1.0', 'status': 'recorded',
                     'run_id': initialized['run_id'], 'waiting_event_sequence': waiting_sequence,
                     'decision_event_sequence': waiting_sequence + 1, 'recorded_approved': True}
             or ingress in raw_outcome or str(workspace) in raw_outcome):
         raise RuntimeError('installed quickstart local approval outcome is invalid')
 
-    process = subprocess.Popen(
-        [str(console), "service", "--config", str(config_file)],
-        cwd=str(isolated),
-        env=environment,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    graceful = False
-    try:
+    with cli.service(config_file) as process:
         ready = _wait_ready(port, process)
-        go_live = subprocess.run(
-            [str(console), "service-go-live-check", "--config", str(config_file),
-             "--configured-instance", "--format", "text"],
-            cwd=isolated, env=environment, capture_output=True, text=True, timeout=15,
+        go_live = cli.run(
+            'service-go-live-check', '--config', config_file, '--configured-instance', '--format', 'text', timeout=15,
         )
         if (go_live.returncode != 0 or go_live.stderr
                 or not go_live.stdout.startswith("Go-live: READY\n")
@@ -477,29 +406,9 @@ Do not complete the review before an operator approves it.
                 "idempotency_key": "installed-quickstart-001",
             },
         )
-        triggered_run, _ = _run_json(
-            [
-                str(console),
-                "control-run",
-                str(triggered["run_id"]),
-                "--state-dir",
-                str(state_dir),
-                "--storage",
-                "sqlite",
-            ],
-            isolated,
-            environment,
-        )
+        triggered_run, _ = _run_json(cli, "control-run", triggered["run_id"], *state_args)
         process.send_signal(signal.SIGTERM)
         graceful = process.wait(timeout=10) == 0
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=5)
-        if process.stdout:
-            process.stdout.close()
-        if process.stderr:
-            process.stderr.close()
 
     checks = {
         "wheel_installed": package_result.get("install_mode") == "wheel",
@@ -537,6 +446,7 @@ Do not complete the review before an operator approves it.
 
 def _qualify_input_quickstart(console: Path, isolated: Path, environment: Dict[str, str]) -> Dict[str, bool]:
     """Qualify installed typed-input onboarding against one owned HTTP receiver."""
+    cli = SmokeCLI([str(console)], isolated, environment)
     directory = isolated / 'input-qualification'
     directory.mkdir(mode=0o700)
     payload = {'customer_id': 'quickstart-business-input-canary', 'count': 2}
@@ -573,19 +483,18 @@ def _qualify_input_quickstart(console: Path, isolated: Path, environment: Dict[s
         source.write_text(markdown([approval, submit, 'Deliver']), encoding='utf-8')
         input_file = directory / 'private-input.json'
         rejected_root = directory / 'rejected'
-        base = [str(console), 'quickstart', '--root', str(rejected_root), '--skill', str(source), '--port', '0']
+        base = ['quickstart', '--root', str(rejected_root), '--skill', str(source), '--port', '0']
         refused = []
         for value in (None, {'customer_id': 123, 'count': 2}, dict(payload, extra='invalid-input-canary'), 'malformed'):
             arguments = []
             if value is not None:
                 input_file.write_text('{invalid-input-canary}' if value == 'malformed' else json.dumps(value), encoding='utf-8')
                 arguments = ['--input', str(input_file)]
-            completed = subprocess.run(base + arguments, cwd=str(isolated), env=environment,
-                                       capture_output=True, text=True, timeout=10)
+            completed = cli.run(*base, *arguments)
             refused.append(completed.returncode == 1 and not rejected_root.exists()
                            and 'invalid-input-canary' not in completed.stdout + completed.stderr)
         input_file.write_text(json.dumps(payload), encoding='utf-8')
-        preview, preview_raw = _run_json(base + ['--input', str(input_file), '--dry-run'], isolated, environment)
+        preview, preview_raw = _run_json(cli, *base, '--input', input_file, '--dry-run')
         preview_ok = (preview.get('ready') is True and not rejected_root.exists() and not requests
                       and payload['customer_id'] not in preview_raw and str(input_file) not in preview_raw
                       and str(source) not in preview_raw and str(rejected_root) not in preview_raw)
@@ -595,13 +504,11 @@ def _qualify_input_quickstart(console: Path, isolated: Path, environment: Dict[s
         mapping_source.write_text('---\nname: mapping-quickstart\n---\n## Steps\n1. ' + approval
                                   + '\n2. Submit <!-- skill2workflow: http ' + json.dumps(mapping_action)
                                   + ' -->\n3. Deliver\n', encoding='utf-8')
-        mapping_base = [str(console), 'quickstart', '--root', str(rejected_root),
+        mapping_base = ['quickstart', '--root', str(rejected_root),
                         '--skill', str(mapping_source), '--port', '0', '--input', str(input_file)]
-        blocked_preview = subprocess.run(mapping_base + ['--dry-run'], cwd=str(isolated), env=environment,
-                                         capture_output=True, text=True, timeout=10)
+        blocked_preview = cli.run(*mapping_base, '--dry-run')
         blocked = json.loads(blocked_preview.stdout)
-        mapping_refusal = subprocess.run(mapping_base, cwd=str(isolated), env=environment,
-                                         capture_output=True, text=True, timeout=10)
+        mapping_refusal = cli.run(*mapping_base)
         mapping_refused = (blocked_preview.returncode == 1 and blocked.get('ready') is False
                            and any(issue.get('code') == 'required_mapping_input_missing'
                                    for issue in blocked.get('issues', []))
@@ -609,41 +516,38 @@ def _qualify_input_quickstart(console: Path, isolated: Path, environment: Dict[s
                            and 'required connector mappings' in mapping_refusal.stderr
                            and not rejected_root.exists() and not requests)
         input_file.write_text(json.dumps({'customer': {'id': payload['customer_id']}}), encoding='utf-8')
-        corrected, corrected_raw = _run_json(mapping_base + ['--dry-run'], isolated, environment)
+        corrected, corrected_raw = _run_json(cli, *mapping_base, '--dry-run')
         preview_ok = (preview_ok and corrected.get('ready') is True and not rejected_root.exists()
                       and not requests and payload['customer_id'] not in corrected_raw)
         input_file.write_text(json.dumps(payload), encoding='utf-8')
         unsafe = directory / 'unsafe.SKILL.md'
         unsafe.write_text(markdown([submit, approval, 'Deliver']), encoding='utf-8')
         unsafe_root = directory / 'unsafe'
-        rejected = subprocess.run([str(console), 'quickstart', '--root', str(unsafe_root),
-                                  '--skill', str(unsafe), '--input', str(input_file), '--port', '0'],
-                                 cwd=str(isolated), env=environment, capture_output=True, text=True, timeout=10)
+        rejected = cli.run(
+            'quickstart', '--root', unsafe_root, '--skill', unsafe, '--input', input_file, '--port', '0',
+        )
         prefix_refused = (rejected.returncode == 1 and not unsafe_root.exists() and not requests
                           and 'before the first human gate' in rejected.stderr)
         unconfigured = directory / 'unconfigured.SKILL.md'
         unconfigured.write_text('## Steps\n1. ' + approval + '\n2. Run private-command-canary <!-- skill2workflow: http {} -->\n', encoding='utf-8')
         unconfigured_root = directory / 'unconfigured'
-        unconfigured_base = [str(console), 'quickstart', '--root', str(unconfigured_root),
+        unconfigured_base = ['quickstart', '--root', str(unconfigured_root),
                              '--skill', str(unconfigured), '--port', '0']
         unconfigured_refusals = []
         for extra in ([], ['--dry-run']):
-            result = subprocess.run(unconfigured_base + extra, cwd=str(isolated), env=environment,
-                                    capture_output=True, text=True, timeout=10)
+            result = cli.run(*unconfigured_base, *extra)
             unconfigured_refusals.append(
                 result.returncode == 1 and not result.stdout and 'Invalid Skill step annotation' in result.stderr
                 and 'private-command-canary' not in result.stderr
                 and str(unconfigured) not in result.stderr and str(unconfigured_root) not in result.stderr
                 and not unconfigured_root.exists() and not requests)
         decision_root = directory / 'decision-rejected'
-        decision, _ = _run_json([str(console), 'quickstart', '--root', str(decision_root),
-                                 '--skill', str(source), '--input', str(input_file), '--port', '0'],
-                                isolated, environment)
+        decision, _ = _run_json(cli,
+            'quickstart', '--root', decision_root, '--skill', source, '--input', input_file, '--port', '0',
+        )
         decision_common = ['--state-dir', str(decision['state_dir']), '--storage', 'sqlite']
-        rejected_run, _ = _run_json([str(console)] + decision['operator_commands']['approve_run'][1:]
-                                    + ['--reject'], isolated, environment)
-        inspected, _ = _run_json([str(console), 'control-run', decision['run_id']]
-                                 + decision_common, isolated, environment)
+        rejected_run, _ = _run_json(cli, *decision['operator_commands']['approve_run'][1:], '--reject')
+        inspected, _ = _run_json(cli, 'control-run', decision['run_id'], *decision_common)
         rejected_without_http = (rejected_run.get('status') == 'failed'
                                  and inspected.get('status') == 'failed'
                                  and any(event.get('type') == 'human_gate_resumed'
@@ -651,30 +555,26 @@ def _qualify_input_quickstart(console: Path, isolated: Path, environment: Dict[s
                                          for event in inspected.get('events', []))
                                  and not requests)
         accepted_root = directory / 'accepted'
-        launch = [str(console), 'quickstart', '--root', str(accepted_root), '--skill', str(source), '--port', '0']
-        receipt, receipt_raw = _run_json(launch + ['--input', str(input_file), '--dry-run', '--show-preview-checksum'],
-                                         isolated, environment)
+        launch = ['quickstart', '--root', str(accepted_root), '--skill', str(source), '--port', '0']
+        receipt, receipt_raw = _run_json(cli, *launch, '--input', input_file, '--dry-run', '--show-preview-checksum')
         pin = receipt['preview_checksum']
         if not isinstance(pin, str) or len(pin) != 64 or not receipt['preflight']['ready'] or accepted_root.exists():
             raise RuntimeError('installed quickstart did not return a ready no-write preview checksum')
         guarded = launch + ['--expected-preview-checksum', pin]
-        stale = subprocess.run(guarded + ['--input-stdin'], input=json.dumps(dict(payload, count=3)),
-                               cwd=str(isolated), env=environment, capture_output=True, text=True, timeout=10)
+        stale = cli.run(*guarded, '--input-stdin', input=json.dumps(dict(payload, count=3)))
         reviewed_first_run = (stale.returncode == 1 and not stale.stdout and 'does not match the reviewed preview' in stale.stderr
                               and payload['customer_id'] not in receipt_raw + stale.stderr and not accepted_root.exists() and not requests)
-        initialized, raw = _run_json(guarded + ['--input', str(input_file)], isolated, environment)
+        initialized, raw = _run_json(cli, *guarded, '--input', input_file)
         common = ['--state-dir', str(initialized['state_dir']), '--storage', 'sqlite']
-        waiting, _ = _run_json([str(console), 'control-run', initialized['run_id']] + common, isolated, environment)
-        reviewed, raw_review = _run_json(
-            [str(console)] + initialized['operator_commands']['inspect_run'][1:], isolated, environment,
-        )
+        waiting, _ = _run_json(cli, 'control-run', initialized['run_id'], *common)
+        reviewed, raw_review = _run_json(cli, *initialized['operator_commands']['inspect_run'][1:])
         waiting_ok = (waiting.get('status') == 'waiting' and waiting.get('context', {}).get('input') == payload
                       and reviewed.get('schema_version') == 'skill2workflow-run-detail-0.2.0'
                       and reviewed.get('run', {}).get('status') == 'waiting'
                       and reviewed.get('run', {}).get('run_id') == initialized['run_id']
                       and payload['customer_id'] not in raw_review
                       and len(raw_review.encode('utf-8')) <= 64 * 1024 and not requests)
-        completed, raw_resume = _run_json([str(console)] + initialized['operator_commands']['approve_run'][1:], isolated, environment)
+        completed, raw_resume = _run_json(cli, *initialized['operator_commands']['approve_run'][1:])
         compact = (payload['customer_id'] not in raw and str(source) not in raw and str(input_file) not in raw
                    and not (accepted_root / 'example' / 'input.json').exists())
         checks = {
@@ -717,17 +617,8 @@ def main(argv=None) -> int:
     return 0
 
 
-def _run_json(
-    command: List[str], cwd: Path, environment: Dict[str, str]
-):
-    completed = subprocess.run(
-        command,
-        cwd=str(cwd),
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
+def _run_json(cli, *args):
+    completed = cli.run(*args)
     if completed.returncode != 0:
         raise RuntimeError("installed quickstart command failed")
     return json.loads(completed.stdout), completed.stdout + completed.stderr

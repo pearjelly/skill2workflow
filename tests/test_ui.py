@@ -489,6 +489,39 @@ class UiTests(TestCase):
                 self.assertEqual((status, json.loads(body)), (200, expected))
         self.assertEqual(observed, [{"path": path, "authorization": None} for path in replies])
 
+    def test_live_reads_reuse_an_upstream_connection_without_retaining_credentials_or_cookies(self):
+        from http.server import BaseHTTPRequestHandler
+        from tempfile import TemporaryDirectory
+        from skill2workflow.service_bootstrap import rotate_service_token
+        from tests.support.http import LoopbackServer, send_json
+
+        observed = []
+
+        class Upstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                observed.append((self.client_address, self.headers.get("Authorization"), self.headers.get("Cookie")))
+                send_json(self, 200, {"ok": True}, headers={"Set-Cookie": "sample=discard; Path=/"})
+
+            def log_message(self, *_):
+                pass
+
+        replacement = "rotated-ui-test-token-012345678901234567890"
+        with TemporaryDirectory() as temporary, LoopbackServer(Upstream, threaded=True) as upstream:
+            token = Path(temporary) / "token"
+            token.write_text(GATEWAY_TOKEN, encoding="utf-8")
+            token.chmod(0o600)
+            with workspace_gateway(service_url=upstream.url(), token_file=token, once=False) as port:
+                self.assertEqual(workspace_request(port, "GET", "/api/v1/control-snapshot")[0], 200)
+                rotate_service_token(token, token_factory=lambda: replacement)
+                self.assertEqual(workspace_request(port, "GET", "/api/v1/control-snapshot")[0], 200)
+                self.assertEqual(workspace_request(port, "GET", "/healthz")[0], 200)
+        self.assertEqual([entry[1:] for entry in observed], [
+            (f"Bearer {GATEWAY_TOKEN}", None), (f"Bearer {replacement}", None), (None, None),
+        ])
+        self.assertEqual(len({entry[0] for entry in observed}), 1)
+
     def test_browser_authority_is_checked_before_sending_service_credentials(self):
         observed = []
         with workspace_gateway(json_peer("POST", {}, observed=observed), once=False) as port:

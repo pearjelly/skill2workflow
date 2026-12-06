@@ -15,8 +15,8 @@ from ._json_values import encode_finite_json
 from .connectors import (ConnectorExecutionError, MAX_HTTP_ALLOWED_ORIGINS, _normalize_http_origin,
                          default_connector_binding, http_mapping_issues)
 from .input_schema import validate_input_schema_contract
-from .http_assertions import validate_http_assertion_binding, skill_http_assertion_binding
-from .skill_http import skill_http_action_binding, skill_http_retry
+from .http_assertions import validate_http_assertion_binding
+from .skill_http import skill_http_binding, skill_http_retry
 from .skill_input import skill_input_schema_contract
 from .skill_version import skill_workflow_version
 from .inference import infer_legacy_step, infer_step
@@ -94,8 +94,7 @@ def _compile_workflow(ir, *, legacy_inference=False, invalid=None):
                     or explicit_connector.get("kind") != explicit_connector.get("id")):
                 raise ValueError("Invalid Skill step annotation")
             config = {k: v for k, v in explicit_connector.items() if k not in {"id", "kind"}}
-            factory = skill_http_action_binding if explicit_connector["id"] == "http" else skill_http_assertion_binding
-            explicit_connector = factory(config)
+            explicit_connector = skill_http_binding(explicit_connector["id"], config)
             errors: List[ValidationError] = []
             _validate_connector_binding({"id": node_id, "type": explicit_type, "connector": explicit_connector}, index, errors)
             if errors:

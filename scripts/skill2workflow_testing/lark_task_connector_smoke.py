@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 from typing import Dict
 
-from .connector_journey import journey_report, publish_fixture, run_cli
+from .connector_journey import bearer_connector, connector_workflow, journey_report, publish_fixture, run_cli
 
 
 DEFAULT_WORK_DIR = Path(tempfile.gettempdir()) / "skill2workflow-lark-task-connector"
@@ -45,59 +45,14 @@ def main(argv=None) -> int:
 
 
 def _lark_task_connector_workflow() -> Dict[str, object]:
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_lark_task_connector_smoke",
-            "name": "lark-task-connector-smoke",
-            "description": "Local dry-run smoke for an explicitly loaded Lark/Feishu task connector fixture.",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "create_lark_task"},
-            {
-                "id": "create_lark_task",
-                "type": "tool_call",
-                "title": "Create Lark task dry-run",
-                "description": "Validate a Lark/Feishu task create request without calling the live Lark API.",
-                "connector": {
-                    "id": "lark_task",
-                    "kind": "lark_task",
-                    "operation": "create_task",
-                    "mode": "dry_run",
-                    "request": {
-                        "body": {"source": "lark-task-connector-smoke"},
-                        "input_mapping": [
-                            {"from": "/input/title", "to": "/body/title", "required": True},
-                            {"from": "/input/description", "to": "/body/description", "required": False},
-                            {"from": "/input/assignee_open_id", "to": "/body/assignee_open_id", "required": False},
-                            {"from": "/input/due_at", "to": "/body/due_at", "required": False},
-                        ],
-                    },
-                    "credentials": [
-                        {
-                            "target": "header",
-                            "name": "Authorization",
-                            "handle": "lark_bot_access_token",
-                            "prefix": "Bearer ",
-                        }
-                    ],
-                },
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_create_task", "from": "start", "to": "create_lark_task", "label": "next"},
-            {"id": "edge_create_task_end", "from": "create_lark_task", "to": "end", "label": "next"},
-            {"id": "edge_create_task_failure", "from": "create_lark_task", "to": "failure", "label": "failure"},
-        ],
-        "state_schema": {},
-        "guards": [],
-        "checkpoints": [],
-        "policies": {"default_retry": {"max_attempts": 0}, "default_timeout_ms": 300000},
-    }
+    return connector_workflow(
+        "workflow_lark_task_connector_smoke", "lark-task-connector-smoke",
+        "Local dry-run smoke for an explicitly loaded Lark/Feishu task connector fixture.",
+        {"id": "create_lark_task", "title": "Create Lark task dry-run",
+         "description": "Validate a Lark/Feishu task create request without calling the live Lark API.",
+         "connector": bearer_connector("lark_task", "lark_bot_access_token", {
+             "body": {"source": "lark-task-connector-smoke"},
+             "input_mapping": [{"from": "/input/" + key, "to": "/body/" + key, "required": key == "title"}
+                               for key in ("title", "description", "assignee_open_id", "due_at")],
+         }, mode="dry_run", operation="create_task")}, edge_name="create_task",
+    )

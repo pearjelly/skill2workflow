@@ -3,7 +3,6 @@
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -32,9 +31,8 @@ def main():
     parser.add_argument('--executable', required=True, type=Path)
     parser.add_argument('--work-dir', required=True, type=Path)
     args = parser.parse_args()
-    environment = dict(os.environ)
-    environment.pop('PYTHONPATH', None)
-    environment['PYTHONNOUSERSITE'] = '1'
+    from scripts.workspace_smoke import command_environment
+    _, environment = command_environment(args.executable)
     result = _qualify_input_quickstart(args.executable.resolve(), args.work_dir.resolve(), environment)
     print(json.dumps(result, sort_keys=True))
     return 0 if all(result.values()) else 1

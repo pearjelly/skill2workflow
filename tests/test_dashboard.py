@@ -458,10 +458,11 @@ class DashboardTests(TestCase):
         self.assertEqual(insights["version_changes"][0]["workflow_id"], "workflow_dashboard")
         self.assertEqual(insights["version_changes"][0]["versions"], ["1.0.0", "1.1.0"])
 
-        attention = {(item["kind"], item.get("run_id")) for item in insights["attention_items"]}
-        self.assertIn(("waiting_run", waiting_run["run_id"]), attention)
-        self.assertIn(("failed_run", failed_run["run_id"]), attention)
-        self.assertIn(("connector_failure", failed_run["run_id"]), attention)
+        self.assertEqual(
+            [(item["kind"], item.get("run_id")) for item in insights["attention_items"]],
+            [("waiting_run", waiting_run["run_id"]), ("failed_run", failed_run["run_id"]),
+             ("connector_failure", failed_run["run_id"])],
+        )
         self.assertLessEqual(len(insights["recent_events"]), 5)
         self.assertEqual(insights["recent_events"][-1]["type"], "run_failed")
         self.assertEqual(waiting_overlay["status"], "waiting")

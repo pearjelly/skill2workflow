@@ -144,6 +144,21 @@ class ClientContractTests(TestCase):
                 self.assertTrue(sdk.delete_schedule(sdk.schedule(SCHEDULE)).deleted)
                 self.assertNotIn("private", confirmed.model_dump_json())
 
+    def test_schedule_toggle_binds_both_id_and_requested_state_before_confirming_a_guarded_write(self):
+        from skill2workflow.service_client import post_recurring_schedule_state
+        from tests.support.http import authenticated_peer, json_peer
+        from tests.support.service_reports import disabled_schedule
+
+        reply = disabled_schedule()
+        guards = dict(expected_next_run_at="2099-08-11T00:00:00Z", expected_revision="schedrev_" + "a" * 32)
+        for schedule_id, enabled in (("another_schedule", False), (reply["schedule_id"], True)):
+            for receipt in ({}, {"operation_id": "schedop_" + "a" * 32}):
+                with self.subTest(schedule=schedule_id, enabled=enabled, guarded=bool(receipt)):
+                    with authenticated_peer(json_peer("POST", reply), "t" * 32) as (url, token):
+                        message = "outcome unconfirmed" if receipt else "service action unavailable"
+                        with self.assertRaisesRegex(ServiceActionError, message):
+                            post_recurring_schedule_state(url, token, schedule_id, enabled, **guards, **receipt)
+
     def test_guarded_approval_network_and_invalid_receipts_remain_unconfirmed(self):
         from skill2workflow.client.operations import ApprovalOutcomeUnconfirmed
         from skill2workflow.domain.api import Resume
