@@ -8,15 +8,17 @@ import json
 import os
 import re
 import uuid
+from bisect import insort
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from pathlib import PurePosixPath
-from typing import Callable, Dict, List, Optional, Tuple
+from operator import itemgetter
+from typing import Callable, Dict, List, Optional, Tuple, get_args
 
 from .persistence.windows import validate_limit
-from ._json_values import unique_json_object
+from ._json_values import is_sha256, unique_json_object
 from .domain.api import StoredTriggerReceipt
 from ._deadlines import DEADLINES
 from ._visit_limit import VISIT_LIMIT_CODE
@@ -38,6 +40,7 @@ from .executor import (
 )
 from .input_schema import InputSchemaValidationError, validate_trigger_input
 from .service_routes import INGRESS_AUDIT_LABELS
+from .storage import _workflow_record_key as _record_key
 from .storage import SqliteControlStore, SqliteRunStore, workflow_record_aliases, ExecutionFencedError, MAX_EXPECTED_WAITING_SEQUENCE, MAX_INTERRUPTED_RECOVERY_BATCH, open_control_workspace, logical_audit_event, observe_run_checkpoints, runtime_audit_event_type
 from .triggers import (
     TRIGGER_RUN_REVIEW_SCHEMA_VERSION,
@@ -225,29 +228,15 @@ class LocalControlPlane:
         if hasattr(self.store, "publish_document"):
             return self.store.publish_document(record, encode_workflow_artifact(published), topology=topology, audit_event=event)
         artifact_path.parent.mkdir(parents=True, exist_ok=True)
-        artifact_created = _ensure_immutable_artifact(
-            artifact_path,
-            published,
-            checksum,
-            workflow_id=workflow_id,
-            version=version,
-            root=self.state_dir,
-        )
+        key = _record_key(workflow_id, version)
+        created = _ensure_immutable_artifact(artifact_path, published, checksum, key=key, root=self.state_dir)
         try:
-            return self.store.publish_workflow_record(
-                record, artifact_path=artifact_path,
-                topology=topology, audit_event=event,
-            )
+            return self.store.publish_workflow_record(record, artifact_path=artifact_path,
+                                                      topology=topology, audit_event=event)
         except BaseException:
-            if artifact_created:
-                try:
-                    self.store.cleanup_unregistered_artifact(
-                        _record_key(workflow_id, version),
-                        artifact_path,
-                        checksum,
-                    )
-                except Exception:
-                    pass
+            if created:
+                with suppress(Exception):
+                    self.store.cleanup_unregistered_artifact(key, artifact_path, checksum)
             raise
 
     def deprecate_workflow(
@@ -327,71 +316,56 @@ class LocalControlPlane:
     ) -> Dict[str, object]:
         """Return a value-free report with bounded retained issue records."""
 
-        _validate_artifact_issue_limit(max_issues)
+        from .domain.operations import ArtifactIssueType
+        if isinstance(max_issues, bool) or not isinstance(max_issues, int) or not 1 <= max_issues <= MAX_WORKFLOW_ARTIFACT_REPORT_ISSUES:
+            raise ValueError("max_issues must be a positive bounded integer")
 
-        registry_records = self.store.count_workflow_records()
-        records = self.store.iter_workflow_records()
-        referenced_count = self.store.count_referenced_artifacts()
-        issues = []
-        healthy = 0
-        issue_counts = {
-            kind: 0
-            for kind in (
-                "missing",
-                "unsafe_reference",
-                "unsafe_artifact",
-                "invalid_json",
-                "oversized",
-                "checksum_mismatch",
-                "orphaned",
-            )
-        }
+        counts = dict.fromkeys(get_args(ArtifactIssueType), 0)
+        issues, ranked = [], []
 
-        def record_issue(issue: Dict[str, object]) -> None:
-            issue_counts[str(issue["kind"])] += 1
-            _retain_artifact_issue(issues, issue, max_issues)
-
-        for _key, record in records:
-            workflow_id = str(record.get("workflow_id", ""))
-            version = str(record.get("version", ""))
-            artifact_value = record.get("artifact")
-            relative = _safe_artifact_reference(artifact_value)
-            if relative is None:
-                record_issue(
-                    _artifact_issue(
-                        "unsafe_reference", "<invalid>", workflow_id, version
-                    )
-                )
-                continue
-            _, issue_kind = self.store.inspect_document(record)
-            if issue_kind:
-                record_issue(_artifact_issue(issue_kind, relative, workflow_id, version))
+        def report(kind, artifact, record=None):
+            counts[kind] += 1
+            if len(issues) == max_issues and (kind, artifact) >= ranked[-1][:2]:
+                return
+            issue = {"kind": kind, "artifact": artifact}
+            if record is not None:
+                workflow, version = (str(record.get(k, "")) for k in ("workflow_id", "version"))
+                if workflow or version:
+                    issue.update(workflow_id=workflow, version=version)
+            if len(issues) == max_issues:
+                # Earlier slots lose ties at eviction, preserving legacy duplicate-reference ordering.
+                slot = -ranked.pop()[2]
+                issues[slot] = issue
             else:
-                healthy += 1
+                slot = len(issues)
+                issues.append(issue)
+            insort(ranked, (kind, artifact, -slot))
 
-        filesystem_count = 0
-        for relative in _iter_workflow_artifacts(self.workflows_dir, self.state_dir):
-            filesystem_count += 1
-            if not self.store.artifact_reference_exists(relative):
-                record_issue(_artifact_issue("orphaned", relative))
+        registry = healthy = files = 0
+        with self.store._snapshot() as db, self.store.join_checkpoint(db):
+            referenced = self.store.count_referenced_artifacts()
+            for _, record in self.store.iter_workflow_records():
+                registry += 1
+                relative = _safe_artifact_reference(record.get("artifact"))
+                reason = "unsafe_reference" if relative is None else self.store.inspect_document(record)[1]
+                if reason:
+                    report(reason, relative or "<invalid>", record)
+                else:
+                    healthy += 1
+            paths = _iter_workflow_artifacts(self.workflows_dir, self.state_dir)
+            for path, registered in self.store.artifact_memberships(paths):
+                files += 1
+                if not registered:
+                    report("orphaned", path)
 
-        issues.sort(key=lambda issue: (str(issue["kind"]), str(issue["artifact"])))
-
-        issue_count = sum(issue_counts.values())
-        truncated = issue_count > max_issues
+        total = sum(counts.values())
         return {
             "schema_version": WORKFLOW_ARTIFACT_REPORT_SCHEMA_VERSION,
-            "status": "clean" if issue_count == 0 else "attention",
-            "summary": {
-                "registry_records": registry_records,
-                "referenced_artifacts": referenced_count,
-                "filesystem_artifacts": filesystem_count,
-                "healthy": healthy,
-                "issue_count": issue_count,
-                **issue_counts,
-                "truncated": truncated,
-            },
-            "issues": issues,
+            "status": "attention" if total else "clean",
+            "summary": {"registry_records": registry, "referenced_artifacts": referenced,
+                        "filesystem_artifacts": files, "healthy": healthy, "issue_count": total,
+                        **counts, "truncated": total > max_issues},
+            "issues": sorted(issues, key=itemgetter("kind", "artifact")),
         }
 
     def inspect_run_audit(self, run_id: str = "", *, summary_only: bool = False) -> Dict[str, object]:
@@ -1319,10 +1293,6 @@ def _workflow_identity(workflow: Workflow) -> tuple:
     return str(workflow_id), str(version)
 
 
-def _record_key(workflow_id: str, version: str) -> str:
-    return f"{workflow_id}@{version}"
-
-
 _WORKFLOW_ALIAS_PATTERN = re.compile(r"^[a-z][a-z0-9._-]{0,63}$")
 MAX_WORKFLOW_ALIAS_BYTES = 64
 
@@ -1339,23 +1309,18 @@ def _normalize_deprecation_precondition(
         return "", None
     if not expected_checksum or expected_aliases is None:
         raise ValueError("workflow deprecation precondition is incomplete")
-    if (
-        len(expected_checksum) != 64
-        or any(char not in "0123456789abcdef" for char in expected_checksum)
-    ):
+    if not is_sha256(expected_checksum):
         raise ValueError("expected_checksum must be a lowercase SHA-256 digest")
     if not isinstance(expected_aliases, list) or len(expected_aliases) > 16:
         raise ValueError("expected_aliases must be a list of at most 16 aliases")
-    normalized = []
-    seen = set()
+    normalized = set()
     for alias in expected_aliases:
         if not isinstance(alias, str):
             raise ValueError("expected_aliases must contain strings")
         normalized_alias = _normalize_workflow_alias(alias)
-        if normalized_alias in seen:
+        if normalized_alias in normalized:
             raise ValueError("expected_aliases must be unique")
-        seen.add(normalized_alias)
-        normalized.append(normalized_alias)
+        normalized.add(normalized_alias)
     return expected_checksum, sorted(normalized)
 
 
@@ -1386,8 +1351,7 @@ def _ensure_immutable_artifact(
     workflow: Workflow,
     checksum: str,
     *,
-    workflow_id: str,
-    version: str,
+    key: str,
     root: Path,
 ) -> bool:
     """Create one artifact without allowing a concurrent writer to replace it."""
@@ -1395,10 +1359,8 @@ def _ensure_immutable_artifact(
     from ._atomic_publish import publish_new_file, staged_file
 
     payload = encode_workflow_artifact(workflow)
-    unavailable = f"published workflow artifact unavailable: {workflow_id}@{version}"
-
     def verify(issue):
-        require_matching_publication(issue, _record_key(workflow_id, version))
+        require_matching_publication(issue, key)
         return False
 
     issue = workflow_artifact_issue(root, path, checksum)
@@ -1411,7 +1373,7 @@ def _ensure_immutable_artifact(
         except FileExistsError:
             return verify(workflow_artifact_issue(root, path, checksum))
         except OSError as error:
-            raise ValueError(unavailable) from error
+            raise ValueError(f"published workflow artifact unavailable: {key}") from error
 
 
 def _safe_artifact_reference(value: object):
@@ -1433,59 +1395,12 @@ def _safe_artifact_reference(value: object):
 
 
 def _iter_workflow_artifacts(root: Path, state_dir: Path):
-    if not root.exists() or root.is_symlink():
-        return
-    for base, directories, filenames in os.walk(root, topdown=True, followlinks=False):
-        directories[:] = [
-            name for name in directories
-            if not (Path(base) / name).is_symlink()
-        ]
-        for name in filenames:
-            if not name.endswith(".json"):
-                continue
-            path = Path(base) / name
-            try:
-                relative = path.relative_to(state_dir).as_posix()
-            except ValueError:
-                continue
-            if relative != "workflows/index.json":
-                yield relative
-
-
-def _artifact_issue(kind: str, artifact: object, workflow_id: str = "", version: str = ""):
-    issue = {"kind": str(kind), "artifact": str(artifact or "")}
-    if workflow_id or version:
-        issue["workflow_id"] = workflow_id
-        issue["version"] = version
-    return issue
-
-
-def _validate_artifact_issue_limit(max_issues: object) -> None:
-    if (
-        isinstance(max_issues, bool)
-        or not isinstance(max_issues, int)
-        or max_issues <= 0
-        or max_issues > MAX_WORKFLOW_ARTIFACT_REPORT_ISSUES
-    ):
-        raise ValueError("max_issues must be a positive bounded integer")
-
-
-def _retain_artifact_issue(
-    issues: List[Dict[str, object]],
-    issue: Dict[str, object],
-    max_issues: int,
-) -> None:
-    """Keep the lexicographically first issue window without full accumulation."""
-
-    if len(issues) < max_issues:
-        issues.append(issue)
-        return
-    def issue_key(candidate):
-        return str(candidate.get("kind", "")), str(candidate.get("artifact", ""))
-
-    worst_index = max(range(len(issues)), key=lambda index: issue_key(issues[index]))
-    if issue_key(issue) < issue_key(issues[worst_index]):
-        issues[worst_index] = issue
+    if not root.is_symlink():
+        for directory, _, files in os.walk(root, followlinks=False):
+            for name in files:
+                path = Path(directory) / name
+                if name.endswith(".json") and path != root / "index.json":
+                    yield path.relative_to(state_dir).as_posix()
 
 
 def _load_json(path: Path):

@@ -1,3 +1,4 @@
+import { isRecord } from "./json-records.ts";
 import type { components } from "./api.generated";
 
 export type WorkspaceAccess = components["schemas"]["WorkspaceAccess"];
@@ -61,7 +62,7 @@ export function objectInput(text: string, label = "Trigger input"): string {
     },
     true,
   );
-  if (!input || typeof input !== "object" || Array.isArray(input))
+  if (!isRecord(input))
     throw new Error(label + " must be a JSON object.");
   return text;
 }

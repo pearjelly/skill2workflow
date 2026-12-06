@@ -45,6 +45,34 @@ class SchedulerTransactionClockTests(TestCase):
                 during_wait(connection)
             return future.result(timeout=5)
 
+    def test_takeover_renews_only_between_full_progressing_batches(self):
+        from contextlib import ExitStack
+        with TemporaryDirectory() as tmp, ExitStack() as stack:
+            loop = ServiceScheduleLoop(Path(tmp))
+            dispatcher = loop.dispatcher
+            stack.callback(dispatcher.control_plane.close)
+            stack.callback(dispatcher.store._connections.close)
+            self.assertTrue(dispatcher.try_acquire())
+            trace = []
+            def batch(label, values):
+                results = iter(values)
+                def invoke(**options):
+                    trace.append((label, options.get("after_run_id")))
+                    return next(results)
+                return invoke
+            stack.enter_context(patch("skill2workflow.service.MAX_SERVICE_SCHEDULER_BATCH", 1))
+            for owner, name, operation in (
+                (dispatcher, "recover_stale_claims", batch("claims", [1, 0])),
+                (dispatcher.control_plane, "recover_interrupted_runs_batch", batch("runs", [([], 1), ([], 0)])),
+                (dispatcher.control_plane, "reconcile_interrupted_run_audits_batch", batch("audit", [(0, 1, "r"), (0, 1, "r")])),
+                (dispatcher, "renew", batch("renew", [True] * 3)),
+                (loop, "_sweep_workflow_deadlines", batch("deadline", [None])),
+            ):
+                stack.enter_context(patch.object(owner, name, side_effect=operation))
+            loop._recover_after_acquire()
+            self.assertEqual(trace, [(name, None) for name in ("claims", "renew", "claims", "runs", "renew", "runs")]
+                             + [("audit", ""), ("renew", None), ("audit", "r"), ("deadline", None)])
+
     def test_heartbeat_cannot_renew_a_lease_that_expires_while_waiting(self):
         with TemporaryDirectory() as tmp:
             scheduler = ServiceScheduleLoop(Path(tmp))

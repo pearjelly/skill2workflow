@@ -26,7 +26,7 @@ import {
 } from "./client";
 import "./workspace.css";
 
-import { useReads } from "./use-reads";
+import { useReads, useResource } from "./use-reads";
 import { Select, TextField } from "./select";
 
 function Workspace() {
@@ -53,10 +53,8 @@ function Workspace() {
   const busy = acting || check.busy;
   const [role, setRole] = useState<WorkspaceRole>(null);
   const needsAccess = tab === "Control plane" || review !== null;
-  useReads([needsAccess], () => setRole(null), (signal, receive) => {
-    if (needsAccess)
-      receive(request<WorkspaceAccess>("/api/v1/workspace-access", undefined, signal), access => setRole(access.role));
-  });
+  useResource<WorkspaceAccess>(needsAccess ? "/api/v1/workspace-access" : null,
+    access => setRole(access.role), () => setRole(null));
   const generation = useRef(0);
   function invalidatePreflight() {
     check.clear();

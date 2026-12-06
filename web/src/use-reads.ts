@@ -1,5 +1,5 @@
 import { useLayoutEffect } from "preact/hooks";
-import { message } from "./client";
+import { message, request } from "./client";
 
 type Receive = <T>(pending: Promise<T>, apply: (value: T) => void | Promise<void>) => void;
 
@@ -15,4 +15,11 @@ export function useReads(keys: readonly unknown[], fail: (error: string) => void
     });
     return () => { controller.abort(); cleanup?.(); };
   }, keys);
+}
+
+/** Observe one JSON resource only while its path is selected. A new revision refreshes the same path. */
+export function useResource<T>(path: string | null, apply: (value: T) => void, fail: (error: string) => void, revision?: unknown) {
+  useReads([path, revision], fail, (signal, receive) => {
+    if (path !== null) receive(request<T>(path, undefined, signal), apply);
+  });
 }

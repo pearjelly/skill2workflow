@@ -18,15 +18,18 @@ _UNSUPPORTED = {errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, err
 
 
 @contextmanager
-def staged_file(destination: Path, payload: bytes, *, mode=None, best_effort_cleanup=False):
-    """Yield a closed, flushed sibling; remove any unused staging name on return."""
+def staged_file(destination: Path, payload, *, mode=None, encoding=None, best_effort_cleanup=False):
+    """Stage bytes or stream a document through a writer callback before publication."""
     staged = None
     # Even a requested name that looks like a tempfile must stay absent until commit.
     prefix = ".s2w-tmp-" if destination.name.casefold().startswith(".s2w-stage-") else ".s2w-stage-"
     try:
-        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=prefix, delete=False) as handle:
+        text_mode = {"mode": "w", "encoding": encoding} if encoding is not None else {}
+        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=prefix, delete=False, **text_mode) as handle:
             staged = Path(handle.name)
-            if handle.write(payload) != len(payload):
+            if callable(payload):
+                payload(handle)
+            elif handle.write(payload) != len(payload):
                 raise OSError(errno.EIO, "incomplete staging write")
             handle.flush()
             if mode is not None:

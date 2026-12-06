@@ -110,6 +110,23 @@ def check_deadline_sweep_without_idle_writer(case, control):
         case.assertEqual(control.inspect_run_audit(run_id)["status"], "clean")
 
 
+def check_artifact_report_snapshot(case, control, remove_record):
+    control.publish_workflow(_workflow("1.0.0"))
+    stable = control.inspect_workflow_artifacts()
+    count = control.store.count_referenced_artifacts
+
+    def remove_after_count():
+        observed = count()
+        remove_record()
+        return observed
+
+    with patch.object(control.store, "count_referenced_artifacts", side_effect=remove_after_count):
+        case.assertEqual(control.inspect_workflow_artifacts(), stable)
+    updated = control.inspect_workflow_artifacts()["summary"]
+    case.assertEqual(updated["registry_records"], 0)
+    case.assertEqual(updated["orphaned"], int(control.storage == "sqlite"))
+
+
 class ControlPlaneTests(StateWorkspaceTestCase):
     def test_unkeyed_execution_checks_its_published_artifact_once_before_starting(self):
         control = published_control(self.root, _workflow("1.0.0"))
@@ -800,6 +817,13 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
         self.assertEqual(report["summary"]["checked_runs"], 1)
         self.assertEqual(report["runs"][0]["run_id"], state["run_id"])
+
+    def test_artifact_report_pins_registry_while_another_writer_removes_the_record(self):
+        with closing(LocalControlPlane(self.root)) as control:
+            def remove_record():
+                with closing(sqlite3.connect(control.store.db_path)) as writer, writer:
+                    writer.execute("delete from workflow_versions")
+            check_artifact_report_snapshot(self, control, remove_record)
 
     def test_workflow_artifact_report_is_bounded_and_finds_registry_and_orphan_gaps(self):
         state_dir = self.root

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
+import { isRecord, rows } from "./json-records";
 import type { Snapshot } from "./client";
 
 import { auditColumns, Json, RecordTabs, Records, runColumns, text, workflowColumns, type Row } from "./records";
@@ -17,28 +18,14 @@ const stats = {
 const countFields = Object.keys(stats) as (keyof typeof stats)[];
 type Tab = keyof typeof views;
 export function readSnapshot(value: unknown): Snapshot {
-  if (!value || typeof value !== "object")
-    throw Error("Choose a control-plane snapshot.");
-  const data = value as Row;
-  if (
-    data.schema_version !== "skill2workflow-control-snapshot-0.1.0" ||
-    !data.summary ||
-    typeof data.summary !== "object" ||
-    countFields.some((k) => {
-      const n = (data.summary as Row)[k];
-      return typeof n !== "number" || !Number.isSafeInteger(n) || n < 0;
-    }) ||
-    !data.operator_insights ||
-    Object.keys(views).some(
-      (k) =>
-        !Array.isArray(data[k]) ||
-        (data[k] as unknown[]).some(
-          (v) => !v || typeof v !== "object" || Array.isArray(v),
-        ),
-    )
-  ) {
+  if (!value || typeof value !== "object") throw Error("Choose a control-plane snapshot.");
+  const data = value as Row, summary = data.summary;
+  if (data.schema_version !== "skill2workflow-control-snapshot-0.1.0" || !isRecord(summary)
+      || !countFields.every(key => {
+        const n = summary[key];
+        return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+      }) || !data.operator_insights || !Object.keys(views).every(key => rows(data[key])))
     throw Error("Unrecognized control-plane snapshot.");
-  }
   return data as Snapshot;
 }
 export function SnapshotRecords({

@@ -344,12 +344,12 @@ class _ManualSchedulerLease:
     def _renew(self):
         while not self._stop.wait(self.dispatcher.lease_seconds / 3):
             try:
-                if not self.dispatcher.renew(now_epoch=self.transaction_epoch()):
-                    self._lost.set()
-                    return
+                if self.dispatcher.renew(now_epoch=self.transaction_epoch()):
+                    continue
             except Exception:
-                self._lost.set()
-                return
+                pass
+            self._lost.set()
+            return
 
     def ensure_owned(self, connection=None):
         try:
@@ -1320,40 +1320,32 @@ class _SchedulerLease:
         self._schedule_revision = None
 
     def try_acquire(self, now_epoch: Optional[float] = None) -> bool:
-        with self.store._writer() as connection:
-            now_value = _scheduler_epoch(now_epoch)
-            row = connection.execute(
-                "select owner_id, expires_at from scheduler_leases where lease_name = ?",
-                (self.LEASE_NAME,),
-            ).fetchone()
-            if row and str(row[0]) != self.owner_id and float(row[1]) > now_value:
-                return False
-            connection.execute(
-                _LEASE_UPSERT,
-                (self.LEASE_NAME, self.owner_id, now_value + self.lease_seconds),
-            )
-            self._schedule_revision = connection.execute(
-                "select revision from schedule_changes where singleton = 1"
-            ).fetchone()[0]
-        return True
+        return self._write_expiry(now_epoch, acquire=True)
 
     def renew(self, now_epoch: Optional[float] = None) -> bool:
-        with self.store._writer() as connection:
-            now_value = _scheduler_epoch(now_epoch)
-            cursor = connection.execute(
-                """
-                update scheduler_leases
-                set expires_at = ?
-                where lease_name = ? and owner_id = ? and expires_at > ?
-                """,
-                (now_value + self.lease_seconds, self.LEASE_NAME, self.owner_id, now_value),
-            )
-            # Deliver edits from other processes on the existing lease heartbeat.
-            revision = connection.execute("select revision from schedule_changes where singleton = 1").fetchone()[0]
-        if self._schedule_revision is not None and revision != self._schedule_revision:
+        return self._write_expiry(now_epoch, acquire=False)
+
+    def _write_expiry(self, now_epoch, *, acquire):
+        """Only acquisition can adopt an absent or expired row. Both writes observe remote schedule edits."""
+        with self.store._writer() as db:
+            now = _scheduler_epoch(now_epoch)
+            expiry = now + self.lease_seconds
+            if acquire:
+                previous = self._lease_row(db)
+                if previous and str(previous[0]) != self.owner_id and float(previous[1]) > now:
+                    return False
+                db.execute(_LEASE_UPSERT, (self.LEASE_NAME, self.owner_id, expiry))
+            else:
+                held = db.execute("update scheduler_leases set expires_at=? where lease_name=? and owner_id=? and expires_at>?",
+                                  (expiry, self.LEASE_NAME, self.owner_id, now)).rowcount == 1
+            revision = db.execute("select revision from schedule_changes where singleton=1").fetchone()[0]
+            if acquire:
+                self._schedule_revision = revision
+                return True
+        if self._schedule_revision is not None and self._schedule_revision != revision:
             self.store.changed.set()
         self._schedule_revision = revision
-        return cursor.rowcount == 1
+        return held
 
     def has_lease(self, now_epoch: Optional[float] = None) -> bool:
         with self.store._connection() as connection:
@@ -1375,11 +1367,12 @@ class _SchedulerLease:
                 (self.LEASE_NAME, self.owner_id),
             )
 
+    def _lease_row(self, connection):
+        return connection.execute("select owner_id, expires_at from scheduler_leases where lease_name=?",
+                                  (self.LEASE_NAME,)).fetchone()
+
     def _owns_lease(self, connection, now_epoch: Optional[float]) -> bool:
-        row = connection.execute(
-            "select owner_id, expires_at from scheduler_leases where lease_name = ?",
-            (self.LEASE_NAME,),
-        ).fetchone()
+        row = self._lease_row(connection)
         now = _scheduler_epoch(now_epoch)
         return bool(row and str(row[0]) == self.owner_id and float(row[1]) > now)
 

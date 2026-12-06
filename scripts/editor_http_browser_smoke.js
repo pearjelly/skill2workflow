@@ -156,6 +156,15 @@ async (page, {origin, directory, url, bundleDsl}) => {
     await page.getByRole("alert").getByText("A JSON number cannot be represented without changing its value or type.").waitFor();
     if (await source.inputValue() !== unsafe) throw Error("source editor rounded the refused number");
   }
+  for (const invalid of [{nodes: [null]}, {edges: [{from: "start", to: 1}]},
+    {nodes: [{id:"split", title:"Split", type:"parallel", branches:[{to:"end"}]}]},
+    {nodes: [{id:"choice", title:"Choice", type:"decision", branches:["end"]}]}]) {
+    const malformed = JSON.stringify({...draft, ...invalid});
+    await source.fill(malformed);
+    await button("Apply source").click();
+    await page.getByRole("alert").getByText("Open a Workflow DSL document with workflow identity, nodes and edges.").waitFor();
+    if (await source.inputValue() !== malformed) throw Error("a refused import changed its draft");
+  }
   async function applyExpression(text) {
     await source.fill(text);
     await button("Apply source").click();

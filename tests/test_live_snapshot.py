@@ -60,15 +60,13 @@ class LiveSnapshotClientTests(TestCase):
             output = root / "snapshot.json"
             output.write_text("previous", encoding="utf-8")
 
-            with patch("skill2workflow.live_snapshot.json.dump", side_effect=OSError("disk")):
-                with self.assertRaises(OSError):
-                    write_private_snapshot(output, {"status": "new"})
-
-            current = output.read_text(encoding="utf-8")
-            leftovers = list(root.glob(".snapshot.json.*"))
-
-        self.assertEqual(current, "previous")
-        self.assertEqual(leftovers, [])
+            for target in ("json.dump", "os.fsync", "os.replace"):
+                with self.subTest(call=target):
+                    with patch("skill2workflow.live_snapshot." + target, side_effect=OSError("disk")):
+                        with self.assertRaisesRegex(OSError, "^disk$"):
+                            write_private_snapshot(output, {"status": "new"})
+                    self.assertEqual(output.read_text(encoding="utf-8"), "previous")
+                    self.assertEqual(list(root.iterdir()), [output])
 
     def test_fetch_uses_protected_token_and_accepts_fixed_snapshot_contract(self):
         payload = _empty_snapshot()

@@ -130,72 +130,10 @@ def _main(argv=None) -> int:
     else:
         parser = _command_parser()
     args = parser.parse_args(argv)
-    if args.command in ("explain", "preflight") and args.legacy_inference and args.workflow is not None:
-        parser.error("--legacy-inference requires --skill or --example")
-    if args.command == 'preflight' and args.require_ordered_steps and args.workflow is not None:
-        parser.error('--require-ordered-steps requires --skill or --example; saved DSL has no original Skill to check')
-    if args.command == 'write-back' and args.explain_mismatch and args.check_export is None:
-        parser.error('--explain-mismatch requires --check-export')
-    if args.command in {"audit-consistency", "service-audit-consistency"}:
-        page_mode = args.command == "service-audit-consistency" and args.page
-        if not (page_mode or args.scan) and (args.max_items is not None or args.cursor is not None):
-            parser.error("--max-items and --cursor require paging or scanning")
-        if not args.scan and args.max_pages is not None:
-            parser.error("--max-pages requires --scan")
-        if args.command == "audit-consistency" and args.scan and args.storage != "sqlite":
-            parser.error("offline run audit scan requires --storage sqlite")
-    if args.command in {'explain', 'bundle-explain'} and args.execution_notes and args.format != 'text':
-        parser.error('--execution-notes requires --format text')
-    if args.command == 'explain' and args.expected_workflow_checksum is not None and args.node_page is None:
-        parser.error('--expected-workflow-checksum requires --node-page')
-    if args.command == 'quickstart' and args.execution_notes and not (args.dry_run and args.format == 'text'):
-        parser.error('--execution-notes requires --dry-run --format text')
-    if args.command == 'quickstart' and args.show_preview_checksum and not args.dry_run:
-        parser.error('--show-preview-checksum requires --dry-run')
-    if args.command == 'quickstart' and args.expected_preview_checksum is not None and args.dry_run:
-        parser.error('--expected-preview-checksum is for initialization, not --dry-run')
-    if args.command == 'service-trigger' and args.format == 'text' and not args.find_run:
-        parser.error('--format text requires --find-run for service-trigger')
-    if args.command == 'sqlite-lock-probe' and args.wal_read and args.iterations is not None:
-        parser.error('--iterations cannot be used with --wal-read')
-    if args.command == 'resume' and args.outcome_only and args.reviewed_bundle_summary is None:
-        parser.error('--outcome-only requires --reviewed-bundle-summary for a standalone run')
-    if args.command == 'resume' and args.dry_run and args.reviewed_bundle_summary is None:
-        parser.error('--dry-run requires --reviewed-bundle-summary')
-    if args.command == 'resume' and args.format is not None and not args.dry_run:
-        parser.error('--format requires --dry-run for a standalone resume')
-    if args.command == "show" and args.before_waiting_sequence is not None and not args.list_gates:
-        parser.error("--before-waiting-sequence requires --list-gates")
-    if args.command == "show" and args.format is not None and not (args.http_results or args.gate_trace or args.list_gates):
-        parser.error("--format requires --http-results, --gate-trace or --list-gates for show")
-    if args.command == 'resume' and args.http_request_checks and not args.dry_run:
-        parser.error('--http-request-checks requires --dry-run for a standalone resume')
-    if args.command == 'resume' and args.require_ready_http_request:
-        if args.reviewed_bundle_summary is None:
-            parser.error('--require-ready-http-request requires --reviewed-bundle-summary')
-        if args.dry_run:
-            parser.error('use --http-request-checks for --dry-run; --require-ready-http-request guards a decision')
-    if args.command in {'resume-published', 'service-resume'} and args.outcome_only:
-        if args.expected_waiting_sequence is None:
-            parser.error('--outcome-only requires --expected-waiting-sequence')
-        if args.command == 'resume-published' and args.storage != 'sqlite':
-            parser.error('--outcome-only requires --storage sqlite for a local run')
-    if args.command == "resume-published" and args.require_ready_http_request:
-        if args.storage != "sqlite" or args.expected_waiting_sequence is None:
-            parser.error("--require-ready-http-request requires --storage sqlite and --expected-waiting-sequence")
-    if args.command == "service-go-live-check":
-        if args.require_clean_run_audit and not args.configured_instance:
-            parser.error("--require-clean-run-audit requires --configured-instance")
-        if args.require_recurring_dispatch_held and not args.configured_instance:
-            parser.error("--require-recurring-dispatch-held requires --configured-instance")
-        if args.configured_instance and (args.service_url is not None or args.auth_token_file is not None):
-            parser.error("--configured-instance cannot be combined with --service-url or --auth-token-file")
-        if not args.configured_instance and (args.service_url is None or args.auth_token_file is None):
-            parser.error("supply both --service-url and --auth-token-file, or use --configured-instance")
-    release_action = getattr(args, "release_action", None)
-    if (release_action == "release-preflight"
-            and not args.http_request_checks and (args.input is not None or args.format == "text")):
-        parser.error("--input and --format text require --http-request-checks for release preflight")
+    from .command_spec import COMMANDS
+    for rejects, message in COMMANDS[args.command].refusals:
+        if rejects(args):
+            parser.error(message)
     if args.command == "backup-readiness":
         return _local_backup_readiness(args.state_dir, output_format=args.format)
     if args.command in {"example-skill", "example-input"}:
@@ -217,8 +155,6 @@ def _main(argv=None) -> int:
         if args.example == "http-action-flow":
             from .rehearsal_action import rehearse_http_action
             return rehearse_http_action(sys.stdin, sys.stdout, sys.stderr, ready=args.provider_result != "not-ready")
-        if args.provider_result is not None:
-            parser.error("--provider-result applies only to the http-action-flow rehearsal")
         if args.example == "http-operation-retry":
             from .rehearsal_retry import rehearse_operation_retry
             return rehearse_operation_retry(sys.stdin, sys.stdout, sys.stderr)

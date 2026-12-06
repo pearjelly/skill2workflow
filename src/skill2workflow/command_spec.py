@@ -113,6 +113,7 @@ class Command:
     description: str | None
     defaults: dict
     operation: CommandOperation | CommandModes | None
+    refusals: tuple
 
     @property
     def operations(self):
@@ -129,8 +130,8 @@ class Command:
             child.set_defaults(func=handler)
 
 
-def command(name, help, *arguments, description=None, operation=None, **defaults):
-    return Command(name, help, arguments, description, defaults, operation)
+def command(name, help, *arguments, description=None, operation=None, refusals=(), **defaults):
+    return Command(name, help, arguments, description, defaults, operation, refusals)
 
 
 def sqlite_probe_iterations(value):
@@ -306,6 +307,21 @@ def schedule_edit_command(action, method, help, cursor_help, *documents, guards=
                    *guards, AUTH_TOKEN_FILE, operation=binding)
 
 
+_REVIEW_SOURCE = (lambda a: a.legacy_inference and a.workflow is not None,
+                  "--legacy-inference requires --skill or --example")
+_EXECUTION_TEXT = (lambda a: a.execution_notes and a.format != "text",
+                   "--execution-notes requires --format text")
+_AUDIT_PAGE_CHECKS = (
+    (lambda a: not (getattr(a, "page", False) or a.scan) and (a.max_items is not None or a.cursor is not None),
+     "--max-items and --cursor require paging or scanning"),
+    (lambda a: not a.scan and a.max_pages is not None, "--max-pages requires --scan"),
+)
+_DECISION_SEQUENCE = (lambda a: a.outcome_only and a.expected_waiting_sequence is None,
+                      "--outcome-only requires --expected-waiting-sequence")
+_RELEASE_INPUT = (lambda a: not a.http_request_checks and (a.input is not None or a.format == "text"),
+                  "--input and --format text require --http-request-checks for release preflight")
+
+
 def release_commands():
     sources = (
         ("service-workflow", WORKFLOW, "a Workflow DSL document", ()),
@@ -325,7 +341,8 @@ def release_commands():
                 method = "post_workflow_release" if action == "publish" else "post_workflow_release_target_review"
                 operation = remote(method, operand, workflow_source=operand, optional=("expected_candidate_checksum",))
             yield command(f"{prefix}-{action}", f"{verb} {subject} through the authenticated service",
-                          source, *REMOTE, *pins, *options, release_source=operand, release_action=action, operation=operation)
+                          source, *REMOTE, *pins, *options, release_source=operand, release_action=action, operation=operation,
+                          refusals=(_RELEASE_INPUT,) if action == 'release-preflight' else ())
 
 
 DECLARATIONS = (
@@ -354,6 +371,8 @@ DECLARATIONS = (
             '--provider-result', choices=['ready', 'not-ready'],
             help='Synthetic GET result for http-action-flow only (default: ready)',
         ),
+        refusals=((lambda a: a.provider_result is not None and a.example != "http-action-flow",
+                   "--provider-result applies only to the http-action-flow rehearsal"),),
     ),
     command('parse', 'Parse SKILL.md into Skill IR', SKILL,
         operation=local('parser', 'parse_skill_file', 'skill')),
@@ -432,6 +451,9 @@ DECLARATIONS = (
             'Choose one source: saved Workflow DSL, --skill or --example. Use --format text --execution-notes '
             'to see what runs; Skill inputs also show source lines and explicit versus inferred steps.'
         ),
+        refusals=(_REVIEW_SOURCE, _EXECUTION_TEXT,
+                  (lambda a: a.expected_workflow_checksum is not None and a.node_page is None,
+                   "--expected-workflow-checksum requires --node-page")),
     ),
     command('preflight', 'Check a local workflow, Skill or bundled example without executing it',
         LEGACY_INFERENCE,
@@ -445,6 +467,9 @@ DECLARATIONS = (
             'Choose one source: a saved Workflow DSL, --skill, or --example. Add --http-request-checks to '
             'check endpoints and mappings without sending requests.'
         ),
+        refusals=(_REVIEW_SOURCE,
+                  (lambda a: a.require_ordered_steps and a.workflow is not None,
+                   "--require-ordered-steps requires --skill or --example; saved DSL has no original Skill to check")),
     ),
     command('bundle-create', 'Create a deterministic, secret-checked Workflow DSL bundle',
         WORKFLOW, OUTPUT_FILE,
@@ -458,7 +483,8 @@ DECLARATIONS = (
         EXPECTED_BUNDLE_SHA256,
         operation=local('bundles', 'export_bundle_dsl', 'bundle', 'output')),
     command('bundle-explain', 'Explain the execution plan in a verified Workflow DSL bundle without running it',
-        BUNDLE, DRAFT_REVIEW, JSON_FORMAT, EXECUTION_NOTES, EXPECTED_BUNDLE_SHA256),
+        BUNDLE, DRAFT_REVIEW, JSON_FORMAT, EXECUTION_NOTES, EXPECTED_BUNDLE_SHA256,
+        refusals=(_EXECUTION_TEXT,)),
     command('bundle-publish', 'Verify a Workflow DSL bundle, then publish it to a local control plane',
         BUNDLE, *LOCAL, EXPECTED_BUNDLE_SHA256, EXPECTED_CANDIDATE_CHECKSUM),
     command('bundle-diff', 'Compare two verified Workflow DSL bundles without printing values',
@@ -513,6 +539,7 @@ DECLARATIONS = (
         ),
         flag('--export-draft', 'Export existing ill-typed HTTP fields to a new recovery draft'),
         flag('--explain-mismatch', 'With --check-export, locate a mismatch without printing workflow values'),
+        refusals=((lambda a: a.explain_mismatch and a.check_export is None, "--explain-mismatch requires --check-export"),),
     ),
     command('run', 'Run a Workflow DSL JSON file',
         WORKFLOW, *LOCAL, CREDENTIAL_FILE, CONNECTOR_FIXTURE, CONNECTOR_CONFIG),
@@ -534,6 +561,17 @@ DECLARATIONS = (
         flag('--require-ready-http-request',
              'Submit a reviewed decision only if local HTTP checks pass on its selected branch'),
         CONNECTOR_FIXTURE, CONNECTOR_CONFIG,
+        refusals=(
+            (lambda a: a.outcome_only and a.reviewed_bundle_summary is None,
+             "--outcome-only requires --reviewed-bundle-summary for a standalone run"),
+            (lambda a: a.dry_run and a.reviewed_bundle_summary is None, "--dry-run requires --reviewed-bundle-summary"),
+            (lambda a: a.format is not None and not a.dry_run, "--format requires --dry-run for a standalone resume"),
+            (lambda a: a.http_request_checks and not a.dry_run, "--http-request-checks requires --dry-run for a standalone resume"),
+            (lambda a: a.require_ready_http_request and a.reviewed_bundle_summary is None,
+             "--require-ready-http-request requires --reviewed-bundle-summary"),
+            (lambda a: a.require_ready_http_request and a.dry_run,
+             "use --http-request-checks for --dry-run; --require-ready-http-request guards a decision"),
+        ),
     ),
     command('runs', 'List local runs', *LOCAL, RUN_LIMIT,
         operation=local('executor', 'list_runs')),
@@ -554,6 +592,12 @@ DECLARATIONS = (
             help='With --list-gates, list older visits strictly before event N',
         ),
         format_arg('Format --http-results, --gate-trace or --list-gates (default: json)', default=None),
+        refusals=(
+            (lambda a: a.before_waiting_sequence is not None and not a.list_gates,
+             "--before-waiting-sequence requires --list-gates"),
+            (lambda a: a.format is not None and not (a.http_results or a.gate_trace or a.list_gates),
+             "--format requires --http-results, --gate-trace or --list-gates for show"),
+        ),
     ),
     command('publish', 'Publish an immutable Workflow DSL version',
         WORKFLOW, *LOCAL, EXPECTED_CANDIDATE_CHECKSUM),
@@ -631,6 +675,7 @@ DECLARATIONS = (
         ),
         flag('--wal-read', 'Compare cold WAL access and a live read-only snapshot'),
         path_arg('--temp-dir', help='Existing writable parent for the disposable database'),
+        refusals=((lambda a: a.wal_read and a.iterations is not None, "--iterations cannot be used with --wal-read"),),
     ),
     command('service-go-live-check', 'Compose local Doctor, service probe, and protected operational readiness',
         CONFIG, OPTIONAL_SERVICE_URL, OPTIONAL_AUTH_TOKEN_FILE,
@@ -642,6 +687,16 @@ DECLARATIONS = (
              'Require the matched running process to confirm recurring dispatch is held'),
         flag('--verify-lark-tenant-credential',
              'Explicitly perform one value-free Feishu China credential preflight after local Doctor passes'),
+        refusals=(
+            (lambda a: a.require_clean_run_audit and not a.configured_instance,
+             "--require-clean-run-audit requires --configured-instance"),
+            (lambda a: a.require_recurring_dispatch_held and not a.configured_instance,
+             "--require-recurring-dispatch-held requires --configured-instance"),
+            (lambda a: a.configured_instance and (a.service_url is not None or a.auth_token_file is not None),
+             "--configured-instance cannot be combined with --service-url or --auth-token-file"),
+            (lambda a: not a.configured_instance and (a.service_url is None or a.auth_token_file is None),
+             "supply both --service-url and --auth-token-file, or use --configured-instance"),
+        ),
     ),
     command(
         'service-lark-tenant-credential-check', 'Explicitly validate configured Feishu China tenant credentials',
@@ -693,6 +748,13 @@ DECLARATIONS = (
         ),
         format_arg('Show JSON (default) or a guided terminal handoff'),
         flag('--execution-notes', 'Explain built-in node behavior; requires --dry-run --format text'),
+        refusals=(
+            (lambda a: a.execution_notes and not (a.dry_run and a.format == "text"),
+             "--execution-notes requires --dry-run --format text"),
+            (lambda a: a.show_preview_checksum and not a.dry_run, "--show-preview-checksum requires --dry-run"),
+            (lambda a: a.expected_preview_checksum is not None and a.dry_run,
+             "--expected-preview-checksum is for initialization, not --dry-run"),
+        ),
     ),
     command('backup', 'Create a verified offline backup of self-hosted SQLite state',
         REQUIRED_STATE_DIR, OUTPUT_DIR_FLAG,
@@ -749,6 +811,10 @@ DECLARATIONS = (
             '--expected-waiting-sequence', type=_expected_waiting_sequence_arg,
             help='Require the reviewed one-based human_gate_waiting event position (1-1000000000)',
         ),
+        refusals=(_DECISION_SEQUENCE,
+                  (lambda a: a.outcome_only and a.storage != "sqlite", "--outcome-only requires --storage sqlite for a local run"),
+                  (lambda a: a.require_ready_http_request and (a.storage != "sqlite" or a.expected_waiting_sequence is None),
+                   "--require-ready-http-request requires --storage sqlite and --expected-waiting-sequence")),
     ),
     command('cancel-run', 'Request idempotent cancellation of a published run', RUN_ID, STATE_DIR, SQLITE_ONLY),
     command('service-resume', 'Approve or reject one waiting run through the authenticated service',
@@ -759,6 +825,7 @@ DECLARATIONS = (
             '--expected-waiting-sequence', type=_expected_waiting_sequence_arg,
             help='Require the observed human_gate_waiting sequence from service-show (1-1000000000)',
         ),
+        refusals=(_DECISION_SEQUENCE,),
     ),
     command('service-cancel', 'Request cooperative cancellation through the authenticated service',
         RUN_ID, *REMOTE,
@@ -909,6 +976,7 @@ DECLARATIONS = (
             flag('--find-run', 'Find an existing run bound to the original trigger without executing it'),
         ),
         format_arg('Show JSON (default) or read-only guidance with --find-run'),
+        refusals=((lambda a: a.format == "text" and not a.find_run, "--format text requires --find-run for service-trigger"),),
     ),
     *(command("service-schedule-" + action, action.title() + " one recurring schedule through the authenticated service",
               SCHEDULE_ID, EXPECTED_NEXT_RUN_AT, EXPECTED_REVISION, OPERATION_ID, *REMOTE,
@@ -946,6 +1014,7 @@ DECLARATIONS = (
         AUDIT_PAGE_SIZE,
         arg('--cursor', help='Continue a page with its returned next_cursor'),
         MAX_PAGES,
+        refusals=_AUDIT_PAGE_CHECKS,
     ),
     service_query('audit-events', 'audit_events',
                   'List bounded redacted audit events through the authenticated service',
@@ -991,6 +1060,8 @@ DECLARATIONS = (
         AUDIT_PAGE_SIZE,
         arg('--cursor', help='Continue a scan with its returned next_cursor'),
         MAX_PAGES,
+        refusals=(*_AUDIT_PAGE_CHECKS,
+                  (lambda a: a.scan and a.storage != "sqlite", "offline run audit scan requires --storage sqlite")),
     ),
     command('audit-verify', 'Verify the SQLite audit evidence chain without printing events', *LOCAL,
         operation=local("control", "verify_audit_integrity", success=("status", "valid"), errors="plain")),

@@ -18,7 +18,7 @@ import { Operator } from "./operator";
 
 import { readSnapshot, SnapshotRecords } from "./snapshot";
 
-import { useReads } from "./use-reads";
+import { useReads, useResource } from "./use-reads";
 import { Select } from "./select";
 
 export function Monitor({ role }: { role: WorkspaceRole }) {
@@ -124,22 +124,17 @@ function RunInspector({ id, role, refresh, reload, fail }: {
       });
     });
   });
-  useReads([waiting, approvalRevision], fail, (signal, receive) => {
-    if (waiting) receive(request<RunApproval>("/api/v1/runs/" + encodeURIComponent(id) + "/approval", undefined, signal), result => {
-      if (result.run_id !== id) throw Error("Approval belongs to another run.");
-      setGate(result.gate);
-    });
-  });
-  useReads([run?.workflow_id, run?.workflow_version, fresh], fail, (signal, receive) => {
-    if (!fresh || !run) return;
-    const target = {id: run.workflow_id, version: run.workflow_version};
-    if (matchesWorkflow(topology?.workflow, target)) return;
-    receive(request<PublishedTopology>("/api/v1/workflow-definitions/" + encodeURIComponent(target.id)
-      + "/" + encodeURIComponent(target.version), undefined, signal), reply => {
-      if (!matchesWorkflow(reply.workflow, target)) throw Error("Topology belongs to another workflow version.");
-      setTopology(reply);
-    });
-  });
+  useResource<RunApproval>(waiting ? "/api/v1/runs/" + encodeURIComponent(id) + "/approval" : null, result => {
+    if (result.run_id !== id) throw Error("Approval belongs to another run.");
+    setGate(result.gate);
+  }, fail, approvalRevision);
+  const target = fresh && run ? {id: run.workflow_id, version: run.workflow_version} : null;
+  const definition = target && !matchesWorkflow(topology?.workflow, target)
+    ? "/api/v1/workflow-definitions/" + encodeURIComponent(target.id) + "/" + encodeURIComponent(target.version) : null;
+  useResource<PublishedTopology>(definition, reply => {
+    if (!target || !matchesWorkflow(reply.workflow, target)) throw Error("Topology belongs to another workflow version.");
+    setTopology(reply);
+  }, fail);
   const selected = typeof position === "string" ? position : position?.node_id;
   const events = observed?.events;
   const latestNode = useMemo(() => {

@@ -91,6 +91,37 @@ class GroupedCLITests(TestCase):
             self.assertEqual(grouped.exception.code, flat.exception.code)
             self.assertIn("--state-dir", help_text.getvalue())
 
+    def test_cross_option_diagnostics_keep_their_order_across_flat_and_grouped_commands(self):
+        service = ["--service-url", "http://127.0.0.1:1", "--auth-token-file", "missing.token"]
+        cases = (
+            ("explain", ["workflow.json", "--legacy-inference", "--execution-notes"],
+             "--legacy-inference requires --skill or --example"),
+            ("preflight", ["workflow.json", "--legacy-inference", "--require-ordered-steps"],
+             "--legacy-inference requires --skill or --example"),
+            ("service-go-live-check", ["--config", "service.json", "--require-clean-run-audit", "--require-recurring-dispatch-held", *service],
+             "--require-clean-run-audit requires --configured-instance"),
+            ("service-resume", ["run_fixture", "--outcome-only", *service],
+             "--outcome-only requires --expected-waiting-sequence"),
+            ("service-workflow-release-preflight", ["workflow.json", "--input", "missing.json", *service],
+             "--input and --format text require --http-request-checks for release preflight"),
+            ("service-audit-consistency", ["--cursor", "cursor", "--max-pages", "1", *service],
+             "--max-items and --cursor require paging or scanning"),
+        )
+        from skill2workflow.command_groups import _GROUPS
+        for command, options, reason in cases:
+            spellings = [[command], *([group, verb] for group, actions in _GROUPS.items()
+                                      for verb, target in actions.items() if target == command)]
+            messages = []
+            for spelling in spellings:
+                with self.subTest(spelling=spelling), redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+                    with self.assertRaises(SystemExit) as exit_status:
+                        main([*spelling, *options])
+                    self.assertEqual(exit_status.exception.code, 2)
+                    self.assertEqual(stdout.getvalue(), "")
+                    self.assertEqual(stderr.getvalue().splitlines()[-1], "skill2workflow: error: " + reason)
+                    messages.append(stderr.getvalue())
+            self.assertTrue(all(message == messages[0] for message in messages))
+
     def test_group_help_names_verbs_and_legacy_list_still_works(self):
         with self.assertRaises(SystemExit) as result, redirect_stdout(StringIO()) as output:
             main(["workflows", "--help"])

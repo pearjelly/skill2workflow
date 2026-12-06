@@ -463,6 +463,21 @@ if status != 1 or out.getvalue() or err.getvalue() != 'SKILL.md changed while be
         self.assertNotIn("## Checklist", ir["verification_rules"])
         self.assertNotIn("# Approval Flow Skill", ir["human_gates"])
 
+    def test_repeated_checklists_keep_source_order_and_guidance_scopes(self):
+        text = (
+            "## Checklist\n1. Draft the report\n"
+            "## Verification\n- Verify completion and ask user for approval\n"
+            "## Release checklist\n- Request manual approval\n"
+            "## Checklist\n3. Use HTTP to publish\n"
+            "## Workflow\n1. Unused numbered fallback\n"
+        )
+        ir = parse_skill_text(text, require_ordered_steps=True)
+        self.assertEqual([(step["line"], step["section"]) for step in ir["ordered_step_details"]],
+                         [(2, "Checklist"), (6, "Release checklist"), (8, "Checklist")])
+        self.assertEqual(ir["sections"]["Checklist"], "1. Draft the report\n3. Use HTTP to publish")
+        self.assertEqual(ir["human_gates"], ["- Request manual approval"])
+        self.assertEqual(ir["verification_rules"], ["- Verify completion and ask user for approval"])
+
     def test_parse_checkbox_checklist_without_checkbox_marker(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "SKILL.md"

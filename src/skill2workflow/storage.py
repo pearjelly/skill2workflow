@@ -1056,8 +1056,7 @@ class SqliteControlStore(_SQLiteStore):
     def get_workflow_record(self, workflow_id: str, version: str, *, required=True):
         key = _workflow_record_key(workflow_id, version)
         with self._connection() as connection:
-            row = _registry_row(connection, key, required=required)
-        return _decode_sqlite_workflow_record(row[0]) if row is not None else None
+            return _registry_record(connection, key, required=required)
 
     def resolve_workflow_version(self, workflow_id: str, requested: str) -> str:
         """Resolve an exact version or an indexed alias in one SQLite snapshot."""
@@ -1127,15 +1126,24 @@ class SqliteControlStore(_SQLiteStore):
             ).fetchone()
         return int(row[0])
 
-    def artifact_reference_exists(self, relative: str) -> bool:
-        """Check one normalized artifact reference without loading the registry."""
+    def _registry_batches(self, keys, query):
+        """Stay below both engines' bind limits while consuming an arbitrary key stream once."""
+        keys = iter(keys)
+        with self._connection() as db:
+            while batch := tuple(islice(keys, 500)):
+                marks = ",".join("?" for _ in batch)
+                yield batch, db.execute(query.format(marks=marks), batch)
 
-        with self._connection() as connection:
-            row = connection.execute(
-                "select 1 from workflow_versions where artifact = ? limit 1",
-                (str(relative),),
-            ).fetchone()
-        return row is not None
+    def artifact_memberships(self, paths):
+        """Classify a filesystem walk against registry paths without loading the registry."""
+        query = "select distinct artifact from workflow_versions where artifact in ({marks})"
+        for batch, rows in self._registry_batches(paths, query):
+            known = {row[0] for row in rows}
+            for path in batch:
+                yield path, path in known
+
+    def artifact_reference_exists(self, relative: str) -> bool:
+        return next(self.artifact_memberships((str(relative),)))[1]
 
     def audit_event_type_exists_for_run(self, run_id: str, event_type: str) -> bool:
         """Check one run/event projection without loading audit payloads."""
@@ -1171,12 +1179,8 @@ class SqliteControlStore(_SQLiteStore):
         key = _workflow_record_key(workflow_id, version)
         values = _registry_values(key, record)
         with self._writer() as connection:
-            row = _registry_row(connection, key, required=False)
-            if row is not None:
-                try:
-                    existing = _decode_sqlite_workflow_record(row[0])
-                except (TypeError, ValueError, json.JSONDecodeError) as error:
-                    raise ValueError("workflow registry record is invalid") from error
+            existing = _registry_record(connection, key, required=False, mutation=True)
+            if existing is not None:
                 if str(existing.get("checksum", "")) != str(record.get("checksum", "")):
                     raise ValueError(
                         f"published workflow version is immutable: {workflow_id}@{version}"
@@ -1201,18 +1205,9 @@ class SqliteControlStore(_SQLiteStore):
 
     def workflow_topology_counts(self, keys):
         """Read only counts for the currently selected published versions."""
-        result = {}
-        if keys:
-            with self._connection() as connection:
-                for offset in range(0, len(keys), 500):
-                    selected = keys[offset:offset + 500]
-                    markers = ",".join("?" for _ in selected)
-                    for key, nodes, edges in connection.execute(
-                        f"select record_key,node_count,edge_count from workflow_topology_counts where record_key in ({markers})",
-                        selected,
-                    ):
-                        result[key] = (nodes, edges)
-        return result
+        query = "select record_key,node_count,edge_count from workflow_topology_counts where record_key in ({marks})"
+        return {key: (nodes, edges) for _, rows in self._registry_batches(keys, query)
+                for key, nodes, edges in rows} if keys else {}
 
     def inspect_document(self, record):
         path = self.state_dir / str(record.get("artifact", ""))
@@ -1259,12 +1254,7 @@ class SqliteControlStore(_SQLiteStore):
             raise ValueError("workflow deprecation precondition is incomplete")
         key = _workflow_record_key(workflow_id, version)
         with self._writer() as connection:
-            row = _registry_row(connection, key)
-            try:
-                current = _decode_sqlite_workflow_record(row[0])
-            except (TypeError, ValueError, json.JSONDecodeError) as error:
-                raise ValueError("workflow registry record is invalid") from error
-            record = dict(current)
+            record = _registry_record(connection, key, mutation=True)
             was_deprecated = record.get("status") == "deprecated"
             aliases = workflow_record_aliases(record)
             if expected_checksum:
@@ -1281,16 +1271,7 @@ class SqliteControlStore(_SQLiteStore):
                 record["status"] = "deprecated"
                 record["deprecated_at"] = str(deprecated_at)
 
-            connection.execute(
-                "update workflow_versions set status = ?, deprecated_at = ?, record_json = ? where record_key = ?",
-                (
-                    str(record.get("status", "deprecated")),
-                    str(record.get("deprecated_at", "")),
-                    _encode_sqlite_workflow_record(record),
-                    key,
-                ),
-            )
-            _sync_workflow_alias_index(connection, key, record)
+            _update_alias_records(connection, {key: record}, columns=("status", "deprecated_at"))
             if not was_deprecated:
                 _append_audit_connection(connection, audit_event)
             return record
@@ -1308,8 +1289,7 @@ class SqliteControlStore(_SQLiteStore):
 
         with self._writer() as connection:
             target_key = _workflow_record_key(workflow_id, version)
-            target_row = _registry_row(connection, target_key)
-            target = dict(_decode_sqlite_workflow_record(target_row[0]))
+            target = _registry_record(connection, target_key)
             if target.get("status") != "published":
                 raise ValueError(
                     f"workflow version is not published: {workflow_id}@{version}"
@@ -1335,11 +1315,7 @@ class SqliteControlStore(_SQLiteStore):
                 updates[target_key] = target
 
             if updates:
-                ordered = sorted(updates.items())
-                connection.executemany("update workflow_versions set record_json=? where record_key=?",
-                                       ((_encode_sqlite_workflow_record(record), key) for key, record in ordered))
-                for key, record in ordered:
-                    _sync_workflow_alias_index(connection, key, record)
+                _update_alias_records(connection, updates)
                 _append_audit_connection(connection, audit_event)
             return target
 
@@ -1763,15 +1739,26 @@ _INSERT_REGISTRY_RECORD = (
 )
 
 
+def _registry_fields(record, columns):
+    return (str(record.get(field, "")) for field in columns)
+
+
 def _registry_values(key, record):
-    return (key, *(str(record.get(field, "")) for field in _REGISTRY_COLUMNS), _encode_sqlite_workflow_record(record))
+    return (key, *_registry_fields(record, _REGISTRY_COLUMNS), _encode_sqlite_workflow_record(record))
 
 
-def _registry_row(connection, key, *, required=True):
-    row = connection.execute("select record_json from workflow_versions where record_key = ?", (key,)).fetchone()
-    if required and row is None:
-        raise ValueError(f"workflow version not found: {key}")
-    return row
+def _registry_record(connection, key, *, required=True, mutation=False):
+    row = connection.execute("select record_json from workflow_versions where record_key=?", (key,)).fetchone()
+    if row is None:
+        if required:
+            raise ValueError(f"workflow version not found: {key}")
+        return None
+    try:
+        return _decode_sqlite_workflow_record(row[0])
+    except (TypeError, ValueError) as error:
+        if mutation:
+            raise ValueError("workflow registry record is invalid") from error
+        raise
 
 
 def _workflow_record_key(workflow_id: str, version: str) -> str:
@@ -1788,6 +1775,17 @@ def workflow_record_aliases(record: WorkflowRecord) -> List[str]:
     if not isinstance(aliases, list):
         return []
     return [str(alias) for alias in aliases if str(alias)]
+
+
+def _update_alias_records(connection, updates, *, columns=()):
+    """Publish changed registry documents and their alias memberships in the caller's transaction."""
+    ordered = sorted(updates.items())
+    assignments = "".join(f"{field}=?, " for field in columns)
+    connection.executemany(f"update workflow_versions set {assignments}record_json=? where record_key=?",
+                           ((*_registry_fields(record, columns), _encode_sqlite_workflow_record(record), key)
+                            for key, record in ordered))
+    for key, record in ordered:
+        _sync_workflow_alias_index(connection, key, record)
 
 
 def _initialize_workflow_alias_index(connection) -> None:

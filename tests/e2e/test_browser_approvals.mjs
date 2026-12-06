@@ -5,6 +5,10 @@ const browser = await chromium.launch({ channel: "chrome", headless: true });
 
 async function openRun(page, port, id, role) {
   await page.goto("http://127.0.0.1:" + port + "/web/");
+  return selectRun(page, id, role);
+}
+
+async function selectRun(page, id, role) {
   const access = page.waitForResponse(r => r.url().endsWith("/api/v1/workspace-access"));
   await page.getByRole("button", { name: "Control plane", exact: true }).click();
   assert.deepEqual(await (await access).json(), { role });
@@ -26,9 +30,31 @@ async function approve(page, repeat = false) {
 try {
   const items = '[{"units":2,"meta":{"confirmed":true}}]';
   const waitingApprover = await browser.newPage();
-  await openRun(waitingApprover, bob, runId, "approver");
+  // An old access lookup can finish decoding after navigating back with a fresh role.
+  await waitingApprover.goto("http://127.0.0.1:" + bob + "/web/");
+  await waitingApprover.evaluate(() => {
+    const fetch = window.fetch;
+    window.fetch = async (...args) => {
+      const reply = await fetch(...args);
+      if (reply.url.endsWith("/api/v1/workspace-access")) {
+        window.fetch = fetch;
+        reply.json = () => new Promise((_, reject) => { window.finishOldAccess = () => reject(Error("old access lookup")); });
+      }
+      return reply;
+    };
+  });
+  await waitingApprover.getByRole("button", {name: "Control plane", exact: true}).click();
+  await waitingApprover.waitForFunction(() => !!window.finishOldAccess);
+  await waitingApprover.getByRole("button", {name: "Source", exact: true}).click();
+  await selectRun(waitingApprover, runId, "approver");
   const draft = waitingApprover.getByLabel("ticket", { exact: true });
   await draft.fill("unfinished review");
+  await waitingApprover.evaluate(async () => {
+    window.finishOldAccess();
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  assert.equal(await draft.count(), 1, "stale access failure hid the current approval");
+  assert.equal(await draft.inputValue(), "unfinished review");
   await draft.evaluate(field => field.setSelectionRange(3, 9));
   const snapshotRow = await waitingApprover.getByRole("button", { name: runId, exact: true }).elementHandle();
   let refreshedSnapshots = 0;

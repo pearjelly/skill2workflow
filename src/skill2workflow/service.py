@@ -623,62 +623,53 @@ class ServiceScheduleLoop:
             # Stop new admissions, but preserve recovery for HTTP writes already
             # admitted. A lost lease still invalidates them during drain.
 
+    def _generation(self, *, admitting=False):
+        """Snapshot the recovered generation. Drain stops admissions while allowing committed work to finish."""
+        with self._dispatch_gate_lock:
+            if self._last_error or not self._recovery_complete.is_set() or (admitting and not self._dispatch_enabled):
+                return None
+            return self._recovery_generation
+
+    def _require_recovered(self, generation):
+        if generation is None or generation != self._generation():
+            raise SchedulerLeaseError("scheduler recovery changed before the write")
+
     def capture_operator_write_guard(self) -> Callable[[sqlite3.Connection], None]:
-        """Bind a request to its recovery generation and transaction-time lease."""
         if self.distributed:
             return lambda connection: None  # PostgreSQL schedule CAS takes the workspace writer lock.
-        check_recovery = self._capture_recovery_guard()
+        generation = self._generation()
 
-        def check(connection: sqlite3.Connection) -> None:
-            check_recovery()
+        def check(connection):
+            self._require_recovered(generation)
             self.dispatcher.require_current_lease(connection)
 
         return check
 
     def capture_execution_guard(self) -> Callable[[], None]:
-        """Keep a run mutation on the recovery generation that admitted it."""
         if self.distributed:
-            # Every ready PostgreSQL replica admits run mutations. The shared
-            # transaction serializes decisions; the scheduler lease owns ticks.
-            return lambda: None
-        check_recovery = self._capture_recovery_guard()
+            return lambda: None  # Every ready PostgreSQL replica admits run mutations.
+        return self._run_write_guard(self._generation(), request=True)
 
-        def check() -> None:
-            check_recovery()
+    def _scheduler_run_write_guard(self, generation=None):
+        return self._run_write_guard(generation, request=False)
+
+    def _run_write_guard(self, generation, *, request):
+        # Recovery itself writes before a generation is activated. Every other
+        # writer checks the generation on both sides of the database lease read.
+        def check():
+            if request or generation is not None:
+                self._require_recovered(generation)
             try:
                 owned = self.dispatcher.has_current_lease()
             except (OSError, ValueError, sqlite3.Error):
+                if not request:
+                    raise
                 owned = False
             if not owned:
-                raise SchedulerLeaseError("scheduler lease is unavailable during run mutation")
-            check_recovery()
-
-        return check
-
-    def _capture_recovery_guard(self, generation: Optional[int] = None) -> Callable[[], None]:
-        with self._dispatch_gate_lock:
-            expected = self._recovery_generation if generation is None else generation
-
-        def check() -> None:
-            with self._dispatch_gate_lock:
-                if (expected != self._recovery_generation or self._last_error
-                        or not self._recovery_complete.is_set()):
-                    raise SchedulerLeaseError("scheduler recovery changed before the write")
-
-        return check
-
-    def _scheduler_run_write_guard(self, generation: Optional[int] = None) -> Callable[[], None]:
-        """Recheck ownership after obtaining a run or audit writer lock."""
-        check_recovery = self._capture_recovery_guard(generation) if generation is not None else None
-
-        def check() -> None:
-            if check_recovery is not None:
-                check_recovery()
-            if not self.dispatcher.has_current_lease():
-                raise SchedulerLeaseError("scheduler lease was lost before a background write")
-            if check_recovery is not None:
-                check_recovery()
-
+                message = "scheduler lease is unavailable during run mutation" if request else "scheduler lease was lost before a background write"
+                raise SchedulerLeaseError(message)
+            if request or generation is not None:
+                self._require_recovered(generation)
         return check
 
     def _heartbeat(self) -> None:
@@ -709,11 +700,10 @@ class ServiceScheduleLoop:
             wake.clear()
             if self._dispatch_stop.is_set() or not self._admit_dispatch():
                 return
-            try:
-                with self._dispatch_gate_lock:
-                    generation = self._recovery_generation
-                delay = None
-                if self._admit_scheduler_work(generation):
+            delay = None
+            with self._background_activity():
+                generation = self._generation(admitting=True)
+                if generation is not None and self._admit_scheduler_work(generation):
                     with self._track_dispatch():
                         now = datetime.now(timezone.utc).isoformat()
 
@@ -729,12 +719,17 @@ class ServiceScheduleLoop:
                     next_at = self.dispatcher.store.next_enabled_at()
                     if next_at is not None:
                         delay = min(threading.TIMEOUT_MAX, max(0.0, next_at - time.time()))
-            except SchedulerLeaseError:
-                delay = None
-            except Exception as error:
-                self._record_failure(error)
-                delay = None
             wake.wait(delay)
+
+    @contextmanager
+    def _background_activity(self):
+        """Lease loss leaves the service on standby. Unexpected storage failures close readiness."""
+        try:
+            yield
+        except SchedulerLeaseError:
+            pass
+        except Exception as error:
+            self._record_failure(error)
 
     @contextmanager
     def _track_dispatch(self):
@@ -761,18 +756,12 @@ class ServiceScheduleLoop:
                 self._wake_workers()
 
     def take_jobs(self, limit):
-        with self._dispatch_gate_lock:
-            generation = self._recovery_generation
-        if not self._admit_dispatch() or not self._admit_scheduler_work(generation):
-            return []
-        try:
-            jobs = self.dispatcher.take_jobs(limit, lambda: self._require_dispatch_generation(generation))
-            return [(generation, job) for job in jobs]
-        except SchedulerLeaseError:
-            return []
-        except Exception as error:
-            self._record_failure(error)
-            return []
+        generation = self._generation(admitting=True)
+        if generation is not None and self._admit_dispatch() and self._admit_scheduler_work(generation):
+            with self._background_activity():
+                jobs = self.dispatcher.take_jobs(limit, lambda: self._require_dispatch_generation(generation))
+                return [(generation, job) for job in jobs]
+        return []
 
     def execute_job(self, generation, job):
         claim, fingerprint, policy = job
@@ -788,14 +777,10 @@ class ServiceScheduleLoop:
 
     def _poll_deadlines(self) -> None:
         while not self._dispatch_stop.is_set():
-            try:
-                with self._dispatch_gate_lock:
-                    generation = self._recovery_generation
-                self._sweep_workflow_deadlines(generation=generation)
-            except SchedulerLeaseError:
-                pass
-            except Exception as error:
-                self._record_failure(error)
+            with self._background_activity():
+                generation = self._generation(admitting=True)
+                if generation is not None:
+                    self._sweep_workflow_deadlines(generation=generation)
             self._dispatch_stop.wait(0.2)
 
     def _admit_dispatch(self) -> bool:
@@ -813,12 +798,8 @@ class ServiceScheduleLoop:
                 self._notify_workers()  # A previous leader may already have advanced every due cursor.
 
     def _admit_scheduler_work(self, generation: int) -> bool:
-        """Check lease and recovery before admitting scheduled work."""
-
-        with self._dispatch_gate_lock:
-            if (not self._dispatch_enabled or self._last_error or not self._recovery_complete.is_set()
-                    or generation != self._recovery_generation):
-                return False
+        if generation is None or self._generation(admitting=True) != generation:
+            return False
         try:
             owned = self.dispatcher.has_current_lease()
         except Exception as error:
@@ -829,17 +810,12 @@ class ServiceScheduleLoop:
                 if generation == self._recovery_generation:
                     self._recovery_complete.clear()
             return False
-        with self._dispatch_gate_lock:
-            return bool(self._dispatch_enabled and self._recovery_complete.is_set()
-                        and not self._last_error and generation == self._recovery_generation)
+        return self._generation(admitting=True) == generation
 
     def _require_dispatch_generation(self, generation: int) -> None:
-        # Called from the SQLite claim transaction: only check in-memory
-        # admission here; ownership is read on that transaction's connection.
-        with self._dispatch_gate_lock:
-            if (not self._dispatch_enabled or not self._recovery_complete.is_set()
-                    or self._last_error or generation != self._recovery_generation):
-                raise SchedulerLeaseError("scheduler recovery changed before claiming due work")
+        # Only the in-memory gate is checked here; the writer transaction checks ownership.
+        if generation is None or self._generation(admitting=True) != generation:
+            raise SchedulerLeaseError("scheduler recovery changed before claiming due work")
 
     def _record_failure(self, error: Exception) -> None:
         with self._dispatch_gate_lock:
@@ -897,47 +873,28 @@ class ServiceScheduleLoop:
             return
         self._mark_recovery_complete()
 
+    def _recovery_batches(self):
+        """Yield between full batches, after their writer transaction has closed."""
+        limit = MAX_SERVICE_SCHEDULER_BATCH
+        guard = self._scheduler_run_write_guard()
+        control = self.dispatcher.control_plane
+        while self.dispatcher.recover_stale_claims(max_items=limit, after_acquire=True) >= limit:
+            yield "stale-claim recovery"
+        while control.recover_interrupted_runs_batch(max_items=limit, write_guard=guard)[1] >= limit:
+            yield "interrupted-run recovery"
+        cursor = ""
+        while True:
+            _, processed, next_cursor = control.reconcile_interrupted_run_audits_batch(
+                max_items=limit, after_run_id=cursor, write_guard=guard)
+            if processed < limit or not next_cursor or next_cursor == cursor:
+                return
+            yield "interrupted-run audit reconciliation"
+            cursor = next_cursor
+
     def _recover_after_acquire(self) -> None:
-        write_guard = self._scheduler_run_write_guard()
-        while True:
-            recovered = self.dispatcher.recover_stale_claims(
-                max_items=MAX_SERVICE_SCHEDULER_BATCH,
-                after_acquire=True,
-            )
-            if recovered < MAX_SERVICE_SCHEDULER_BATCH:
-                break
+        for phase in self._recovery_batches():
             if not self.dispatcher.renew():
-                raise SchedulerLeaseError("scheduler lease was lost during stale-claim recovery")
-        while True:
-            _recovered, processed = (
-                self.dispatcher.control_plane.recover_interrupted_runs_batch(
-                    max_items=MAX_SERVICE_SCHEDULER_BATCH, write_guard=write_guard,
-                )
-            )
-            if processed < MAX_SERVICE_SCHEDULER_BATCH:
-                break
-            if not self.dispatcher.renew():
-                raise SchedulerLeaseError(
-                    "scheduler lease was lost during interrupted-run recovery"
-                )
-        after_run_id = ""
-        while True:
-            _repaired, processed, next_run_id = (
-                self.dispatcher.control_plane.reconcile_interrupted_run_audits_batch(
-                    max_items=MAX_SERVICE_SCHEDULER_BATCH,
-                    after_run_id=after_run_id,
-                    write_guard=write_guard,
-                )
-            )
-            if processed < MAX_SERVICE_SCHEDULER_BATCH:
-                break
-            if not next_run_id or next_run_id == after_run_id:
-                break
-            if not self.dispatcher.renew():
-                raise SchedulerLeaseError(
-                    "scheduler lease was lost during interrupted-run audit reconciliation"
-                )
-            after_run_id = next_run_id
+                raise SchedulerLeaseError(f"scheduler lease was lost during {phase}")
         self._sweep_workflow_deadlines(force=True)
 
 

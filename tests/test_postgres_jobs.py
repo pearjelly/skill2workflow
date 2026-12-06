@@ -14,6 +14,18 @@ from skill2workflow.triggers import TriggerIdempotencyError
 
 @skipUnless(os.environ.get("HALFBEAK_TEST_POSTGRES_DSN"), "requires a disposable PostgreSQL database")
 class PostgresJobsTests(TestCase):
+    def test_artifact_report_pins_catalog_and_postgres_body(self):
+        import psycopg
+        from tests.test_control_plane import check_artifact_report_snapshot
+        from tests.test_cron_replace_failover import _dispatcher
+
+        with TemporaryDirectory() as tmp, _dispatcher(Path(tmp), uuid.uuid4().hex, cleanup=True) as owner:
+            control = owner.control_plane
+            def remove_record():
+                with psycopg.connect(os.environ["HALFBEAK_TEST_POSTGRES_DSN"]) as other:
+                    other.execute(f"delete from {control.backend.namespace}.workflow_versions")
+            check_artifact_report_snapshot(self, control, remove_record)
+
     def test_idle_deadline_sweep_does_not_contend_for_the_workspace_writer(self):
         from tests.test_control_plane import check_deadline_sweep_without_idle_writer
         from tests.test_cron_replace_failover import _dispatcher

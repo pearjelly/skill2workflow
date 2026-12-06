@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { downloadJson, inputRequest, message, request, reviewedJob, type WorkspaceRole } from "./client";
 
 import { auditColumns, Json, RecordTabs, Records, runColumns, text, workflowColumns, type Row } from "./records";
-import { useReads } from "./use-reads";
+import { useResource } from "./use-reads";
 import { Select, TextField } from "./select";
 
 type Page = {
@@ -52,9 +52,7 @@ type View = keyof typeof views;
 const dispatchColumns = ["dispatch_id", "status", "completed_at", "run_id"] as const;
 function ServiceProbe({ path, title }: { path: string; title: string }) {
   const [status, setStatus] = useState("Checking…");
-  useReads([path], setStatus, (signal, receive) => {
-    receive(request<{ status: string }>(path, undefined, signal), reply => setStatus(reply.status));
-  });
+  useResource<{ status: string }>(path, reply => setStatus(reply.status), setStatus);
   return (
     <p>
       {title} · {status}

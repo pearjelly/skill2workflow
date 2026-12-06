@@ -2,7 +2,7 @@ import { ErrorNotice } from "./feedback";
 import { useAction } from "./use-action";
 import { useRef, useState } from "preact/hooks";
 import { message, objectRequest, request, reviewedJob, ServiceReplyError, type GateVote, type Job, type PublishedTopology } from "./client";
-import { useReads } from "./use-reads";
+import { useResource } from "./use-reads";
 import { Select } from "./select";
 
 type Schema = {
@@ -34,13 +34,11 @@ export function Approval({
   const [raw, setRaw] = useState<string | null>(null);
   const [ballot, setBallot] = useState<GateVote | null>(null);
   const quorum = node.quorum;
-  useReads([runId, sequence, votesRecorded, !!quorum], setError, (signal, receive) => {
-    if (!quorum) return;
-    receive(request<GateVote>(`/api/v1/runs/${encodeURIComponent(runId)}/approval-votes/${sequence}`, undefined, signal), vote => {
-      if (vote.run_id !== runId || vote.waiting_event_sequence !== sequence) throw Error("Unexpected vote receipt.");
-      setBallot(vote);
-    });
-  });
+  const votePath = quorum ? `/api/v1/runs/${encodeURIComponent(runId)}/approval-votes/${sequence}` : null;
+  useResource<GateVote>(votePath, vote => {
+    if (vote.run_id !== runId || vote.waiting_event_sequence !== sequence) throw Error("Unexpected vote receipt.");
+    setBallot(vote);
+  }, setError, votesRecorded);
   function formText(requireFields: boolean) {
     if (raw !== null) return fields.current.get(null) ?? raw;
     const pairs: string[] = [];

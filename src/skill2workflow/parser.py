@@ -27,6 +27,8 @@ _COMMONMARK = MarkdownIt("commonmark").disable("inline")
 SkillLines = List[Tuple[int, str, bool]]
 
 
+_ATX_HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*$")
+_CHECKLIST_ITEM = re.compile(r"^\s*(?:[-*]\s+\[[ xX]\]\s+|\[[ xX]\]\s+|[-*]\s+|\d+[.)]\s+)(.+?)\s*$")
 _RESERVED_COMMENT = re.compile(r'<!--\s*skill2workflow\b', re.IGNORECASE)
 _STEP_ANNOTATION = re.compile(
     r'[ \t]+<!-- skill2workflow: (human_gate|http|http_assert|decision|step|agent|'
@@ -79,9 +81,9 @@ def parse_skill_text(text: str, *, source_path: str = "SKILL.md", require_ordere
     lines = list(_fence_aware_lines(body, body_start_line))
     input_schema = _extract_input_schema_declaration(lines)
     workflow_version = _extract_workflow_version_declaration(lines)
-    checklist_details = _extract_ordered_step_details(lines, require_ordered_steps=require_ordered_steps)
+    sections, items, checklist_line = _parse_sections(lines)
+    checklist_details = _extract_ordered_step_details(lines, items, checklist_line, require_ordered_steps=require_ordered_steps)
     checklist = [_format_step_detail(step) for step in checklist_details]
-    sections = _parse_sections(lines)
     declaration_lines = {
         step['line'] for step in checklist_details
         if step.get('node_type') is not None
@@ -94,19 +96,16 @@ def parse_skill_text(text: str, *, source_path: str = "SKILL.md", require_ordere
         for line_number, line, fenced in lines
     )
 
+    tool_hints, human_gates, verification_rules = _guidance_hints(guidance_body)
     ir: SkillIR = {
         "metadata": metadata,
         "description": cast(str, metadata.get("description", "")),
         "hard_gates": _extract_hard_gates(guidance_body),
         "ordered_steps": checklist,
         "ordered_step_details": checklist_details,
-        "tool_hints": _find_lines(guidance_body, TOOL_TERMS),
-        "human_gates": _find_lines(
-            guidance_body,
-            HUMAN_TERMS,
-            skip_section_terms=("verification", "validation"),
-        ),
-        "verification_rules": _find_lines(guidance_body, VERIFY_TERMS),
+        "tool_hints": tool_hints,
+        "human_gates": human_gates,
+        "verification_rules": verification_rules,
         "sections": sections,
         "source_path": source_path,
     }
@@ -346,20 +345,28 @@ def _read_skill_file(path: Path) -> str:
     return raw.decode("utf-8")
 
 
-def _parse_sections(source: SkillLines) -> Dict[str, str]:
-    sections: Dict[str, List[str]] = {}
+def _parse_sections(source: SkillLines) -> Tuple[Dict[str, str], List[Dict[str, Any]], Optional[int]]:
+    """Project named sections and the legacy Checklist from the same headings."""
+    sections: Dict[str, List[str]] = {"_root": []}
+    items: List[Dict[str, Any]] = []
     current = "_root"
-    sections[current] = []
-
-    for _, line, fenced in source:
-        heading = None if fenced else re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
+    checklist = False
+    first_heading_line = None
+    for number, line, fenced in source:
+        heading = None if fenced else _ATX_HEADING.match(line)
         if heading:
-            current = heading.group(2).strip()
+            current = heading.group(1).strip()
             sections.setdefault(current, [])
+            checklist = "checklist" in current.lower()
+            if checklist and first_heading_line is None:
+                first_heading_line = number
             continue
-        sections.setdefault(current, []).append(line)
-
-    return {title: "\n".join(lines).strip() for title, lines in sections.items()}
+        sections[current].append(line)
+        if checklist and not fenced and (marker := _CHECKLIST_ITEM.match(line)):
+            title, detail = _split_step_title_detail(marker.group(1))
+            if title:
+                items.append({"title": title, "detail": detail, "line": number, "section": current})
+    return {title: "\n".join(lines).strip() for title, lines in sections.items()}, items, first_heading_line
 
 
 def _extract_hard_gates(body: str) -> List[str]:
@@ -371,8 +378,9 @@ def _extract_hard_gates(body: str) -> List[str]:
     return gates
 
 
-def _extract_ordered_step_details(lines: SkillLines, *, require_ordered_steps: bool) -> List[Dict[str, Any]]:
-    steps, checklist_line = _extract_checklist_details(lines)
+def _extract_ordered_step_details(
+    lines: SkillLines, steps: List[Dict[str, Any]], checklist_line: Optional[int], *, require_ordered_steps: bool,
+) -> List[Dict[str, Any]]:
     process_line = None
     if checklist_line is None:
         steps, process_line = _extract_process_step_details(lines)
@@ -468,48 +476,6 @@ def _apply_step_annotations(lines: SkillLines, steps: List[Dict[str, Any]]) -> N
             raise ValueError('Invalid Skill step annotation')
 
 
-def _extract_checklist_details(lines: SkillLines) -> Tuple[List[Dict[str, Any]], Optional[int]]:
-    """Read Checklist items with existing list and empty-section precedence."""
-
-    items: List[Dict[str, Any]] = []
-    current_section = "_root"
-    first_heading_line = None
-
-    for line_number, raw_line, fenced in lines:
-        if fenced:
-            continue
-
-        heading = re.match(r"^(#{1,6})\s+(.+?)\s*$", raw_line)
-        if heading:
-            current_section = heading.group(2).strip()
-            if first_heading_line is None and "checklist" in current_section.lower():
-                first_heading_line = line_number
-            continue
-
-        if "checklist" not in current_section.lower():
-            continue
-
-        match = re.match(
-            r"^\s*(?:[-*]\s+\[[ xX]\]\s+|\[[ xX]\]\s+|[-*]\s+|\d+[.)]\s+)(.+?)\s*$",
-            raw_line,
-        )
-        if not match:
-            continue
-
-        title, detail = _split_step_title_detail(match.group(1))
-        if title:
-            items.append(
-                {
-                    "title": title,
-                    "detail": detail,
-                    "line": line_number,
-                    "section": current_section,
-                }
-            )
-
-    return items, first_heading_line
-
-
 def _extract_process_step_details(lines: SkillLines) -> Tuple[List[Dict[str, Any]], Optional[int]]:
     """Read one explicit numbered process without interpreting prose or examples."""
 
@@ -597,27 +563,21 @@ def _format_step_detail(step: Dict[str, Any]) -> str:
     return title
 
 
-def _find_lines(
-    body: str,
-    needles: Tuple[str, ...],
-    skip_section_terms: Tuple[str, ...] = (),
-) -> List[str]:
-    lowered_skip_sections = tuple(term.lower() for term in skip_section_terms)
-    matches = []
-    current_section = "_root"
-    for raw_line in body.splitlines():
-        heading = re.match(r"^(#{1,6})\s+(.+?)\s*$", raw_line)
-        if heading:
-            current_section = heading.group(2).strip()
+def _guidance_hints(body: str) -> Tuple[List[str], List[str], List[str]]:
+    tools, human, verification = [], [], []
+    verification_section = False
+    for raw in body.splitlines():
+        if heading := _ATX_HEADING.match(raw):
+            name = heading.group(1).lower()
+            verification_section = "verification" in name or "validation" in name
             continue
-        if any(term in current_section.lower() for term in lowered_skip_sections):
+        line = raw.strip()
+        if not line or line.startswith("#"):
             continue
-
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith("#"):
-            continue
-        if matched_term(line, needles) is not None:
-            matches.append(line)
-    return matches
+        if matched_term(line, TOOL_TERMS) is not None:
+            tools.append(line)
+        if not verification_section and matched_term(line, HUMAN_TERMS) is not None:
+            human.append(line)
+        if matched_term(line, VERIFY_TERMS) is not None:
+            verification.append(line)
+    return tools, human, verification
