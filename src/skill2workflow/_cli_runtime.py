@@ -1,46 +1,6 @@
 """Load individual CLI operations while preserving the historical patchable bindings."""
 from functools import cache
 from importlib import import_module
-from types import SimpleNamespace
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from . import (
-        audit_evidence as audit_evidence,
-        authoring_artifacts as authoring_artifacts,
-        backup as backup,
-        bundle_runs as bundle_runs,
-        bundles as bundles,
-        compiler as compiler,
-        connectors as connectors,
-        control_plane as control_plane,
-        credentials as credentials,
-        dashboard as dashboard,
-        executor as executor,
-        explain as explain,
-        external_connectors as external_connectors,
-        go_live as go_live,
-        live_snapshot as live_snapshot,
-        migration as migration,
-        parser as parser,
-        preflight as preflight,
-        quickstart as quickstart,
-        retention as retention,
-        schedules as schedules,
-        service as service,
-        service_bootstrap as service_bootstrap,
-        service_client as service_client,
-        service_doctor as service_doctor,
-        sqlite_lock_probe as sqlite_lock_probe,
-        systemd_service as systemd_service,
-        telemetry as telemetry,
-        tenant_credentials as tenant_credentials,
-        triggers as triggers,
-        ui as ui,
-        visualizer as visualizer,
-        webhooks as webhooks,
-        workflow_diff as workflow_diff,
-    )
 
 
 # Additional historical exports used by commands with their own handlers.
@@ -114,13 +74,14 @@ def _export_owners():
 
 def legacy_binding(name, namespace):
     """Resolve a patchable CLI attribute without importing unrelated operations."""
+    if name.startswith("__"):
+        raise AttributeError(name)
     owner = _export_owners().get(name)
     if owner is None:
         raise AttributeError(name)
-    if name not in namespace:
-        module = import_module("." + owner, __package__)
-        namespace.setdefault(name, getattr(module, _ALIASES.get(name, name)))
-    return namespace[name]
+    if name in namespace:
+        return namespace[name]
+    return getattr(import_module("." + owner, __package__), _ALIASES.get(name, name))
 
 
 class _BoundModule:
@@ -134,8 +95,16 @@ class _BoundModule:
         return legacy_binding(self._exports[symbol], self._namespace)
 
 
-def bound_modules(namespace):
-    exports = {}
-    for name, owner in _export_owners().items():
-        exports.setdefault(owner, []).append(name)
-    return SimpleNamespace(**{owner: _BoundModule(names, namespace) for owner, names in exports.items()})
+class RuntimeBindings:
+    """Construct an owner view only when a command accesses it."""
+
+    def __init__(self, namespace):
+        self._namespace = namespace
+
+    def __getattr__(self, owner):
+        names = [name for name, module in _export_owners().items() if module == owner]
+        if not names:
+            raise AttributeError(owner)
+        bound = _BoundModule(names, self._namespace)
+        setattr(self, owner, bound)
+        return bound

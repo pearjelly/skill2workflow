@@ -14,6 +14,7 @@ from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.retention import (
     RETENTION_READINESS_SCHEMA_VERSION,
     RETENTION_POLICY_SCHEMA_VERSION,
+    apply_online_retention,
     apply_state_retention,
     build_state_retention_readiness_report,
     inspect_state_retention,
@@ -132,6 +133,57 @@ class StateRetentionTests(StateWorkspaceTestCase):
                 self.assertEqual(reopened.get_schedule("once"), definition)
                 self.assertEqual(reopened.control_plane.list_connectors(), [])
 
+    def test_copy_after_online_retention_binds_each_audit_receipt_to_its_approved_policy(self):
+        source, output = self.root / "source", self.root / "retained"
+        _populate_retention_state(source)
+        online = apply_online_retention(source, _policy())
+        policy = _policy(2)
+        policy["retention"]["delete_before"] = "2028-01-01T00:00:00Z"
+        copied = apply_state_retention(source, output, policy)
+        for path, reports in ((source, [online]), (output, [online, copied])):
+            with state_database(path, "control.sqlite3") as db:
+                receipts = [json.loads(row[0])["policy_sha256"] for row in db.execute(
+                    "select payload_json from audit_events where event_type='retention_batch_pruned' order by sequence")]
+            self.assertEqual(receipts, [report["policy_sha256"] for report in reports])
+            self.assertEqual(verify_audit_integrity(runtime_database(path, "control.sqlite3"))["status"], "valid")
+
+    def test_retention_refuses_changed_or_missing_workspace_members_after_purge(self):
+        source = self.root / "source"
+        _populate_retention_state(source)
+        with closing(LocalControlPlane(source)) as control:
+            artifact = control.publish_workflow(_waiting_workflow())["artifact"]
+        source_bytes = _database_bytes(source)
+        inventory = source / "connectors.json"
+        inventory.write_bytes(b"[]\n")
+        for action in ("replace", "remove", "add", "artifact", "unexpected_file"):
+            with self.subTest(action=action):
+                output = self.root / action
+                def mutate(copy, *args, action=action):
+                    counts = _purge_retained_copy(copy, *args)
+                    if action == "remove":
+                        (copy / "connectors.json").unlink()
+                    elif action == "replace":
+                        (copy / "connectors.json").write_bytes(b"[ ]")
+                    elif action == "artifact":
+                        # Equivalent JSON still has to preserve the registered file's original bytes.
+                        with (copy / artifact).open("ab") as member:
+                            member.write(b" ")
+                    elif action == "unexpected_file":
+                        (copy / "unlisted.json").write_bytes(b"private-retired-input")
+                    else:
+                        schedule = copy / "schedules" / "unexpected.json"
+                        schedule.parent.mkdir(exist_ok=True)
+                        schedule.write_text(json.dumps({"schedule": {"id": "unexpected", "workflow_id": "w",
+                                                                     "version": "1", "run_at": "2099-01-01"}}))
+                    return counts
+
+                with patch("skill2workflow.retention._purge_retained_copy", side_effect=mutate):
+                    with self.assertRaises(ValueError):
+                        apply_state_retention(source, output, _policy())
+                self.assertFalse(output.exists())
+                self.assertEqual(inventory.read_bytes(), b"[]\n")
+                self.assertEqual(_database_bytes(source), source_bytes)
+
     def test_apply_does_not_replace_destination_created_after_verification(self):
         root = self.root
         source, output = root / "source", root / "retained"
@@ -148,7 +200,7 @@ class StateRetentionTests(StateWorkspaceTestCase):
             with self.assertRaisesRegex(ValueError, "retention output directory must not already exist"):
                 apply_state_retention(source, output, _policy())
 
-        self.assertEqual(scans.call_count, 3)  # Seal each backup and verify the source again on restore.
+        self.assertEqual(scans.call_count, 2)  # Seal the initial snapshot and its independently backed-up result.
         self.assertEqual(inodes, [output.stat().st_ino])
         self.assertEqual(list(output.iterdir()), [])
         self.assertEqual(set(root.iterdir()), {source, output})
@@ -205,8 +257,7 @@ class StateRetentionTests(StateWorkspaceTestCase):
             return connection
 
         with patch('skill2workflow.retention.sqlite3.connect', side_effect=checked_connect):
-            result = _purge_retained_copy(state, '2026-01-01T00:00:00+00:00',
-                                         ('completed', 'failed'), ('completed', 'failed'))
+            result = _purge_retained_copy(state, normalize_retention_policy(_policy())["retention"], "unused-for-split")
         self.assertEqual(options, [{'uri': True}])
         self.assertEqual(attached, [(state / 'runs.sqlite3').resolve().as_uri() + '?mode=ro'])
         self.assertEqual(result['deleted_terminal_runs'], 1)

@@ -376,5 +376,100 @@
       },
       "trace_gzip_sha256": "e641a059a52cad1da9448074efd13793bf7cf60dc73cff53c159692e30208bb0"
     }
+  },
+  "follow_up_400": {
+    "compared_revisions": [
+      "2a432eb197ef34b8a945aecd6aae693e43958001",
+      "0e9bf308911c77cbc1df0b73de89d1ed99b56b18"
+    ],
+    "candidate_wheel_sha256": "b927f246dc6ae4c9f132d6aebb241ae8d341de2443e97252559a098c223435b3",
+    "chromium": "158.0.8127.108",
+    "rows": 400,
+    "query": "run_bench_0042",
+    "paired_repetitions": 7,
+    "untraced_medians_ms": {
+      "baseline": {
+        "settled_ms": 373,
+        "first_key_to_result_ms": 357.3,
+        "last_key_to_result_ms": 7.8,
+        "input_to_frame_median_ms": 19,
+        "input_to_frame_p95_ms": 19.6,
+        "main_thread_ms": 281.42,
+        "script_ms": 124.84
+      },
+      "candidate": {
+        "settled_ms": 158.9,
+        "first_key_to_result_ms": 147.9,
+        "last_key_to_result_ms": 5.7,
+        "input_to_frame_median_ms": 7,
+        "input_to_frame_p95_ms": 18.4,
+        "main_thread_ms": 17.25,
+        "script_ms": 2.39
+      }
+    },
+    "trace_method": "Input capture to the existing next rAF callback, 400 runs, 14 inputs with 8ms keyboard delay. No continuous requestAnimationFrame probe. BeginFrame notifications come from the same renderer process on the active layer. Extra BeginFrame means two notifications between input and rAF; this is not a physical presentation metric.",
+    "raw_trace_sha256": "cc7d4470caf9b938049c8cc753726dfa5aa3e8d3fbf9431ef0a28c5b2d1e70a0",
+    "trace": {
+      "baseline": {
+        "frame_interval_ms": 16.666,
+        "all": {
+          "keys": 98,
+          "input_to_raf_ms": 19.162,
+          "renderer_task_ms": 19.146,
+          "outside_task_ms": 0.018,
+          "crossed_extra_begin": 13,
+          "above_one_interval": 77,
+          "reported_dropped": 0
+        },
+        "unchanged_prefix": {
+          "keys": 77,
+          "input_to_raf_ms": 19.214,
+          "renderer_task_ms": 19.199,
+          "outside_task_ms": 0.018,
+          "crossed_extra_begin": 13,
+          "above_one_interval": 77,
+          "reported_dropped": 0
+        },
+        "last_three": {
+          "keys": 21,
+          "input_to_raf_ms": 6.304,
+          "renderer_task_ms": 4.22,
+          "outside_task_ms": 0.016,
+          "crossed_extra_begin": 0,
+          "above_one_interval": 0,
+          "reported_dropped": 0
+        }
+      },
+      "candidate": {
+        "frame_interval_ms": 16.666,
+        "all": {
+          "keys": 98,
+          "input_to_raf_ms": 7.682,
+          "renderer_task_ms": 0.197,
+          "outside_task_ms": 7.519,
+          "crossed_extra_begin": 0,
+          "above_one_interval": 2,
+          "reported_dropped": 0
+        },
+        "unchanged_prefix": {
+          "keys": 77,
+          "input_to_raf_ms": 7.729,
+          "renderer_task_ms": 0.148,
+          "outside_task_ms": 7.536,
+          "crossed_extra_begin": 0,
+          "above_one_interval": 2,
+          "reported_dropped": 0
+        },
+        "last_three": {
+          "keys": 21,
+          "input_to_raf_ms": 6.327,
+          "renderer_task_ms": 0.647,
+          "outside_task_ms": 5.426,
+          "crossed_extra_begin": 0,
+          "above_one_interval": 0,
+          "reported_dropped": 0
+        }
+      }
+    }
   }
 }

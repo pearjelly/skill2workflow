@@ -12,6 +12,38 @@ from skill2workflow.compiler import (
 
 
 class CompilerTests(TestCase):
+    def test_numeric_policy_errors_keep_graph_precedence_and_legacy_null_inheritance(self):
+        from enum import IntEnum
+
+        class Attempt(IntEnum):
+            ONE = 1
+
+        for version in ("0.1.0", "0.2.0", "0.3.0"):
+            workflow = _http_mapping_workflow([])
+            workflow["schema_version"] = version
+            node = workflow["nodes"][0]
+            node.update(timeout_ms=True, retry={"max_attempts": Attempt.ONE, "backoff_ms": 60001})
+            workflow["policies"] = {"default_retry": {"max_attempts": -1, "backoff_ms": None},
+                                    "default_timeout_ms": None, "workflow_timeout_ms": 2592000001}
+            expected = [
+                ("node_timeout_invalid", ["nodes", 0, "timeout_ms"], "start timeout_ms must be an integer between 0 and 86400000"),
+                ("retry_max_attempts_invalid", ["nodes", 0, "retry", "max_attempts"], "retry.max_attempts must be a non-negative integer"),
+                ("retry_backoff_invalid", ["nodes", 0, "retry", "backoff_ms"], "retry.backoff_ms must be an integer between 0 and 60000"),
+                ("retry_max_attempts_invalid", ["policies", "default_retry", "max_attempts"], "retry.max_attempts must be a non-negative integer"),
+                ("policy_timeout_invalid", ["policies", "default_timeout_ms"], "policies.default_timeout_ms must be an integer between 0 and 86400000"),
+                ("policy_workflow_timeout_invalid", ["policies", "workflow_timeout_ms"], "policies.workflow_timeout_ms must be an integer between 0 and 2592000000"),
+            ]
+            for legacy in (False, True):
+                with self.subTest(version=version, legacy=legacy):
+                    self.assertEqual(validate_workflow_structured(workflow, legacy_diagnostics=legacy),
+                                     [dict(code=c, path=p, message=m, severity="error") for c, p, m in expected])
+            workflow["policies"] = {}
+            node.update(timeout_ms=0, retry={"max_attempts": None, "backoff_ms": None})
+            partial = validate_workflow_structured(workflow)
+            self.assertEqual([row["path"] for row in partial], [
+                ["nodes", 0, "retry", field] for field in ("max_attempts", "backoff_ms") if version == "0.3.0"
+            ])
+
     def test_step_references_reject_ambiguous_titles_and_preserve_stable_numeric_and_id_targets(self):
         steps = [{"title": "Enter", "next": "Repeat"}, {"title": "Repeat"}, {"title": "Repeat"}]
         with self.assertRaisesRegex(ValueError, "Invalid Skill step reference"):

@@ -222,10 +222,15 @@ class CliTests(StateWorkspaceTestCase):
             encoding="utf-8",
         )
 
-        plain_reply = self.assert_cli("compile", skill)
+        from skill2workflow.compiler import summarize_skill_compile
+
+        with patch("skill2workflow.cli.summarize_skill_compile", wraps=summarize_skill_compile) as projection:
+            plain_reply = self.assert_cli("compile", skill)
+            projection.assert_not_called()
+            review_reply = self.assert_cli("compile", skill, "--output", output, "--review")
+            projection.assert_called_once()
         plain = json.loads(plain_reply.stdout)
 
-        review_reply = self.assert_cli("compile", skill, "--output", output, "--review")
         review = json.loads(review_reply.stdout)
         written_workflow = json.loads(output.read_text(encoding="utf-8"))
 

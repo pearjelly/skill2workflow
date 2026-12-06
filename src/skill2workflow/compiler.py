@@ -7,7 +7,7 @@ import copy
 from graphlib import CycleError, TopologicalSorter
 from typing import Any, Dict, List, Set
 
-from ._deadlines import MAX_ACTIVE_TIMEOUT_MS, MAX_NODE_TIMEOUT_MS, MAX_WORKFLOW_TIMEOUT_MS, milliseconds
+from ._deadlines import MAX_ACTIVE_TIMEOUT_MS, MAX_NODE_TIMEOUT_MS, MAX_WORKFLOW_TIMEOUT_MS
 from .retry_policy import MAX_RETRY_BACKOFF_MS
 from .review_ir import NodeReview
 from ._skill_source import source_field_hint
@@ -338,6 +338,7 @@ def _validate_workflow_document(workflow: object, legacy_diagnostics: bool) -> L
         errors.append(_validation_error("edges_not_list", "workflow.edges must be a list", ["edges"]))
         return errors
 
+    invalid_fields = {tuple(issue["path"]) for issue in typed_errors}
     node_ids = [node.get("id") for node in nodes if isinstance(node, dict)]
     if len(node_ids) != len(set(node_ids)):
         errors.append(_validation_error("duplicate_node_id", "node ids must be unique", ["nodes"]))
@@ -368,7 +369,8 @@ def _validate_workflow_document(workflow: object, legacy_diagnostics: bool) -> L
             continue
         node_id = node.get("id")
         node_type = node.get("type")
-        _validate_node_timeout(node, index, errors)
+        if "timeout_ms" in node:
+            _policy_number(node, "timeout_ms", ("nodes", index), invalid_fields, errors, node_id)
         if node_type == "decision":
             errors.extend(decision_errors(node, index, node_map, workflow.get("schema_version")))
             continue
@@ -407,7 +409,8 @@ def _validate_workflow_document(workflow: object, legacy_diagnostics: bool) -> L
                     ["nodes", index, "on_fallback"],
                 )
             )
-        _validate_retry_policy(node.get("retry"), ["nodes", index, "retry"], errors)
+        if node.get("retry") is not None:
+            _retry_diagnostics(node["retry"], ("nodes", index, "retry"), invalid_fields, errors)
         _validate_connector_binding(node, index, errors)
         if isinstance(node.get("connector"), dict) and node["connector"].get("kind") == "agent":
             errors.extend(agent_node_errors(node, index, workflow.get("schema_version")))
@@ -450,7 +453,13 @@ def _validate_workflow_document(workflow: object, legacy_diagnostics: bool) -> L
                 )
             )
 
-    _validate_policies(workflow.get("policies"), errors)
+    policies = workflow.get("policies", {})
+    if policies:
+        if "default_retry" in policies:
+            _retry_diagnostics(policies["default_retry"], ("policies", "default_retry"), invalid_fields, errors)
+        for field in ("default_timeout_ms", "workflow_timeout_ms"):
+            if field in policies:
+                _policy_number(policies, field, ("policies",), invalid_fields, errors)
 
     if workflow.get("schema_version") == "0.3.0" and not errors:
         return typed_errors
@@ -590,50 +599,33 @@ def _validate_connector_binding(
             ))
 
 
-def _validate_policies(policies: object, errors: List[ValidationError]) -> None:
-    if policies is None:
+_POLICY_NUMBERS = {
+    "max_attempts": ("retry_max_attempts_invalid", "retry.max_attempts must be a non-negative integer"),
+    "backoff_ms": ("retry_backoff_invalid", f"retry.backoff_ms must be an integer between 0 and {MAX_RETRY_BACKOFF_MS}"),
+    "timeout_ms": ("node_timeout_invalid", f"timeout_ms must be an integer between 0 and {MAX_NODE_TIMEOUT_MS}"),
+    "default_timeout_ms": ("policy_timeout_invalid", f"policies.default_timeout_ms must be an integer between 0 and {MAX_ACTIVE_TIMEOUT_MS}"),
+    "workflow_timeout_ms": ("policy_workflow_timeout_invalid", f"policies.workflow_timeout_ms must be an integer between 0 and {MAX_WORKFLOW_TIMEOUT_MS}"),
+}
+
+
+def _policy_number(source, key, path, invalid_fields, errors, node_id=None):
+    # The model owns numeric bounds. The Python API historically also rejects int subclasses.
+    if type(source[key]) is int and (not invalid_fields or (*path, key) not in invalid_fields):
         return
-    if not isinstance(policies, dict):
-        errors.append(
-            _validation_error(
-                "policies_invalid",
-                "workflow.policies must be an object",
-                ["policies"],
-            )
-        )
-        return
-    _validate_retry_policy(policies.get("default_retry"), ["policies", "default_retry"], errors)
-    for key, maximum, code in (("default_timeout_ms", MAX_ACTIVE_TIMEOUT_MS, "policy_timeout_invalid"),
-                               ("workflow_timeout_ms", MAX_WORKFLOW_TIMEOUT_MS, "policy_workflow_timeout_invalid")):
-        _check_milliseconds(policies, key, maximum, f"policies.{key}", code, ["policies"], errors)
+    code, message = _POLICY_NUMBERS[key]
+    if node_id is not None:
+        message = f"{node_id} {message}"
+    errors.append(_validation_error(code, message, [*path, key]))
 
 
-def _check_milliseconds(source, key, maximum, label, code, path, errors):
-    if key in source:
-        try:
-            milliseconds(source[key], maximum, label)
-        except ValueError as error:
-            errors.append(_validation_error(code, str(error), path + [key]))
-
-
-def _validate_retry_policy(retry, path, errors):
-    if retry is None:
-        return
+def _retry_diagnostics(retry, path, invalid_fields, errors):
     if not isinstance(retry, dict):
-        errors.append(_validation_error("retry_invalid", "retry policy must be an object", path))
+        errors.append(_validation_error("retry_invalid", "retry policy must be an object", list(path)))
         return
-    attempts = retry.get("max_attempts")
-    if attempts is not None and (type(attempts) is not int or attempts < 0):
-        errors.append(_validation_error("retry_max_attempts_invalid", "retry.max_attempts must be a non-negative integer",
-                                        path + ["max_attempts"]))
-    if retry.get("backoff_ms") is not None:
-        _check_milliseconds(retry, "backoff_ms", MAX_RETRY_BACKOFF_MS, "retry.backoff_ms",
-                            "retry_backoff_invalid", path, errors)
-
-
-def _validate_node_timeout(node, index, errors):
-    _check_milliseconds(node, "timeout_ms", MAX_NODE_TIMEOUT_MS, f"{node.get('id')} timeout_ms",
-                        "node_timeout_invalid", ["nodes", index], errors)
+    for key in ("max_attempts", "backoff_ms"):
+        # Older versions inherit absent and null retry fields.
+        if retry.get(key) is not None:
+            _policy_number(retry, key, path, invalid_fields, errors)
 
 
 def _validate_http_connector_request(

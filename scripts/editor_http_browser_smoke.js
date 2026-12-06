@@ -52,8 +52,33 @@ async (page, {origin, directory, url, bundleDsl}) => {
   if (JSON.parse(await detail.innerText({timeout:2000})).run_id !== ids[1]) throw Error("table switch cleared the new selection");
   if (authoringReads.length) throw Error("control review fetched an authoring workflow");
   await button("Topology").click();
+  const valid = page.getByText("Valid DSL", {exact:true});
+  await valid.waitFor();
+  // Returning to the same accepted draft must not resubmit its entire DSL.
+  const observed = authoringReads.length;
+  await button("Source").click();
+  await button("Topology").click();
+  await valid.waitFor();
+  await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 400)));
+  if (authoringReads.length !== observed) throw Error("unchanged draft was submitted for validation again");
   page.off("request", recordAuthoring);
-  await page.getByText("Valid DSL", {exact:true}).waitFor();
+
+  // A failed read belongs to no draft. Retry it on re-entry, using the newly edited bytes.
+  await page.route("**/api/v1/workflow-validations", route => route.fulfill({
+    status: 503, contentType: "application/json", body: '{"error":"unavailable"}',
+  }), {times: 1});
+  const titleField = page.getByLabel("Title", {exact:true});
+  await titleField.fill("Retry local validation");
+  await page.getByRole("alert").waitFor();
+  if (await valid.count() || await button("Review publication").isEnabled())
+    throw Error("a changed draft retained the previous validation after an error");
+  await button("Source").click();
+  const retried = page.waitForRequest("**/api/v1/workflow-validations");
+  await button("Topology").click();
+  const retry = (await retried).postDataJSON().workflow;
+  if (!retry.nodes.some(node => node.title === "Retry local validation")) throw Error("validation retried stale bytes");
+  await valid.waitFor();
+  await button("Save DSL").click();
   await load(bundleDsl);
   await page.getByRole("heading", {name:"sales-follow-up"}).waitFor();
   await preflight("missing_url");

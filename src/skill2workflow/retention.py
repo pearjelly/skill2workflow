@@ -24,11 +24,7 @@ from .persistence import schema
 from ._json_values import canonical_json_checksum
 from ._directory_publish import publish_directory, staged_directory
 from ._sqlite_access import SQLiteRuntimeConnections, sqlite_connection, sqlite_mode_guard
-from .backup import (
-    create_state_backup,
-    inspect_state_backup_readiness,
-    restore_state_backup,
-)
+from .backup import _create_state_backup, inspect_state_backup_readiness
 from .state_layout import CURRENT_STATE_LAYOUT_VERSION, UNIFIED_DATABASE, VERSIONED_LAYOUTS, inspect_state_layout, runtime_database
 from .storage import _append_audit_connection, _audit_digest, _decode_audit_event, _ensure_audit_integrity_schema, verify_audit_integrity
 
@@ -54,7 +50,10 @@ def inspect_state_retention(
     normalized = normalize_retention_policy(policy)
     _require_retention_layout(inspect_state_layout(source))
     inspect_state_backup_readiness(source, now_epoch=now_epoch, require_stopped=True)
-    return _retention_plan(source, normalized, now_epoch)
+    settings = normalized["retention"]
+    eligible, preserved = _stopped_copy_counts(source, settings, now_epoch)
+    return _copy_report("ready", settings, canonical_json_checksum(normalized),
+                        {"eligible_" + key: n for key, n in eligible.items()}, preserved)
 
 
 def _require_retention_layout(layout):
@@ -62,15 +61,18 @@ def _require_retention_layout(layout):
         raise ValueError("state retention requires the current SQLite state layout")
 
 
-def _retention_plan(source, normalized, now_epoch):
-    active, eligible, preserved = _copy_retention_counts(source, normalized["retention"], now_epoch)
+def _stopped_copy_counts(source, settings, now_epoch):
+    active, eligible, preserved = _copy_retention_counts(source, settings, now_epoch)
     if active:
         raise ValueError("state backup requires the service to be stopped; active scheduler lease found")
+    return eligible, preserved
+
+
+def _copy_report(status, settings, digest, counts, preserved):
     return {
-        "schema_version": RETENTION_EVIDENCE_SCHEMA_VERSION, "status": "ready",
-        "strategy": "copy_on_write", "source_preserved": True, "policy_sha256": canonical_json_checksum(normalized),
-        "delete_before": normalized["retention"]["delete_before"],
-        **{"eligible_" + key: value for key, value in eligible.items()},
+        "schema_version": RETENTION_EVIDENCE_SCHEMA_VERSION, "status": status,
+        "strategy": "copy_on_write", "source_preserved": True, "policy_sha256": digest,
+        "delete_before": settings["delete_before"], **counts,
         **{"preserved_" + key: value for key, value in preserved.items()},
     }
 
@@ -185,39 +187,23 @@ def apply_state_retention(
         raise ValueError("retention output directory must be outside the source state")
 
     with staged_directory(output, "retention-") as staging_root:
-        source_backup = staging_root / "source-backup"
         retained = staging_root / "retained-state"
         verification_backup = staging_root / "verification-backup"
-        snapshot = create_state_backup(source, source_backup, now_epoch=now_epoch, include_workspace_files=True)
+        # The verified snapshot is already private, self-contained, and writable.
+        snapshot = _create_state_backup(source, retained, now_epoch=now_epoch, include_workspace_files=True)
         _require_retention_layout(snapshot["state_layout_version"])
-        restore_state_backup(source_backup, retained)
-        snapshot_plan = _retention_plan(retained, normalized, now_epoch)
-        counts = _purge_retained_copy(
-            retained,
-            str(normalized["retention"]["delete_before"]),
-            tuple(normalized["retention"]["terminal_run_statuses"]),
-            tuple(normalized["retention"]["terminal_dispatch_statuses"]),
-        )
-        expected = {"deleted_" + kind: snapshot_plan["eligible_" + kind] for kind in _ELIGIBLE}
-        if counts != expected:
+        settings = normalized["retention"]
+        digest = canonical_json_checksum(normalized)
+        eligible, preserved = _stopped_copy_counts(retained, settings, now_epoch)
+        counts = _purge_retained_copy(retained, settings, digest)
+        if counts != {"deleted_" + key: n for key, n in eligible.items()}:
             raise ValueError("retention result did not match the verified deletion plan")
-        create_state_backup(retained, verification_backup, include_workspace_files=True)
-        shutil.rmtree(source_backup)
+        _create_state_backup(retained, verification_backup, include_workspace_files=True,
+                             follow_schedule_links=False, retained_from=snapshot)
+        (retained / "manifest.json").unlink()
         shutil.rmtree(verification_backup)
         publish_directory(retained, output, "retention output directory")
-    return {
-        "schema_version": RETENTION_EVIDENCE_SCHEMA_VERSION,
-        "status": "retained_copy_created",
-        "strategy": "copy_on_write",
-        "source_preserved": True,
-        "policy_sha256": snapshot_plan["policy_sha256"],
-        "delete_before": snapshot_plan["delete_before"],
-        **counts,
-        "preserved_nonterminal_runs": snapshot_plan["preserved_nonterminal_runs"],
-        "preserved_claimed_dispatches": snapshot_plan[
-            "preserved_claimed_dispatches"
-        ],
-    }
+    return _copy_report("retained_copy_created", settings, digest, counts, preserved)
 
 
 def apply_online_retention(state_dir: Path, policy: object) -> Dict[str, object]:
@@ -251,14 +237,15 @@ def _online_report(database, policy):
     normalized = normalize_retention_policy(policy)
     settings = normalized["retention"]
     policy_digest = canonical_json_checksum(normalized)
-    counts = _purge_live(database, settings["delete_before"], tuple(settings["terminal_run_statuses"]),
-                         tuple(settings["terminal_dispatch_statuses"]), policy_digest)
+    counts = _purge_live(database, settings, policy_digest)
     return {"schema_version": "skill2workflow-online-retention-0.1.0", "status": "retention_applied",
             "strategy": "online_batches", "policy_sha256": policy_digest,
             "delete_before": settings["delete_before"], **counts}
 
 
-def _purge_live(database, cutoff, run_statuses, dispatch_statuses, policy_digest):
+def _purge_live(database, settings, policy_digest):
+    run_statuses, dispatch_statuses = settings["terminal_run_statuses"], settings["terminal_dispatch_statuses"]
+    cutoff = settings["delete_before"]
     postgres = getattr(database, "name", None) == "postgres"
     pool = database if postgres else SQLiteRuntimeConnections(database)
     ordinal = "retention_sequence" if postgres else "rowid"
@@ -316,12 +303,7 @@ def _prune_run_audit(db, marks, run_ids, policy_digest):
     return db.execute("delete " + selection, run_ids).rowcount
 
 
-def _purge_retained_copy(
-    state_dir: Path,
-    cutoff: str,
-    run_statuses,
-    dispatch_statuses,
-) -> Dict[str, int]:
+def _purge_retained_copy(state_dir, settings, policy_digest):
     run_database = runtime_database(state_dir, "runs.sqlite3")
     control_database = runtime_database(state_dir, "control.sqlite3")
     scheduler_database = runtime_database(state_dir, "scheduler.sqlite3")
@@ -329,13 +311,12 @@ def _purge_retained_copy(
         with sqlite_connection(control_database, mode="ro") as db:
             linked = _retention_links.exists(db)
         if linked:
-            counts = _purge_live(run_database, cutoff, run_statuses, dispatch_statuses,
-                                 canonical_json_checksum({"retention": {"delete_before": cutoff,
-                                     "terminal_run_statuses": list(run_statuses),
-                                     "terminal_dispatch_statuses": list(dispatch_statuses)}}))
+            counts = _purge_live(run_database, settings, policy_digest)
             with sqlite_connection(run_database, mode="rw") as db:
                 db.execute("vacuum")
             return counts
+    run_statuses, dispatch_statuses = settings["terminal_run_statuses"], settings["terminal_dispatch_statuses"]
+    cutoff = settings["delete_before"]
     counts = {"run_cancellations": 0, "run_executions": 0}  # Optional on older stores.
     for path in dict.fromkeys((control_database, run_database, scheduler_database)):
         # URI mode is required for the read-only cross-file join on historical layouts.

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from time import monotonic, sleep
 from unittest import IsolatedAsyncioTestCase
 
 from skill2workflow.control_plane import LocalControlPlane
@@ -15,8 +16,9 @@ from skill2workflow.engine.worker_pool import WorkerPool
 from tests.test_engine_checkpoints import Effects, chain, effect
 
 CHILD = """
-import asyncio, os, sys, sqlite3, time, signal
+import asyncio, sys, sqlite3, time
 from pathlib import Path
+from threading import Event
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.engine.worker_pool import WorkerPool
 from tests.test_engine_checkpoints import Effects
@@ -31,7 +33,8 @@ class KillAtEffect(Effects):
                         if db.execute("select 1 from runs where status='completed'").fetchone():
                             break
                         time.sleep(.01)
-            os.kill(os.getpid(), signal.SIGKILL)
+            (Path(sys.argv[1]) / "effect-in-flight").touch()
+            Event().wait()
         return super().execute_connector(node, **kwargs)
 async def work():
     control = LocalControlPlane(Path(sys.argv[1]), storage="sqlite", execution_owner="old", connector_runtime=KillAtEffect())
@@ -40,6 +43,25 @@ async def work():
     await asyncio.sleep(8)
 asyncio.run(work())
 """
+
+
+def crash_at_effect(root, group):
+    marker = root / "effect-in-flight"
+    command = [sys.executable, "-c", CHILD, str(root), "group" if group else "chain"]
+    with subprocess.Popen(command, env=os.environ.copy()) as child:
+        try:
+            deadline = monotonic() + 12
+            while not marker.is_file():
+                if child.poll() is not None or monotonic() >= deadline:
+                    raise AssertionError("the child did not reach the blocked connector")
+                sleep(0.01)
+        finally:
+            # A worker thread sending SIGKILL to its own process may briefly
+            # continue running. Keep the effect blocked until the parent kills it.
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=3)
+        return child.returncode
 
 
 class WorkerCrashRecovery(IsolatedAsyncioTestCase):
@@ -71,10 +93,15 @@ class WorkerCrashRecovery(IsolatedAsyncioTestCase):
                 try:
                     request = {"workflow_id": "flow", "version": "1", "idempotency_key": "k"}
                     job = await pool.submit_trigger(request)
-                    child = await asyncio.to_thread(subprocess.run, [sys.executable, "-c", CHILD, folder, "group" if group else "chain"],
-                                                    env=os.environ.copy(), timeout=15)
-                    self.assertEqual(child.returncode, -signal.SIGKILL)
+                    self.assertEqual(await asyncio.to_thread(crash_at_effect, root, group), -signal.SIGKILL)
                     self.assertCountEqual((root / "effects").read_text().splitlines(), ["once", "crash"])
+                    checkpoint = control.get_run(job["run_id"])
+                    if group:
+                        children = [control.get_run(run_id) for run_id in checkpoint["execution"]["group"]["children"]]
+                        checkpoint, = [child for child in children if child["current_node"] == "crash"]
+                    self.assertEqual((checkpoint["status"], checkpoint["current_node"]), ("running", "crash"))
+                    event = checkpoint["events"][-1]
+                    self.assertEqual((event["type"], event["node_id"]), ("connector_started", "crash"))
                     await pool.start()
                     for _ in range(130):
                         settled = await pool.get(job["job_id"])

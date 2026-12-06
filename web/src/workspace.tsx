@@ -116,7 +116,7 @@ function Workspace() {
     return () => window.removeEventListener("beforeunload", guard);
   }, [hasUnsavedEdits]);
   useReads([tab, workflow], setError, (signal, receive) => {
-    if (tab !== "Topology" || !workflow) return;
+    if (tab !== "Topology" || !workflow || validation) return;
     const timer = setTimeout(() => {
       receive(request<Validation>("/api/v1/workflow-validations", { workflow }, signal), setValidation);
     }, 240);

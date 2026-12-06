@@ -32,6 +32,31 @@ def invoke(arguments):
 
 
 class CliStartupTests(TestCase):
+    def test_import_defers_the_command_inventory_until_it_is_used(self):
+        report = self.observe('''before="skill2workflow.command_spec" in sys.modules
+reply=invoke(["--version"])
+print(json.dumps({"inventory_loaded":before,"reply":reply}))
+''')
+        self.assertFalse(report["inventory_loaded"])
+        self.assertEqual(report["reply"]["stdout"], "skill2workflow " + skill2workflow.__version__ + "\n")
+
+    def test_repeat_invocations_resolve_the_current_operation_in_its_owner(self):
+        report = self.observe('''from pathlib import Path
+from unittest.mock import patch
+from skill2workflow import compiler
+workflow=str(Path(sys.argv[2])/"examples/workflows/approval-flow.workflow.json")
+arguments=["validate",workflow,"--format","json"]
+first=invoke(arguments)
+with patch.object(compiler,"validate_workflow_structured",return_value=[{"message":"temporary refusal"}]) as changed:
+    rejected=invoke(arguments)
+last=invoke(arguments)
+print(json.dumps({"first":first,"rejected":rejected,"last":last,"calls":changed.call_count}))
+''')
+        self.assertEqual(report["calls"], 1)
+        self.assertEqual(report["rejected"]["status"], 1)
+        self.assertEqual(json.loads(report["rejected"]["stdout"])["errors"], [{"message": "temporary refusal"}])
+        self.assertEqual(report["first"], report["last"])
+
     def authoring_commands(self):
         workflow = str(ROOT / 'examples/workflows/approval-flow.workflow.json')
         skill = str(ROOT / 'examples/skills/approval-flow/SKILL.md')

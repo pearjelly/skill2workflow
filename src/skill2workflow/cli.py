@@ -11,20 +11,15 @@ import sys
 from functools import partial
 from pathlib import Path
 from threading import local
-from typing import TYPE_CHECKING, Optional
 
 from . import __version__
-from ._cli_runtime import legacy_binding
+from ._cli_runtime import RuntimeBindings, legacy_binding
 from .example_skills import EXAMPLE_INPUTS, EXAMPLE_SKILL_NAMES
 from .frontmatter import (FrontmatterError, SkillHttpSchemeError, SkillHttpTargetError, SkillNumberPrecisionError,
                           format_frontmatter_error, format_http_scheme_error, format_http_target_error, format_number_precision_error)
 
 
-if TYPE_CHECKING:
-    from . import _cli_runtime as runtime
-else:
-    from ._cli_runtime import bound_modules
-    runtime = bound_modules(globals())
+runtime = RuntimeBindings(globals())
 
 
 MAX_CLI_JSON_DOCUMENT_BYTES = 8 * 1024 * 1024
@@ -182,7 +177,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
         return 0
     ir = runtime.parser.parse_skill_file(args.skill, require_ordered_steps=args.require_ordered_steps)
     workflow = runtime.compiler.compile_ir_to_workflow(ir, legacy_inference=args.legacy_inference)
-    review = runtime.compiler.summarize_skill_compile(ir, workflow)
+    review = runtime.compiler.summarize_skill_compile(ir, workflow) if args.review else None
     written = _write_authoring_json(args, workflow, ("Skill source", args.skill))
     if args.review:
         _print_json(review if written else {"workflow": workflow, "review": review})
@@ -563,9 +558,11 @@ def cmd_service_go_live_check(args: argparse.Namespace) -> int:
 
 
 def cmd_service_token_rotate(args: argparse.Namespace) -> int:
-    return _service_bootstrap_action(
-        lambda: runtime.service_bootstrap.rotate_service_token(runtime.service.load_service_config(args.config).auth_token_file)
-    )
+    def rotate():
+        config = runtime.service.load_service_config(args.config)
+        return _report(runtime.service_bootstrap.rotate_service_token(config.auth_token_file))
+
+    return _workspace_action(rotate, "service bootstrap")
 
 
 def cmd_quickstart(args: argparse.Namespace) -> int:
@@ -574,7 +571,7 @@ def cmd_quickstart(args: argparse.Namespace) -> int:
         handoff_options["text_handoff_encoding"] = getattr(sys.stdout, "encoding", None) or "utf-8"
     with_preview_text = args.dry_run and args.format == "text"
 
-    def quickstart_result():
+    def provision():
         options = {
             "host": args.host, "port": args.port, "skill_path": args.skill,
         }
@@ -589,15 +586,18 @@ def cmd_quickstart(args: argparse.Namespace) -> int:
         if args.expected_preview_checksum is not None:
             options["expected_preview_checksum"] = args.expected_preview_checksum
         if with_preview_text:
-            return runtime.quickstart.preview_quickstart_text(args.root, execution_notes=args.execution_notes, **options)
-        return runtime.quickstart.initialize_quickstart_workspace(args.root, dry_run=args.dry_run, **options, **handoff_options)
+            result, text = runtime.quickstart.preview_quickstart_text(
+                args.root, execution_notes=args.execution_notes, **options,
+            )
+            print(text, end="")
+        else:
+            result = runtime.quickstart.initialize_quickstart_workspace(
+                args.root, dry_run=args.dry_run, **options, **handoff_options,
+            )
+            _report(result, runtime.quickstart.render_quickstart_text if args.format == "text" else None)
+        return 0 if not args.dry_run or result.get("preflight", result)["ready"] else 1
 
-    return _quickstart_action(
-        quickstart_result,
-        readiness=args.dry_run,
-        output_format=args.format,
-        with_preview_text=with_preview_text,
-    )
+    return _workspace_action(provision, "quickstart", interrupt=True, diagnostic=_format_skill_error)
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
@@ -1229,7 +1229,7 @@ def _invoke_operation(args):
     if operation.errors == "control" or (target in factories and operation.errors != "plain"):
         return _control_action(invoke)
     if target == "service_bootstrap":
-        return _service_bootstrap_action(invoke, interrupt_message="service bootstrap interrupted")
+        return _workspace_action(lambda: _report(invoke()), "service bootstrap", interrupt=True)
     return _report(invoke(), renderer, success=operation.success)
 
 
@@ -1402,51 +1402,21 @@ def _local_backup_readiness(state_dir: Path, *, output_format: str = "json") -> 
     return _report(report, render_state_backup_readiness_text if output_format == "text" else None, success=("backup_allowed", True))
 
 
-def _service_bootstrap_action(callback, *, interrupt_message: Optional[str] = None) -> int:
+def _workspace_action(callback, kind, *, interrupt=False, diagnostic=str) -> int:
     try:
-        _print_json(callback())
-        return 0
+        return callback()
     except KeyboardInterrupt as error:
-        if interrupt_message is None:
+        if not interrupt:
             raise
-        print(interrupt_message, file=sys.stderr)
+        print(f"{kind} interrupted", file=sys.stderr)
         _warn_unconfirmed_workspace_cleanup(error)
         return 130
     except ValueError as error:
-        print(str(error), file=sys.stderr)
+        print(diagnostic(error), file=sys.stderr)
         _warn_unconfirmed_workspace_cleanup(error)
         return 1
     except OSError as error:
-        print("service bootstrap operation failed", file=sys.stderr)
-        _warn_unconfirmed_workspace_cleanup(error)
-        return 1
-
-
-def _quickstart_action(callback, *, readiness: bool = False, output_format: str = "json",
-                       with_preview_text: bool = False) -> int:
-    try:
-        result = callback()
-        preview_text = None
-        if with_preview_text:
-            result, preview_text = result
-        if output_format == "text":
-            text = preview_text if with_preview_text else (
-                runtime.preflight.render_workflow_preflight_text(result) if readiness else runtime.quickstart.render_quickstart_text(result)
-            )
-            print(text, end="")
-        else:
-            _print_json(result)
-        return 0 if not readiness or result.get('preflight', result)['ready'] else 1
-    except KeyboardInterrupt as error:
-        print("quickstart interrupted", file=sys.stderr)
-        _warn_unconfirmed_workspace_cleanup(error)
-        return 130
-    except ValueError as error:
-        print(_format_skill_error(error), file=sys.stderr)
-        _warn_unconfirmed_workspace_cleanup(error)
-        return 1
-    except OSError as error:
-        print("quickstart operation failed", file=sys.stderr)
+        print(f"{kind} operation failed", file=sys.stderr)
         _warn_unconfirmed_workspace_cleanup(error)
         return 1
 

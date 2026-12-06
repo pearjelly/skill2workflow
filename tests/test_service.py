@@ -270,16 +270,24 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
     def assertGetBodyRejected(self, host, port, path, operation):
         self.assertApiError(_get_with_body(host, port, path), 400, f"{operation} request must not include a body")
 
-    def read_report(self, control, config, path, operation, *, missing_path=None):
+    def open_control(self, *workflows):
+        """Open a fresh SQLite control plane and publish any required fixtures."""
+        return published_control(self.config.state_dir, *workflows)
+
+    @contextmanager
+    def assertAuditCountUnchanged(self, control):
         before = len(control.list_audit_events())
-        with serving_address(config) as (host, port):
+        yield
+        self.assertEqual(len(self.open_control().list_audit_events()), before)
+
+    def read_report(self, path, operation, *, missing_path=None):
+        with serving_address(self.config) as (host, port):
             origin = f"http://{host}:{port}"
             self.assertUnauthorized(_get_json(origin + path))
             report = self.assertResponseStatus(_get_json(origin + path, token=AUTH_TOKEN))
             if missing_path is not None:
                 self.assertApiError(_get_json(origin + missing_path, token=AUTH_TOKEN), 404, "run not found")
             self.assertGetBodyRejected(host, port, path, operation)
-        self.assertEqual(len(LocalControlPlane(config.state_dir, storage="sqlite").list_audit_events()), before)
         return report
 
     def assertIngressAudit(self, events, route, *, authenticated):
@@ -288,10 +296,40 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             ["ingress_authentication_denied"] + ["ingress_authenticated"] * authenticated,
         )
 
-    def assertAuthenticatedRead(self, url, operation):
-        self.assertUnauthorized(_get_json(url))
-        self.assertApiError(_get_raw_get(url, token=AUTH_TOKEN, body=b"{}"), 400,
-                            f"{operation} request must not include a body")
+    def read_workflow_report(self, control, path, operation, fetch, *args):
+        with self.assertAuditCountUnchanged(control), service_sdk(self.config) as (origin, call):
+            url = origin + path
+            self.assertUnauthorized(_get_json(url))
+            self.assertApiError(_get_raw_get(url, token=AUTH_TOKEN, body=b"{}"), 400,
+                                f"{operation} request must not include a body")
+            return call(fetch, *args)
+
+    def read_policy_report(self, config, path, policy, diagnostic):
+        with serving_address(config) as (host, port):
+            url = f"http://{host}:{port}" + path
+            payload = {"policy": policy}
+            self.assertPostRefusals(url, payload, {"policy": {"schema_version": "unsupported"}}, diagnostic)
+            return self.assertResponseStatus(_post_json(url, payload, token=AUTH_TOKEN))
+
+    def assertPostRefusals(self, url, valid, invalid, diagnostic):
+        """Send the valid body anonymously, then send the malformed body with credentials."""
+        self.assertUnauthorized(_post_json(url, valid))
+        self.assertApiError(_post_json(url, invalid, token=AUTH_TOKEN), 400, diagnostic)
+
+    def assertRedacted(self, document, *private):
+        text = json.dumps(document, ensure_ascii=False)
+        for value in private:
+            self.assertNotIn(value, text)
+
+    def seed_private_run(self, input_value, output_value, *events):
+        control = self.open_control(_workflow())
+        run_id = control.run_published_workflow("workflow_service", "0.1.0")["run_id"]
+        state = control.get_run(run_id)
+        state["context"] = {"private_input": input_value}
+        state["node_results"]["start"]["output"] = output_value
+        state["events"].extend(events)
+        control.executor.store.save(state)
+        return control, run_id
 
     @cached_property
     def config(self):
@@ -1404,11 +1442,10 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
                 self.assertEqual(service.control_plane.list_runs(), [])
 
     def test_audit_consistency_is_authenticated_bounded_and_read_only(self):
-        config = self.config
-        state_dir = config.state_dir
-        control = published_control(state_dir, _workflow())
+        control = self.open_control(_workflow())
         run = control.run_published_workflow("workflow_service", "0.1.0")
-        report = self.read_report(control, config, "/api/v1/audit-consistency", "audit consistency")
+        with self.assertAuditCountUnchanged(control):
+            report = self.read_report("/api/v1/audit-consistency", "audit consistency")
 
         self.assertEqual(report["schema_version"], "skill2workflow-run-audit-report-0.1.0")
         self.assertEqual(report["summary"]["run_count"], 1)
@@ -1494,12 +1531,8 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         with serving(service):
             host, port = service.server_address
             url = f"http://{host}:{port}/api/v1/recurring-schedules"
-            self.assertUnauthorized(_post_json(url, {'schedule': definition}))
-            self.assertApiError(
-                _post_json(url, {"unexpected": definition}, token=AUTH_TOKEN),
-                400,
-                "recurring schedule create body must contain schedule",
-            )
+            self.assertPostRefusals(url, {"schedule": definition},
+                                  {"unexpected": definition}, "recurring schedule create body must contain schedule")
             created = self.assertResponseStatus(_post_json(url, {'schedule': definition}, token=AUTH_TOKEN))
             replay = self.assertResponseStatus(_post_json(url, {'schedule': definition}, token=AUTH_TOKEN))
             changed = json.loads(json.dumps(definition))
@@ -1892,9 +1925,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertEqual(second["window"]["returned"], 2)
         self.assertEqual([item["status"] for item in second["backups"]], ["valid", "invalid"])
         self.assertFalse(second["window"]["has_more"])
-        serialized = json.dumps({"first": first, "second": second}, ensure_ascii=False)
-        self.assertNotIn("customer-private", serialized)
-        self.assertNotIn(str(backup_parent), serialized)
+        self.assertRedacted({"first": first, "second": second}, "customer-private", str(backup_parent))
 
     def test_backup_retention_plan_is_authenticated_aggregate_and_redacted(self):
         policy = {
@@ -1909,15 +1940,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             ("customer-private-new", "2026-08-14T00:00:04+00:00"),
         ))
         backup_parent = config.backup_parent_dir
-        with serving_address(config) as (host, port):
-            url = f"http://{host}:{port}/api/v1/backup-retention-plan"
-            self.assertUnauthorized(_post_json(url, {'policy': policy}))
-            self.assertApiError(
-                _post_json(url, {"policy": {"schema_version": "unsupported"}}, token=AUTH_TOKEN),
-                400,
-                "backup retention plan rejected",
-            )
-            accepted = self.assertResponseStatus(_post_json(url, {'policy': policy}, token=AUTH_TOKEN))
+        accepted = self.read_policy_report(config, "/api/v1/backup-retention-plan", policy, "backup retention plan rejected")
 
         self.assertEqual(
             accepted["schema_version"],
@@ -1925,9 +1948,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         )
         self.assertEqual(accepted["status"], "ready")
         self.assertEqual(accepted["summary"]["eligible_backups"], 1)
-        serialized = json.dumps(accepted, ensure_ascii=False)
-        self.assertNotIn("customer-private", serialized)
-        self.assertNotIn(str(backup_parent), serialized)
+        self.assertRedacted(accepted, "customer-private", str(backup_parent))
 
     def test_retention_readiness_is_authenticated_bounded_and_blocks_live_service(self):
         policy = {
@@ -1939,15 +1960,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             },
         }
         config = self.config
-        with serving_address(config) as (host, port):
-            url = f"http://{host}:{port}/api/v1/retention-readiness"
-            self.assertUnauthorized(_post_json(url, {'policy': policy}))
-            self.assertApiError(
-                _post_json(url, {"policy": {"schema_version": "unsupported"}}, token=AUTH_TOKEN),
-                400,
-                "retention readiness rejected",
-            )
-            accepted = self.assertResponseStatus(_post_json(url, {'policy': policy}, token=AUTH_TOKEN))
+        accepted = self.read_policy_report(config, "/api/v1/retention-readiness", policy, "retention readiness rejected")
 
         self.assertEqual(
             accepted["schema_version"],
@@ -1986,16 +1999,8 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertEqual(report["operator_notes"], ["offline_backup_requires_stop"])
 
     def test_audit_integrity_is_authenticated_payload_free_and_read_only(self):
-        config = self.config
-        state_dir = config.state_dir
-        published_control(state_dir, _workflow())
-        with serving(config) as running:
-            host, port = running.server_address
-            self.assertUnauthorized(_get_json(f'http://{host}:{port}/api/v1/audit-integrity'))
-            accepted = self.assertResponseStatus(
-                _get_json(f"http://{host}:{port}/api/v1/audit-integrity", token=AUTH_TOKEN)
-            )
-            self.assertGetBodyRejected(host, port, '/api/v1/audit-integrity', 'audit integrity')
+        self.open_control(_workflow())
+        accepted = self.read_report("/api/v1/audit-integrity", "audit integrity")
 
         self.assertEqual(
             accepted["schema_version"],
@@ -2007,14 +2012,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertEqual(len(accepted["head_digest"]), 64)
 
     def test_runtime_info_is_authenticated_bounded_and_reports_compatibility(self):
-        config = self.config
-        with serving(config) as running:
-            host, port = running.server_address
-            self.assertUnauthorized(_get_json(f'http://{host}:{port}/api/v1/runtime-info'))
-            accepted = self.assertResponseStatus(
-                _get_json(f"http://{host}:{port}/api/v1/runtime-info", token=AUTH_TOKEN)
-            )
-            self.assertGetBodyRejected(host, port, '/api/v1/runtime-info', 'runtime info')
+        accepted = self.read_report("/api/v1/runtime-info", "runtime info")
 
         self.assertEqual(
             accepted["schema_version"],
@@ -2036,8 +2034,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
 
     def test_audit_consistency_can_target_one_run_beyond_the_global_window(self):
         config = self.config
-        state_dir = config.state_dir
-        control = published_control(state_dir, _workflow())
+        control = self.open_control(_workflow())
         run = control.run_published_workflow("workflow_service", "0.1.0")
         with api_request(config) as request:
             url = f"/api/v1/audit-consistency/{run['run_id']}"
@@ -2049,11 +2046,10 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertFalse(report["summary"]["truncated"])
 
     def test_live_control_snapshot_is_authenticated_bounded_and_read_only(self):
-        config = self.config
-        state_dir = config.state_dir
-        control = published_control(state_dir, _workflow())
+        control = self.open_control(_workflow())
         control.run_published_workflow("workflow_service", "0.1.0")
-        snapshot = self.read_report(control, config, "/api/v1/control-snapshot", "live control snapshot")
+        with self.assertAuditCountUnchanged(control):
+            snapshot = self.read_report("/api/v1/control-snapshot", "live control snapshot")
 
         self.assertEqual(
             snapshot["schema_version"],
@@ -2064,62 +2060,36 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertEqual(snapshot["window"]["max_items"], 100)
 
     def test_run_detail_is_authenticated_redacted_bounded_and_read_only(self):
-        config = self.config
-        state_dir = config.state_dir
-        control = published_control(state_dir, _workflow())
-        run = control.run_published_workflow("workflow_service", "0.1.0")
-        state = control.get_run(run["run_id"])
-        state["context"] = {"private_input": "private-input-value"}
-        state["node_results"]["start"]["output"] = "private-output-value"
-        state["events"].append(
-            {
-                "type": "connector_failed",
-                "node_id": "start",
-                "timestamp": "2026-08-13T00:00:00+00:00",
-                "error": "private-error-value",
-                "response": "private-response-value",
-            }
-        )
-        control.executor.store.save(state)
-        detail = self.read_report(control, config, f"/runs/{run['run_id']}", "run detail", missing_path="/runs/run_missing_detail")
+        control, run_id = self.seed_private_run("private-input-value", "private-output-value", {
+            "type": "connector_failed",
+            "node_id": "start",
+            "timestamp": "2026-08-13T00:00:00+00:00",
+            "error": "private-error-value",
+            "response": "private-response-value",
+        })
+        with self.assertAuditCountUnchanged(control):
+            detail = self.read_report(f"/runs/{run_id}", "run detail", missing_path="/runs/run_missing_detail")
 
-        self.assertEqual(detail["run"]["run_id"], run["run_id"])
+        self.assertEqual(detail["run"]["run_id"], run_id)
         self.assertEqual(detail["schema_version"], "skill2workflow-run-detail-0.2.0")
-        serialized = json.dumps(detail, ensure_ascii=False)
-        for private_value in (
-            "private-input-value",
-            "private-output-value",
-            "private-error-value",
-            "private-response-value",
-        ):
-            self.assertNotIn(private_value, serialized)
-        self.assertNotIn("context", serialized)
+        self.assertRedacted(detail, "private-input-value", "private-output-value", "private-error-value",
+                            "private-response-value", "context")
         self.assertNotIn("error", detail["events"][-1])
         self.assertIn("has_error", detail["events"][-1])
 
     def test_run_list_is_authenticated_bounded_and_read_only(self):
-        config = self.config
-        state_dir = config.state_dir
-        control = published_control(state_dir, _workflow())
-        run = control.run_published_workflow("workflow_service", "0.1.0")
-        state = control.get_run(run["run_id"])
-        state["context"] = {"private_input": "private-list-input"}
-        state["node_results"]["start"]["output"] = "private-list-output"
-        control.executor.store.save(state)
-        listing = self.read_report(control, config, "/runs", "run list")
+        control, _ = self.seed_private_run("private-list-input", "private-list-output")
+        with self.assertAuditCountUnchanged(control):
+            listing = self.read_report("/runs", "run list")
 
         self.assertEqual(listing["schema_version"], "skill2workflow-run-list-0.1.0")
         self.assertEqual(listing["summary"]["total"], 1)
         self.assertEqual(len(listing["runs"]), 1)
-        serialized = json.dumps(listing, ensure_ascii=False)
-        self.assertNotIn("private-list-input", serialized)
-        self.assertNotIn("private-list-output", serialized)
-        self.assertNotIn("context", serialized)
+        self.assertRedacted(listing, "private-list-input", "private-list-output", "context")
 
     def test_run_page_is_authenticated_filtered_and_cursor_paged(self):
         config = self.config
-        state_dir = config.state_dir
-        control = published_control(state_dir, _workflow())
+        control = self.open_control(_workflow())
         control.run_published_workflow("workflow_service", "0.1.0")
         control.run_published_workflow("workflow_service", "0.1.0")
         with api_request(config) as request:
@@ -2139,8 +2109,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
 
     def test_audit_event_page_is_authenticated_filtered_cursor_paged_and_redacted(self):
         config = self.config
-        state_dir = config.state_dir
-        control = LocalControlPlane(state_dir, storage="sqlite")
+        control = self.open_control()
         for event_type in ("run_started", "connector_failed", "run_completed"):
             control.store.append_audit(
                 {
@@ -2171,36 +2140,25 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
                 400,
                 "audit event page request must not include a body",
             )
-        audit_count_after = len(LocalControlPlane(state_dir, storage="sqlite").list_audit_events())
+        audit_count_after = len(self.open_control().list_audit_events())
 
         self.assertEqual((first_status, second_status), (200, 200))
         self.assertEqual(first["schema_version"], "skill2workflow-audit-event-list-0.1.0")
         self.assertEqual([event["sequence"] for event in first["events"]], [2, 3])
         self.assertEqual([event["sequence"] for event in second["events"]], [1])
-        serialized = json.dumps(first, ensure_ascii=False)
-        self.assertNotIn("private raw provider error", serialized)
-        self.assertNotIn("private connector value", serialized)
+        self.assertRedacted(first, "private raw provider error", "private connector value")
         self.assertEqual(audit_count_after, audit_count_before)
 
     def test_support_bundle_is_authenticated_redacted_bounded_and_read_only(self):
-        config = self.config
-        state_dir = config.state_dir
-        control = published_control(state_dir, _workflow())
-        run = control.run_published_workflow("workflow_service", "0.1.0")
-        state = control.get_run(run["run_id"])
-        state["context"] = {"private_input": "private-bundle-input"}
-        state["node_results"]["start"]["output"] = "private-bundle-output"
-        control.executor.store.save(state)
-        bundle = self.read_report(control, config, "/api/v1/support-bundle", "support bundle")
+        control, _ = self.seed_private_run("private-bundle-input", "private-bundle-output")
+        with self.assertAuditCountUnchanged(control):
+            bundle = self.read_report("/api/v1/support-bundle", "support bundle")
 
         self.assertEqual(bundle["schema_version"], "skill2workflow-support-bundle-0.1.0")
         self.assertEqual(bundle["service"]["storage"], "sqlite")
         self.assertEqual(bundle["run_list"]["summary"]["total"], 1)
         self.assertEqual(bundle["observability"]["service_status"], "ready")
-        serialized = json.dumps(bundle, ensure_ascii=False)
-        self.assertNotIn("private-bundle-input", serialized)
-        self.assertNotIn("private-bundle-output", serialized)
-        self.assertNotIn(str(state_dir), serialized)
+        self.assertRedacted(bundle, "private-bundle-input", "private-bundle-output", str(self.config.state_dir))
 
     def test_auth_token_read_is_descriptor_bound_against_path_replacement(self):
         root = self.root
@@ -2605,21 +2563,18 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
 
     def test_remote_workflow_publication_is_authenticated_immutable_and_redacted(self):
         config = self.config
-        state_dir = config.state_dir
         with service_sdk(config) as (base_url, call):
             url = f"{base_url}/api/v1/workflow-releases"
             workflow = _workflow()
-            self.assertUnauthorized(_post_json(url, {'workflow': workflow}))
-            self.assertApiError(
-                _post_json(url, {"workflow": []}, token=AUTH_TOKEN), 400, "workflow publication rejected"
-            )
+            self.assertPostRefusals(url, {"workflow": workflow},
+                                  {"workflow": []}, "workflow publication rejected")
             published = call(post_workflow_release, workflow)
             replay = call(post_workflow_release, workflow)
             changed = json.loads(json.dumps(workflow))
             changed["description"] = "changed after publication"
             with self.assertRaises(ServiceActionError) as raised:
                 call(post_workflow_release, changed)
-        records = LocalControlPlane(state_dir, storage="sqlite").list_workflows()
+        records = self.open_control().list_workflows()
 
         self.assertEqual(published, replay)
         self.assertEqual(
@@ -2634,37 +2589,20 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
 
     def test_remote_workflow_promotion_is_authenticated_cas_and_redacted(self):
         config = self.config
-        state_dir = config.state_dir
         with service_sdk(config) as (base_url, call):
             url = f"{base_url}/api/v1/workflow-promotions"
-            workflow_v1 = _workflow()
-            workflow_v2 = json.loads(json.dumps(workflow_v1))
-            workflow_v2["workflow"]["version"] = "0.2.0"
-            self.assertUnauthorized(
-                _post_json(
-                    url,
-                    {
-                        "workflow_id": "workflow_service",
-                        "version": "0.1.0",
-                        "alias": "production",
-                        "expected_current_version": "",
-                    },
-                )
-            )
-            self.assertApiError(
-                _post_json(url, {"workflow_id": "workflow_service"}, token=AUTH_TOKEN),
-                400,
-                "workflow promotion rejected",
-            )
-            call(post_workflow_release, workflow_v1)
-            call(post_workflow_release, workflow_v2)
+            proposed = {"workflow_id": "workflow_service", "version": "0.1.0",
+                        "alias": "production", "expected_current_version": ""}
+            self.assertPostRefusals(url, proposed, {"workflow_id": "workflow_service"}, "workflow promotion rejected")
+            for version in ("0.1.0", "0.2.0"):
+                call(post_workflow_release, _workflow(version))
             first = call(post_workflow_promotion, 'workflow_service', '0.1.0')
             second = call(post_workflow_promotion, 'workflow_service', '0.2.0', expected_current_version='0.1.0')
             replay = call(post_workflow_promotion, 'workflow_service', '0.2.0', expected_current_version='0.2.0')
             with self.assertRaises(ServiceActionError) as raised:
                 call(post_workflow_promotion, 'workflow_service', '0.1.0', expected_current_version='0.1.0')
-        records = LocalControlPlane(state_dir, storage="sqlite").list_workflows()
-        audit = LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
+        records = self.open_control().list_workflows()
+        audit = self.open_control().list_audit_events()
 
         self.assertEqual(first["status"], "promoted")
         self.assertEqual(second, replay)
@@ -2687,60 +2625,40 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         )
 
     def test_remote_workflow_diff_is_authenticated_value_free_and_read_only(self):
-        config = self.config
-        state_dir = config.state_dir
-        control = LocalControlPlane(state_dir, storage="sqlite")
-        first = _workflow()
-        second = json.loads(json.dumps(first))
-        second["workflow"]["version"] = "0.2.0"
+        second = _workflow("0.2.0")
         second["nodes"][0]["title"] = "Private customer review title"
-        control.publish_workflow(first)
-        control.publish_workflow(second)
-        audit_count = len(control.list_audit_events())
-        with service_sdk(config) as (base_url, call):
-            url = f"{base_url}/api/v1/workflow-diffs/workflow_service/0.1.0/0.2.0"
-            self.assertAuthenticatedRead(url, "workflow diff")
-            diff = call(fetch_workflow_diff, 'workflow_service', '0.1.0', '0.2.0')
-        audit_after = len(LocalControlPlane(state_dir, storage="sqlite").list_audit_events())
+        control = self.open_control(_workflow(), second)
+        diff = self.read_workflow_report(
+            control, "/api/v1/workflow-diffs/workflow_service/0.1.0/0.2.0", "workflow diff",
+            fetch_workflow_diff, 'workflow_service', '0.1.0', '0.2.0',
+        )
 
         self.assertEqual(diff["schema_version"], "skill2workflow-workflow-diff-0.1.0")
         self.assertTrue(diff["changed"])
         self.assertEqual(diff["changes"]["nodes"]["changed"], ["start"])
-        serialized = json.dumps(diff, ensure_ascii=False)
-        self.assertNotIn("Private customer review title", serialized)
-        self.assertNotIn("artifact", serialized)
-        self.assertEqual(audit_after, audit_count)
+        self.assertRedacted(diff, "Private customer review title", "artifact")
 
     def test_remote_workflow_explanation_is_authenticated_bounded_and_value_free(self):
-        config = self.config
-        state_dir = config.state_dir
-        control = LocalControlPlane(state_dir, storage="sqlite")
+        control = self.open_control()
         workflow = _workflow()
         workflow["workflow"]["name"] = "private workflow name"
         workflow["nodes"][0]["title"] = "private title"
         control.publish_workflow(workflow)
-        audit_count = len(control.list_audit_events())
-        with service_sdk(config) as (base_url, call):
-            url = f"{base_url}/api/v1/workflow-explanations/workflow_service/0.1.0"
-            self.assertAuthenticatedRead(url, "workflow explanation")
-            explanation = call(fetch_workflow_explanation, 'workflow_service', '0.1.0')
-        audit_after = len(LocalControlPlane(state_dir, storage="sqlite").list_audit_events())
+        explanation = self.read_workflow_report(
+            control, "/api/v1/workflow-explanations/workflow_service/0.1.0", "workflow explanation",
+            fetch_workflow_explanation, 'workflow_service', '0.1.0',
+        )
 
         self.assertEqual(
             explanation["schema_version"],
             "skill2workflow-workflow-explanation-0.1.0",
         )
         self.assertEqual(explanation["workflow"]["status"], "published")
-        serialized = json.dumps(explanation, ensure_ascii=False)
-        self.assertNotIn("private workflow name", serialized)
-        self.assertNotIn("private title", serialized)
-        self.assertNotIn("artifact", serialized)
-        self.assertEqual(audit_after, audit_count)
+        self.assertRedacted(explanation, "private workflow name", "private title", "artifact")
 
     def test_remote_workflow_preflight_is_authenticated_read_only_and_value_free(self):
         config = self.config
-        state_dir = config.state_dir
-        control = LocalControlPlane(state_dir, storage="sqlite")
+        control = self.open_control()
         workflow = _workflow()
         workflow["nodes"][0]["on_success"] = "call_api"
         workflow["nodes"][1] = {
@@ -2767,15 +2685,10 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             {"id": "edge_call_end", "from": "call_api", "to": "end", "label": "next"},
         ]
         control.publish_workflow(workflow)
-        audit_count = len(control.list_audit_events())
-        with service_sdk(config) as (base_url, call):
+        with self.assertAuditCountUnchanged(control), service_sdk(config) as (base_url, call):
             url = f"{base_url}/api/v1/workflow-preflights/workflow_service/0.1.0"
-            self.assertUnauthorized(_post_json(url, {'input': {'customer_id': 'private'}}))
-            self.assertApiError(
-                _post_json(url, {"input": "not-object"}, token=AUTH_TOKEN),
-                400,
-                "workflow preflight request rejected",
-            )
+            self.assertPostRefusals(url, {"input": {"customer_id": "private"}},
+                                  {"input": "not-object"}, "workflow preflight request rejected")
             self.assertApiError(
                 _post_json(url, {"input": {"private-canary": float("nan")}}, token=AUTH_TOKEN),
                 400,
@@ -2795,7 +2708,6 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             report = call(
                 fetch_workflow_preflight, 'workflow_service', '0.1.0', input_value={'customer_id': 'private'}, input_present=True,
             )
-        audit_after = len(LocalControlPlane(state_dir, storage="sqlite").list_audit_events())
 
         self.assertEqual(oversized_status, 400)
         self.assertEqual(oversized, {"error": "workflow preflight request rejected"})
@@ -2803,50 +2715,36 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertEqual(report["nodes"][1]["connector"]["credential_handle_count"], 1)
         self.assertFalse(report["safety"]["connector_calls"])
         self.assertNotIn("private", json.dumps(report, ensure_ascii=False))
-        self.assertEqual(audit_after, audit_count)
 
     def test_remote_workflow_release_preflight_validates_unpublished_document_without_writing(self):
         config = self.config
-        state_dir = config.state_dir
-        control = LocalControlPlane(state_dir, storage="sqlite")
+        control = self.open_control()
         workflow = _workflow()
         workflow["workflow"]["id"] = "workflow_unpublished"
         workflow["nodes"][0]["title"] = "private staged title"
-        audit_count = len(control.list_audit_events())
-        with service_sdk(config) as (base_url, call):
+        with self.assertAuditCountUnchanged(control), service_sdk(config) as (base_url, call):
             url = f"{base_url}/api/v1/workflow-release-preflights"
-            self.assertUnauthorized(_post_json(url, {'workflow': workflow}))
-            self.assertApiError(
-                _post_json(url, {"workflow": []}, token=AUTH_TOKEN),
-                400,
-                "workflow release preflight rejected",
-            )
+            self.assertPostRefusals(url, {"workflow": workflow},
+                                  {"workflow": []}, "workflow release preflight rejected")
             report = call(post_workflow_release_preflight, workflow)
-        audit_after = len(LocalControlPlane(state_dir, storage="sqlite").list_audit_events())
-        records = LocalControlPlane(state_dir, storage="sqlite").list_workflows()
+        records = self.open_control().list_workflows()
 
         self.assertEqual(report["workflow"], {"id": "workflow_unpublished", "version": "0.1.0"})
         self.assertTrue(report["document_valid"])
         self.assertTrue(report["empty_trigger_ready"])
         self.assertNotIn("private", json.dumps(report, ensure_ascii=False))
         self.assertEqual(records, [])
-        self.assertEqual(audit_after, audit_count)
 
     def test_remote_workflow_release_target_review_is_authenticated_read_only_and_race_advisory(self):
         config = self.config
-        state_dir = config.state_dir
-        control = LocalControlPlane(state_dir, storage="sqlite")
+        control = self.open_control()
         candidate = _workflow()
         candidate["workflow"]["id"] = "workflow_target_review"
         candidate["nodes"][0]["title"] = "private staged title"
         with service_sdk(config) as (base_url, call):
             url = f"{base_url}/api/v1/workflow-release-target-reviews"
-            self.assertUnauthorized(_post_json(url, {'workflow': candidate}))
-            self.assertApiError(
-                _post_json(url, {"workflow": []}, token=AUTH_TOKEN),
-                400,
-                "workflow release target review rejected",
-            )
+            self.assertPostRefusals(url, {"workflow": candidate},
+                                  {"workflow": []}, "workflow release target review rejected")
             new = call(post_workflow_release_target_review, candidate)
             audit_before_publish = len(control.list_audit_events())
             control.publish_workflow(candidate)
@@ -2856,7 +2754,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             conflict_candidate["nodes"][0]["title"] = "different private title"
             conflict = call(post_workflow_release_target_review, conflict_candidate)
             audit_after_reviews = len(control.list_audit_events())
-        records = LocalControlPlane(state_dir, storage="sqlite").list_workflows()
+        records = self.open_control().list_workflows()
 
         self.assertEqual(new["target"], {"state": "new", "published_checksum": None})
         self.assertTrue(new["publication_ready"])
@@ -2879,22 +2777,16 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
     def test_remote_workflow_deprecation_is_authenticated_idempotent_and_redacted(self):
         config = self.config
         state_dir = config.state_dir
-        control = LocalControlPlane(state_dir, storage="sqlite")
-        workflow = _workflow()
-        control.publish_workflow(workflow)
+        control = self.open_control(_workflow())
         control.promote_workflow("workflow_service", "0.1.0")
         with service_sdk(config) as (base_url, call):
             url = f"{base_url}/api/v1/workflow-deprecations"
-            self.assertUnauthorized(_post_json(url, {'workflow_id': 'workflow_service', 'version': '0.1.0'}))
-            self.assertApiError(
-                _post_json(url, {"workflow_id": "workflow_service"}, token=AUTH_TOKEN),
-                400,
-                "workflow deprecation rejected",
-            )
+            self.assertPostRefusals(url, {"workflow_id": "workflow_service", "version": "0.1.0"},
+                                  {"workflow_id": "workflow_service"}, "workflow deprecation rejected")
             first = call(post_workflow_deprecation, 'workflow_service', '0.1.0')
             replay = call(post_workflow_deprecation, 'workflow_service', '0.1.0')
-        records = LocalControlPlane(state_dir, storage="sqlite").list_workflows()
-        audit = LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
+        records = self.open_control().list_workflows()
+        audit = self.open_control().list_audit_events()
         artifact_preserved = (state_dir / records[0]["artifact"]).is_file()
 
         self.assertEqual(first, replay)
@@ -2916,8 +2808,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
 
     def test_remote_workflow_deprecation_rejects_stale_compare_and_swap(self):
         config = self.config
-        state_dir = config.state_dir
-        control = LocalControlPlane(state_dir, storage="sqlite")
+        control = self.open_control()
         published = control.publish_workflow(_workflow())
         with service_sdk(config) as (base_url, call):
             control.promote_workflow("workflow_service", "0.1.0")
@@ -2929,29 +2820,20 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertEqual(raised.exception.status_code, 409)
         record = next(
             item
-            for item in LocalControlPlane(state_dir, storage="sqlite").list_workflows()
+            for item in self.open_control().list_workflows()
             if item.get("version") == "0.1.0"
         )
         self.assertEqual(record["status"], "published")
         self.assertEqual(record["aliases"], ["production"])
 
     def test_remote_workflow_inventory_is_authenticated_bounded_and_read_only(self):
-        config = self.config
-        state_dir = config.state_dir
-        control = LocalControlPlane(state_dir, storage="sqlite")
-        first = _workflow()
-        second = json.loads(json.dumps(first))
-        second["workflow"]["version"] = "0.2.0"
-        control.publish_workflow(first)
-        control.publish_workflow(second)
+        control = self.open_control(_workflow(), _workflow("0.2.0"))
         control.promote_workflow("workflow_service", "0.1.0")
         control.deprecate_workflow("workflow_service", "0.1.0")
-        audit_count = len(control.list_audit_events())
-        with service_sdk(config) as (base_url, call):
-            url = f"{base_url}/api/v1/workflows"
-            self.assertAuthenticatedRead(url, "workflow inventory")
-            inventory = call(fetch_workflow_inventory)
-        audit_after = len(LocalControlPlane(state_dir, storage="sqlite").list_audit_events())
+        inventory = self.read_workflow_report(
+            control, "/api/v1/workflows", "workflow inventory",
+            fetch_workflow_inventory,
+        )
 
         self.assertEqual(
             set(inventory),
@@ -2973,7 +2855,6 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         for version in inventory["versions"]:
             self.assertNotIn("artifact", version)
             self.assertNotIn("name", version)
-        self.assertEqual(audit_after, audit_count)
 
     def test_business_routes_require_rotatable_bearer_auth_and_write_compact_audit(self):
         config = self.config
@@ -3348,8 +3229,8 @@ def _service_config(
     )
 
 
-def _workflow():
-    return linear_workflow('workflow_service', 'service continuity')
+def _workflow(version='0.1.0'):
+    return linear_workflow('workflow_service', 'service continuity', version)
 
 
 def _approval_workflow():

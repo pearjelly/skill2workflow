@@ -126,9 +126,6 @@ function RunInspector({ id, role, refresh, reload, fail }: {
     return run?.current_node;
   }, [events, run?.current_node]);
   const active = position === null ? latestNode : undefined;
-  const diagram = useMemo(() => topology && (
-    <WorkflowGraph workflow={topology} selected={selected ?? ""} onSelect={inspect} active={active} />
-  ), [topology, selected, active]);
 
   if (!run || !events) return null;
   const mayApprove = role === "admin" || role === "approver";
@@ -142,7 +139,7 @@ function RunInspector({ id, role, refresh, reload, fail }: {
       : <p>{gate.node.title} · Waiting for approval</p>)}
     {fresh && (role === "admin" || role === "operator") && ["waiting", "running", "created"].includes(run.status) &&
       <CancelRun key={refresh} id={id} onReview={reload} />}
-    {diagram}
+    {topology && <WorkflowGraph workflow={topology} selected={selected ?? ""} onSelect={inspect} active={active} />}
     {position !== null && <div class="studio-viewbar">
       <output aria-label="Replay position">{typeof position === "string" ? "Events for " + position : label(position)}</output>
       <button onClick={() => inspect(null)}>Follow latest event</button>

@@ -198,12 +198,13 @@ def create_state_backup(
 ) -> Dict[str, object]:
     """Create a verified SQLite snapshot, optionally including offline workspace files."""
 
-    return _create_state_backup(state_dir, output_dir, now_epoch, online=online,
-                                include_workspace_files=include_workspace_files)
+    manifest = _create_state_backup(state_dir, output_dir, now_epoch, online=online,
+                                    include_workspace_files=include_workspace_files)
+    return _state_summary("created", manifest)
 
 
 def _create_state_backup(state_dir, output_dir, now_epoch=None, *, online=False, capture_locked=None,
-                         include_workspace_files=False, follow_schedule_links=True):
+                         include_workspace_files=False, follow_schedule_links=True, retained_from=None):
     if online and include_workspace_files:
         raise ValueError("workspace file backup requires an offline SQLite workspace")
     source, source_layout, source_databases = _backup_source(state_dir)
@@ -260,7 +261,14 @@ def _create_state_backup(state_dir, output_dir, now_epoch=None, *, online=False,
             if inspect_state_layout(source) != source_layout:
                 raise ValueError("source state layout changed during backup")
 
-        entries = [_manifest_entry(staging, path, kind) for path, kind in sorted(members.items())]
+        unchanged = ({entry["path"]: entry for entry in retained_from["files"] if entry["kind"] != "sqlite"}
+                     if retained_from is not None else {})
+        if retained_from is not None and (
+                {path: kind for path, kind in members.items() if kind != "sqlite"}
+                != {path: entry["kind"] for path, entry in unchanged.items()}):
+            raise ValueError("retention workspace files differ from the verified snapshot")
+        entries = [unchanged.get(path) or _manifest_entry(staging, path, kind)
+                   for path, kind in sorted(members.items())]
         manifest = {
             "schema_version": BACKUP_SCHEMA_VERSION,
             "state_layout_version": source_layout,
@@ -277,8 +285,10 @@ def _create_state_backup(state_dir, output_dir, now_epoch=None, *, online=False,
                             local_schedule_count=sum(kind == "schedule" for kind in members.values()),
                             connector_inventory="connectors.json" in members)
         _write_backup_manifest(staging / "manifest.json", manifest)
-        report = _state_summary("created", _verify_backup_directory(staging))
-    return report
+        verified = _verify_backup_directory(staging)
+        if retained_from is not None:
+            _verify_backup_tree(source, _declared_members(retained_from))
+    return verified
 
 
 def verify_state_backup(backup_dir: Path) -> Dict[str, object]:

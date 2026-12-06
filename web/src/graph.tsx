@@ -11,6 +11,10 @@ const layouts = new WeakMap<Workflow["edges"] | PublishedTopology["edges"], {
   ids: string[];
   diagram: Graph;
 }>();
+function nodeId(target: EventTarget | null) {
+  return target instanceof Element ? target.closest("[data-node]")?.getAttribute("data-node") : null;
+}
+
 export function WorkflowGraph({
   workflow,
   selected,
@@ -50,6 +54,51 @@ export function WorkflowGraph({
     <polyline key={edge.name} marker-end="url(#flow-arrow)"
       points={diagram.edge(edge).points.map((p: { x: number; y: number }) => p.x + "," + p.y).join(" ")} />
   )), [diagram]);
+  const editable = !!onWire;
+  const nodes = useMemo(() => <>{workflow.nodes.map(node => {
+    const point = diagram.node("n:" + node.id),
+      outputs = editable ? portLocations(node as WorkflowNode) : [];
+    return (
+      <g
+        key={node.id} data-node={node.id}
+        transform={`translate(${point.x - width / 2} ${point.y - height / 2})`}
+        role="button"
+        tabindex={0}
+        aria-label={node.title + " (" + node.type + ")"}
+        aria-pressed={selected === node.id}
+        class={
+          "studio-node" +
+          (selected === node.id ? " selected" : "") +
+          (active === node.id ? " running" : "")
+        }
+      >
+        <title>
+          {node.title} · {node.id}
+        </title>
+        <rect width={width} height={height} rx="9" />
+        <text x="14" y="24" class="kind">
+          {node.type.replaceAll("_", " ")}
+        </text>
+        <text x="14" y="48">
+          {node.title.length > 22
+            ? node.title.slice(0, 21) + "…"
+            : node.title}
+        </text>
+        {outputs.map(([port], i) => (
+          <circle
+            key={port}
+            cx={width}
+            cy={((i + 1) * height) / (outputs.length + 1)}
+            r="6"
+            class="port"
+            data-port={port}
+          >
+            <title>{"Drag " + port + " to a node"}</title>
+          </circle>
+        ))}
+      </g>
+    );
+  })}</>, [workflow.nodes, diagram, editable, selected, active]);
   const drag = useRef<{ id: string; port: string } | null>(null);
   const dim = diagram.graph();
   const [zoom, setZoom] = useState(1);
@@ -92,7 +141,25 @@ export function WorkflowGraph({
           height={graphHeight * zoom}
           role="group"
           aria-label="Workflow nodes and connections"
-          onPointerUp={() => { drag.current = null; }}
+          onClick={e => { const id = nodeId(e.target); if (id != null) onSelect(id); }}
+          onKeyDown={e => {
+            const id = nodeId(e.target);
+            if (id != null && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); onSelect(id); }
+          }}
+          onPointerDown={e => {
+            const port = e.target instanceof Element ? e.target.closest("circle[data-port]") : null;
+            const id = nodeId(port);
+            if (!port || id == null) return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (port.hasPointerCapture(e.pointerId)) port.releasePointerCapture(e.pointerId);
+            drag.current = { id, port: port.getAttribute("data-port")! };
+          }}
+          onPointerUp={e => {
+            const id = nodeId(e.target);
+            if (drag.current && id != null) onWire?.(drag.current.id, drag.current.port, id);
+            drag.current = null;
+          }}
           onPointerCancel={() => { drag.current = null; }}
         >
           <defs>
@@ -109,68 +176,7 @@ export function WorkflowGraph({
             </marker>
           </defs>
           {arrows}
-          {workflow.nodes.map((node) => {
-            const point = diagram.node("n:" + node.id),
-              outputs = onWire ? portLocations(node as WorkflowNode) : [];
-            return (
-              <g
-                key={node.id}
-                transform={`translate(${point.x - width / 2} ${point.y - height / 2})`}
-                role="button"
-                tabindex={0}
-                aria-label={node.title + " (" + node.type + ")"}
-                aria-pressed={selected === node.id}
-                class={
-                  "studio-node" +
-                  (selected === node.id ? " selected" : "") +
-                  (active === node.id ? " running" : "")
-                }
-                onClick={() => onSelect(node.id)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    onSelect(node.id);
-                  }
-                }}
-                onPointerUp={() => {
-                  if (drag.current) onWire?.(drag.current.id, drag.current.port, node.id);
-                  drag.current = null;
-                }}
-              >
-                <title>
-                  {node.title} · {node.id}
-                </title>
-                <rect width={width} height={height} rx="9" />
-                <text x="14" y="24" class="kind">
-                  {node.type.replaceAll("_", " ")}
-                </text>
-                <text x="14" y="48">
-                  {node.title.length > 22
-                    ? node.title.slice(0, 21) + "…"
-                    : node.title}
-                </text>
-                {onWire &&
-                  outputs.map(([port], i) => (
-                    <circle
-                      key={port}
-                      cx={width}
-                      cy={((i + 1) * height) / (outputs.length + 1)}
-                      r="6"
-                      class="port"
-                      onPointerDown={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        if (e.currentTarget.hasPointerCapture(e.pointerId))
-                          e.currentTarget.releasePointerCapture(e.pointerId);
-                        drag.current = { id: node.id, port };
-                      }}
-                    >
-                      <title>{"Drag " + port + " to a node"}</title>
-                    </circle>
-                  ))}
-              </g>
-            );
-          })}
+          {nodes}
         </svg>
       </div>
     </>
