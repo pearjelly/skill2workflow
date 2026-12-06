@@ -197,7 +197,7 @@ class WorkerPool:
             "timestamp": datetime.now(timezone.utc).isoformat(), **current_identity()})
 
     def _enqueue_many(self, items):
-        from ..input_schema import validate_trigger_input
+        from ..input_schema import trigger_input_validator
         responses = [None] * len(items)
         inserts = []
         verified = {}
@@ -213,9 +213,9 @@ class WorkerPool:
                     workflow, status = self.control.get_workflow_with_publication_status(scope[0], pinned)
                     if status != "published":
                         raise ValueError("workflow version is not published")
-                    verified[scope] = pinned, workflow.get("input_schema")
-                pinned, schema = verified[scope]
-                validate_trigger_input(schema, trigger["input"])
+                    verified[scope] = pinned, trigger_input_validator(workflow.get("input_schema"))
+                pinned, validate = verified[scope]
+                validate(trigger["input"])
                 job = {"job_id": "job_" + uuid.uuid4().hex, "run_id": "run_" + uuid.uuid4().hex[:12],
                        "operation": "trigger", "status": "queued"}
                 inserts.append((job, {"trigger": trigger, "pinned_version": pinned, "_identity": identity}))

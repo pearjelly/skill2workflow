@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence
 
 from ._json_values import json_equal
 from .domain.pointers import from_tokens as _json_pointer
@@ -148,13 +148,22 @@ def _schema_findings(schema, path, depth):
 
 def validate_trigger_input(schema: object, value: object) -> None:
     """Validate the contract, then refuse the first invalid input location."""
-    if schema is None:
-        return
-    errors = validate_input_schema_contract(schema)
-    if errors:
-        issue = errors[0]
-        raise InputSchemaValidationError(issue["code"], "published workflow input_schema is invalid", issue["path"])
-    _check_input(schema, value, ["input"])
+    if schema is not None:
+        trigger_input_validator(schema)(value)
+
+
+def trigger_input_validator(schema: object) -> Callable[[object], None]:
+    """Check one published schema snapshot and reuse it for multiple inputs."""
+    errors = validate_input_schema_contract(schema) if schema is not None else []
+    issue = errors[0] if errors else None
+
+    def validate(value):
+        if issue is not None:
+            raise InputSchemaValidationError(issue["code"], "published workflow input_schema is invalid", issue["path"])
+        if schema is not None:
+            _check_input(schema, value, ["input"])
+
+    return validate
 
 
 def _check_input(schema, value, path):

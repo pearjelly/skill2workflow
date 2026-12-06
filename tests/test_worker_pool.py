@@ -5,6 +5,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from skill2workflow.control_plane import LocalControlPlane
+from skill2workflow import input_schema
 from skill2workflow.engine.worker_pool import WorkerPool
 from skill2workflow.triggers import TriggerIdempotencyError
 from tests.test_service import _approval_workflow
@@ -172,6 +173,72 @@ class WorkerPoolTests(IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.pool.close)
         self.request = {"workflow_id": "workflow_service_approval", "version": "0.1.0",
                         "idempotency_key": "ticket.101", "input": {"team": "A"}}
+
+    async def test_trigger_batch_checks_one_contract_per_scope_and_refreshes_aliases_between_batches(self):
+        for version, field in (("0.1.0", "team"), ("0.2.0", "division")):
+            workflow = _approval_workflow()
+            workflow["workflow"].update(id="batch_inputs", version=version)
+            workflow["input_schema"] = {
+                "type": "object", "properties": {field: {"type": "string", "minLength": 2}},
+                "required": [field], "additionalProperties": False,
+            }
+            self.control.publish_workflow(workflow)
+        self.control.promote_workflow("batch_inputs", "0.1.0")
+        read_workflow = self.control.get_workflow_with_publication_status
+
+        def move_alias_after_read(workflow_id, version):
+            document = read_workflow(workflow_id, version)
+            if version == "0.1.0":
+                self.control.promote_workflow("batch_inputs", "0.2.0")
+            return document
+
+        def request(version, value):
+            return {"workflow_id": "batch_inputs", "version": version, "input": value}, {"actor_id": "operator"}
+
+        with patch.object(self.control, "get_workflow_with_publication_status",
+                          side_effect=move_alias_after_read), patch.object(
+            input_schema, "validate_input_schema_contract", wraps=input_schema.validate_input_schema_contract,
+        ) as check:
+            short, team, undeclared, division = await self.pool._db(self.pool._enqueue_many, [
+                request("production", {"team": "A"}),
+                request("production", {"team": "AB"}),
+                request("production", {"team": "AB", "undeclared": True}),
+                request("0.2.0", {"division": "EU"}),
+            ])
+            next_batch, = await self.pool._db(
+                self.pool._enqueue_many, [request("production", {"division": "AP"})],
+            )
+        self.assertIsInstance(short, input_schema.InputSchemaValidationError)
+        self.assertEqual((short.code, short.path), ("input_string_too_short", ["input", "team"]))
+        self.assertIsInstance(undeclared, input_schema.InputSchemaValidationError)
+        self.assertEqual((undeclared.code, undeclared.path), ("input_unknown_property", ["input", "undeclared"]))
+        claimed = await self.pool._db(self.pool.queue.claim, self.pool.owner, 8, self.pool.lease_seconds)
+        self.assertEqual(
+            [(job["job_id"], job["request"]["pinned_version"], job["request"]["trigger"]["input"]) for job in claimed],
+            [(team["job_id"], "0.1.0", {"team": "AB"}), (division["job_id"], "0.2.0", {"division": "EU"}),
+             (next_batch["job_id"], "0.2.0", {"division": "AP"})],
+        )
+        self.assertEqual(check.call_count, 3)
+
+    async def test_trigger_batch_reuses_invalid_contract_without_sharing_exceptions(self):
+        request = {"workflow_id": "workflow_service_approval", "version": "0.1.0", "input": {"team": "AB"}}
+        with patch.object(self.control, "get_workflow_with_publication_status", side_effect=[
+            ({"input_schema": {"type": "string"}}, "published"), ({}, "published"),
+        ]) as read, patch.object(
+            input_schema, "validate_input_schema_contract", wraps=input_schema.validate_input_schema_contract,
+        ) as check:
+            first, second = await self.pool._db(self.pool._enqueue_many, [(request, {}), (request, {})])
+            accepted, = await self.pool._db(self.pool._enqueue_many, [(request, {})])
+        for error in (first, second):
+            self.assertIsInstance(error, input_schema.InputSchemaValidationError)
+            self.assertEqual((error.code, error.path, str(error)), (
+                "input_schema_root_invalid", ["input_schema", "type"], "published workflow input_schema is invalid",
+            ))
+        self.assertIsNot(first, second)
+        self.assertIsNot(first.path, second.path)
+        self.assertEqual(accepted["status"], "queued")
+        self.assertEqual(read.call_count, 2)
+        check.assert_called_once_with({"type": "string"})
 
     async def test_submit_replay_wait_and_resume_use_original_run_and_gate(self):
         a, b = await asyncio.gather(self.pool.submit_trigger(self.request), self.pool.submit_trigger(self.request))
