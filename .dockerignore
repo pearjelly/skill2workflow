@@ -37,9 +37,6 @@ web/src/*.test.ts
 !schemas/
 schemas/**
 !schemas/service-config-0.2.0.schema.json
-!schemas/workflow.schema.json
-!schemas/workflow-0.2.0.schema.json
-!schemas/workflow-0.3.0.schema.json
 !examples/
 examples/**
 !examples/control-plane-snapshot.json

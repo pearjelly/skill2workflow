@@ -1,5 +1,6 @@
 from hashlib import sha256
 import json
+from shutil import copyfile
 import subprocess
 import sys
 from pathlib import Path
@@ -7,6 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from skill2workflow.api.app import create_app
+from tests.support.schemas import load_schema
 
 
 class ExportedContractTests(TestCase):
@@ -16,8 +18,15 @@ class ExportedContractTests(TestCase):
 
         root = Path(__file__).resolve().parents[1]
         with TemporaryDirectory() as directory:
+            checkout = Path(directory) / "catalog"
+            for relative in ("scripts/workspace_catalog.py", "src/skill2workflow/__init__.py",
+                             "src/skill2workflow/example_skills.py", "src/skill2workflow/domain/__init__.py",
+                             "src/skill2workflow/domain/node_types.py"):
+                destination = checkout / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                copyfile(root / relative, destination)
             output = subprocess.check_output(
-                [sys.executable, "-I", "-S", str(root / "scripts/workspace_catalog.py")], cwd=directory,
+                [sys.executable, "-I", "-S", str(checkout / "scripts/workspace_catalog.py")], cwd=directory,
             )
         types = {}
         for version in ("0.1.0", "0.2.0", "0.3.0"):
@@ -48,6 +57,7 @@ class ExportedContractTests(TestCase):
                 "recurring-schedule-0.2.0", "recurring-schedule-0.3.0", "backup-retention-policy-0.1.0",
                 "retention-policy-0.1.0", "retention-policy-0.2.0", "retention-policy-0.3.0",
                 "draft-diff-0.1.0", "workflow-bundle-diff-0.1.0", "workflow-bundle-diff-0.2.0",
+                "workflow-0.2.0", "workflow-0.3.0",
             ):
                 filename = name + ".schema.json"
                 self.assertTrue((destination / filename).is_file())
@@ -179,12 +189,11 @@ class ExportedContractTests(TestCase):
     def test_all_published_dsl_schemas_are_versioned_projections_with_stable_anchors(self):
         from skill2workflow.domain.schema import workflow_schema
         from jsonschema import Draft202012Validator
-        directory = Path(__file__).resolve().parents[1] / "schemas"
         for version in ("0.1.0", "0.2.0", "0.3.0"):
             with self.subTest(version=version):
                 filename = "workflow.schema.json" if version == "0.1.0" else f"workflow-{version}.schema.json"
                 schema = workflow_schema(version)
-                self.assertEqual(json.loads((directory / filename).read_bytes()), schema)
+                self.assertEqual(load_schema(filename), schema)
                 self.assertEqual(schema["$id"], f"https://skill2workflow.dev/schemas/workflow-{version}.json")
                 for anchor in ("workflow_metadata", "node", "edge", "connector_binding", "policies",
                                "retry_policy", "input_schema", "input_schema_node"):

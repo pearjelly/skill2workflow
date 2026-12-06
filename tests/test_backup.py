@@ -10,7 +10,8 @@ import subprocess
 import sys
 import time
 from scripts.skill2workflow_testing.service import linear_workflow
-from contextlib import closing, nullcontext
+from contextlib import closing, ExitStack, nullcontext
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from tests.support.sqlite import state_database
@@ -48,6 +49,7 @@ from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringSched
 
 from skill2workflow.state_layout import SPLIT_STATE_LAYOUT_VERSION, runtime_database
 from tests.support.cli import invoke_cli
+from tests.support.file_races import append_bytes, mutate_on_open, mutate_on_read
 
 
 def _backup_readiness(state, *options):
@@ -299,7 +301,6 @@ class StateBackupTests(StateWorkspaceTestCase):
             self.assertEqual(inventory()["status"], "invalid")
 
     def test_offline_fence_preserves_uncheckpointed_wal_on_older_python(self):
-        from contextlib import ExitStack
         from skill2workflow.state_layout import UNIFIED_DATABASE
         state = self.root / "state"
         _populate_state(state)
@@ -421,7 +422,6 @@ class StateBackupTests(StateWorkspaceTestCase):
         root = self.root
         source = root / "source"
         _populate_state(source)
-        original = backup_module._verify_backup_directory
 
         for relative in ("runs.sqlite3", "workflows"):
             with self.subTest(relative=relative):
@@ -430,14 +430,12 @@ class StateBackupTests(StateWorkspaceTestCase):
                 moved = root / (relative + "-saved")
                 create_state_backup(source, backup)
 
-                def verify_then_replace(directory, moved=moved, relative=relative):
-                    manifest = original(directory)
+                def replace_member(directory, _manifest, moved=moved, relative=relative):
                     member = directory / relative
                     member.rename(moved)
                     member.symlink_to(moved, target_is_directory=relative == "workflows")
-                    return manifest
 
-                with patch.object(backup_module, "_verify_backup_directory", side_effect=verify_then_replace):
+                with _after_verification(replace_member):
                     with self.assertRaisesRegex(ValueError, "backup file changed during restore"):
                         restore_state_backup(backup, output)
                 self.assertFalse(output.exists())
@@ -451,24 +449,17 @@ class StateBackupTests(StateWorkspaceTestCase):
         member = backup / "runs.sqlite3"
         replacement = root / "pending"
         os.mkfifo(replacement, mode=0o600)
-        original_open, original_path_open = os.open, Path.open
-        swaps = []
-
-        def guarded_open(path, flags, *args, **kwargs):
-            if Path(path) in (member, Path(member.name)):
-                self.assertTrue(flags & os.O_NONBLOCK)
-                replacement.replace(member)
-                swaps.append(True)
-            return original_open(path, flags, *args, **kwargs)
+        original_path_open = Path.open
 
         def guard_path_open(path, *args, **kwargs):
             self.assertNotEqual(path, member, "backup members need descriptor-bound nonblocking opens")
             return original_path_open(path, *args, **kwargs)
 
-        with patch("os.open", guarded_open), patch.object(Path, "open", guard_path_open):
+        with mutate_on_open(member, partial(replacement.replace, member), allow_basename=True, nonblocking=True) as opened, \
+                patch.object(Path, "open", guard_path_open):
             with self.assertRaisesRegex(ValueError, "backup file changed"):
                 verify_state_backup(backup)
-        self.assertEqual(swaps, [True])
+        self.assertEqual(len(opened), 1)
 
     def test_restore_reads_at_most_one_extra_byte_if_a_member_grows_during_copy(self):
         root = self.root.resolve()
@@ -477,40 +468,16 @@ class StateBackupTests(StateWorkspaceTestCase):
         create_state_backup(source, backup)
         member = backup / "runs.sqlite3"
         length = member.stat().st_size
-        original_verify = backup_module._verify_backup_directory
-        original_open, original_read = os.open, os.read
-        copying = False
-        member_fd = None
-        lengths = []
+        with ExitStack() as copying:
+            reads = []
 
-        def verify_then_copy(directory):
-            nonlocal copying
-            manifest = original_verify(directory)
-            copying = True
-            return manifest
+            def watch_copy(_directory, _manifest):
+                reads.append(copying.enter_context(mutate_on_read(
+                    member, partial(append_bytes, member, b" " * 4096), before=True)))
 
-        def record_open(path, flags, *args, **kwargs):
-            nonlocal member_fd
-            fd = original_open(path, flags, *args, **kwargs)
-            if copying and Path(path) in (member, Path(member.name)):
-                member_fd = fd
-            return fd
-
-        def grow_before_read(fd, count):
-            if fd != member_fd:
-                return original_read(fd, count)
-            if not lengths:
-                with member.open("ab") as handle:
-                    handle.write(b" " * 4096)
-            chunk = original_read(fd, count)
-            lengths.append(len(chunk))
-            return chunk
-
-        with patch.object(backup_module, "_verify_backup_directory", side_effect=verify_then_copy), \
-                patch("os.open", record_open), patch("os.read", grow_before_read):
-            with self.assertRaisesRegex(ValueError, "backup file changed during restore"):
+            with _after_verification(watch_copy), self.assertRaisesRegex(ValueError, "backup file changed during restore"):
                 restore_state_backup(backup, output)
-        self.assertEqual(sum(lengths), length + 1)
+        self.assertEqual([sum(lengths) for lengths in reads], [length + 1])
         self.assertEqual(member.stat().st_size, length + 4096)
         self.assertFalse(output.exists())
         self.assertEqual(set(root.iterdir()), {source, backup})
@@ -565,16 +532,13 @@ class StateBackupTests(StateWorkspaceTestCase):
         source, output = root / "source", root / "backup"
         _populate_state(source)
         created = create_state_backup(source, output)
-        original = backup_module._verify_backup_directory
 
-        def verify_then_change(path):
-            verified = original(path)
+        def change_manifest(path, verified):
             (path / "manifest.json").write_text(
                 json.dumps({**verified, "workflow_artifact_count": 999}), encoding="utf-8",
             )
-            return verified
 
-        with patch.object(backup_module, "_verify_backup_directory", side_effect=verify_then_change):
+        with _after_verification(change_manifest):
             report = verify_state_backup(output)
 
         self.assertEqual(report, {**created, "status": "valid"})
@@ -649,7 +613,6 @@ class StateBackupTests(StateWorkspaceTestCase):
         output = _fixture_backup(root)
         path = output / "manifest.json"
         raw = path.read_bytes()
-        original_open = os.open
         for fifo in (False, True):
             with self.subTest(fifo=fifo):
                 candidate = root / f"candidate-{fifo}"
@@ -658,19 +621,10 @@ class StateBackupTests(StateWorkspaceTestCase):
                 else:
                     candidate.write_bytes(raw)
                     candidate.chmod(0o600)
-                swaps = []
-
-                def swap_before_open(name, flags, *args, candidate=candidate, swaps=swaps, **kwargs):
-                    if Path(name) == path.resolve():
-                        self.assertTrue(flags & os.O_NONBLOCK)
-                        candidate.replace(path)
-                        swaps.append(True)
-                    return original_open(name, flags, *args, **kwargs)
-
-                with patch("os.open", side_effect=swap_before_open):
+                with mutate_on_open(path.resolve(), partial(candidate.replace, path), nonblocking=True) as opened:
                     with self.assertRaisesRegex(ValueError, "backup manifest changed"):
                         verify_state_backup(output)
-                self.assertEqual(swaps, [True])
+                self.assertEqual(len(opened), 1)
                 path.unlink()
                 path.write_bytes(raw)
                 path.chmod(0o600)
@@ -680,29 +634,8 @@ class StateBackupTests(StateWorkspaceTestCase):
         output = _fixture_backup(root)
         path = output / "manifest.json"
         limit = path.stat().st_size
-        original_open, original_read = os.open, os.read
-        manifest_fd = None
-        read_sizes = []
-
-        def record_manifest_fd(name, flags, *args, **kwargs):
-            nonlocal manifest_fd
-            descriptor = original_open(name, flags, *args, **kwargs)
-            if Path(name) == path:
-                manifest_fd = descriptor
-            return descriptor
-
-        def grow_before_read(descriptor, count):
-            if descriptor != manifest_fd:
-                return original_read(descriptor, count)
-            if not read_sizes:
-                with path.open("ab") as handle:
-                    handle.write(b" " * 4096)
-            data = original_read(descriptor, count)
-            read_sizes.append(len(data))
-            return data
-
         with patch.object(backup_module, "MAX_BACKUP_MANIFEST_BYTES", limit), \
-                patch("os.open", record_manifest_fd), patch("os.read", grow_before_read):
+                mutate_on_read(path, partial(append_bytes, path, b" " * 4096), before=True) as read_sizes:
             with self.assertRaisesRegex(ValueError, "backup manifest exceeds"):
                 verify_state_backup(output)
         self.assertEqual(sum(read_sizes), limit + 1)
@@ -711,16 +644,13 @@ class StateBackupTests(StateWorkspaceTestCase):
         root = self.root
         source, output = root / "source", root / "backup"
         _populate_state(source)
-        original = backup_module._verify_backup_directory
         inodes = []
 
-        def verify_then_create(staging):
-            result = original(staging)
+        def create_output(_stage, _manifest):
             output.mkdir()
             inodes.append(output.stat().st_ino)
-            return result
 
-        with patch.object(backup_module, "_verify_backup_directory", side_effect=verify_then_create):
+        with _after_verification(create_output):
             with self.assertRaisesRegex(ValueError, "backup output directory must not already exist"):
                 create_state_backup(source, output)
 
@@ -815,27 +745,23 @@ class StateBackupTests(StateWorkspaceTestCase):
                 self.assertEqual(list(root.iterdir()), [state])
 
     def test_backup_rejects_source_replacement_even_when_database_bytes_match(self):
-        from skill2workflow.backup import _backup_database
 
         root = self.root
         state, backup = root / "state", root / "backup"
         _populate_state(state)
         held = state / "previous-runs.sqlite3"
 
-        def replace_before_copy(source_path, destination_path, *args, **kwargs):
-            if source_path.name == "runs.sqlite3":
-                source_path.rename(held)
-                shutil.copyfile(held, source_path)
-            return _backup_database(source_path, destination_path, *args, **kwargs)
+        def replace_source(source_path):
+            source_path.rename(held)
+            shutil.copyfile(held, source_path)
 
-        with patch("skill2workflow.backup._backup_database", side_effect=replace_before_copy):
+        with _during_database_copy("runs.sqlite3", replace_source):
             with self.assertRaisesRegex(ValueError, "source SQLite database changed during backup"):
                 create_state_backup(state, backup)
         self.assertEqual((state / "runs.sqlite3").read_bytes(), held.read_bytes())
         self.assertEqual(list(root.iterdir()), [state])
 
     def test_backup_refuses_legacy_scheduler_appearing_during_copy(self):
-        from skill2workflow.backup import _backup_database
 
         root = self.root
         state, backup = root / "state", root / "backup"
@@ -845,19 +771,13 @@ class StateBackupTests(StateWorkspaceTestCase):
         saved = state / "previous-scheduler.sqlite3"
         scheduler.rename(saved)
 
-        def recreate_during_copy(source_path, destination_path, *args, **kwargs):
-            if source_path.name == "control.sqlite3":
-                shutil.copyfile(saved, scheduler)
-            return _backup_database(source_path, destination_path, *args, **kwargs)
-
-        with patch("skill2workflow.backup._backup_database", side_effect=recreate_during_copy):
+        with _during_database_copy("control.sqlite3", lambda _: shutil.copyfile(saved, scheduler)):
             with self.assertRaisesRegex(ValueError, "source SQLite database changed during backup"):
                 create_state_backup(state, backup)
         self.assertEqual(scheduler.read_bytes(), saved.read_bytes())
         self.assertEqual(list(root.iterdir()), [state])
 
     def test_backup_refuses_source_layout_change_during_copy(self):
-        from skill2workflow.backup import _backup_database
         from skill2workflow.state_layout import write_state_layout_marker
 
         root = self.root
@@ -865,12 +785,7 @@ class StateBackupTests(StateWorkspaceTestCase):
         _populate_state(state)
         (state / "state-layout.json").unlink()
 
-        def mark_during_copy(source_path, destination_path, *args, **kwargs):
-            if source_path.name == "control.sqlite3":
-                write_state_layout_marker(state)
-            return _backup_database(source_path, destination_path, *args, **kwargs)
-
-        with patch("skill2workflow.backup._backup_database", side_effect=mark_during_copy):
+        with _during_database_copy("control.sqlite3", lambda _: write_state_layout_marker(state)):
             with self.assertRaisesRegex(ValueError, "source state layout changed during backup"):
                 create_state_backup(state, backup)
         self.assertTrue((state / "state-layout.json").is_file())
@@ -1540,6 +1455,28 @@ class StateBackupTests(StateWorkspaceTestCase):
         local["minimum_keep"] = True
         with patch.object(backup_module, "build_backup_retention_plan", return_value=local), self.assertRaises(ValueError):
             build_remote_backup_retention_plan(parent, policy)
+
+
+def _after_verification(change):
+    verify = backup_module._verify_backup_directory
+
+    def checked(directory):
+        manifest = verify(directory)
+        change(directory, manifest)
+        return manifest
+
+    return patch.object(backup_module, "_verify_backup_directory", side_effect=checked)
+
+
+def _during_database_copy(name, change):
+    copy = backup_module._backup_database
+
+    def copying(source, destination, *args, **kwargs):
+        if source.name == name:
+            change(source)
+        return copy(source, destination, *args, **kwargs)
+
+    return patch.object(backup_module, "_backup_database", side_effect=copying)
 
 
 def _remove_after_schema_check(target):

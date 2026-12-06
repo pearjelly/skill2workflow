@@ -1127,10 +1127,7 @@ class LocalControlPlane:
             return
         self.store.append_audit_batch(events)
 
-    def _missing_audit_events(self, events: List[AuditEvent]) -> List[AuditEvent]:
-        """Return only canonical audit payloads absent from the control store."""
-
-        return [event for event in events if not self.store.audit_event_exists(event)]
+    _missing_audit_events = delegate_query(SqliteControlStore.missing_audit_events)
 
     def _append_missing_audit_events(
         self, events: List[AuditEvent], *, write_guard: Optional[Callable[[], None]] = None,

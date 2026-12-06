@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from tests.support.file_races import mutate_on_read
 from tests.support.cli import invoke_cli
 from skill2workflow.service import load_service_config
 from tests.support.deployment import UnitWorkspace
@@ -148,29 +149,20 @@ class ServiceConfigReadTests(StateWorkspaceTestCase):
                     original = config.read_bytes()
                     modified = original.replace(b'"port": 43210', b'"port": 43211', 1)
                     self.assertNotEqual(modified, original)
-                    read = os.read
-                    touched = []
+                    def modify(change=change, config=config, modified=modified, before=before):
+                        if change == "content":
+                            config.write_bytes(modified)
+                            os.utime(config, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+                        else:
+                            config.chmod(0o644)
 
-                    def read_then_change(fd, size, before=before, change=change, config=config, modified=modified, read=read, touched=touched):
-                        data = read(fd, size)
-                        info = os.fstat(fd)
-                        if (info.st_dev, info.st_ino) == (before.st_dev, before.st_ino) and not touched:
-                            touched.append(True)
-                            if change == "content":
-                                config.write_bytes(modified)
-                                os.utime(config, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
-                            else:
-                                config.chmod(0o644)
-                        return data
-
-                    with patch("os.read", side_effect=read_then_change), self.assertRaisesRegex(
+                    with mutate_on_read(config, modify), self.assertRaisesRegex(
                         ValueError, "^service config changed while being read$",
                     ):
                         if reader == "runtime":
                             load_service_config(config)
                         else:
                             files.write()
-                    self.assertEqual(touched, [True])
                     self.assertEqual(config.stat().st_ino, before.st_ino)
                     self.assertFalse(output.exists())
 

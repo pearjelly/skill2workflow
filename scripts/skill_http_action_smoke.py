@@ -3,20 +3,22 @@
 
 import argparse
 import json
-import os
 import sqlite3
 from contextlib import closing
+from functools import partial
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-import subprocess
-import sys
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlsplit
 
-try:
+if __package__:
     from .smoke_http_fixture import LoopbackPeer
-except ImportError:
+    from .skill2workflow_testing.service import SmokeCLI
+    from .workspace_smoke import command_environment
+else:
     from smoke_http_fixture import LoopbackPeer
+    from skill2workflow_testing.service import SmokeCLI
+    from workspace_smoke import command_environment
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -51,26 +53,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--executable', type=Path)
     args = parser.parse_args()
-    environment = os.environ.copy()
+    command, environment = command_environment(args.executable.resolve() if args.executable else None)
     environment['PYTHONNOUSERSITE'] = '1'
-    if args.executable:
-        command = [str(args.executable.resolve())]
-        environment.pop('PYTHONPATH', None)
-    else:
-        command = [sys.executable, '-m', 'skill2workflow.cli']
-        environment['PYTHONPATH'] = str(Path(__file__).resolve().parents[1] / 'src')
     with LoopbackPeer(Handler, events=[], records={}) as peer:
         server = peer.server
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            def invoke(*arguments):
-                return subprocess.run(command + list(arguments), cwd=str(root), env=environment,
-                                      capture_output=True, text=True, timeout=30)
+            cli = SmokeCLI(command, root, environment)
+            invoke = partial(cli.run, timeout=30)
+
             def run(*arguments):
-                result = invoke(*arguments)
-                if result.returncode:
-                    raise RuntimeError('Skill HTTP action CLI qualification failed')
-                return json.loads(result.stdout)
+                return json.loads(cli.checked(*arguments, failure='Skill HTTP action CLI qualification failed', timeout=30).stdout)
             origin = 'http://127.0.0.1:' + str(server.server_port)
             for connector in ('http', 'http_assert'):
                 invalid = {'request': {'url': 'HTTP://private-url-canary.invalid/path'}}

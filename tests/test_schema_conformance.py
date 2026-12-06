@@ -12,6 +12,7 @@ except ImportError:
 
 from skill2workflow.compiler import compile_ir_to_workflow, validate_workflow_structured
 from skill2workflow.parser import parse_skill_text
+from tests.support.schemas import load_schema
 
 ROOT = Path(__file__).resolve().parents[1]
 MISSING = object()
@@ -22,7 +23,7 @@ class WorkflowSchemaConformanceTests(TestCase):
     def schema_valid(self, workflow):
         version = workflow.get('schema_version') if isinstance(workflow, dict) else None
         name = f"workflow-{version}.schema.json" if version in ("0.2.0", "0.3.0") else "workflow.schema.json"
-        schema = json.loads((ROOT / 'schemas' / name).read_text())
+        schema = load_schema(name)
         Draft202012Validator.check_schema(schema)
         return Draft202012Validator(schema).is_valid(workflow)
 

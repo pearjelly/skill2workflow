@@ -14,7 +14,7 @@ from skill2workflow.domain.schema import workflow_schema
 from skill2workflow.domain.config import ServiceDocument
 from skill2workflow.domain.recurring import IntervalDefinition, CalendarDefinition
 from skill2workflow.domain.backup import BackupManifest, WorkspaceBackupManifest
-from scripts.workspace_catalog import WORKFLOW_SCHEMAS, workspace_catalog
+from scripts.workspace_catalog import workspace_catalog
 from skill2workflow.frontmatter import MAX_DIAGNOSTIC_LINE, compile_diagnostic_profiles
 from skill2workflow.state_layout import MARKER
 from skill2workflow.domain.retention import BackupPolicy, LegacyPolicy, CancellationPolicy, CurrentPolicy
@@ -24,7 +24,12 @@ SCHEMA_DIRECTORY = ROOT / "schemas"
 # Retain the stable repository path used by offline snapshot consumers.
 SNAPSHOT_SCHEMA = "control-snapshot-0.1.0.schema.json"
 SERVICE_CONFIG_SCHEMA = "service-config-0.2.0.schema.json"
-CHECKOUT_PROJECTIONS = (SNAPSHOT_SCHEMA, SERVICE_CONFIG_SCHEMA, *WORKFLOW_SCHEMAS.values())
+WORKFLOW_SCHEMAS = {
+    "0.1.0": "workflow.schema.json",
+    "0.2.0": "workflow-0.2.0.schema.json",
+    "0.3.0": "workflow-0.3.0.schema.json",
+}
+CHECKOUT_PROJECTIONS = (SNAPSHOT_SCHEMA, SERVICE_CONFIG_SCHEMA, WORKFLOW_SCHEMAS["0.1.0"])
 
 
 def standalone(schema, filename, title):
@@ -168,7 +173,8 @@ def main():
         return 0
     directory = args.output_directory or SCHEMA_DIRECTORY
     directory.mkdir(parents=True, exist_ok=True)
-    selected = files if args.output_directory is not None else checkout
+    selected = (files if args.output_directory is not None else
+                checkout | {name: files[name] for name in WORKFLOW_SCHEMAS.values()})
     for name, payload in (selected | metadata | {"openapi.json": wire}).items():
         (directory / name).write_bytes(payload)
     return 0

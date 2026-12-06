@@ -32,3 +32,5 @@ node_modules/
 
 # Available from the installed API and exported for SDK/CI consumption.
 /schemas/openapi.json
+/schemas/workflow-0.2.0.schema.json
+/schemas/workflow-0.3.0.schema.json

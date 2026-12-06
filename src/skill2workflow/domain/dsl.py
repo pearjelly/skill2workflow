@@ -5,12 +5,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .._deadlines import MAX_ACTIVE_TIMEOUT_MS, MAX_NODE_TIMEOUT_MS, MAX_WORKFLOW_TIMEOUT_MS
 from ..retry_policy import MAX_RETRY_BACKOFF_MS
+from .node_types import ExtendedType, LegacyType
 
 
 Name = Annotated[str, Field(min_length=1)]
 Object = dict[str, Any]
-LegacyType = Literal["start", "step", "human_gate", "tool_call", "verification", "instruction", "decision", "failure", "end"]
-ExtendedType = Literal["parallel", "for_each", "sub_workflow", "wait_signal", "timer"]
 MAX_DAG_CONCURRENCY = 64
 
 

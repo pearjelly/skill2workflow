@@ -5,8 +5,8 @@ explicit decision/data extension in `0.2.0`.
 
 ## Decisions and data in 0.2.0
 
-The [0.2 schema](../schemas/workflow-0.2.0.schema.json) adds `decision` nodes
-with ordered `branches: [{when, to}]` and a mandatory `default`. First match
+The exported `workflow-0.2.0.schema.json` defines `decision` nodes with ordered
+`branches: [{when, to}]` and a mandatory `default`. First match
 wins. A predicate contains `path` plus exactly one of `equals`, `in`, `exists`,
 `gt`, `lt`; there is no expression evaluation or template language. JSON
 Pointers read `/input/...` or `/nodes/<id>/output/...` from successful durable
@@ -15,6 +15,7 @@ never compare as numbers. Numeric comparisons on other types do not match.
 All nodes must be reachable and the 0.2 transition graph must be a DAG.
 Decision branch/default edges use labels `branch_0`, `branch_1`, …, `default`.
 They are view metadata matching the authoritative node branches.
+See the [standalone schema export](reference.md#standalone-json-schemas).
 
 Full HTTP bodies remain stored as strings. The decision context decodes valid
 JSON in a detached view; stored output is unchanged. Select `response_mode:

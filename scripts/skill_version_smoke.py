@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Prove versioned Skill iteration through the selected CLI, without a provider."""
 import argparse
+from functools import partial
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 
 if __package__:
+    from .skill2workflow_testing.service import SmokeCLI
     from .workspace_smoke import command_environment, running_workspace, workspace_response
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from skill2workflow_testing.service import SmokeCLI
     from workspace_smoke import command_environment, running_workspace, workspace_response
 
 
@@ -26,13 +28,8 @@ def qualify(executable=None):
     checks = {name: False for name in CHECKS}
     with tempfile.TemporaryDirectory(prefix='s2w-skill-version-') as temporary:
         directory = Path(temporary)
-
-        def invoke(*arguments, expected=0):
-            result = subprocess.run(command + [str(value) for value in arguments], cwd=str(directory), env=environment,
-                                    capture_output=True, text=True, timeout=15)
-            if result.returncode != expected:
-                raise RuntimeError('versioned Skill command qualification failed')
-            return result
+        cli = SmokeCLI(command, directory, environment)
+        invoke = partial(cli.checked, failure='versioned Skill command qualification failed', timeout=15)
 
         def run(*arguments):
             return json.loads(invoke(*arguments).stdout)

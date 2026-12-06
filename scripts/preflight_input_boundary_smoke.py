@@ -2,11 +2,15 @@
 """Qualify input admission parity through an actual selected CLI only."""
 import argparse
 import json
-import os
 from pathlib import Path
-import subprocess
-import sys
 import tempfile
+
+if __package__:
+    from .skill2workflow_testing.service import SmokeCLI
+    from .workspace_smoke import command_environment
+else:
+    from skill2workflow_testing.service import SmokeCLI
+    from workspace_smoke import command_environment
 
 
 LIMIT = 1024 * 1024
@@ -16,24 +20,15 @@ ERROR = 'preflight input must be a finite JSON object of at most 1048576 UTF-8 b
 
 
 def qualify(executable=None):
-    root = Path(__file__).resolve().parents[1]
-    command = [str(executable)] if executable else [sys.executable, '-m', 'skill2workflow.cli']
-    environment = dict(os.environ)
-    if executable:
-        environment.pop('PYTHONPATH', None)
-        environment['PYTHONNOUSERSITE'] = '1'
-    else:
-        environment['PYTHONPATH'] = str(root / 'src')
+    command, environment = command_environment(executable or None)
     checks = {name: False for name in CHECKS}
     with tempfile.TemporaryDirectory(prefix='s2w-preflight-boundary-') as temporary:
         directory = Path(temporary)
+        cli = SmokeCLI(command, directory, environment)
 
         def invoke(*arguments, expected=0):
-            result = subprocess.run(command + [str(value) for value in arguments], cwd=str(directory), env=environment,
-                                    capture_output=True, text=True, timeout=15)
-            if result.returncode != expected:
-                raise RuntimeError('preflight input ' + str(arguments[0]) + ' qualification failed')
-            return result
+            return cli.checked(*arguments, expected=expected, timeout=15,
+                               failure='preflight input ' + str(arguments[0]) + ' qualification failed')
 
         def run(*arguments):
             return json.loads(invoke(*arguments).stdout)

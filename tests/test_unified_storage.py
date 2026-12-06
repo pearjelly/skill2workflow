@@ -228,6 +228,44 @@ class UnifiedStorageTests(TestCase):
             self.assertEqual(store.list_audit_events(), [first, second])
             self.assertEqual(store.verify_audit_integrity()["status"], "valid")
 
+    def test_existing_audit_batch_checks_each_indexed_scope_once_without_a_writer(self):
+        from contextlib import ExitStack
+        from tests.support.storage_layout import split_layout
+
+        for split in (False, True):
+            with self.subTest(split=split), TemporaryDirectory() as tmp, ExitStack() as stack:
+                root = Path(tmp)
+                if split:
+                    split_layout(root)
+                control = stack.enter_context(closing(LocalControlPlane(root)))
+                store = control.store
+                events = [{"run_id": "run_batch", "type": "node_completed", "node_id": f"n{i}"} for i in range(32)]
+                with patch("skill2workflow.storage.current_identity", return_value={"actor_id": "first"}):
+                    store.append_audit_batch(events)
+                with store._connection() as db, store.join_checkpoint(db):
+                    reads = []
+                    db.set_trace_callback(reads.append)
+                    try:
+                        control._append_missing_audit_events(list(reversed(events)))
+                    finally:
+                        db.set_trace_callback(None)
+                self.assertEqual(sum("from audit_events" in sql.lower() for sql in reads), 1)
+                self.assertFalse(any("begin immediate" in sql.lower() for sql in reads))
+                self.assertEqual(store.verify_audit_integrity()["status"], "valid")
+
+    def test_audit_batch_checks_corrupt_attribution_at_its_original_request_position(self):
+        with TemporaryDirectory() as tmp, closing(LocalControlPlane(Path(tmp))) as control:
+            first = {"run_id": "r", "type": "audit", "value": 1}
+            control.store.append_audit_batch([first, {**first, "value": 2}])
+            with control.store._connection() as db:
+                db.execute("update audit_events set payload_json=? where sequence=2", ('{"actor_id":',))
+            self.assertEqual(control._missing_audit_events([first, first]), [])
+            absent = {**first, "value": True}
+            invalid = {**first, "value": object()}
+            for events, message in (([absent, invalid], "not valid JSON"), ([invalid, absent], "not JSON serializable")):
+                with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                    control._missing_audit_events(events)
+
     def test_concurrent_lifecycle_repair_retains_one_historical_timestamp(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier

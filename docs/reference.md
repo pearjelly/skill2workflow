@@ -198,7 +198,7 @@ Download `skill2workflow-contracts` from the [CI run for your checkout](https://
 python scripts/export_contracts.py --output-directory /tmp/skill2workflow-contracts
 ```
 
-Each standalone contract retains its versioned `*.schema.json` filename, `$id`, and local definitions. The exporter derives response, backup, retention, schedule, layout, and workflow diff schemas from the runtime models. `schemas/standalone.sha256` records the digest of the sorted filename and SHA-256 inventory checked by `python scripts/export_contracts.py --check`. The Workflow DSL, service configuration, and offline snapshot also have checked-in schema files. Pass `--output-directory schemas` to materialize all schemas at their former checkout paths.
+Each standalone contract retains its versioned `*.schema.json` filename, `$id`, and local definitions. The exporter derives the Workflow DSL, API response, backup, retention, schedule, layout, and workflow diff schemas from the runtime models. `schemas/standalone.sha256` records the digest of the sorted filename and SHA-256 inventory checked by `python scripts/export_contracts.py --check`. The Workflow DSL 0.1 schema, service configuration, and offline snapshot also have checked-in copies. Run `python scripts/export_contracts.py` to materialize the three Workflow DSL schemas under `schemas/`, or add `--output-directory schemas` for the complete set.
 
 The frontend build, type check, test and development commands regenerate TypeScript types from the exported OpenAPI document. Run `npm run dev --prefix web` alongside the local UI to rebuild the served assets as you edit. The wheel includes the application, its independently cached Preact/Dagre module and local dependency licenses.
 

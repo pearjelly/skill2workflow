@@ -37,6 +37,12 @@ class SmokeCLI:
         return subprocess.run([*self.command, *map(str, args)], cwd=str(self.directory), env=self.environment,
                               input=input, capture_output=True, text=True, timeout=timeout)
 
+    def checked(self, *args, failure, expected=0, timeout=10):
+        result = self.run(*args, timeout=timeout)
+        if result.returncode != expected:
+            raise RuntimeError(failure)
+        return result
+
     @contextmanager
     def service(self, config):
         child = subprocess.Popen([*self.command, "service", "--config", str(config)], cwd=str(self.directory),

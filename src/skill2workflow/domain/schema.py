@@ -1,6 +1,7 @@
 """Publish the typed Workflow DSL with the versioned conditional JSON grammar."""
 from ..input_schema import INPUT_KEYWORD_GROUPS, INPUT_SCHEMA_MAX_ENUM_ITEMS, INPUT_SCHEMA_MAX_PROPERTIES
 from .dsl import model_for
+from .node_types import workflow_node_types
 
 
 def ref(name):
@@ -137,7 +138,7 @@ def workflow_schema(version):
         defs["HumanGateNode"]["properties"]["form_schema"] = ref("input_schema")
         share_node_fields(defs)
     elif version == "0.1.0":
-        defs["node"]["properties"]["type"]["enum"].remove("decision")
+        defs["node"]["properties"]["type"]["enum"] = workflow_node_types()[version]
     else:
         defs["node"]["properties"].update(branches={"type": "array", "minItems": 1, "items": ref("decision_branch")},
                                          default={"type": "string", "minLength": 1}, output_schema=ref("input_schema"))

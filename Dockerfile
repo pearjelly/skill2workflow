@@ -1,14 +1,8 @@
 ARG WORKSPACE=compiled
-FROM python:3.14-slim-bookworm AS build-tools
-WORKDIR /build
-COPY requirements-runtime.txt ./
-RUN python -m pip install --no-cache-dir "setuptools>=77.0.1" \
-    && python -m pip download --only-binary=:all: --require-hashes -r requirements-runtime.txt -d /wheelhouse
-
 FROM python:3.14-slim-bookworm AS catalog
 WORKDIR /build
 COPY src/skill2workflow/__init__.py src/skill2workflow/example_skills.py ./src/skill2workflow/
-COPY schemas/workflow.schema.json schemas/workflow-0.2.0.schema.json schemas/workflow-0.3.0.schema.json ./schemas/
+COPY src/skill2workflow/domain/__init__.py src/skill2workflow/domain/node_types.py ./src/skill2workflow/domain/
 COPY scripts/workspace_catalog.py ./scripts/
 RUN python -I -S scripts/workspace_catalog.py > /catalog.json
 
@@ -25,6 +19,12 @@ FROM scratch AS prepared
 COPY web/assets /web/assets
 
 FROM ${WORKSPACE} AS workspace
+FROM python:3.14-slim-bookworm AS build-tools
+WORKDIR /build
+COPY requirements-runtime.txt ./
+RUN python -m pip install --no-cache-dir "setuptools>=77.0.1" \
+    && python -m pip download --only-binary=:all: --require-hashes -r requirements-runtime.txt -d /wheelhouse
+
 FROM build-tools AS builder
 COPY pyproject.toml requirements-runtime.in setup.py MANIFEST.in README.md LICENSE ./
 COPY scripts/workspace_assets.py ./scripts/

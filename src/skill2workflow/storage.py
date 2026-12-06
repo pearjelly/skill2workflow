@@ -7,7 +7,7 @@ import json
 import sqlite3
 import stat
 from collections import Counter
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from copy import deepcopy
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -1453,8 +1453,13 @@ class SqliteControlStore(_SQLiteStore):
     def audit_event_exists(self, event: AuditEvent) -> bool:
         """Return whether one canonical audit payload is already persisted."""
 
-        with self._connection() as connection:
-            return _audit_exists(connection, event)
+        return not self.missing_audit_events([event])
+
+    def missing_audit_events(self, events):
+        if not events:
+            return []
+        with self._snapshot() as db:
+            return list(_missing_audit_batch(db, events))
 
     def audit_event_type_counts(self, run_ids: List[str]) -> Dict[str, Dict[str, int]]:
         """Count audit event types for selected runs without loading payloads."""
@@ -1835,18 +1840,50 @@ def _lifecycle_recorded(db, event):
                       (event["run_id"], event["type"])).fetchone() is not None
 
 
-def _audit_exists(connection, event):
-    expected = _encode_audit_event(logical_audit_event(event))
-    # Filter by indexed event type and run first. Old rows retain their exact
-    # canonical byte match. Attributed rows retain the original actor on retry.
-    rows = connection.execute(
-        """select payload_json from audit_events where run_id=? and event_type=?
-           and (payload_json=? or instr(payload_json,'"actor_id":') or instr(payload_json,'"tenant_id":')
-                or instr(payload_json,'"trace_id":'))""",
-        (_event_value(event, "run_id", ""), _event_value(event, "type", "event"), expected),
-    )
-    return any(raw == expected or _encode_audit_event(logical_audit_event(_decode_audit_event(raw))) == expected
-               for (raw,) in rows)
+_ATTRIBUTED_PAYLOAD = " or ".join(f"""instr(payload_json,'"{field}":')""" for field in _AUDIT_ATTRIBUTION)
+
+
+def _audit_exists(db, event):
+    key = _encode_audit_event(logical_audit_event(event))
+    keys = {key}
+    _subtract_recorded(db, _event_value(event, "run_id", ""), _event_value(event, "type", "event"), keys)
+    return not keys
+
+
+def _subtract_recorded(db, run_id, kind, keys):
+    """Only transfer exact candidate payloads or older rows carrying request attribution."""
+    marks = ",".join("?" for _ in keys)
+    query = f"""select payload_json from audit_events where run_id=? and event_type=?
+                and (payload_json in ({marks}) or {_ATTRIBUTED_PAYLOAD})"""
+    values = (run_id, kind, *keys)
+    # A single admission keeps the historical lightweight client cursor; larger groups
+    # stream their shared candidates through the PostgreSQL cursor in bounded blocks.
+    with (closing(db.execute(query, values)) if len(keys) == 1 else read_rows(db, query, values)) as rows:
+        for (raw,) in rows:
+            key = raw if raw in keys else _encode_audit_event(logical_audit_event(_decode_audit_event(raw)))
+            keys.discard(key)
+            if not keys:
+                break
+
+
+def _missing_audit_batch(db, events):
+    # Keep the parameter count and the number of simultaneous canonical payloads bounded.
+    for offset in range(0, len(events), 32):
+        batch = events[offset:offset + 32]
+        requested, missing = [], {}
+        try:
+            for event in batch:
+                key = _encode_audit_event(logical_audit_event(event))
+                scope = _event_value(event, "run_id", ""), _event_value(event, "type", "event")
+                missing.setdefault(scope, set()).add(key)
+                requested.append((scope, key))
+            for scope, keys in missing.items():
+                _subtract_recorded(db, *scope, keys)
+        except (TypeError, ValueError, AttributeError):
+            # Preserve the first diagnostic in request order when a historical row is corrupt.
+            yield from (event for event in batch if not _audit_exists(db, event))
+        else:
+            yield from (event for event, (scope, key) in zip(batch, requested, strict=True) if key in missing[scope])
 
 
 def _append_audit_connection(connection, event: AuditEvent, previous_digest=None):

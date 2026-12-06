@@ -3,40 +3,18 @@
 
 import argparse
 import json
-import os
 from pathlib import Path
-import subprocess
-import sys
 from tempfile import TemporaryDirectory
 from http.server import BaseHTTPRequestHandler
 
-try:
+if __package__:
     from .smoke_http_fixture import LoopbackPeer
-except ImportError:
+    from .skill2workflow_testing.service import SmokeCLI
+    from .workspace_smoke import command_environment
+else:
     from smoke_http_fixture import LoopbackPeer
-
-
-CASES = (
-    ('ready', 'ready', True, 'true', True),
-    ('unready', 'ready', True, 'false', False),
-    ('decimal', 'number', 0.1, '0.1', True),
-    ('integer-decimal', 'number', 1, '1e0', True),
-    ('rounded-integer', 'number', 9007199254740992, '9007199254740993.0', False),
-    ('underflow', 'number', 0, '1e-9999', False),
-    ('rounded-fraction', 'number', 0.1, '0.10000000000000001', False),
-    ('tiny-equal', 'number', 5e-324, '5e-324', True),
-    ('source-integer', 'number', 9007199254740993, '9007199254740993.0', True),
-    ('source-negative-integer', 'number', -9007199254740993, '-9007199254740993.0', True),
-)
-SOURCE_NUMBER_LITERALS = {
-    'source-integer': '9007199254740993.0',
-    'source-negative-integer': '-9007199254740993.0',
-}
-PRECISION_REFUSALS = (
-    '## Steps\n1. private-source-canary <!-- skill2workflow: http_assert {"request":{"url":"https://example.invalid/check"},"assertions":[{"path":"/amount","equals":1e-9999}]} -->\n',
-    '## Steps\n1. private-source-canary <!-- skill2workflow: http {"request":{"url":"https://example.invalid/send","body":{"amount":1e-9999}}} -->\n',
-    '<!-- skill2workflow: input_schema {"type":"object","properties":{"amount":{"type":"number","minimum":1e-9999}}} -->\n## Steps\n1. private-source-canary\n',
-)
+    from skill2workflow_testing.service import SmokeCLI
+    from workspace_smoke import command_environment
 
 
 CASES = (
@@ -80,14 +58,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--executable', type=Path)
     args = parser.parse_args()
-    environment = os.environ.copy()
+    command, environment = command_environment(args.executable.resolve() if args.executable else None)
     environment['PYTHONNOUSERSITE'] = '1'
-    if args.executable:
-        command = [str(args.executable.resolve())]
-        environment.pop('PYTHONPATH', None)
-    else:
-        command = [sys.executable, '-m', 'skill2workflow.cli']
-        environment['PYTHONPATH'] = str(Path(__file__).resolve().parents[1] / 'src')
     # Literal response tokens must reach the client without server-side rounding.
     responses = {
         '/' + name: ('{"' + field + '":' + literal + ',"private":"response-canary"}').encode()
@@ -97,6 +69,7 @@ def main():
         server = peer.server
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
+            cli = SmokeCLI(command, root, environment)
             for name, field, expected, _literal, matches in CASES:
                 initial_requests = server.request_count
                 request = {'url': f'http://127.0.0.1:{server.server_port}/' + name}
@@ -109,10 +82,7 @@ def main():
                 for arguments in (['compile', str(skill), '--review', '-o', str(source)],
                                   ['validate', str(source), '--format', 'json'],
                                   ['run', str(source), '--state-dir', str(root / name), '--storage', 'sqlite']):
-                    result = subprocess.run(command + arguments, cwd=str(root), env=environment,
-                                            capture_output=True, text=True, timeout=30)
-                    if result.returncode:
-                        raise RuntimeError('HTTP assertion CLI qualification failed')
+                    result = cli.checked(*arguments, failure='HTTP assertion CLI qualification failed', timeout=30)
                     if arguments[0] != 'run' and server.request_count != initial_requests:
                         raise RuntimeError('Skill compilation or validation made an HTTP request')
                     if arguments[0] == 'compile' and json.loads(result.stdout).get('verification_node_count') != 1:
@@ -131,8 +101,7 @@ def main():
                 check_result = state['node_results'][check['id']]
                 if check_result['output']['matched'] != matches or (not matches and check_result['error'] != 'http assertion did not match'):
                     raise RuntimeError('HTTP assertion comparison qualification failed')
-                saved = subprocess.run(command + ['show', state['run_id'], '--state-dir', str(root / name), '--storage', 'sqlite'],
-                                       cwd=str(root), env=environment, capture_output=True, text=True, timeout=30)
+                saved = cli.run('show', state['run_id'], '--state-dir', root / name, '--storage', 'sqlite', timeout=30)
                 if saved.returncode or json.loads(saved.stdout) != state:
                     raise RuntimeError('HTTP assertion persisted result qualification failed')
                 if server.request_count != initial_requests + 1:
@@ -143,8 +112,7 @@ def main():
                 initial_requests = server.request_count
                 skill.write_text(rejected_source, encoding='utf-8')
                 source.write_bytes(b'existing-output-canary')
-                refused = subprocess.run(command + ['compile', str(skill), '-o', str(source)],
-                                         cwd=str(root), env=environment, capture_output=True, text=True, timeout=30)
+                refused = cli.run('compile', skill, '-o', source, timeout=30)
                 if (refused.returncode != 1 or refused.stdout
                         or 'JSON number near line' not in refused.stderr
                         or any(marker in refused.stderr for marker in ('private-', '1e-9999'))

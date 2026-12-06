@@ -8,6 +8,7 @@ from unittest import TestCase
 from skill2workflow.compiler import compile_ir_to_workflow, validate_workflow_structured
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.parser import parse_skill_text
+from tests.support.schemas import load_schema
 
 
 def workflow():
@@ -86,7 +87,7 @@ class ExpressionWorkflowTests(TestCase):
         from skill2workflow.domain.dsl import model_for
         dsl = workflow()
         self.assertEqual(model_for(dsl["schema_version"]).model_validate(dsl).entry, dsl["entry"])
-        schema = json.loads((Path(__file__).resolve().parents[1] / "schemas/workflow-0.3.0.schema.json").read_bytes())
+        schema = load_schema("workflow-0.3.0.schema.json")
         self.assertEqual(schema["properties"]["schema_version"]["const"], "0.3.0")
         from jsonschema import Draft202012Validator
         Draft202012Validator(schema).validate(dsl)
