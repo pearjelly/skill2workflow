@@ -17,6 +17,28 @@ async function selectRun(page, id, role) {
   await page.locator("article header").getByText("waiting", { exact: true }).waitFor();
 }
 
+async function stallRead(page, path) {
+  await page.evaluate(path => {
+    const fetch = window.fetch;
+    window.fetch = async (...args) => {
+      const reply = await fetch(...args);
+      if (reply.url.endsWith(path)) {
+        window.fetch = fetch;
+        reply.json = () => new Promise((_, reject) => { window.finishOldRead = () => reject(Error("obsolete lookup")); });
+      }
+      return reply;
+    };
+  }, path);
+}
+
+async function rejectStale(page) {
+  await page.evaluate(async () => {
+    window.finishOldRead();
+    delete window.finishOldRead;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+}
+
 async function approve(page, repeat = false) {
   const receipt = page.waitForResponse(r => r.url().includes("/resume?wait_ms="));
   const button = page.getByRole("button", { name: "Approve", exact: true });
@@ -32,27 +54,14 @@ try {
   const waitingApprover = await browser.newPage();
   // An old access lookup can finish decoding after navigating back with a fresh role.
   await waitingApprover.goto("http://127.0.0.1:" + bob + "/web/");
-  await waitingApprover.evaluate(() => {
-    const fetch = window.fetch;
-    window.fetch = async (...args) => {
-      const reply = await fetch(...args);
-      if (reply.url.endsWith("/api/v1/workspace-access")) {
-        window.fetch = fetch;
-        reply.json = () => new Promise((_, reject) => { window.finishOldAccess = () => reject(Error("old access lookup")); });
-      }
-      return reply;
-    };
-  });
+  await stallRead(waitingApprover, "/api/v1/workspace-access");
   await waitingApprover.getByRole("button", {name: "Control plane", exact: true}).click();
-  await waitingApprover.waitForFunction(() => !!window.finishOldAccess);
+  await waitingApprover.waitForFunction(() => !!window.finishOldRead);
   await waitingApprover.getByRole("button", {name: "Source", exact: true}).click();
   await selectRun(waitingApprover, runId, "approver");
   const draft = waitingApprover.getByLabel("ticket", { exact: true });
   await draft.fill("unfinished review");
-  await waitingApprover.evaluate(async () => {
-    window.finishOldAccess();
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  });
+  await rejectStale(waitingApprover);
   assert.equal(await draft.count(), 1, "stale access failure hid the current approval");
   assert.equal(await draft.inputValue(), "unfinished review");
   await draft.evaluate(field => field.setSelectionRange(3, 9));
@@ -226,7 +235,9 @@ try {
     }
   }
 
+  await stallRead(administrator, "/api/v1/control-snapshot");
   await administrator.getByRole("button", {name: "Control plane", exact: true}).click();
+  await administrator.waitForFunction(() => !!window.finishOldRead);
   const registry = administrator.waitForResponse(response => response.url().endsWith("/api/v1/workflows"));
   await administrator.getByRole("button", {name: "Operator tools", exact: true}).click();
   const {versions} = await (await registry).json();
@@ -237,6 +248,19 @@ try {
   administrator.on("request", req => {
     if (/\/api\/v1\/workflow-(promotions|deprecations)$/.test(req.url())) changes.push(req.postDataJSON());
   });
+  await administrator.getByRole("button", {name: "Deprecate version", exact: true}).press("Enter");
+  const oldPrompt = administrator.getByRole("button", {name: "Confirm deprecate", exact: true});
+  await oldPrompt.waitFor();
+  await rejectStale(administrator);
+  assert.equal(await administrator.getByRole("alert").filter({hasText: "obsolete lookup"}).count(), 0,
+    "a hidden snapshot must not report an error in the active registry");
+  assert.equal(await oldPrompt.count(), 1, "a stale snapshot must not dismiss a pending registry review");
+  const nextRead = administrator.waitForRequest(req => ["/api/v1/control-snapshot", "/api/v1/workflows"].includes(new URL(req.url()).pathname));
+  await administrator.getByRole("button", {name: "Refresh", exact: true}).press("Enter");
+  assert.equal(new URL((await nextRead).url()).pathname, "/api/v1/workflows", "refresh must read the visible inventory");
+  await oldPrompt.waitFor({state: "detached"});
+  assert.deepEqual(changes, [], "refreshing a review must not commit it");
+  await versionButton.click();
   for (const [action, label] of [["promote", "Promote to production"], ["deprecate", "Deprecate version"]]) {
     await administrator.getByRole("button", {name: label, exact: true}).press("Enter");
     const prompt = administrator.locator("[role=group]").filter({hasText: action + " · " + id});
@@ -251,6 +275,32 @@ try {
   assert.equal((await promoted).ok(), true);
   const previous = versions.find(row => row.workflow_id === id && row.aliases.includes("production"));
   assert.deepEqual(changes, [{workflow_id: id, version: item.version, alias: "production", expected_current_version: previous?.version || ""}]);
+
+  const inventory = administrator.locator("section.studio-table");
+  await inventory.getByRole("button", {name: "schedules", exact: true}).click();
+  await inventory.getByRole("button", {name: "schedule_hourly_report", exact: true}).click();
+  const dispatchPage = administrator.waitForResponse(r => r.url().includes("/dispatch-pages?"));
+  await inventory.getByRole("button", {name: "Load dispatch evidence"}).click();
+  const [dispatch] = (await (await dispatchPage).json()).dispatches;
+  assert.equal(dispatch.status, "uncertain");
+  await inventory.getByRole("button", {name: dispatch.dispatch_id, exact: true}).click();
+  await inventory.getByLabel("Review outcome").selectOption("effect_not_observed");
+  await inventory.getByRole("button", {name: "Record review"}).press("Enter");
+  const reviewPath = "/api/v1/recurring-schedule-dispatches/" + dispatch.dispatch_id + "/review";
+  const receipt = administrator.waitForResponse(r => r.url().endsWith(reviewPath) && r.ok());
+  // Count fetch calls synchronously; a later abort says nothing about whether a POST reached the service.
+  const requests = await inventory.getByRole("button", {name: "Confirm review for " + dispatch.dispatch_id}).evaluate((btn, path) => {
+    const send = window.fetch, writes = [];
+    window.fetch = function(url, init) {
+      if (String(url).endsWith(path)) writes.push(JSON.parse(init.body));
+      return send.call(this, url, init);
+    };
+    try { btn.click(); btn.click(); } finally { window.fetch = send; }
+    return writes;
+  }, reviewPath);
+  await receipt;
+  assert.deepEqual(requests, [{expected_completed_at: dispatch.completed_at, outcome: "effect_not_observed"}],
+    "one confirmed dispatch conclusion must issue one guarded write");
 
   await controller.getByRole("button", { name: "Operator tools" }).click();
   // Request one row per page from the real service to exercise cursors on this small fixture.

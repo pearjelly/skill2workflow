@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import re
 import struct
+from uuid import uuid4
 
 from ..artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES, inspect_workflow_document, require_matching_publication
 from ..storage import SqliteControlStore, SqliteRunStore
@@ -73,6 +74,14 @@ class _Transaction:
         if normalized.startswith(("insert ", "update ", "delete ")):
             self.total_changes += max(0, cursor.rowcount)
         return cursor
+
+    @contextmanager
+    def read_rows(self, query, parameters):
+        # Verification can have two ordered streams open in the same snapshot.
+        with self.db.cursor(name="s2w_" + uuid4().hex) as cursor:
+            cursor.itersize = 64
+            cursor.execute(_sql(query), parameters)
+            yield cursor
 
     def executemany(self, query, parameters):
         with self.db.cursor() as cursor:

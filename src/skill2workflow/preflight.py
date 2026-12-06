@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from functools import lru_cache
 from itertools import islice
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from .domain.pointers import MISSING as _MISSING, mapping_value as _json_pointer_get
 from ._array_index import bounded_array_index
@@ -118,22 +118,9 @@ def build_workflow_preflight(
     with its checked HTTP mapping ordinal or None. Neither changes the report.
     """
 
-    if mapping_hints is not None:
-        mapping_hints.clear()
-    if mapping_indices is not None:
-        mapping_indices.clear()
-    if not isinstance(http_mapping_checks, bool):
-        raise ValueError("http_mapping_checks must be a boolean")
-    if not isinstance(http_request_checks, bool):
-        raise ValueError("http_request_checks must be a boolean")
-    if http_mapping_checks and http_request_checks:
-        raise ValueError("select one HTTP preflight report")
-    if service_http_allowed_origins is not None and not http_request_checks:
-        raise ValueError("service HTTP origin policy requires HTTP request checks")
-    return _preflight_for_input(
-        workflow, input_value, input_present=input_present, http_mapping_checks=http_mapping_checks,
-        request_status=(lambda node: _http_request_status(node["connector"], service_http_allowed_origins))
-        if http_request_checks else None, mapping_hints=mapping_hints, mapping_indices=mapping_indices,
+    return _PreflightInput(input_value, input_present).report(
+        workflow, http_mapping_checks=http_mapping_checks, http_request_checks=http_request_checks,
+        service_http_allowed_origins=service_http_allowed_origins, mapping_hints=mapping_hints, mapping_indices=mapping_indices,
     )
 
 
@@ -146,47 +133,77 @@ def release_preflight_matches_input(
     The service owns HTTP configuration/policy findings. Use those same
     decisions to select the mapped requests; do not infer a deployment policy.
     """
-    if mapping_hints is not None:
-        mapping_hints.clear()
-    statuses = {row["node_id"]: row["status"] for row in report["http_requests"]}
-
-    def review_status(node):
-        local = _http_request_status(node["connector"], None)
-        remote = statuses.get(node["id"])
-        if remote == "service_origin_blocked" and local in ("configured", "workflow_origin_blocked", "body_too_large"):
-            return remote
-        return local
-
-    checked_hints = {} if mapping_hints is not None else None
-    expected = _preflight_for_input(
-        workflow, input_value, input_present=input_present, http_mapping_checks=False,
-        request_status=review_status, mapping_hints=checked_hints,
-    )
-    matches = all(expected[key] == report[key] for key in ("input", "nodes", "http_requests", "issues", "ready"))
-    if matches and checked_hints:
-        mapping_hints.update(checked_hints)
-    return matches
+    return _PreflightInput(input_value, input_present).matches(workflow, report, mapping_hints)
 
 
-def _preflight_for_input(
-    workflow: Dict[str, object], input_value: Optional[Dict[str, object]], *,
-    input_present: bool, http_mapping_checks: bool,
-    request_status: Optional[Callable[[dict], str]],
-    mapping_hints: Optional[MappingHints] = None,
-    mapping_indices: Optional[List[Optional[int]]] = None,
-) -> Dict[str, object]:
-    if not isinstance(workflow, dict):
-        raise ValueError("workflow document must be a JSON object")
-    errors = validate_workflow_structured(http_review_document(workflow) if request_status is not None else workflow)
-    if errors:
-        raise ValueError(str(errors[0]["message"]))
-    raw_nodes, effective_input = _bounded_preflight_inputs(workflow, input_value, input_present)
-    effective_input, input_bytes = _copy_preflight_input(effective_input)
-    return _preflight_report(
-        workflow, raw_nodes, effective_input, input_present=input_present, input_bytes=input_bytes,
-        http_mapping_checks=http_mapping_checks, request_status=request_status,
-        mapping_hints=mapping_hints, mapping_indices=mapping_indices,
-    )
+class _PreflightInput:
+    """One assessment owns the same finite JSON copy and byte count through response verification."""
+
+    def __init__(self, value, present):
+        self._value = value if present else {}
+        self.present = present
+        self._size = None
+
+    def admit(self):
+        if self._size is None:
+            self._value, self._size = _copy_preflight_input(self._value)
+        return self._value
+
+    def report(self, workflow, *, http_mapping_checks=False, http_request_checks=False,
+               service_http_allowed_origins=None, mapping_hints=None, mapping_indices=None):
+        if mapping_hints is not None:
+            mapping_hints.clear()
+        if mapping_indices is not None:
+            mapping_indices.clear()
+        if not isinstance(http_mapping_checks, bool):
+            raise ValueError("http_mapping_checks must be a boolean")
+        if not isinstance(http_request_checks, bool):
+            raise ValueError("http_request_checks must be a boolean")
+        if http_mapping_checks and http_request_checks:
+            raise ValueError("select one HTTP preflight report")
+        if service_http_allowed_origins is not None and not http_request_checks:
+            raise ValueError("service HTTP origin policy requires HTTP request checks")
+        return self._report(
+            workflow, http_mapping_checks=http_mapping_checks,
+            request_status=(lambda node: _http_request_status(node["connector"], service_http_allowed_origins))
+            if http_request_checks else None, mapping_hints=mapping_hints, mapping_indices=mapping_indices,
+        )
+
+    def matches(self, workflow, report, mapping_hints=None):
+        if mapping_hints is not None:
+            mapping_hints.clear()
+        statuses = {row["node_id"]: row["status"] for row in report["http_requests"]}
+
+        def review_status(node):
+            local = _http_request_status(node["connector"], None)
+            remote = statuses.get(node["id"])
+            if remote == "service_origin_blocked" and local in ("configured", "workflow_origin_blocked", "body_too_large"):
+                return remote
+            return local
+
+        checked_hints = {} if mapping_hints is not None else None
+        expected = self._report(
+            workflow, http_mapping_checks=False,
+            request_status=review_status, mapping_hints=checked_hints,
+        )
+        matches = all(expected[key] == report[key] for key in ("input", "nodes", "http_requests", "issues", "ready"))
+        if matches and checked_hints:
+            mapping_hints.update(checked_hints)
+        return matches
+
+    def _report(self, workflow, *, http_mapping_checks, request_status, mapping_hints=None, mapping_indices=None):
+        if not isinstance(workflow, dict):
+            raise ValueError("workflow document must be a JSON object")
+        errors = validate_workflow_structured(http_review_document(workflow) if request_status is not None else workflow)
+        if errors:
+            raise ValueError(str(errors[0]["message"]))
+        raw_nodes, _ = _bounded_preflight_inputs(workflow, self._value, self.present)
+        effective_input = self.admit()
+        return _preflight_report(
+            workflow, raw_nodes, effective_input, input_present=self.present, input_bytes=self._size,
+            http_mapping_checks=http_mapping_checks, request_status=request_status,
+            mapping_hints=mapping_hints, mapping_indices=mapping_indices,
+        )
 
 
 def _bounded_preflight_inputs(workflow, input_value, input_present):
@@ -380,12 +397,12 @@ def _mapping_failures(requests, input_value, input_bytes):
 
 
 def _http_mapping_failure(request, input_value):
+    if not _plain_unaliased_json_tree(request):
+        return "http_mapping_invalid", None
     try:
-        if not _plain_unaliased_json_tree(request):
-            raise ConnectorExecutionError("HTTP mapping cannot be assessed safely")
         _mapped_http_request(request, {"input": input_value}, check_only=True)
     except ConnectorExecutionError as error:
-        return _http_mapping_error_code(str(error)), error.mapping_index
+        return error.mapping_issue, error.mapping_index
     return None, None
 
 
@@ -419,22 +436,6 @@ def _mapping_failure_field(issue, index):
         return (*request, "body")
     # A final URL/body can combine static configuration and multiple mappings.
     return request
-
-
-def _http_mapping_error_code(message: str) -> str:
-    """Project runtime mapping failures to fixed, value-free report codes."""
-    if message.startswith("required input mapping value missing:"):
-        return "required_mapping_input_missing"
-    if message == "http connector query input mapping value must be a string, number, or boolean":
-        return "http_query_value_invalid"
-    if (message == "http connector request.body must be an object when body input_mapping is used"
-            or message.startswith("input mapping target parent is not an object:")):
-        return "http_body_parent_invalid"
-    if message.startswith("http connector request URL exceeds "):
-        return "http_url_too_large"
-    if message.startswith("http connector request body exceeds "):
-        return "http_body_too_large"
-    return "http_mapping_invalid"
 
 
 def check_scoped_http_requests(bindings, input_value, *, issue_fields=None):

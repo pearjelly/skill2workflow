@@ -28,6 +28,25 @@ def _workflow():
 
 
 class GateRequestLocationTests(TestCase):
+    def test_saved_mapping_issue_is_independent_of_runtime_error_text(self):
+        workflow, _, prefix = _workflow()
+        summary = {"current_node": "gate", "workflow_id": "route_review", "workflow_version": "0.1.0"}
+
+        def changed_runtime_text(*args, **kwargs):
+            try:
+                return _mapped_http_request(*args, **kwargs)
+            except ConnectorExecutionError as error:
+                error.args = (PRIVATE,)
+                raise
+
+        with patch("skill2workflow.preflight._mapped_http_request", side_effect=changed_runtime_text):
+            with self.assertRaises(GateHttpRequestBlocked) as refusal:
+                require_gate_http_ready(workflow, summary, approved=True, saved_input={PRIVATE: []})
+        reason = str(refusal.exception)
+        self.assertIn("http_query_value_invalid", reason)
+        self.assertIn(prefix + "/input_mapping/1/from", reason)
+        self.assertNotIn(PRIVATE, reason)
+
     def test_repeated_source_is_attributed_to_the_actual_failing_mapping(self):
         workflow, node, prefix = _workflow()
         request = node["connector"]["request"]

@@ -14,6 +14,23 @@ from skill2workflow.triggers import TriggerIdempotencyError
 
 @skipUnless(os.environ.get("HALFBEAK_TEST_POSTGRES_DSN"), "requires a disposable PostgreSQL database")
 class PostgresJobsTests(TestCase):
+    def test_audit_retention_verification_releases_all_server_cursors(self):
+        from tests.test_audit_integrity import _seal_batches
+        from tests.test_cron_replace_failover import _dispatcher
+        from skill2workflow.storage import _verify_audit_integrity_connection
+
+        with TemporaryDirectory() as tmp, _dispatcher(Path(tmp), uuid.uuid4().hex, cleanup=True) as owner:
+            with owner.control_plane.store._connection() as db:
+                db.execute("begin immediate")
+                _seal_batches(self, db, 70)
+                self.assertEqual(_verify_audit_integrity_connection(db)["status"], "valid")
+                db.execute("update audit_events set digest='changed' where sequence=3")
+                self.assertEqual(_verify_audit_integrity_connection(db)["first_invalid_sequence"], 3)
+                db.execute("update audit_retention_links set receipt=3 where sequence=208")
+                invalid = _verify_audit_integrity_connection(db)
+                self.assertEqual((invalid["reason"], invalid["first_invalid_sequence"]), ("digest_mismatch", 0))
+                self.assertEqual(db.execute("select count(*) from pg_cursors").fetchone()[0], 0)
+
     def test_workflow_inventory_reads_only_the_registry(self):
         from tests.test_cron_replace_failover import _dispatcher
         from tests.test_dashboard import check_registry_inventory

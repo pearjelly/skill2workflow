@@ -11,6 +11,8 @@ from threading import Event, Thread
 from unittest import TestCase, skipUnless
 
 from skill2workflow.service import RuntimeService
+from skill2workflow.schedules import RecurringScheduleDispatcher
+from tests.test_recurring_schedules import _recurring_definition
 from tests.support.http import workspace_gateway
 from tests.test_dag_runner import dag
 from tests.test_service import _service_config
@@ -22,6 +24,19 @@ class BrowserApprovalTests(TestCase):
         with ExitStack() as stack:
             root = Path(stack.enter_context(TemporaryDirectory()))
             config = _service_config(root)
+            first, next_owner = (RecurringScheduleDispatcher(config.state_dir, owner_id=owner, lease_seconds=5)
+                                 for owner in ("former", "replacement"))
+            for dispatcher in (first, next_owner):
+                stack.callback(dispatcher.store._connections.close)
+                stack.callback(dispatcher.control_plane.close)
+            store = next_owner.store
+            store.add(_recurring_definition())
+            self.assertTrue(first.try_acquire(now_epoch=1000))
+            claim, = first.claim_due("2026-08-11T00:00:00Z", now_epoch=1001)
+            self.assertTrue(next_owner.try_acquire(now_epoch=1007))
+            self.assertEqual(next_owner.recover_stale_claims(now_epoch=1007), 1)
+            store.set_enabled(claim["schedule_id"], False)
+            next_owner.release()
             keys = []
             actors = {"alice": "approver", "bob": "approver", "viewer": "viewer", "operator": "operator"}
             for actor, role in actors.items():
@@ -73,6 +88,8 @@ class BrowserApprovalTests(TestCase):
             other = runtime.control_plane.run_published_workflow("fan", "1")
             subprocess.run(["node", str(Path(__file__).with_suffix(".mjs")), run["run_id"], other["run_id"], *map(str, ports)],
                            cwd=root, check=True, timeout=60)
+            reviewed = store.get_dispatch_review(claim["dispatch_id"])
+            self.assertEqual((reviewed["outcome"], reviewed["status"]), ("effect_not_observed", "uncertain"))
             state = runtime.control_plane.get_run(run["run_id"])
             self.assertEqual(state["status"], "completed")
             self.assertEqual(runtime.control_plane.get_run(other["run_id"])["status"], "cancelled")

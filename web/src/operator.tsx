@@ -1,6 +1,7 @@
+import type { components } from "./api.generated";
 import { ActionButtons, ErrorNotice } from "./feedback";
 import { useAction } from "./use-action";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import { downloadJson, inputRequest, message, request, reviewedJob, type WorkspaceRole } from "./client";
 
 import { auditColumns, Json, Records, runColumns, text, useRecordView, workflowColumns, type Row } from "./records";
@@ -8,16 +9,8 @@ import { useResource } from "./use-reads";
 import { useTextBuffer } from "./source";
 import { Select, TextField } from "./select";
 
-type Page = {
-  window?: {
-    returned: number;
-    total: number;
-    next_cursor?: string | null;
-    truncated?: boolean;
-    has_more?: boolean;
-  };
-  [key: string]: unknown;
-};
+type PageWindow = Partial<components["schemas"]["ListWindow"] & components["schemas"]["RunCursorWindow"]>;
+type Page = Row & { window?: PageWindow };
 const views = {
   versions: {
     path: "/api/v1/workflows",
@@ -61,39 +54,39 @@ function ServiceProbe({ path, title }: { path: string; title: string }) {
 }
 
 const emptyRows: Row[] = [];
-function usePages(path: string, field: string) {
-  const [result, setResult] = useState<{ path: string; page: Page; rows: Row[] } | null>(null);
-  const current = result?.path === path ? result : null;
+function usePages(path: string, field: string, refresh?: number) {
+  const [result, setResult] = useState<{ path: string; page: Page } | null>(null);
+  const page = result?.path === path ? result.page : undefined;
+  const rows = field && page ? page[field] as Row[] : emptyRows;
   const {busy, error, setError, clear, read} = useAction();
-  function run<T>(fetch: (signal: AbortSignal) => Promise<T>, apply: (value: T) => void) {
-    clear();
-    return read(fetch, apply);
-  }
   function load(cursor = "") {
     const suffix = cursor ? (path.includes("?") ? "&" : "?") + "cursor=" + encodeURIComponent(cursor) : "";
-    return run(signal => request<Page>(path + suffix, undefined, signal), next => {
-      const items = field ? next[field] : [];
-      if (!Array.isArray(items)) throw Error("Unexpected service projection.");
-      setResult(old => ({ path, page: next, rows: cursor && old?.path === path ? [...old.rows, ...items] : items }));
+    return read(signal => request<Page>(path + suffix, undefined, signal), next => {
+      if (field) {
+        const items = next[field];
+        if (!Array.isArray(items)) throw Error("Unexpected service projection.");
+        if (cursor) next[field] = [...rows, ...items];
+      }
+      setResult({path, page: next});
     });
   }
   function reset() {
+    clear();
     setResult(null);
     load();
   }
-  const cursor = current?.page.window?.next_cursor;
-  return { page: current?.page, rows: current?.rows ?? emptyRows, busy, error, setError, run, load, reset,
-    older: cursor ? () => load(cursor) : undefined };
+  useLayoutEffect(() => { if (refresh !== undefined) reset(); }, [path, refresh]);
+  const cursor = page?.window?.next_cursor;
+  return {page, rows, busy, error, setError, read, load, reset, older: cursor ? () => load(cursor) : undefined};
 }
 
-export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id: string) => void }) {
-  const [refresh, setRefresh] = useState(0);
+export function Operator({ openRun, role, refresh, reload }: {
+  role: WorkspaceRole; openRun(id: string): void; refresh: number; reload(): void;
+}) {
   const {view, tabs, selected, choose} = useRecordView(views, "versions", refresh, openRun);
   const spec = views[view];
-  const { page: data, rows, busy, error, setError, older, reset } = usePages(spec.path, spec.field);
+  const { page: data, rows, busy, error, setError, older } = usePages(spec.path, spec.field, refresh);
   const bounds = data?.window, bounded = bounds?.truncated || bounds?.has_more;
-  useEffect(reset, [view, refresh]);
-  function reload() { setRefresh(n => n + 1); }
   async function downloadSupport() {
     try { downloadJson("skill2workflow-support-bundle.json", await request("/api/v1/support-bundle")); }
     catch (error) { setError(message(error)); }
@@ -190,9 +183,7 @@ function Version({
         else if (typeof reply.run_id === "string") setRun(reply.run_id);
         setReady(false);
       });
-    setError("");
-    setPending("");
-    return read(signal => {
+    return inspect(signal => {
       if (action === "deprecate")
         return request("/api/v1/workflow-deprecations", {workflow_id: id, version,
           expected_checksum: row.checksum, expected_aliases: row.aliases}, signal);
@@ -200,7 +191,7 @@ function Version({
       if (!production && !complete) throw Error("Refresh a complete registry before changing the production alias.");
       return request("/api/v1/workflow-promotions", {workflow_id: id, version,
         alias: "production", expected_current_version: production?.version || ""}, signal);
-    }, () => { setData(null); refresh(); });
+    }, refresh);
   }
   const canPublish = role === "admin" && row.status === "published";
   return (
@@ -251,18 +242,18 @@ function Version({
 function Dispatches({ schedule, mayReview }: { schedule: string; mayReview: boolean }) {
   const [selected, setSelected] = useState<Row | null>(null);
   const [outcome, setOutcome] = useState("no_conclusion"), [confirm, setConfirm] = useState(false);
-  const { page, rows, busy, error, load, older, run } = usePages(
+  const { page, rows, busy, error, load, older, read, reset } = usePages(
     "/api/v1/recurring-schedules/" + encodeURIComponent(schedule) + "/dispatch-pages?max_items=100", "dispatches",
   );
   function record() {
     if (!selected) return;
     setConfirm(false);
-    run(signal => request(
+    read(signal => request(
       "/api/v1/recurring-schedule-dispatches/" + encodeURIComponent(text(selected, "dispatch_id")) + "/review",
       { expected_completed_at: selected.completed_at, outcome }, signal,
     ), () => {
       setSelected(null);
-      load();
+      reset();
     });
   }
   return (

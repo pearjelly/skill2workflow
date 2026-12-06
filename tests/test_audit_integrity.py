@@ -1,6 +1,7 @@
 import json
 import sqlite3
 from scripts.skill2workflow_testing.service import linear_workflow
+from tests.support.sqlite import StreamingConnection
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,7 +20,43 @@ from skill2workflow.storage import (
 )
 
 
+def _seal_batches(test, db, count):
+    from skill2workflow.retention import _prune_run_audit
+    for batch in range(count):
+        run_id = f"run_{batch}"
+        for kind in ("run_started", "run_completed"):
+            _append_audit_connection(db, {"run_id": run_id, "type": kind})
+        test.assertEqual(_prune_run_audit(db, "?", [run_id], "1" * 64), 2)
+
+
 class AuditIntegrityTests(TestCase):
+    def test_retained_chain_verification_streams_receipts_without_per_batch_queries(self):
+        from tests.support.storage_layout import split_layout
+
+        for split in (False, True):
+            with self.subTest(split=split), TemporaryDirectory() as tmp:
+                state = Path(tmp) / "state"
+                if split:
+                    split_layout(state)
+                with closing(LocalControlPlane(state)) as control, closing(sqlite3.connect(control.store.db_path)) as db:
+                    _seal_batches(self, db, 12)
+                    db.commit()
+                    statements = []
+                    db.set_trace_callback(statements.append)
+                    valid = _verify_audit_integrity_connection(db)
+                    db.set_trace_callback(None)
+                    self.assertEqual((valid["status"], valid["event_count"]), ("valid", 12))
+                    link_reads = [q for q in statements if "from audit_retention_links" in q.lower()]
+                    self.assertLessEqual(len(link_reads), 2, link_reads)
+                    self.assertFalse(any("count(*) from audit_events" in q.lower() for q in statements))
+                    # An untouched late batch must still be inspected. Its malformed commitment
+                    # takes priority over an earlier invalid event, with the full source count.
+                    db.execute("update audit_events set digest='broken' where sequence=3")
+                    db.execute("update audit_retention_links set receipt=3 where sequence=34")
+                    invalid = _verify_audit_integrity_connection(db)
+                    self.assertEqual((invalid["reason"], invalid["first_invalid_sequence"], invalid["event_count"]),
+                                     ("digest_mismatch", 0, 12))
+
     def test_audit_verification_uses_one_snapshot_across_concurrent_append(self):
         for caller_transaction in (False, True):
             with self.subTest(caller_transaction=caller_transaction), TemporaryDirectory() as tmp:
@@ -40,7 +77,7 @@ class AuditIntegrityTests(TestCase):
                 with closing(sqlite3.connect(database)) as reader:
                     if caller_transaction:
                         reader.execute("begin")
-                    result = _verify_audit_integrity_connection(_AfterCountConnection(reader, append))
+                    result = _verify_audit_integrity_connection(_AfterReadConnection(reader, append))
                     self.assertEqual(reader.in_transaction, caller_transaction)
                     if caller_transaction:
                         reader.rollback()
@@ -59,7 +96,7 @@ class AuditIntegrityTests(TestCase):
                     if caller_transaction:
                         reader.execute("begin")
                     with self.assertRaisesRegex(RuntimeError, "synthetic read failure"):
-                        _verify_audit_integrity_connection(_AfterCountConnection(
+                        _verify_audit_integrity_connection(_AfterReadConnection(
                             reader, lambda: (_ for _ in ()).throw(RuntimeError("synthetic read failure"))))
                     self.assertEqual(reader.in_transaction, caller_transaction)
                     if caller_transaction:
@@ -96,7 +133,7 @@ class AuditIntegrityTests(TestCase):
                     _append_audit_connection(writer, {"type":"concurrent_event"})
 
             with closing(sqlite3.connect(database)) as reader:
-                page = _audit_page_from_connection(_AfterCountConnection(reader, append), 10)
+                page = _audit_page_from_connection(_AfterReadConnection(reader, append, count=True), 10)
                 self.assertFalse(reader.in_transaction)
             self.assertEqual(page, expected)
             self.assertEqual(control.audit_page(10)["total"], expected["total"] + 1)
@@ -299,7 +336,7 @@ class AuditIntegrityTests(TestCase):
             control.publish_workflow(_workflow())
 
             with closing(sqlite3.connect(state_dir / "state.sqlite3")) as raw:
-                connection = _NoAuditFetchAllConnection(raw)
+                connection = StreamingConnection(raw, "from audit_events order by sequence")
                 with raw:
                     _rebuild_audit_integrity_connection(connection)
                     result = _verify_audit_integrity_connection(connection)
@@ -308,58 +345,16 @@ class AuditIntegrityTests(TestCase):
         self.assertEqual(result["event_count"], 1)
 
 
-class _NoAuditFetchAllCursor:
-    def __init__(self, cursor):
-        self._cursor = cursor
-
-    def __iter__(self):
-        return iter(self._cursor)
-
-    def fetchall(self):
-        raise AssertionError("audit event rows must be streamed")
-
-    def __getattr__(self, name):
-        return getattr(self._cursor, name)
-
-
-class _NoAuditFetchAllConnection:
-    def __init__(self, connection):
+class _AfterReadConnection:
+    def __init__(self, connection, callback, *, count=False):
         self._connection = connection
+        self._callback = callback
+        self.match = "select count(*) from audit_events" if count else "select 1 from sqlite_schema"
 
     def execute(self, query, parameters=()):
         cursor = self._connection.execute(query, parameters)
-        normalized = " ".join(str(query).lower().split())
-        if "from audit_events order by sequence" in normalized:
-            return _NoAuditFetchAllCursor(cursor)
-        return cursor
-
-    def __getattr__(self, name):
-        return getattr(self._connection, name)
-
-
-class _AfterCountCursor:
-    def __init__(self, cursor, callback):
-        self._cursor = cursor
-        self._callback = callback
-
-    def fetchone(self):
-        row = self._cursor.fetchone()
-        self._callback()
-        return row
-
-    def __getattr__(self, name):
-        return getattr(self._cursor, name)
-
-
-class _AfterCountConnection:
-    def __init__(self, connection, callback):
-        self._connection = connection
-        self._callback = callback
-
-    def execute(self, query, parameters=()):
-        cursor = self._connection.execute(query, parameters)
-        if " ".join(str(query).lower().split()) == "select count(*) from audit_events":
-            return _AfterCountCursor(cursor, self._callback)
+        if query.lower().startswith(self.match):
+            self._callback()
         return cursor
 
     def __getattr__(self, name):

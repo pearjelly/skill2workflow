@@ -19,7 +19,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from pydantic_core import PydanticSerializationError, to_json
 
 from .models import is_local_run_id
-from .persistence import SQLWorkspaceStore, create_store, schema, snapshot_shapes
+from .persistence import SQLWorkspaceStore, create_store, read_rows, schema, snapshot_shapes
 from .persistence.windows import read_snapshot as _sqlite_read_snapshot, status_counts, status_page, validate_limit
 from . import _retention_links, _run_checkpoint
 from .visualizer import OVERLAY_DEFAULTS, run_overlay_for_nodes
@@ -1939,26 +1939,21 @@ def _ensure_audit_integrity_schema(connection, *, rebuild=False) -> None:
 def _rebuild_audit_integrity_connection(connection) -> None:
     if _retention_links.exists(connection) and connection.execute("select 1 from audit_retention_links limit 1").fetchone():
         raise ValueError("audit history contains sealed retention links")
-    if not connection.execute("select 1 from audit_events limit 1").fetchone():
-        return
     previous_digest = _AUDIT_GENESIS_DIGEST
-    rows = connection.execute(
-        "select sequence, payload_json, prev_digest, digest from audit_events order by sequence"
-    )
-    for sequence, payload_json, stored_previous, stored_digest in rows:
-        try:
-            payload = _decode_audit_event(payload_json)
-        except (TypeError, ValueError, json.JSONDecodeError) as error:
-            raise ValueError("audit event payload is invalid") from error
-        if not isinstance(payload, dict):
-            raise ValueError("audit event payload is invalid")
-        digest = _audit_digest(int(sequence), previous_digest, payload)
-        if stored_previous != previous_digest or stored_digest != digest:
-            connection.execute(
-                "update audit_events set prev_digest = ?, digest = ? where sequence = ?",
-                (previous_digest, digest, int(sequence)),
-            )
-        previous_digest = digest
+    query = "select sequence, payload_json, prev_digest, digest from audit_events order by sequence"
+    with read_rows(connection, query) as rows:
+        for sequence, raw, stored_previous, stored_digest in rows:
+            try:
+                payload = _decode_audit_event(raw)
+            except (TypeError, ValueError) as error:
+                raise ValueError("audit event payload is invalid") from error
+            digest = _audit_digest(int(sequence), previous_digest, payload)
+            if stored_previous != previous_digest or stored_digest != digest:
+                connection.execute(
+                    "update audit_events set prev_digest = ?, digest = ? where sequence = ?",
+                    (previous_digest, digest, int(sequence)),
+                )
+            previous_digest = digest
 
 
 def _verify_audit_integrity_connection(connection) -> Dict[str, object]:
@@ -1972,45 +1967,50 @@ def _verify_audit_integrity_snapshot(connection) -> Dict[str, object]:
     columns = set(schema.column_names(connection, "audit_events"))
     if columns not in (_LEGACY_AUDIT_COLUMNS, _CURRENT_AUDIT_COLUMNS):
         return _audit_integrity_result(status="invalid", reason="schema_mismatch")
-    count = int(connection.execute("select count(*) from audit_events").fetchone()[0])
+    def source_count():
+        return int(connection.execute("select count(*) from audit_events").fetchone()[0])
+
     if columns == _LEGACY_AUDIT_COLUMNS:
-        return _audit_integrity_result(status="legacy_unsealed", event_count=count, reason="integrity_columns_missing")
+        return _audit_integrity_result(status="legacy_unsealed", event_count=source_count(), reason="integrity_columns_missing")
 
     def invalid(reason, sequence=0):
-        return _audit_integrity_result(status="invalid", event_count=count, first_invalid_sequence=sequence, reason=reason)
+        return _audit_integrity_result(status="invalid", event_count=source_count(), first_invalid_sequence=sequence, reason=reason)
 
-    query = """select sequence, event_type, workflow_id, workflow_version, run_id,
+    query = """select sequence, 1 as is_event, event_type, workflow_id, workflow_version, run_id,
                       timestamp, payload_json, prev_digest, digest from audit_events"""
     if _retention_links.exists(connection):
         if not _retention_links.valid_receipts(connection):
             return invalid("digest_mismatch")
-        query += """ union all select sequence, null, null, null, null, null, null, prev_digest, digest
+        query += """ union all select sequence, 0, null, null, null, null, null, null, prev_digest, digest
                      from audit_retention_links"""
     previous_sequence, previous_digest = 0, _AUDIT_GENESIS_DIGEST
-    for sequence_value, *fields, raw, stored_previous, stored_digest in connection.execute(query + " order by sequence"):
-        try:
-            sequence = int(sequence_value)
-        except (TypeError, ValueError):
-            return invalid("sequence_invalid")
-        if sequence <= previous_sequence:
-            return invalid("sequence_out_of_order", sequence)
-        if fields[0] is None and raw is None:
-            # Hash-only retention links have already been authenticated by their receipt.
-            if stored_previous != previous_digest:
-                return invalid("prev_digest_mismatch", sequence)
-        else:
+    count = 0
+    with read_rows(connection, query + " order by sequence") as rows:
+        for sequence_value, is_event, *fields, raw, stored_previous, stored_digest in rows:
+            count += is_event
             try:
-                payload = _decode_audit_event(raw)
+                sequence = int(sequence_value)
             except (TypeError, ValueError):
-                return invalid("payload_invalid", sequence)
-            if any(key in payload and str(stored or "") != _event_value(payload, key, default)
-                   for (key, default), stored in zip(_AUDIT_INDEX_FIELDS, fields, strict=True)):
-                return invalid("column_mismatch", sequence)
-            if str(stored_previous or "") != previous_digest:
-                return invalid("prev_digest_mismatch", sequence)
-            if str(stored_digest or "") != _audit_digest(sequence, previous_digest, payload):
-                return invalid("digest_mismatch", sequence)
-        previous_sequence, previous_digest = sequence, stored_digest
+                return invalid("sequence_invalid")
+            if sequence <= previous_sequence:
+                return invalid("sequence_out_of_order", sequence)
+            if fields[0] is None and raw is None:
+                # Hash-only retention links have already been authenticated by their receipt.
+                if stored_previous != previous_digest:
+                    return invalid("prev_digest_mismatch", sequence)
+            else:
+                try:
+                    payload = _decode_audit_event(raw)
+                except (TypeError, ValueError):
+                    return invalid("payload_invalid", sequence)
+                if any(key in payload and str(stored or "") != _event_value(payload, key, default)
+                       for (key, default), stored in zip(_AUDIT_INDEX_FIELDS, fields, strict=True)):
+                    return invalid("column_mismatch", sequence)
+                if str(stored_previous or "") != previous_digest:
+                    return invalid("prev_digest_mismatch", sequence)
+                if str(stored_digest or "") != _audit_digest(sequence, previous_digest, payload):
+                    return invalid("digest_mismatch", sequence)
+            previous_sequence, previous_digest = sequence, stored_digest
     return _audit_integrity_result(status="valid", event_count=count, head_digest=previous_digest)
 
 

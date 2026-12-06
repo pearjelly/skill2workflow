@@ -36,6 +36,41 @@ def _candidate_checksum(workflow):
 
 
 class DraftReleasePreflightTests(TestCase):
+    def test_each_party_admits_the_supplied_input_once_for_published_and_draft_preflights(self):
+        from threading import get_ident
+        from skill2workflow.client import WorkflowClient
+        from skill2workflow.preflight import normalize_trigger_input_with_size
+
+        caller = get_ident()
+        admissions = []
+
+        def observe(value):
+            admissions.append("client" if get_ident() == caller else "server")
+            return normalize_trigger_input_with_size(value)
+
+        workflow = _example()
+        value = {"term": "private-value"}
+        with TemporaryDirectory() as root:
+            config = _service_config(Path(root))
+            LocalControlPlane(config.state_dir, storage="sqlite").publish_workflow(workflow)
+            with _runtime(config) as (host, port):
+                origin = f"http://{host}:{port}"
+                client = WorkflowClient(origin, config.auth_token_file)
+                for draft in (False, True):
+                    admissions.clear()
+                    with self.subTest(draft=draft), patch(
+                        "skill2workflow.preflight.normalize_trigger_input_with_size", side_effect=observe
+                    ):
+                        if draft:
+                            report = post_workflow_release_preflight(origin, config.auth_token_file, workflow,
+                                http_request_checks=True, input_value=value, input_present=True)["preflight"]
+                        else:
+                            report = client.preflight(workflow["workflow"]["id"], workflow["workflow"]["version"],
+                                input=value, report_version="0.3.0").model_dump()
+                        self.assertTrue(report["input"]["provided"])
+                        self.assertNotIn("private-value", json.dumps(report))
+                        self.assertEqual(admissions, ["client", "server"])
+
     def test_candidate_text_names_input_fields_from_the_submitted_candidate_without_publishing(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

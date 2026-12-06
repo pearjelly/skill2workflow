@@ -1,5 +1,5 @@
 """Workspace storage factories used by the control plane and executor."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from typing import Protocol
 
@@ -9,6 +9,12 @@ class StorageBackend(Protocol):
 
     def run_store(self, workspace: Path): ...
     def control_store(self, workspace: Path): ...
+
+
+def read_rows(connection, query, parameters=()):
+    """Iterate a statement in the caller's transaction without buffering its full result."""
+    stream = getattr(connection, "read_rows", None)
+    return stream(query, parameters) if stream is not None else closing(connection.execute(query, parameters))
 
 
 class SQLWorkspaceStore:

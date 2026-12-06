@@ -22,7 +22,7 @@ import { useReads, useResource } from "./use-reads";
 import { Select } from "./select";
 
 export function Monitor({ role }: { role: WorkspaceRole }) {
-  const [remote, setRemote] = useState<Snapshot | null>(null);
+  const [remote, setRemote] = useState<{snapshot: Snapshot; revision: number} | null>(null);
   const [panel, setPanel] = useState<"snapshot" | "operator" | {run: string}>("snapshot");
   const openRun = (run: string) => setPanel({run});
   const [refresh, setRefresh] = useState(0);
@@ -30,9 +30,10 @@ export function Monitor({ role }: { role: WorkspaceRole }) {
   const [source, setSource] = useState("live");
   const live = source === "live";
   const [local, setLocal] = useState<Snapshot | null>(null);
-  const snapshot = source === "file" ? local : remote;
-  const snapshotPath = source === "file" ? null : live ? "/api/v1/control-snapshot" : "../examples/control-plane-snapshot.json";
-  useResource<Snapshot>(snapshotPath, result => setRemote(readSnapshot(result)), setError, refresh);
+  const snapshot = source === "file" ? local : remote?.snapshot;
+  const visibleRemote = source !== "file" && panel !== "operator" && remote?.revision !== refresh;
+  const snapshotPath = visibleRemote ? (live ? "/api/v1/control-snapshot" : "../examples/control-plane-snapshot.json") : null;
+  useResource<Snapshot>(snapshotPath, result => setRemote({snapshot: readSnapshot(result), revision: refresh}), setError, refresh);
   function reload() { setError(""); setRefresh(n => n + 1); }
   function changeSource(next: string) {
     clear();
@@ -56,12 +57,12 @@ export function Monitor({ role }: { role: WorkspaceRole }) {
         ) : (
           <button onClick={reload}>Refresh</button>
         )}
-        {live && <button onClick={() => setPanel(panel === "operator" ? "snapshot" : "operator")}>
+        {live && <button onClick={() => { setError(""); setPanel(panel === "operator" ? "snapshot" : "operator"); }}>
           {panel === "operator" ? "View snapshot" : "Operator tools"}
         </button>}
       </header>
       <ErrorNotice error={error} />
-      {live && panel === "operator" ? <Operator role={role} openRun={openRun} />
+      {live && panel === "operator" ? <Operator role={role} openRun={openRun} refresh={refresh} reload={reload} />
         : snapshot && <SnapshotRecords snapshot={snapshot} openRun={live ? openRun : undefined} />}
       {live && typeof panel === "object" && panel.run && <RunInspector key={panel.run} id={panel.run} role={role} refresh={refresh}
         reload={reload} fail={setError} />}

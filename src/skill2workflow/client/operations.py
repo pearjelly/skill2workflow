@@ -56,7 +56,7 @@ from ..control_plane import (
 )
 from ..preflight import (
     MappingHints, normalize_preflight_input,
-    release_preflight_matches_input,
+    _PreflightInput, release_preflight_matches_input as release_preflight_matches_input,
     MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS,
 )
 from ..credentials import read_service_bearer_token
@@ -919,11 +919,12 @@ def post_workflow_release_preflight(
     workflow_id, version = _workflow_document_identity(workflow)
     body = {"workflow": workflow}
     if http_request_checks:
+        assessment = _PreflightInput(input_value, input_present)
         body["report_version"] = "0.2.0"
         if input_present:
             if not isinstance(input_value, dict) or len(input_value) > MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS:
                 raise ValueError("preflight input must be a bounded JSON object")
-            body["input"] = normalize_preflight_input(input_value)
+            body["input"] = assessment.admit()
         checksum = publication_candidate_checksum(workflow)
     payload = _exchange(service_url, token_file, "workflow_release_preflight", body,
                                  reject_duplicate_keys=http_request_checks)
@@ -933,9 +934,7 @@ def post_workflow_release_preflight(
             raise ServiceActionError()
         report = payload["preflight"]
         try:
-            matches = release_preflight_matches_input(
-                workflow, body.get("input"), input_present=input_present, report=report, mapping_hints=mapping_hints,
-            )
+            matches = assessment.matches(workflow, report, mapping_hints)
         except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
             matches = False
         if not matches:

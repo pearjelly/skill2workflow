@@ -7,7 +7,7 @@ from functools import partial
 from .. import service as service_module
 from ..domain import requests, resources
 from ..api.transport import admitted, discovery, mutation, projection, read_contract
-from ..preflight import HttpMappingPreflightBudgetError, build_workflow_release_request_preflight
+from ..preflight import HttpMappingPreflightBudgetError, _PreflightInput, build_workflow_release_request_preflight
 
 
 def release_operation(operation, *, audit=False, errors=()):
@@ -73,9 +73,9 @@ class WorkflowRoutes:
 
         try:
             payload = read_contract(self, requests.INPUT_PREFLIGHT, "invalid workflow preflight request")
-            input_present = "input" in payload
-            if input_present:
-                payload["input"] = service_module.normalize_preflight_input(payload["input"])
+            assessment = _PreflightInput(payload.get("input"), "input" in payload)
+            if assessment.present:
+                assessment.admit()
         except (ValueError, TypeError, OverflowError, RecursionError):
             raise service_module.WebhookError("workflow preflight request rejected") from None
         workflow_id, version = parts
@@ -84,10 +84,8 @@ class WorkflowRoutes:
                 workflow_id, version,
             )
             request_checks = payload.get("report_version") == "0.3.0"
-            report = service_module.build_workflow_preflight(
+            report = assessment.report(
                 workflow,
-                input_value=payload.get("input"),
-                input_present=input_present,
                 http_mapping_checks=payload.get("report_version") == "0.2.0",
                 http_request_checks=request_checks,
                 service_http_allowed_origins=self.runtime_service.connector_runtime.http_allowed_origins if request_checks else None,

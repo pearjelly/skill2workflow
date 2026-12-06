@@ -52,6 +52,9 @@ class StreamingConnection:
         self.connection = connection
         self.fragment = query_fragment
 
+    def __getattr__(self, name):
+        return getattr(self.connection, name)
+
     def execute(self, query, parameters=()):
         cursor = self.connection.execute(query, parameters)
         if self.fragment in " ".join(query.lower().split()):

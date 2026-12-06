@@ -1025,50 +1025,48 @@ function Q({ path: e, title: t }) {
 	] });
 }
 var ge = [];
-function _e(e, t) {
-	let [n, r] = s(null), i = n?.path === e ? n : null, { busy: a, error: o, setError: c, clear: l, read: u } = S();
-	function d(e, t) {
-		return l(), u(e, t);
-	}
-	function p(n = "") {
-		let i = n ? (e.includes("?") ? "&" : "?") + "cursor=" + encodeURIComponent(n) : "";
-		return d((t) => f(e + i, void 0, t), (i) => {
-			let a = t ? i[t] : [];
-			if (!Array.isArray(a)) throw Error("Unexpected service projection.");
-			r((t) => ({
+function _e(e, t, n) {
+	let [r, i] = s(null), o = r?.path === e ? r.page : void 0, c = t && o ? o[t] : ge, { busy: l, error: u, setError: d, clear: p, read: m } = S();
+	function h(n = "") {
+		let r = n ? (e.includes("?") ? "&" : "?") + "cursor=" + encodeURIComponent(n) : "";
+		return m((t) => f(e + r, void 0, t), (r) => {
+			if (t) {
+				let e = r[t];
+				if (!Array.isArray(e)) throw Error("Unexpected service projection.");
+				n && (r[t] = [...c, ...e]);
+			}
+			i({
 				path: e,
-				page: i,
-				rows: n && t?.path === e ? [...t.rows, ...a] : a
-			}));
+				page: r
+			});
 		});
 	}
-	function m() {
-		r(null), p();
+	function g() {
+		p(), i(null), h();
 	}
-	let h = i?.page.window?.next_cursor;
+	a(() => {
+		n !== void 0 && g();
+	}, [e, n]);
+	let _ = o?.window?.next_cursor;
 	return {
-		page: i?.page,
-		rows: i?.rows ?? ge,
-		busy: a,
-		error: o,
-		setError: c,
-		run: d,
-		load: p,
-		reset: m,
-		older: h ? () => p(h) : void 0
+		page: o,
+		rows: c,
+		busy: l,
+		error: u,
+		setError: d,
+		read: m,
+		load: h,
+		reset: g,
+		older: _ ? () => h(_) : void 0
 	};
 }
-function ve({ openRun: e, role: n }) {
-	let [r, i] = s(0), { view: a, tabs: o, selected: l, choose: u } = J(he, "versions", r, e), d = he[a], { page: p, rows: m, busy: h, error: g, setError: _, older: v, reset: y } = _e(d.path, d.field), S = p?.window, C = S?.truncated || S?.has_more;
-	t(y, [a, r]);
-	function w() {
-		i((e) => e + 1);
-	}
-	async function T() {
+function ve({ openRun: e, role: t, refresh: n, reload: r }) {
+	let { view: i, tabs: a, selected: o, choose: s } = J(he, "versions", n, e), l = he[i], { page: u, rows: d, busy: p, error: m, setError: h, older: g } = _e(l.path, l.field, n), _ = u?.window, v = _?.truncated || _?.has_more;
+	async function y() {
 		try {
 			b("skill2workflow-support-bundle.json", await f("/api/v1/support-bundle"));
 		} catch (e) {
-			_(x(e));
+			h(x(e));
 		}
 	}
 	return /* @__PURE__ */ c("section", {
@@ -1076,26 +1074,26 @@ function ve({ openRun: e, role: n }) {
 		children: [
 			/* @__PURE__ */ c("div", {
 				class: "studio-viewbar",
-				children: [o, /* @__PURE__ */ c(L, { actions: [[
+				children: [a, /* @__PURE__ */ c(L, { actions: [[
 					"Reload",
-					w,
-					h
-				], ["Download support bundle", T]] })]
+					r,
+					p
+				], ["Download support bundle", y]] })]
 			}),
 			/* @__PURE__ */ c(X, {
-				rows: m,
-				columns: d.columns,
-				choose: u,
+				rows: d,
+				columns: l.columns,
+				choose: s,
 				filter: "Filter service records",
 				children: [
-					/* @__PURE__ */ c(I, { error: g }),
-					S && /* @__PURE__ */ c("p", { children: [
-						m.length,
+					/* @__PURE__ */ c(I, { error: m }),
+					_ && /* @__PURE__ */ c("p", { children: [
+						d.length,
 						" loaded of ",
-						S.total,
-						C && " · bounded window"
+						_.total,
+						v && " · bounded window"
 					] }),
-					a === "readiness" && /* @__PURE__ */ c("div", { children: [
+					i === "readiness" && /* @__PURE__ */ c("div", { children: [
 						/* @__PURE__ */ c(Q, {
 							path: "/healthz",
 							title: "Service health"
@@ -1104,28 +1102,28 @@ function ve({ openRun: e, role: n }) {
 							path: "/readyz",
 							title: "Service readiness"
 						}),
-						p && /* @__PURE__ */ c(Y, { data: p })
-					] }, r)
+						u && /* @__PURE__ */ c(Y, { data: u })
+					] }, n)
 				]
 			}),
-			v && /* @__PURE__ */ c("button", {
-				disabled: h,
-				onClick: v,
+			g && /* @__PURE__ */ c("button", {
+				disabled: p,
+				onClick: g,
 				children: "Load older records"
 			}),
-			p && l && a === "versions" && /* @__PURE__ */ c($, {
-				role: n,
-				row: l,
-				complete: !C,
-				versions: m,
+			u && o && i === "versions" && /* @__PURE__ */ c($, {
+				role: t,
+				row: o,
+				complete: !v,
+				versions: d,
 				openRun: e,
-				refresh: w
-			}, G(l, "workflow_id") + ":" + G(l, "version")),
-			p && l && a === "schedules" && /* @__PURE__ */ c(ye, {
-				mayReview: n === "admin",
-				schedule: G(l, "schedule_id")
-			}, G(l, "schedule_id")),
-			p && l && a === "audit" && /* @__PURE__ */ c(Y, { data: l })
+				refresh: r
+			}, G(o, "workflow_id") + ":" + G(o, "version")),
+			u && o && i === "schedules" && /* @__PURE__ */ c(ye, {
+				mayReview: t === "admin",
+				schedule: G(o, "schedule_id")
+			}, G(o, "schedule_id")),
+			u && o && i === "audit" && /* @__PURE__ */ c(Y, { data: o })
 		]
 	});
 }
@@ -1153,7 +1151,7 @@ function $({ role: t, row: n, versions: r, complete: i, openRun: a, refresh: o }
 			idempotency_key: M.current ??= crypto.randomUUID()
 		}, p.current, e), (e) => {
 			typeof e.job_id == "string" ? P(e.job_id) : typeof e.run_id == "string" && j(e.run_id), D(!1);
-		}) : (w(""), k(""), T((t) => {
+		}) : F((t) => {
 			if (e === "deprecate") return f("/api/v1/workflow-deprecations", {
 				workflow_id: l,
 				version: u,
@@ -1168,9 +1166,7 @@ function $({ role: t, row: n, versions: r, complete: i, openRun: a, refresh: o }
 				alias: "production",
 				expected_current_version: a?.version || ""
 			}, t);
-		}, () => {
-			b(null), o();
-		}));
+		}, o);
 	}
 	let re = t === "admin" && n.status === "published";
 	return /* @__PURE__ */ c("article", {
@@ -1238,13 +1234,13 @@ function $({ role: t, row: n, versions: r, complete: i, openRun: a, refresh: o }
 	});
 }
 function ye({ schedule: e, mayReview: t }) {
-	let [n, i] = s(null), [a, o] = s("no_conclusion"), [l, u] = s(!1), { page: d, rows: p, busy: m, error: h, load: g, older: _, run: v } = _e("/api/v1/recurring-schedules/" + encodeURIComponent(e) + "/dispatch-pages?max_items=100", "dispatches");
-	function y() {
+	let [n, i] = s(null), [a, o] = s("no_conclusion"), [l, u] = s(!1), { page: d, rows: p, busy: m, error: h, load: g, older: _, read: v, reset: y } = _e("/api/v1/recurring-schedules/" + encodeURIComponent(e) + "/dispatch-pages?max_items=100", "dispatches");
+	function b() {
 		n && (u(!1), v((e) => f("/api/v1/recurring-schedule-dispatches/" + encodeURIComponent(G(n, "dispatch_id")) + "/review", {
 			expected_completed_at: n.completed_at,
 			outcome: a
 		}, e), () => {
-			i(null), g();
+			i(null), y();
 		}));
 	}
 	return /* @__PURE__ */ c("article", {
@@ -1288,7 +1284,7 @@ function ye({ schedule: e, mayReview: t }) {
 						children: "Record review"
 					}),
 					l && /* @__PURE__ */ c("button", {
-						onClick: y,
+						onClick: b,
 						children: ["Confirm review for ", G(n, "dispatch_id")]
 					})
 				]
@@ -1377,8 +1373,11 @@ function we({ snapshot: e, openRun: t }) {
 }
 // src/monitor.tsx
 function Te({ role: e }) {
-	let [t, n] = s(null), [r, i] = s("snapshot"), a = (e) => i({ run: e }), [o, l] = s(0), { error: u, setError: d, clear: f, read: p } = S(), [m, h] = s("live"), g = m === "live", [_, v] = s(null), y = m === "file" ? _ : t;
-	U(m === "file" ? null : g ? "/api/v1/control-snapshot" : "../examples/control-plane-snapshot.json", (e) => n(Ce(e)), d, o);
+	let [t, n] = s(null), [r, i] = s("snapshot"), a = (e) => i({ run: e }), [o, l] = s(0), { error: u, setError: d, clear: f, read: p } = S(), [m, h] = s("live"), g = m === "live", [_, v] = s(null), y = m === "file" ? _ : t?.snapshot;
+	U(m !== "file" && r !== "operator" && t?.revision !== o ? g ? "/api/v1/control-snapshot" : "../examples/control-plane-snapshot.json" : null, (e) => n({
+		snapshot: Ce(e),
+		revision: o
+	}), d, o);
 	function b() {
 		d(""), l((e) => e + 1);
 	}
@@ -1411,14 +1410,18 @@ function Te({ role: e }) {
 					children: "Refresh"
 				}),
 				g && /* @__PURE__ */ c("button", {
-					onClick: () => i(r === "operator" ? "snapshot" : "operator"),
+					onClick: () => {
+						d(""), i(r === "operator" ? "snapshot" : "operator");
+					},
 					children: r === "operator" ? "View snapshot" : "Operator tools"
 				})
 			] }),
 			/* @__PURE__ */ c(I, { error: u }),
 			g && r === "operator" ? /* @__PURE__ */ c(ve, {
 				role: e,
-				openRun: a
+				openRun: a,
+				refresh: o,
+				reload: b
 			}) : y && /* @__PURE__ */ c(we, {
 				snapshot: y,
 				openRun: g ? a : void 0

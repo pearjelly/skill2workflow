@@ -271,8 +271,9 @@ class ConnectorExecutionError(Exception):
     mapping_index: Optional[int] = None  # Only failures inside a single HTTP mapping have an ordinal.
     origin_policy_status: str  # Set by destination checks for the credential-free preflight report.
 
-
-
+    def __init__(self, *args, mapping_issue="http_mapping_invalid"):
+        super().__init__(*args)
+        self.mapping_issue = mapping_issue
 
 class ConnectorCancelled(ConnectorExecutionError):
     """The local transport abandoned an attempt before it observed an outcome."""
@@ -775,9 +776,7 @@ def _validate_http_url(url: str) -> SplitResult:
     except UnicodeError as error:
         raise ConnectorExecutionError("http connector request.url is invalid") from error
     if len(url_bytes) > MAX_HTTP_URL_BYTES:
-        raise ConnectorExecutionError(
-            f"http connector request URL exceeds {MAX_HTTP_URL_BYTES} bytes"
-        )
+        raise _http_url_too_large()
     if any(character in url for character in "\r\n\x00"):
         raise ConnectorExecutionError("http connector request.url is invalid")
     parsed, _, _ = _http_authority(url, "http connector request.url")
@@ -944,7 +943,8 @@ def _mapped_http_request(request_spec: Dict[str, Any], context: object, *, check
     if body_mapped:
         if original_body is not None and not isinstance(original_body, dict):
             raise ConnectorExecutionError(
-                "http connector request.body must be an object when body input_mapping is used"
+                "http connector request.body must be an object when body input_mapping is used",
+                mapping_issue="http_body_parent_invalid",
             )
         # JSON documents have no shared container identities. Direct Python
         # callers can supply aliases/cycles or non-JSON objects; retain their
@@ -972,15 +972,14 @@ def _mapped_http_request(request_spec: Dict[str, Any], context: object, *, check
             value = _json_pointer_get(context_root, mapping["from"])
             if value is _MISSING:
                 if mapping["required"]:
-                    raise ConnectorExecutionError(f"required input mapping value missing: {mapping['from']}")
+                    raise ConnectorExecutionError(f"required input mapping value missing: {mapping['from']}",
+                                                  mapping_issue="required_mapping_input_missing")
                 continue
             if mapping["target_kind"] == "body":
                 if not use_overlay:
                     _json_pointer_set_body(body, mapping["to"], copy.deepcopy(value))
                 elif not overlay.set(_json_pointer_tokens(mapping["to"])[1:], value):
-                    raise ConnectorExecutionError(
-                        f"input mapping target parent is not an object: /body/{overlay.invalid_token}"
-                    )
+                    raise _http_body_parent_invalid(overlay.invalid_token)
             else:
                 query_value = _query_string_value(value)
                 query_parts = _replace_query_parameter(query_parts or [], mapping["query_key"], query_value)
@@ -1054,8 +1053,14 @@ def _query_string_value(value: object) -> str:
         if encoded is not None:
             return encoded
     raise ConnectorExecutionError(
-        "http connector query input mapping value must be a string, number, or boolean"
+        "http connector query input mapping value must be a string, number, or boolean",
+        mapping_issue="http_query_value_invalid",
     )
+
+
+def _http_body_parent_invalid(token):
+    return ConnectorExecutionError(f"input mapping target parent is not an object: /body/{token}",
+                                   mapping_issue="http_body_parent_invalid")
 
 
 def _json_pointer_set_body(body: Dict[str, Any], pointer: str, value: object) -> None:
@@ -1069,7 +1074,7 @@ def _json_pointer_set_body(body: Dict[str, Any], pointer: str, value: object) ->
             existing = {}
             current[token] = existing
         if not isinstance(existing, dict):
-            raise ConnectorExecutionError(f"input mapping target parent is not an object: /body/{token}")
+            raise _http_body_parent_invalid(token)
         current = existing
     current[tokens[-1]] = value
 
@@ -1089,9 +1094,13 @@ def _timeout_seconds(value: object) -> float:
 
 class _HttpRequestBodyTooLarge(ConnectorExecutionError):
     def __init__(self):
-        super().__init__(f"http connector request body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes")
+        super().__init__(f"http connector request body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes",
+                         mapping_issue="http_body_too_large")
 
 
+def _http_url_too_large():
+    return ConnectorExecutionError(f"http connector request URL exceeds {MAX_HTTP_URL_BYTES} bytes",
+                                   mapping_issue="http_url_too_large")
 
 
 def _validated_http_request_host(url: str) -> str:
@@ -1148,14 +1157,14 @@ def _bounded_query_url(parsed, parts):
         # Percent encoding never produces fewer bytes than source characters.
         # This avoids encoding a single arbitrarily large mapped value first.
         if len(key) > MAX_HTTP_URL_BYTES or len(value) > MAX_HTTP_URL_BYTES:
-            raise ConnectorExecutionError(f"http connector request URL exceeds {MAX_HTTP_URL_BYTES} bytes")
+            raise _http_url_too_large()
         try:
             encoded = urlencode([(key, value)], doseq=True)
         except UnicodeError:
             raise ConnectorExecutionError("http connector query input mapping must be valid UTF-8") from None
         size += len(encoded) + (1 if encoded_parts else 0)
         if size > MAX_HTTP_URL_BYTES:
-            raise ConnectorExecutionError(f"http connector request URL exceeds {MAX_HTTP_URL_BYTES} bytes")
+            raise _http_url_too_large()
         encoded_parts.append(encoded)
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, '&'.join(encoded_parts), parsed.fragment))
 
