@@ -8,12 +8,11 @@ import sqlite3
 import stat
 import time
 
-from .state_layout import runtime_database
 from ._sqlite_access import sqlite_connection
 from .control_plane import (
     _reconcile_audit_page, MAX_RUN_AUDIT_PAGE_ITEMS, build_run_audit_page, run_audit_page_position,
 )
-from .state_layout import STATE_LAYOUT_MARKER, validate_current_state_marker
+from .state_layout import STATE_LAYOUT_MARKER, component_databases, inspect_state_layout, validate_current_state_marker
 from .storage import _sqlite_read_snapshot
 
 
@@ -137,8 +136,8 @@ def _with_offline_audit_snapshots(state_dir: Path, evaluate):
 
 def _with_run_audit_snapshots(state_dir: Path, evaluate, *, stopped: bool, expected_identity=None):
     root = Path(state_dir)
-    paths = tuple(dict.fromkeys(runtime_database(root, name) for name in
-                                ("runs.sqlite3", "control.sqlite3", "scheduler.sqlite3")))
+    layout = inspect_state_layout(root)
+    paths = tuple(dict.fromkeys(component_databases(root, layout)))
     changed = ("offline run audit state changed during scan; stop writers and restart the scan" if stopped
                else "live run audit state changed during scan")
 
@@ -150,7 +149,8 @@ def _with_run_audit_snapshots(state_dir: Path, evaluate, *, stopped: bool, expec
         before = identities()
         if not stopped and before[0] != expected_identity:
             raise _RunAuditScanRefusal(changed)
-        validate_current_state_marker(root)
+        if validate_current_state_marker(root)["state_layout_version"] != layout:
+            raise _RunAuditScanRefusal(changed)
         with ExitStack() as stack:
             # A live scheduler renews its lease independently. Watch the
             # identity of its database, not its data_version; the scan only
@@ -172,7 +172,7 @@ def _with_run_audit_snapshots(state_dir: Path, evaluate, *, stopped: bool, expec
             # Compare each connection's own version after leaving its snapshot.
             # An observed commit invalidates even a partial report and its cursor.
             if ((stopped and _has_active_lease(scheduler)) or _data_versions(connections) != versions
-                    or identities() != before):
+                    or identities() != before or inspect_state_layout(root) != layout):
                 raise _RunAuditScanRefusal(changed)
             return result
     except _RunAuditScanRefusal:

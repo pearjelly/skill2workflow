@@ -573,8 +573,8 @@ python3 scripts/reproducible_build.py --work-dir /tmp/skill2workflow-reproducibl
 
 The same run emits `release-artifact-manifest.json` and
 `release-artifact-sbom.json`, public value-free archive/member integrity and
-SPDX inventory companions for release review. The dedicated CI artifact gate
-repeats this package qualification on Python 3.14.
+SPDX inventory companions for release review. The CI artifact gate requires both
+parts of the Python 3.14 qualification to pass on the same wheel.
 
 For a packaged data change, record the new complete layout in
 `scripts/release_manifest.py` and run `tests.test_release_manifest`.

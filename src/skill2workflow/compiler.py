@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import copy
 from graphlib import CycleError, TopologicalSorter
+from itertools import chain
 from typing import Any, Dict, List, Set
 
 from ._deadlines import MAX_ACTIVE_TIMEOUT_MS, MAX_NODE_TIMEOUT_MS, MAX_WORKFLOW_TIMEOUT_MS
@@ -433,15 +434,15 @@ def _validate_workflow_document(workflow: object, legacy_diagnostics: bool) -> L
             decisions.get(key, {}).values(), child_entries(node))
         for key, node in node_map.items()
     }
-    pairs, labelled = _validate_edges(edges, node_map, successors, decisions, errors)
-    _validate_transition_edges(node_map, pairs, labelled, decisions, node_index_map, errors)
+    matched = _validate_edges(edges, node_map, successors, decisions, errors)
+    _validate_transition_edges(node_map, matched, decisions, node_index_map, errors)
     if workflow.get("schema_version") == "0.3.0" and not errors:
-        errors.extend(guard_errors(workflow, node_map))
-        errors.extend(dag_diagnostics(workflow, node_map, successors, pairs, typed_errors))
-    if workflow.get("schema_version") in ("0.2.0", "0.3.0"):
-        _validate_dag_dependencies(node_map, successors, entry, node_index_map, errors)
+        errors.extend(guard_errors(workflow, node_map, decision_routes=decisions))
+        errors.extend(dag_diagnostics(workflow, node_map, successors, matched, typed_errors))
+    single_entry_dag = (workflow.get("schema_version") in ("0.2.0", "0.3.0")
+                        and _validate_dag_dependencies(node_map, successors, entry, node_index_map, errors))
 
-    if entry in node_map:
+    if entry in node_map and not single_entry_dag:
         reachable = _reachable_nodes(successors, str(entry))
         unreachable = sorted(set(node_map) - reachable)
         if unreachable:
@@ -472,85 +473,62 @@ def _validate_edges(
     successors, decisions,
     errors: List[ValidationError],
 ):
-    edge_pairs, labelled = set(), set()
+    matched: set[tuple[object, ...]] = set()
     for index, edge in enumerate(edges):
         if not isinstance(edge, dict):
             errors.append(_validation_error("edge_not_object", "all edges must be objects", ["edges", index]))
             continue
 
         edge_id = str(edge.get("id") or "<missing edge id>")
-        source = edge.get("from")
-        target = edge.get("to")
-
+        source, target = edge.get("from"), edge.get("to")
         if source not in node_map:
-            errors.append(
-                _validation_error(
-                    "edge_source_missing",
-                    f"{edge_id}.from references missing node {source}",
-                    ["edges", index, "from"],
-                )
-            )
+            errors.append(_validation_error("edge_source_missing", f"{edge_id}.from references missing node {source}",
+                                            ["edges", index, "from"]))
         if target not in node_map:
-            errors.append(
-                _validation_error(
-                    "edge_target_missing",
-                    f"{edge_id}.to references missing node {target}",
-                    ["edges", index, "to"],
-                )
-            )
-        if source in node_map and node_map[source].get("type") in {"end", "failure"}:
-            errors.append(
-                _validation_error(
-                    "terminal_edge_source",
-                    f"{edge_id} must not originate from terminal node {source}",
-                    ["edges", index, "from"],
-                )
-            )
+            errors.append(_validation_error("edge_target_missing", f"{edge_id}.to references missing node {target}",
+                                            ["edges", index, "to"]))
+        if source not in node_map:
+            continue
+        if node_map[source].get("type") in {"end", "failure"}:
+            errors.append(_validation_error("terminal_edge_source", f"{edge_id} must not originate from terminal node {source}",
+                                            ["edges", index, "from"]))
+        if target not in node_map:
+            continue
 
-        if source in node_map and target in node_map:
+        # Ordinary transitions bind a pair. Each decision port needs its own
+        # evidence even when several ports point to the same destination.
+        matched.add((source, target))
+        if source in decisions:
             label = edge.get("label")
-            if isinstance(label, str):
-                labelled.add((source, target, label))
-            if source in decisions and (not isinstance(label, str) or decisions[source].get(label) != target):
+            if isinstance(label, str) and decisions[source].get(label) == target:
+                matched.add((source, target, label))
+            else:
                 errors.append(_validation_error(
                     "decision_edge_invalid", "decision edge label must identify its branch/default destination", ["edges", index],
                 ))
-            edge_pairs.add((source, target))
-            if target not in successors[source]:
-                errors.append(
-                    _validation_error(
-                        "edge_not_declared_by_transition",
-                        f"{edge_id} from {source} to {target} is not declared by node transitions",
-                        ["edges", index],
-                    )
-                )
-
-    return edge_pairs, labelled
+        if target not in successors[source]:
+            errors.append(_validation_error("edge_not_declared_by_transition",
+                                            f"{edge_id} from {source} to {target} is not declared by node transitions",
+                                            ["edges", index]))
+    return matched
 
 
-def _validate_transition_edges(node_map, edge_pairs, labelled, decisions, node_index_map, errors):
-    for node_id, node in node_map.items():
+def _validate_transition_edges(node_map, matched, decisions, indexes, errors):
+    required: tuple[object, ...]
+    for source, node in node_map.items():
         if node.get("type") in {"end", "failure"}:
             continue
-        for key in TRANSITION_FIELDS:
-            target = node.get(key)
-            if target is None or target not in node_map:
-                continue
-            if (node_id, target) not in edge_pairs:
-                errors.append(
-                    _validation_error(
-                        "transition_edge_missing",
-                        f"{node_id}.{key} must have matching edge to {target}",
-                        ["nodes", node_index_map.get(node_id, 0), key],
-                    )
-                )
-
-        for label, target in decisions.get(node_id, {}).items():
-            if target in node_map and (node_id, target, label) not in labelled:
-                errors.append(_validation_error(
-                    "transition_edge_missing", f"{node_id}.{label} must have matching edge to {target}",
-                    ["nodes", node_index_map[node_id], label],
-                ))
+        ports = decisions.get(source, {})
+        for field in chain(TRANSITION_FIELDS, ports):
+            if field in ports:
+                target = ports[field]
+                required = (source, target, field)
+            else:
+                target = node.get(field)
+                required = (source, target)
+            if target is not None and target in node_map and required not in matched:
+                errors.append(_validation_error("transition_edge_missing", f"{source}.{field} must have matching edge to {target}",
+                                                ["nodes", indexes[source], field]))
 
 
 def _validate_connector_binding(
@@ -729,32 +707,41 @@ def _step_resolver(steps, step_ids):
 
 
 def _validate_dag_dependencies(node_map, successors, entry, indexes, errors):
+    """Check dependencies and report whether the DAG itself proves full reachability."""
     parents: dict[str, set[str]] = {key: set() for key in node_map}
     for source, destinations in successors.items():
         for target in destinations:
             if target in parents:
                 parents[target].add(source)
+    topology = TopologicalSorter(parents)
     try:
-        ordered = list(TopologicalSorter(parents).static_order())
+        topology.prepare()
     except CycleError:
         errors.append(_validation_error("workflow_cycle", "Workflow DSL 0.2.0 requires a DAG", ["nodes"]))
-        return
+        return False
+    roots = topology.get_ready()
+    # Every node in a finite DAG is reachable from a root.
+    single_entry = type(entry) is str and roots == (entry,)
 
     agents = {key: node["requires"] for key, node in node_map.items()
               if isinstance(node.get("connector"), dict) and node["connector"].get("kind") == "agent"
               and isinstance(node.get("requires"), list) and node["requires"]}
     if not agents or entry not in node_map:
-        return
+        return single_entry
     # Only named output dependencies can be observed by an agent. Keeping every
     # ancestor here would take quadratic memory even for a simple step chain.
     required = {key for values in agents.values() for key in values if isinstance(key, str)}
     dominators: dict[str, set[str]] = {}
-    for key in ordered:
-        sources = parents[key]
-        available = set.intersection(*(dominators[source] for source in sources)) if sources else set()
-        if key in required:
-            available.add(key)
-        dominators[key] = available
+    ready = roots
+    while ready:
+        for key in ready:
+            sources = parents[key]
+            available = set.intersection(*(dominators[source] for source in sources)) if sources else set()
+            if key in required:
+                available.add(key)
+            dominators[key] = available
+        topology.done(*ready)
+        ready = topology.get_ready()
     for node_id, requires in agents.items():
         for dependency_index, dependency in enumerate(requires):
             if not isinstance(dependency, str) or dependency not in node_map:
@@ -767,6 +754,7 @@ def _validate_dag_dependencies(node_map, successors, entry, indexes, errors):
                 code, "agent requires an existing output dependency on every incoming path",
                 ["nodes", indexes[node_id], "requires", dependency_index],
             ))
+    return single_entry
 
 
 def _compile_extended_graph(workflow, steps):

@@ -111,11 +111,30 @@ class ContinuousIntegrationContractTests(TestCase):
         self.assertIn("postgres", jobs["integrations"]["services"])
         self.assertIn("npm run bundle:verify", commands(jobs["workspace-assets"]))
         self.assertNotIn("needs", jobs["workspace-assets"])
-        for name in ("artifact-gates", "installed-journeys"):
+        for name in ("artifact-qualification", "installed-journeys"):
             self.assertEqual(jobs[name]["needs"], "reproducibility")
             downloaded = [step["with"]["name"] for step in jobs[name]["steps"] if "download-artifact" in step.get("uses", "")]
             self.assertEqual(downloaded, ["skill2workflow-wheelhouse-linux"])
-        self.assertIn("tests.e2e.test_installed_quickstart", commands(jobs["artifact-gates"]))
+        qualification = jobs["artifact-qualification"]
+        self.assertEqual(qualification["strategy"]["matrix"]["checks"], ["runtime", "operator"])
+        self.assertFalse(qualification["strategy"]["fail-fast"])
+        runtime, operator, receipt = qualification["steps"][-3:]
+        self.assertEqual(runtime["if"], "matrix.checks == 'runtime'")
+        self.assertIn("--checks runtime", runtime["run"])
+        self.assertEqual(operator["if"], "matrix.checks == 'operator'")
+        self.assertIn("tests.e2e.test_installed_quickstart", operator["run"])
+        self.assertEqual(operator["env"]["SKILL2WORKFLOW_QUICKSTART_CHECKS"], "operator")
+        self.assertEqual(receipt["with"]["name"], "package-qualification-${{ matrix.checks }}")
+        self.assertEqual(receipt["with"]["if-no-files-found"], "error")
+        self.assertTrue(receipt["with"]["overwrite"])
+        release_gate = jobs["artifact-gates"]
+        self.assertEqual(release_gate["name"], "release artifact gates")
+        self.assertEqual(release_gate["needs"], "artifact-qualification")
+        self.assertEqual(release_gate["if"], "${{ always() }}")
+        self.assertEqual(release_gate["steps"][0]["env"]["QUALIFICATION_RESULT"], "${{ needs.artifact-qualification.result }}")
+        self.assertEqual(release_gate["steps"][0]["run"], 'test "$QUALIFICATION_RESULT" = success')
+        self.assertEqual(release_gate["steps"][1]["with"]["pattern"], "package-qualification-*")
+        self.assertIn("release_artifact_sha256", commands(release_gate))
         journeys = commands(jobs["installed-journeys"])
         for stage in ("--from-release", "npm run check:source", "tests/compat/installed.py enterprise", "editor_http_browser_smoke.py",
                       "tests/compat/installed.py browser", "secret_hygiene.py"):
@@ -131,9 +150,9 @@ class ContinuousIntegrationContractTests(TestCase):
         self.assertEqual(artifact["with"]["name"], "workspace-${{ github.sha }}")
         self.assertEqual(set(artifact["with"]["path"].split()), {"web/assets/vendor.js", "web/assets/workspace.js"})
         for name in ("test", "integrations", "docker-service", "user-journey-gates",
-                     "reproducibility", "installed-journeys", "artifact-gates"):
+                     "reproducibility", "installed-journeys", "artifact-qualification"):
             self.assertIn("./.github/actions/checkout-workspace", [step.get("uses") for step in jobs[name]["steps"]])
-            dependency = "reproducibility" if name in ("installed-journeys", "artifact-gates") else "workspace-assets"
+            dependency = "reproducibility" if name in ("installed-journeys", "artifact-qualification") else "workspace-assets"
             self.assertEqual(jobs[name]["needs"], dependency)
         action = yaml.safe_load((ROOT / ".github/actions/checkout-workspace/action.yml").read_text())
         download, check = action["runs"]["steps"]

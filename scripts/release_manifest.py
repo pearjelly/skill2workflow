@@ -254,6 +254,16 @@ def verify_current_wheel_sources(manifest: Dict[str, object], repo: Path) -> Non
             raise RuntimeError(f"wheel payload differs from checkout: {path.relative_to(repo).as_posix()}")
 
 
+def qualification_receipt(scope, digest):
+    """Identify the installed wheel and the checks completed by this one runner."""
+    if scope not in ("all", "operator", "runtime") or not isinstance(digest, str) or len(digest) != 64 or any(
+        char not in "0123456789abcdef" for char in digest
+    ):
+        raise ValueError("invalid package qualification scope or digest")
+    return {"schema_version": "skill2workflow-package-qualification-0.1.0", "scope": scope,
+            "status": "passed", "release_artifact_sha256": digest}
+
+
 def write_release_manifest(output: Path, manifest: Dict[str, object]) -> None:
     """Atomically write one public JSON manifest without exposing source paths."""
 

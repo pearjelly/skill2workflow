@@ -11,6 +11,8 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from scripts.skill2workflow_testing.service import linear_workflow
+
 from skill2workflow.backup import create_state_backup, restore_state_backup, verify_state_backup
 from skill2workflow.backup import _backup_database, _validate_runtime_state
 from skill2workflow._directory_publish import publish_directory
@@ -639,23 +641,7 @@ def _populate_state(state_dir: Path, *, split: bool = False):
     if split:
         write_state_layout_marker(state_dir, layout=SPLIT_STATE_LAYOUT_VERSION)
     control = LocalControlPlane(state_dir, storage="sqlite")
-    workflow = {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_upgrade",
-            "name": "Upgrade state",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}
-        ],
-    }
+    workflow = linear_workflow("workflow_upgrade", "Upgrade state")
     control.publish_workflow(workflow)
     control.trigger_workflow(
         {

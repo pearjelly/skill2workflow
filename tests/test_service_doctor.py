@@ -296,6 +296,33 @@ class ServiceDoctorTests(TestCase):
             "code": "address_unavailable",
         })
 
+    def test_doctor_refuses_a_different_layout_from_the_one_it_admitted(self):
+        from skill2workflow import service
+        from skill2workflow.state_layout import SPLIT_STATE_LAYOUT_VERSION, write_state_layout_marker
+        from tests.test_state_migration import _populate_state
+
+        with TemporaryDirectory() as tmp:
+            initialized = initialize_service_workspace(Path(tmp) / "runtime", port=0)
+            cfg = Path(initialized["config_file"])
+            state = Path(load_service_config(cfg).state_dir)
+            _populate_state(state)
+            service.mark_service_state_initialized(state)
+            marker = state / "state-layout.json"
+            unified_marker = marker.replace(Path(tmp) / "unified-marker")
+            write_state_layout_marker(state, layout=SPLIT_STATE_LAYOUT_VERSION)
+            _populate_state(state)
+            service.mark_service_state_initialized(state)
+            check = service.inspect_state_backup_readiness
+
+            def cutover(*args, **kwargs):
+                unified_marker.replace(marker)
+                return check(*args, **kwargs)
+
+            with patch.object(service, "inspect_state_backup_readiness", side_effect=cutover):
+                report = diagnose_service(cfg, check_bind=False)
+            self.assertEqual(report["checks"][3], {"id": "state", "status": "failed", "code": "invalid"})
+            self.assertEqual(diagnose_service(cfg, check_bind=False)["status"], "ready")
+
     def test_real_process_smoke_proves_read_only_failure_diagnostics(self):
         check_workspace_smoke(self, "service_doctor_smoke.py", 30, private=("secret",))
 

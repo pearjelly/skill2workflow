@@ -40,6 +40,7 @@ _run_offline_pip = wheel_build.run_offline_pip
 try:
     from release_manifest import (
         inspect_release_wheel,
+        qualification_receipt,
         read_release_receipt,
         same_receipt,
         verify_current_wheel_sources,
@@ -49,6 +50,7 @@ try:
 except ImportError:  # pragma: no cover - exercised when imported as scripts.package_smoke
     from scripts.release_manifest import (
         inspect_release_wheel,
+        qualification_receipt,
         read_release_receipt,
         same_receipt,
         verify_current_wheel_sources,
@@ -173,7 +175,7 @@ REQUIRED_CONSOLE_COMMANDS = (
 
 def run_package_smoke(repo_root: Path, work_dir: Path = DEFAULT_WORK_DIR, reset: bool = True, *,
                       stage_progress: bool = False, build_wheelhouse: Optional[Path] = None,
-                      prepare_wheel=None, from_release=None, install_only=False) -> Dict[str, object]:
+                      prepare_wheel=None, from_release=None, install_only=False, checks="all") -> Dict[str, object]:
     started = time.monotonic()
 
     def mark(stage: str) -> None:
@@ -182,6 +184,8 @@ def run_package_smoke(repo_root: Path, work_dir: Path = DEFAULT_WORK_DIR, reset:
 
     mark("workspace")
     repo_root = Path(repo_root).resolve()
+    if checks not in ("all", "operator", "runtime") or (checks != "all" and (not from_release or install_only or prepare_wheel)):
+        raise ValueError("a partial qualification scope requires --from-release and cannot use --install-only")
     if prepare_wheel and from_release or install_only and not from_release:
         raise ValueError("choose one release input; --install-only requires --from-release")
     for supplied in (prepare_wheel, from_release):
@@ -191,8 +195,13 @@ def run_package_smoke(repo_root: Path, work_dir: Path = DEFAULT_WORK_DIR, reset:
                 raise ValueError("release input and qualification workspace must be separate")
     wheel_links = wheel_build.build_wheel_links(build_wheelhouse, work_dir) if build_wheelhouse is not None else None
     with wheel_build.smoke_workspace_session(repo_root, work_dir, kind='package', reset=reset) as workspace:
+        receipt_path = workspace / "qualification.json"
+        receipt_path.unlink(missing_ok=True)
         result = _run_package_in_workspace(repo_root, workspace, mark, wheel_links, build_wheelhouse,
-                                           prepare_wheel, from_release, install_only)
+                                           prepare_wheel, from_release, install_only, checks)
+        if checks != "all":
+            result["qualification_scope"] = checks
+            write_release_manifest(receipt_path, qualification_receipt(checks, result["release_artifact_sha256"]))
     mark("report-ready")
     return result
 
@@ -230,7 +239,7 @@ def _check_build_tools(source: Path) -> Dict[str, str]:
 
 def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[str], None],
                               wheel_links: Optional[List[str]], input_wheels: Optional[Path],
-                              prepare_wheel=None, from_release=None, install_only=False) -> Dict[str, object]:
+                              prepare_wheel=None, from_release=None, install_only=False, checks="all") -> Dict[str, object]:
     build_venv_dir = work_dir / "build-venv"
     venv_dir = work_dir / "venv"
     release_dir = Path(from_release).resolve() if from_release else work_dir
@@ -340,7 +349,11 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
             raise ValueError("shared release CycloneDX inventory differs from the offline installation")
     else:
         write_release_sbom(runtime_receipt, runtime_sbom)
-    if prepare_wheel or install_only:
+    if checks == "runtime":
+        mark("installed-runtime")
+        _qualify_isolated_checks(("installed runtime and trigger qualification failed",
+                                  _installed_runtime_checks(repo_root, python_bin, console_script, isolated_dir)))
+    if prepare_wheel or install_only or checks == "runtime":
         return {"ok": True, "wheel": str(wheel), "release_artifact_sha256": release_manifest["artifact"]["sha256"],
                 "offline_wheelhouse": str(wheel_dir), "runtime_sbom": str(runtime_receipt),
                 "console_script": str(console_script), "python": str(python_bin), "install_mode": "wheel"}
@@ -443,8 +456,9 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
     )
     mark("live-ui")
     _qualify_installed_live_ui(repo_root, python_bin, console_script, isolated_dir, bootstrap_secret_path)
-    mark("runtime-and-authoring")
-    quickstart_input_checks = _qualify_installed_runtime_and_authoring(repo_root, python_bin, console_script, isolated_dir)
+    mark("runtime-and-authoring" if checks == "all" else "authoring")
+    quickstart_input_checks = _qualify_installed_runtime_and_authoring(
+        repo_root, python_bin, console_script, isolated_dir, include_runtime=checks == "all")
     # The static exclusion check temporarily writes under the installed asset root.
     mark("static-ui")
     _qualify_installed_ui_static(repo_root, console_script, isolated_dir)
@@ -564,7 +578,11 @@ def main(argv=None) -> int:
                         help="Qualify an existing offline release against this checkout without rebuilding it.")
     parser.add_argument("--install-only", action="store_true",
                         help="Stop after verifying and installing --from-release for an independent installed drill.")
+    parser.add_argument("--checks", choices=("all", "operator", "runtime"), default="all",
+                        help="For a shared release, run all checks or one independently reported qualification group.")
     args = parser.parse_args(argv)
+    if args.check_build_tools and args.checks != "all":
+        parser.error("--checks requires installed wheel qualification")
 
     if args.check_build_tools is not None:
         result = _check_build_tools(args.check_build_tools)
@@ -573,7 +591,7 @@ def main(argv=None) -> int:
                                    stage_progress=args.stage_progress,
                                    build_wheelhouse=wheel_build.configured_wheelhouse(),
                                    prepare_wheel=args.prepare_wheel, from_release=args.from_release,
-                                   install_only=args.install_only)
+                                   install_only=args.install_only, checks=args.checks)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
@@ -1055,7 +1073,7 @@ _qualify_installed_skill_versions = _installed_drill(
                           "pinned_runs", "quickstart", "ui", "invalid_source"), True))
 
 
-def _qualify_installed_runtime_and_authoring(repo_root: Path, python_bin: Path, console_script: Path, isolated_dir: Path) -> dict:
+def _qualify_installed_runtime_and_authoring(repo_root: Path, python_bin: Path, console_script: Path, isolated_dir: Path, *, include_runtime=True) -> dict:
     args = (repo_root, console_script, isolated_dir)
     quickstart_input_checks = {}
     authoring = (
@@ -1066,7 +1084,7 @@ def _qualify_installed_runtime_and_authoring(repo_root: Path, python_bin: Path, 
     )
     # Each drill owns its workspace and listeners. Start authoring as slots
     # free up even while the last runtime check is still running.
-    runtime = _installed_runtime_checks(repo_root, python_bin, console_script, isolated_dir)
+    runtime = _installed_runtime_checks(repo_root, python_bin, console_script, isolated_dir) if include_runtime else ()
     _qualify_isolated_checks(
         ("installed runtime and trigger qualification failed", runtime),
         ("installed authoring journey qualification failed", authoring),

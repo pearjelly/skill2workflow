@@ -27,6 +27,7 @@ from scripts.skill2workflow_testing.process import process_groups_available as _
 from scripts.skill2workflow_testing.process import pipe_chunks, remaining_budget, stop_owned_group
 from scripts import _wheel_build
 from scripts.quickstart_input_smoke import require_input_checks
+from scripts.release_manifest import qualification_receipt, read_release_receipt, same_receipt
 from scripts.smoke_http_fixture import LoopbackPeer
 
 
@@ -186,12 +187,35 @@ def _capture_package_streams(process, selector, command, deadline, diagnostics):
     return captured
 
 
+def _quickstart_checks(release):
+    scope = os.environ.get("SKILL2WORKFLOW_QUICKSTART_CHECKS")
+    if scope is None:
+        return "all"
+    if not release or scope not in ("all", "operator"):
+        raise ValueError("invalid quickstart package qualification scope")
+    return scope
+
+
+def _check_package_qualification(report, package_work, release, scope):
+    manifest = read_release_receipt(release / "release-artifact-manifest.json")
+    artifact = manifest.get("artifact") if isinstance(manifest, dict) else None
+    expected = qualification_receipt(scope, artifact.get("sha256") if isinstance(artifact, dict) else None)
+    if (not isinstance(report, dict) or report.get("ok") is not True or report.get("qualification_scope", "all") != scope
+            or report.get("release_artifact_sha256") != expected["release_artifact_sha256"]):
+        raise ValueError("quickstart package qualification does not match the requested scope and wheel")
+    if scope != "all" and not same_receipt(expected, read_release_receipt(package_work / "qualification.json")):
+        raise ValueError("invalid quickstart package qualification receipt")
+
+
 def _run_package_process(repo_root, package_work, deadline, diagnostics):
     command = [sys.executable, str(repo_root / 'scripts' / 'package_smoke.py'),
                '--work-dir', str(package_work)]
     release = os.environ.get("SKILL2WORKFLOW_QUICKSTART_RELEASE")
+    scope = _quickstart_checks(release)
     if release:
         command.extend(["--from-release", release])
+    if scope != "all":
+        command.extend(["--checks", scope])
     if diagnostics is not None:
         command.append('--stage-progress')
     try:
@@ -251,6 +275,8 @@ def run_quickstart_smoke(
 
 def _run_quickstart_in_workspace(repo_root: Path, work_dir: Path, *, package_diagnostics=False) -> Dict[str, object]:
     package_work = work_dir / "package"
+    release = os.environ.get("SKILL2WORKFLOW_QUICKSTART_RELEASE")
+    scope = _quickstart_checks(release)
     if package_diagnostics:
         package = _run_package_qualification(repo_root, package_work,
                                              diagnostic_dir=work_dir / 'package-diagnostics')
@@ -258,7 +284,9 @@ def _run_quickstart_in_workspace(repo_root: Path, work_dir: Path, *, package_dia
         package = _run_package_qualification(repo_root, package_work)
     if package.returncode != 0:
         raise RuntimeError("quickstart wheel qualification failed")
-    return _run_installed_quickstart(work_dir, json.loads(package.stdout))
+    report = json.loads(package.stdout)
+    _check_package_qualification(report, package_work, Path(release) if release else package_work, scope)
+    return _run_installed_quickstart(work_dir, report)
 
 
 def _run_installed_quickstart(work_dir: Path, package_result: dict) -> Dict[str, object]:

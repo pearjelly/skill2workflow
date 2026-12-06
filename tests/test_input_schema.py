@@ -5,6 +5,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+from scripts.skill2workflow_testing.service import linear_workflow
+
 from skill2workflow.compiler import validate_workflow, validate_workflow_structured
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.input_schema import (
@@ -300,22 +302,8 @@ def _amount_schema(limit):
 
 
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_input_contract",
-            "name": "Input contract",
-            "description": "Input contract test fixture",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_end", "from": "start", "to": "end", "condition": None, "label": "next"}
-        ],
-        "input_schema": _input_schema(),
-    }
+    workflow = linear_workflow("workflow_input_contract", "Input contract")
+    workflow["workflow"]["description"] = "Input contract test fixture"
+    workflow["edges"][0]["condition"] = None
+    workflow["input_schema"] = _input_schema()
+    return workflow

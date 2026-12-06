@@ -10,6 +10,21 @@ from skill2workflow.api.app import create_app
 
 
 class ExportedContractTests(TestCase):
+    def test_stdlib_workspace_catalog_matches_every_versioned_runtime_model_in_order(self):
+        from skill2workflow.domain.schema import workflow_schema
+        from skill2workflow.example_skills import EXAMPLE_WORKFLOW_NAMES
+
+        root = Path(__file__).resolve().parents[1]
+        with TemporaryDirectory() as directory:
+            output = subprocess.check_output(
+                [sys.executable, "-I", "-S", str(root / "scripts/workspace_catalog.py")], cwd=directory,
+            )
+        types = {}
+        for version in ("0.1.0", "0.2.0", "0.3.0"):
+            node = workflow_schema(version)["$defs"]["node"]
+            types[version] = list(node["discriminator"]["mapping"]) if "discriminator" in node else node["properties"]["type"]["enum"]
+        self.assertEqual(json.loads(output), {"examples": list(EXAMPLE_WORKFLOW_NAMES), "nodeTypes": types})
+
     def test_standalone_contracts_export_to_an_independent_directory(self):
         from skill2workflow.api.__main__ import openapi_bytes
         from scripts.response_schemas import responses

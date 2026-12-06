@@ -127,18 +127,18 @@ class RunEventPageTests(TestCase):
         with TemporaryDirectory() as tmp:
             c, _, first = _control(Path(tmp))
             rid, store = first["run_id"], c.executor.store
-            original, changes = storage._sqlite_connection, []
+            original, changes = storage.sqlite_connection, []
             with _wal_writer(store.db_path, _approve_in_wal_writer) as advance:
                 @contextmanager
-                def pinned(path, *, read_only=False):
-                    self.assertTrue(read_only)
-                    with original(path, read_only=True) as db:
+                def pinned(path, *, mode):
+                    self.assertEqual(mode, "ro")
+                    with original(path, mode=mode) as db:
                         def during_page(sql):
                             if not changes and "from run_events" in sql.lower():
                                 changes.append(advance(Path(tmp), rid))
                         db.set_trace_callback(during_page)
                         yield db
-                with patch.object(storage, "_sqlite_connection", pinned):
+                with patch.object(storage, "sqlite_connection", pinned):
                     page = build_event_page(store, rid, limit=1, before_sequence=None)
             self.assertEqual(changes, [("gate_two", ["effect_one"])])
             self.assertEqual((page["window"]["total"], page["events"][-1]["node_id"]), (3, "gate_one"))

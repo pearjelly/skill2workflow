@@ -11,6 +11,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from skill2workflow._sqlite_access import native_existing_file
+
 
 SCHEMA_VERSION = "skill2workflow-sqlite-lock-probe-0.1.0"
 WAL_READ_SCHEMA_VERSION = "skill2workflow-sqlite-wal-read-probe-0.1.0"
@@ -111,7 +116,7 @@ def _mixed_workload(database, iterations, report):
         try:
             while completed < iterations and not stop.is_set():
                 if operation == "read":
-                    with _open_read_only(database) as reader:
+                    with native_existing_file(database, timeout=_WAL_WAIT_SECONDS) as reader:
                         _counter_value(reader)
                 else:
                     with closing(sqlite3.connect(database, timeout=_WAL_WAIT_SECONDS)) as writer, writer:
@@ -215,25 +220,21 @@ def _integrity(connection):
     return "ok" if connection.execute("pragma integrity_check").fetchone() == ("ok",) else "failed"
 
 
-def _open_read_only(database):
-    return closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=_WAL_WAIT_SECONDS))
-
-
 def _read_cold_wal(database):
-    with _open_read_only(database) as reader:
+    with native_existing_file(database, timeout=_WAL_WAIT_SECONDS) as reader:
         if _counter_value(reader) != (1,):
             raise ValueError("unexpected cold WAL counter")
 
 
 def _probe_live_wal(database, result):
     with _wal_writer(database) as commit:
-        with _open_read_only(database) as reader:
+        with native_existing_file(database, timeout=_WAL_WAIT_SECONDS) as reader:
             reader.execute("begin")
             original = _counter_value(reader)
             commit(2)
             result["snapshot_stable"] = original == (1,) and _counter_value(reader) == original
             reader.rollback()
-        with _open_read_only(database) as reader:
+        with native_existing_file(database, timeout=_WAL_WAIT_SECONDS) as reader:
             result["fresh_read_sees_commit"] = _counter_value(reader) == (2,)
             result["integrity"] = _integrity(reader)
     if not result["snapshot_stable"] or not result["fresh_read_sees_commit"] or result["integrity"] != "ok":
@@ -277,11 +278,7 @@ def _iterations(value):
 
 
 def main(argv=None):
-    if __package__:
-        from .cli import main as run_command
-    else:
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-        from skill2workflow.cli import main as run_command
+    from skill2workflow.cli import main as run_command
     return run_command(["sqlite-lock-probe", *(sys.argv[1:] if argv is None else argv)])
 
 

@@ -1012,14 +1012,13 @@ class LocalControlPlane:
     ) -> Dict[str, int]:
         """Expire waiting deadlines and reconcile their terminal audit evidence."""
 
+        def terminal(state):
+            return _workflow_timeout_audit_event(state, str(state.get("workflow_id", "workflow")),
+                                                 str(state.get("workflow_version", "0.1.0")))
+
         if self._unified:
-            return self.executor.store.expire_and_audit(
-                self.executor._now() if now is None else now, limit,
-                lambda state: _workflow_timeout_audit_event(
-                    state, str(state.get("workflow_id", "workflow")), str(state.get("workflow_version", "0.1.0"))
-                ),
-                write_guard,
-            )
+            return self.executor.store.expire_and_audit(self.executor._now() if now is None else now,
+                                                         limit, terminal, write_guard)
         guard_options = {"write_guard": write_guard} if write_guard is not None else {}
         expired = self.executor.expire_workflow_deadlines(now=now, limit=limit, **guard_options)
         candidates = {
@@ -1034,25 +1033,20 @@ class LocalControlPlane:
         )
         for run_id in historical_ids:
             candidates.setdefault(run_id, None)
+        # Older writers recorded their own terminal timestamp. Check the
+        # lifecycle before decoding old states and once more under the writer.
+        recorded = self.store.recorded_lifecycles([(run_id, "run_failed") for run_id in candidates])
         audit_events = []
         for run_id, state in candidates.items():
-            # Older versions could emit the same terminal type with another
-            # timestamp. Preserve that evidence rather than adding a second.
-            if self.store.audit_event_type_exists_for_run(run_id, "run_failed"):
+            if (run_id, "run_failed") in recorded:
                 continue
             if state is None:
                 state = self.executor.get_run(run_id)
                 if (state.get("run_id") != run_id or state.get("status") != "failed"
                         or state.get("error_code") != "workflow_timeout"):
                     continue
-            audit_events.append(
-                _workflow_timeout_audit_event(
-                    state,
-                    str(state.get("workflow_id", "workflow")),
-                    str(state.get("workflow_version", "0.1.0")),
-                )
-            )
-        self._append_missing_audit_events(audit_events, **guard_options)
+            audit_events.append(terminal(state))
+        self.store.append_lifecycle_if_missing(audit_events, write_guard=write_guard)
         if write_guard is not None:
             write_guard()
         self._workflow_timeout_audit_after = next_after
@@ -1579,15 +1573,9 @@ def _last_run_event_timestamp(state: RunState, event_type: str) -> str:
 def _workflow_timeout_audit_event(
     state: RunState, workflow_id: str, workflow_version: str
 ) -> AuditEvent:
-    event = {
-        "type": "run_failed",
-        "run_id": str(state.get("run_id", "")),
-        "workflow_id": str(workflow_id),
-        "workflow_version": str(workflow_version),
-        "timestamp": _last_run_event_timestamp(state, "run_failed") or _now(),
-        "error_code": "workflow_timeout",
-    }
-    return event
+    scope = _run_audit_scope(state, str(workflow_id), str(workflow_version))
+    return {"type": "run_failed", **scope, "timestamp": _last_run_event_timestamp(state, "run_failed") or _now(),
+            "error_code": "workflow_timeout"}
 
 
 def _last_run_event_index(state: RunState, event_type: str) -> Optional[int]:

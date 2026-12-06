@@ -13,6 +13,8 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from scripts.skill2workflow_testing.service import approval_workflow
+
 from skill2workflow.connectors import (
     EXTERNAL_CONNECTOR_DURABLE_FAILURE,
     ConnectorExecutionError,
@@ -385,34 +387,7 @@ class ExecutorTests(TestCase):
         self.assertEqual(runtime.calls, 1)
 
     def test_run_pauses_at_human_gate_and_resume_completes(self):
-        workflow = {
-            "schema_version": "0.1.0",
-            "workflow": {
-                "id": "workflow_approval",
-                "name": "approval",
-                "version": "0.1.0",
-                "status": "published",
-            },
-            "entry": "start",
-            "nodes": [
-                {
-                    "id": "start",
-                    "type": "start",
-                    "title": "Start",
-                    "on_success": "review",
-                },
-                {
-                    "id": "review",
-                    "type": "human_gate",
-                    "title": "Review",
-                    "on_success": "end",
-                    "on_failure": "failure",
-                },
-                {"id": "failure", "type": "failure", "title": "Failure"},
-                {"id": "end", "type": "end", "title": "End"},
-            ],
-            "edges": [],
-        }
+        workflow = _approval_workflow()
 
         with TemporaryDirectory() as tmp:
             executor = LocalExecutor(Path(tmp))
@@ -1227,34 +1202,10 @@ class _FailingConnectorRuntime:
 
 
 def _approval_workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_approval",
-            "name": "approval",
-            "version": "0.1.0",
-            "status": "published",
-        },
-        "entry": "start",
-        "nodes": [
-            {
-                "id": "start",
-                "type": "start",
-                "title": "Start",
-                "on_success": "review",
-            },
-            {
-                "id": "review",
-                "type": "human_gate",
-                "title": "Review",
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [],
-    }
+    workflow = approval_workflow("workflow_approval", "approval")
+    workflow["workflow"]["status"] = "published"
+    workflow["edges"] = []
+    return workflow
 
 
 def _http_connector_workflow(url: str):

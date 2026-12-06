@@ -41,10 +41,19 @@ def database_names(layout: str):
     return (UNIFIED_DATABASE,) if layout == CURRENT_STATE_LAYOUT_VERSION else _DATABASES
 
 
+def component_database(root, layout, name):
+    return root / (UNIFIED_DATABASE if layout == CURRENT_STATE_LAYOUT_VERSION else name)
+
+
+def component_databases(root, layout):
+    """Resolve logical domains together, in runtime lock order, against one marker."""
+    return tuple(component_database(root, layout, name) for name in ("runs.sqlite3", "control.sqlite3", "scheduler.sqlite3"))
+
+
 def runtime_database(root: Path, split_name: str, *, initialize=False) -> Path:
     """Resolve a physical file for a versioned runtime or a split rollback copy."""
     layout = ensure_current_state_layout(root) if initialize else inspect_state_layout(root)
-    return root / (UNIFIED_DATABASE if layout == CURRENT_STATE_LAYOUT_VERSION else split_name)
+    return component_database(root, layout, split_name)
 
 
 def inspect_state_layout(state_dir: Path) -> str:
@@ -87,17 +96,22 @@ def ensure_current_state_layout(state_dir: Path) -> str:
 
 
 def ensure_service_state_layout(state_dir: Path) -> None:
+    inspect_service_layout(state_dir)
+
+
+def inspect_service_layout(state_dir: Path) -> str:
     """Reject incompatible or partial existing state before service initialization."""
 
     root = Path(state_dir)
     layout, marker = _inspect_layout(root)
     if layout == EMPTY_STATE_LAYOUT:
-        return
+        return layout
     if layout == LEGACY_STATE_LAYOUT_VERSION:
         raise ValueError(
             "legacy SQLite state requires an explicit state-upgrade into a new directory"
         )
     _check_database_files(root, marker, required=marker["service_initialized"])
+    return layout if marker["service_initialized"] else EMPTY_STATE_LAYOUT
 
 
 def _check_database_files(root, marker, *, required):

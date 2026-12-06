@@ -29,7 +29,7 @@ from ._sqlite_access import _RuntimeConnection, SQLiteRuntimeConnections, sqlite
 from ._deadlines import ACTIVE_CLOCK, WORKFLOW_CLOCK, DEADLINES, clear_clocks, expired_deadline, parse_timestamp
 from ._visit_limit import VISIT_LIMIT_CODE, recorded_visit_limit
 from .artifact_io import inspect_workflow_artifact, workflow_artifact_issue
-from .state_layout import UNIFIED_DATABASE, runtime_database, validate_current_state_marker
+from .state_layout import UNIFIED_DATABASE, component_database, runtime_database, validate_current_state_marker
 
 
 RunState = Dict[str, object]
@@ -140,18 +140,24 @@ class _SQLiteStore(SQLWorkspaceStore):
     def __init__(self, state_dir: Path, *, read_only: bool = False, _runtime=None):
         self.state_dir = Path(state_dir)
         self.read_only = read_only
-        self.db_path = _runtime.path if _runtime is not None else runtime_database(self.state_dir, self.split_name, initialize=not read_only)
-        self._runtime = _runtime or SQLiteRuntimeConnections(self.db_path)
         if read_only:
-            _validate_read_only_database(self.state_dir, self.db_path)
-        elif _runtime is None:
+            # SQLite opens by name in a trusted local workspace. Select and
+            # validate the physical component against the same marker.
+            layout = validate_current_state_marker(self.state_dir)["state_layout_version"]
+            self.db_path = _runtime.path if _runtime is not None else component_database(self.state_dir, layout, self.split_name)
+            if not stat.S_ISREG(self.db_path.lstat().st_mode):
+                raise ValueError("read-only SQLite database must be a regular file")
+        else:
+            self.db_path = _runtime.path if _runtime is not None else runtime_database(self.state_dir, self.split_name, initialize=True)
+        self._runtime = _runtime or SQLiteRuntimeConnections(self.db_path)
+        if not read_only and _runtime is None:
             self._initialize()
 
     def _schema_writer(self, connection):
         return self._writer() if connection is None else nullcontext(connection)
 
     def _read_connection(self):
-        return _sqlite_connection(self.db_path, read_only=True)
+        return sqlite_connection(self.db_path, mode="ro")
 
     def _connection(self):
         return self._read_connection() if self.read_only else self._runtime.connection()
@@ -1153,12 +1159,7 @@ class SqliteControlStore(_SQLiteStore):
     def audit_event_type_exists_for_run(self, run_id: str, event_type: str) -> bool:
         """Check one run/event projection without loading audit payloads."""
 
-        with self._connection() as connection:
-            row = connection.execute(
-                "select 1 from audit_events where run_id = ? and event_type = ? limit 1",
-                (str(run_id), str(event_type)),
-            ).fetchone()
-        return row is not None
+        return bool(self.recorded_lifecycles([(str(run_id), str(event_type))]))
 
     def save_index(self, index: Dict[str, WorkflowRecord]) -> None:
         records = [_registry_values(key, record) for key, record in index.items()]
@@ -1341,19 +1342,30 @@ class SqliteControlStore(_SQLiteStore):
 
         self._write_audit_batch(events, present=present, write_guard=write_guard)
 
+    def recorded_lifecycles(self, keys):
+        """Read existing (run_id, event_type) pairs without decoding audit payloads."""
+        if not keys:
+            return set()
+        seen = set()
+        with self._connection() as db:
+            # A split deadline sweep may combine two pages. Keep every query
+            # below SQLite's historical 999-parameter limit.
+            for offset in range(0, len(keys), 400):
+                batch = keys[offset:offset + 400]
+                values = ", ".join("(?, ?)" for _ in batch)
+                seen.update(db.execute(f"""with wanted(run_id, kind) as (values {values})
+                    select run_id, kind from wanted w where exists (
+                        select 1 from audit_events a where a.run_id=w.run_id and a.event_type=w.kind)""",
+                    [value for key in batch for value in key]).fetchall())
+        return seen
+
     def append_lifecycle_if_missing(self, events, *, write_guard=None):
         """Repair one lifecycle occurrence per run and type, regardless of historical writer timestamp."""
         if not events:
             return 0
         keys = [(event["run_id"], event["type"]) for event in events]
-        with self._connection() as db:
-            # The caller has at most one recovery page. Seek each pair through the index in one round trip.
-            values = ", ".join("(?, ?)" for _ in keys)
-            seen = set(db.execute(f"""with wanted(run_id, kind) as (values {values})
-                select run_id, kind from wanted w where exists (
-                    select 1 from audit_events a where a.run_id=w.run_id and a.event_type=w.kind)""",
-                [value for key in keys for value in key]).fetchall())
-        missing = [event for key, event in zip(keys, events, strict=True) if key not in seen]
+        recorded = self.recorded_lifecycles(keys)
+        missing = [event for key, event in zip(keys, events, strict=True) if key not in recorded]
         return self._write_audit_batch(missing, present=_lifecycle_recorded, write_guard=write_guard) if missing else 0
 
     def _write_audit_batch(self, events, *, present=None, write_guard=None):
@@ -1606,22 +1618,6 @@ def verify_audit_integrity(database: Path) -> Dict[str, object]:
 
     with sqlite_connection(Path(database), mode="ro") as connection:
         return _verify_audit_integrity_connection(connection)
-
-
-def _validate_read_only_database(state_dir: Path, db_path: Path) -> None:
-    """Require existing current state without repairing or initializing it.
-
-    The caller must control a stable trusted local path. SQLite opens by path;
-    this check is not a descriptor-bound defense against concurrent replacement.
-    """
-
-    validate_current_state_marker(state_dir)
-    if not stat.S_ISREG(db_path.lstat().st_mode):
-        raise ValueError("read-only SQLite database must be a regular file")
-
-
-def _sqlite_connection(db_path: Path, *, read_only: bool = False):
-    return sqlite_connection(db_path, mode="ro" if read_only else "rwc")
 
 
 def _group_event_counts(connection, run_ids, table, event_type):

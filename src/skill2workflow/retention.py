@@ -24,7 +24,7 @@ from ._json_values import canonical_json_checksum
 from ._directory_publish import publish_directory, staged_directory
 from ._sqlite_access import SQLiteRuntimeConnections, sqlite_connection, sqlite_mode_guard
 from .backup import _create_state_backup, _manifest_entry, inspect_state_backup_readiness, _verify_retained_snapshot
-from .state_layout import CURRENT_STATE_LAYOUT_VERSION, UNIFIED_DATABASE, VERSIONED_LAYOUTS, inspect_state_layout, runtime_database
+from .state_layout import CURRENT_STATE_LAYOUT_VERSION, UNIFIED_DATABASE, VERSIONED_LAYOUTS, inspect_state_layout, component_databases
 from .storage import _append_audit_connection, _audit_digest, _decode_audit_event, _ensure_audit_integrity_schema, verify_audit_integrity
 
 
@@ -145,8 +145,7 @@ def _retention_counts(db, settings, *, live, timestamp, audit="", schedule="", m
 
 def _copy_retention_counts(source, settings, now_epoch):
     """Use one read-only snapshot, attaching split-layout ledgers in runtime lock order."""
-    runs, control, scheduler = (runtime_database(source, name) for name in
-                                ("runs.sqlite3", "control.sqlite3", "scheduler.sqlite3"))
+    runs, control, scheduler = component_databases(source, inspect_state_layout(source))
     with ExitStack() as stack:
         for path in dict.fromkeys((runs, control, scheduler)):
             stack.enter_context(sqlite_mode_guard(path, read_only=True))
@@ -306,9 +305,7 @@ def _purge_retained_copy(state_dir, settings, policy_digest, databases=None):
         if databases is not None:
             databases[path.name].update(_manifest_entry(state_dir, path.name, "sqlite"))
 
-    run_database = runtime_database(state_dir, "runs.sqlite3")
-    control_database = runtime_database(state_dir, "control.sqlite3")
-    scheduler_database = runtime_database(state_dir, "scheduler.sqlite3")
+    run_database, control_database, scheduler_database = component_databases(state_dir, inspect_state_layout(state_dir))
     if run_database == control_database:
         with sqlite_connection(control_database, mode="ro") as db:
             linked = _retention_links.exists(db)

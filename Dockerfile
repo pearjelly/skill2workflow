@@ -5,11 +5,12 @@ COPY requirements-runtime.txt ./
 RUN python -m pip install --no-cache-dir "setuptools>=77.0.1" \
     && python -m pip download --only-binary=:all: --require-hashes -r requirements-runtime.txt -d /wheelhouse
 
-FROM build-tools AS catalog
-RUN python -m pip install --no-index --find-links=/wheelhouse --require-hashes -r requirements-runtime.txt
-COPY src ./src
-COPY scripts/export_contracts.py scripts/response_schemas.py ./scripts/
-RUN python scripts/export_contracts.py --workspace-catalog > /catalog.json
+FROM python:3.14-slim-bookworm AS catalog
+WORKDIR /build
+COPY src/skill2workflow/__init__.py src/skill2workflow/example_skills.py ./src/skill2workflow/
+COPY schemas/workflow.schema.json schemas/workflow-0.2.0.schema.json schemas/workflow-0.3.0.schema.json ./schemas/
+COPY scripts/workspace_catalog.py ./scripts/
+RUN python -I -S scripts/workspace_catalog.py > /catalog.json
 
 FROM node:24-bookworm-slim AS compiled
 WORKDIR /web

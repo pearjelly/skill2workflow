@@ -13,13 +13,12 @@ from skill2workflow.domain.schema import workflow_schema
 from skill2workflow.domain.config import ServiceDocument
 from skill2workflow.domain.recurring import IntervalDefinition, CalendarDefinition
 from skill2workflow.domain.backup import BackupManifest, WorkspaceBackupManifest
-from skill2workflow.example_skills import EXAMPLE_WORKFLOW_NAMES
+from scripts.workspace_catalog import WORKFLOW_SCHEMAS, workspace_catalog
 from skill2workflow.frontmatter import MAX_DIAGNOSTIC_LINE, compile_diagnostic_profiles
 from skill2workflow.state_layout import MARKER
 from skill2workflow.domain.retention import BackupPolicy, LegacyPolicy, CancellationPolicy, CurrentPolicy
 from pydantic import TypeAdapter
 
-WORKFLOW_VERSIONS = ("0.1.0", "0.2.0", "0.3.0")
 SCHEMA_DIRECTORY = ROOT / "schemas"
 # Retain the stable repository path used by offline snapshot consumers.
 SNAPSHOT_SCHEMA = "control-snapshot-0.1.0.schema.json"
@@ -88,17 +87,6 @@ def service_config_schema():
                       "skill2workflow self-hosted service configuration")
 
 
-def workspace_catalog():
-    node_types = {}
-    for version in WORKFLOW_VERSIONS:
-        node = workflow_schema(version)["$defs"]["node"]
-        if "discriminator" in node:
-            node_types[version] = list(node["discriminator"]["mapping"])
-        else:
-            node_types[version] = node["properties"]["type"]["enum"]
-    return {"examples": EXAMPLE_WORKFLOW_NAMES, "nodeTypes": node_types}
-
-
 def checkout_projections(response_schemas):
     schemas = {SNAPSHOT_SCHEMA: response_schemas[SNAPSHOT_SCHEMA]}
     schemas.update(retention_schemas())
@@ -107,8 +95,7 @@ def checkout_projections(response_schemas):
     marker_name = "state-layout-marker-0.1.0.schema.json"
     schemas[marker_name] = standalone(MARKER.json_schema(), marker_name, "skill2workflow SQLite state layout marker")
     schemas["service-config-0.2.0.schema.json"] = service_config_schema()
-    for version in WORKFLOW_VERSIONS:
-        name = "workflow.schema.json" if version == "0.1.0" else f"workflow-{version}.schema.json"
+    for version, name in WORKFLOW_SCHEMAS.items():
         schemas[name] = workflow_schema(version)
     return schemas
 

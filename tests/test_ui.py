@@ -11,6 +11,8 @@ from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
+from scripts.skill2workflow_testing.service import linear_workflow
+
 from skill2workflow.cli import main
 from skill2workflow.ui import find_ui_root, serve_ui
 from tests.support.workflows import assert_numbered_skill_review, numbered_skill_source
@@ -303,21 +305,10 @@ class UiTests(TestCase):
 
     def test_ui_server_validation_does_not_echo_workflow_values(self):
         secret_marker = "private authoring text must not be echoed"
-        workflow = {
-            "schema_version": "0.1.0",
-            "workflow": {
-                "id": "workflow_private",
-                "name": secret_marker,
-                "version": "0.1.0",
-                "status": "draft",
-            },
-            "entry": "start",
-            "nodes": [
-                {"id": "start", "type": "start", "title": secret_marker, "on_success": "missing"},
-                {"id": "end", "type": "end", "title": "end"},
-            ],
-            "edges": [],
-        }
+        workflow = linear_workflow("workflow_private", secret_marker, start_title=secret_marker)
+        workflow["nodes"][0]["on_success"] = "missing"
+        workflow["nodes"][-1]["title"] = "end"
+        workflow["edges"] = []
         raw = self.local_response("workflow-validations", {"workflow": workflow})
         result = json.loads(raw)
         self.assertFalse(result["valid"])

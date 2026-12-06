@@ -7,6 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+from tests.support.workflows import approval_then_http
+
 from skill2workflow.cli import main
 from skill2workflow.explain import (
     MAX_WORKFLOW_EXPLANATION_BYTES,
@@ -190,76 +192,21 @@ class WorkflowExplanationTests(TestCase):
 
 
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_explain",
-            "name": "private name should not be copied",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "customer_id": {"type": "string"},
-                "private_field": {"type": "string"},
-            },
-            "required": ["customer_id"],
-            "additionalProperties": False,
-        },
-        "nodes": [
-            {
-                "id": "start",
-                "type": "start",
-                "title": "Start",
-                "on_success": "review",
-            },
-            {
-                "id": "review",
-                "type": "human_gate",
-                "title": "Review",
-                "on_success": "call_api",
-                "on_failure": "failure",
-                "retry": {"max_attempts": 0},
-            },
-            {
-                "id": "call_api",
-                "type": "tool_call",
-                "title": "Call endpoint",
-                "on_success": "end",
-                "on_failure": "failure",
-                "timeout_ms": 2500,
-                "retry": {"max_attempts": 2, "backoff_ms": 100},
-                "connector": {
-                    "id": "http",
-                    "kind": "http",
-                    "credentials": [{"handle": "private-credential"}],
-                    "request": {
-                        "method": "POST",
-                        "url": "https://private.example/secret",
-                        "headers": {"Authorization": "Bearer private-header"},
-                        "body": {"value": "private-body"},
-                        "input_mapping": [
-                            {"from": "/input/customer_id", "to": "/body/customer_id"}
-                        ],
-                    },
-                },
-                "action": {"instruction": "do-not-copy"},
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "e1", "from": "start", "to": "review", "label": "next"},
-            {"id": "e2", "from": "review", "to": "call_api", "label": "next"},
-            {"id": "e3", "from": "review", "to": "failure", "label": "failure", "condition": {"expr": "secret"}},
-            {"id": "e4", "from": "call_api", "to": "end", "label": "next"},
-            {"id": "e5", "from": "call_api", "to": "failure", "label": "failure", "condition": {"expr": "secret"}},
-        ],
-        "policies": {
-            "default_retry": {"max_attempts": 1, "backoff_ms": 50},
-            "default_timeout_ms": 300000,
-            "workflow_timeout_ms": 600000,
-        },
-    }
+    workflow = approval_then_http("workflow_explain", "private name should not be copied", "Call endpoint", {
+        "id": "http", "kind": "http", "credentials": [{"handle": "private-credential"}],
+        "request": {"method": "POST", "url": "https://private.example/secret",
+                    "headers": {"Authorization": "Bearer private-header"}, "body": {"value": "private-body"},
+                    "input_mapping": [{"from": "/input/customer_id", "to": "/body/customer_id"}]},
+    }, edge_ids=("e1", "e2", "e3", "e4", "e5"))
+    workflow["nodes"][1]["retry"] = {"max_attempts": 0}
+    workflow["nodes"][2].update(timeout_ms=2500, retry={"max_attempts": 2, "backoff_ms": 100},
+                                action={"instruction": "do-not-copy"})
+    for edge in workflow["edges"]:
+        if edge["label"] == "failure":
+            edge["condition"] = {"expr": "secret"}
+    workflow["input_schema"] = {"type": "object", "properties": {
+        "customer_id": {"type": "string"}, "private_field": {"type": "string"},
+    }, "required": ["customer_id"], "additionalProperties": False}
+    workflow["policies"] = {"default_retry": {"max_attempts": 1, "backoff_ms": 50},
+                            "default_timeout_ms": 300000, "workflow_timeout_ms": 600000}
+    return workflow

@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 import subprocess
 import sys
 from pathlib import Path
@@ -94,6 +95,53 @@ class OfflineRunAuditScanTests(TestCase):
             self.assertEqual((code, output), (1, ''))
             self.assertIn('state changed during scan', errors)
             self.assertNotIn(tmp, errors)
+
+    def test_layout_cutover_during_admission_never_certifies_the_previous_database(self):
+        from skill2workflow import run_audit_scan
+        from skill2workflow.control_plane import LocalControlPlane
+        from skill2workflow.state_layout import SPLIT_STATE_LAYOUT_VERSION, write_state_layout_marker
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config, control, seed, _ = _fixture(root)
+            state = config.state_dir
+            control.executor.store.save({**seed, "run_id": "run_unified_gap"})
+            control.close()
+            RecurringScheduleStore(state)._connections.close()
+            marker = state / "state-layout.json"
+            unified = marker.replace(root / "unified-marker")
+            write_state_layout_marker(state, layout=SPLIT_STATE_LAYOUT_VERSION)
+            with closing(LocalControlPlane(state)):
+                RecurringScheduleStore(state)._connections.close()
+            self.assertEqual(run_audit_scan.scan_offline_run_audit(state)["status"], "clean")
+            identify = run_audit_scan._identity
+
+            def switch_before_identity(path, mode):
+                if unified.exists():
+                    unified.replace(marker)
+                return identify(path, mode)
+
+            with patch.object(run_audit_scan, "_identity", side_effect=switch_before_identity):
+                code, output, errors = _invoke(_command(state))
+            self.assertEqual((code, output), (1, ""))
+            self.assertIn("state changed during scan", errors)
+            self.assertEqual(run_audit_scan.scan_offline_run_audit(state)["status"], "attention")
+
+            # Editing the marker in place between pinned reads preserves its inode.
+            # The returned report must still describe the configured database.
+            page = run_audit_scan.build_run_audit_page
+            def switch_during_read(*args, **kwargs):
+                result = page(*args, **kwargs)
+                contents = json.loads(marker.read_bytes())
+                contents["state_layout_version"] = SPLIT_STATE_LAYOUT_VERSION
+                marker.write_text(json.dumps(contents), encoding="utf-8")
+                return result
+
+            with patch.object(run_audit_scan, "build_run_audit_page", side_effect=switch_during_read):
+                code, output, errors = _invoke(_command(state))
+            self.assertEqual((code, output), (1, ""))
+            self.assertIn("state changed during scan", errors)
+            self.assertEqual(run_audit_scan.scan_offline_run_audit(state)["status"], "clean")
 
     def test_replaced_marker_is_not_accepted_even_with_the_same_contents(self):
         from skill2workflow import run_audit_scan

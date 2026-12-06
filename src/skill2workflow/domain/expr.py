@@ -119,9 +119,10 @@ def condition_matches(condition, context):
     return _match_atom(condition, context)
 
 
-def guard_errors(workflow, node_ids):
+def guard_errors(workflow, node_ids, *, decision_routes=None):
     """Validate enforced guards while preserving description-only declarations."""
     guards = {}
+    routes = dict(decision_routes or {})
     errors = []
 
     def issue(code, path):
@@ -154,7 +155,9 @@ def guard_errors(workflow, node_ids):
             check(edge["condition"], ["edges", i, "condition"])
             label = edge.get("label")
             if is_route_label(label):
-                routes = dict(declared_routes(node_ids[edge["from"]]))
-                if routes.get(label) != edge["to"]:
+                source = edge["from"]
+                if source not in routes:
+                    routes[source] = dict(declared_routes(node_ids[source]))
+                if routes[source].get(label) != edge["to"]:
                     issue("guard_edge_label_invalid", ["edges", i, "label"])
     return errors

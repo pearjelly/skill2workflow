@@ -372,7 +372,8 @@ class DockerSelfHostTests(TestCase):
         schema = PACKAGED_SERVICE_CONFIG_SCHEMA.removeprefix(prefix)
         self.assertIn(f"COPY {schema} ./schemas/", dockerfile)
         self.assertIn("COPY examples/skills ./examples/skills", dockerfile)
-        for folder, files in (("schemas", {schema}), ("examples/skills", {
+        catalog = {"schemas/workflow.schema.json", "schemas/workflow-0.2.0.schema.json", "schemas/workflow-0.3.0.schema.json"}
+        for folder, files in (("schemas", {schema} | catalog), ("examples/skills", {
                 item.removeprefix(prefix) for item in PACKAGED_EXAMPLE_SKILL_FILES})):
             denied = rules.index(folder + "/**")
             self.assertEqual({rule[1:] for rule in rules[denied + 1:]

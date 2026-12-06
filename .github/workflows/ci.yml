@@ -240,20 +240,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.14"
       - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Install the locked Python and Node build inputs
-        run: |
-          npm ci --prefix web --no-audit --no-fund &
-          npm_pid=$!
-          python -m pip install --require-hashes -r requirements-runtime.txt
-          wait "$npm_pid"
+      - run: npm ci --prefix web --no-audit --no-fund
       - run: npm run bundle:verify --prefix web
       - name: Verify remaining tracked browser assets
         run: |
@@ -269,9 +261,18 @@ jobs:
           overwrite: true
           retention-days: 7
 
-  artifact-gates:
-    name: release artifact gates
+  artifact-qualification:
+    name: release wheel ${{ matrix.checks }}
     needs: reproducibility
+    strategy:
+      fail-fast: false
+      matrix:
+        checks: [runtime, operator]
+        include:
+          - checks: runtime
+            receipt: package/qualification.json
+          - checks: operator
+            receipt: smoke/package/qualification.json
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -286,11 +287,61 @@ jobs:
           name: skill2workflow-wheelhouse-linux
           path: ${{ runner.temp }}/prepared-release
       - uses: ./.github/actions/checkout-workspace
-      - name: Qualify wheel and run installed quickstart
+      - if: matrix.checks == 'runtime'
+        name: Qualify installed runtime
+        run: python scripts/package_smoke.py --from-release "$RUNNER_TEMP/prepared-release" --checks runtime --work-dir "$RUNNER_TEMP/package"
+      - if: matrix.checks == 'operator'
+        name: Qualify installed operator paths and quickstart
         run: PYTHONPATH=src python -m unittest tests.e2e.test_installed_quickstart -v
         env:
           SKILL2WORKFLOW_QUICKSTART_E2E_PARENT: ${{ runner.temp }}
           SKILL2WORKFLOW_QUICKSTART_RELEASE: ${{ runner.temp }}/prepared-release
+          SKILL2WORKFLOW_QUICKSTART_CHECKS: operator
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package-qualification-${{ matrix.checks }}
+          path: ${{ runner.temp }}/${{ matrix.receipt }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  artifact-gates:
+    name: release artifact gates
+    needs: artifact-qualification
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require both qualification jobs to pass
+        env:
+          QUALIFICATION_RESULT: ${{ needs.artifact-qualification.result }}
+        run: test "$QUALIFICATION_RESULT" = success
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: package-qualification-*
+          path: ${{ runner.temp }}/qualification
+      - name: Verify both receipts qualify the same release wheel
+        run: |
+          python3 - "$RUNNER_TEMP/qualification" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          digests = set()
+          for scope in ("runtime", "operator"):
+              receipt = json.loads((root / f"package-qualification-{scope}" / "qualification.json").read_bytes())
+              digest = receipt.get("release_artifact_sha256")
+              if receipt != {"schema_version": "skill2workflow-package-qualification-0.1.0",
+                             "scope": scope, "status": "passed", "release_artifact_sha256": digest}:
+                  raise SystemExit(f"invalid qualification receipt for {scope}")
+              if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                  raise SystemExit(f"missing wheel digest for {scope}")
+              digests.add(digest)
+          if len(digests) != 1:
+              raise SystemExit("qualification receipts refer to different wheels")
+          PY
 
   installed-journeys:
     name: installed ${{ matrix.suite }} journeys

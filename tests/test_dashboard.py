@@ -1,7 +1,7 @@
 import json
 import sqlite3
 from contextlib import closing
-from scripts.skill2workflow_testing.service import approval_workflow, linear_workflow
+from scripts.skill2workflow_testing.service import approval_workflow, linear_workflow, tool_workflow
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -905,38 +905,6 @@ def _approval_workflow(version: str):
 
 
 def _failing_connector_workflow(version: str):
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_connector_failure",
-            "name": "connector-failure",
-            "version": version,
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "call_api"},
-            {
-                "id": "call_api",
-                "type": "tool_call",
-                "title": "Call API",
-                "connector": {
-                    "id": "http",
-                    "kind": "http",
-                    "request": {
-                        "method": "POST",
-                        "url": "ftp://example.test/not-called",
-                    },
-                },
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_call", "from": "start", "to": "call_api", "label": "next"},
-            {"id": "edge_call_end", "from": "call_api", "to": "end", "label": "next"},
-            {"id": "edge_call_failure", "from": "call_api", "to": "failure", "label": "failure"},
-        ],
-    }
+    return tool_workflow(version, "workflow_connector_failure", "connector-failure", "call_api", "Call API", {
+        "id": "http", "kind": "http", "request": {"method": "POST", "url": "ftp://example.test/not-called"},
+    })

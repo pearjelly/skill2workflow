@@ -2,6 +2,9 @@ import json
 from pathlib import Path
 from unittest import TestCase
 
+from scripts.skill2workflow_testing.service import linear_workflow, tool_workflow
+from tests.support.workflows import invalid_step_edges
+
 from skill2workflow.compiler import (
     SKILL_COMPILE_REVIEW_SCHEMA_VERSION,
     compile_ir_to_workflow,
@@ -85,6 +88,48 @@ class CompilerTests(TestCase):
         ])
         self.assertTrue(all(row["path"][:4] == ["nodes", 1, "connector", "request"] for row in findings))
         self.assertNotIn("private-path", str(findings))
+
+    def test_guarded_decision_fanout_checks_each_port_without_rewalking_its_siblings(self):
+        class CountedBranches(list):
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+
+        condition = {"path": "/input/ready", "equals": True}
+        branches = CountedBranches([{"when": condition, "to": "end"} for _ in range(48)])
+        branches.scans = 0
+        workflow = {"schema_version": "0.3.0", "entry": "select",
+                    "workflow": {"id": "select", "name": "Select", "version": "1", "status": "draft"},
+                    "nodes": [{"id": "select", "type": "decision", "title": "Select", "branches": branches,
+                               "default": "end"}, {"id": "end", "type": "end", "title": "End"}],
+                    "edges": [{"id": label, "from": "select", "to": "end", "label": label}
+                              for label in [*(f"branch_{i}" for i in range(len(branches))), "default"]]}
+        self.assertEqual(validate_workflow_structured(workflow), [])
+        unguarded = branches.scans
+        for edge in workflow["edges"]:
+            edge["condition"] = condition
+        branches.scans = 0
+        self.assertEqual(validate_workflow_structured(workflow), [])
+        self.assertLessEqual(branches.scans, unguarded + 1)
+
+    def test_disconnected_cycles_and_multiple_roots_keep_their_ordered_diagnostics(self):
+        workflow = {"entry": "entry",
+                    "workflow": {"id": "fork", "name": "Fork", "version": "1", "status": "draft"},
+                    "nodes": [{"id": key, "type": "step", "title": key, "on_success": target}
+                              for key, target in (("first", "second"), ("second", "first"), ("entry", "done"))]
+                             + [{"id": "done", "type": "end", "title": "Done"}],
+                    "edges": [{"id": key, "from": key, "to": target}
+                              for key, target in (("first", "second"), ("second", "first"), ("entry", "done"))]}
+        for version in ("0.1.0", "0.2.0", "0.3.0"):
+            workflow["schema_version"] = version
+            with self.subTest(version=version):
+                result = validate_workflow_structured(workflow)
+                self.assertEqual([row["code"] for row in result],
+                                 ([] if version == "0.1.0" else ["workflow_cycle"]) + ["unreachable_nodes"])
+                self.assertEqual(result[-1]["message"], "unreachable nodes: first, second")
+        workflow["nodes"][1]["on_success"] = workflow["edges"][1]["to"] = "done"
+        self.assertEqual([row["message"] for row in validate_workflow_structured(workflow)],
+                         ["unreachable nodes: first, second"])
 
     def test_cycle_through_a_long_chain_has_a_structured_diagnostic(self):
         size = 1200
@@ -283,27 +328,8 @@ class CompilerTests(TestCase):
         self.assertEqual(human_node["connector"]["kind"], "manual")
 
     def test_validate_rejects_invalid_edges(self):
-        workflow = {
-            "schema_version": "0.1.0",
-            "workflow": {
-                "id": "workflow_invalid",
-                "name": "invalid",
-                "version": "0.1.0",
-                "status": "draft",
-            },
-            "entry": "start",
-            "nodes": [
-                {"id": "start", "type": "start", "title": "Start", "on_success": "step"},
-                {"id": "step", "type": "step", "title": "Step", "on_success": "end", "on_failure": "failure"},
-                {"id": "failure", "type": "failure", "title": "Failure"},
-                {"id": "end", "type": "end", "title": "End"},
-            ],
-            "edges": [
-                {"id": "edge_1", "from": "start", "to": "missing", "condition": None, "label": "next"},
-                {"id": "edge_1", "from": "step", "to": "end", "condition": None, "label": "next"},
-                {"id": "edge_extra", "from": "start", "to": "end", "condition": None, "label": "next"},
-            ],
-        }
+        workflow = invalid_step_edges()
+        workflow["edges"].append({"id": "edge_extra", "from": "start", "to": "end", "condition": None, "label": "next"})
 
         errors = validate_workflow(workflow)
 
@@ -313,24 +339,10 @@ class CompilerTests(TestCase):
         self.assertIn("edge_extra from start to end is not declared by node transitions", errors)
 
     def test_validate_rejects_end_nodes_with_outgoing_edges(self):
-        workflow = {
-            "schema_version": "0.1.0",
-            "workflow": {
-                "id": "workflow_bad_end",
-                "name": "bad-end",
-                "version": "0.1.0",
-                "status": "draft",
-            },
-            "entry": "start",
-            "nodes": [
-                {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-                {"id": "end", "type": "end", "title": "End", "on_success": "start"},
-            ],
-            "edges": [
-                {"id": "edge_1", "from": "start", "to": "end", "condition": None, "label": "next"},
-                {"id": "edge_2", "from": "end", "to": "start", "condition": None, "label": "next"},
-            ],
-        }
+        workflow = linear_workflow("workflow_bad_end", "bad-end")
+        workflow["nodes"][-1]["on_success"] = "start"
+        workflow["edges"][0].update(id="edge_1", condition=None)
+        workflow["edges"].append({"id": "edge_2", "from": "end", "to": "start", "condition": None, "label": "next"})
 
         errors = validate_workflow(workflow)
 
@@ -338,25 +350,13 @@ class CompilerTests(TestCase):
         self.assertIn("edge_2 must not originate from terminal node end", errors)
 
     def test_validate_rejects_tool_call_without_connector_binding(self):
-        workflow = {
-            "schema_version": "0.1.0",
-            "workflow": {
-                "id": "workflow_missing_connector",
-                "name": "missing-connector",
-                "version": "0.1.0",
-                "status": "draft",
-            },
-            "entry": "start",
-            "nodes": [
-                {"id": "start", "type": "start", "title": "Start", "on_success": "tool"},
-                {"id": "tool", "type": "tool_call", "title": "Call tool", "on_success": "end"},
-                {"id": "end", "type": "end", "title": "End"},
-            ],
-            "edges": [
-                {"id": "edge_start_tool", "from": "start", "to": "tool", "label": "next"},
-                {"id": "edge_tool_end", "from": "tool", "to": "end", "label": "next"},
-            ],
-        }
+        workflow = linear_workflow("workflow_missing_connector", "missing-connector")
+        workflow["nodes"][0]["on_success"] = "tool"
+        workflow["nodes"].insert(1, {"id": "tool", "type": "tool_call", "title": "Call tool", "on_success": "end"})
+        workflow["edges"] = [
+            {"id": "edge_start_tool", "from": "start", "to": "tool", "label": "next"},
+            {"id": "edge_tool_end", "from": "tool", "to": "end", "label": "next"},
+        ]
 
         errors = validate_workflow_structured(workflow)
 
@@ -495,40 +495,9 @@ class CompilerTests(TestCase):
 
 
 def _http_mapping_workflow(input_mapping):
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_mapping",
-            "name": "mapping",
-            "version": "0.1.0",
-            "status": "draft",
+    return tool_workflow("0.1.0", "workflow_mapping", "mapping", "call_api", "Call API", {
+        "id": "http", "kind": "http", "request": {
+            "method": "POST", "url": "http://127.0.0.1:8080/example",
+            "body": {"source": "static"}, "input_mapping": input_mapping,
         },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "call_api"},
-            {
-                "id": "call_api",
-                "type": "tool_call",
-                "title": "Call API",
-                "connector": {
-                    "id": "http",
-                    "kind": "http",
-                    "request": {
-                        "method": "POST",
-                        "url": "http://127.0.0.1:8080/example",
-                        "body": {"source": "static"},
-                        "input_mapping": input_mapping,
-                    },
-                },
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_call", "from": "start", "to": "call_api", "label": "next"},
-            {"id": "edge_call_end", "from": "call_api", "to": "end", "label": "next"},
-            {"id": "edge_call_failure", "from": "call_api", "to": "failure", "label": "failure"},
-        ],
-    }
+    })

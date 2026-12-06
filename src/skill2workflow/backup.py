@@ -32,7 +32,7 @@ from .security.safe_io import (existing_directory, file_identity, new_output_pat
 from ._directory_publish import publish_directory, staged_directory
 from ._cursors import decode_cursor, encode_cursor
 from ._json_values import canonical_json_checksum, is_sha256, unique_json_object
-from ._sqlite_access import sqlite_connection
+from ._sqlite_access import native_existing_file, sqlite_connection
 from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES as MAX_WORKFLOW_ARTIFACT_BYTES, read_workflow_artifact_bytes
 from .state_layout import (
     CURRENT_STATE_LAYOUT_VERSION,
@@ -550,10 +550,8 @@ def _lock_databases(
         # Older Python builds lack sqlite3_db_config. Keep a read-only snapshot
         # until the writer closes so SQLite cannot obtain its final exclusive lock.
         if preserve_wal and no_checkpoint is None:
-            reader = stack.enter_context(closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)))
-        connection = stack.enter_context(closing(sqlite3.connect(
-            path.as_uri() + "?mode=rw", uri=True, timeout=5,
-        )))
+            reader = stack.enter_context(native_existing_file(path))
+        connection = stack.enter_context(native_existing_file(path, writable=True))
         _require_source_database_identity(path, identity)
         # The fencing handle only locks the source. Closing the last read/write
         # handle would otherwise merge its WAL into the rollback copy on Linux.
@@ -593,7 +591,7 @@ def _backup_database(
     source_path: Path, destination_path: Path, identity: Optional[Tuple[int, int]],
 ) -> None:
     _require_source_database_identity(source_path, identity)
-    with closing(sqlite3.connect(source_path.as_uri() + "?mode=ro", uri=True, timeout=5)) as source:
+    with native_existing_file(source_path) as source:
         _require_source_database_identity(source_path, identity)
         with closing(sqlite3.connect(destination_path)) as destination:
             source.backup(destination)

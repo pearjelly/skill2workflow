@@ -371,6 +371,33 @@ class ControlPlaneTests(StateWorkspaceTestCase):
                 with closing(LocalControlPlane(root, storage="sqlite")) as control:
                     check_deadline_sweep_without_idle_writer(self, control)
 
+    def test_split_timeout_repair_keeps_other_writers_terminal_timestamp(self):
+        from tests.support.storage_layout import split_layout
+
+        split_layout(self.root)
+        with closing(LocalControlPlane(self.root, storage="sqlite")) as control, \
+                closing(LocalControlPlane(self.root, storage="sqlite")) as other:
+            clock = _TestClock()
+            run_id = "run_old_timeout"
+            control.executor.store.save({"run_id": run_id, "status": "waiting", "current_node": "gate",
+                                         "execution": {"workflow_timeout_ms": 5, "workflow_deadline_at": clock()},
+                                         "workflow_id": "review", "workflow_version": "1", "events": []})
+            expired, = control.executor.expire_workflow_deadlines(clock())
+            self.assertEqual(expired["run_id"], run_id)
+            historical = {"run_id": run_id, "type": "run_failed", "workflow_id": "review",
+                          "workflow_version": "1", "timestamp": "2020-01-01T01:02:03+00:00", "error_code": "workflow_timeout"}
+
+            write_batch = control.store._write_audit_batch
+            def finish_other_repair(events, **options):
+                other.store.append_audit(historical)
+                return write_batch(events, **options)
+
+            with patch.object(control.store, "_write_audit_batch", side_effect=finish_other_repair):
+                self.assertEqual(control.expire_workflow_deadlines(clock()),
+                                 {"expired_count": 0, "audit_candidate_count": 1})
+            self.assertEqual(control.list_audit_events(run_id=run_id, event_type="run_failed"), [historical])
+            self.assertEqual(control.verify_audit_integrity()["status"], "valid")
+
     def test_workflow_deadline_sweeper_reconciles_terminal_audit_and_is_idempotent(self):
         control, clock = self.control_with_deadline(_approval_workflow("8.0.0"))
         waiting = control.run_published_workflow("workflow_control", "8.0.0")

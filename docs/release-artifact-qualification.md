@@ -109,6 +109,12 @@ dependencies to independent browser and enterprise tests. Set
 qualification and the installed quickstart against that release. Each consumer
 needs its own writable work directory and a matching platform and interpreter.
 
+CI runs the runtime and operator portions of qualification on independent
+runners. The operator job also completes the installed Quickstart. Each job
+publishes its scope and the installed wheel's SHA-256 in a qualification
+receipt. The release artifact gate requires both jobs to pass and verifies that
+both receipts name the same wheel. The local command above runs the full suite.
+
 ### Installed evidence
 
 The qualifier builds the application wheel in `build-venv` and downloads

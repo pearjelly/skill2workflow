@@ -111,13 +111,7 @@ from .operational_readiness import (
     _workspace_proof_for_identity,
     validate_workspace_readiness_request as validate_workspace_readiness_request,
 )
-from .state_layout import ensure_service_state_layout, mark_service_state_initialized
-from .state_layout import (
-    VERSIONED_LAYOUTS,
-    EMPTY_STATE_LAYOUT,
-    inspect_state_layout,
-    validate_current_state_marker,
-)
+from .state_layout import EMPTY_STATE_LAYOUT, ensure_service_state_layout, inspect_service_layout, mark_service_state_initialized
 from .telemetry import RuntimeTelemetry
 from .storage import ExecutionFencedError as ExecutionFencedError
 from .service_routes import MUTATING_ROUTE_LABELS, pagination
@@ -526,15 +520,11 @@ def validate_service_state_environment(config: ServiceConfig) -> str:
     if config.storage == "postgres":
         from .persistence.postgres import inspect_workspace
         return inspect_workspace(config)
-    layout = inspect_state_layout(config.state_dir)
+    layout = inspect_service_layout(config.state_dir)
     if layout == EMPTY_STATE_LAYOUT:
         return layout
-    ensure_service_state_layout(config.state_dir)
-    marker = validate_current_state_marker(config.state_dir)
-    if not marker["service_initialized"]:
-        return EMPTY_STATE_LAYOUT
-    inspect_state_backup_readiness(config.state_dir, require_stopped=False)
-    if layout not in VERSIONED_LAYOUTS:
+    readiness = inspect_state_backup_readiness(config.state_dir, require_stopped=False)
+    if readiness["state_layout_version"] != layout:
         raise ValueError("service state layout is not current")
     return layout
 

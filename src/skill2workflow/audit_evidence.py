@@ -7,7 +7,7 @@ import sqlite3
 from pathlib import Path
 from typing import Dict
 
-from .state_layout import VERSIONED_LAYOUTS, runtime_database
+from .state_layout import VERSIONED_LAYOUTS, component_database
 from ._sqlite_access import sqlite_connection
 from pydantic import ValidationError
 
@@ -52,14 +52,14 @@ def export_audit_evidence(
     """
 
     root = Path(state_dir)
-    if (root / "audit.log.jsonl").exists() and not (runtime_database(root, "control.sqlite3")).exists():
-        raise ValueError("audit evidence export requires SQLite storage")
     layout = inspect_state_layout(root)
+    database = component_database(root, layout, "control.sqlite3")
+    if (root / "audit.log.jsonl").exists() and not database.exists():
+        raise ValueError("audit evidence export requires SQLite storage")
     if layout == LEGACY_STATE_LAYOUT_VERSION:
         raise ValueError("legacy SQLite state requires an explicit state-upgrade into a new directory")
     if layout not in VERSIONED_LAYOUTS:
         raise ValueError("audit evidence source unavailable")
-    database = runtime_database(root, "control.sqlite3")
     try:
         with sqlite_connection(database, mode="ro") as connection:
             with _sqlite_read_snapshot(connection):

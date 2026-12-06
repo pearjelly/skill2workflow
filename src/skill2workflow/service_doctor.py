@@ -22,7 +22,6 @@ from .state_layout import EMPTY_STATE_LAYOUT
 SERVICE_DOCTOR_RESULT_SCHEMA_VERSION = (
     "skill2workflow-service-doctor-result-0.1.0"
 )
-_CHECK_IDS = ("config", "auth", "credentials", "state", "bind")
 _CHECK_LABELS = {
     "config": "Configuration",
     "auth": "Ingress token file",
@@ -30,6 +29,7 @@ _CHECK_LABELS = {
     "state": "SQLite state",
     "bind": "Loopback listener",
 }
+_RUNNING_BIND = {"id": "bind", "status": "skipped", "code": "running_service"}
 _FAILURE_GUIDANCE = {
     ("config", "invalid"): "Check the supplied configuration against the service configuration guide.",
     ("auth", "unavailable"): "Check that the configured ingress token file exists and is readable by the service user.",
@@ -67,7 +67,7 @@ def _diagnose_service_with_config(config_path: Path, *, check_bind: bool, bind_w
     except (OSError, ValueError):
         return _result(
             [_check("config", "failed", "invalid")]
-            + [_check(check_id, "skipped", "blocked_by_config") for check_id in _CHECK_IDS[1:]]
+            + [_check(check_id, "skipped", "blocked_by_config") for check_id in _CHECK_LABELS if check_id != "config"]
         ), None, None
 
     checks = [_check("config", "passed", "valid")]
@@ -80,10 +80,7 @@ def _diagnose_service_with_config(config_path: Path, *, check_bind: bool, bind_w
         if tenant_state["status"] == "failed":
             state, identity = tenant_state, None
     checks.append(state)
-    if check_bind:
-        checks.append(_bind_check(config))
-    else:
-        checks.append(_check("bind", "skipped", "running_service"))
+    checks.append(_bind_check(config) if check_bind else _RUNNING_BIND.copy())
     return _result(checks, allow_running_bind_skip=not check_bind), config, identity
 
 
@@ -193,21 +190,9 @@ def _check(check_id: str, status: str, code: str) -> Dict[str, str]:
     return {"id": check_id, "status": status, "code": code}
 
 
-def _result(
-    checks: List[Dict[str, str]],
-    *,
-    allow_running_bind_skip: bool = False,
-) -> Dict[str, object]:
-    ready = all(
-        check["status"] == "passed"
-        or (
-            allow_running_bind_skip
-            and check["id"] == "bind"
-            and check["status"] == "skipped"
-            and check["code"] == "running_service"
-        )
-        for check in checks
-    )
+def _result(checks: List[Dict[str, str]], *, allow_running_bind_skip: bool = False) -> Dict[str, object]:
+    allowed_skip = _RUNNING_BIND if allow_running_bind_skip else None
+    ready = all(check["status"] == "passed" or check == allowed_skip for check in checks)
     return {
         "schema_version": SERVICE_DOCTOR_RESULT_SCHEMA_VERSION,
         "status": "ready" if ready else "not_ready",

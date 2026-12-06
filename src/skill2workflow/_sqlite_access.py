@@ -97,6 +97,12 @@ def sqlite_mode_guard(path: Path, *, read_only: bool, timeout: float = 5):
         yield
 
 
+def native_existing_file(path, *, writable=False, timeout=5):
+    """Open SQLite by URI without runtime admission, creation or an implicit transaction."""
+    mode = "rw" if writable else "ro"
+    return closing(sqlite3.connect(path.absolute().as_uri() + "?mode=" + mode, uri=True, timeout=timeout))
+
+
 @contextmanager
 def sqlite_connection(path: Path, *, mode: str = "rwc", timeout: float = 5):
     """Keep SQLite's actual open modes and transaction/close ordering intact."""
@@ -104,13 +110,9 @@ def sqlite_connection(path: Path, *, mode: str = "rwc", timeout: float = 5):
         raise ValueError("unsupported SQLite connection mode")
     path = Path(path)
     with sqlite_mode_guard(path, read_only=mode == "ro", timeout=timeout):
-        if mode == "rwc":
-            opened = sqlite3.connect(path, timeout=timeout)
-        else:
-            # URI parsing is explicit even when the SQLite build disables it
-            # by default. Do not use immutable; live readers need current state.
-            opened = sqlite3.connect(path.absolute().as_uri() + "?mode=" + mode, uri=True, timeout=timeout)
-        with closing(opened) as connection, connection:
+        opened = (closing(sqlite3.connect(path, timeout=timeout)) if mode == "rwc"
+                  else native_existing_file(path, writable=mode == "rw", timeout=timeout))
+        with opened as connection, connection:
             yield connection
 
 
