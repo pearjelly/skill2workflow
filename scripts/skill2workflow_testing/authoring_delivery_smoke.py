@@ -73,47 +73,40 @@ def _run_authoring_in_workspace(root: Path) -> Dict[str, object]:
 
     control = LocalControlPlane(state_dir, storage="sqlite")
     publication = control.publish_workflow(workflow)
-    trigger = control.trigger_workflow(
-        {
-            "workflow_id": str(publication["workflow_id"]),
-            "version": str(publication["version"]),
-            "source": "local-authoring-delivery-smoke",
-            "idempotency_key": "authoring-delivery-001",
-            "input": {},
-        }
-    )
-    run_id = str(trigger["run_id"])
-    waiting = control.get_run(run_id)
-    completed = control.resume_published_run(run_id, approved=True)
-    audit_events = control.list_audit_events(run_id=run_id)
 
-    rejected_trigger = control.trigger_workflow(
-        {
+    def decide(idempotency_key, *, approved):
+        trigger = control.trigger_workflow({
             "workflow_id": str(publication["workflow_id"]),
             "version": str(publication["version"]),
             "source": "local-authoring-delivery-smoke",
-            "idempotency_key": "authoring-delivery-002",
+            "idempotency_key": idempotency_key,
             "input": {},
-        }
-    )
-    rejected_run_id = str(rejected_trigger["run_id"])
-    rejected_waiting = control.get_run(rejected_run_id)
-    rejected = control.resume_published_run(rejected_run_id, approved=False)
-    rejected_audit_events = control.list_audit_events(run_id=rejected_run_id)
+        })
+        run_id = str(trigger["run_id"])
+        waiting = control.get_run(run_id)
+        decided = control.resume_published_run(run_id, approved=approved)
+        return waiting, decided, control.list_audit_events(run_id=run_id)
+
+    waiting, completed, audit_events = decide("authoring-delivery-001", approved=True)
+    rejected_waiting, rejected, rejected_audit_events = decide("authoring-delivery-002", approved=False)
     snapshot = build_control_snapshot(state_dir, storage="sqlite")
 
-    _write_private_json(artifacts_dir / "authoring-verification.json", authoring_verification)
-    _write_private_json(
-        artifacts_dir / "damaged-authoring-verification.json",
-        damaged_authoring_verification,
-    )
-    _write_private_json(artifacts_dir / "authoring-repair.json", authoring_repair)
-    _write_private_json(artifacts_dir / "bundle-verification.json", bundle_verification)
-    _write_private_json(artifacts_dir / "run.json", completed)
-    _write_private_json(artifacts_dir / "audit.json", audit_events)
-    _write_private_json(artifacts_dir / "rejected-run.json", rejected)
-    _write_private_json(artifacts_dir / "rejected-audit.json", rejected_audit_events)
-    _write_private_json(artifacts_dir / "control-plane-snapshot.json", snapshot)
+    artifacts = {"bundle": str(bundle)}
+    reports = {
+        "authoring_verification": ("authoring-verification.json", authoring_verification),
+        "damaged_authoring_verification": ("damaged-authoring-verification.json", damaged_authoring_verification),
+        "authoring_repair": ("authoring-repair.json", authoring_repair),
+        "bundle_verification": ("bundle-verification.json", bundle_verification),
+        "run": ("run.json", completed),
+        "audit": ("audit.json", audit_events),
+        "rejected_run": ("rejected-run.json", rejected),
+        "rejected_audit": ("rejected-audit.json", rejected_audit_events),
+        "snapshot": ("control-plane-snapshot.json", snapshot),
+    }
+    for key, (filename, report) in reports.items():
+        path = artifacts_dir / filename
+        _write_private_json(path, report)
+        artifacts[key] = str(path)
 
     checks = {
         "authoring_exported": export.get("valid") is True,
@@ -145,20 +138,7 @@ def _run_authoring_in_workspace(root: Path) -> Dict[str, object]:
         "final_run_status": str(completed.get("status") or ""),
         "rejected_initial_run_status": str(rejected_waiting.get("status") or ""),
         "rejected_final_run_status": str(rejected.get("status") or ""),
-        "artifacts": {
-            "bundle": str(bundle),
-            "authoring_verification": str(artifacts_dir / "authoring-verification.json"),
-            "damaged_authoring_verification": str(
-                artifacts_dir / "damaged-authoring-verification.json"
-            ),
-            "authoring_repair": str(artifacts_dir / "authoring-repair.json"),
-            "bundle_verification": str(artifacts_dir / "bundle-verification.json"),
-            "run": str(artifacts_dir / "run.json"),
-            "audit": str(artifacts_dir / "audit.json"),
-            "rejected_run": str(artifacts_dir / "rejected-run.json"),
-            "rejected_audit": str(artifacts_dir / "rejected-audit.json"),
-            "snapshot": str(artifacts_dir / "control-plane-snapshot.json"),
-        },
+        "artifacts": artifacts,
     }
 
 

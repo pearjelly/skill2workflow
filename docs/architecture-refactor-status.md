@@ -1,5 +1,13 @@
 # 架构重构验收记录
 
+本地创作交付演练的批准与拒绝复用同一个触发、审批和审计路径，九份报告的写入路径与回执路径从同一处产生，脚本净减 20 行。固定时钟与运行 ID 的真实工作区对照中，命令回执、Bundle、九份私有报告逐字节一致。创作交付与工作区边界共 8 项相关测试通过。
+
+提交 `bc43dbb9` 的 GitHub Actions 首次 21/21 通过。从 22:28:10 至 22:30:28 UTC 共 138 秒，较同仓库的 297 秒基线缩短 53.5%，达到 50% 门槛。仅 Python 3.10 第二分片改用 `spawn`。该分片托管执行 1,473 项，3 项条件跳过，其余通过，用时 82.24 秒。本地 Linux CPython 3.10.22 的同分片用时 56.84 秒。前一版托管滞留的成因仍待确认。[本次 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47710275501) · [基线 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47527955380) · [Python 3.10 第二分片](https://github.com/pearjelly/skill2workflow/actions/runs/47710275501/job/146274161217)
+
+五组 HTTP 测试复用回环服务夹具，修订前后各通过 77 项，保留请求阻塞、中断、超时和异常响应的演练。本地全量执行 2,946 项，29 项条件跳过，其余通过，用时 82.50 秒。两版在本地覆盖同样的 23,174 行与 7,673 条分支弧。托管分支覆盖率 83.533%（7,670/9,182），高于 79.590% 基线。核心交付代码为 45,974 行，五目录共 133,430 行。[托管覆盖率](https://github.com/pearjelly/skill2workflow/actions/runs/47710275501/job/146274740886)
+
+已下载复核发行包的 215 项文件摘要、26 份依赖、两份 SBOM、两份资格回执、两份浏览器制品、97 份 Schema 及 OpenAPI。托管发行包与两次断网构建逐字节一致，SHA-256 为 `e8441dba3906bcda67dcb0da864baa5caffcae624288e92e1f5794305e1945ff`。安装态浏览器、安装态企业旅程、Docker 与 PostgreSQL 托管作业通过。
+
 提交 `055d021c` 会在同步调用中断时取消尚未完成的后台 HTTP 请求。测试用实际 AnyIO 任务复现了旧版留下任务继续运行，修订版在离开调用窗口前发出取消并清除登记。中断演练仍使用原有 8 秒门槛，超时时记录子进程等待阶段及是否已写出核查提示。
 
 冻结版本地执行 2,946 项，29 项条件跳过，其余通过，用时 85.20 秒，分支覆盖率 83.566%（7,673/9,182）。Python 3.10 与 Linux 各执行 134 项相关测试，均有 2 项条件跳过，真实 PostgreSQL 17 通过 41 项。核对两个离线 Python 版本与托管的发行包、215 项包内摘要、26 份依赖、两种 SBOM、两份资格回执、97 份 Schema、OpenAPI 和两份浏览器制品。wheel SHA-256 为 `e8441dba3906bcda67dcb0da864baa5caffcae624288e92e1f5794305e1945ff`。首次托管运行已有 19 项通过，Python 3.10 第二分片仍滞留并已超过整条 CI 耗时门槛。[本次 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47708577458) · [滞留作业](https://github.com/pearjelly/skill2workflow/actions/runs/47708577458/job/146268841297)
