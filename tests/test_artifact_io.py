@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -6,12 +7,35 @@ from unittest.mock import patch
 from skill2workflow.artifact_io import (
     MAX_WORKFLOW_ARTIFACT_BYTES,
     encode_workflow_artifact,
+    inspect_workflow_artifact,
     read_workflow_artifact,
+    workflow_content_checksum,
 )
 from tests.support.file_races import mutate_on_open
 
 
 class WorkflowArtifactIoTests(TestCase):
+    def test_identical_artifact_reuses_digest_but_reads_fresh_documents(self):
+        document = {"workflow": {"id": "repeated-artifact-check"}, "input_schema": {"required": ["label"]}}
+        checksum = workflow_content_checksum(document)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "artifact.json"
+            path.write_bytes(encode_workflow_artifact(document))
+            with patch("skill2workflow.artifact_io.workflow_content_checksum", wraps=workflow_content_checksum) as digest:
+                first, issue = inspect_workflow_artifact(root, path, checksum)
+                self.assertIsNone(issue)
+                first["input_schema"]["required"].clear()
+                self.assertEqual(inspect_workflow_artifact(root, path, checksum), (document, None))
+                digest.assert_called_once()
+                self.assertEqual(inspect_workflow_artifact(root, path, "0" * 64), (None, "checksum_mismatch"))
+                path.write_text(json.dumps(document), encoding="utf-8")
+                self.assertEqual(inspect_workflow_artifact(root, path, checksum), (document, None))
+                path.write_text(json.dumps({**document, "input_schema": {"required": []}}), encoding="utf-8")
+                self.assertEqual(inspect_workflow_artifact(root, path, checksum), (None, "checksum_mismatch"))
+                path.write_text('{"workflow":{},"workflow":{}}', encoding="utf-8")
+                self.assertEqual(inspect_workflow_artifact(root, path, checksum), (None, "invalid_json"))
+
     def test_encode_rejects_oversized_artifact_before_installation(self):
         with self.assertRaisesRegex(
             ValueError,

@@ -13,6 +13,7 @@ from ._json_values import encode_finite_json, is_sha256, unique_json_object
 
 MAX_WORKFLOW_ARTIFACT_BYTES = 2 * 1024 * 1024
 WORKFLOW_CANDIDATE_MISMATCH = "workflow candidate checksum does not match the reviewed draft"
+_verified_document = None
 
 
 class WorkflowCandidateMismatch(ValueError):
@@ -91,13 +92,22 @@ def inspect_workflow_artifact(state_dir: Path, path: Path, checksum: str):
 
 def inspect_workflow_document(payload: str, checksum: str):
     """Check one bounded stored document against the immutable publication digest."""
+    global _verified_document
+    # Hold one exact match of immutable text and its claimed digest. Every
+    # request still reads its source and decodes a fresh document for callers.
+    key = ((payload, checksum) if type(payload) is str and type(checksum) is str
+           and len(payload) <= MAX_WORKFLOW_ARTIFACT_BYTES else None)
     try:
         workflow = json.loads(payload, object_pairs_hook=unique_json_object)
+        if key is not None and key == _verified_document:
+            return workflow, None
         actual = workflow_content_checksum(workflow)
     except (TypeError, ValueError, RecursionError):
         return None, "invalid_json"
     if not checksum or actual != checksum:
         return None, "checksum_mismatch"
+    if key is not None:
+        _verified_document = key
     return workflow, None
 
 

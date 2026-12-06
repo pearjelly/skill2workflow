@@ -204,7 +204,7 @@ def create_state_backup(
 
 
 def _create_state_backup(state_dir, output_dir, now_epoch=None, *, online=False, capture_locked=None,
-                         include_workspace_files=False, follow_schedule_links=True, retained_from=None):
+                         include_workspace_files=False, follow_schedule_links=True):
     if online and include_workspace_files:
         raise ValueError("workspace file backup requires an offline SQLite workspace")
     source, source_layout, source_databases = _backup_source(state_dir)
@@ -261,14 +261,7 @@ def _create_state_backup(state_dir, output_dir, now_epoch=None, *, online=False,
             if inspect_state_layout(source) != source_layout:
                 raise ValueError("source state layout changed during backup")
 
-        unchanged = ({entry["path"]: entry for entry in retained_from["files"] if entry["kind"] != "sqlite"}
-                     if retained_from is not None else {})
-        if retained_from is not None and (
-                {path: kind for path, kind in members.items() if kind != "sqlite"}
-                != {path: entry["kind"] for path, entry in unchanged.items()}):
-            raise ValueError("retention workspace files differ from the verified snapshot")
-        entries = [unchanged.get(path) or _manifest_entry(staging, path, kind)
-                   for path, kind in sorted(members.items())]
+        entries = [_manifest_entry(staging, path, kind) for path, kind in sorted(members.items())]
         manifest = {
             "schema_version": BACKUP_SCHEMA_VERSION,
             "state_layout_version": source_layout,
@@ -286,8 +279,6 @@ def _create_state_backup(state_dir, output_dir, now_epoch=None, *, online=False,
                             connector_inventory="connectors.json" in members)
         _write_backup_manifest(staging / "manifest.json", manifest)
         verified = _verify_backup_directory(staging)
-        if retained_from is not None:
-            _verify_backup_tree(source, _declared_members(retained_from))
     return verified
 
 
@@ -705,6 +696,11 @@ def _verify_backup_directory(backup: Path) -> Dict[str, object]:
 
 
 def _verify_backup_payload(root, manifest, *, copy_from=None):
+    _verify_backup_members(root, manifest, copy_from)
+    _verify_manifest_state(root, manifest)
+
+
+def _verify_backup_members(root, manifest, copy_from=None):
     for entry in manifest["files"]:
         relative = PurePosixPath(entry["path"])
         try:
@@ -716,10 +712,29 @@ def _verify_backup_payload(root, manifest, *, copy_from=None):
             if copy_from is not None:
                 raise ValueError("backup file changed during restore") from error
             raise
+
+
+def _verify_manifest_state(root, manifest):
     artifacts = (entry["path"] for entry in manifest["files"] if entry["kind"] == "workflow_artifact")
     _validate_runtime_state(root, expected_artifacts=artifacts, expected_layout=manifest["state_layout_version"])
     if manifest["scheduler_database_synthesized"]:
         _require_empty_synthesized_scheduler(root / "scheduler.sqlite3")
+
+
+def _verify_retained_snapshot(root, manifest):
+    """Recheck the private post-purge database and its preapproved files before publication."""
+    declared = _declared_members(manifest)
+    # A WAL fence can create and remove its sidecars. The root identity, exact
+    # membership, and the full version of every member must remain stable.
+    before = _inventory_fingerprint(root, declared, transient_root=True)
+    _, _, databases = _backup_source(root)
+    with ExitStack() as writers:
+        _lock_databases(root, writers, databases)
+        _verify_manifest_state(root, manifest)
+    # The closed files must still have their approved post-purge digests.
+    _verify_backup_members(root, manifest)
+    if _inventory_fingerprint(root, declared, transient_root=True) != before:
+        raise ValueError("retention workspace changed during verification")
 
 
 @contextmanager
@@ -778,12 +793,14 @@ def _verify_backup_tree(backup: Path, declared, *, identities=None) -> None:
         check(root)
 
 
-def _inventory_fingerprint(backup, declared):
+def _inventory_fingerprint(backup, declared, *, transient_root=False):
     identities = []
     _verify_backup_tree(backup, declared, identities=identities)
     digest = hashlib.sha256()
-    for record in sorted(identities):
-        digest.update(json.dumps(record, ensure_ascii=True).encode())
+    for path, version in sorted(identities):
+        if transient_root and path == ".":
+            version = version[0]  # device, inode and permissions
+        digest.update(json.dumps((path, version), ensure_ascii=True).encode())
     return digest.digest()
 
 
@@ -1004,75 +1021,41 @@ def _require_tables(connection, name: str) -> None:
 
 
 def _validate_run_execution_ledger(connection, *, has_cancellations: bool) -> None:
-    # Claiming a waiting gate does not persist the decision yet. The active
-    # ticket is recoverable if the same durable wait is still the event tail.
-    # The event lookup uses the (run_id, sequence) primary key.
-    row = connection.execute(
-        """
-        select 1
-        from run_executions e left join runs r on r.run_id = e.run_id
-        where r.run_id is null
-           or e.owner_id = ''
-           or e.execution_id = ''
-           or e.claimed_at = ''
-           or e.updated_at = ''
-           or e.status not in ('active', 'released', 'interrupted')
-           or (e.status = 'active' and r.status not in ('created', 'running', 'waiting', 'cancelled', 'failed'))
-           or (
-                e.status = 'active' and r.status = 'waiting' and not coalesce((
-                    select t.sequence > 0 and t.event_type = 'human_gate_waiting'
-                           and t.node_id = r.current_node and t.node_id <> ''
-                    from run_events t
-                    where t.run_id = r.run_id
-                    order by t.sequence desc
-                    limit 1
-                ), 0)
-           )
-           or (
-                e.status = 'released'
-                and r.status not in ('waiting', 'completed', 'failed', 'cancelled')
-           )
-           or (e.status = 'interrupted' and r.status != 'interrupted')
-        limit 1
-        """
-    ).fetchone()
-    if row is not None:
-        raise ValueError("SQLite run execution ledger is invalid")
-    _validate_legacy_terminal_tickets(connection, has_cancellations)
-
-
-def _validate_legacy_terminal_tickets(connection, has_cancellations: bool) -> None:
-    """Recognize only terminal transitions that older writers could leave claimed."""
-    cancellation_applied = (
-        "exists(select 1 from run_cancellations c where c.run_id = r.run_id "
-        "and c.status = 'applied' and c.applied_at <> '')"
-        if has_cancellations else "0"
-    )
-    rows = connection.execute(
-        f"""
-        select r.status, r.current_node, t.event_type, t.node_id,
-               case when length(cast(t.payload_json as blob)) <= 16384 then t.payload_json end,
-               {cancellation_applied}
-        from run_executions e join runs r on r.run_id = e.run_id
-        left join run_events t on t.run_id = r.run_id and t.sequence > 0 and t.sequence = (
-            select sequence from run_events where run_id = r.run_id order by sequence desc limit 1
+    """Check ticket bindings, consulting the event tail only for recoverable active transitions."""
+    applied = ("exists(select 1 from run_cancellations c where c.run_id=r.run_id "
+               "and c.status='applied' and c.applied_at<>'')" if has_cancellations else "0")
+    # The offset keeps the review window from being flattened into a tail
+    # lookup for every ordinary released ticket.
+    rows = connection.execute(f"""
+        with review as (
+            select e.run_id,e.status as ticket,r.status,r.current_node,
+                r.run_id is null or e.owner_id='' or e.execution_id='' or e.claimed_at='' or e.updated_at='' as broken
+            from run_executions e left join runs r on r.run_id=e.run_id
+            where broken or case e.status
+                when 'released' then r.status not in ('waiting','completed','failed','cancelled')
+                when 'interrupted' then r.status!='interrupted'
+                when 'active' then r.status not in ('created','running')
+                else e.status is not null end
+            limit -1 offset 0
         )
-        where e.status = 'active' and r.status in ('cancelled', 'failed')
-        """
-    )
-    for status, current_node, event_type, node_id, payload, applied in rows:
-        try:
-            event = json.loads(payload, object_pairs_hook=unique_json_object)
-        except (TypeError, ValueError, RecursionError):
-            raise ValueError("SQLite run execution ledger is invalid") from None
-        if (not isinstance(event, dict) or not current_node or current_node != node_id
-                or event.get("type") != event_type or event.get("node_id") != node_id):
-            raise ValueError("SQLite run execution ledger is invalid")
-        if status == "cancelled" and applied and event_type == "run_cancelled":
-            continue
-        if (status == "failed" and event_type == "run_failed"
-                and event.get("source") == "deadline_sweeper" and event.get("error_code") == "workflow_timeout"):
-            continue
+        select broken or ticket!='active',r.status,r.current_node,t.event_type,t.node_id,
+            case when length(cast(t.payload_json as blob))<=16384 then t.payload_json end, {applied}
+        from review r left join run_events t on t.run_id=r.run_id and t.sequence>0 and t.sequence=(
+            select max(sequence) from run_events where run_id=r.run_id)
+        where broken or ticket!='active' or r.status!='waiting' or not coalesce(
+            t.event_type='human_gate_waiting' and t.node_id=r.current_node and t.node_id<>'', 0)""")
+    for invalid, status, current, kind, node, raw, cancelled in rows:
+        if not invalid and current and current == node:
+            try:
+                event = json.loads(raw, object_pairs_hook=unique_json_object)
+            except (TypeError, ValueError, RecursionError):
+                event = None
+            if isinstance(event, dict) and event.get("type") == kind and event.get("node_id") == node:
+                if status == "cancelled" and cancelled and kind == "run_cancelled":
+                    continue
+                if (status == "failed" and kind == "run_failed" and event.get("source") == "deadline_sweeper"
+                        and event.get("error_code") == "workflow_timeout"):
+                    continue
         raise ValueError("SQLite run execution ledger is invalid")
 
 

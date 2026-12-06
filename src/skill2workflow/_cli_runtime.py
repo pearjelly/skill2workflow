@@ -72,39 +72,23 @@ def _export_owners():
     return owners
 
 
-def legacy_binding(name, namespace):
-    """Resolve a patchable CLI attribute without importing unrelated operations."""
-    if name.startswith("__"):
-        raise AttributeError(name)
-    owner = _export_owners().get(name)
-    if owner is None:
-        raise AttributeError(name)
-    if name in namespace:
-        return namespace[name]
-    return getattr(import_module("." + owner, __package__), _ALIASES.get(name, name))
-
-
-class _BoundModule:
-    def __init__(self, exports, namespace):
-        self._exports = {_ALIASES.get(name, name): name for name in exports}
-        self._namespace = namespace
-
-    def __getattr__(self, symbol):
-        if symbol not in self._exports:
-            raise AttributeError(symbol)
-        return legacy_binding(self._exports[symbol], self._namespace)
-
-
 class RuntimeBindings:
-    """Construct an owner view only when a command accesses it."""
+    """Resolve command functions lazily and honor overrides on their historical CLI names."""
 
     def __init__(self, namespace):
         self._namespace = namespace
 
-    def __getattr__(self, owner):
-        names = [name for name, module in _export_owners().items() if module == owner]
-        if not names:
-            raise AttributeError(owner)
-        bound = _BoundModule(names, self._namespace)
-        setattr(self, owner, bound)
-        return bound
+    def lookup(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        owner = _export_owners().get(name)
+        if owner is None:
+            raise AttributeError(name)
+        return self.operation(owner, name)
+
+    __getattr__ = lookup
+
+    def operation(self, owner, symbol):
+        if symbol in self._namespace and _export_owners().get(symbol) == owner:
+            return self._namespace[symbol]
+        return getattr(import_module("." + owner, __package__), _ALIASES.get(symbol, symbol))

@@ -44,6 +44,78 @@ def _record_sql(prefix):
 
 
 class StateRetentionTests(StateWorkspaceTestCase):
+    def _retained_pair(self, split):
+        source = self.root / f"source-{split}"
+        if split:
+            write_state_layout_marker(source, layout=SPLIT_STATE_LAYOUT_VERSION)
+        _populate_retention_state(source)
+        return source, self.root / f"retained-{split}"
+
+    def test_retention_verifies_the_final_database_without_copying_it_again(self):
+        from skill2workflow import backup
+
+        for split in (False, True):
+            with self.subTest(split=split):
+                source, retained = self._retained_pair(split)
+                with patch.object(backup, "_backup_database", wraps=backup._backup_database) as physical:
+                    result = apply_state_retention(source, retained, _policy())
+                self.assertEqual(result["status"], "retained_copy_created")
+                self.assertCountEqual([call.args[0].name for call in physical.call_args_list],
+                                      database_names(inspect_state_layout(source)))
+                self.assertFalse((retained / "manifest.json").exists())
+
+    def test_retention_fences_writers_and_rejects_changes_after_member_verification(self):
+        from skill2workflow import backup
+
+        inspect_state, inspect_members = backup._verify_manifest_state, backup._verify_backup_members
+        for split in (False, True):
+            with self.subTest(split=split):
+                source, retained = self._retained_pair(split)
+                (source / "connectors.json").write_bytes(b"[]")
+                checked = []
+
+                def verify_state(root, manifest, checked=checked):
+                    if root.name == "retained-state":
+                        for name in database_names(manifest["state_layout_version"]):
+                            with closing(sqlite3.connect(root / name, timeout=0)) as writer:
+                                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                                    writer.execute("begin immediate")
+                                checked.append(name)
+                    inspect_state(root, manifest)
+
+                def change_after_read(root, *args):
+                    inspect_members(root, *args)
+                    if root.name == "retained-state":
+                        (root / "connectors.json").write_bytes(b"[ ]")
+
+                with patch.object(backup, "_verify_manifest_state", side_effect=verify_state), \
+                        patch.object(backup, "_verify_backup_members", side_effect=change_after_read), \
+                        self.assertRaisesRegex(ValueError, "changed during verification"):
+                    apply_state_retention(source, retained, _policy())
+                self.assertCountEqual(checked, database_names(inspect_state_layout(source)))
+                self.assertFalse(retained.exists())
+                self.assertEqual((source / "connectors.json").read_bytes(), b"[]")
+
+    def test_retention_rejects_a_valid_post_purge_database_change(self):
+        for split in (False, True):
+            with self.subTest(split=split):
+                source, retained = self._retained_pair(split)
+                before = _database_bytes(source)
+
+                def modify(retained_copy, *args):
+                    counts = _purge_retained_copy(retained_copy, *args)
+                    # Both database integrity and every audit digest still pass.
+                    # This is a different physical database from the planned purge.
+                    with closing(sqlite3.connect(runtime_database(retained_copy, "runs.sqlite3"))) as db:
+                        db.execute("pragma user_version=13579")
+                    return counts
+
+                with patch("skill2workflow.retention._purge_retained_copy", side_effect=modify):
+                    with self.assertRaises(ValueError):
+                        apply_state_retention(source, retained, _policy())
+                self.assertFalse(retained.exists())
+                self.assertEqual(_database_bytes(source), before)
+
     def test_copy_purge_compacts_each_physical_database_once(self):
         for split in (False, True):
             with self.subTest(split=split):
@@ -200,7 +272,7 @@ class StateRetentionTests(StateWorkspaceTestCase):
             with self.assertRaisesRegex(ValueError, "retention output directory must not already exist"):
                 apply_state_retention(source, output, _policy())
 
-        self.assertEqual(scans.call_count, 2)  # Seal the initial snapshot and its independently backed-up result.
+        self.assertEqual(scans.call_count, 1)  # The final database is verified in its retained directory.
         self.assertEqual(inodes, [output.stat().st_ino])
         self.assertEqual(list(output.iterdir()), [])
         self.assertEqual(set(root.iterdir()), {source, output})

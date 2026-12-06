@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 import sqlite3
 import time
 from contextlib import ExitStack, closing
@@ -24,7 +23,7 @@ from .persistence import schema
 from ._json_values import canonical_json_checksum
 from ._directory_publish import publish_directory, staged_directory
 from ._sqlite_access import SQLiteRuntimeConnections, sqlite_connection, sqlite_mode_guard
-from .backup import _create_state_backup, inspect_state_backup_readiness
+from .backup import _create_state_backup, _manifest_entry, inspect_state_backup_readiness, _verify_retained_snapshot
 from .state_layout import CURRENT_STATE_LAYOUT_VERSION, UNIFIED_DATABASE, VERSIONED_LAYOUTS, inspect_state_layout, runtime_database
 from .storage import _append_audit_connection, _audit_digest, _decode_audit_event, _ensure_audit_integrity_schema, verify_audit_integrity
 
@@ -188,20 +187,18 @@ def apply_state_retention(
 
     with staged_directory(output, "retention-") as staging_root:
         retained = staging_root / "retained-state"
-        verification_backup = staging_root / "verification-backup"
         # The verified snapshot is already private, self-contained, and writable.
         snapshot = _create_state_backup(source, retained, now_epoch=now_epoch, include_workspace_files=True)
         _require_retention_layout(snapshot["state_layout_version"])
         settings = normalized["retention"]
         digest = canonical_json_checksum(normalized)
         eligible, preserved = _stopped_copy_counts(retained, settings, now_epoch)
-        counts = _purge_retained_copy(retained, settings, digest)
+        databases = {entry["path"]: entry for entry in snapshot["files"] if entry["kind"] == "sqlite"}
+        counts = _purge_retained_copy(retained, settings, digest, databases)
         if counts != {"deleted_" + key: n for key, n in eligible.items()}:
             raise ValueError("retention result did not match the verified deletion plan")
-        _create_state_backup(retained, verification_backup, include_workspace_files=True,
-                             follow_schedule_links=False, retained_from=snapshot)
+        _verify_retained_snapshot(retained, snapshot)
         (retained / "manifest.json").unlink()
-        shutil.rmtree(verification_backup)
         publish_directory(retained, output, "retention output directory")
     return _copy_report("retained_copy_created", settings, digest, counts, preserved)
 
@@ -303,7 +300,12 @@ def _prune_run_audit(db, marks, run_ids, policy_digest):
     return db.execute("delete " + selection, run_ids).rowcount
 
 
-def _purge_retained_copy(state_dir, settings, policy_digest):
+def _purge_retained_copy(state_dir, settings, policy_digest, databases=None):
+    def seal_compacted_database(path):
+        # Closing the last SQLite writer folds a WAL before its bytes are sealed.
+        if databases is not None:
+            databases[path.name].update(_manifest_entry(state_dir, path.name, "sqlite"))
+
     run_database = runtime_database(state_dir, "runs.sqlite3")
     control_database = runtime_database(state_dir, "control.sqlite3")
     scheduler_database = runtime_database(state_dir, "scheduler.sqlite3")
@@ -314,6 +316,7 @@ def _purge_retained_copy(state_dir, settings, policy_digest):
             counts = _purge_live(run_database, settings, policy_digest)
             with sqlite_connection(run_database, mode="rw") as db:
                 db.execute("vacuum")
+            seal_compacted_database(run_database)
             return counts
     run_statuses, dispatch_statuses = settings["terminal_run_statuses"], settings["terminal_dispatch_statuses"]
     cutoff = settings["delete_before"]
@@ -343,6 +346,7 @@ def _purge_retained_copy(state_dir, settings, policy_digest):
                                                  dispatch_statuses, cutoff, ("dispatch_trigger_bindings", "schedule_dispatches")))
             db.commit()
             db.execute("vacuum")
+        seal_compacted_database(path)
     return _deleted_counts(counts)
 
 
