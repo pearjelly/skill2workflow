@@ -424,6 +424,18 @@ class WorkflowPreflightTests(unittest.TestCase):
         self.assertEqual(detailed['properties']['schema_version']['const'], 'skill2workflow-workflow-preflight-0.2.0')
         self.assertEqual(detailed['required'], legacy['required'])
         self.assertFalse(detailed['additionalProperties'])
+        def expand(schema):
+            def resolve(value):
+                if isinstance(value, list):
+                    return [resolve(item) for item in value]
+                if isinstance(value, dict):
+                    if "$ref" in value:
+                        return resolve(schema["$defs"][value["$ref"].split("/")[-1]])
+                    return {key: resolve(item) for key, item in value.items() if key not in ("$defs", "title")}
+                return value
+            return resolve(schema)
+
+        legacy, detailed = expand(legacy), expand(detailed)
         old_codes = set(legacy['properties']['issues']['items']['properties']['code']['enum'])
         new_codes = set(detailed['properties']['issues']['items']['properties']['code']['enum'])
         self.assertEqual(new_codes - old_codes, {'http_query_value_invalid', 'http_body_parent_invalid',
@@ -431,7 +443,6 @@ class WorkflowPreflightTests(unittest.TestCase):
         self.assertTrue(old_codes <= new_codes)
         normalized = copy.deepcopy(detailed)
         normalized['$id'] = legacy['$id']
-        normalized['title'] = legacy['title']
         normalized['properties']['schema_version'] = legacy['properties']['schema_version']
         normalized['properties']['issues']['items']['properties']['code'] = legacy['properties']['issues']['items']['properties']['code']
         self.assertEqual(normalized, legacy)
@@ -674,7 +685,7 @@ for module in (connectors, preflight):
             schema["properties"]["schema_version"]["const"],
             WORKFLOW_RELEASE_TARGET_REVIEW_SCHEMA_VERSION,
         )
-        self.assertEqual(
+        self.assertCountEqual(
             schema["required"],
             [
                 "schema_version",
@@ -689,6 +700,6 @@ for module in (connectors, preflight):
             ],
         )
         self.assertEqual(
-            schema["properties"]["target"]["properties"]["state"]["enum"],
+            schema["$defs"][schema["properties"]["target"]["$ref"].split("/")[-1]]["properties"]["state"]["enum"],
             ["new", "idempotent", "conflict"],
         )

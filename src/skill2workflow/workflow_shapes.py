@@ -1,106 +1,138 @@
-"""Known-field JSON shapes shared by the hand-written DSL validation path.
+"""Map the versioned Pydantic DSL model's error locations to public diagnostics."""
 
-This is a workflow shape check, not a JSON Schema engine. Graph, pointer,
-input-contract and connector semantics remain in their domain validators.
-Unknown extension properties retain the schemas' additionalProperties policy.
-"""
+from pydantic import ValidationError
 
-from typing import Any, Dict, List, Tuple
-
-NODE_TYPES = {"start", "step", "human_gate", "tool_call", "verification", "instruction", "decision", "failure", "end"}
+from .domain.dsl import model_for
 
 
-def validate_workflow_shapes(workflow: Dict[str, Any]) -> List[Dict[str, Any]]:
-    errors: List[Dict[str, Any]] = []
+def _finding(path, code, message=None):
+    if message is None:
+        field = ".".join(map(str, path))
+        message = f"workflow.{field} does not match the documented JSON shape"
+    return {"code": code, "message": message, "path": list(path), "severity": "error"}
 
-    def issue(path, code="workflow_field_invalid"):
-        label = ".".join(str(value) for value in path)
-        errors.append({"code": code, "message": f"workflow.{label} does not match the documented JSON shape", "path": path, "severity": "error"})
 
-    def field(obj, key, kinds: Tuple[type, ...], path, required=False, nonempty=False, code="workflow_field_invalid"):
-        if key not in obj:
-            if required:
-                issue(path + [key], code)
-            return
-        value = obj[key]
-        if not isinstance(value, kinds) or (kinds == (int,) and type(value) is bool) or (nonempty and not value):
-            issue(path + [key], code)
+def _source_path(workflow, error):
+    """Drop discriminated-union tags and internal type names from wire locations."""
+    path = list(error["loc"])
+    if path[:1] == ["nodes"] and workflow.get("schema_version") == "0.3.0" and len(path) >= 2:
+        if error["type"] in ("union_tag_invalid", "union_tag_not_found"):
+            return path[:2] + ["type"]
+        if len(path) > 2:
+            del path[2]
+    if error["type"] == "extra_forbidden":
+        path.pop()  # User-defined property names are outside the diagnostic vocabulary.
+    if path[:1] == ["edges"] and len(path) > 3:
+        return path[:3]
+    if path[:1] == ["nodes"] and len(path) > 3:
+        if path[2] in ("guard", "requires", "produces"):
+            return path[:3]
+        if path[2:4] == ["connector", "assertions"]:
+            return path[:5]
+    return path
 
-    if "entry" in workflow:
-        field(workflow, "entry", (str,), [], nonempty=True, code="entry_missing")
-    if "edges" not in workflow:
-        issue(["edges"], "edges_not_list")
-    meta = workflow.get("workflow")
-    if isinstance(meta, dict):
-        for key in ("id", "name", "version", "status"):
-            field(meta, key, (str,), ["workflow"], required=True, nonempty=True)
-        field(meta, "description", (str,), ["workflow"])
-        if isinstance(meta.get("status"), str) and meta["status"] not in {"draft", "published", "deprecated"}:
-            issue(["workflow", "status"])
-    field(workflow, "state_schema", (dict,), [])
-    field(workflow, "policies", (dict,), [])
-    if isinstance(workflow.get("policies"), dict):
-        field(workflow["policies"], "default_retry", (dict,), ["policies"])
-    for key in ("guards", "checkpoints"):
-        field(workflow, key, (list,), [])
-        if isinstance(workflow.get(key), list):
-            for index, item in enumerate(workflow[key]):
-                if not isinstance(item, dict):
-                    issue([key, index])
-                elif key == "guards":
-                    field(item, "id", (str,), [key, index], required=True, nonempty=True)
-                    field(item, "description", (str,), [key, index], required=True)
-    nodes = workflow.get("nodes")
-    for index, node in enumerate(nodes if isinstance(nodes, list) else []):
-        if not isinstance(node, dict):
-            continue
-        path = ["nodes", index]
-        for key in ("id", "type", "title"):
-            field(node, key, (str,), path, required=True, nonempty=True, code=f"node_{key}_invalid")
-        if isinstance(node.get("type"), str) and node["type"] not in NODE_TYPES:
-            issue(path + ["type"], "node_type_invalid")
-        for key, kinds in (("description", (str,)), ("metadata", (dict,)), ("action", (dict, type(None))),
-                           ("guard", (dict, str, type(None))), ("on_success", (str,)),
-                           ("on_failure", (str,)), ("on_fallback", (str,))):
-            field(node, key, kinds, path, nonempty=key in {"on_success", "on_failure", "on_fallback"})
-        for key in ("requires", "produces"):
-            field(node, key, (list,), path)
-            if isinstance(node.get(key), list) and any(not isinstance(item, str) for item in node[key]):
-                issue(path + [key])
-        binding = node.get("connector")
-        if not isinstance(binding, dict):
-            continue
-        binding_id = binding.get("id")
-        http_binding = isinstance(binding_id, str) and binding_id in {"http", "http_assert"}
-        if "id" in binding and binding["id"] and not isinstance(binding["id"], str):
-            issue(path + ["connector", "id"], "connector_binding_invalid")
-        field(binding, "kind", (str,), path + ["connector"], code="connector_binding_invalid")
-        field(binding, "credentials", (list,), path + ["connector"])
-        request = binding.get("request")
-        if "request" in binding and not isinstance(request, dict) and not http_binding:
-            issue(path + ["connector", "request"])
-        if isinstance(request, dict):
-            for key, kinds in (("url", (str,)), ("method", (str,)), ("headers", (dict,)), ("timeout_ms", (int,))):
-                field(request, key, kinds, path + ["connector", "request"])
-        if "assertions" in binding and binding_id != "http_assert":
-            checks = binding["assertions"]
-            checks_path = path + ["connector", "assertions"]
-            if not isinstance(checks, list) or not 1 <= len(checks) <= 16:
-                issue(checks_path)
+
+def _shape_code(workflow, path):
+    """Semantic checks own errors that require the node or its graph context."""
+    root = path[0]
+    if root == "entry":
+        return "entry_missing" if "entry" in workflow else None
+    if root == "edges":
+        return "edges_not_list" if len(path) == 1 and "edges" not in workflow else (
+            "workflow_field_invalid" if len(path) > 2 else None)
+    if root in ("state_schema", "guards", "checkpoints") or root == "workflow" and len(path) > 1:
+        return "workflow_field_invalid"
+    if root == "policies" and (len(path) == 1 or path[1:] == ["default_retry"]):
+        return "workflow_field_invalid"
+    if root != "nodes" or len(path) < 3:
+        return None
+    key = path[2]
+    if key in ("id", "type", "title"):
+        return f"node_{key}_invalid"
+    if key in ("description", "metadata", "action", "guard", "on_success", "on_failure",
+               "on_fallback", "requires", "produces"):
+        # Absent transitions have a distinct graph-level error.
+        return "workflow_field_invalid" if key in workflow["nodes"][path[1]] else None
+    if key != "connector" or len(path) < 4:
+        return None
+    binding = workflow["nodes"][path[1]]["connector"]
+    field = path[3]
+    if field == "id":
+        return "connector_binding_invalid" if binding.get("id") else None
+    if field == "kind":
+        return "connector_binding_invalid"
+    if field == "credentials":
+        return "workflow_field_invalid"
+    http = binding.get("id") in ("http", "http_assert")
+    if field == "request" and (len(path) == 4 and not http or
+                               len(path) == 5 and path[4] in ("url", "method", "headers", "timeout_ms")):
+        return "workflow_field_invalid"
+    if field == "assertions" and binding.get("id") != "http_assert":
+        return "workflow_field_invalid"
+    return None
+
+
+def validate_workflow_shapes(workflow):
+    try:
+        model_for(workflow.get("schema_version")).model_validate(workflow)
+    except ValidationError as error:
+        immediate, deferred = {}, {}
+        for issue in error.errors(include_url=False, include_input=False, include_context=False):
+            path = _source_path(workflow, issue)
+            code = _shape_code(workflow, path)
+            target = immediate if code else deferred
+            target[tuple(path)] = _finding(path, code or "workflow_field_invalid")
+        findings = list(immediate.values())
+        # The original wire profile checks transitions before the connector on each node.
+        node_order = ("id", "type", "title", "description", "metadata", "action", "guard",
+                      "on_success", "on_failure", "on_fallback", "requires", "produces", "connector")
+        node_positions = [i for i, finding in enumerate(findings) if finding["path"][0] == "nodes"]
+        nodes = sorted((findings[i] for i in node_positions),
+                       key=lambda row: (row["path"][1], node_order.index(row["path"][2])))
+        for i, node in zip(node_positions, nodes, strict=True):
+            findings[i] = node
+        status = immediate.get(("workflow", "status"))
+        if status and workflow["workflow"].get("status") == "":
+            # Historical consumers see separate required-string and lifecycle diagnostics.
+            findings.insert(findings.index(status), status.copy())
+        return findings, list(deferred.values())
+    return [], []
+
+
+def legacy_shape_diagnostics(workflow, findings):
+    """Translate published legacy messages using only the paths that failed."""
+    translated, other = [], []
+    for issue in findings:
+        path = issue["path"]
+        field = path[-1] if path else None
+        value = workflow
+        for key in path:
+            if isinstance(value, dict):
+                value = value.get(key)
+            elif isinstance(value, list) and type(key) is int and 0 <= key < len(value):
+                value = value[key]
             else:
-                for check_index, check in enumerate(checks):
-                    if (not isinstance(check, dict) or set(check) != {"path", "equals"}
-                            or not isinstance(check["path"], str) or len(check["path"]) > 1024
-                            or (check["path"] and not check["path"].startswith("/"))
-                            or type(check["equals"]) not in (str, int, float, bool, type(None))):
-                        issue(checks_path + [check_index])
-    edges = workflow.get("edges")
-    for index, edge in enumerate(edges if isinstance(edges, list) else []):
-        if not isinstance(edge, dict):
-            continue
-        path = ["edges", index]
-        for key in ("id", "from", "to"):
-            field(edge, key, (str,), path, required=True, nonempty=True)
-        field(edge, "label", (str, type(None)), path)
-        field(edge, "condition", (dict, str, type(None)), path)
-    return errors
+                value = None
+                break
+        code, message = None, None
+        if path[:1] == ["workflow"] and len(path) == 2:
+            code = "workflow_metadata_invalid"
+            message = {"status": "workflow.status must be draft, published, or deprecated",
+                       "description": "workflow.description must be a string"}.get(field, f"workflow.{field} must be a non-empty string")
+        elif path == ["entry"]:
+            code, message = "entry_missing", "workflow.entry must reference an existing node"
+        elif path[:1] == ["edges"] and len(path) == 3 and field in ("id", "from", "to"):
+            code = {"id": "edge_id_invalid", "from": "edge_source_invalid", "to": "edge_target_invalid"}[field]
+            message = f"edge{'.' if field != 'id' else ' '}{field} must be a non-empty string"
+        elif path[:1] == ["nodes"] and len(path) == 3:
+            if field in ("id", "type") and (not isinstance(value, str) or not value):
+                code, message = f"node_{field}_invalid", f"node {field} must be a non-empty string"
+            if field in ("on_success", "on_failure", "on_fallback") and value is not None and not isinstance(value, str):
+                code, message = "node_transition_target_invalid", f"{field} must be a string or null"
+        elif path[:1] == ["nodes"] and path[2:] == ["connector", "id"] and value is not None and not isinstance(value, str):
+            code, message = "connector_id_invalid", "connector.id must be a string"
+        if code:
+            translated.append(_finding(path, code, message))
+        else:
+            other.append(issue)
+    return translated + other

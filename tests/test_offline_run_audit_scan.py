@@ -29,7 +29,7 @@ class OfflineRunAuditScanTests(TestCase):
             create_state_backup(config.state_dir, backup)
             self.assertEqual(verify_state_backup(backup)['status'], 'valid')
             restore_state_backup(backup, restored)
-            files = ['runs.sqlite3', 'control.sqlite3', 'scheduler.sqlite3', 'state-layout.json']
+            files = ['state.sqlite3', 'state-layout.json']
             before = {name: (restored / name).read_bytes() for name in files}
 
             with patch('skill2workflow.cli.LocalControlPlane', side_effect=AssertionError('must not initialize')), \

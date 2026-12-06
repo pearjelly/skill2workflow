@@ -195,7 +195,7 @@ def verify_editor_exports(original: dict, graph: dict, saved: dict, *, explain_m
                                         "Use the saved DSL integer if the browser can preserve it exactly. Otherwise keep this graph in a CLI-only workflow.")
     where = [] if explain_mismatch else None
     try:
-        _verify_wiring(graph, saved, where)
+        verify_graph_wiring(graph, saved, where)
     except ValueError as error:
         if where is None or str(error) not in (_WIRING_ERROR, _BRANCH_ERROR):
             raise
@@ -245,9 +245,11 @@ def _list_or_empty(value):
     return value
 
 
-def _verify_wiring(graph, saved, where):
+def verify_graph_wiring(graph, saved, where=None):
     """Join each link row to one output and one input, without relying on row order."""
     sources, targets, node_ids = {}, {}, {}
+    expected = Counter(workflow_branch_connections(saved))
+    accepted_ports = {(source, name) for source, _, name in expected}
     for i, node in enumerate(graph["nodes"]):
         if where is not None:
             where[:] = ("nodes", i, "id")
@@ -267,7 +269,7 @@ def _verify_wiring(graph, saved, where):
             for key in _list_or_empty(port.get("links")):
                 key = _wire_id(key)
                 branch = port.get("name")
-                if key in sources or branch not in ("success", "failure", "fallback"):
+                if key in sources or not isinstance(branch, str) or (node_ids[canvas_id], branch) not in accepted_ports:
                     raise ValueError(_WIRING_ERROR)
                 sources[key] = (node_id, slot, branch)
         if where is not None:
@@ -312,7 +314,7 @@ def _verify_wiring(graph, saved, where):
             i = next(i for i, node in enumerate(graph["nodes"]) if node["id"] == owner)
             where[:] = ("nodes", i, "outputs", slot, "links") if sources else ("nodes", i, "inputs", slot, "link")
         raise ValueError(_WIRING_ERROR)
-    if branches != Counter(workflow_branch_connections(saved)):
+    if branches != expected:
         if where is not None:
             where[:] = ("links",)
         raise ValueError(_BRANCH_ERROR)

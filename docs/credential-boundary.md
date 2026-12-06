@@ -134,10 +134,9 @@ change fails without returning the old or partially updated value.
 For the explicitly configured Feishu China tenant-token descriptor, the public
 `lark_bot_access_token` handle is derived at execution time from the non-secret
 App ID in service configuration and a reserved private App Secret file. The
-source App Secret handle is not available to connector bindings. Each request
-performs one direct bounded exchange in memory; no tenant token is cached,
-written to the credential directory, persisted in state, or included in backup
-artifacts. This narrow provider is not a generic OAuth or hosted-secret system.
+source App Secret handle is not available to connector bindings. Each request checks the private source credential. A provider instance reuses
+the derived token in memory for up to 60 seconds, ending at least five seconds
+before its advertised expiry. A changed secret forces a fresh exchange. This narrow provider is not a generic OAuth or hosted-secret system.
 
 See [`security-boundary.md`](security-boundary.md) for handle validation, filesystem containment, ingress authentication, audit evidence, and the external TLS termination boundary. The older JSON credential file remains supported only for explicit local CLI evaluation paths. That file is bounded to 2 MiB and read through a regular-file, no-follow, device/inode-checked descriptor; see [`credential-file-boundary.md`](credential-file-boundary.md).
 

@@ -3,57 +3,20 @@ name: release-preflight
 on:
   pull_request:
     paths:
-      - ".github/workflows/release-preflight.yml"
-      - "CHANGELOG.md"
-      - "docs/releases/**"
-      - "scripts/release_preflight.py"
-      - "src/skill2workflow/release.py"
-      - "src/skill2workflow/__init__.py"
+      - ".github/workflows/**"
+      - "src/**"
+      - "schemas/**"
+      - "web/**"
+      - "scripts/**"
+      - "tests/**"
+      - "docs/**"
+      - "examples/**"
+      - "requirements-runtime.in"
+      - "requirements-*.txt"
       - "pyproject.toml"
-      - "tests/test_release_preflight.py"
-      - "scripts/_wheel_build.py"
-      - "tests/test_offline_build_tools.py"
-      - "tests/test_wheel_source_fidelity.py"
-      - "tests/wheel_source_fixtures.py"
-      - "scripts/package_smoke.py"
-      - "scripts/_wheel_build.py"
-      - "src/skill2workflow/_smoke_workspace.py"
-      - "scripts/reproducible_build.py"
-      - "scripts/production_baseline_smoke.py"
-      - "scripts/service_soak_smoke.py"
-      - "scripts/release_manifest.py"
-      - "docs/release-artifact-manifest.md"
-      - "tests/test_package_smoke.py"
-      - "tests/test_offline_build_tools.py"
-      - "tests/test_wheel_source_fidelity.py"
-      - "tests/wheel_source_fixtures.py"
-      - "tests/test_reproducible_build.py"
-      - "tests/test_production_baseline_smoke.py"
-      - "tests/test_service_soak_smoke.py"
-      - "tests/test_release_manifest.py"
-      - "tests/test_packaging.py"
-      - "tests/test_changelog.py"
-      - "docs/reproducible-builds.md"
-      - "docs/production-baseline-evidence.md"
-      - "docs/release-artifact-qualification.md"
-      - "docs/release-process.md"
-      - "docs/stability.md"
-      - "docs/service-soak.md"
-      - "docs/api-reference.md"
-      - "docs/loops/history.md"
-      - "schemas/audit-event-list-0.1.0.schema.json"
-      - "schemas/service-config-0.2.0.schema.json"
-      - "src/skill2workflow/dashboard.py"
-      - "src/skill2workflow/service.py"
-      - "src/skill2workflow/service_routes/**"
-      - "src/skill2workflow/service_client.py"
-      - "src/skill2workflow/storage.py"
-      - "src/skill2workflow/telemetry.py"
-      - "src/skill2workflow/cli.py"
-      - "src/skill2workflow/control_plane.py"
-      - "tests/test_remote_audit_events_docs.py"
-      - "CONTRIBUTING.md"
+      - "CHANGELOG.md"
       - "README.md"
+      - "CONTRIBUTING.md"
       - "ROADMAP.md"
   workflow_dispatch:
 
@@ -62,7 +25,7 @@ permissions:
 
 jobs:
   dry-run:
-    # Keep the Python 3.9 release floor on an available interpreter image.
+    # Keep the Python 3.10 release floor on an available interpreter image.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -71,7 +34,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
-          python-version: "3.9"
+          python-version: "3.10"
+      - run: python -m pip install --require-hashes -r requirements-runtime.txt
       - name: Read package version
         id: package
         run: |

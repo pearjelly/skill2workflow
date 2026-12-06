@@ -19,6 +19,8 @@ from skill2workflow.rehearsal import _FixtureHandler, _serving
 from skill2workflow.service_client import ServiceActionError, fetch_run_detail, post_run_resume
 from skill2workflow.sqlite_lock_probe import _wal_writer
 from skill2workflow.storage import ExecutionFencedError
+from tests.support.storage_layout import split_layout
+from tests.support.sqlite import install_run_fixture, before_query
 from tests.test_approval_concurrency import _RecordingRuntime, _workflow
 from tests.test_http_json_admission import _post
 from tests.test_service import AUTH_TOKEN, _service_config
@@ -29,7 +31,9 @@ def _sequence(state):
                 if state['events'][index].get('type') == 'human_gate_waiting')
 
 
-def _control(root, storage='sqlite'):
+def _control(root, storage='sqlite', *, legacy=False):
+    if legacy:
+        split_layout(root, storage)
     runtime = _RecordingRuntime()
     control = LocalControlPlane(root, storage=storage, connector_runtime=runtime,
                                 execution_owner='service-owner-a' if storage == 'sqlite' else '')
@@ -45,8 +49,10 @@ def _approve_in_wal_writer(_connection, root, run_id):
 
 
 @contextmanager
-def _service(root):
+def _service(root, *, legacy=False):
     config = _service_config(root)
+    if legacy:
+        split_layout(config.state_dir)
     control = LocalControlPlane(config.state_dir, storage='sqlite')
     control.publish_workflow(_workflow())
     waiting = control.run_published_workflow('workflow_concurrent_approval', '0.1.0')
@@ -127,7 +133,7 @@ class ApprovalPreconditionTests(TestCase):
         for storage in ('sqlite', 'json'):
             for choice in (False, True):
                 with self.subTest(storage=storage, choice=choice), TemporaryDirectory() as root:
-                    control, runtime, first = _control(Path(root), storage)
+                    control, runtime, first = _control(Path(root), storage, legacy=True)
                     rid = first['run_id']
                     second = control.resume_published_run(rid, expected_waiting_sequence=_sequence(first))
                     before = control.list_audit_events(run_id=rid)
@@ -147,7 +153,7 @@ class ApprovalPreconditionTests(TestCase):
                     self.assertEqual(runtime.calls, calls)
 
     def test_service_does_not_acknowledge_an_opposite_choice_after_a_repair_only_return(self):
-        with TemporaryDirectory() as root, _service(Path(root)) as (service, runtime, first, config):
+        with TemporaryDirectory() as root, _service(Path(root), legacy=True) as (service, runtime, first, config):
             control, rid = service.control_plane, first['run_id']
             with patch.object(control, '_append_missing_audit_events', side_effect=OSError('lost audit')), self.assertRaises(OSError):
                 control.resume_published_run(rid, approved=True)
@@ -179,7 +185,7 @@ class ApprovalPreconditionTests(TestCase):
                            [*final['events'][:started], missing_time, *final['events'][started+1:]],
                            [*final['events'][:seq], dict(final['events'][seq], timestamp=''), *final['events'][seq+1:]]):
                 with self.subTest(last=events[-1]['type']):
-                    control.executor.store.save(dict(final, events=events))
+                    install_run_fixture(control.executor.store, dict(final, events=events))
                     with self.assertRaisesRegex(ValueError, 'not waiting'):
                         control.resume_published_run(rid, expected_waiting_sequence=seq)
                     self.assertEqual(control.list_audit_events(run_id=rid), audit)
@@ -194,32 +200,9 @@ class ApprovalPreconditionTests(TestCase):
             original = store._connection
             changed = []
 
-            class SummaryCursor:
-                def __init__(self, cursor):
-                    self.cursor = cursor
-
-                def fetchone(self):
-                    row = self.cursor.fetchone()
-                    changed.append(commit(root, waiting['run_id']))
-                    return row
-
-            class Connection:
-                def __init__(self, connection):
-                    self.connection = connection
-
-                def execute(self, sql, *args):
-                    cursor = self.connection.execute(sql, *args)
-                    if 'from run_summaries' in sql:
-                        return SummaryCursor(cursor)
-                    return cursor
-
-            @contextmanager
-            def snapshot_connection():
-                with original() as connection:
-                    yield Connection(connection)
-
             with _wal_writer(store.db_path, _approve_in_wal_writer) as commit:
-                with patch.object(store, '_connection', side_effect=snapshot_connection):
+                opening = before_query(original, "from run_events", lambda: changed.append(commit(root, waiting["run_id"])))
+                with patch.object(store, "_connection", opening):
                     report = build_run_detail_from_control(reader, waiting['run_id'])
             latest_wait = [event for event in report['events'] if event['type'] == 'human_gate_waiting'][-1]
             self.assertEqual(report['run']['current_node'], latest_wait['node_id'])
@@ -352,7 +335,7 @@ class ApprovalPreconditionTests(TestCase):
         self.require_guard(LocalControlPlane.resume_published_run)
         for storage in ('json', 'sqlite'):
             with self.subTest(storage=storage), TemporaryDirectory() as directory:
-                control, runtime, first = _control(Path(directory), storage)
+                control, runtime, first = _control(Path(directory), storage, legacy=True)
                 with patch.object(control, '_append_missing_audit_events', side_effect=OSError('synthetic audit failure')):
                     with self.assertRaises(OSError):
                         control.resume_published_run(first['run_id'], approved=True,
@@ -375,7 +358,7 @@ class ApprovalPreconditionTests(TestCase):
     def test_fresh_bound_gate_can_repair_previous_audit_and_apply_its_own_decision(self):
         self.require_guard(LocalControlPlane.resume_published_run)
         with TemporaryDirectory() as directory:
-            control, runtime, first = _control(Path(directory))
+            control, runtime, first = _control(Path(directory), legacy=True)
             with patch.object(control, '_append_missing_audit_events', side_effect=OSError('synthetic audit failure')):
                 with self.assertRaises(OSError):
                     control.resume_published_run(first['run_id'], approved=True,

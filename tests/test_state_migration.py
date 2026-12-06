@@ -17,6 +17,7 @@ from skill2workflow.migration import inspect_state_upgrade, upgrade_state
 from skill2workflow.state_layout import (
     CURRENT_STATE_LAYOUT_VERSION,
     LEGACY_STATE_LAYOUT_VERSION,
+    SPLIT_STATE_LAYOUT_VERSION,
     MAX_STATE_LAYOUT_MARKER_BYTES,
     STATE_LAYOUT_MARKER,
     ensure_service_state_layout,
@@ -32,7 +33,7 @@ class StateMigrationTests(TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             source, output, backup = root / "legacy", root / "upgraded", root / "backup"
-            _populate_state(source)
+            _populate_state(source, split=True)
             (source / STATE_LAYOUT_MARKER).unlink()
             before = _database_bytes(source)
             inodes = []
@@ -108,7 +109,7 @@ class StateMigrationTests(TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             legacy = root / "legacy"
-            _populate_state(legacy)
+            _populate_state(legacy, split=True)
             (legacy / STATE_LAYOUT_MARKER).unlink()
             before = _database_bytes(legacy)
 
@@ -124,12 +125,18 @@ class StateMigrationTests(TestCase):
             marker_path.write_text(json.dumps(marker), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "unsupported state layout"):
                 LocalControlPlane(future, storage="sqlite")
+            marker["state_layout_version"] = CURRENT_STATE_LAYOUT_VERSION
+            ambiguous = '{"service_initialized":true,' + json.dumps(marker)[1:]
+            marker_path.write_text(ambiguous, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                mark_service_state_initialized(future)
+            self.assertEqual(marker_path.read_text(), ambiguous)
 
     def test_inspect_and_upgrade_copy_legacy_state_with_required_backup(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "legacy"
-            expected = _populate_state(source)
+            expected = _populate_state(source, split=True)
             (source / STATE_LAYOUT_MARKER).unlink()
             before = _database_bytes(source)
             output = root / "upgraded"
@@ -163,7 +170,7 @@ class StateMigrationTests(TestCase):
                 upgrade_state(current, root / "unused", root / "unused-backup")
 
             legacy = root / "legacy"
-            _populate_state(legacy)
+            _populate_state(legacy, split=True)
             (legacy / STATE_LAYOUT_MARKER).unlink()
             existing = root / "existing"
             existing.mkdir()
@@ -190,14 +197,14 @@ class StateMigrationTests(TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             incomplete = root / "incomplete"
-            _populate_state(incomplete)
+            _populate_state(incomplete, split=True)
             (incomplete / STATE_LAYOUT_MARKER).unlink()
             (incomplete / "control.sqlite3").unlink()
             with self.assertRaisesRegex(ValueError, "SQLite database is missing"):
                 inspect_state_upgrade(incomplete)
 
             incompatible = root / "incompatible"
-            _populate_state(incompatible)
+            _populate_state(incompatible, split=True)
             (incompatible / STATE_LAYOUT_MARKER).unlink()
             with closing(sqlite3.connect(incompatible / "runs.sqlite3")) as connection, connection:
                 connection.execute("alter table runs add column unexpected text")
@@ -209,7 +216,7 @@ class StateMigrationTests(TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "legacy?state"
-            _populate_state(source)
+            _populate_state(source, split=True)
             (source / STATE_LAYOUT_MARKER).unlink()
             (source / "scheduler.sqlite3").unlink()
             backup = root / "backup#snapshot"
@@ -222,7 +229,7 @@ class StateMigrationTests(TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "legacy-v0.1.0"
-            expected = _populate_state(source)
+            expected = _populate_state(source, split=True)
             (source / STATE_LAYOUT_MARKER).unlink()
             (source / "scheduler.sqlite3").unlink()
             output = root / "upgraded"
@@ -236,7 +243,7 @@ class StateMigrationTests(TestCase):
             self.assertTrue(result["scheduler_database_synthesized"])
             self.assertTrue(manifest["scheduler_database_synthesized"])
             self.assertFalse((source / "scheduler.sqlite3").exists())
-            self.assertTrue((output / "scheduler.sqlite3").is_file())
+            self.assertTrue((output / "state.sqlite3").is_file())
             restored = LocalControlPlane(output, storage="sqlite")
             self.assertEqual(restored.get_workflow("workflow_upgrade", "0.1.0"), expected)
             from skill2workflow.schedules import RecurringScheduleStore
@@ -325,7 +332,7 @@ class StateMigrationTests(TestCase):
             state_dir = Path(tmp) / "state"
             _populate_state(state_dir)
             mark_service_state_initialized(state_dir)
-            (state_dir / "scheduler.sqlite3").unlink()
+            (state_dir / "state.sqlite3").unlink()
 
             with self.assertRaisesRegex(ValueError, "incomplete current state"):
                 ensure_service_state_layout(state_dir)
@@ -334,7 +341,7 @@ class StateMigrationTests(TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "legacy"
-            _populate_state(source)
+            _populate_state(source, split=True)
             (source / STATE_LAYOUT_MARKER).unlink()
             before = _database_bytes(source)
             output = root / "upgraded"
@@ -354,7 +361,7 @@ class StateMigrationTests(TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "legacy"
-            _populate_state(source)
+            _populate_state(source, split=True)
             (source / STATE_LAYOUT_MARKER).unlink()
             output = root / "upgraded"
             backup = root / "pre-upgrade-backup"
@@ -372,7 +379,7 @@ class StateMigrationTests(TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "legacy"
-            _populate_state(source)
+            _populate_state(source, split=True)
             (source / STATE_LAYOUT_MARKER).unlink()
             output = root / "upgraded"
             backup = root / "pre-upgrade-backup"
@@ -408,7 +415,7 @@ class StateMigrationTests(TestCase):
             restore_state_backup(current_backup, current_restored)
 
             legacy = root / "legacy"
-            _populate_state(legacy)
+            _populate_state(legacy, split=True)
             (legacy / STATE_LAYOUT_MARKER).unlink()
             legacy_backup = root / "legacy-backup"
             legacy_restored = root / "legacy-restored"
@@ -451,7 +458,9 @@ class StateMigrationTests(TestCase):
         self.assertTrue(evidence["checks"]["future_layout_rejected"])
 
 
-def _populate_state(state_dir: Path):
+def _populate_state(state_dir: Path, *, split: bool = False):
+    if split:
+        write_state_layout_marker(state_dir, layout=SPLIT_STATE_LAYOUT_VERSION)
     control = LocalControlPlane(state_dir, storage="sqlite")
     workflow = {
         "schema_version": "0.1.0",

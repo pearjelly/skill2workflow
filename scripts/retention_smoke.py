@@ -6,11 +6,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import socket
 import sqlite3
 import subprocess
 import sys
-import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -24,9 +22,16 @@ if str(SRC) not in sys.path:
 from skill2workflow.control_plane import LocalControlPlane
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.skill2workflow_testing.service import (
+    write_config as _write_config,
+    available_port as _available_port,
+    start_service as _start_service,
+    stop_service,
+    wait_until_ready as _wait_until_ready,
+)
 from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
 from skill2workflow.schedules import RecurringScheduleStore
-from skill2workflow.service import SERVICE_SCHEMA_VERSION
+from skill2workflow.state_layout import UNIFIED_DATABASE
 
 
 AUTH_TOKEN = "retention-smoke-ingress-token-0123456789abcdef"
@@ -63,7 +68,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
         blocked = _retention_cli(source, blocked_output, policy_path)
     finally:
         _stop_service(source_process)
-    with sqlite3.connect(source / "scheduler.sqlite3") as connection:
+    with sqlite3.connect(source / UNIFIED_DATABASE) as connection:
         connection.execute(
             "update schedule_dispatches set status = 'claimed', record_json = '{}' "
             "where dispatch_id = 'dispatch-old-claimed'"
@@ -148,12 +153,12 @@ def _populate(state_dir: Path) -> None:
         }
     )
     RecurringScheduleStore(state_dir)
-    with sqlite3.connect(state_dir / "runs.sqlite3") as connection:
+    with sqlite3.connect(state_dir / UNIFIED_DATABASE) as connection:
         connection.execute(
             "update runs set updated_at = ? where run_id in (?, ?)",
             ("2025-01-01 00:00:00", old["run_id"], waiting["run_id"]),
         )
-    with sqlite3.connect(state_dir / "scheduler.sqlite3") as connection:
+    with sqlite3.connect(state_dir / UNIFIED_DATABASE) as connection:
         connection.execute(
             "insert into schedule_dispatches values (?, ?, ?, ?, ?, ?, ?)",
             (
@@ -207,9 +212,9 @@ def _retention_cli(state_dir: Path, output_dir: Path, policy_path: Path):
 
 
 def _inspect_retained(state_dir: Path):
-    with sqlite3.connect(state_dir / "runs.sqlite3") as connection:
+    with sqlite3.connect(state_dir / UNIFIED_DATABASE) as connection:
         statuses = [str(row[0]) for row in connection.execute("select status from runs")]
-    with sqlite3.connect(state_dir / "scheduler.sqlite3") as connection:
+    with sqlite3.connect(state_dir / UNIFIED_DATABASE) as connection:
         dispatch_statuses = [
             str(row[0])
             for row in connection.execute("select status from schedule_dispatches")
@@ -218,52 +223,6 @@ def _inspect_retained(state_dir: Path):
         statuses == ["waiting"] and dispatch_statuses == ["claimed"],
         "waiting" in statuses and "claimed" in dispatch_statuses,
     )
-
-
-def _write_config(path, state_dir, token_file, credential_dir, port):
-    path.write_text(
-        json.dumps(
-            {
-                "schema_version": SERVICE_SCHEMA_VERSION,
-                "service": {"host": "127.0.0.1", "port": port},
-                "runtime": {"state_dir": str(state_dir), "storage": "sqlite"},
-                "auth": {"provider": "bearer_token_file", "token_file": str(token_file)},
-                "credentials": {"provider": "directory", "directory": str(credential_dir)},
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-
-
-def _start_service(config_path: Path):
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(SRC) + (
-        os.pathsep + environment["PYTHONPATH"] if environment.get("PYTHONPATH") else ""
-    )
-    return subprocess.Popen(
-        [sys.executable, "-m", "skill2workflow.cli", "service", "--config", str(config_path)],
-        cwd=str(ROOT),
-        env=environment,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-
-def _wait_until_ready(port: int, process) -> None:
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError("service stopped before readiness")
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/readyz", timeout=2) as response:
-                if response.status == 200:
-                    return
-        except OSError:
-            pass
-        time.sleep(0.05)
-    raise RuntimeError("service readiness timed out")
 
 
 def _trigger(port: int) -> int:
@@ -289,26 +248,14 @@ def _trigger(port: int) -> int:
 
 
 def _stop_service(process) -> None:
-    if process.poll() is None:
-        process.terminate()
-    try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=5)
-        raise RuntimeError("service did not stop after SIGTERM") from None
-
-
-def _available_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    return stop_service(process)[0]
 
 
 def _database_bytes(state_dir: Path):
     return {
         name: (state_dir / name).read_bytes()
-        for name in ("control.sqlite3", "runs.sqlite3", "scheduler.sqlite3")
+        for name in (UNIFIED_DATABASE, UNIFIED_DATABASE + "-wal")
+        if (state_dir / name).is_file() and (state_dir / name).stat().st_size
     }
 
 

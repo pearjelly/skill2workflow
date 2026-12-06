@@ -60,8 +60,8 @@ The manifest uses schema
 
 The generator rejects traversal or duplicate member names, symlinks and
 private/state-like paths, unexpected top-level trees, mismatched `dist-info`
-identity, and runtime dependencies outside the package's zero-dependency
-contract.
+identity, and runtime dependencies outside the locked dependency contract. Historical dependency-free wheels
+retain their original empty dependency inventory.
 
 Historical wheels need their own complete data inventory, not the current
 editor assets. For example, a wheel built before the JSON reader may contain

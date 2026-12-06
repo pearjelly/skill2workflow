@@ -40,7 +40,7 @@ MAIN_FIELDS = tuple(
         "entry_missing", "node_id_invalid", "node_type_invalid",
         "workflow_field_invalid", "workflow_field_invalid", "workflow_field_invalid",
         "connector_binding_invalid", "workflow_field_invalid", "workflow_field_invalid", "workflow_field_invalid",
-    ))
+    ), strict=False)
 )
 
 

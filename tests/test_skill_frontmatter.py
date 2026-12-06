@@ -16,6 +16,12 @@ def parse(header):
 
 
 class SkillFrontmatterTests(TestCase):
+    def test_projection_rejects_directives_aliases_and_multiline_plain_values(self):
+        for header in ("%YAML 1.2", "metadata:\n  <<: *a", "name: first\n  second"):
+            with self.subTest(header=header), self.assertRaisesRegex(ValueError, "^Invalid SKILL.md frontmatter$"):
+                parse(header)
+        self.assertEqual(parse('name: null\nversion: 001')["metadata"]["version"], "001")
+
     def test_long_malformed_header_has_bounded_refusal_work(self):
         code = ('from skill2workflow.parser import parse_skill_text\n'
                 'try: parse_skill_text("---\\nname" + " " * 100000 + "\\n---\\n")\n'

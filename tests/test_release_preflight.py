@@ -14,7 +14,7 @@ import threading
 import time
 import unittest
 
-from skill2workflow.release import (
+from scripts.release_preflight import (
     CommandResult,
     CommandSpec,
     default_verification_commands,
@@ -80,7 +80,7 @@ class ReleasePreflightTests(TestCase):
 
     @unittest.skipUnless(os.name == 'posix' and hasattr(os, 'killpg') and shutil.which('git'), 'POSIX and Git required')
     def test_git_remote_timeout_against_real_unresponsive_loopback(self):
-        from skill2workflow.release import _run_command
+        from scripts.release_preflight import _run_command
 
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
@@ -112,7 +112,7 @@ class ReleasePreflightTests(TestCase):
 
     @unittest.skipUnless(os.name == 'posix' and hasattr(os, 'killpg'), 'POSIX process groups required')
     def test_git_timeout_reaps_owned_process_group_even_after_parent_exits(self):
-        from skill2workflow.release import _run_command
+        from scripts.release_preflight import _run_command
         child = "import pathlib,socket,sys,time; s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(); pathlib.Path(sys.argv[1]).write_text(str(s.getsockname()[1])); time.sleep(30)"
         parent = "import os,pathlib,subprocess,sys,time; subprocess.Popen([sys.executable,'-c',sys.argv[1],sys.argv[2]]); p=pathlib.Path(sys.argv[2]); deadline=time.monotonic()+5\nwhile not p.exists() and time.monotonic()<deadline: time.sleep(.01)\nos._exit(0)"
         with TemporaryDirectory() as tmp:
@@ -135,7 +135,7 @@ class ReleasePreflightTests(TestCase):
 
     @unittest.skipUnless(os.name == 'posix' and hasattr(os, 'killpg'), 'POSIX process groups required')
     def test_git_timeout_fails_closed_and_refuses_unconfirmed_cleanup(self):
-        from skill2workflow.release import _run_command, _GitCleanupError
+        from scripts.release_preflight import _run_command, _GitCleanupError
         with TemporaryDirectory() as tmp:
             self.assertEqual(_run_command([sys.executable, '-c', 'import time; time.sleep(30)'], Path(tmp),
                                           timeout_seconds=.1), CommandResult(124, '', ''))
@@ -148,8 +148,8 @@ class ReleasePreflightTests(TestCase):
                 return process
 
             try:
-                with patch('skill2workflow.release.os.killpg', side_effect=PermissionError), \
-                     patch('skill2workflow.release.subprocess.Popen', side_effect=launch):
+                with patch('scripts.release_preflight.os.killpg', side_effect=PermissionError), \
+                     patch('scripts.release_preflight.subprocess.Popen', side_effect=launch):
                     with self.assertRaises(_GitCleanupError):
                         _run_command([sys.executable, '-c', 'import time; time.sleep(30)'], Path(tmp), timeout_seconds=.1)
             finally:
@@ -159,12 +159,12 @@ class ReleasePreflightTests(TestCase):
                     process.wait(timeout=3)
 
     def test_unconfirmed_git_cleanup_stops_release_before_verification(self):
-        from skill2workflow.release import _GitCleanupError
+        from scripts.release_preflight import _GitCleanupError
         with TemporaryDirectory() as tmp:
             root = _write_release_repo(Path(tmp), version='0.1.1')
             output, error = StringIO(), StringIO()
-            with patch('skill2workflow.release._run_command', side_effect=_GitCleanupError('private-canary')), \
-                 patch('skill2workflow.release._run_verification_command') as verification, \
+            with patch('scripts.release_preflight._run_command', side_effect=_GitCleanupError('private-canary')), \
+                 patch('scripts.release_preflight._run_verification_command') as verification, \
                  redirect_stdout(output), redirect_stderr(error):
                 status = main(['--repo-root', str(root), '--version', '0.1.1', '--notes', 'docs/releases/v0.1.1.md'])
             self.assertEqual(status, 1)
@@ -174,8 +174,8 @@ class ReleasePreflightTests(TestCase):
 
     @unittest.skipUnless(os.name == 'posix' and hasattr(os, 'killpg'), 'POSIX process groups required')
     def test_git_deadline_rejects_invalid_budget_before_launch(self):
-        from skill2workflow.release import _run_command
-        with TemporaryDirectory() as tmp, patch('skill2workflow.release.subprocess.Popen') as launch:
+        from scripts.release_preflight import _run_command
+        with TemporaryDirectory() as tmp, patch('scripts.release_preflight.subprocess.Popen') as launch:
             for budget in (0, -1, float('nan'), float('inf'), True, None):
                 with self.subTest(budget=budget):
                     self.assertEqual(_run_command(['git', 'status'], Path(tmp), timeout_seconds=budget),
@@ -184,7 +184,7 @@ class ReleasePreflightTests(TestCase):
 
     @unittest.skipUnless(os.name == 'posix' and hasattr(os, 'killpg'), 'POSIX process groups required')
     def test_git_late_success_is_not_reported_as_pass_and_reaped_pid_is_not_signaled(self):
-        from skill2workflow.release import _run_command
+        from scripts.release_preflight import _run_command
         process = Mock(pid=12345, returncode=None)
         process.stdout.fileno.return_value = 99
 
@@ -195,23 +195,23 @@ class ReleasePreflightTests(TestCase):
         process.wait.side_effect = wait
         selector = Mock()
         selector.select.return_value = [(None, None)]
-        with TemporaryDirectory() as tmp, patch('skill2workflow.release.time.monotonic', side_effect=[0, .1, .5, 1.1]), \
-             patch('skill2workflow.release.subprocess.Popen', return_value=process) as launch, \
-             patch('skill2workflow.release.selectors.DefaultSelector', return_value=selector), \
-             patch('skill2workflow.release.os.read', return_value=b''), patch('skill2workflow.release.os.killpg') as stop:
+        with TemporaryDirectory() as tmp, patch('scripts.release_preflight.time.monotonic', side_effect=[0, .1, .5, 1.1]), \
+             patch('scripts.release_preflight.subprocess.Popen', return_value=process) as launch, \
+             patch('scripts.release_preflight.selectors.DefaultSelector', return_value=selector), \
+             patch('scripts.release_preflight.os.read', return_value=b''), patch('scripts.release_preflight.os.killpg') as stop:
             self.assertEqual(_run_command(['git', 'status'], Path(tmp), timeout_seconds=1), CommandResult(124, '', ''))
         stop.assert_not_called()
         self.assertTrue(launch.call_args.kwargs['start_new_session'])
         self.assertEqual(launch.call_args.kwargs['env']['GIT_TERMINAL_PROMPT'], '0')
 
     def test_git_runner_preserves_fallback_without_posix_group_support(self):
-        from skill2workflow.release import _run_command
-        with TemporaryDirectory() as tmp, patch('skill2workflow.release.os.killpg', None, create=True):
+        from scripts.release_preflight import _run_command
+        with TemporaryDirectory() as tmp, patch('scripts.release_preflight.os.killpg', None, create=True):
             result = _run_command([sys.executable, '-c', "print('fallback')"], Path(tmp), timeout_seconds=.001)
         self.assertEqual(result, CommandResult(0, 'fallback\n', ''))
 
     def test_git_stdout_limit_is_byte_bounded_and_fails_closed(self):
-        from skill2workflow.release import _run_command, MAX_GIT_OUTPUT_BYTES
+        from scripts.release_preflight import _run_command, MAX_GIT_OUTPUT_BYTES
         with TemporaryDirectory() as tmp:
             for size in (MAX_GIT_OUTPUT_BYTES - 1, MAX_GIT_OUTPUT_BYTES, MAX_GIT_OUTPUT_BYTES + 1, 2_000_000):
                 code = "import sys; n=int(sys.argv[1]); sys.stdout.buffer.write(b' '*(n-1)+b'X')"
@@ -246,7 +246,7 @@ class ReleasePreflightTests(TestCase):
 
     @unittest.skipUnless(os.name == 'posix' and hasattr(os, 'killpg'), 'POSIX process groups required')
     def test_git_output_is_drained_in_bounded_chunks_after_overflow(self):
-        from skill2workflow.release import _run_command, _GIT_READ_CHUNK_BYTES
+        from scripts.release_preflight import _run_command, _GIT_READ_CHUNK_BYTES
         class Reader:
             def __init__(self): self.remaining, self.sizes = 2_000_000, []
             def fileno(self): return 99
@@ -270,9 +270,9 @@ class ReleasePreflightTests(TestCase):
             def register(self, *args): pass
             def select(self, timeout=None): return [(None, None)]
             def close(self): pass
-        with TemporaryDirectory() as tmp, patch('skill2workflow.release.subprocess.Popen', return_value=Process()), \
-             patch('skill2workflow.release.selectors.DefaultSelector', return_value=Selector()), \
-             patch('skill2workflow.release.os.read', side_effect=lambda fd, size: reader.read(size)):
+        with TemporaryDirectory() as tmp, patch('scripts.release_preflight.subprocess.Popen', return_value=Process()), \
+             patch('scripts.release_preflight.selectors.DefaultSelector', return_value=Selector()), \
+             patch('scripts.release_preflight.os.read', side_effect=lambda fd, size: reader.read(size)):
             result = _run_command(['git', 'status'], Path(tmp))
         self.assertEqual(result, CommandResult(125, '', ''))
         self.assertEqual(reader.remaining, 0)
@@ -280,7 +280,7 @@ class ReleasePreflightTests(TestCase):
         self.assertTrue(all(size == _GIT_READ_CHUNK_BYTES for size in reader.sizes))
 
     def test_git_failures_do_not_echo_private_output(self):
-        from skill2workflow.release import _print_text_result
+        from scripts.release_preflight import _print_text_result
         with TemporaryDirectory() as tmp:
             root = _write_release_repo(Path(tmp), version='0.1.1')
             status = ('git', 'status', '--porcelain')
@@ -303,7 +303,7 @@ class ReleasePreflightTests(TestCase):
                     self.assertIn('run', check.message)
 
     def test_git_runner_discards_stderr_but_retains_status_stdout(self):
-        from skill2workflow.release import _run_command
+        from scripts.release_preflight import _run_command
         code = "import sys; print(' M synthetic'); sys.stderr.write('private-stderr-canary'); sys.exit(7)"
         with TemporaryDirectory() as tmp:
             result = _run_command([sys.executable, '-c', code], Path(tmp))
@@ -312,7 +312,7 @@ class ReleasePreflightTests(TestCase):
         self.assertEqual(result.stderr, '')
 
     def test_verification_failures_do_not_echo_child_output(self):
-        from skill2workflow.release import _print_text_result
+        from scripts.release_preflight import _print_text_result
         with TemporaryDirectory() as tmp:
             repo_root = _write_release_repo(Path(tmp), version='0.1.1')
             runner = FakeRunner({('python', '-m', 'unittest'): CommandResult(
@@ -332,10 +332,10 @@ class ReleasePreflightTests(TestCase):
             self.assertIn('run the check directly', output.getvalue())
 
     def test_default_verification_runner_discards_large_child_output(self):
-        from skill2workflow.release import _run_verification_command
+        from scripts.release_preflight import _run_verification_command
         code = "import sys; sys.stdout.write('x'*2000000); sys.stderr.write('y'*2000000); sys.exit(7)"
         original_run = subprocess.run
-        with TemporaryDirectory() as tmp, patch('skill2workflow.release.subprocess.run', wraps=original_run) as run:
+        with TemporaryDirectory() as tmp, patch('scripts.release_preflight.subprocess.run', wraps=original_run) as run:
             result = _run_verification_command([sys.executable, '-c', code], Path(tmp))
         self.assertEqual(result, CommandResult(7, '', ''))
         self.assertEqual(run.call_args.kwargs['stdout'], subprocess.DEVNULL)
@@ -347,7 +347,7 @@ class ReleasePreflightTests(TestCase):
         original_run = subprocess.run
         with TemporaryDirectory() as tmp:
             root = _write_release_repo(Path(tmp), version='0.1.1')
-            with patch('skill2workflow.release.subprocess.run', wraps=original_run) as run:
+            with patch('scripts.release_preflight.subprocess.run', wraps=original_run) as run:
                 result = run_release_preflight(root, version='0.1.1', notes=Path('docs/releases/v0.1.1.md'),
                     skip_git=True, verification_commands=[CommandSpec('noisy', [sys.executable, '-c', code])])
         self.assertFalse(result.ok)
@@ -379,13 +379,13 @@ class ReleasePreflightTests(TestCase):
                                  ['git_status', 'tag_available', 'commands'])
 
     def test_fail_on_skipped_keeps_complete_pass_and_failed_preflight_status(self):
-        from skill2workflow.release import PreflightCheck, PreflightResult
+        from scripts.release_preflight import PreflightCheck, PreflightResult
         args = ['--version', '0.1.1', '--notes', 'docs/releases/v0.1.1.md', '--fail-on-skipped']
         for checks, expected, prefix in (([PreflightCheck('a', 'passed', 'ok')], 0, 'PASS'),
                                          ([PreflightCheck('a', 'failed', 'failed'), PreflightCheck('b', 'skipped', 'skipped')], 1, 'FAIL')):
             result = PreflightResult('0.1.1', 'v0.1.1', True, checks)
             output = StringIO()
-            with patch('skill2workflow.release.run_release_preflight', return_value=result), redirect_stdout(output):
+            with patch('scripts.release_preflight.run_release_preflight', return_value=result), redirect_stdout(output):
                 self.assertEqual(main(args), expected)
             self.assertTrue(output.getvalue().startswith(prefix + ' release preflight'))
 
@@ -654,7 +654,7 @@ class ReleasePreflightTests(TestCase):
             repo = _write_release_repo(parent / 'repo', version='0.1.1')
             work = parent / 'baseline evidence'
             baseline = (sys.executable, 'scripts/production_baseline_smoke.py', '--work-dir', str(work),
-                        '--require-new-work-dir')
+                        '--parallel', '--require-new-work-dir')
             runner = FakeRunner({baseline: CommandResult(7, 'private-output', 'private-error')})
             result = run_release_preflight(
                 repo, version='0.1.1', notes=Path('docs/releases/v0.1.1.md'), skip_git=True,
@@ -680,7 +680,7 @@ class ReleasePreflightTests(TestCase):
             self.assertEqual(suite['py_compile'], defaults['py_compile'])
             self.assertEqual(suite['package_smoke'][:-1], defaults['package_wheel'][:-1])
             self.assertEqual(suite['reproducible_build'][:-1], defaults['reproducible_wheel'][:-1])
-            with patch('skill2workflow.release.default_verification_commands', return_value=[
+            with patch('scripts.release_preflight.default_verification_commands', return_value=[
                 CommandSpec('package_wheel', defaults['package_wheel']), CommandSpec('extra', ['extra-check']),
             ]):
                 runner = FakeRunner({})
@@ -693,7 +693,7 @@ class ReleasePreflightTests(TestCase):
         args = ['--version', '0.1.1', '--notes', 'docs/releases/v0.1.1.md', '--production-baseline-work-dir']
         for extra in (['/tmp/new-baseline'], ['/tmp/new-baseline', '--production-baseline', '--skip-commands'],
                       ['relative', '--production-baseline']):
-            with self.subTest(extra=extra), patch('skill2workflow.release.run_release_preflight') as run, \
+            with self.subTest(extra=extra), patch('scripts.release_preflight.run_release_preflight') as run, \
                     redirect_stderr(StringIO()), self.assertRaises(SystemExit) as refused:
                 main(args + extra)
             self.assertEqual(refused.exception.code, 2)

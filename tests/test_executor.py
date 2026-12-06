@@ -519,7 +519,7 @@ class ExecutorTests(TestCase):
             completed = restarted.resume(waiting["run_id"], approved=True)
             summary = restarted.list_runs()[0]
 
-            db_path = state_dir / "runs.sqlite3"
+            db_path = state_dir / "state.sqlite3"
             with closing(sqlite3.connect(db_path)) as connection, connection:
                 event_rows = connection.execute(
                     "select event_type, node_id from run_events where run_id = ? order by sequence",
@@ -550,7 +550,7 @@ class ExecutorTests(TestCase):
             with TemporaryDirectory() as tmp:
                 state = LocalExecutor(Path(tmp), storage="sqlite").run(workflow)
 
-                with closing(sqlite3.connect(Path(tmp) / "runs.sqlite3")) as connection, connection:
+                with closing(sqlite3.connect(Path(tmp) / "state.sqlite3")) as connection, connection:
                     event_rows = connection.execute(
                         "select event_type, node_id from run_events where run_id = ? order by sequence",
                         (state["run_id"],),

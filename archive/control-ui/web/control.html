@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>skill2workflow Control Plane</title>
+    <link rel="stylesheet" href="./control.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark">s2w</span>
+          <div>
+            <h1>skill2workflow</h1>
+            <p>Control Plane</p>
+          </div>
+        </div>
+        <div class="toolbar" aria-label="Control plane actions">
+          <button id="load-example" type="button">Load Example</button>
+          <button id="load-live" type="button">Load Live Snapshot</button>
+          <button id="toggle-refresh" type="button" aria-pressed="false" disabled>Auto-refresh: Off</button>
+          <button id="download-bundle" type="button" disabled>Download Support Bundle</button>
+          <button id="load-older-runs" type="button" disabled>Load Older Runs</button>
+          <button id="load-older-audit" type="button" disabled>Load Older Audit</button>
+          <button id="load-live-schedules" type="button" disabled>Load Live Schedules</button>
+          <button id="load-live-readiness" type="button" disabled>Load Live Readiness</button>
+          <button id="load-live-workflows" type="button" disabled>Load Live Workflows</button>
+          <label id="workflow-release-file-action" class="file-action is-disabled" aria-disabled="true">
+            <input id="workflow-release-file" type="file" accept="application/json,.json" disabled />
+            Stage Workflow
+          </label>
+          <button id="preflight-staged-workflow" type="button" disabled>Check Staged Workflow</button>
+          <button id="review-staged-workflow-target" type="button" disabled>Review Publish Target</button>
+          <button id="publish-workflow" type="button" disabled>Publish Staged Workflow</button>
+          <label class="file-action">
+            <input id="snapshot-file" type="file" accept="application/json,.json" />
+            Load Snapshot
+          </label>
+          <input id="filter-input" type="search" placeholder="Filter" aria-label="Filter rows" />
+        </div>
+        <div id="status-pill" class="status-pill" role="status" aria-live="polite" aria-atomic="true">Idle</div>
+      </header>
+
+      <section class="summary-band" aria-label="Summary">
+        <div class="metric">
+          <span>Workflows</span>
+          <strong id="metric-workflows">0</strong>
+        </div>
+        <div class="metric">
+          <span>Runs</span>
+          <strong id="metric-runs">0</strong>
+        </div>
+        <div class="metric">
+          <span>Attention</span>
+          <strong id="metric-attention">0</strong>
+        </div>
+        <div class="metric">
+          <span>Audit Events</span>
+          <strong id="metric-audit">0</strong>
+        </div>
+        <div class="metric">
+          <span>Connectors</span>
+          <strong id="metric-connectors">0</strong>
+        </div>
+      </section>
+
+      <section id="snapshot-scope" class="snapshot-scope" aria-live="polite">
+        <strong id="snapshot-scope-title">No valid snapshot</strong>
+        <span id="snapshot-scope-detail">Load an example or snapshot file to inspect its scope.</span>
+        <div id="pending-run-actions" class="pending-run-actions" hidden>
+          <span id="pending-run-action-status" role="status" aria-live="polite"></span>
+          <button id="review-pending-run" type="button">Review next run</button>
+        </div>
+        <span id="service-status" class="service-status">Live service: static mode</span>
+        <span id="run-page-status" class="run-page-status" aria-live="polite"></span>
+        <span id="audit-page-status" class="run-page-status" aria-live="polite"></span>
+        <span id="schedule-page-status" class="run-page-status" aria-live="polite"></span>
+        <span id="readiness-page-status" class="run-page-status" aria-live="polite"></span>
+        <span id="workflow-page-status" class="run-page-status" aria-live="polite"></span>
+      </section>
+
+      <section class="workspace" aria-label="Control plane inspector">
+        <section class="main-panel">
+          <nav class="tabs" aria-label="Control plane views">
+            <button class="tab is-active" type="button" data-view="operator">Operator</button>
+            <button class="tab" type="button" data-view="workflows">Registry</button>
+            <button class="tab" type="button" data-view="runs">Runs</button>
+            <button class="tab" type="button" data-view="nodes">Nodes</button>
+            <button class="tab" type="button" data-view="audit">Audit</button>
+            <button class="tab" type="button" data-view="connectors">Connectors</button>
+            <button class="tab" type="button" data-view="schedules">Schedules</button>
+            <button class="tab" type="button" data-view="readiness">Readiness</button>
+            <button class="tab" type="button" data-view="live-workflows">Live Registry</button>
+            <button class="tab" type="button" data-view="versions">Compare</button>
+          </nav>
+
+          <div class="operator-panel" data-panel="operator">
+            <section class="operator-section">
+              <h2>Attention</h2>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Severity</th>
+                    <th>Kind</th>
+                    <th>Workflow</th>
+                    <th>Run</th>
+                    <th>Message</th>
+                  </tr>
+                </thead>
+                <tbody id="attention-rows"></tbody>
+              </table>
+            </section>
+            <section class="operator-section">
+              <h2>Recent Events</h2>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Type</th>
+                    <th>Workflow</th>
+                    <th>Run</th>
+                    <th>Node</th>
+                    <th>Timestamp</th>
+                  </tr>
+                </thead>
+                <tbody id="recent-event-rows"></tbody>
+              </table>
+            </section>
+            <section class="operator-section">
+              <h2>Connector Events</h2>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Event</th>
+                    <th>Count</th>
+                    <th>Status</th>
+                    <th>Kind</th>
+                    <th>Scope</th>
+                  </tr>
+                </thead>
+                <tbody id="connector-event-rows"></tbody>
+              </table>
+            </section>
+            <section class="operator-section">
+              <h2>Version Changes</h2>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Workflow</th>
+                    <th>Versions</th>
+                    <th>Checksum</th>
+                    <th>Nodes</th>
+                    <th>Edges</th>
+                  </tr>
+                </thead>
+                <tbody id="operator-version-rows"></tbody>
+              </table>
+            </section>
+          </div>
+
+          <div class="table-wrap" data-panel="workflows" hidden>
+            <table>
+              <thead>
+                <tr>
+                  <th>Workflow</th>
+                  <th>Version</th>
+                  <th>Status</th>
+                  <th>Artifact</th>
+                  <th>Published</th>
+                </tr>
+              </thead>
+              <tbody id="workflow-rows"></tbody>
+            </table>
+          </div>
+
+          <div class="table-wrap" data-panel="runs" hidden>
+            <table>
+              <thead>
+                <tr>
+                  <th>Run</th>
+                  <th>Workflow</th>
+                  <th>Status</th>
+                  <th>Current Node</th>
+                  <th>Events</th>
+                </tr>
+              </thead>
+              <tbody id="run-rows"></tbody>
+            </table>
+          </div>
+
+          <div class="table-wrap" data-panel="nodes" hidden>
+            <table>
+              <thead>
+                <tr>
+                  <th>Node</th>
+                  <th>Run</th>
+                  <th>Status</th>
+                  <th>Events</th>
+                  <th>Connector</th>
+                  <th>Execution</th>
+                </tr>
+              </thead>
+              <tbody id="node-overlay-rows"></tbody>
+            </table>
+          </div>
+
+          <div class="table-wrap" data-panel="audit" hidden>
+            <table>
+              <thead>
+                <tr>
+                  <th>Type</th>
+                  <th>Workflow</th>
+                  <th>Run</th>
+                  <th>Node</th>
+                  <th>Timestamp</th>
+                </tr>
+              </thead>
+              <tbody id="audit-rows"></tbody>
+            </table>
+          </div>
+
+          <div class="table-wrap" data-panel="connectors" hidden>
+            <table>
+              <thead>
+                <tr>
+                  <th>Connector</th>
+                  <th>Kind</th>
+                  <th>Status</th>
+                  <th>Node Types</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody id="connector-rows"></tbody>
+            </table>
+          </div>
+
+          <div class="table-wrap" data-panel="schedules" hidden>
+            <table>
+              <thead>
+                <tr>
+                  <th>Schedule</th>
+                  <th>Workflow</th>
+                  <th>Status</th>
+                  <th>Enabled</th>
+                  <th>Next Run</th>
+                  <th>Interval</th>
+                  <th>Last Run</th>
+                </tr>
+              </thead>
+              <tbody id="schedule-rows"></tbody>
+            </table>
+          </div>
+
+          <div class="table-wrap" data-panel="readiness" hidden>
+            <table>
+              <thead>
+                <tr>
+                  <th>Check</th>
+                  <th>Status</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody id="readiness-rows"></tbody>
+            </table>
+          </div>
+
+          <div class="table-wrap" data-panel="live-workflows" hidden>
+            <table>
+              <thead>
+                <tr>
+                  <th>Workflow</th>
+                  <th>Version</th>
+                  <th>Status</th>
+                  <th>Aliases</th>
+                  <th>Checksum</th>
+                </tr>
+              </thead>
+              <tbody id="live-workflow-rows"></tbody>
+            </table>
+          </div>
+
+          <div class="table-wrap" data-panel="versions" hidden>
+            <table>
+              <thead>
+                <tr>
+                  <th>Workflow</th>
+                  <th>Versions</th>
+                  <th>Checksum</th>
+                  <th>Nodes</th>
+                  <th>Edges</th>
+                </tr>
+              </thead>
+              <tbody id="version-rows"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <aside class="detail-panel" aria-label="Selection detail">
+          <div class="detail-header">
+            <p>Selection</p>
+            <strong id="detail-title">Snapshot</strong>
+            <p id="run-detail-status" class="run-detail-status" hidden></p>
+          </div>
+          <dl class="status-grid" id="status-grid"></dl>
+          <section id="human-gate-actions" class="human-gate-actions" hidden aria-live="polite">
+            <strong>Human gate</strong>
+            <p id="human-gate-status">Select a waiting live run to decide.</p>
+            <div class="human-gate-buttons">
+              <button id="approve-run" type="button" aria-describedby="human-gate-status">Approve run</button>
+              <button id="reject-run" type="button" aria-describedby="human-gate-status">Reject run</button>
+            </div>
+          </section>
+          <section id="run-cancel-actions" class="run-cancel-actions" hidden aria-live="polite">
+            <strong>Run control</strong>
+            <p id="run-cancel-status">Cancel is cooperative and may wait for the current connector attempt.</p>
+            <button id="cancel-run" type="button">Cancel run</button>
+          </section>
+          <section id="run-action-review" class="run-cancel-actions" hidden aria-live="polite">
+            <strong>Run action outcome unknown</strong>
+            <p id="run-action-review-status">Review live run and audit evidence before enabling another action.</p>
+            <button id="review-run-action" type="button">I have reviewed the outcome</button>
+          </section>
+          <section id="workflow-explanation-actions" class="workflow-explanation-actions" hidden aria-live="polite">
+            <strong>Workflow review</strong>
+            <p id="workflow-explanation-status">Select a live workflow version to review its plan.</p>
+            <div class="workflow-review-buttons">
+              <button id="load-workflow-explanation" type="button">Review Workflow Plan</button>
+              <button id="load-workflow-preflight" type="button">Check Empty Trigger</button>
+              <button id="trigger-workflow-empty" type="button" disabled>Start Empty Trigger</button>
+            </div>
+            <p id="workflow-preflight-status">The preflight sends only an empty JSON object.</p>
+            <p id="workflow-empty-trigger-status">A successful empty preflight is required before a confirmed start.</p>
+            <div id="workflow-input-trigger-actions" class="workflow-review-buttons" hidden>
+              <label id="workflow-input-file-action" class="file-action is-disabled" aria-disabled="true">
+                <input id="workflow-input-file" type="file" accept="application/json,.json" disabled />
+                Stage Trigger Input
+              </label>
+              <button id="preflight-workflow-input" type="button" disabled>Check Staged Input</button>
+              <button id="trigger-workflow-input" type="button" disabled>Start Staged Input</button>
+            </div>
+            <p id="workflow-input-trigger-status">Stage a non-secret JSON object; it is retained as durable run context if started.</p>
+            <div id="workflow-run-handoff-actions" class="workflow-review-buttons" hidden>
+              <button id="review-triggered-run" type="button" disabled>Review Started Run</button>
+            </div>
+            <p id="workflow-run-handoff-status">After an accepted trigger, review its bounded redacted run evidence and continue through the established operator controls.</p>
+            <div class="workflow-diff-controls">
+              <label for="workflow-diff-target">Compare selected version →</label>
+              <select id="workflow-diff-target" aria-label="Workflow version to compare"></select>
+              <button id="load-workflow-diff" type="button">Compare Versions</button>
+            </div>
+            <p id="workflow-diff-status">Select another version of this workflow to review a structural diff.</p>
+            <div class="workflow-promotion-controls">
+              <button id="promote-workflow" type="button">Promote to production</button>
+            </div>
+            <p id="workflow-promotion-status">Select a published version that is not already the production target.</p>
+            <div class="workflow-deprecation-controls">
+              <button id="deprecate-workflow" type="button">Deprecate version</button>
+            </div>
+            <p id="workflow-deprecation-status">Select a published version with no active alias before deprecating it.</p>
+          </section>
+          <section id="schedule-dispatch-actions" class="schedule-dispatch-actions" hidden aria-live="polite">
+            <strong>Schedule dispatch evidence</strong>
+            <p id="schedule-dispatch-status">Select a live schedule to inspect dispatch evidence.</p>
+            <div class="schedule-dispatch-buttons">
+              <button id="load-schedule-dispatches" type="button">Load Dispatch Evidence</button>
+              <button id="load-older-schedule-dispatches" type="button">Load Older Dispatches</button>
+            </div>
+            <div class="schedule-dispatch-review">
+              <label for="schedule-dispatch-review-target">Uncertain dispatch</label>
+              <select id="schedule-dispatch-review-target" aria-label="Uncertain dispatch to review"></select>
+              <label for="schedule-dispatch-review-outcome">Conclusion</label>
+              <select id="schedule-dispatch-review-outcome" aria-label="Dispatch review conclusion">
+                <option value="effect_confirmed">Effect confirmed</option>
+                <option value="effect_not_observed">Effect not observed</option>
+                <option value="no_conclusion">No conclusion</option>
+              </select>
+              <button id="review-schedule-dispatch" type="button">Record Review</button>
+            </div>
+            <p id="schedule-dispatch-review-status">Only uncertain dispatches can receive an explicit conclusion.</p>
+          </section>
+          <pre id="detail-json">{}</pre>
+        </aside>
+      </section>
+    </main>
+    <script src="./control.js"></script>
+  </body>
+</html>

@@ -7,7 +7,6 @@ import json
 import os
 import selectors
 import signal
-import socket
 import socketserver
 import subprocess
 import sys
@@ -19,6 +18,10 @@ from typing import Dict, List
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 
+from scripts.skill2workflow_testing.service import (
+    available_port as _available_port,
+    wait_until_ready as _wait_ready,
+)
 from scripts.skill2workflow_testing._smoke_workspace import prepare_smoke_workspace, smoke_workspace_session
 from scripts import _wheel_build
 
@@ -289,7 +292,11 @@ def _run_quickstart_in_workspace(repo_root: Path, work_dir: Path, *, package_dia
         package = _run_package_qualification(repo_root, package_work)
     if package.returncode != 0:
         raise RuntimeError("quickstart wheel qualification failed")
-    package_result = json.loads(package.stdout)
+    return _run_installed_quickstart(work_dir, json.loads(package.stdout))
+
+
+def _run_installed_quickstart(work_dir: Path, package_result: dict) -> Dict[str, object]:
+    """Exercise the installed CLI selected by a successful wheel qualification."""
     console = Path(str(package_result["console_script"]))
     isolated = work_dir / "isolated-user"
     isolated.mkdir(mode=0o700)
@@ -735,23 +742,6 @@ def _run_json(
     return json.loads(completed.stdout), completed.stdout + completed.stderr
 
 
-def _wait_ready(port: int, process: subprocess.Popen) -> bool:
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            return False
-        try:
-            with urllib.request.urlopen(
-                f"http://127.0.0.1:{port}/readyz", timeout=0.5
-            ) as response:
-                if int(response.status) == 200:
-                    return True
-        except (OSError, urllib.error.URLError):
-            pass
-        time.sleep(0.05)
-    return False
-
-
 def _request_json(url: str, ingress: str, payload: Dict[str, str]):
     request = urllib.request.Request(
         url,
@@ -764,12 +754,6 @@ def _request_json(url: str, ingress: str, payload: Dict[str, str]):
     )
     with urllib.request.urlopen(request, timeout=2) as response:
         return json.loads(response.read().decode("utf-8"))
-
-
-def _available_port() -> int:
-    with socket.socket() as server:
-        server.bind(("127.0.0.1", 0))
-        return int(server.getsockname()[1])
 
 
 def _reset_work_dir(repo_root: Path, work_dir: Path) -> Path:

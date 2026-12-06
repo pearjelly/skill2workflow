@@ -57,7 +57,5 @@ class CliStorageDefaultTests(TestCase):
             self.assertEqual(command(['show', run_id])['status'], 'completed')
             self.assertTrue(command(['runs']))
             self.assertTrue(command(['audit']))
-            sqlite_expected = not storage_args
-            self.assertEqual((state_dir / 'control.sqlite3').exists(), sqlite_expected)
-            self.assertEqual((state_dir / 'runs.sqlite3').exists(), sqlite_expected)
-            self.assertEqual((state_dir / 'runs' / (run_id + '.json')).exists(), not sqlite_expected)
+            self.assertTrue((state_dir / 'state.sqlite3').is_file())
+            self.assertFalse((state_dir / 'runs' / (run_id + '.json')).exists())

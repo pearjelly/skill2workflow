@@ -6,10 +6,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import socket
 import subprocess
 import sys
-import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -20,6 +18,15 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.skill2workflow_testing.service import (
+    linear_workflow,
+    available_port as _available_port,
+    start_service,
+    wait_until_ready as _wait_until_ready,
+)
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.dashboard import SNAPSHOT_SCHEMA_VERSION
 from skill2workflow.service import SERVICE_SCHEMA_VERSION
@@ -162,21 +169,7 @@ def main(argv=None) -> int:
 
 
 def _start_service(config_path: Path):
-    return subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "skill2workflow.cli",
-            "service",
-            "--config",
-            str(config_path),
-        ],
-        cwd=str(ROOT),
-        env=_environment(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    return start_service(config_path, capture_stdout=True)
 
 
 def _environment():
@@ -187,18 +180,6 @@ def _environment():
         else ""
     )
     return environment
-
-
-def _wait_until_ready(port: int, process) -> None:
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError("service stopped before readiness")
-        status, payload = _request(f"http://127.0.0.1:{port}/readyz")
-        if status == 200 and json.loads(payload).get("status") == "ready":
-            return
-        time.sleep(0.05)
-    raise RuntimeError("service readiness timed out")
 
 
 def _request(url: str, token=None):
@@ -216,30 +197,8 @@ def _request(url: str, token=None):
         return 0, ""
 
 
-def _available_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": PRIVATE_WORKFLOW_ID,
-            "name": "Private live snapshot workflow",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}
-        ],
-    }
+    return linear_workflow(PRIVATE_WORKFLOW_ID, "Private live snapshot workflow")
 
 
 if __name__ == "__main__":

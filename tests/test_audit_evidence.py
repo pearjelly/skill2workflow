@@ -60,7 +60,7 @@ class AuditEvidenceExportTests(TestCase):
             state = root / "state#literal"
             output = root / "evidence.json"
             self._seed(state)
-            database = state / "control.sqlite3"
+            database = state / "state.sqlite3"
             control = LocalControlPlane(state, storage="sqlite")
             before = control.verify_audit_integrity()
             original_page = audit_evidence.build_audit_event_page_from_control
@@ -96,7 +96,7 @@ class AuditEvidenceExportTests(TestCase):
             root = Path(temporary)
             state, output = root / "state", root / "audit.json"
             self._seed(state)
-            database = state / "control.sqlite3"
+            database = state / "state.sqlite3"
             with _wal_writer(database, _tamper_wal_audit) as commit:
                 original_page = audit_evidence.build_audit_event_page_from_control
 
@@ -115,6 +115,8 @@ class AuditEvidenceExportTests(TestCase):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             state, output = root / "state", root / "audit.json"
+            from skill2workflow.state_layout import SPLIT_STATE_LAYOUT_VERSION, write_state_layout_marker
+            write_state_layout_marker(state, layout=SPLIT_STATE_LAYOUT_VERSION)
             self._seed(state)
             database = state / "control.sqlite3"
             with closing(sqlite3.connect(database)) as connection, connection:
@@ -136,7 +138,7 @@ class AuditEvidenceExportTests(TestCase):
             state, output = root / "state", root / "audit.json"
             self._seed(state)
             (state / STATE_LAYOUT_MARKER).unlink()
-            database = state / "control.sqlite3"
+            database = state / "state.sqlite3"
             before = database.read_bytes()
             with self.assertRaisesRegex(ValueError, "explicit state-upgrade"):
                 export_audit_evidence(state, output)
@@ -149,7 +151,7 @@ class AuditEvidenceExportTests(TestCase):
             root = Path(temporary)
             state, output = root / "state?literal", root / "audit.json"
             self._seed(state)
-            database = state / "control.sqlite3"
+            database = state / "state.sqlite3"
             before = database.read_bytes()
             real_connect = sqlite3.connect
             calls = []
@@ -275,7 +277,7 @@ class AuditEvidenceExportTests(TestCase):
             root = Path(temporary)
             state, output = root / "state", root / "audit.json"
             self._seed(state)
-            database = state / "control.sqlite3"
+            database = state / "state.sqlite3"
             with closing(sqlite3.connect(database)) as connection, connection:
                 connection.execute("delete from audit_events where sequence = 2")
             from skill2workflow.storage import rebuild_audit_integrity
@@ -354,7 +356,7 @@ class AuditEvidenceExportTests(TestCase):
             path.write_text("{}", encoding="utf-8")
             for failure in (ValueError("private-parser-canary"), RecursionError("private-parser-canary")):
                 with self.subTest(failure=type(failure).__name__), patch(
-                        "scripts.skill2workflow_testing._controlled_lark_pilot_evidence_writer.json.loads", side_effect=failure):
+                        "skill2workflow.private_json.json.loads", side_effect=failure):
                     with self.assertRaisesRegex(ValueError, "anchored JSON file is invalid") as error:
                         verify_audit_evidence_file(path)
                     self.assertNotIn("private-parser-canary", str(error.exception))
@@ -447,9 +449,8 @@ class AuditEvidenceExportTests(TestCase):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             output = root / "audit.json"
-            LocalControlPlane(root / "state", storage="json").store.append_audit(
-                {"type": "run_started", "timestamp": "2026-08-31T00:00:00Z"}
-            )
+            (root / "state").mkdir()
+            (root / "state" / "audit.log.jsonl").write_text('{"type":"run_started"}\n')
 
             with self.assertRaisesRegex(ValueError, "SQLite"):
                 export_audit_evidence(root / "state", output)
@@ -494,7 +495,7 @@ class AuditEvidenceExportTests(TestCase):
             state_dir = root / "state"
             output = root / "audit.json"
             self._seed(state_dir)
-            database = state_dir / "control.sqlite3"
+            database = state_dir / "state.sqlite3"
             import sqlite3
             with closing(sqlite3.connect(database)) as connection:
                 with connection:

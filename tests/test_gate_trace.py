@@ -100,12 +100,13 @@ class GateTraceTests(TestCase):
             (root / "runs").mkdir()
             path = root / "runs/run_saved.json"
             path.write_text(raw)
-            store = SqliteRunStore(root)
+            current = root / "sqlite"
+            store = SqliteRunStore(current)
             store.save(s)
             with store._connection() as db:
                 db.execute("update runs set state_json=? where run_id=?", (raw, s["run_id"]))
-            for backend in ("json", "sqlite"):
-                code, out, err = _invoke(["show", s["run_id"], "--storage", backend, "--state-dir", temp, "--gate-trace", "1"])
+            for backend, directory in (("json", root), ("sqlite", current)):
+                code, out, err = _invoke(["show", s["run_id"], "--storage", backend, "--state-dir", str(directory), "--gate-trace", "1"])
                 self.assertEqual((code, out, err), (1, "", "local run state is unavailable\n"))
             self.assertEqual(path.read_text(), raw)
 

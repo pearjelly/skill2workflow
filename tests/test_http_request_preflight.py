@@ -153,7 +153,7 @@ class HttpRequestPreflightTests(TestCase):
                 self.assertEqual(mapping.call_count, calls)
             checks = {row.split()[1]: row.split('; http_mapping_check=')[1].split(';')[0]
                       for row in text.splitlines() if '; http_mapping_check=' in row}
-            self.assertEqual(checks, dict(zip((first['id'], second['id']), expected)))
+            self.assertEqual(checks, dict(zip((first['id'], second['id']), expected, strict=False)))
             self.assertNotIn('private-', text)
             self.assertEqual(report, original)
             return text
@@ -525,7 +525,7 @@ class HttpRequestPreflightTests(TestCase):
 
         # Static request findings fill the issue list. The last two nodes
         # still distinguish a present query source from a value check that ran.
-        for node, source in zip(chain[-2:], ('present', 'absent')):
+        for node, source in zip(chain[-2:], ('present', 'absent'), strict=True):
             node['connector']['request'] = {'url': 'https://example.invalid',
                                             'input_mapping': [{'from': '/input/' + source, 'to': '/query/q'}]}
         report = build_workflow_preflight(workflow, {'present': {}}, input_present=True, http_request_checks=True)
@@ -755,6 +755,8 @@ class HttpRequestPreflightTests(TestCase):
             self.assertFalse(server.is_alive())
 
     def test_remote_profile_rejects_inconsistent_status_and_downgrade(self):
+        from pydantic import ValidationError
+        from skill2workflow.domain.reviews import RequestPreflight
         workflow = _unconfigured_http_workflow()
         workflow['workflow']['status'] = 'published'
         meta = workflow['workflow']
@@ -770,6 +772,8 @@ class HttpRequestPreflightTests(TestCase):
             build_workflow_preflight(_example(), http_mapping_checks=True),
         ]
         for reply in invalid:
+            with self.assertRaises(ValidationError):
+                RequestPreflight.model_validate(reply)
             with patch('skill2workflow.service_client._post_json', return_value=reply) as request:
                 with self.assertRaises(ServiceActionError):
                     fetch_workflow_preflight(*args, http_request_checks=True)

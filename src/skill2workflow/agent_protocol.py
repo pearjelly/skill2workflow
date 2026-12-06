@@ -24,7 +24,7 @@ def agent_node_errors(node, index, schema_version):
     errors = []
     def error(code, message, field):
         errors.append({"code": code, "message": message, "path": ["nodes", index, field], "severity": "error"})
-    if schema_version != "0.2.0":
+    if schema_version not in ("0.2.0", "0.3.0"):
         error("agent_schema_version", "agent connectors require Workflow DSL 0.2.0", "connector")
     if node.get("type") != "tool_call":
         error("agent_node_type", "agent connectors require a tool_call node", "type")

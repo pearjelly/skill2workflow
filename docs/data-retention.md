@@ -1,6 +1,6 @@
 # Data Retention And Disposal
 
-Loop 47 adds an explicit, offline lifecycle path for sensitive run payloads in the self-hosted SQLite state. It does not edit the source directory. Instead, it takes a locked point-in-time snapshot, removes eligible data from a staged copy, verifies the complete state, and atomically publishes a new copy for operator cutover.
+The offline disposal command takes a locked snapshot of the SQLite workspace, removes eligible rows from a staged copy, verifies it, and publishes it for cutover. The online mode applies the same policy to a running unified workspace in bounded transactions.
 
 This is a data-minimization primitive, not a legal retention policy generator. The operator chooses the UTC cutoff after applying contractual, regulatory, incident-hold, and audit requirements.
 
@@ -128,3 +128,25 @@ The drill proves active-service refusal, source preservation, old terminal data 
 ## Deferred Boundary
 
 Loop 47 does not automate schedules, legal holds, tenant-specific policies, backup expiration, filesystem secure erase, remote object-store deletion, key destruction, workflow-version pruning, recurring-definition deletion, online compaction, or post-cutover reconciliation. Cancellation of actively executing work remains a separate runtime capability.
+
+## Online retention
+
+With layout `0.2.0`, an operator can apply the same policy to a running service.
+
+```bash
+skill2workflow state-retention-apply /etc/skill2workflow/retention.json \
+  --state-dir /var/lib/skill2workflow --online
+```
+
+Each write transaction rechecks eligibility for up to 500 terminal runs and 500 terminal dispatches. A live execution or an unresolved trigger binding keeps its run. Each committed batch is durable across an interruption. Running the command again applies the remaining eligible batches.
+
+The transaction erases run-linked audit payloads and keeps their sequence numbers and SHA-256 links. A new audit receipt commits to those links and the policy digest. The integrity checker verifies both the receipt and the original chain across erased records. Normal WAL checkpointing and the lifecycle of external backup copies govern how long older physical pages remain recoverable.
+
+
+A PostgreSQL operator can use the same policy against the workspace configured in a service file.
+
+```bash
+skill2workflow state retention-apply /etc/skill2workflow/retention.json --online --config /etc/skill2workflow/service.json
+```
+
+PostgreSQL batches use the workspace writer lock and the initial run/dispatch sequence bounds. Committed deletions preserve audit continuity with the same hash-only links and batch receipts as SQLite. Physical space reclamation and backup lifecycle follow the PostgreSQL administrator’s vacuum and backup settings.

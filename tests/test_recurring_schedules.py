@@ -1,4 +1,6 @@
+import json
 import sqlite3
+from scripts.skill2workflow_testing.service import linear_workflow
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,6 +8,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.control_plane import LocalControlPlane
+from skill2workflow.state_layout import runtime_database
 from skill2workflow.schedules import (
     RECURRING_SCHEDULE_SCHEMA_VERSION,
     LocalScheduleRunner,
@@ -447,10 +450,8 @@ class RecurringSchedulePersistenceTests(TestCase):
             listed = runner.list_schedules()
             dispatches = runner.list_dispatches()
 
-            with self.assertRaisesRegex(ValueError, "requires sqlite"):
-                LocalScheduleRunner(state_dir / "json", storage="json").add_schedule(
-                    _recurring_definition()
-                )
+            historical = LocalScheduleRunner(state_dir / "json", storage="json")
+            self.assertEqual(historical.add_schedule(_recurring_definition()), added)
 
         self.assertEqual(added["schema_version"], RECURRING_SCHEDULE_SCHEMA_VERSION)
         self.assertEqual(result["count"], 1)
@@ -538,7 +539,7 @@ class RecurringSchedulePersistenceTests(TestCase):
             state_dir = Path(tmp)
             store = RecurringScheduleStore(state_dir)
             store.add(_recurring_definition())
-            with closing(sqlite3.connect(state_dir / "scheduler.sqlite3")) as raw:
+            with closing(sqlite3.connect(runtime_database(state_dir, "scheduler.sqlite3"))) as raw:
                 with raw:
                     raw.execute(
                         "update recurring_schedules set definition_json = ? where schedule_id = ?",
@@ -560,7 +561,7 @@ class RecurringSchedulePersistenceTests(TestCase):
             state_dir = Path(tmp)
             store = RecurringScheduleStore(state_dir)
             store.add(_recurring_definition())
-            with closing(sqlite3.connect(state_dir / "scheduler.sqlite3")) as raw:
+            with closing(sqlite3.connect(runtime_database(state_dir, "scheduler.sqlite3"))) as raw:
                 with raw:
                     raw.execute("drop table recurring_schedule_summaries")
 
@@ -593,6 +594,33 @@ class RecurringSchedulePersistenceTests(TestCase):
         self.assertEqual(
             filtered["items"][0]["schedule_id"], "schedule_hourly_report"
         )
+
+    def test_dispatch_window_reads_its_aggregate_and_page_from_one_commit(self):
+        from tests.support.sqlite import before_query
+
+        with TemporaryDirectory() as tmp:
+            store = RecurringScheduleStore(Path(tmp))
+            with closing(sqlite3.connect(store.db_path)) as writer:
+                def insert(dispatch_id):
+                    writer.execute(
+                        """insert into schedule_dispatches
+                           (dispatch_id, schedule_id, scheduled_for, status, owner_id, claim_expires_at, record_json)
+                           values(?, ?, '2026-01-01', 'claimed', 'owner', 0, ?)""",
+                        (dispatch_id, dispatch_id, json.dumps({"dispatch_id": dispatch_id})),
+                    )
+                    writer.commit()
+
+                insert("a")
+                opening = before_query(store._connection, "select record_json,", lambda: insert("b"))
+                with patch.object(store, "_connection", opening):
+                    page = store.list_dispatches_page(1)
+                self.assertEqual((page["total"], page["has_more"], page["items"]), (1, False, [{"dispatch_id": "a"}]))
+                newest = store.list_dispatches_page(1)
+                self.assertEqual(newest["status_counts"]["claimed"], 2)
+                self.assertEqual(newest["items"], [{"dispatch_id": "b"}])
+                self.assertEqual(newest["next_cursor"], {"scheduled_for": "2026-01-01", "dispatch_id": "b"})
+                older = store.list_dispatches_page(1, before_scheduled_for="2026-01-01", before_dispatch_id="b")
+                self.assertEqual(older["items"], page["items"])
 
     def test_local_dispatch_cli_projection_is_bounded_and_has_fixed_window(self):
         with TemporaryDirectory() as tmp:
@@ -794,7 +822,7 @@ class RecurringSchedulePersistenceTests(TestCase):
             self.assertTrue(first.try_acquire(now_epoch=1000))
             first.claim_due("2026-08-11T00:00:00Z", now_epoch=1001)
 
-            with closing(sqlite3.connect(state_dir / "scheduler.sqlite3")) as raw:
+            with closing(sqlite3.connect(runtime_database(state_dir, "scheduler.sqlite3"))) as raw:
                 connection = _NoStaleClaimFetchAllConnection(raw)
                 with raw:
                     rows = list(_iter_stale_claim_rows(connection, 1007))
@@ -872,18 +900,4 @@ def _recurring_definition(
 
 
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_recurring",
-            "name": "Recurring",
-            "version": "1.0.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [{"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}],
-    }
+    return linear_workflow('workflow_recurring', 'Recurring', '1.0.0')

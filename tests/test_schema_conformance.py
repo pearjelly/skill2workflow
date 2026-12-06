@@ -21,7 +21,7 @@ MISSING = object()
 class WorkflowSchemaConformanceTests(TestCase):
     def schema_valid(self, workflow):
         version = workflow.get('schema_version') if isinstance(workflow, dict) else None
-        name = 'workflow-0.2.0.schema.json' if version == '0.2.0' else 'workflow.schema.json'
+        name = f"workflow-{version}.schema.json" if version in ("0.2.0", "0.3.0") else "workflow.schema.json"
         schema = json.loads((ROOT / 'schemas' / name).read_text())
         Draft202012Validator.check_schema(schema)
         return Draft202012Validator(schema).is_valid(workflow)
@@ -111,6 +111,16 @@ class WorkflowSchemaConformanceTests(TestCase):
                 workflow = copy.deepcopy(original)
                 change(workflow['nodes'][2])
                 self.assert_agreement(workflow, False)
+
+    def test_v3_structured_output_requires_an_object_for_every_tool(self):
+        workflow = json.loads((ROOT / 'examples/workflows/http-connector.workflow.json').read_bytes())
+        workflow["schema_version"] = "0.3.0"
+        for edge in workflow["edges"]:
+            edge.pop("condition", None)
+        self.assert_agreement(workflow, True)
+        node = next(node for node in workflow["nodes"] if node["type"] == "tool_call")
+        node["output_schema"] = []
+        self.assert_agreement(workflow, False)
 
     def test_graph_semantics_are_explicitly_beyond_json_schema_shapes(self):
         workflow = json.loads((ROOT / 'examples/workflows/risk-routing.workflow.json').read_text())

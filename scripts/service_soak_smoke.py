@@ -5,15 +5,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import socket
-import subprocess
 import sys
-import time
-import urllib.error
-import urllib.request
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +19,13 @@ from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.service import SERVICE_SCHEMA_VERSION
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.skill2workflow_testing.service import (
+    request_json as _request_json, linear_workflow,
+    available_port as _available_port,
+    start_service,
+    stop_service as _stop_service,
+    wait_until_ready as _wait_until_ready,
+)
 from scripts.skill2workflow_testing._smoke_workspace import smoke_workspace_session
 
 
@@ -232,47 +233,7 @@ def _validate_options(cycles: int, triggers_per_cycle: int) -> None:
 
 
 def _start_service(config_path: Path):
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(SRC) + (
-        os.pathsep + environment["PYTHONPATH"] if environment.get("PYTHONPATH") else ""
-    )
-    return subprocess.Popen(
-        [sys.executable, "-m", "skill2workflow.cli", "service", "--config", str(config_path)],
-        cwd=str(ROOT),
-        env=environment,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-
-def _stop_service(process) -> Tuple[int, str]:
-    if process.poll() is None:
-        process.terminate()
-    try:
-        stdout, stderr = process.communicate(timeout=5)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        stdout, stderr = process.communicate(timeout=5)
-        raise RuntimeError("service soak process did not stop after SIGTERM") from None
-    del stdout
-    return int(process.returncode), stderr or ""
-
-
-def _wait_until_ready(port: int, process) -> None:
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            stderr = process.stderr.read().strip() if process.stderr else ""
-            raise RuntimeError(f"service stopped before readiness: {stderr}")
-        try:
-            status, payload = _request_json(f"http://127.0.0.1:{port}/readyz")
-            if status == 200 and payload.get("status") == "ready":
-                return
-        except (OSError, urllib.error.URLError):
-            pass
-        time.sleep(0.05)
-    raise RuntimeError("service readiness timed out")
+    return start_service(config_path, capture_stdout=True)
 
 
 def _trigger(port: int, idempotency_key: str, *, input_value=None):
@@ -289,52 +250,14 @@ def _trigger(port: int, idempotency_key: str, *, input_value=None):
     )
 
 
-def _request_json(url: str, method: str = "GET", payload=None, token: Optional[str] = None):
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    headers = {}
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-    if token is not None:
-        headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        try:
-            return error.code, json.loads(error.read().decode("utf-8"))
-        finally:
-            error.close()
-
-
-def _available_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _write_evidence(path: Path, evidence: Dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     path.chmod(0o644)
 
 
-def _workflow() -> Dict[str, object]:
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": WORKFLOW_ID,
-            "name": "Service soak continuity",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [{"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}],
-    }
+def _workflow():
+    return linear_workflow(WORKFLOW_ID, "Service soak continuity")
 
 
 if __name__ == "__main__":

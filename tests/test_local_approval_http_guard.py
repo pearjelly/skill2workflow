@@ -10,6 +10,7 @@ from unittest.mock import patch
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.rehearsal import _start
 from skill2workflow.storage import SqliteRunStore
+from tests.support.storage_layout import split_layout
 from tests.test_approval_concurrency import _RecordingRuntime
 from tests.test_approval_review import _invoke
 from tests.test_bundle_gate_preview import _routes
@@ -94,6 +95,7 @@ class LocalApprovalHttpGuardTests(TestCase):
 
     def test_old_choice_repairs_missing_audit_without_checking_or_running_next_gate(self):
         with TemporaryDirectory() as tmp:
+            split_layout(tmp)
             control, run = _start(_routes(), tmp, ORIGIN, {}, "routes", StringIO())
             # Reject visits notify (an external connector), then waits at the same gate again.
             args = [*_argv(tmp, run), "--reject", GUARD]

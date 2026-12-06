@@ -1,0 +1,80 @@
+"""Authenticated browsers review, approve and cancel real parent runs."""
+import json
+import math
+import os
+import subprocess
+from contextlib import ExitStack
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+from unittest import TestCase, skipUnless
+
+from skill2workflow.service import RuntimeService
+from tests.support.http import workspace_gateway
+from tests.test_dag_runner import dag
+from tests.test_service import _service_config
+
+
+class BrowserApprovalTests(TestCase):
+    @skipUnless(os.environ.get("SKILL2WORKFLOW_PLAYWRIGHT_MODULE"), "requires the installed Chromium browser suite")
+    def test_two_approvers_resolve_nested_gate_through_parent_workspace(self):
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(TemporaryDirectory()))
+            config = _service_config(root)
+            keys = []
+            actors = {"alice": "approver", "bob": "approver", "viewer": "viewer", "operator": "operator"}
+            for actor, role in actors.items():
+                token = root / actor
+                token.write_text((actor + "-") * 12)
+                token.chmod(0o600)
+                keys.append(dict(role=role, actor_id=actor, tenant_id="default", token_file=str(token)))
+            access = root / "access.json"
+            access.write_text(json.dumps({"keys": keys}))
+            access.chmod(0o600)
+            runtime = RuntimeService(replace(config, access_file=access))
+            ready = Event()
+            service = Thread(target=runtime.serve, kwargs={"ready_callback": lambda _: ready.set()}, daemon=True)
+            service.start()
+            stack.callback(service.join, 5)
+            stack.callback(runtime.begin_shutdown)
+            self.assertTrue(ready.wait(5))
+            fixture = dag()
+            for node in fixture["nodes"]:
+                if node["id"] in ("left", "right"):
+                    node.pop("connector")
+                    node["type"] = "step"
+                if node["id"] == "left":
+                    node.update(type="human_gate", title="Review nested request",
+                                quorum={"approvers": ["alice", "bob"], "required": 2},
+                                form_schema={"type": "object", "properties": {
+                                    "ticket": {"type": "string"}, "amount": {"type": "integer"},
+                                    "optional": {"type": "null"}, "accepted": {"type": "boolean"},
+                                    "items": {"type": "array", "items": {"type": "object", "properties": {
+                                        "units": {"type": "integer"}, "meta": {"type": "object"}},
+                                        "required": ["units"]}}},
+                                    "required": ["ticket", "amount", "items", "accepted", "optional"]})
+            runtime.control_plane.publish_workflow(fixture)
+            run = runtime.control_plane.run_published_workflow("fan", "1")
+            self.assertEqual((run["status"], run["current_node"]), ("waiting", "collect"))
+            origin = "http://127.0.0.1:" + str(runtime._server.server_port)
+            ports = [stack.enter_context(workspace_gateway(service_url=origin, token_file=root / actor, once=False))
+                     for actor in actors]
+            ports.append(stack.enter_context(workspace_gateway(service_url=origin, token_file=root / "ingress.token", once=False)))
+            other = runtime.control_plane.run_published_workflow("fan", "1")
+            subprocess.run(["node", str(Path(__file__).with_suffix(".mjs")), run["run_id"], other["run_id"], *map(str, ports)],
+                           cwd=root, check=True, timeout=60)
+            state = runtime.control_plane.get_run(run["run_id"])
+            self.assertEqual(state["status"], "completed")
+            self.assertEqual(runtime.control_plane.get_run(other["run_id"])["status"], "cancelled")
+            votes = next(iter(state["execution"]["gate_votes"].values()))["votes"]
+            self.assertEqual(set(votes), {"alice", "bob"})
+            for vote in votes.values():
+                self.assertTrue(vote["approved"])
+                form = vote["form"]
+                self.assertIs(type(form["amount"]), int)
+                self.assertEqual(form["amount"], 9007199254740993)
+                self.assertEqual(form["items"], [{"units": 2, "meta": {"confirmed": True}}])
+                self.assertIs(form["optional"], None)
+                self.assertIs(form["accepted"], False)
+            self.assertEqual(math.copysign(1, votes["bob"]["form"]["extra"]), -1)

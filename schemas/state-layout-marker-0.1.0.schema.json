@@ -10,7 +10,7 @@
       "const": "skill2workflow-state-layout-marker-0.1.0"
     },
     "state_layout_version": {
-      "const": "skill2workflow-sqlite-layout-0.1.0"
+      "enum": ["skill2workflow-sqlite-layout-0.1.0", "skill2workflow-sqlite-layout-0.2.0"]
     },
     "service_initialized": {
       "type": "boolean"

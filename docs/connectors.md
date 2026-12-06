@@ -1,5 +1,40 @@
 # Connector Runtime
 
+## Configured model and MCP adapters
+
+A model or MCP connection belongs to the operator's workspace. Set `runtime.adapters_file` to an absolute, owner-only JSON file. Use a profile ID in the DSL's agent connector binding. Each model profile references a credential handle in the service's private credential directory. Include its origin in `runtime.http_allowed_origins` when the workspace restricts outbound origins.
+
+```json
+{
+  "review": {
+    "provider": "openai",
+    "model": "OPERATOR_SELECTED_MODEL",
+    "endpoint": "https://api.openai.com/v1/chat/completions",
+    "credential_handle": "review_key",
+    "max_input_tokens": 65536,
+    "max_output_tokens": 1024
+  },
+  "orders": {
+    "provider": "mcp_http",
+    "endpoint": "https://orders.example/mcp",
+    "tools": {"lookup": "read", "reserve": "side_effect"}
+  }
+}
+```
+
+Supported model protocols are `openai`, `openai_compatible` and `anthropic`. Provide a full chat-completions or Anthropic Messages endpoint. The adapter requests structured JSON and validates the result against the node's `output_schema`. It passes workflow input and the outputs named in `requires`. For monetary limits, supply `input_rate` and `output_rate` in micro-USD per million tokens, and `max_cost_microusd` per call. Preflight uses a conservative UTF-8 byte estimate. The accepted completion records the provider's usage.
+
+For MCP over HTTP, the adapter initializes a session before calling an allowlisted tool. A `mcp_stdio` profile uses a `command` array with an absolute executable. Put `tool`, optional constant `arguments`, and optional `argument_paths` in the node's `connector`. Paths read declared inputs or outputs. A tool classified as `side_effect` also needs an `approval_gate` naming an actual positive approval in the run.
+
+To review a model-assisted draft locally, supply the same profiles and a protected development credential file. The `compile` result contains source-line evidence, confidence and a candidate checksum. Inspect the proposed DSL and use that exact checksum to extract the workflow for publication.
+
+```bash
+skill2workflow compile SKILL.md --assist-llm review --connector-config profiles.json \
+  --credential-file credentials.json -o draft.json
+skill2workflow accept-draft draft.json --expected-candidate-checksum "$REVIEWED_CHECKSUM" -o workflow.json
+skill2workflow validate workflow.json --format json
+```
+
 ## Agent Connector Protocol
 
 DSL 0.2 supports explicit Agent work through the existing external connector
@@ -406,7 +441,9 @@ objects, and arbitrary business strings are still dropped. `input_mapping` and
 before external fixture registration, while direct connector results keep their
 existing immediate diagnostics.
 
-Future external connectors should use `execution_contract.mode: "external"` and provide their own package entrypoint. The current runtime supports one narrow prototype path: tests or smoke helpers may explicitly load a local connector fixture file and register it with `ConnectorRuntime`. This is not a dynamic package loader, connector installer, marketplace, OAuth flow, hosted callback system, queue, or production scheduler.
+Use `execution_contract.mode: "external"` for an operator-supplied fixture. The loader pins the reviewed local source bytes and initializes each manifest inspection, preflight or execution in a fresh POSIX subprocess. Initialization and execution share a 15-second deadline per invocation. On exit or timeout the supervisor kills the process group and cleans up its temporary working directory. It limits CPU time, open files, file size and core dumps. Linux also enforces an address-space limit.
+
+The child receives a fixed system path and a private temporary home. The documented Feishu live-mode switch can be passed when explicitly enabled. On an execution call the parent resolves a credential only when the child requests a handle and target declared by both the binding and the connector manifest. Preflight has no credential callback. Process isolation preserves the operating-system permissions of the service account. Operators should run reviewed plugins under the filesystem and network permissions intended for that account.
 
 For local evaluation, the same explicit fixture boundary is available from the
 installed CLI. The flag loads reviewed Python code only for the current process;
@@ -444,7 +481,7 @@ and audit-redaction boundaries still apply. See
 for the exact contract.
 
 The `connectors` inspection command prints the built-in manifests plus the
-explicit fixture manifest without creating state or executing connector code.
+explicit fixture manifest in a short-lived process without calling its execution entry point.
 Without `--connector-fixture`, it preserves the existing built-in or persisted
 control-plane listing behavior.
 
@@ -470,7 +507,7 @@ control = LocalControlPlane(state_dir, connector_runtime=runtime)
 snapshot = build_control_snapshot(state_dir, connector_runtime=runtime)
 ```
 
-The default connector registry remains only `manual` and `http` unless an external fixture is explicitly registered.
+The default registry includes `manual`, `http` and `http_assert`. Configured agent profiles and explicitly registered external fixtures are visible in that workspace.
 
 Run the prototype smoke from a source checkout:
 
@@ -583,7 +620,7 @@ It uses a fixed 10-second timeout. The required provider scope is either `task:t
 Normal execution resolves the `lark_bot_access_token` handle through the configured credential provider. `LARK_BOT_ACCESS_TOKEN` is reserved for the guarded validation helper and is not a Workflow DSL or connector-binding field. The helper must be run outside CI with explicit confirmation:
 
 ```bash
-vibe vault run --env LARK_BOT_ACCESS_TOKEN -- env SKILL2WORKFLOW_LARK_TASK_LIVE=1 python3 scripts/lark_task_live_validation.py \
+vibe vault run --env LARK_BOT_ACCESS_TOKEN -- env SKILL2WORKFLOW_LARK_TASK_LIVE=1 python3 archive/lark-pilot/lark_task_live_validation.py \
   --confirm-live-create \
   --validation-run-id '<stable-run-id>' \
   --assignee-open-id '<open_id>' \
@@ -595,9 +632,9 @@ Use Avibe Vault as shown, or an equivalent secret manager that injects `LARK_BOT
 
 For a self-hosted Feishu China deployment, the optional service descriptor can
 derive `lark_bot_access_token` from a non-secret App ID and a reserved private
-App Secret file at each connector execution. See
-[`service-bootstrap.md`](service-bootstrap.md); this narrow path has no token
-cache, persistence, generic OAuth flow, or hosted secret manager.
+App Secret file. The provider checks the secret at execution and reuses an
+unexpired token in memory for up to 60 seconds. See
+[`service-bootstrap.md`](service-bootstrap.md).
 
 CI injects a fake transport and never accesses the live network. Recognized Feishu provider codes take precedence over generic HTTP status classification. Normalized `provider_status` values are exactly: `live_disabled`, `validation_failed`, `credential_failed`, `authorization_failed`, `permission_denied`, `rate_limited`, `resource_not_found`, `idempotency_conflict`, `provider_unavailable`, `timeout`, `malformed_response`, and `completed`.
 

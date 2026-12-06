@@ -11,6 +11,25 @@ from skill2workflow.parser import MAX_SKILL_FILE_BYTES, parse_skill_file, parse_
 
 
 class ParserTests(TestCase):
+    def test_commonmark_setext_process_and_indented_code_preserve_source_lines(self):
+        source = ("---\nname: review\n---\nSteps\n-----\n"
+                  "1. Review <!-- skill2workflow: human_gate -->\n2. Complete\n")
+        ir = parse_skill_text(source, require_ordered_steps=True)
+        self.assertEqual([(s["line"], s["title"]) for s in ir["ordered_step_details"]], [(6, "Review"), (7, "Complete")])
+        sample = ("## Checklist\n\n    1. Example <!-- skill2workflow: human_gate -->\n"
+                  "    2. Run private command\n\n1. Record result\n")
+        ir = parse_skill_text(sample, require_ordered_steps=True)
+        self.assertEqual(ir["ordered_steps"], ["Record result"])
+        self.assertEqual(ir["human_gates"], [])
+        self.assertEqual(ir["tool_hints"], [])
+
+    def test_literal_html_example_is_inert_while_explicit_steps_below_it_still_compile(self):
+        source = ("## Checklist\n<pre>\n1. Run private example <!-- skill2workflow: human_gate -->\n"
+                  "</pre>\n\n1. Review the actual request\n")
+        ir = parse_skill_text(source, require_ordered_steps=True)
+        self.assertEqual(ir["ordered_steps"], ["Review the actual request"])
+        self.assertNotIn("private example", str(ir["human_gates"] + ir["tool_hints"]))
+
     def test_utf8_signature_preserves_workflow_identity_and_source_lines(self):
         from skill2workflow.compiler import compile_ir_to_workflow
         from skill2workflow.parser import read_skill_text
@@ -242,7 +261,7 @@ def replace_with_fifo(candidate, flags, *args, **kwargs):
         path.unlink()
         os.mkfifo(path, 0o600)
     return real_open(candidate, flags, *args, **kwargs)
-with patch('skill2workflow.parser.os.open', side_effect=replace_with_fifo):
+with patch('os.open', side_effect=replace_with_fifo):
     try:
         parse_skill_file(path)
     except ValueError as error:
@@ -282,7 +301,7 @@ def replace_with_fifo(candidate, flags, *args, **kwargs):
 args = ([command, str(path)] if command in ('parse', 'compile') else
         ['quickstart', '--root', str(workspace), '--skill', str(path), '--dry-run'])
 out, err = StringIO(), StringIO()
-with patch('skill2workflow.parser.os.open', side_effect=replace_with_fifo), redirect_stdout(out), redirect_stderr(err):
+with patch('os.open', side_effect=replace_with_fifo), redirect_stdout(out), redirect_stderr(err):
     status = main(args)
 if status != 1 or out.getvalue() or err.getvalue() != 'SKILL.md changed while being read\\n' or workspace.exists():
     raise SystemExit(2)
@@ -323,7 +342,7 @@ if status != 1 or out.getvalue() or err.getvalue() != 'SKILL.md changed while be
             path = Path(tmp) / "SKILL.md"
             path.write_bytes(b"# skill\n" + b"x" * MAX_SKILL_FILE_BYTES)
 
-            with patch("skill2workflow.parser.os.open") as open_file:
+            with patch("os.open") as open_file:
                 with self.assertRaisesRegex(
                     ValueError,
                     f"SKILL.md exceeds {MAX_SKILL_FILE_BYTES} bytes",
@@ -357,7 +376,7 @@ if status != 1 or out.getvalue() or err.getvalue() != 'SKILL.md changed while be
                     replacement.replace(path)
                 return real_open(open_path, flags, *args, **kwargs)
 
-            with patch("skill2workflow.parser.os.open", side_effect=replace_before_open):
+            with patch("os.open", side_effect=replace_before_open):
                 with self.assertRaisesRegex(ValueError, "changed while being read"):
                     parse_skill_file(path)
 
@@ -367,7 +386,7 @@ if status != 1 or out.getvalue() or err.getvalue() != 'SKILL.md changed while be
             path.write_text("# skill", encoding="utf-8")
 
             with patch(
-                "skill2workflow.parser.os.read",
+                "os.read",
                 return_value=b"x" * (MAX_SKILL_FILE_BYTES + 1),
             ):
                 with self.assertRaisesRegex(

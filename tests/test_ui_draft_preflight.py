@@ -1,13 +1,11 @@
 import copy
-import http.client
 import json
-import threading
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.preflight import build_workflow_preflight
-from skill2workflow.ui import serve_ui
+from tests.support.http import workspace_gateway, workspace_request
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,33 +18,9 @@ def workflow():
 
 
 def post(payload, path=PATH, headers=None, raw=None):
-    ready = threading.Event()
-    address = {}
-    def callback(server):
-        address['port'] = server.server_port
-        ready.set()
-    thread = threading.Thread(target=serve_ui, kwargs={'port': 0, 'once': True, 'ready_callback': callback}, daemon=True)
-    thread.start()
-    if not ready.wait(3):
-        raise AssertionError('local UI did not start')
-    connection = http.client.HTTPConnection('127.0.0.1', address['port'], timeout=3)
-    body = json.dumps(payload, ensure_ascii=False).encode('utf-8') if raw is None else raw
-    try:
-        if isinstance(headers, list):
-            connection.putrequest('POST', path)
-            for key, value in headers:
-                connection.putheader(key, value)
-            connection.endheaders(body)
-        else:
-            connection.request('POST', path, body=body, headers=headers or {'Content-Type': 'application/json'})
-        response = connection.getresponse()
-        result = response.status, dict(response.headers), response.read()
-    finally:
-        connection.close()
-        thread.join(3)
-    if thread.is_alive():
-        raise AssertionError('local UI did not close')
-    return result
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if raw is None else raw
+    with workspace_gateway() as port:
+        return workspace_request(port, "POST", path, body=body, headers=headers or {"Content-Type": "application/json"})
 
 
 class DraftInputPreflightTests(TestCase):
@@ -122,24 +96,6 @@ class DraftInputPreflightTests(TestCase):
                 transport.assert_not_called()
             self.assertEqual((draft, supplied), before)
 
-    def test_editor_input_review_wiring_is_ephemeral_and_requires_source(self):
-        page = (ROOT / 'web/index.html').read_text(encoding='utf-8')
-        app = (ROOT / 'web/app.js').read_text(encoding='utf-8')
-        module = (ROOT / 'web/input-review.js').read_text(encoding='utf-8')
-        self.assertLess(page.index('id="workflow-input-panel"'), page.index('id="node-form"'))
-        self.assertLess(page.index('./editor-helper.js'), page.index('./input-review.js'))
-        self.assertLess(page.index('./input-review.js'), page.index('./app.js'))
-        self.assertIn('inputReview.reset(currentWorkflowDsl)', app)
-        self.assertIn('inputReview.invalidate()', app)
-        self.assertIn('Read-only source contract', page)
-        self.assertIn('not in exports', page)
-        self.assertNotIn('localStorage', module)
-        self.assertNotIn('downloadJson', module)
-        guide = (ROOT / 'docs/authoring.md').read_text(encoding='utf-8')
-        for phrase in ('Check Draft Input In The Editor', 'ephemeral test data',
-                       '3 MiB + 1 KiB', 'stale asynchronous responses', '1,000 nodes'):
-            self.assertIn(phrase, guide)
-
     def test_installed_gate_requires_all_case_and_module_evidence(self):
         from scripts import package_smoke
         complete = {'ok': True, 'installed': True, 'cases_verified': 26, 'module_served': True,
@@ -209,7 +165,7 @@ class DraftInputPreflightTests(TestCase):
     def test_transport_path_and_response_limits_fail_closed(self):
         status, _, raw = post({}, path=PATH + '?debug=1')
         self.assertEqual(status, 404)
-        self.assertEqual(json.loads(raw), {'error': 'draft input preflight path is not available'})
+        self.assertEqual(json.loads(raw), {'error': 'workspace resource unavailable'})
         status, _, raw = post(None, raw=b'x', headers={'Content-Length': str(4 * 1024 * 1024)})
         self.assertEqual(status, 413)
         self.assertEqual(json.loads(raw), {'error': 'draft input preflight body is too large'})
@@ -223,7 +179,7 @@ class DraftInputPreflightTests(TestCase):
             status, _, raw = post(None, raw=b'{}', headers=headers)
             self.assertEqual(status, 400)
             self.assertEqual(json.loads(raw), {'error': 'draft input preflight rejected'})
-        with patch('skill2workflow.ui.build_workflow_preflight', return_value={'canary': 'x' * 65536}):
+        with patch('skill2workflow.api.authoring.build_workflow_preflight', return_value={'canary': 'x' * 65536}):
             status, _, raw = post({'workflow': workflow()})
         self.assertEqual(status, 400)
         self.assertEqual(json.loads(raw), {'error': 'draft input preflight rejected'})

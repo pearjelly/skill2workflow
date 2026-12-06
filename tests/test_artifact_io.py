@@ -24,7 +24,7 @@ class WorkflowArtifactIoTests(TestCase):
             path = Path(tmp) / "artifact.json"
             path.write_bytes(b" " * (MAX_WORKFLOW_ARTIFACT_BYTES + 1))
 
-            with patch("skill2workflow.artifact_io.os.open") as open_file:
+            with patch("skill2workflow.security.safe_io.os.open") as open_file:
                 with self.assertRaisesRegex(
                     ValueError,
                     f"workflow artifact exceeds {MAX_WORKFLOW_ARTIFACT_BYTES} bytes",
@@ -58,7 +58,7 @@ class WorkflowArtifactIoTests(TestCase):
                 return real_open(open_path, flags, *args, **kwargs)
 
             with patch(
-                "skill2workflow.artifact_io.os.open",
+                "skill2workflow.security.safe_io.os.open",
                 side_effect=replace_before_open,
             ):
                 with self.assertRaisesRegex(
@@ -70,7 +70,7 @@ class WorkflowArtifactIoTests(TestCase):
             path = Path(tmp) / "artifact.json"
             path.write_text("{}", encoding="utf-8")
             with patch(
-                "skill2workflow.artifact_io.os.read",
+                "skill2workflow.security.safe_io.os.read",
                 return_value=b"x" * (MAX_WORKFLOW_ARTIFACT_BYTES + 1),
             ):
                 with self.assertRaisesRegex(

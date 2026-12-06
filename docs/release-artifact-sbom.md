@@ -41,8 +41,17 @@ The output is SPDX JSON `SPDX-2.3` with schema marker
 The document comment carries the wheel archive SHA-256, allowing the SBOM to be
 paired with the release manifest and downloaded wheel. The generator inherits
 the manifest boundary: traversal, duplicate names, symlinks, private/state
-paths, unexpected top-level trees, mismatched metadata, and runtime
+paths, unexpected top-level trees, mismatched metadata, and unapproved runtime
 dependencies fail closed.
+
+## Installed runtime inventory
+
+Package qualification also emits `wheelhouse/bom.cdx.json` in CycloneDX 1.6
+format. It lists the application and each resolved runtime wheel with the
+installed version, package URL, exact archive SHA-256 and license expression
+when supplied by the distribution. Qualification checks completeness against
+the offline pip installation report and runs `pip check`. A different target
+platform can select different wheels from the universal hash lock.
 
 ## Verification boundary
 

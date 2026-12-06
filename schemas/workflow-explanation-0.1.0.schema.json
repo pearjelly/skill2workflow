@@ -1,37 +1,59 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://skill2workflow.dev/schemas/workflow-explanation-0.1.0.json",
-  "title": "skill2workflow Workflow Explanation",
-  "description": "Bounded, value-free execution plan for one Workflow DSL version.",
-  "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "schema_version",
-    "workflow",
-    "entry",
-    "summary",
-    "nodes",
-    "edges",
-    "input_contract",
-    "policies",
-    "safety"
-  ],
-  "properties": {
-    "schema_version": {"const": "skill2workflow-workflow-explanation-0.1.0"},
-    "workflow": {
-      "type": "object",
+  "$defs": {
+    "ExplanationCounts": {
       "additionalProperties": false,
-      "required": ["id", "version", "status"],
       "properties": {
-        "id": {"type": "string", "minLength": 1, "maxLength": 128},
-        "version": {"type": "string", "minLength": 1, "maxLength": 128},
-        "status": {"enum": ["published", "deprecated"]}
-      }
-    },
-    "entry": {"type": "string", "minLength": 1, "maxLength": 128},
-    "summary": {
-      "type": "object",
-      "additionalProperties": false,
+        "connector_node_count": {
+          "minimum": 0,
+          "title": "Connector Node Count",
+          "type": "integer"
+        },
+        "edge_count": {
+          "minimum": 0,
+          "title": "Edge Count",
+          "type": "integer"
+        },
+        "human_gate_count": {
+          "minimum": 0,
+          "title": "Human Gate Count",
+          "type": "integer"
+        },
+        "input_property_count": {
+          "minimum": 0,
+          "title": "Input Property Count",
+          "type": "integer"
+        },
+        "node_count": {
+          "minimum": 0,
+          "title": "Node Count",
+          "type": "integer"
+        },
+        "required_input_count": {
+          "minimum": 0,
+          "title": "Required Input Count",
+          "type": "integer"
+        },
+        "retrying_node_count": {
+          "minimum": 0,
+          "title": "Retrying Node Count",
+          "type": "integer"
+        },
+        "side_effecting_node_count": {
+          "minimum": 0,
+          "title": "Side Effecting Node Count",
+          "type": "integer"
+        },
+        "terminal_node_count": {
+          "minimum": 0,
+          "title": "Terminal Node Count",
+          "type": "integer"
+        },
+        "timed_node_count": {
+          "minimum": 0,
+          "title": "Timed Node Count",
+          "type": "integer"
+        }
+      },
       "required": [
         "node_count",
         "edge_count",
@@ -44,135 +66,473 @@
         "input_property_count",
         "required_input_count"
       ],
+      "title": "ExplanationCounts",
+      "type": "object"
+    },
+    "InputContract": {
+      "additionalProperties": false,
       "properties": {
-        "node_count": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "edge_count": {"type": "integer", "minimum": 0, "maximum": 2000},
-        "human_gate_count": {"type": "integer", "minimum": 0},
-        "connector_node_count": {"type": "integer", "minimum": 0},
-        "side_effecting_node_count": {"type": "integer", "minimum": 0},
-        "terminal_node_count": {"type": "integer", "minimum": 0},
-        "retrying_node_count": {
-          "type": "integer", "minimum": 0,
-          "description": "Nodes whose resolved max_attempts is positive, including non-tool nodes. This configuration count is not a count of connector dispatches or network requests."
+        "additional_properties": {
+          "title": "Additional Properties",
+          "type": "boolean"
         },
-        "timed_node_count": {"type": "integer", "minimum": 0},
-        "input_property_count": {"type": "integer", "minimum": 0, "maximum": 128},
-        "required_input_count": {"type": "integer", "minimum": 0, "maximum": 128}
-      }
+        "present": {
+          "title": "Present",
+          "type": "boolean"
+        },
+        "properties": {
+          "items": {
+            "$ref": "#/$defs/input_property"
+          },
+          "maxItems": 128,
+          "title": "Properties",
+          "type": "array"
+        },
+        "required": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 128,
+          "title": "Required",
+          "type": "array"
+        },
+        "type": {
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "present",
+        "type",
+        "required",
+        "properties",
+        "additional_properties"
+      ],
+      "title": "InputContract",
+      "type": "object"
     },
-    "nodes": {
-      "type": "array",
-      "maxItems": 1000,
-      "items": {"$ref": "#/$defs/node"}
-    },
-    "edges": {
-      "type": "array",
-      "maxItems": 2000,
-      "items": {"$ref": "#/$defs/edge"}
-    },
-    "input_contract": {
-      "type": "object",
+    "ReviewSafety": {
       "additionalProperties": false,
-      "required": ["present", "type", "required", "properties", "additional_properties"],
       "properties": {
-        "present": {"type": "boolean"},
-        "type": {"type": "string"},
-        "required": {"type": "array", "maxItems": 128, "items": {"type": "string", "minLength": 1}},
-        "properties": {"type": "array", "maxItems": 128, "items": {"$ref": "#/$defs/input_property"}},
-        "additional_properties": {"type": "boolean"}
-      }
+        "connector_calls": {
+          "const": false,
+          "title": "Connector Calls",
+          "type": "boolean"
+        },
+        "credentials_resolved": {
+          "const": false,
+          "title": "Credentials Resolved",
+          "type": "boolean"
+        },
+        "raw_values_included": {
+          "const": false,
+          "title": "Raw Values Included",
+          "type": "boolean"
+        },
+        "side_effect_free": {
+          "const": true,
+          "title": "Side Effect Free",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "side_effect_free",
+        "connector_calls",
+        "credentials_resolved",
+        "raw_values_included"
+      ],
+      "title": "ReviewSafety",
+      "type": "object"
     },
-    "policies": {"$ref": "#/$defs/policies"},
-    "safety": {
-      "type": "object",
+    "WorkflowState": {
       "additionalProperties": false,
-      "required": ["side_effect_free", "connector_calls", "credentials_resolved", "raw_values_included"],
       "properties": {
-        "side_effect_free": {"const": true},
-        "connector_calls": {"const": false},
-        "credentials_resolved": {"const": false},
-        "raw_values_included": {"const": false}
-      }
-    }
-  },
-  "$defs": {
-    "transition": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["success", "failure", "fallback"],
-      "properties": {
-        "success": {"type": ["string", "null"], "maxLength": 128},
-        "failure": {"type": ["string", "null"], "maxLength": 128},
-        "fallback": {"type": ["string", "null"], "maxLength": 128}
-      }
-    },
-    "retry": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["max_attempts", "backoff_ms"],
-      "properties": {
-        "max_attempts": {"type": "integer", "minimum": 0},
-        "backoff_ms": {"type": "integer", "minimum": 0}
-      }
+        "id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "draft",
+            "published",
+            "deprecated"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "version": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "status"
+      ],
+      "title": "WorkflowState",
+      "type": "object"
     },
     "connector": {
-      "type": "object",
       "additionalProperties": false,
-      "required": ["id", "kind", "method", "credential_handle_count", "input_mapping_count", "external_side_effect"],
       "properties": {
-        "id": {"type": "string"},
-        "kind": {"type": "string"},
-        "method": {"type": "string"},
-        "credential_handle_count": {"type": "integer", "minimum": 0},
-        "input_mapping_count": {"type": "integer", "minimum": 0},
-        "external_side_effect": {"type": "boolean"}
-      }
-    },
-    "node": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["id", "type", "transitions", "connector", "external_side_effect", "retry", "timeout_ms"],
-      "properties": {
-        "id": {"type": "string", "minLength": 1, "maxLength": 128},
-        "type": {"type": "string", "minLength": 1},
-        "transitions": {"$ref": "#/$defs/transition"},
-        "connector": {"anyOf": [{"$ref": "#/$defs/connector"}, {"type": "null"}]},
-        "external_side_effect": {"type": "boolean"},
-        "retry": {"$ref": "#/$defs/retry"},
-        "timeout_ms": {"type": ["integer", "null"], "minimum": 0}
-      }
+        "credential_handle_count": {
+          "minimum": 0,
+          "title": "Credential Handle Count",
+          "type": "integer"
+        },
+        "external_side_effect": {
+          "title": "External Side Effect",
+          "type": "boolean"
+        },
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "input_mapping_count": {
+          "minimum": 0,
+          "title": "Input Mapping Count",
+          "type": "integer"
+        },
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "method": {
+          "title": "Method",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "method",
+        "credential_handle_count",
+        "input_mapping_count",
+        "external_side_effect"
+      ],
+      "title": "ConnectorSummary",
+      "type": "object"
     },
     "edge": {
-      "type": "object",
       "additionalProperties": false,
-      "required": ["from", "to", "label", "conditioned"],
       "properties": {
-        "from": {"type": "string", "minLength": 1, "maxLength": 128},
-        "to": {"type": "string", "minLength": 1, "maxLength": 128},
-        "label": {"enum": [null, "next", "failure", "fallback", "custom"]},
-        "conditioned": {"type": "boolean"}
-      }
+        "conditioned": {
+          "title": "Conditioned",
+          "type": "boolean"
+        },
+        "from": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "From",
+          "type": "string"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "enum": [
+                "next",
+                "failure",
+                "fallback",
+                "custom"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Label"
+        },
+        "to": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "To",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "label",
+        "conditioned"
+      ],
+      "title": "ExplanationEdge",
+      "type": "object"
     },
     "input_property": {
-      "type": "object",
       "additionalProperties": false,
-      "required": ["name", "type", "required", "nested"],
       "properties": {
-        "name": {"type": "string", "minLength": 1},
-        "type": {"type": "string"},
-        "required": {"type": "boolean"},
-        "nested": {"type": "boolean"}
-      }
+        "name": {
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "nested": {
+          "title": "Nested",
+          "type": "boolean"
+        },
+        "required": {
+          "title": "Required",
+          "type": "boolean"
+        },
+        "type": {
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "type",
+        "required",
+        "nested"
+      ],
+      "title": "PropertyInfo",
+      "type": "object"
+    },
+    "node": {
+      "additionalProperties": false,
+      "properties": {
+        "connector": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/connector"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "external_side_effect": {
+          "title": "External Side Effect",
+          "type": "boolean"
+        },
+        "id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "retry": {
+          "$ref": "#/$defs/retry"
+        },
+        "timeout_ms": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Timeout Ms"
+        },
+        "transitions": {
+          "$ref": "#/$defs/transition"
+        },
+        "type": {
+          "minLength": 1,
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "transitions",
+        "connector",
+        "external_side_effect",
+        "retry",
+        "timeout_ms"
+      ],
+      "title": "ExplanationNode",
+      "type": "object"
     },
     "policies": {
-      "type": "object",
       "additionalProperties": false,
-      "required": ["default_retry", "default_timeout_ms", "workflow_timeout_ms"],
       "properties": {
-        "default_retry": {"$ref": "#/$defs/retry"},
-        "default_timeout_ms": {"type": ["integer", "null"], "minimum": 0},
-        "workflow_timeout_ms": {"type": ["integer", "null"], "minimum": 0}
-      }
+        "default_retry": {
+          "$ref": "#/$defs/retry"
+        },
+        "default_timeout_ms": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Default Timeout Ms"
+        },
+        "workflow_timeout_ms": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Workflow Timeout Ms"
+        }
+      },
+      "required": [
+        "default_retry",
+        "default_timeout_ms",
+        "workflow_timeout_ms"
+      ],
+      "title": "PolicySummary",
+      "type": "object"
+    },
+    "retry": {
+      "additionalProperties": false,
+      "properties": {
+        "backoff_ms": {
+          "minimum": 0,
+          "title": "Backoff Ms",
+          "type": "integer"
+        },
+        "max_attempts": {
+          "minimum": 0,
+          "title": "Max Attempts",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_attempts",
+        "backoff_ms"
+      ],
+      "title": "RetrySummary",
+      "type": "object"
+    },
+    "transition": {
+      "additionalProperties": false,
+      "properties": {
+        "failure": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Failure"
+        },
+        "fallback": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Fallback"
+        },
+        "success": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Success"
+        }
+      },
+      "required": [
+        "success",
+        "failure",
+        "fallback"
+      ],
+      "title": "Transitions",
+      "type": "object"
     }
-  }
+  },
+  "$id": "https://skill2workflow.dev/schemas/workflow-explanation-0.1.0.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "edges": {
+      "items": {
+        "$ref": "#/$defs/edge"
+      },
+      "maxItems": 2000,
+      "title": "Edges",
+      "type": "array"
+    },
+    "entry": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+      "title": "Entry",
+      "type": "string"
+    },
+    "input_contract": {
+      "$ref": "#/$defs/InputContract"
+    },
+    "nodes": {
+      "items": {
+        "$ref": "#/$defs/node"
+      },
+      "maxItems": 1000,
+      "title": "Nodes",
+      "type": "array"
+    },
+    "policies": {
+      "$ref": "#/$defs/policies"
+    },
+    "safety": {
+      "$ref": "#/$defs/ReviewSafety"
+    },
+    "schema_version": {
+      "const": "skill2workflow-workflow-explanation-0.1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "summary": {
+      "$ref": "#/$defs/ExplanationCounts"
+    },
+    "workflow": {
+      "$ref": "#/$defs/WorkflowState"
+    }
+  },
+  "required": [
+    "schema_version",
+    "workflow",
+    "entry",
+    "summary",
+    "nodes",
+    "edges",
+    "input_contract",
+    "policies",
+    "safety"
+  ],
+  "title": "WorkflowExplanation",
+  "type": "object"
 }

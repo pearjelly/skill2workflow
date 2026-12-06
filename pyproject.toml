@@ -7,7 +7,8 @@ name = "skill2workflow"
 version = "0.1.0"
 description = "Compile Agent Skills into controlled enterprise workflows."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
+dynamic = ["dependencies"]
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [
@@ -25,7 +26,6 @@ classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.9",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
@@ -33,6 +33,14 @@ classifiers = [
   "Programming Language :: Python :: 3.14",
   "Topic :: Software Development :: Libraries :: Application Frameworks"
 ]
+
+[project.optional-dependencies]
+oidc = ["PyJWT[crypto]>=2.10,<3"]
+postgres = ["psycopg[pool]>=3.2"]
+otel = ["opentelemetry-api>=1.27", "opentelemetry-sdk>=1.27", "opentelemetry-exporter-otlp-proto-http>=1.27"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements-runtime.in"]}
 
 [project.urls]
 Homepage = "https://github.com/pearjelly/skill2workflow"
@@ -49,7 +57,7 @@ skill2workflow = "skill2workflow.cli:main"
 where = ["src"]
 
 [tool.ruff]
-target-version = "py39"
+target-version = "py310"
 line-length = 120
 
 [tool.ruff.lint]
@@ -64,7 +72,7 @@ ignore = ["E501"]
 "tests/test_controlled_lark_pilot_docs.py" = ["E402"]
 
 [tool.mypy]
-python_version = "3.9"
+python_version = "3.10"
 files = ["src/skill2workflow/parser.py", "src/skill2workflow/compiler.py", "src/skill2workflow/executor.py", "src/skill2workflow/connectors.py"]
 follow_imports = "silent"
 warn_unused_ignores = true
@@ -72,24 +80,8 @@ check_untyped_defs = true
 
 [tool.setuptools.data-files]
 "share/skill2workflow/schemas" = ["schemas/service-config-0.2.0.schema.json"]
-"share/skill2workflow/web" = [
-  "web/app.js",
-  "web/control.css",
-  "web/control.html",
-  "web/control.js",
-  "web/index.html",
-  "web/editor-helper.js",
-  "web/input-review.js",
-  "web/editor-helper.js",
-  "web/editor-json.js",
-  "web/styles.css",
-]
-"share/skill2workflow/web/vendor/litegraph-0.7.18" = [
-  "web/vendor/litegraph-0.7.18/LICENSE",
-  "web/vendor/litegraph-0.7.18/README.md",
-  "web/vendor/litegraph-0.7.18/litegraph.css",
-  "web/vendor/litegraph-0.7.18/litegraph.min.js",
-]
+"share/skill2workflow/web" = ["web/index.html", "web/control.html", "web/editor-json.js"]
+"share/skill2workflow/web/assets" = ["web/assets/workspace.js", "web/assets/vendor.js", "web/assets/workspace.css", "web/assets/licenses.md"]
 "share/skill2workflow/examples" = [
   "examples/control-plane-snapshot.json",
 ]

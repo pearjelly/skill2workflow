@@ -1,0 +1,352 @@
+.studio-nav,
+.studio header,
+.studio-monitor header,
+.studio-viewbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.studio-nav {
+  min-height: 42px;
+  background: #203c50;
+  padding: 0 18px;
+}
+.studio-nav button {
+  border: 0;
+  background: transparent;
+  color: #dbe8ef;
+  border-radius: 0;
+  min-height: 42px;
+}
+.studio-nav button[aria-current="page"] {
+  color: white;
+  box-shadow: inset 0 -3px #71d6c3;
+  background: #2b495e;
+}
+.studio,
+.studio-monitor {
+  color: #172c39;
+  background: #f4f6f8;
+  min-height: calc(100dvh - 42px);
+}
+.studio header,
+.studio-monitor header {
+  padding: 12px 18px;
+  background: white;
+  border-bottom: 1px solid #cfdae1;
+}
+.studio h1,
+.studio h2,
+.studio h3,
+.studio-monitor h2,
+.studio-monitor h3 {
+  margin: 0;
+  font-weight: 650;
+}
+.studio h1,
+.studio-monitor h2 {
+  font-size: 1.22rem;
+}
+.studio h2,
+.studio h3,
+.studio-monitor h3 {
+  font-size: 1rem;
+}
+.studio-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(260px, 23rem);
+  height: calc(100dvh - 100px);
+}
+.studio-canvas {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.studio-viewbar {
+  padding: 10px 18px;
+  background: #f8fafb;
+  border-bottom: 1px solid #d1dce1;
+}
+.studio header output {
+  margin-left: auto;
+}
+.studio label,
+.studio-viewbar label {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.studio-graph {
+  background: #f2f6f8;
+  overflow: auto;
+  flex: 1;
+}
+.studio-graph svg {
+  display: block;
+  max-width: none;
+  touch-action: pan-x pan-y;
+}
+.studio-graph polyline {
+  fill: none;
+  stroke: #7995a8;
+  stroke-width: 2;
+}
+.studio-node {
+  cursor: pointer;
+}
+.studio-node rect {
+  fill: white;
+  stroke: #b9cbd5;
+  stroke-width: 1.5;
+}
+.studio-node.selected rect,
+.studio-node:focus rect {
+  stroke: #086c93;
+  stroke-width: 3;
+}
+.studio-node.running rect {
+  fill: #d2f5ea;
+  stroke: #127f63;
+}
+.studio-node text {
+  fill: #17334a;
+  font-size: 14px;
+  font-weight: 600;
+  pointer-events: none;
+}
+.studio-node text.kind {
+  fill: #596e7e;
+  font-size: 11px;
+  font-weight: 500;
+}
+.studio-node .port {
+  fill: #287b93;
+  stroke: white;
+  stroke-width: 2;
+  cursor: crosshair;
+  touch-action: none;
+}
+.studio-inspector {
+  border-left: 1px solid #cfdae1;
+  overflow: auto;
+  background: white;
+}
+.studio-inspector section {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border-bottom: 1px solid #d2dde2;
+}
+.studio-inspector header {
+  padding: 0 0 8px;
+}
+.studio-inspector label {
+  display: grid;
+  gap: 6px;
+}
+.studio-inspector input,
+.studio-inspector select,
+.studio-inspector textarea {
+  max-width: 100%;
+  width: 100%;
+}
+.studio-inspector textarea {
+  min-height: 64px;
+  font:
+    13px ui-monospace,
+    monospace;
+}
+.studio-inspector details textarea {
+  min-height: 210px;
+}
+.studio-inspector code,
+.studio-inspector pre {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.studio-issues,
+.studio-alert {
+  background: #fff2dc;
+  color: #533d15;
+  padding: 10px 28px;
+  margin: 0;
+}
+.studio-monitor article,
+.studio-table {
+  overflow: auto;
+  margin: 16px;
+  background: white;
+}
+.studio-monitor table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.studio-monitor th,
+.studio-monitor td {
+  text-align: left;
+  padding: 9px;
+  border-bottom: 1px solid #dce4e8;
+}
+.studio-monitor ol {
+  max-height: 15rem;
+  overflow: auto;
+}
+@media (max-width: 760px) {
+  .studio-workspace {
+    display: flex;
+    flex-direction: column;
+    height: auto;
+  }
+  .studio-graph {
+    max-height: 55vh;
+    min-height: 220px;
+  }
+}
+.studio-docs {
+  background: #fff;
+  border-bottom: 1px solid #cfdae1;
+  padding: 9px 18px;
+}
+.studio-file {
+  position: relative;
+  display: inline-block;
+  cursor: pointer;
+  background: #fff;
+  border: 1px solid #afc0cc;
+  border-radius: 4px;
+  padding: 6px 10px;
+}
+.studio-file input {
+  position: absolute;
+  opacity: 0;
+  inset: 0;
+  width: 100%;
+  cursor: pointer;
+}
+.studio-file:focus-within {
+  outline: 2px solid #157892;
+}
+.studio-approval {
+  padding: 14px;
+  display: grid;
+  gap: 10px;
+  max-width: 38rem;
+}
+.studio-approval label {
+  display: grid;
+  gap: 4px;
+}
+.studio-approval textarea {
+  min-height: 5rem;
+}
+:root {
+  color-scheme: light;
+  font-family: "Avenir Next", Avenir, "Segoe UI", system-ui, sans-serif;
+  color: #172c39;
+  background: #f4f6f8;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+button,
+select,
+input,
+textarea {
+  font: inherit;
+}
+button,
+select {
+  padding: 5px 9px;
+  border: 1px solid #bdcad2;
+  border-radius: 4px;
+  background: #fff;
+  color: inherit;
+}
+button {
+  cursor: pointer;
+}
+button:disabled {
+  opacity: 0.56;
+  cursor: default;
+}
+.studio-source,
+.studio-operator {
+  padding: 16px;
+}
+.studio-source textarea {
+  width: 100%;
+  height: 65vh;
+  font:
+    13px ui-monospace,
+    monospace;
+}
+.studio-json {
+  max-height: 28rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.studio-operator fieldset {
+  border: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.studio-operator label {
+  display: grid;
+  gap: 4px;
+}
+
+.studio-zoom {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.3rem 1rem;
+  background: #f2f6f8;
+}
+.studio-zoom output {
+  min-width: 3rem;
+  text-align: center;
+  font-size: 0.85rem;
+}
+.studio-zoom button {
+  font-size: 0.85rem;
+}
+
+.studio-stats {
+  margin: 0;
+  padding: 0 1rem 1.2rem;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.8rem;
+}
+.studio-stats div {
+  padding: 1rem;
+  background: white;
+  border: 1px solid #d3dfe6;
+  border-radius: 6px;
+}
+.studio-stats dt {
+  font-size: 0.8rem;
+  color: #526b7c;
+}
+.studio-stats dd {
+  margin: 0.3rem 0 0;
+  font-weight: 600;
+  font-size: 1.8rem;
+}
+.studio-monitor details,
+.studio-monitor section > p {
+  margin: 0.8rem 1rem;
+}
+@media (max-width: 640px) {
+  .studio-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

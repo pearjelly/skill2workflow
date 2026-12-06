@@ -72,9 +72,14 @@ def _diagnose_service_with_config(config_path: Path, *, check_bind: bool, bind_w
         ), None, None
 
     checks = [_check("config", "passed", "valid")]
-    checks.append(_auth_check(config))
-    checks.append(_credential_check(config))
+    auth, tenants = _auth_check(config)
+    checks.append(auth)
+    checks.append(_first_failure(_credential_check, [config, *tenants]))
     state, identity = _checked_state(config, bind_workspace=bind_workspace)
+    if tenants and state["status"] == "passed":
+        tenant_state = _first_failure(_state_check, tenants)
+        if tenant_state["status"] == "failed":
+            state, identity = tenant_state, None
     checks.append(state)
     if check_bind:
         checks.append(_bind_check(config))
@@ -98,12 +103,25 @@ def _checked_state(config: ServiceConfig, *, bind_workspace: bool):
     return _check("state", "failed", "invalid"), None
 
 
-def _auth_check(config: ServiceConfig) -> Dict[str, str]:
+def _first_failure(check, configs):
+    for config in configs:
+        result = check(config)
+        if result["status"] == "failed":
+            break
+    return result
+
+
+def _auth_check(config):
     try:
-        FileBearerTokenAuthenticator(config.auth_token_file)
-        return _check("auth", "passed", "ready")
+        authenticator = FileBearerTokenAuthenticator(config.auth_token_file)
+        tenants = []
+        if config.access_file:
+            from .api.auth import AccessRegistry
+            access = AccessRegistry.from_config(config, authenticator).config
+            tenants = [workspace.service_config(config, name) for name, workspace in access.workspaces.items()]
+        return _check("auth", "passed", "ready"), tenants
     except (OSError, ValueError) as error:
-        return _check("auth", "failed", _failure_code(error))
+        return _check("auth", "failed", _failure_code(error)), []
 
 
 def _credential_check(config: ServiceConfig) -> Dict[str, str]:
@@ -113,6 +131,13 @@ def _credential_check(config: ServiceConfig) -> Dict[str, str]:
             "service credential directory",
         )
         DirectoryCredentialProvider(config.credential_dir)
+        if config.adapters_file:
+            from .adapters.native import load_profiles
+            from .connectors import ConnectorRuntime
+            ConnectorRuntime(profiles=load_profiles(config.adapters_file), http_allowed_origins=config.http_allowed_origins)
+        if config.notifications_file:
+            from .api.notifications import load_sinks
+            load_sinks(config.notifications_file, config.http_allowed_origins)
         return _check("credentials", "passed", "ready")
     except (OSError, ValueError) as error:
         return _check("credentials", "failed", _failure_code(error))

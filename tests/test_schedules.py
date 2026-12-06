@@ -4,6 +4,7 @@ import subprocess
 import sys
 import threading
 import time
+from scripts.skill2workflow_testing.service import linear_workflow
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler
 from tests.http_fixtures import HTTPServer
@@ -625,14 +626,9 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
                         after = control.list_runs()
                         self.assertEqual(replay['count'], 1)
                         self.assertEqual(restarted.get_schedule('schedule_daily_report')['schedule']['status'], 'completed')
-                        if storage == 'sqlite':
-                            self.assertEqual(len(server.requests), 1)
-                            self.assertEqual(len(after), 1)
-                            self.assertEqual(replay['runs'][0]['run_id'], before[0]['run_id'])
-                        else:
-                            self.assertEqual(len(server.requests), 2)
-                            self.assertEqual(len(after), 2)
-                            self.assertNotEqual(replay['runs'][0]['run_id'], before[0]['run_id'])
+                        self.assertEqual(len(server.requests), 1)
+                        self.assertEqual(len(after), 1)
+                        self.assertEqual(replay['runs'][0]['run_id'], before[0]['run_id'])
                 finally:
                     server.close()
 
@@ -993,21 +989,7 @@ def _schedule_definition(
 
 
 def _workflow(version: str):
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_control",
-            "name": "control",
-            "version": version,
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [{"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}],
-    }
+    return linear_workflow('workflow_control', 'control', version)
 
 
 def _mapped_connector_workflow(version: str, url: str):

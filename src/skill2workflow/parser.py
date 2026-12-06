@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import os
 import re
-import stat
 from array import array
 from bisect import bisect_right
 from pathlib import Path
 from typing import Any, Dict, List, Tuple, Optional, Iterator
+
+from markdown_it import MarkdownIt
+
 from ._skill_source import MAX_SKILL_FILE_BYTES
 from .http_assertions import load_assertion_json, load_skill_json, skill_http_assertion_binding
 from .skill_http import skill_http_action_binding, skill_http_retry
@@ -18,9 +19,13 @@ from .frontmatter import SkillCommentError, SkillFenceError, SkillHttpUrlError, 
 from .skill_version import SKILL_WORKFLOW_VERSION_ERROR, skill_workflow_version
 from .inference import HUMAN_TERMS, VERIFY_TERMS, TOOL_TERMS, matched_term
 from .agent_protocol import skill_agent_config
-
-
 from .models import SkillIR
+
+# Block token maps preserve physical source positions. Inline Markup is
+# authored data, and no rendering or link resolution is needed to compile it.
+_COMMONMARK = MarkdownIt("commonmark").disable("inline")
+SkillLines = List[Tuple[int, str, bool]]
+
 
 _RESERVED_COMMENT = re.compile(r'<!--\s*skill2workflow\b', re.IGNORECASE)
 
@@ -57,21 +62,22 @@ def parse_skill_text(text: str, *, source_path: str = "SKILL.md", require_ordere
         raise ValueError("SKILL.md has multiple leading UTF-8 byte order marks; save with at most one")
     text = text.removeprefix("\ufeff")
     metadata, body, body_start_line = _parse_frontmatter(text)
-    body, input_schema = _extract_input_schema_declaration(body, body_start_line)
-    body, workflow_version = _extract_workflow_version_declaration(body)
-    checklist_details = _extract_ordered_step_details(body, body_start_line, require_ordered_steps=require_ordered_steps)
+    lines = list(_fence_aware_lines(body, body_start_line))
+    input_schema = _extract_input_schema_declaration(lines)
+    workflow_version = _extract_workflow_version_declaration(lines)
+    checklist_details = _extract_ordered_step_details(lines, require_ordered_steps=require_ordered_steps)
     checklist = [_format_step_detail(step) for step in checklist_details]
-    sections = _parse_sections(body)
+    sections = _parse_sections(lines)
     declaration_lines = {
         step['line'] for step in checklist_details
         if step.get('node_type') is not None
     }
     guidance_body = '\n'.join(
         '' if fenced else (
-            re.sub(r'[ \t]+<!-- skill2workflow: (?:human_gate|http|http_assert|decision|step|agent)(?: \{.*\})? -->[ \t]*$', '', line)
+            re.sub(r'[ \t]+<!-- skill2workflow: (?:human_gate|http|http_assert|decision|step|agent|parallel|for_each|sub_workflow|wait_signal|timer)(?: \{.*\})? -->[ \t]*$', '', line)
             if line_number in declaration_lines else line
         )
-        for line_number, line, fenced in _fence_aware_lines(body, body_start_line)
+        for line_number, line, fenced in lines
     )
 
     ir: SkillIR = {
@@ -136,6 +142,22 @@ def _fence_content(line: str, *, allow_list_marker: bool):
 
 def _fence_aware_lines(body: str, start_line: int) -> Iterator[Tuple[int, str, bool]]:
     """Classify fenced examples and supported HTML comments as inert."""
+    lines = body.splitlines()
+    code_lines: set[int] = set()
+    html_lines: set[int] = set()
+    headings = {}
+    for token in _COMMONMARK.parse("\n".join(lines)):
+        if token.map is None:
+            continue
+        begin, end = token.map
+        if token.type == "code_block":
+            code_lines.update(range(begin, end))
+        elif token.type == "html_block" and not token.content.lstrip().lower().startswith((
+                "<!--", "<hard-gate>", "</hard-gate>")):
+            html_lines.update(range(begin, end))
+        elif token.type == "heading_open" and token.level == 0 and token.markup in ("=", "-") and end == begin + 2:
+            headings[begin] = ("#" * int(token.tag[1:])) + " " + lines[begin].strip()
+            headings[begin + 1] = ""
     fence_char, fence_length = '', 0
     fence_quotes, fence_indent = (), 0
     fence_start = start_line
@@ -143,7 +165,16 @@ def _fence_aware_lines(body: str, start_line: int) -> Iterator[Tuple[int, str, b
     list_comment = False
     inline_comment = False
     comment_start = None
-    for line_number, line in enumerate(body.splitlines(), start=start_line):
+    for index, raw in enumerate(lines):
+        line_number = index + start_line
+        line = headings.get(index, raw)
+        # A standalone reserved declaration still gets its precise misplaced
+        # declaration diagnostic. Numbered examples in indented code stay inert.
+        if not html_comment and not fence_char and (
+            index in html_lines or index in code_lines and not _RESERVED_COMMENT.match(raw.lstrip())
+        ):
+            yield line_number, raw, True
+            continue
         if html_comment:
             html_comment, tail = _comment_tail(line, 0)
             if html_comment and '-->' in line:
@@ -270,11 +301,10 @@ def _markdown_escaped(line: str, position: int) -> bool:
     return (position - index - 1) % 2 == 1
 
 
-def _extract_workflow_version_declaration(body: str):
+def _extract_workflow_version_declaration(lines: SkillLines):
     """Read one explicit standalone version without shifting source lines."""
-    lines = body.splitlines()
     version = None
-    for index, line, fenced in _fence_aware_lines(body, 0):
+    for index, (number, line, fenced) in enumerate(lines):
         if fenced:
             continue
         if not re.search(r'<!--\s*skill2workflow\s*:\s*workflow_version\b', line, re.IGNORECASE):
@@ -283,15 +313,14 @@ def _extract_workflow_version_declaration(body: str):
         if version is not None or match is None:
             raise ValueError(SKILL_WORKFLOW_VERSION_ERROR)
         version = skill_workflow_version(match.group(1))
-        lines[index] = ''
-    return ('\n'.join(lines), version) if version is not None else (body, None)
+        lines[index] = (number, "", False)
+    return version
 
 
-def _extract_input_schema_declaration(body: str, start_line: int):
+def _extract_input_schema_declaration(lines: SkillLines):
     """Remove one active data declaration without shifting any source lines."""
-    lines = body.splitlines()
     schema = None
-    for line_number, line, fenced in _fence_aware_lines(body, start_line):
+    for index, (line_number, line, fenced) in enumerate(lines):
         if fenced:
             continue
         if not re.search(r'<!--\s*skill2workflow\s*:\s*input_schema\b', line, re.IGNORECASE):
@@ -308,57 +337,17 @@ def _extract_input_schema_declaration(body: str, start_line: int):
             raise SkillNumberPrecisionError(line_number, input_schema=True) from error
         except (ValueError, TypeError, OverflowError, RecursionError) as error:
             raise ValueError(SKILL_INPUT_SCHEMA_ERROR) from error
-        lines[line_number - start_line] = ''
-    return ('\n'.join(lines), schema) if schema is not None else (body, None)
+        lines[index] = (line_number, "", False)
+    return schema
 
 
 def _read_skill_file(path: Path) -> str:
     """Read one bounded SKILL.md without following path replacement races."""
 
-    try:
-        before = path.lstat()
-    except OSError:
-        raise
-    if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
-        raise ValueError("SKILL.md must be a regular non-symlink file")
-    if before.st_size > MAX_SKILL_FILE_BYTES:
-        raise ValueError(f"SKILL.md exceeds {MAX_SKILL_FILE_BYTES} bytes")
-
-    # A checked regular file can be swapped for a FIFO before open.  On
-    # platforms with O_NONBLOCK, avoid waiting for a writer and then reject it
-    # using the descriptor identity/type check below.
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(path, flags)
-    try:
-        opened = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(opened.st_mode)
-            or opened.st_dev != before.st_dev
-            or opened.st_ino != before.st_ino
-        ):
-            raise ValueError("SKILL.md changed while being read")
-        if opened.st_size > MAX_SKILL_FILE_BYTES:
-            raise ValueError(f"SKILL.md exceeds {MAX_SKILL_FILE_BYTES} bytes")
-        chunks = []
-        remaining = MAX_SKILL_FILE_BYTES + 1
-        while remaining:
-            chunk = os.read(descriptor, min(64 * 1024, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        raw = b"".join(chunks)
-        if len(raw) > MAX_SKILL_FILE_BYTES:
-            raise ValueError(f"SKILL.md exceeds {MAX_SKILL_FILE_BYTES} bytes")
-        after = path.lstat()
-        if after.st_dev != before.st_dev or after.st_ino != before.st_ino:
-            raise ValueError("SKILL.md changed while being read")
-        if after.st_size > MAX_SKILL_FILE_BYTES:
-            raise ValueError(f"SKILL.md exceeds {MAX_SKILL_FILE_BYTES} bytes")
-    finally:
-        os.close(descriptor)
+    from .security.safe_io import read_stable_regular_file
+    raw = read_stable_regular_file(path, label="SKILL.md", max_bytes=MAX_SKILL_FILE_BYTES,
+                                   oversized_message=f"SKILL.md exceeds {MAX_SKILL_FILE_BYTES} bytes",
+                                   owner_only=False, preserve_os_errors=True)
     return raw.decode("utf-8")
 
 
@@ -366,12 +355,12 @@ def _parse_frontmatter(text: str) -> Tuple[Dict[str, Any], str, int]:
     return parse_frontmatter(text)
 
 
-def _parse_sections(body: str) -> Dict[str, str]:
+def _parse_sections(source: SkillLines) -> Dict[str, str]:
     sections: Dict[str, List[str]] = {}
     current = "_root"
     sections[current] = []
 
-    for _, line, fenced in _fence_aware_lines(body, 1):
+    for _, line, fenced in source:
         heading = None if fenced else re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
         if heading:
             current = heading.group(2).strip()
@@ -391,12 +380,12 @@ def _extract_hard_gates(body: str) -> List[str]:
     return gates
 
 
-def _extract_ordered_step_details(body: str, start_line: int, *, require_ordered_steps: bool) -> List[Dict[str, Any]]:
-    steps, checklist_line = _extract_checklist_details(body, start_line)
+def _extract_ordered_step_details(lines: SkillLines, *, require_ordered_steps: bool) -> List[Dict[str, Any]]:
+    steps, checklist_line = _extract_checklist_details(lines)
     process_line = None
     if checklist_line is None:
-        steps, process_line = _extract_process_step_details(body, start_line)
-    _apply_step_annotations(body, start_line, steps)
+        steps, process_line = _extract_process_step_details(lines)
+    _apply_step_annotations(lines, steps)
     # Use the same selected list and original heading positions that feed the
     # compiler. A synthetic fallback can have the same ID as an authored step.
     if require_ordered_steps and not steps:
@@ -413,15 +402,15 @@ def _extract_ordered_step_details(body: str, start_line: int, *, require_ordered
     return steps
 
 
-def _apply_step_annotations(body: str, start_line: int, steps: List[Dict[str, Any]]) -> None:
+def _apply_step_annotations(lines: SkillLines, steps: List[Dict[str, Any]]) -> None:
     selected = {step['line']: step for step in steps}
-    for line_number, line, fenced in _fence_aware_lines(body, start_line):
+    for line_number, line, fenced in lines:
         if fenced:
             continue
         reserved = re.findall(r'<!--\s*skill2workflow\b', line, re.IGNORECASE)
         if not reserved:
             continue
-        annotation = re.search(r'[ \t]+<!-- skill2workflow: (human_gate|http|http_assert|decision|step|agent)(?: (\{.*\}))? -->[ \t]*$', line)
+        annotation = re.search(r'[ \t]+<!-- skill2workflow: (human_gate|http|http_assert|decision|step|agent|parallel|for_each|sub_workflow|wait_signal|timer)(?: (\{.*\}))? -->[ \t]*$', line)
         if len(reserved) != 1 or annotation is None or line_number not in selected:
             raise ValueError('Invalid Skill step annotation')
         content = re.sub(
@@ -440,6 +429,16 @@ def _apply_step_annotations(body: str, start_line: int, steps: List[Dict[str, An
                 raise ValueError('nested comment delimiter')
             load_config = load_skill_json if kind in {'http', 'http_assert'} else load_assertion_json
             config = load_config(payload) if payload is not None else {}
+            extension = {}
+            fields = {"guard", "side_effect", "compensation"}
+            fields.update({"parallel": {"branches", "max_concurrency"},
+                           "for_each": {"items", "body", "max_items", "max_concurrency"},
+                           "sub_workflow": {"workflow_id", "version"}, "wait_signal": {"signal"},
+                           "timer": {"delay_ms"}, "human_gate": {"form_schema", "quorum"}}.get(kind, set()))
+            for key in fields & config.keys():
+                extension[key] = config.pop(key)
+            if extension or kind in {"parallel", "for_each", "sub_workflow", "wait_signal", "timer"}:
+                selected[line_number]["extension"] = extension
             if kind == 'decision':
                 if set(config) != {'branches', 'default'}:
                     raise ValueError('decision branches and default required')
@@ -454,7 +453,7 @@ def _apply_step_annotations(body: str, start_line: int, steps: List[Dict[str, An
                 config = skill_agent_config(config)
                 selected[line_number].update(node_type='tool_call', agent=config,
                                              connector={'id': config['connector'], 'kind': 'agent'})
-            elif kind in {'human_gate', 'step'}:
+            elif kind in {'human_gate', 'step', 'parallel', 'for_each', 'sub_workflow', 'wait_signal', 'timer'}:
                 if config:
                     raise ValueError('unsupported step configuration')
                 selected[line_number]['node_type'] = kind
@@ -478,16 +477,14 @@ def _apply_step_annotations(body: str, start_line: int, steps: List[Dict[str, An
             raise ValueError('Invalid Skill step annotation')
 
 
-def _extract_checklist_details(
-    body: str, start_line: int
-) -> Tuple[List[Dict[str, Any]], Optional[int]]:
+def _extract_checklist_details(lines: SkillLines) -> Tuple[List[Dict[str, Any]], Optional[int]]:
     """Read Checklist items with existing list and empty-section precedence."""
 
     items: List[Dict[str, Any]] = []
     current_section = "_root"
     first_heading_line = None
 
-    for line_number, raw_line, fenced in _fence_aware_lines(body, start_line):
+    for line_number, raw_line, fenced in lines:
         if fenced:
             continue
 
@@ -522,14 +519,14 @@ def _extract_checklist_details(
     return items, first_heading_line
 
 
-def _extract_process_step_details(body: str, start_line: int) -> Tuple[List[Dict[str, Any]], Optional[int]]:
+def _extract_process_step_details(lines: SkillLines) -> Tuple[List[Dict[str, Any]], Optional[int]]:
     """Read one explicit numbered process without interpreting prose or examples."""
 
     sections = []
     current: Optional[List[Tuple[int, bool, str, int, str]]] = None
     current_section = ""
     first_heading_line = None
-    for line_number, raw_line, fenced in _fence_aware_lines(body, start_line):
+    for line_number, raw_line, fenced in lines:
         if fenced:
             continue
 

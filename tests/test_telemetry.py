@@ -3,6 +3,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+from scripts.skill2workflow_testing.service import linear_workflow
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -354,6 +355,20 @@ class RuntimeTelemetryTests(TestCase):
                 "workflow_explanation",
                 "workflow_preflight",
                 "run_resume",
+                "run_approval",
+                "workspace_access",
+                "run_vote",
+                "run_event_stream",
+                "job_detail",
+                "workflow_definition",
+                "run_signal",
+                "run_checkpoint",
+                "workflow_release_preflight",
+                "draft_input_preflight",
+                "workflow_validation",
+                "graph_export",
+                "graph_import",
+                "skill_compile",
                 "unknown",
             },
         )
@@ -420,12 +435,12 @@ class RuntimeTelemetryTests(TestCase):
                 }
             )
             RecurringScheduleStore(state_dir)
-            with closing(sqlite3.connect(state_dir / "control.sqlite3")) as connection, connection:
+            with closing(sqlite3.connect(control.store.db_path)) as connection, connection:
                 connection.execute(
                     "update workflow_versions set status = ?",
                     ("private-workflow-status-49382",),
                 )
-            with closing(sqlite3.connect(state_dir / "runs.sqlite3")) as connection, connection:
+            with closing(sqlite3.connect(control.executor.store.db_path)) as connection, connection:
                 connection.execute(
                     "update runs set status = ?",
                     ("private-run-status-49382",),
@@ -471,21 +486,7 @@ class RuntimeTelemetryTests(TestCase):
 
 
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_private_customer_48392",
-            "name": "Private telemetry fixture",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [{"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}],
-    }
+    return linear_workflow('workflow_private_customer_48392', 'Private telemetry fixture')
 
 
 def _schedule():

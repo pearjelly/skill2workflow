@@ -124,7 +124,7 @@ run_suite(Path(sys.argv[1]), suite=unittest.defaultTestLoader.loadTestsFromTestC
 
     def test_real_quickstart_test_preserves_failed_child_logs_before_temporary_cleanup(self):
         from scripts import _unit_test_diagnostics as diagnostic
-        from tests.test_quickstart import InstalledQuickstartTests
+        from tests.e2e.test_installed_quickstart import InstalledQuickstartTests
         self.assertTrue(hasattr(diagnostic, 'retain_quickstart_package_diagnostics'))
         for retention_fails in (False, True):
             with self.subTest(retention_fails=retention_fails), TemporaryDirectory() as temporary:
@@ -149,7 +149,7 @@ run_suite(Path(sys.argv[1]), suite=unittest.defaultTestLoader.loadTestsFromTestC
                     return retained
 
                 case = InstalledQuickstartTests('test_real_process_quickstart_smoke_proves_installed_user_journey')
-                with patch('tests.test_quickstart.subprocess.run', side_effect=fail), \
+                with patch('tests.e2e.test_installed_quickstart.subprocess.run', side_effect=fail), \
                      patch.object(diagnostic, 'retain_quickstart_package_diagnostics', side_effect=retain) as capture:
                     with self.assertRaises(AssertionError) as error:
                         case.test_real_process_quickstart_smoke_proves_installed_user_journey()
@@ -163,7 +163,7 @@ run_suite(Path(sys.argv[1]), suite=unittest.defaultTestLoader.loadTestsFromTestC
 
     def test_successful_real_quickstart_test_does_not_retain_child_logs(self):
         from scripts import _unit_test_diagnostics as diagnostic
-        from tests.test_quickstart import InstalledQuickstartTests
+        from tests.e2e.test_installed_quickstart import InstalledQuickstartTests
         self.assertTrue(hasattr(diagnostic, 'retain_quickstart_package_diagnostics'))
         observed = {}
         checks = ('custom_input_waiting', 'invalid_input_no_workspace', 'network_prefix_refused',
@@ -177,7 +177,7 @@ run_suite(Path(sys.argv[1]), suite=unittest.defaultTestLoader.loadTestsFromTestC
             return subprocess.CompletedProcess(command, 0, json.dumps({
                 'status': 'passed', 'checks': {check: True for check in checks}}), '')
 
-        with patch('tests.test_quickstart.subprocess.run', side_effect=success), \
+        with patch('tests.e2e.test_installed_quickstart.subprocess.run', side_effect=success), \
              patch.object(diagnostic, 'retain_quickstart_package_diagnostics') as capture:
             InstalledQuickstartTests('test_real_process_quickstart_smoke_proves_installed_user_journey').test_real_process_quickstart_smoke_proves_installed_user_journey()
         self.assertIn('--package-diagnostics', observed['command'])
@@ -250,7 +250,7 @@ raise SystemExit(0 if report['status']=='passed' else 1)
         self.assertEqual(len(default), 19)
         self.assertEqual(default[1:], diagnostic[1:])
         self.assertEqual(default[0][0], diagnostic[0][0])
-        self.assertEqual(default[0][1][1:], ['-m', 'unittest', 'discover', '-s', 'tests', '-v'])
+        self.assertEqual(default[0][1][1:], ['scripts/test_suite.py', '--workers', '4'])
         self.assertEqual(diagnostic[0][1][1:], ['scripts/_unit_test_diagnostics.py',
                          '--output-dir', str(root / 'unit-test-diagnostics')])
         self.assertIsNone(diagnostic[0][2])

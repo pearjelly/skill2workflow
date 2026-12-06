@@ -483,6 +483,23 @@ class VisualizerTests(TestCase):
 
         self.assertEqual(updated["nodes"], workflow["nodes"])
 
+    def test_reviewed_export_preserves_decision_loop_and_fanout_ports(self):
+        import json
+        from pathlib import Path
+        from skill2workflow.editor_exports import verify_editor_exports
+        from tests.test_dag_runner import dag
+
+        decision = json.loads((Path(__file__).resolve().parents[1] / "examples/workflows/risk-routing.workflow.json").read_bytes())
+        for workflow, node_id, ports in [(decision, "node_002_route_risk", ["branch_0", "branch_1", "default"]),
+                                         (dag(), "collect", ["success", "parallel_0", "parallel_1"]),
+                                         (dag("for_each"), "collect", ["success", "body"])]:
+            with self.subTest(node_id=node_id, ports=ports):
+                graph = workflow_to_litegraph(workflow)
+                visual = next(n for n in graph["nodes"] if n["properties"]["workflow_node_id"] == node_id)
+                self.assertEqual([p["name"] for p in visual["outputs"]], ports)
+                self.assertTrue(all(p["links"] for p in visual["outputs"]))
+                verify_editor_exports(workflow, graph, workflow)
+
     def test_apply_litegraph_edits_to_workflow_rejects_topology_changes(self):
         workflow = _approval_workflow()
         graph = workflow_to_litegraph(workflow)

@@ -24,3 +24,9 @@ venv/
 /*.key
 /private/
 /secrets/
+
+node_modules/
+/web/src/api.generated.ts
+
+# Available from the installed API and exported for SDK/CI consumption.
+/schemas/openapi.json

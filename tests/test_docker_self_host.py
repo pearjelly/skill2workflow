@@ -355,7 +355,8 @@ class DockerSelfHostTests(TestCase):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         ignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")
         self.assertIn("pip wheel --no-deps", dockerfile)
-        self.assertIn("--no-index --no-deps /wheelhouse/skill2workflow-*.whl", dockerfile)
+        self.assertIn("--no-index --find-links=/wheelhouse /wheelhouse/skill2workflow-*.whl", dockerfile)
+        self.assertIn("--require-hashes -r requirements-runtime.txt", dockerfile)
         self.assertIn("USER 65532:65532", dockerfile)
         self.assertIn('ENTRYPOINT ["skill2workflow"]', dockerfile)
         self.assertIn("*\n!Dockerfile", ignore)
@@ -369,7 +370,7 @@ class DockerSelfHostTests(TestCase):
         rules = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
         prefix = "data/share/skill2workflow/"
         schema = PACKAGED_SERVICE_CONFIG_SCHEMA.removeprefix(prefix)
-        self.assertIn(f"COPY {schema} ./{schema}", dockerfile)
+        self.assertIn(f"COPY {schema} ./schemas/", dockerfile)
         self.assertIn("COPY examples/skills ./examples/skills", dockerfile)
         for folder, files in (("schemas", {schema}), ("examples/skills", {
                 item.removeprefix(prefix) for item in PACKAGED_EXAMPLE_SKILL_FILES})):

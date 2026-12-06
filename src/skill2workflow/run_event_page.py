@@ -3,9 +3,11 @@
 import json
 import re
 
+from .domain.run_detail import DetailEvent, ExplainedEventPage, RunEventPage
 from ._operator_text import operator_text
 from ._runtime_limit import describe_runtime_limit, recorded_runtime_limit
-from .dashboard import MAX_RUN_DETAIL_EVENTS, MAX_RUN_DETAIL_TEXT_CHARS, redacted_run_event
+from .dashboard import MAX_RUN_DETAIL_EVENTS, redacted_run_event
+from .storage import MAX_EXPECTED_WAITING_SEQUENCE
 
 
 SCHEMA = "skill2workflow-run-event-page-0.1.0"
@@ -13,10 +15,7 @@ EXPLAINED_SCHEMA = "skill2workflow-run-event-page-0.2.0"
 DEFAULT_LIMIT = 25
 MAX_BYTES = 64 * 1024
 _INVALID = "run event page unavailable"
-_STATES = ("created", "running", "waiting", "completed", "failed", "cancelled", "interrupted")
-_STRINGS = {"type", "node_id", "timestamp", "connector_id", "connector_kind", "connector_status"}
-_NUMBERS = {"attempt", "max_attempts"}
-_FIELDS = _STRINGS | _NUMBERS | {"sequence", "has_error", "approved"}
+_FIELDS = DetailEvent.__annotations__.keys()
 
 
 class EventCursorError(ValueError):
@@ -26,7 +25,7 @@ class EventCursorError(ValueError):
 def checked_options(limit, before_sequence):
     if type(limit) is not int or not 1 <= limit <= MAX_RUN_DETAIL_EVENTS:
         raise ValueError("event limit must be an integer from 1 to 50")
-    if before_sequence is not None and (type(before_sequence) is not int or not 1 <= before_sequence <= 10**9):
+    if before_sequence is not None and (type(before_sequence) is not int or not 1 <= before_sequence <= MAX_EXPECTED_WAITING_SEQUENCE):
         raise ValueError("event cursor must be an integer from 1 to 1000000000")
 
 
@@ -76,42 +75,13 @@ def build_event_page(store, run_id, *, limit, before_sequence, explain_stop=Fals
 def validate_event_page(report, run_id, *, limit, before_sequence, explain_stop=False):
     """Bind every returned ordinal and continuation to the requested run/window."""
     checked_options(limit, before_sequence)
-    fields = {"schema_version", "run_id", "run_status", "events", "window"}
-    if explain_stop:
-        fields.add("runtime_limit")
-    if (not isinstance(report, dict) or set(report) != fields
-            or report["schema_version"] != (EXPLAINED_SCHEMA if explain_stop else SCHEMA)
-            or report["run_id"] != run_id or report["run_status"] not in _STATES):
+    model = ExplainedEventPage if explain_stop else RunEventPage
+    try:
+        page = model.model_validate(report)
+    except ValueError:
+        raise ValueError(_INVALID) from None
+    if page.run_id != run_id or page.window.limit != limit or page.window.before_sequence != before_sequence:
         raise ValueError(_INVALID)
-    window, events = report["window"], report["events"]
-    if not isinstance(window, dict) or set(window) != {"limit", "before_sequence", "total", "next_before_sequence"}:
-        raise ValueError(_INVALID)
-    total, cursor, next_cursor = window["total"], window["before_sequence"], window["next_before_sequence"]
-    if (type(total) is not int or not 0 <= total <= 10**9 or type(window["limit"]) is not int or window["limit"] != limit
-            or type(cursor) is not type(before_sequence) or cursor != before_sequence
-            or (cursor is not None and cursor > total + 1) or not isinstance(events, list)):
-        raise ValueError(_INVALID)
-    upper = total if cursor is None else cursor - 1
-    first = upper - min(upper, limit) + 1
-    if (len(events) != min(upper, limit) or (next_cursor is not None and type(next_cursor) is not int)
-            or next_cursor != (first if first > 1 else None)):
-        raise ValueError(_INVALID)
-    for sequence, event in enumerate(events, first):
-        if (not isinstance(event, dict) or not {"type", "has_error", "sequence"} <= event.keys() <= _FIELDS
-                or type(event["sequence"]) is not int or event["sequence"] != sequence
-                or type(event["has_error"]) is not bool or not event["type"]
-                or ("approved" in event and type(event["approved"]) is not bool)
-                or any(not isinstance(event[k], str) or len(event[k]) > MAX_RUN_DETAIL_TEXT_CHARS for k in _STRINGS & event.keys())
-                or any(type(event[k]) is not int or not 0 <= event[k] <= 10**9 for k in _NUMBERS & event.keys())):
-            raise ValueError(_INVALID)
-    reason = report.get("runtime_limit")
-    if reason is not None:
-        last = events[-1] if events else {}
-        if (not isinstance(reason, dict) or type(reason.get("sequence")) is not int or reason["sequence"] != total
-                or report["run_status"] != "failed" or last.get("sequence") != total
-                or last.get("type") != "run_failed" or last.get("has_error") is not True
-                or reason != recorded_runtime_limit({**reason, "type": "run_failed", "error_code": reason.get("code")}, total)):
-            raise ValueError(_INVALID)
     _bounded(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
 
 

@@ -1,12 +1,10 @@
 # Workflow DSL Compatibility
 
-CLI storage selection now defaults to SQLite. Existing JSON workspaces remain
-compatible with explicit `--storage json` on each command. JSON run files are
-not migrated. Selecting SQLite retains the existing one-time JSON registry/audit
-import into an empty control store. Python library defaults and DSL artifacts
-are unchanged.
-SQLite layout upgrades use the separate [state upgrade procedure](upgrade-migration.md);
-changing this CLI default does not convert a JSON workspace.
+CLI and Python runtime entry points default to SQLite. Migrate historical JSON
+workspaces with `state import-json --state-dir SOURCE --output-dir NEW`.
+Versioned split SQLite workspaces use the offline upgrade command. Both
+procedures publish a separate directory and preserve the source. See the
+[state migration guide](upgrade-migration.md).
 
 Checkout demo/pilot/smoke Python imports have moved from `skill2workflow.*` to
 `scripts.skill2workflow_testing.*`. They are contributor tools, excluded from

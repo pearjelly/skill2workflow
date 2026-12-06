@@ -18,6 +18,16 @@ from skill2workflow.input_schema import (
 
 
 class InputSchemaTests(TestCase):
+    def test_nested_form_enum_distinguishes_booleans_from_numbers(self):
+        expected = {"checks": [1, {"approved": False}]}
+        schema = {"type": "object", "enum": [expected]}
+        validate_trigger_input(schema, {"checks": [1.0, {"approved": False}]})
+        for rejected in ({"checks": [True, {"approved": False}]}, {"checks": [1, {"approved": 0}]}):
+            with self.subTest(rejected=rejected):
+                with self.assertRaises(InputSchemaValidationError) as caught:
+                    validate_trigger_input(schema, rejected)
+                self.assertEqual(caught.exception.code, "input_enum")
+
     def test_integer_and_number_contracts_compare_large_integer_bounds_exactly(self):
         limit = 10**400 + 7
         for kind in ("integer", "number"):
@@ -190,7 +200,7 @@ class InputSchemaTests(TestCase):
                 )
 
             self.assertEqual(control.list_runs(), [])
-            with closing(sqlite3.connect(state_dir / "control.sqlite3")) as connection:
+            with closing(sqlite3.connect(state_dir / "state.sqlite3")) as connection:
                 self.assertEqual(
                     connection.execute("select count(*) from trigger_idempotency").fetchone()[0],
                     0,

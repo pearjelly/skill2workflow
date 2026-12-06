@@ -11,6 +11,23 @@ from tests.test_skill_preflight import invoke
 
 
 class ExplanationPageTests(TestCase):
+    def test_wire_model_rejects_unbounded_facts_and_private_source_fields(self):
+        from pydantic import ValidationError
+        from skill2workflow.domain.explanation_page import WorkflowExplanationPage
+        from skill2workflow.explanation_page import build_explanation_page
+
+        page = build_explanation_page(_workflow(), 1)
+        self.assertEqual(WorkflowExplanationPage.model_validate(page).model_dump(), page)
+        for update in (
+            {"index": 10_000},
+            {"source": {"origin": "generated_review", "line": 1}},
+            {"source": {"origin": "recorded", "line": 1, "text": "private"}},
+            {"repair_pointer": "/nodes/0/private-input"},
+            {"retry": {"max_attempts": 2, "backoff_ms": 60001}},
+        ):
+            with self.subTest(update=update), self.assertRaises(ValidationError):
+                WorkflowExplanationPage.model_validate({**page, "nodes": [{**page["nodes"][0], **update}]})
+
     def test_long_skill_pages_cover_every_node_and_locate_dispatch_outside_the_canvas(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

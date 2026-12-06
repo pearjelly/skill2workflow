@@ -42,6 +42,14 @@ def _audit_gate_fixture(root):
     return path, config, control, run
 
 
+def _readiness_fixture(root):
+    with _runtime(_service_config(root)) as (host, port):
+        status, report = _get_json(f"http://{host}:{port}/api/v1/operational-readiness", token=AUTH_TOKEN)
+    if status != 200:
+        raise AssertionError(f"operational readiness returned {status}")
+    return report
+
+
 class ConfiguredGoLiveTests(TestCase):
     def test_dispatch_hold_gate_checks_loaded_process_not_just_the_edited_config(self):
         with TemporaryDirectory(prefix="private-dispatch-hold-") as tmp:
@@ -111,7 +119,8 @@ class ConfiguredGoLiveTests(TestCase):
     def test_dispatch_hold_client_never_downgrades_or_guesses_a_legacy_reply(self):
         with TemporaryDirectory() as tmp:
             response = {"schema_version": "skill2workflow-workspace-readiness-0.2.0", "workspace": "matched",
-                        "challenge": "a" * 32, "operational_readiness": {}, "recurring_dispatch": "held"}
+                        "challenge": "a" * 32, "operational_readiness": _readiness_fixture(Path(tmp)),
+                        "recurring_dispatch": "held"}
             variants = [
                 {key: value for key, value in response.items() if key != "recurring_dispatch"},
                 {**response, "schema_version": "skill2workflow-workspace-readiness-0.1.0"},
@@ -122,15 +131,13 @@ class ConfiguredGoLiveTests(TestCase):
             ]
             for variant in variants:
                 with self.subTest(response=variant), patch("secrets.token_hex", return_value="a" * 32), \
-                        patch("skill2workflow.service_client._post_json", return_value=variant) as request, \
-                        patch("skill2workflow.service_client._validate_operational_readiness") as validate:
+                        patch("skill2workflow.service_client._post_json", return_value=variant) as request:
                     with self.assertRaises(ServiceActionError) as rejected:
                         fetch_workspace_operational_readiness("http://127.0.0.1:8080", Path("token"), Path(tmp),
                                                               require_recurring_dispatch_held=True)
                     request.assert_called_once()
                     self.assertIs(request.call_args.args[3]["include_recurring_dispatch"], True)
                     self.assertTrue(request.call_args.kwargs["reject_duplicate_keys"])
-                    validate.assert_not_called()
                     self.assertNotIn("canary", str(rejected.exception))
 
     def test_dispatch_hold_gate_rejects_unsupported_services_without_fallback(self):
@@ -209,7 +216,7 @@ class ConfiguredGoLiveTests(TestCase):
                 control.executor.store.save({**run, "run_id": f"run_private_{ordinal:02d}"})
             # Let the independent writer commit while the live reader holds
             # its snapshot. Rollback-journal mode makes the writer wait instead.
-            database = config.state_dir / "runs.sqlite3"
+            database = config.state_dir / "state.sqlite3"
             with closing(sqlite3.connect(database)) as setup:
                 self.assertEqual(setup.execute("pragma journal_mode=wal").fetchone(), ("wal",))
             args = ["service-go-live-check", "--config", str(path), "--configured-instance", "--require-clean-run-audit"]
@@ -399,16 +406,15 @@ class ConfiguredGoLiveTests(TestCase):
         with TemporaryDirectory(prefix='private-workspace-') as tmp:
             parent = Path(tmp)
             state = parent / 'state'
-            state.mkdir()
+            readiness = _readiness_fixture(parent)
 
             def swap_while_in_flight(_url, _token, _route, request, **kwargs):
                 state.rename(parent / 'moved')
                 state.mkdir()
                 return {'schema_version': 'skill2workflow-workspace-readiness-0.1.0',
-                        'workspace': 'matched', 'challenge': request['challenge'], 'operational_readiness': {}}
+                        'workspace': 'matched', 'challenge': request['challenge'], 'operational_readiness': readiness}
 
-            with patch('skill2workflow.service_client._post_json', side_effect=swap_while_in_flight), \
-                    patch('skill2workflow.service_client._validate_operational_readiness'):
+            with patch('skill2workflow.service_client._post_json', side_effect=swap_while_in_flight):
                 with self.assertRaises(ServiceActionError) as refused:
                     fetch_workspace_operational_readiness('http://127.0.0.1:8080', parent / 'token', state)
             self.assertEqual(refused.exception.status_code, 412)
@@ -557,15 +563,13 @@ class ConfiguredGoLiveTests(TestCase):
             for response in (
                 {'schema_version': 'skill2workflow-operational-readiness-0.1.0', 'status': 'ready'},
                 {'schema_version': 'skill2workflow-workspace-readiness-0.1.0', 'workspace': 'matched',
-                 'challenge': '0' * 32, 'operational_readiness': {}},
+                 'challenge': '0' * 32, 'operational_readiness': _readiness_fixture(Path(tmp))},
             ):
                 with self.subTest(schema=response['schema_version']), \
                         patch('secrets.token_hex', return_value='a' * 32), \
-                        patch('skill2workflow.service_client._post_json', return_value=response) as request, \
-                        patch('skill2workflow.service_client._validate_operational_readiness') as validate:
+                        patch('skill2workflow.service_client._post_json', return_value=response) as request:
                     with self.assertRaises(ServiceActionError):
                         fetch_workspace_operational_readiness('http://127.0.0.1:8080', Path('token'), Path(tmp))
                     request.assert_called_once()
                     self.assertTrue(request.call_args.kwargs['reject_duplicate_keys'])
                     self.assertEqual(request.call_args.args[3]['challenge'], 'a' * 32)
-                    validate.assert_not_called()

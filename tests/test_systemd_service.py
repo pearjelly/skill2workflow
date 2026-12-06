@@ -277,16 +277,21 @@ class SystemdServiceUnitTests(TestCase):
             executable.chmod(0o700)
             output = root / "skill2workflow.service"
 
-            with patch("skill2workflow.systemd_service.os.chmod") as chmod:
+            used = []
+            original = os.fchmod
+            def record(descriptor, mode):
+                used.append((os.fstat(descriptor).st_ino, mode))
+                original(descriptor, mode)
+
+            with patch('os.chmod') as by_name, patch('os.fchmod', side_effect=record):
                 write_systemd_service_unit(
-                    Path(initialized["config_file"]),
-                    output,
-                    service_user="workflow",
-                    executable=executable,
+                    Path(initialized["config_file"]), output, service_user="workflow", executable=executable
                 )
 
-            self.assertEqual(output.stat().st_mode & 0o777, 0o644)
-            chmod.assert_not_called()
+            stat = output.stat()
+            self.assertEqual(stat.st_mode & 0o777, 0o644)
+            self.assertIn((stat.st_ino, 0o644), used)
+            by_name.assert_not_called()
 
     def test_portable_cli_smoke_emits_redacted_evidence(self):
         with TemporaryDirectory() as tmp:
@@ -308,3 +313,34 @@ class SystemdServiceUnitTests(TestCase):
         self.assertEqual(evidence["status"], "passed")
         self.assertTrue(all(evidence["checks"].values()))
         self.assertNotIn("token", json.dumps(evidence).lower())
+
+
+class WorkspaceSystemdTests(TestCase):
+    def test_each_tenant_state_is_writable_and_each_token_remains_read_only(self):
+        import json
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            setup = initialize_service_workspace(root / "workspace")
+            config = Path(setup["config_file"])
+            settings = json.loads(config.read_bytes())
+            state, vault, access = root / "tenant-state", root / "tenant-vault", root / "access.json"
+            state.mkdir(mode=0o700)
+            vault.mkdir(mode=0o700)
+            token = vault / "ops.token"
+            token.touch(mode=0o600)
+            access.write_text(json.dumps({"keys": [{"token_file": str(token), "actor_id": "ops", "tenant_id": "lab",
+                                                    "role": "operator"}],
+                                         "workspaces": {"lab": {"state_dir": str(state), "credential_dir": str(vault)}}}))
+            access.chmod(0o600)
+            settings["auth"]["access_file"] = str(access)
+            config.write_text(json.dumps(settings))
+            command = root / "serve"
+            command.touch(mode=0o700)
+            unit = root / "multi.service"
+            write_systemd_service_unit(config, unit, service_user="workflow", executable=command)
+            lines = unit.read_text().splitlines()
+            writable = next(line for line in lines if line.startswith("ReadWritePaths="))
+            protected = next(line for line in lines if line.startswith("ReadOnlyPaths="))
+            self.assertIn(str(state.resolve()), writable)
+            for path in (vault, access, token):
+                self.assertIn(str(path.resolve()), protected)

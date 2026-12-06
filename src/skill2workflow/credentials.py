@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import stat
+import threading
+import time
 from pathlib import Path
 from typing import Dict
 import urllib.request
 
-from ._secret_file import read_secret_file
+from .security.safe_io import read_secret_file
 
+MAX_AUTH_TOKEN_BYTES = 16 * 1024
 MAX_DIRECTORY_CREDENTIAL_BYTES = 64 * 1024
 MAX_CREDENTIAL_FILE_BYTES = 2 * 1024 * 1024
 LARK_TENANT_ACCESS_TOKEN_URL = (
@@ -18,6 +22,28 @@ LARK_TENANT_ACCESS_TOKEN_URL = (
 )
 LARK_TENANT_ACCESS_TOKEN_TIMEOUT_SECONDS = 5.0
 _CREDENTIAL_HANDLE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,127}\Z")
+
+
+def read_service_bearer_token(token_file: Path) -> str:
+    """Read one private Bearer token through a bounded, identity-checked descriptor."""
+
+    payload = read_secret_file(
+        token_file,
+        label="service auth token file",
+        max_bytes=MAX_AUTH_TOKEN_BYTES,
+        oversized_message="service auth token file exceeds the size limit",
+    )
+    try:
+        token = payload.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError("service auth token file is unavailable") from error
+    if token.endswith("\r\n"):
+        token = token[:-2]
+    elif token.endswith("\n"):
+        token = token[:-1]
+    if len(token.encode("utf-8")) < 32 or "\r" in token or "\n" in token:
+        raise ValueError("service auth token must be one line with at least 32 UTF-8 bytes")
+    return token
 
 
 class CredentialResolutionError(Exception):
@@ -116,6 +142,10 @@ class LarkTenantAccessTokenCredentialProvider:
         self.app_id = configuration["app_id"]
         self.app_secret_handle = configuration["app_secret_handle"]
         self.token_transport = token_transport
+        self._lock = threading.Lock()
+        self._cached_token = ""
+        self._source_digest = b""
+        self._expires_at = 0.0
 
     def is_ready(self) -> bool:
         checker = getattr(self.source_provider, "is_ready", None)
@@ -130,12 +160,22 @@ class LarkTenantAccessTokenCredentialProvider:
         if requested_handle != self.handle:
             return self.source_provider.resolve(requested_handle)
         try:
-            app_secret = self.source_provider.resolve(self.app_secret_handle)
-            return _issue_lark_tenant_access_token(
-                self.app_id,
-                app_secret,
-                token_transport=self.token_transport,
-            )
+            with self._lock:
+                app_secret = self.source_provider.resolve(self.app_secret_handle)
+                digest = hashlib.sha256(app_secret.encode()).digest()
+                now = time.monotonic()
+                if self._source_digest == digest and now < self._expires_at:
+                    return self._cached_token
+                self._cached_token = ""
+                self._expires_at = 0.0
+                token, lifetime = _issue_lark_tenant_access_token(
+                    self.app_id, app_secret, token_transport=self.token_transport,
+                )
+                if lifetime > 5:
+                    self._cached_token = token
+                    self._source_digest = digest
+                    self._expires_at = now + min(60, lifetime - 5)
+                return token
         except (CredentialResolutionError, OSError, UnicodeDecodeError, ValueError):
             raise CredentialResolutionError(
                 f"credential handle not found: {requested_handle}"
@@ -166,7 +206,7 @@ def _issue_lark_tenant_access_token(
     app_secret: str,
     *,
     token_transport=None,
-) -> str:
+) -> tuple[str, int]:
     """Exchange private App credentials directly for one in-memory token."""
 
     payload = json.dumps(
@@ -210,7 +250,8 @@ def _issue_lark_tenant_access_token(
         or not token
     ):
         raise ValueError("lark tenant token exchange failed")
-    return token
+    lifetime = decoded.get("expire")
+    return token, lifetime if type(lifetime) is int else 0
 
 
 def _read_directory_credential(directory: Path, handle: str) -> str:

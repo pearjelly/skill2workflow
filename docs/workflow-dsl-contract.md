@@ -32,6 +32,8 @@ annotations makes branch convergence/termination explicit. See the
 LiteGraph gives each branch a separate output port; write-back preserves
 branches and topology. Edit branch rules in DSL, then reimport the graph.
 
+Workflow DSL 0.3 adds parallel groups, bounded loops, published child workflows, compensation, structured approvals, signals, timers and replayable checkpoints. [Durable workflow execution](durable-execution.md).
+
 ## Descriptive and reserved fields
 
 Explicit DSL 0.2 Agent nodes enforce `requires` as successful node-output

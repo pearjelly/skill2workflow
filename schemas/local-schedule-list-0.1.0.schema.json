@@ -45,6 +45,7 @@
         "missed_run_policy", "last_activity_at", "last_run_at",
         "last_scheduled_for", "last_run_id", "last_trigger_id"
       ],
+      "dependentRequired": {"cron": ["timezone", "jitter_seconds", "concurrency_policy"], "timezone": ["cron"], "jitter_seconds": ["cron"], "concurrency_policy": ["cron"]},
       "properties": {
         "kind": {"enum": ["one_shot", "recurring"]},
         "schedule_id": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -55,6 +56,10 @@
         "run_at": {"type": "string"},
         "starts_at": {"type": "string"},
         "next_run_at": {"type": "string"},
+        "jitter_seconds": {"type": "integer", "minimum": 0, "maximum": 59},
+        "concurrency_policy": {"enum": ["allow", "forbid", "replace"]},
+        "cron": {"type": "string", "minLength": 1, "maxLength": 256},
+        "timezone": {"type": "string", "minLength": 1, "maxLength": 128},
         "interval_seconds": {"type": "integer", "minimum": 0},
         "missed_run_policy": {"type": "string"},
         "last_activity_at": {"type": "string"},

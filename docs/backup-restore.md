@@ -1,8 +1,17 @@
 # Verified Backup And Restore
 
-Loop 44 adds an operator-controlled, verified backup and restore path for the self-hosted SQLite runtime. A backup uses the manifest contract `skill2workflow-state-backup-0.1.0`, records either the current `skill2workflow-sqlite-layout-0.1.0` identity or the recognized `skill2workflow-sqlite-layout-legacy-unversioned` source identity, and contains the three production databases plus every immutable workflow artifact referenced by the control database. Current-layout backups also contain the owner-only `state-layout.json` marker.
+The `skill2workflow-state-backup-0.1.0` manifest identifies the source layout and hashes each database, the layout marker when present, and the referenced immutable workflow artifacts. Layout `skill2workflow-sqlite-layout-0.2.0` uses one file, `state.sqlite3`. Backups of split `0.1.0` and unversioned workspaces retain their original database files.
 
-This is an offline application-consistent snapshot. It is not a hot-backup, replication, retention, or disaster-recovery service.
+## Online snapshot
+
+For a running unified workspace, use the SQLite online backup API through the CLI.
+
+```bash
+skill2workflow backup --online --state-dir /var/lib/skill2workflow --output-dir /var/backups/skill2workflow/snapshot
+skill2workflow backup-verify --backup-dir /var/backups/skill2workflow/snapshot
+```
+
+The snapshot includes committed WAL frames. Its own registry determines which immutable artifacts to copy. Scheduler leases are cleared in the copy before verification. The published database can be read independently of the source WAL and shared-memory files.
 
 ## Before Taking A Backup
 
@@ -13,7 +22,7 @@ kill -TERM <skill2workflow-service-pid>
 wait <skill2workflow-service-pid>
 ```
 
-The backup command rejects an unexpired scheduler lease. It then holds write locks on `scheduler.sqlite3`, `control.sqlite3`, and `runs.sqlite3` while copying them. These locks exclude accidental concurrent CLI writes during the snapshot, but the supported operational contract remains offline: stop the service and do not run mutating CLI commands until backup completion.
+The default offline backup rejects an unexpired scheduler lease and holds write locks on the source databases while copying them. These locks exclude accidental concurrent CLI writes during the snapshot, but the supported operational contract remains offline: stop the service and do not run mutating CLI commands until backup completion.
 
 Lock connections cannot create a source database, and copy connections
 open the source read-only. The backup checks source file identities before
@@ -26,7 +35,7 @@ these checks are not an atomic defense against deliberate path replacement.
 ### Check readiness without a running service
 
 New [Quickstart workspaces](quickstart.md#back-up-before-the-first-decision)
-prepare all three SQLite databases without a service or scheduler lease, so
+prepare the SQLite runtime tables without a service or scheduler lease, so
 their waiting run can be backed up before the first decision. Existing partial
 workspaces remain subject to the same missing-database refusal; the readiness
 check never creates a replacement database.
@@ -103,6 +112,8 @@ Always verify a backup before copying it to long-term storage:
 skill2workflow backup-verify \
   --backup-dir /var/backups/skill2workflow/2026-08-11
 ```
+
+Inventory verifies each selected backup on its first read. Subsequent inventories reuse that result while every declared file and parent directory retains its identity, permissions, size and change timestamps. Explicit verification and restore always re-read and validate all backup members.
 
 For a read-only view of a backup parent directory, use the bounded inventory
 command:
@@ -360,4 +371,4 @@ then exercises guarded continuation on the restored copy only.
 
 ## Deferred Boundaries
 
-Loop 44 does not provide online hot backup, incremental backup, compression, remote upload, encryption, signing, retention automation, scheduled backup jobs, point-in-time WAL recovery, network-filesystem coordination, or multi-node replication. State compatibility is documented in [`upgrade-migration.md`](upgrade-migration.md), bounded telemetry in [`observability.md`](observability.md), and offline terminal-data disposal in [`data-retention.md`](data-retention.md); backup-expiration automation, broader fault drills, and sustained operating evidence remain Production Baseline work.
+Deferred backup features include incremental backup, compression, remote upload, encryption, signing, retention automation, scheduled backup jobs, point-in-time WAL recovery, network-filesystem coordination, or multi-node replication. State compatibility is documented in [`upgrade-migration.md`](upgrade-migration.md), bounded telemetry in [`observability.md`](observability.md), and offline terminal-data disposal in [`data-retention.md`](data-retention.md); backup-expiration automation, broader fault drills, and sustained operating evidence remain Production Baseline work.

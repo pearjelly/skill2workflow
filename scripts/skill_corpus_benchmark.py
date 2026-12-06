@@ -25,7 +25,7 @@ def benchmark(corpus):
         expected = case["types"]
         if len(nodes) != len(expected):
             raise ValueError("corpus process length mismatch: " + case["path"])
-        for index, (step, node, wanted) in enumerate(zip(ir["ordered_step_details"], nodes, expected), 1):
+        for index, (step, node, wanted) in enumerate(zip(ir["ordered_step_details"], nodes, expected, strict=False), 1):
             actual = node["type"]
             total += 1
             if not step.get("node_type"):

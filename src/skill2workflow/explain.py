@@ -249,6 +249,12 @@ def render_workflow_execution_notes(workflow: Dict[str, object], *, include_plan
 
 
 _BEHAVIOR_NOTES = {
+    'parallel': 'starts the declared child branches concurrently and waits for their join.',
+    'for_each': 'runs the bounded body for each selected item and waits for the children.',
+    'sub_workflow': 'runs a pinned published workflow as a child and waits for its result.',
+    'wait_signal': 'waits for a matching authenticated signal.',
+    'timer': 'persists a deadline and resumes when the timer is due.',
+    'decision': 'evaluates the ordered predicates and follows the first match or the default route.',
     'wait_for_approval': 'waits for an explicit approve/reject decision.',
     'http_action': 'attempts the declared HTTP request; it does not execute shell/code text.',
     'http_assertion': 'attempts an HTTP request and checks the declared JSON assertions.',
@@ -277,7 +283,7 @@ def node_execution_facts(node, index, policies):
         retry = effective_retry_policy(node.get('retry'), policies)
     else:
         behavior = {'start': 'advance', 'end': 'complete', 'failure': 'fail', 'human_gate': 'wait_for_approval',
-                    'verification': 'record_verification'}.get(node_type, 'record_only')
+                    'verification': 'record_verification'}.get(node_type, node_type if node_type in _BEHAVIOR_NOTES else 'record_only')
     return {'behavior': behavior, 'http_target_issue': issue, 'repair_pointer': pointer, 'retry': retry,
             'connector_metadata_only': connector is not None and node_type != 'tool_call'}
 

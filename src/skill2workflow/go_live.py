@@ -7,7 +7,7 @@ from typing import Dict, Optional
 
 from .tenant_credentials import check_lark_tenant_credential
 from .run_audit_scan import scan_live_run_audit
-from .service_client import (
+from .client.operations import (
     RecurringDispatchEnabled, ServiceActionError, fetch_operational_readiness, fetch_service_probe,
     fetch_workspace_operational_readiness,
 )

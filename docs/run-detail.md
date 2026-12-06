@@ -282,7 +282,7 @@ If the segment instead ended at a recorded workflow, execution, or node
 deadline, the text trace names the budget from that final event.
 
 Omit `--format text` for [versioned JSON](../schemas/gate-trace-0.1.0.schema.json).
-Both local stores work (use `--storage json` for standalone JSON state).
+Historical standalone JSON run documents can still be inspected read-only with `--storage json`.
 This reads one trusted saved run document, not the audit ledger, live service,
 visual graph, or a provider. It checks an adjacent waiting/decision pair
 for the same node. It does not initialize state, resolve credentials, take a

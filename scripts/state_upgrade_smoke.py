@@ -6,14 +6,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import shutil
-import socket
-import subprocess
+import sqlite3
 import sys
-import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 
 
@@ -25,12 +23,18 @@ if str(SRC) not in sys.path:
 from skill2workflow.backup import verify_state_backup
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.skill2workflow_testing.service import (
+    write_config as _write_config, open_json as _open_json, linear_workflow,
+    available_port as _available_port,
+    start_service as _start_service,
+    stop_service,
+    wait_until_ready as _wait_ready,
+)
 from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.migration import inspect_state_upgrade, upgrade_state
 from skill2workflow.schedules import RecurringScheduleStore
-from skill2workflow.service import SERVICE_SCHEMA_VERSION
-from skill2workflow.state_layout import STATE_LAYOUT_MARKER
+from skill2workflow.state_layout import SPLIT_STATE_LAYOUT_VERSION, STATE_LAYOUT_MARKER, write_state_layout_marker
 
 
 AUTH_TOKEN = "state-upgrade-smoke-token-0123456789abcdef"
@@ -49,10 +53,17 @@ def _run_in_workspace(work_dir: Path) -> dict:
     source = work_dir / "legacy-state"
     upgraded = work_dir / "upgraded-state"
     backup = work_dir / "pre-upgrade-backup"
+    write_state_layout_marker(source, layout=SPLIT_STATE_LAYOUT_VERSION)
     control = LocalControlPlane(source, storage="sqlite")
     control.publish_workflow(_workflow())
     control.trigger_workflow(_trigger("before-upgrade"))
     RecurringScheduleStore(source)
+    del control
+    # The historical source was a stopped rollback-journal database.
+    # Materialize that format before hashing its untouched rollback copy.
+    for database in source.glob("*.sqlite3"):
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("pragma journal_mode=delete")
     (source / STATE_LAYOUT_MARKER).unlink()
     (source / "scheduler.sqlite3").unlink()
     before = _state_digest(source)
@@ -134,55 +145,6 @@ def _state_digest(state_dir: Path) -> str:
     return digest.hexdigest()
 
 
-def _write_config(path, state_dir, token_file, credential_dir, port):
-    path.write_text(
-        json.dumps(
-            {
-                "schema_version": SERVICE_SCHEMA_VERSION,
-                "service": {"host": "127.0.0.1", "port": port},
-                "runtime": {"state_dir": str(state_dir), "storage": "sqlite"},
-                "auth": {"provider": "bearer_token_file", "token_file": str(token_file)},
-                "credentials": {"provider": "directory", "directory": str(credential_dir)},
-            }
-        ),
-        encoding="utf-8",
-    )
-    return path
-
-
-def _start_service(config_path):
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(SRC) + (
-        os.pathsep + environment["PYTHONPATH"] if environment.get("PYTHONPATH") else ""
-    )
-    return subprocess.Popen(
-        [sys.executable, "-m", "skill2workflow.cli", "service", "--config", str(config_path)],
-        cwd=str(ROOT),
-        env=environment,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-
-def _wait_ready(port: int, process) -> None:
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            stderr = process.stderr.read().strip() if process.stderr else ""
-            raise RuntimeError(f"upgraded service stopped before readiness: {stderr}")
-        try:
-            status, payload = _open_json(
-                urllib.request.Request(f"http://127.0.0.1:{port}/readyz", method="GET")
-            )
-            if status == 200 and payload.get("status") == "ready":
-                return
-        except OSError:
-            pass
-        time.sleep(0.05)
-    raise RuntimeError("upgraded service readiness timed out")
-
-
 def _post_trigger(port: int):
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}/webhooks/{WORKFLOW_ID}/0.1.0",
@@ -193,32 +155,8 @@ def _post_trigger(port: int):
     return _open_json(request)
 
 
-def _open_json(request):
-    try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        try:
-            return error.code, json.loads(error.read().decode("utf-8"))
-        finally:
-            error.close()
-
-
 def _stop_service(process) -> int:
-    if process.poll() is None:
-        process.terminate()
-    try:
-        return process.wait(timeout=5)
-    except subprocess.TimeoutExpired as error:
-        process.kill()
-        process.wait(timeout=5)
-        raise RuntimeError("upgraded service did not stop after SIGTERM") from error
-
-
-def _available_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    return stop_service(process)[0]
 
 
 def _trigger(key: str):
@@ -232,23 +170,7 @@ def _trigger(key: str):
 
 
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": WORKFLOW_ID,
-            "name": "State upgrade smoke",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}
-        ],
-    }
+    return linear_workflow(WORKFLOW_ID, "State upgrade smoke")
 
 
 if __name__ == "__main__":

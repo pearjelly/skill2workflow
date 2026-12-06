@@ -1,0 +1,156 @@
+import assert from "node:assert/strict";
+const { chromium } = await import(process.env.SKILL2WORKFLOW_PLAYWRIGHT_MODULE);
+const [runId, cancelId, alice, bob, viewer, operator, admin] = process.argv.slice(2);
+const browser = await chromium.launch({ channel: "chrome", headless: true });
+
+async function openRun(page, port, id, role) {
+  await page.goto("http://127.0.0.1:" + port + "/web/");
+  const access = page.waitForResponse(r => r.url().endsWith("/api/v1/workspace-access"));
+  await page.getByRole("button", { name: "Control plane", exact: true }).click();
+  assert.deepEqual(await (await access).json(), { role });
+  await page.getByRole("button", { name: "Runs", exact: true }).click();
+  await page.getByRole("button", { name: id, exact: true }).click();
+  await page.locator("article header").getByText("waiting", { exact: true }).waitFor();
+}
+
+async function approve(page) {
+  const receipt = page.waitForResponse(r => r.url().includes("/resume?wait_ms="));
+  await page.getByRole("button", { name: "Approve", exact: true }).click();
+  return receipt;
+}
+
+try {
+  const items = '[{"units":2,"meta":{"confirmed":true}}]';
+  for (const [index, port] of [alice, bob].entries()) {
+    const page = await browser.newPage();
+    await openRun(page, port, runId, "approver");
+    await page.getByRole("heading", { name: "Review nested request" }).waitFor();
+    await page.getByText(index + " of 2 approvals recorded.").waitFor();
+    assert.equal(await page.getByRole("button", { name: "Cancel run", exact: true }).count(), 0);
+    if (!index) {
+      await page.getByLabel("ticket", { exact: true }).fill("reviewed");
+      const filter = page.getByLabel("Filter records", { exact: true });
+      await filter.fill("no matching runs");
+      assert.equal(await page.getByLabel("ticket", { exact: true }).inputValue(), "reviewed");
+      await filter.fill("");
+      await page.getByLabel("amount", { exact: true }).fill("9007199254740993");
+      await page.getByLabel("items", { exact: true }).fill(items);
+      await page.getByLabel("accepted", { exact: true }).selectOption("false");
+      await page.getByLabel("optional", { exact: true }).fill("null");
+    } else {
+      await page.getByRole("button", { name: "Edit form as JSON" }).click();
+      const form = page.getByLabel("Approval form JSON");
+      const good = '{"ticket":"reviewed","amount":9007199254740993,"accepted":false,"optional":null,"extra":-0.0,"items":' + items + '}';
+      await form.fill(good.replace('"units":2', '"units":"invalid"'));
+      assert.equal((await approve(page)).status(), 400);
+      await page.getByRole("alert").filter({ hasText: "HTTP 400" }).waitFor();
+      await form.fill(good);
+    }
+    const response = await approve(page);
+    assert.equal(response.status(), 200);
+    assert.match(response.request().postData(), /"amount":9007199254740993/);
+    assert.equal((await response.json()).status, index === 0 ? "waiting" : "completed");
+    if (!index) {
+      await page.getByText("Your approval is recorded.").waitFor();
+      assert.equal(await page.getByRole("button", { name: "Approve", exact: true }).count(), 0);
+    }
+    await page.close();
+  }
+
+  const observer = await browser.newPage();
+  const streamPath = "/api/v1/runs/" + cancelId + "/events/stream";
+  let connections = 0;
+  observer.on("request", req => { if (req.url().endsWith(streamPath)) connections++; });
+  const stream = observer.waitForResponse(r => r.url().endsWith(streamPath));
+  await openRun(observer, viewer, cancelId, "viewer");
+  await observer.getByText("Review nested request · Waiting for approval").waitFor();
+  assert.equal((await stream).status(), 200);
+  assert.equal(await observer.getByRole("button", { name: /^(Approve|Reject|Cancel run)$/ }).count(), 0);
+  const denied = await observer.evaluate(async id => {
+    const response = await fetch("/runs/" + id + "/cancel", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}"
+    });
+    return response.status;
+  }, cancelId);
+  assert.equal(denied, 403);
+  const administrator = await browser.newPage();
+  await openRun(administrator, admin, cancelId, "admin");
+  await administrator.getByText("This gate is assigned to other approvers.").waitFor();
+  assert.equal(await administrator.getByRole("button", { name: /^(Approve|Reject)$/ }).count(), 0);
+  const controller = await browser.newPage();
+  await openRun(controller, operator, cancelId, "operator");
+  await controller.getByText("Review nested request · Waiting for approval").waitFor();
+  assert.equal(await controller.getByRole("button", { name: /^(Approve|Reject)$/ }).count(), 0);
+  await controller.getByRole("button", { name: "Cancel run", exact: true }).click();
+  await controller.getByRole("button", { name: "Confirm cancellation", exact: true }).click();
+  await observer.locator("article header").getByText("cancelled", { exact: true }).waitFor();
+  await observer.locator("article li").filter({ hasText: "run_cancelled" }).waitFor();
+  const atTerminal = connections;
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  assert.equal(connections, atTerminal);
+
+  for (const [page, mayPublish] of [[observer, false], [administrator, true]]) {
+    await page.getByRole("button", { name: "Topology", exact: true }).click();
+    await page.getByText("Valid DSL", { exact: true }).waitFor();
+    const target = page.waitForResponse(r => r.url().endsWith("/api/v1/workflow-release-target-reviews"));
+    await page.getByRole("button", { name: "Review publication" }).click();
+    const review = await (await target).json();
+    await page.getByText(review.candidate_checksum, { exact: true }).waitFor();
+    const publication = page.getByRole("button", { name: "Publish this version" });
+    if (mayPublish) {
+      const receipt = page.waitForResponse(r => r.url().endsWith("/api/v1/workflow-releases"));
+      await publication.click();
+      assert.equal((await (await receipt).json()).checksum, review.candidate_checksum);
+      await page.getByText("Published workflow_approval_flow@0.1.0").waitFor();
+    } else {
+      assert.equal(await publication.count(), 0);
+    }
+  }
+
+  await controller.getByRole("button", { name: "Operator tools" }).click();
+  await controller.getByRole("button", { name: "workflow_approval_flow", exact: true }).click();
+  await controller.getByRole("button", { name: "Check trigger input" }).click();
+  await controller.getByRole("button", { name: "Start run", exact: true }).click();
+  const triggered = controller.waitForResponse(r => r.url().includes("/api/v1/triggers/"));
+  await controller.getByRole("button", { name: "Confirm trigger" }).click();
+  const started = await (await triggered).json();
+  assert.equal(started.run_status, "waiting");
+  await controller.getByRole("button", { name: "Review started run" }).click();
+  await controller.getByRole("heading", { name: started.run_id, exact: true }).waitFor();
+
+  // A common prefix keeps existing records, focus and scroll while the user types.
+  await observer.getByRole("button", { name: "Control plane", exact: true }).click();
+  await observer.getByLabel("Snapshot source").selectOption("file");
+  const snapshot = await observer.evaluate(async () => (await fetch("/examples/control-plane-snapshot.json")).json());
+  snapshot.runs = Array.from({ length: 400 }, (_, i) => ({...snapshot.runs[0], run_id: "run_" + i}));
+  snapshot.summary.run_count = snapshot.runs.length;
+  await observer.locator("input[type=file]").setInputFiles({
+    name: "runs.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(snapshot))
+  });
+  await observer.getByRole("button", { name: "run_399", exact: true }).waitFor();
+  const search = observer.getByLabel("Filter records", { exact: true });
+  await search.focus();
+  const position = await search.evaluate(input => {
+    scrollTo(0, input.getBoundingClientRect().top + scrollY - 40);
+    return scrollY;
+  });
+  assert.ok(position > 0);
+  const row = await observer.locator("tbody tr").nth(42).elementHandle();
+  await observer.keyboard.type("run_");
+  assert.equal(await search.evaluate(input => document.activeElement === input), true);
+  assert.equal(await observer.evaluate(() => scrollY), position);
+  assert.equal(await row.evaluate(node => node === document.querySelectorAll("tbody tr")[42]), true);
+  await search.evaluate(input => {
+    input.dispatchEvent(new CompositionEvent("compositionstart", {bubbles: true}));
+    input.value = "no match";
+    input.dispatchEvent(new InputEvent("input", {bubbles: true, isComposing: true}));
+  });
+  assert.equal(await observer.locator("tbody tr").count(), 400);
+  await search.evaluate(input => input.dispatchEvent(new CompositionEvent("compositionend", {bubbles: true})));
+  await observer.waitForFunction(() => !document.querySelector("tbody tr"));
+  await search.fill("run_42");
+  await observer.getByRole("button", { name: "run_42", exact: true }).click();
+  await observer.locator("pre").filter({hasText: '"run_id": "run_42"'}).waitFor();
+} finally {
+  await browser.close();
+}

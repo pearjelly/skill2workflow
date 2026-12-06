@@ -11,7 +11,7 @@ from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 from skill2workflow.control_plane import LocalControlPlane
-from skill2workflow import service_client
+import skill2workflow
 from skill2workflow.service_client import ServiceActionError
 from skill2workflow.storage import SqliteControlStore
 from tests.http_fixtures import HTTPServer
@@ -54,7 +54,7 @@ class TriggerOutcomeRecoveryTests(TestCase):
                 original = _args(url, config.auth_token_file) + ['--input', str(input_file)]
                 command = [sys.executable, '-I', '-c', 'import sys; sys.path.insert(0, sys.argv.pop(1)); '
                            'from skill2workflow.cli import main; raise SystemExit(main())',
-                           str(Path(service_client.__file__).resolve().parents[1]),
+                           str(Path(skill2workflow.__file__).resolve().parents[1]),
                            *original, '--require-ready-input']
                 with patch.object(SqliteControlStore, 'complete_trigger_idempotency', new=pause_before_receipt):
                     try:

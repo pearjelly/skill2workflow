@@ -1,76 +1,217 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://skill2workflow.dev/schemas/audit-event-list-0.1.0.schema.json",
-  "title": "skill2workflow authenticated redacted audit event list",
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["schema_version", "filters", "events", "window"],
-  "properties": {
-    "schema_version": {"const": "skill2workflow-audit-event-list-0.1.0"},
-    "filters": {"$ref": "#/$defs/filters"},
-    "events": {
-      "type": "array",
-      "maxItems": 100,
-      "items": {"$ref": "#/$defs/event"}
-    },
-    "window": {"$ref": "#/$defs/window"}
-  },
   "$defs": {
-    "safeString": {"type": "string", "maxLength": 128},
-    "filters": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["workflow_id", "workflow_version", "run_id", "event_type"],
-      "properties": {
-        "workflow_id": {"$ref": "#/$defs/safeString"},
-        "workflow_version": {"$ref": "#/$defs/safeString"},
-        "run_id": {"$ref": "#/$defs/safeString"},
-        "event_type": {"type": "string", "maxLength": 64}
-      }
-    },
     "event": {
-      "type": "object",
       "additionalProperties": false,
-      "required": [
-        "sequence", "type", "run_id", "workflow_id", "workflow_version",
-        "timestamp", "node_id", "connector_id", "connector_kind",
-        "connector_status", "attempt", "max_attempts", "next_attempt",
-        "backoff_ms", "approved", "has_error"
-      ],
       "properties": {
-        "sequence": {"type": "integer", "minimum": 1},
-        "type": {"type": "string", "minLength": 1, "maxLength": 64},
-        "run_id": {"$ref": "#/$defs/safeString"},
-        "workflow_id": {"$ref": "#/$defs/safeString"},
-        "workflow_version": {"$ref": "#/$defs/safeString"},
-        "timestamp": {"type": "string", "maxLength": 256},
-        "node_id": {"$ref": "#/$defs/safeString"},
-        "connector_id": {"$ref": "#/$defs/safeString"},
-        "connector_kind": {"$ref": "#/$defs/safeString"},
-        "connector_status": {"$ref": "#/$defs/safeString"},
-        "attempt": {"type": "integer", "minimum": 0},
-        "max_attempts": {"type": "integer", "minimum": 0},
-        "next_attempt": {"type": "integer", "minimum": 0},
-        "backoff_ms": {"type": "integer", "minimum": 0},
-        "approved": {"type": "boolean"},
-        "has_error": {"type": "boolean"}
-      }
+        "approved": {
+          "title": "Approved",
+          "type": "boolean"
+        },
+        "attempt": {
+          "minimum": 0,
+          "title": "Attempt",
+          "type": "integer"
+        },
+        "backoff_ms": {
+          "minimum": 0,
+          "title": "Backoff Ms",
+          "type": "integer"
+        },
+        "connector_id": {
+          "maxLength": 128,
+          "title": "Connector Id",
+          "type": "string"
+        },
+        "connector_kind": {
+          "maxLength": 128,
+          "title": "Connector Kind",
+          "type": "string"
+        },
+        "connector_status": {
+          "maxLength": 128,
+          "title": "Connector Status",
+          "type": "string"
+        },
+        "has_error": {
+          "title": "Has Error",
+          "type": "boolean"
+        },
+        "max_attempts": {
+          "minimum": 0,
+          "title": "Max Attempts",
+          "type": "integer"
+        },
+        "next_attempt": {
+          "minimum": 0,
+          "title": "Next Attempt",
+          "type": "integer"
+        },
+        "node_id": {
+          "maxLength": 128,
+          "title": "Node Id",
+          "type": "string"
+        },
+        "run_id": {
+          "maxLength": 128,
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sequence": {
+          "minimum": 1,
+          "title": "Sequence",
+          "type": "integer"
+        },
+        "timestamp": {
+          "maxLength": 256,
+          "title": "Timestamp",
+          "type": "string"
+        },
+        "type": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Type",
+          "type": "string"
+        },
+        "workflow_id": {
+          "maxLength": 128,
+          "title": "Workflow Id",
+          "type": "string"
+        },
+        "workflow_version": {
+          "maxLength": 128,
+          "title": "Workflow Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sequence",
+        "type",
+        "run_id",
+        "workflow_id",
+        "workflow_version",
+        "timestamp",
+        "node_id",
+        "connector_id",
+        "connector_kind",
+        "connector_status",
+        "attempt",
+        "max_attempts",
+        "next_attempt",
+        "backoff_ms",
+        "approved",
+        "has_error"
+      ],
+      "title": "AuditEvent",
+      "type": "object"
+    },
+    "filters": {
+      "additionalProperties": false,
+      "properties": {
+        "event_type": {
+          "maxLength": 64,
+          "title": "Event Type",
+          "type": "string"
+        },
+        "run_id": {
+          "maxLength": 128,
+          "title": "Run Id",
+          "type": "string"
+        },
+        "workflow_id": {
+          "maxLength": 128,
+          "title": "Workflow Id",
+          "type": "string"
+        },
+        "workflow_version": {
+          "maxLength": 128,
+          "title": "Workflow Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workflow_id",
+        "workflow_version",
+        "run_id",
+        "event_type"
+      ],
+      "title": "AuditFilters",
+      "type": "object"
+    },
+    "safeString": {
+      "$ref": "#/$defs/event/properties/node_id"
     },
     "window": {
-      "type": "object",
       "additionalProperties": false,
-      "required": ["max_items", "total", "returned", "truncated", "next_cursor"],
       "properties": {
-        "max_items": {"type": "integer", "minimum": 1, "maximum": 100},
-        "total": {"type": "integer", "minimum": 0},
-        "returned": {"type": "integer", "minimum": 0},
-        "truncated": {"type": "boolean"},
+        "max_items": {
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Max Items",
+          "type": "integer"
+        },
         "next_cursor": {
-          "type": "string",
           "maxLength": 128,
-          "pattern": "^[A-Za-z0-9_-]*$"
+          "pattern": "^[A-Za-z0-9_-]*$",
+          "title": "Next Cursor",
+          "type": "string"
+        },
+        "returned": {
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Returned",
+          "type": "integer"
+        },
+        "total": {
+          "minimum": 0,
+          "title": "Total",
+          "type": "integer"
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
         }
-      }
+      },
+      "required": [
+        "max_items",
+        "returned",
+        "total",
+        "truncated",
+        "next_cursor"
+      ],
+      "title": "AuditWindow",
+      "type": "object"
     }
-  }
+  },
+  "$id": "https://skill2workflow.dev/schemas/audit-event-list-0.1.0.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "events": {
+      "items": {
+        "$ref": "#/$defs/event"
+      },
+      "maxItems": 100,
+      "title": "Events",
+      "type": "array"
+    },
+    "filters": {
+      "$ref": "#/$defs/filters"
+    },
+    "schema_version": {
+      "const": "skill2workflow-audit-event-list-0.1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "window": {
+      "$ref": "#/$defs/window"
+    }
+  },
+  "required": [
+    "schema_version",
+    "filters",
+    "events",
+    "window"
+  ],
+  "title": "AuditEventList",
+  "type": "object"
 }

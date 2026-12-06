@@ -6,10 +6,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import socket
 import subprocess
 import sys
-import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -23,6 +21,11 @@ if str(SRC) not in sys.path:
 from skill2workflow.control_plane import LocalControlPlane
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.skill2workflow_testing.service import (
+    linear_workflow,
+    available_port as _available_port,
+    wait_until_ready as _wait_until_ready,
+)
 from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
 from skill2workflow.service import SERVICE_SCHEMA_VERSION
 
@@ -140,22 +143,6 @@ def _service_cycle(config_path: Path, port: int, idempotency_key: str):
     return result, exit_code
 
 
-def _wait_until_ready(port: int, process: subprocess.Popen) -> None:
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            stderr = process.stderr.read().strip() if process.stderr else ""
-            raise RuntimeError(f"service stopped before readiness: {stderr}")
-        try:
-            payload = _request_json(f"http://127.0.0.1:{port}/readyz")
-            if payload.get("status") == "ready":
-                return
-        except (OSError, urllib.error.URLError):
-            pass
-        time.sleep(0.05)
-    raise RuntimeError("service readiness timed out")
-
-
 def _request_json(url: str, method: str = "GET", payload=None):
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
@@ -170,28 +157,8 @@ def _request_json(url: str, method: str = "GET", payload=None):
         return json.loads(response.read().decode("utf-8"))
 
 
-def _available_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_service_boundary",
-            "name": "Service boundary continuity",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [{"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}],
-    }
+    return linear_workflow("workflow_service_boundary", "Service boundary continuity")
 
 
 if __name__ == "__main__":

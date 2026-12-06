@@ -475,7 +475,7 @@ class LarkTaskConnectorTests(TestCase):
 
     def test_lark_task_live_mode_normalizes_request_construction_failures_without_leakage(self):
         token = "dummy-construction-token"
-        connector = _load_lark_task_connector()
+        connector = _load_lark_task_connector(in_process=True)
         request_module = connector.executor.__globals__["urllib_request"]
         runtime = ConnectorRuntime([connector])
 
@@ -710,8 +710,15 @@ class LarkTaskConnectorTests(TestCase):
         self.assertEqual(result["audit"]["mode"], "dry_run")
 
 
-def _load_lark_task_connector(transport=None):
-    connector = load_external_connector(ROOT / "examples" / "connectors" / "lark_task_connector.py")
+def _load_lark_task_connector(transport=None, *, in_process=False):
+    path = ROOT / "examples" / "connectors" / "lark_task_connector.py"
+    if transport is None and not in_process:
+        return load_external_connector(path)
+    # Unit-test transport and request-construction failures inside the example.
+    # Production fixture admission always uses the supervised RPC process.
+    from runpy import run_path
+    module = run_path(str(path))
+    connector = ExternalConnector(module["MANIFEST"], module["execute"], module["preflight"])
     if transport is None:
         return connector
 

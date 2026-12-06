@@ -1,12 +1,16 @@
 *
 !Dockerfile
 !pyproject.toml
+!requirements-runtime.in
+!requirements-runtime.txt
 !README.md
 !LICENSE
 !src/
 !src/**
 !web/
 !web/**
+web/node_modules/
+web/src/
 !schemas/
 schemas/**
 !schemas/service-config-0.2.0.schema.json
@@ -26,6 +30,9 @@ examples/skills/**
 !examples/skills/risk-routing/SKILL.md
 !examples/skills/sales-follow-up/SKILL.md
 !examples/skills/two-stage-http/SKILL.md
+web/package*.json
+web/tsconfig.json
+web/vite.config.js
 **/__pycache__/
 **/*.pyc
 **/*.egg-info/

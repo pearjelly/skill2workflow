@@ -1,39 +1,38 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://skill2workflow.dev/schemas/audit-integrity-0.1.0.schema.json",
-  "title": "skill2workflow SQLite audit integrity result",
-  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "required": [
-    "schema_version",
-    "status",
-    "algorithm",
-    "event_count",
-    "head_digest",
-    "first_invalid_sequence",
-    "reason"
-  ],
   "properties": {
-    "schema_version": {
-      "const": "skill2workflow-audit-integrity-0.1.0"
-    },
-    "status": {
-      "enum": ["valid", "invalid", "legacy_unsealed"]
-    },
     "algorithm": {
-      "enum": ["sha256-chain-v1", ""]
+      "enum": [
+        "",
+        "sha256-chain-v1"
+      ],
+      "title": "Algorithm",
+      "type": "string"
     },
     "event_count": {
-      "type": "integer",
-      "minimum": 0
-    },
-    "head_digest": {
-      "type": "string",
-      "pattern": "^(|[a-f0-9]{64})$"
+      "minimum": 0,
+      "title": "Event Count",
+      "type": "integer"
     },
     "first_invalid_sequence": {
-      "type": "integer",
-      "minimum": 0
+      "minimum": 0,
+      "title": "First Invalid Sequence",
+      "type": "integer"
+    },
+    "head_digest": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "const": "",
+          "type": "string"
+        }
+      ],
+      "title": "Head Digest"
     },
     "reason": {
       "enum": [
@@ -47,7 +46,34 @@
         "column_mismatch",
         "prev_digest_mismatch",
         "digest_mismatch"
-      ]
+      ],
+      "title": "Reason",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "skill2workflow-audit-integrity-0.1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "status": {
+      "enum": [
+        "valid",
+        "invalid",
+        "legacy_unsealed"
+      ],
+      "title": "Status",
+      "type": "string"
     }
-  }
+  },
+  "required": [
+    "schema_version",
+    "status",
+    "algorithm",
+    "event_count",
+    "head_digest",
+    "first_invalid_sequence",
+    "reason"
+  ],
+  "title": "AuditIntegrity",
+  "type": "object"
 }

@@ -7,17 +7,20 @@ import json
 import os
 import shutil
 import signal
-import socket
 import stat
 import subprocess
 import sys
-import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Dict
 
+from scripts.skill2workflow_testing.service import (
+    available_port as _available_port,
+    wait_until_ready as _wait_ready,
+)
 from skill2workflow.service import load_service_config
+from skill2workflow.state_layout import database_names, inspect_state_layout
 
 
 def run_service_bootstrap_smoke(
@@ -130,9 +133,7 @@ def run_service_bootstrap_smoke(
 
     state_initialized = (
         (config.state_dir / "state-layout.json").is_file()
-        and (config.state_dir / "runs.sqlite3").is_file()
-        and (config.state_dir / "control.sqlite3").is_file()
-        and (config.state_dir / "scheduler.sqlite3").is_file()
+        and all((config.state_dir / name).is_file() for name in database_names(inspect_state_layout(config.state_dir)))
     )
     checks = {
         "workspace_initialized": summary.get("status") == "initialized",
@@ -172,17 +173,6 @@ def main(argv=None) -> int:
     return 0
 
 
-def _wait_ready(port: int, process: subprocess.Popen) -> bool:
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            return False
-        if _status(f"http://127.0.0.1:{port}/readyz") == 200:
-            return True
-        time.sleep(0.05)
-    return False
-
-
 def _status(url: str) -> int:
     try:
         with urllib.request.urlopen(url, timeout=0.5) as response:
@@ -209,12 +199,6 @@ def _authenticated_metrics(port: int, secret: str):
             return int(error.code), ""
         finally:
             error.close()
-
-
-def _available_port() -> int:
-    with socket.socket() as server:
-        server.bind(("127.0.0.1", 0))
-        return int(server.getsockname()[1])
 
 
 def _owner_only(path: Path) -> bool:

@@ -21,6 +21,9 @@ if str(SRC_ROOT) not in sys.path:
 from skill2workflow.service_bootstrap import initialize_service_workspace
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.skill2workflow_testing.service import (
+    available_port as _available_port,
+)
 from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
 
 
@@ -142,15 +145,6 @@ def _snapshot(root: Path):
             )
         )
     return result
-
-
-def _available_port() -> int:
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        listener.bind(("127.0.0.1", 0))
-        return int(listener.getsockname()[1])
-    finally:
-        listener.close()
 
 
 if __name__ == "__main__":

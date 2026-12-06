@@ -12,6 +12,7 @@ from skill2workflow.cli import main
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.quickstart import initialize_quickstart_workspace
 from skill2workflow.storage import SqliteRunStore
+from tests.support.sqlite import durable_files
 from tests.test_quickstart_approval_preconditions import TWO_GATES, _waiting_sequence
 
 
@@ -128,7 +129,7 @@ class ApprovalReviewTests(TestCase):
             self.assertGreater(report["waiting_event_sequence"], 50)
             self.assertEqual(report["waiting_event_sequence"], len(run["events"]))
             self.assertEqual(report["operator_commands"]["approve_run"][-1], str(len(run["events"])))
-            with closing(sqlite3.connect(root / "runs.sqlite3")) as connection, connection:
+            with closing(sqlite3.connect(root / "state.sqlite3")) as connection, connection:
                 connection.execute("update run_summaries set current_node = ?", ("inconsistent-private-canary",))
             self.assertEqual(_invoke(review), (1, "", "approval review unavailable\n"))
 
@@ -137,7 +138,7 @@ class ApprovalReviewTests(TestCase):
             root = Path(tmp)
             result, review = _quickstart(root)
             state = Path(result["state_dir"])
-            before = {path: path.read_bytes() for path in state.rglob("*") if path.is_file()}
+            before = durable_files(state)
             with patch.object(SqliteRunStore, "_initialize", side_effect=AssertionError("initialized")), \
                     patch.object(SqliteRunStore, "load", side_effect=AssertionError("loaded raw run")), \
                     patch("skill2workflow.cli.LocalControlPlane", side_effect=AssertionError("control plane constructed")):
@@ -145,7 +146,7 @@ class ApprovalReviewTests(TestCase):
                 self.assertEqual((status, errors), (0, ""))
             self.assertEqual(json.loads(output)["status"], "ready_for_review")
             self.assertNotIn(PRIVATE, output)
-            self.assertEqual({path: path.read_bytes() for path in state.rglob("*") if path.is_file()}, before)
+            self.assertEqual(durable_files(state), before)
             missing = root / "missing"
             status, output, errors = _invoke(
                 ["approval-review", result["run_id"], "--state-dir", str(missing)],

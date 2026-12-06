@@ -1,57 +1,126 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://skill2workflow.dev/schemas/workflow-preflight-0.2.0.schema.json",
-  "title": "skill2workflow workflow trigger preflight with HTTP mapping checks",
-  "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "schema_version",
-    "workflow",
-    "ready",
-    "input",
-    "summary",
-    "nodes",
-    "issues",
-    "safety"
-  ],
-  "properties": {
-    "schema_version": {
-      "const": "skill2workflow-workflow-preflight-0.2.0"
-    },
-    "workflow": {
-      "type": "object",
+  "$defs": {
+    "ConnectorCheck": {
       "additionalProperties": false,
+      "properties": {
+        "credential_handle_count": {
+          "minimum": 0,
+          "title": "Credential Handle Count",
+          "type": "integer"
+        },
+        "credentials_resolved": {
+          "const": false,
+          "title": "Credentials Resolved",
+          "type": "boolean"
+        },
+        "external_side_effect": {
+          "title": "External Side Effect",
+          "type": "boolean"
+        },
+        "id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        }
+      },
       "required": [
         "id",
-        "version",
-        "status"
+        "kind",
+        "external_side_effect",
+        "credential_handle_count",
+        "credentials_resolved"
       ],
+      "title": "ConnectorCheck",
+      "type": "object"
+    },
+    "InputCheck": {
+      "additionalProperties": false,
       "properties": {
-        "id": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128
+        "declared_property_count": {
+          "maximum": 128,
+          "minimum": 0,
+          "title": "Declared Property Count",
+          "type": "integer"
         },
-        "version": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128
+        "error_code": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Error Code"
+        },
+        "error_path": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "maxItems": 16,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Error Path"
+        },
+        "missing_required_count": {
+          "maximum": 128,
+          "minimum": 0,
+          "title": "Missing Required Count",
+          "type": "integer"
+        },
+        "provided": {
+          "title": "Provided",
+          "type": "boolean"
+        },
+        "provided_property_count": {
+          "maximum": 128,
+          "minimum": 0,
+          "title": "Provided Property Count",
+          "type": "integer"
+        },
+        "required_property_count": {
+          "maximum": 128,
+          "minimum": 0,
+          "title": "Required Property Count",
+          "type": "integer"
         },
         "status": {
           "enum": [
-            "draft",
-            "published",
-            "deprecated"
-          ]
+            "valid",
+            "invalid"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "unknown_property_count": {
+          "maximum": 128,
+          "minimum": 0,
+          "title": "Unknown Property Count",
+          "type": "integer"
         }
-      }
-    },
-    "ready": {
-      "type": "boolean"
-    },
-    "input": {
-      "type": "object",
-      "additionalProperties": false,
+      },
       "required": [
         "provided",
         "status",
@@ -63,66 +132,150 @@
         "error_code",
         "error_path"
       ],
+      "title": "InputCheck",
+      "type": "object"
+    },
+    "MappingCheck": {
+      "additionalProperties": false,
       "properties": {
-        "provided": {
-          "type": "boolean"
+        "mapped_count": {
+          "minimum": 0,
+          "title": "Mapped Count",
+          "type": "integer"
+        },
+        "mapping_count": {
+          "maximum": 2000,
+          "minimum": 0,
+          "title": "Mapping Count",
+          "type": "integer"
+        },
+        "missing_optional_count": {
+          "minimum": 0,
+          "title": "Missing Optional Count",
+          "type": "integer"
+        },
+        "missing_required_count": {
+          "minimum": 0,
+          "title": "Missing Required Count",
+          "type": "integer"
         },
         "status": {
           "enum": [
-            "valid",
-            "invalid"
-          ]
-        },
-        "provided_property_count": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 128
-        },
-        "declared_property_count": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 128
-        },
-        "required_property_count": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 128
-        },
-        "missing_required_count": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 128
-        },
-        "unknown_property_count": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 128
-        },
-        "error_code": {
-          "type": [
-            "string",
-            "null"
+            "not_applicable",
+            "ready",
+            "skipped",
+            "blocked"
           ],
-          "maxLength": 128
-        },
-        "error_path": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "maxItems": 16,
-          "items": {
-            "type": [
-              "string",
-              "integer"
-            ]
-          }
+          "title": "Status",
+          "type": "string"
         }
-      }
+      },
+      "required": [
+        "status",
+        "mapping_count",
+        "mapped_count",
+        "missing_required_count",
+        "missing_optional_count"
+      ],
+      "title": "MappingCheck",
+      "type": "object"
     },
-    "summary": {
-      "type": "object",
+    "MappingIssue": {
       "additionalProperties": false,
+      "properties": {
+        "code": {
+          "enum": [
+            "input_invalid",
+            "required_mapping_input_missing",
+            "http_query_value_invalid",
+            "http_body_parent_invalid",
+            "http_url_too_large",
+            "http_body_too_large",
+            "http_mapping_invalid"
+          ],
+          "title": "Code",
+          "type": "string"
+        },
+        "node_id": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Node Id"
+        },
+        "path": {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "maxItems": 16,
+          "title": "Path",
+          "type": "array"
+        },
+        "severity": {
+          "const": "error",
+          "title": "Severity",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "severity",
+        "node_id",
+        "path"
+      ],
+      "title": "MappingIssue",
+      "type": "object"
+    },
+    "PreflightCounts": {
+      "additionalProperties": false,
+      "properties": {
+        "blocked_node_count": {
+          "minimum": 0,
+          "title": "Blocked Node Count",
+          "type": "integer"
+        },
+        "connector_node_count": {
+          "minimum": 0,
+          "title": "Connector Node Count",
+          "type": "integer"
+        },
+        "issue_count": {
+          "minimum": 0,
+          "title": "Issue Count",
+          "type": "integer"
+        },
+        "mapping_count": {
+          "maximum": 2000000,
+          "minimum": 0,
+          "title": "Mapping Count",
+          "type": "integer"
+        },
+        "node_count": {
+          "maximum": 1000,
+          "minimum": 0,
+          "title": "Node Count",
+          "type": "integer"
+        },
+        "side_effecting_node_count": {
+          "minimum": 0,
+          "title": "Side Effecting Node Count",
+          "type": "integer"
+        }
+      },
       "required": [
         "node_count",
         "connector_node_count",
@@ -131,195 +284,69 @@
         "blocked_node_count",
         "issue_count"
       ],
-      "properties": {
-        "node_count": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 1000
-        },
-        "connector_node_count": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 1000
-        },
-        "side_effecting_node_count": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 1000
-        },
-        "mapping_count": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "blocked_node_count": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "issue_count": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 64
-        }
-      }
+      "title": "PreflightCounts",
+      "type": "object"
     },
-    "nodes": {
-      "type": "array",
-      "maxItems": 1000,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "id",
-          "type",
-          "connector",
-          "input_mapping"
-        ],
-        "properties": {
-          "id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "type": {
-            "type": "string",
-            "minLength": 1
-          },
-          "connector": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "additionalProperties": false,
-            "required": [
-              "id",
-              "kind",
-              "external_side_effect",
-              "credential_handle_count",
-              "credentials_resolved"
-            ],
-            "properties": {
-              "id": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 128
-              },
-              "kind": {
-                "type": "string"
-              },
-              "external_side_effect": {
-                "type": "boolean"
-              },
-              "credential_handle_count": {
-                "type": "integer",
-                "minimum": 0
-              },
-              "credentials_resolved": {
-                "const": false
-              }
-            }
-          },
-          "input_mapping": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "status",
-              "mapping_count",
-              "mapped_count",
-              "missing_required_count",
-              "missing_optional_count"
-            ],
-            "properties": {
-              "status": {
-                "enum": [
-                  "not_applicable",
-                  "ready",
-                  "skipped",
-                  "blocked"
-                ]
-              },
-              "mapping_count": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 2000
-              },
-              "mapped_count": {
-                "type": "integer",
-                "minimum": 0
-              },
-              "missing_required_count": {
-                "type": "integer",
-                "minimum": 0
-              },
-              "missing_optional_count": {
-                "type": "integer",
-                "minimum": 0
-              }
-            }
-          }
-        }
-      }
-    },
-    "issues": {
-      "type": "array",
-      "maxItems": 64,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "code",
-          "severity",
-          "node_id",
-          "path"
-        ],
-        "properties": {
-          "code": {
-            "enum": [
-              "input_invalid",
-              "required_mapping_input_missing",
-              "http_query_value_invalid",
-              "http_body_parent_invalid",
-              "http_url_too_large",
-              "http_body_too_large",
-              "http_mapping_invalid"
-            ]
-          },
-          "severity": {
-            "const": "error"
-          },
-          "node_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "path": {
-            "type": "array",
-            "maxItems": 16,
-            "items": {
-              "type": [
-                "string",
-                "integer"
-              ]
-            }
-          }
-        }
-      }
-    },
-    "safety": {
-      "type": "object",
+    "PreflightNode": {
       "additionalProperties": false,
       "properties": {
-        "side_effect_free": {
-          "const": true
+        "connector": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConnectorCheck"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
+        "id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "input_mapping": {
+          "$ref": "#/$defs/MappingCheck"
+        },
+        "type": {
+          "minLength": 1,
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "connector",
+        "input_mapping"
+      ],
+      "title": "PreflightNode",
+      "type": "object"
+    },
+    "ReviewSafety": {
+      "additionalProperties": false,
+      "properties": {
         "connector_calls": {
-          "const": false
+          "const": false,
+          "title": "Connector Calls",
+          "type": "boolean"
         },
         "credentials_resolved": {
-          "const": false
+          "const": false,
+          "title": "Credentials Resolved",
+          "type": "boolean"
         },
         "raw_values_included": {
-          "const": false
+          "const": false,
+          "title": "Raw Values Included",
+          "type": "boolean"
+        },
+        "side_effect_free": {
+          "const": true,
+          "title": "Side Effect Free",
+          "type": "boolean"
         }
       },
       "required": [
@@ -327,7 +354,98 @@
         "connector_calls",
         "credentials_resolved",
         "raw_values_included"
-      ]
+      ],
+      "title": "ReviewSafety",
+      "type": "object"
+    },
+    "WorkflowState": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "draft",
+            "published",
+            "deprecated"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "version": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "status"
+      ],
+      "title": "WorkflowState",
+      "type": "object"
     }
-  }
+  },
+  "$id": "https://skill2workflow.dev/schemas/workflow-preflight-0.2.0.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "input": {
+      "$ref": "#/$defs/InputCheck"
+    },
+    "issues": {
+      "items": {
+        "$ref": "#/$defs/MappingIssue"
+      },
+      "maxItems": 64,
+      "title": "Issues",
+      "type": "array"
+    },
+    "nodes": {
+      "items": {
+        "$ref": "#/$defs/PreflightNode"
+      },
+      "maxItems": 1000,
+      "title": "Nodes",
+      "type": "array"
+    },
+    "ready": {
+      "title": "Ready",
+      "type": "boolean"
+    },
+    "safety": {
+      "$ref": "#/$defs/ReviewSafety"
+    },
+    "schema_version": {
+      "const": "skill2workflow-workflow-preflight-0.2.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "summary": {
+      "$ref": "#/$defs/PreflightCounts"
+    },
+    "workflow": {
+      "$ref": "#/$defs/WorkflowState"
+    }
+  },
+  "required": [
+    "schema_version",
+    "workflow",
+    "ready",
+    "input",
+    "summary",
+    "nodes",
+    "issues",
+    "safety"
+  ],
+  "title": "MappingPreflight",
+  "type": "object"
 }

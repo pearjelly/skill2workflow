@@ -27,6 +27,10 @@
       "properties": {
         "starts_at": {"$ref": "#/$defs/id"},
         "connector_nodes": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/connector"}},
+        "referenced_workflows": {"type": "array", "maxItems": 2000, "items": {
+          "type": "object", "additionalProperties": false, "required": ["node_id", "role"],
+          "properties": {"node_id": {"$ref": "#/$defs/id"}, "role": {"enum": ["sub_workflow", "compensation"]}}
+        }},
         "next_gates": {"type": "array", "maxItems": 1000, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
         "terminal_states": {"type": "array", "uniqueItems": true, "items": {"enum": ["completed", "failed"]}},
         "may_repeat_nodes": {"type": "boolean"}

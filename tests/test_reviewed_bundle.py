@@ -94,11 +94,10 @@ class ReviewedBundleTests(TestCase):
                     with self.subTest(storage=storage, key=key):
                         previous, section[key] = section[key], value
                         raw = json.dumps(state)
-                        if storage == "sqlite":
-                            with closing(sqlite3.connect(directory / "runs.sqlite3")) as db, db:
-                                db.execute("update runs set state_json = ? where run_id = ?", (raw, selector))
-                        else:
-                            (directory / "runs" / (selector + ".json")).write_text(raw, encoding="utf-8")
+                        with closing(sqlite3.connect(directory / "state.sqlite3")) as db, db:
+                            # Install a pre-journal document to exercise its own bundle metadata admission.
+                            db.execute("delete from run_checkpoint_changes where run_id=?", (selector,))
+                            db.execute("update runs set state_json = ? where run_id = ?", (raw, selector))
                         error = ("local run state is unavailable" if key == "run_id"
                                  else "bundle run summary metadata is unavailable")
                         self.assertEqual(_invoke(["show", selector, "--bundle-summary", *args]), (1, "", error + "\n"))
@@ -109,12 +108,12 @@ class ReviewedBundleTests(TestCase):
             root = Path(tmp)
             bundle = root / "approval.s2w"
             bundles.create_workflow_bundle(json.loads((FIXTURES / "approval-flow.workflow.json").read_bytes()), bundle)
-            for storage, decoder in (("json", "json.loads"), ("sqlite", "_decode_sqlite_run_state")):
+            for storage in ("json", "sqlite"):
                 with self.subTest(storage=storage):
                     args = ["--state-dir", str(root / storage), "--storage", storage]
                     selector = json.loads(_invoke(["bundle-run", str(bundle), *args, "--summary"])[1])["run_id"]
-                    with patch("skill2workflow.storage.MAX_" + storage.upper() + "_RUN_STATE_BYTES", 16), \
-                            patch("skill2workflow.storage." + decoder, side_effect=AssertionError("unexpected decode")):
+                    with patch("skill2workflow.storage.MAX_SQLITE_RUN_STATE_BYTES", 16), \
+                            patch("skill2workflow.storage._decode_sqlite_run_state", side_effect=AssertionError("unexpected decode")):
                         self.assertEqual(_invoke(["show", selector, "--bundle-summary", *args]),
                                          (1, "", "local run state is unavailable\n"))
 

@@ -1,20 +1,73 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://skill2workflow.dev/schemas/workflow-artifact-report-0.1.0.json",
-  "title": "skill2workflow workflow artifact consistency report",
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["schema_version", "status", "summary", "issues"],
-  "properties": {
-    "schema_version": {
-      "const": "skill2workflow-workflow-artifact-report-0.1.0"
-    },
-    "status": {
-      "enum": ["clean", "attention"]
-    },
-    "summary": {
-      "type": "object",
+  "$defs": {
+    "ArtifactCounts": {
       "additionalProperties": false,
+      "properties": {
+        "checksum_mismatch": {
+          "minimum": 0,
+          "title": "Checksum Mismatch",
+          "type": "integer"
+        },
+        "filesystem_artifacts": {
+          "minimum": 0,
+          "title": "Filesystem Artifacts",
+          "type": "integer"
+        },
+        "healthy": {
+          "minimum": 0,
+          "title": "Healthy",
+          "type": "integer"
+        },
+        "invalid_json": {
+          "minimum": 0,
+          "title": "Invalid Json",
+          "type": "integer"
+        },
+        "issue_count": {
+          "minimum": 0,
+          "title": "Issue Count",
+          "type": "integer"
+        },
+        "missing": {
+          "minimum": 0,
+          "title": "Missing",
+          "type": "integer"
+        },
+        "orphaned": {
+          "minimum": 0,
+          "title": "Orphaned",
+          "type": "integer"
+        },
+        "oversized": {
+          "minimum": 0,
+          "title": "Oversized",
+          "type": "integer"
+        },
+        "referenced_artifacts": {
+          "minimum": 0,
+          "title": "Referenced Artifacts",
+          "type": "integer"
+        },
+        "registry_records": {
+          "minimum": 0,
+          "title": "Registry Records",
+          "type": "integer"
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
+        },
+        "unsafe_artifact": {
+          "minimum": 0,
+          "title": "Unsafe Artifact",
+          "type": "integer"
+        },
+        "unsafe_reference": {
+          "minimum": 0,
+          "title": "Unsafe Reference",
+          "type": "integer"
+        }
+      },
       "required": [
         "registry_records",
         "referenced_artifacts",
@@ -30,46 +83,100 @@
         "orphaned",
         "truncated"
       ],
-      "properties": {
-        "registry_records": {"type": "integer", "minimum": 0},
-        "referenced_artifacts": {"type": "integer", "minimum": 0},
-        "filesystem_artifacts": {"type": "integer", "minimum": 0},
-        "healthy": {"type": "integer", "minimum": 0},
-        "issue_count": {"type": "integer", "minimum": 0},
-        "missing": {"type": "integer", "minimum": 0},
-        "unsafe_reference": {"type": "integer", "minimum": 0},
-        "unsafe_artifact": {"type": "integer", "minimum": 0},
-        "invalid_json": {"type": "integer", "minimum": 0},
-        "oversized": {"type": "integer", "minimum": 0},
-        "checksum_mismatch": {"type": "integer", "minimum": 0},
-        "orphaned": {"type": "integer", "minimum": 0},
-        "truncated": {"type": "boolean"}
-      }
+      "title": "ArtifactCounts",
+      "type": "object"
     },
-    "issues": {
-      "type": "array",
-      "maxItems": 256,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["kind", "artifact"],
-        "properties": {
-          "kind": {
-            "enum": [
-              "missing",
-              "unsafe_reference",
-              "unsafe_artifact",
-              "invalid_json",
-              "oversized",
-              "checksum_mismatch",
-              "orphaned"
-            ]
-          },
-          "artifact": {"type": "string", "maxLength": 1024},
-          "workflow_id": {"type": "string", "maxLength": 256},
-          "version": {"type": "string", "maxLength": 128}
+    "ArtifactIssue": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact": {
+          "maxLength": 1024,
+          "title": "Artifact",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "missing",
+            "unsafe_reference",
+            "unsafe_artifact",
+            "invalid_json",
+            "oversized",
+            "checksum_mismatch",
+            "orphaned"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "version": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Version"
+        },
+        "workflow_id": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Workflow Id"
         }
-      }
+      },
+      "required": [
+        "kind",
+        "artifact"
+      ],
+      "title": "ArtifactIssue",
+      "type": "object"
     }
-  }
+  },
+  "$id": "https://skill2workflow.dev/schemas/workflow-artifact-report-0.1.0.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "issues": {
+      "items": {
+        "$ref": "#/$defs/ArtifactIssue"
+      },
+      "maxItems": 64,
+      "title": "Issues",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "skill2workflow-workflow-artifact-report-0.1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "status": {
+      "enum": [
+        "clean",
+        "attention"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "summary": {
+      "$ref": "#/$defs/ArtifactCounts"
+    }
+  },
+  "required": [
+    "schema_version",
+    "status",
+    "summary",
+    "issues"
+  ],
+  "title": "ArtifactReport",
+  "type": "object"
 }

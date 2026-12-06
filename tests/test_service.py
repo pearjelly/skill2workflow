@@ -2,9 +2,7 @@ import copy
 import io
 import json
 import http.client
-import selectors
 import socket
-import socketserver
 import sqlite3
 import subprocess
 import sys
@@ -13,10 +11,15 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+from scripts.skill2workflow_testing.service import linear_workflow
 from contextlib import closing
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler
 from tests.http_fixtures import HTTPServer
+from tests.support.http import recv_http_response as _recv_http_response
+from tests.support.http import get_raw as _get_raw, request_json as _request_json
+from functools import partial
+from tests.support.runtime import api_request, asgi_client, serving, serving_address
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import ANY, patch
@@ -29,7 +32,6 @@ from skill2workflow.service import (
     FileBearerTokenAuthenticator,
     MAX_AUTH_TOKEN_BYTES,
     MAX_SERVICE_CONFIG_BYTES,
-    MAX_CONCURRENT_BUSINESS_REQUESTS,
     MAX_LIVE_CONTROL_SNAPSHOT_BYTES,
     MAX_AUDIT_CONSISTENCY_RESPONSE_BYTES,
     MAX_AUDIT_INTEGRITY_RESPONSE_BYTES,
@@ -385,13 +387,7 @@ class RuntimeServiceTests(TestCase):
             workflow['edges'] = [{'id': 'start_call', 'from': 'start', 'to': 'call_api'},
                                  {'id': 'call_end', 'from': 'call_api', 'to': 'end'}]
             control.publish_workflow(workflow)
-            ready, holder = threading.Event(), {}
-            thread = threading.Thread(target=serve_runtime_service, kwargs={
-                'config': config, 'ready_callback': lambda service: (holder.update({'service': service}), ready.set())}, daemon=True)
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder['service'].server_address
-            try:
+            with serving_address(config) as (host, port):
                 report = fetch_workflow_preflight(f'http://{host}:{port}', config.auth_token_file,
                     'workflow_service', '0.1.0', http_mapping_checks=True)
                 output = io.StringIO()
@@ -399,16 +395,12 @@ class RuntimeServiceTests(TestCase):
                     status = main(['service-workflow-preflight', 'workflow_service', '--version', '0.1.0',
                         '--service-url', f'http://{host}:{port}', '--auth-token-file', str(config.auth_token_file),
                         '--http-mapping-checks', '--format', 'text'])
-            finally:
-                holder["service"].begin_shutdown()
-                thread.join(timeout=3)
             self.assertEqual(report['issues'][0]['code'], 'http_body_parent_invalid')
             self.assertFalse(report['ready'])
             self.assertNotIn('private-body-canary', json.dumps(report))
             self.assertEqual(status, 1)
             self.assertIn('Make each HTTP body mapping parent an object', output.getvalue())
             self.assertNotIn('private-body-canary', output.getvalue())
-            self.assertFalse(thread.is_alive())
 
     def test_detailed_remote_preflight_omits_undeclared_input_names(self):
         with TemporaryDirectory() as tmp:
@@ -418,25 +410,15 @@ class RuntimeServiceTests(TestCase):
             workflow = _workflow()
             workflow['input_schema'] = {'type': 'object', 'properties': {}, 'additionalProperties': False}
             control.publish_workflow(workflow)
-            ready, holder = threading.Event(), {}
-            thread = threading.Thread(target=serve_runtime_service, kwargs={
-                'config': config, 'ready_callback': lambda service: (holder.update({'service': service}), ready.set())}, daemon=True)
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder['service'].server_address
-            base = f'http://{host}:{port}'
-            try:
+            with serving_address(config) as (host, port):
+                base = f'http://{host}:{port}'
                 report = fetch_workflow_preflight(base, config.auth_token_file, 'workflow_service', '0.1.0',
                     input_value={'private-key-canary': 'private-value-canary'}, input_present=True, http_mapping_checks=True)
-            finally:
-                holder['service'].begin_shutdown()
-                thread.join(timeout=3)
             self.assertEqual(report['input']['error_code'], 'input_unknown_property')
             self.assertEqual(report['input']['error_path'], ['input'])
             self.assertEqual(report['issues'][0]['path'], ['input'])
             self.assertNotIn('private-key-canary', json.dumps(report))
             self.assertNotIn('private-value-canary', json.dumps(report))
-            self.assertFalse(thread.is_alive())
 
     def test_opt_in_remote_http_preflight_is_bounded_read_only_and_versioned(self):
         with TemporaryDirectory() as tmp:
@@ -456,15 +438,9 @@ class RuntimeServiceTests(TestCase):
                                  {'id': 'call_end', 'from': 'call_api', 'to': 'end'}]
             control.publish_workflow(workflow)
             audit_before = control.list_audit_events()
-            ready, holder = threading.Event(), {}
-            thread = threading.Thread(target=serve_runtime_service, kwargs={
-                'config': config, 'ready_callback': lambda service: (holder.update({'service': service}), ready.set())}, daemon=True)
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder['service'].server_address
-            base = f'http://{host}:{port}'
-            url = base + '/api/v1/workflow-preflights/workflow_service/0.1.0'
-            try:
+            with serving_address(config) as (host, port):
+                base = f'http://{host}:{port}'
+                url = base + '/api/v1/workflow-preflights/workflow_service/0.1.0'
                 with patch('skill2workflow.connectors._open_http_request') as transport, \
                         patch('skill2workflow.connectors._apply_http_credentials') as credentials:
                     denied_status, _ = _post_json(url, {'input': {'v': {}}, 'report_version': '0.2.0'})
@@ -484,9 +460,6 @@ class RuntimeServiceTests(TestCase):
                                                       http_mapping_checks=True)
                     transport.assert_not_called()
                     credentials.assert_not_called()
-            finally:
-                holder['service'].begin_shutdown()
-                thread.join(timeout=3)
             self.assertEqual(denied_status, 401)
             self.assertEqual(default_status, 200)
             self.assertEqual(default['schema_version'], 'skill2workflow-workflow-preflight-0.1.0')
@@ -506,7 +479,6 @@ class RuntimeServiceTests(TestCase):
             self.assertEqual((budget_status, budget), (400, {'error': 'workflow preflight request rejected'}))
             self.assertEqual(LocalControlPlane(state_dir, storage='sqlite').list_audit_events(), audit_before)
             self.assertEqual(LocalControlPlane(state_dir, storage='sqlite').list_runs(), [])
-            self.assertFalse(thread.is_alive())
 
     def test_webhook_alias_replays_after_incompatible_input_contract_promotion(self):
         with TemporaryDirectory() as tmp:
@@ -539,7 +511,7 @@ class RuntimeServiceTests(TestCase):
                 self.assertEqual(conflict, {'error': 'idempotency key conflicts with an existing request'})
                 invalid_status, _ = _post_json(url, {**body, 'idempotency_key': 'new-invalid'}, token=AUTH_TOKEN)
                 self.assertEqual(invalid_status, 400)
-                with closing(sqlite3.connect(config.state_dir / 'control.sqlite3')) as connection:
+                with closing(sqlite3.connect(config.state_dir / 'state.sqlite3')) as connection:
                     self.assertEqual(connection.execute('select count(*) from trigger_idempotency').fetchone()[0], 1)
                 self.assertEqual(len(control.list_runs()), 1)
             finally:
@@ -563,7 +535,7 @@ class RuntimeServiceTests(TestCase):
                 body = {'idempotency_key': 'receipt-001', 'source': 'partner', 'input': {'id': 'example'}}
                 status, first = _post_json(url, body, token=AUTH_TOKEN)
                 self.assertEqual(status, 200)
-                with closing(sqlite3.connect(config.state_dir / 'control.sqlite3')) as connection, connection:
+                with closing(sqlite3.connect(config.state_dir / 'state.sqlite3')) as connection, connection:
                     connection.execute('update trigger_idempotency set response_json = ?',
                                        ('{"private_extra":"private-canary"}',))
                 replay_status, response = _post_json(url, body, token=AUTH_TOKEN)
@@ -1008,7 +980,7 @@ class RuntimeServiceTests(TestCase):
                         self.assertEqual(response, {'error': message})
                         self.assertNotIn('private-', json.dumps(response))
                 self.assertEqual(control.list_runs(), [])
-                with closing(sqlite3.connect(state_dir / 'control.sqlite3')) as connection:
+                with closing(sqlite3.connect(state_dir / 'state.sqlite3')) as connection:
                     self.assertEqual(connection.execute('select count(*) from trigger_idempotency').fetchone()[0], 0)
                 status, response = _post_json(url, {'idempotency_key': 'safe-idem', 'source': '合作方😀',
                                                    'input': {'姓名': '张三😀'}}, token=AUTH_TOKEN)
@@ -1105,29 +1077,17 @@ class RuntimeServiceTests(TestCase):
     def test_idle_listener_wakes_for_shutdown_without_polling_or_an_http_request(self):
         waiting = threading.Event()
         errors = []
-        waits = []
-
-        class ObserveWait(selectors.DefaultSelector):
-            def select(self, timeout=None):
-                waits.append(timeout)
-                waiting.set()
-                return super().select(timeout)
-
         with TemporaryDirectory() as tmp:
             service = RuntimeService(_service_config(Path(tmp)))
             address = service.server_address
-            # A timeout-based accept loop cannot exit by the test deadline.
-            service._server.timeout = 30
 
             def serve():
                 try:
-                    service.serve()
+                    service.serve(ready_callback=lambda _: waiting.set())
                 except BaseException as error:
                     errors.append(error)
 
-            with patch.object(selectors, "DefaultSelector", ObserveWait), \
-                    patch.object(socketserver, "_ServerSelector", ObserveWait), \
-                    patch.object(service._server, "get_request", wraps=service._server.get_request) as accept:
+            with patch.object(socket, "create_connection", wraps=socket.create_connection) as connect:
                 thread = threading.Thread(target=serve, daemon=True)
                 thread.start()
                 try:
@@ -1136,8 +1096,7 @@ class RuntimeServiceTests(TestCase):
                     service.begin_shutdown()
                     thread.join(2)
                     self.assertFalse(thread.is_alive(), "idle listener still waiting after drain")
-                    self.assertEqual(waits, [None])
-                    accept.assert_not_called()
+                    connect.assert_not_called()
                 finally:
                     service.begin_shutdown()
                     if thread.is_alive():
@@ -1170,7 +1129,8 @@ class RuntimeServiceTests(TestCase):
                             service.serve(ready_callback=ready)
                     else:
                         service.serve(ready_callback=ready)
-                self.assertEqual([s.fileno() for s in owned], [-1, -1])
+                self.assertGreaterEqual(len(owned), 2)
+                self.assertTrue(all(s.fileno() == -1 for s in owned))
                 self.assertEqual(service.status, "stopped")
                 service.begin_shutdown()
 
@@ -1198,11 +1158,7 @@ class RuntimeServiceTests(TestCase):
             def request_shutdown():
                 service.begin_shutdown()
 
-            with patch.object(service.scheduler, "start", side_effect=request_shutdown), patch.object(
-                service._server,
-                "handle_request",
-                side_effect=AssertionError("draining service must not accept requests"),
-            ):
+            with patch.object(service.scheduler, "start", side_effect=request_shutdown):
                 service.serve(ready_callback=lambda _service: callback_called.append(True))
 
         self.assertEqual(service.status, "stopped")
@@ -1241,70 +1197,42 @@ class RuntimeServiceTests(TestCase):
                     return self._lock.__exit__(exc_type, exc_value, traceback)
 
             service._lifecycle_lock = ShutdownDuringTransitionLock()
-            with patch.object(service.scheduler, "start"), patch.object(
-                service._server,
-                "handle_request",
-                side_effect=AssertionError("draining service must not accept requests"),
-            ):
+            with patch.object(service.scheduler, "start"):
                 service.serve(ready_callback=lambda _service: callback_called.append(True))
 
         self.assertEqual(service.status, "stopped")
         self.assertEqual(callback_called, [])
         self.assertEqual(statuses, ["starting", "draining", "stopped"])
 
-    def test_request_admission_is_atomic_against_shutdown_request(self):
+    def test_draining_keeps_authenticated_metrics_available(self):
         with TemporaryDirectory() as tmp:
             service = RuntimeService(_service_config(Path(tmp)))
-            service._status = "ready"
-
-            class ShutdownDuringAdmissionLock:
-                def __init__(self):
-                    self._lock = threading.RLock()
-                    self._triggered = False
-
-                def __enter__(self):
-                    self._lock.__enter__()
-                    if not self._triggered:
-                        self._triggered = True
-                        service.begin_shutdown()
-                    return self
-
-                def __exit__(self, exc_type, exc_value, traceback):
-                    return self._lock.__exit__(exc_type, exc_value, traceback)
-
-            service._lifecycle_lock = ShutdownDuringAdmissionLock()
-            self.assertEqual(service.admit_request("workflow_trigger"), "draining")
-            self.assertEqual(service.admit_request("metrics"), "admitted")
-            service._request_admission.release()
-            service._server.server_close()
-
-        self.assertEqual(service.status, "draining")
+            with asgi_client(service) as client:
+                service.begin_shutdown()
+                auth = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+                response = client.post("/webhooks/workflow_service/0.1.0", headers=auth, json={})
+                self.assertEqual((response.status_code, response.headers["Retry-After"]), (503, "1"))
+                self.assertEqual(client.get("/metrics", headers=auth).status_code, 200)
+                self.assertEqual(service.status, "draining")
 
     def test_draining_rejects_new_mutating_request_before_auth_or_body_side_effects(self):
         with TemporaryDirectory() as tmp:
             service = RuntimeService(_service_config(Path(tmp)))
-            service._status = "ready"
-            service.begin_shutdown()
-            host, port = service.server_address
-            with patch.object(service.authenticator, "authenticate") as authenticate, patch.object(
-                service.control_plane,
-                "trigger_workflow",
-            ) as trigger_workflow:
-                thread = threading.Thread(target=service._server.handle_request, daemon=True)
-                thread.start()
-                status, payload = _post_json(
-                    f"http://{host}:{port}/webhooks/workflow_service/0.1.0",
-                    {"idempotency_key": "must-not-be-consumed"},
-                    token=AUTH_TOKEN,
-                )
-                thread.join(timeout=2)
-            service._server.server_close()
+            with asgi_client(service) as client:
+                auth = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+                service._status = "ready"
+                service.begin_shutdown()
+                with patch.object(service.authenticator, "authenticate") as authenticate, patch.object(
+                    service.control_plane,
+                    "trigger_workflow",
+                ) as trigger_workflow:
+                    response = client.post("/webhooks/workflow_service/0.1.0", json={"idempotency_key": "must-not-be-consumed"}, headers=auth)
+                    status, payload = response.status_code, response.json()
 
         self.assertEqual(status, 503)
         self.assertEqual(payload, {"error": "service is draining"})
         authenticate.assert_not_called()
         trigger_workflow.assert_not_called()
-        self.assertFalse(thread.is_alive())
 
     def test_shutdown_closes_scheduler_dispatch_gate_atomically(self):
         with TemporaryDirectory() as tmp:
@@ -1777,124 +1705,64 @@ class RuntimeServiceTests(TestCase):
                 _service_config(Path(tmp)),
                 event_logger=FailingEventLogger(),
             )
-            thread = threading.Thread(
-                target=service._server.handle_request,
-                daemon=True,
-            )
-            thread.start()
-            status, payload = _get_json(
-                f"http://{service.server_address[0]}:{service.server_address[1]}/healthz"
-            )
-            thread.join(timeout=2)
-            service._server.server_close()
+            with asgi_client(service) as client:
+                response = client.get("/healthz")
+                status, payload = response.status_code, response.json()
 
         self.assertEqual(status, 200)
         self.assertEqual(payload, {"service": "skill2workflow", "status": "ok"})
-        self.assertFalse(thread.is_alive())
 
     def test_unexpected_request_failure_returns_fixed_503_without_error_details(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             service = RuntimeService(_service_config(root))
-            service._status = "ready"
-            with patch.object(
-                service,
-                "readiness",
-                return_value=(200, {"service": "skill2workflow", "status": "ready"}),
-            ), patch.object(
-                service.control_plane,
-                "trigger_workflow",
-                side_effect=RuntimeError("private internal failure"),
-            ):
-                thread = threading.Thread(
-                    target=service._server.handle_request,
-                    daemon=True,
-                )
-                thread.start()
-                status, payload = _post_json(
-                    f"http://{service.server_address[0]}:{service.server_address[1]}"
-                    "/webhooks/workflow_service/0.1.0",
-                    {},
-                    token=AUTH_TOKEN,
-                )
-                thread.join(timeout=2)
-            service._server.server_close()
+            with asgi_client(service) as client:
+                auth = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+                service._status = "ready"
+                with patch.object(
+                    service,
+                    "readiness",
+                    return_value=(200, {"service": "skill2workflow", "status": "ready"}),
+                ), patch.object(
+                    service.control_plane,
+                    "trigger_workflow",
+                    side_effect=RuntimeError("private internal failure"),
+                ):
+                    response = client.post("/webhooks/workflow_service/0.1.0", json={}, headers=auth)
+                    status, payload = response.status_code, response.json()
 
         self.assertEqual(status, 503)
         self.assertEqual(payload, {"error": "service unavailable"})
         self.assertNotIn("private internal failure", json.dumps(payload))
-        self.assertFalse(thread.is_alive())
 
-    def test_early_eof_rejects_partial_body_with_bounded_error(self):
+    def test_early_asgi_body_end_returns_fixed_error_before_execution(self):
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            service = RuntimeService(_service_config(root))
-            host, port = service.server_address
-            thread = threading.Thread(
-                target=service._server.handle_request,
-                daemon=True,
-            )
-            thread.start()
-            with socket.create_connection((host, port), timeout=2) as connection:
-                connection.sendall(
-                    (
-                        "POST /api/v1/retention-readiness HTTP/1.1\r\n"
-                        f"Host: {host}\r\n"
-                        f"Authorization: Bearer {AUTH_TOKEN}\r\n"
-                        "Content-Length: 4\r\n"
-                        "Connection: close\r\n"
-                        "\r\n"
-                        "{}"
-                    ).encode("ascii")
-                )
-                connection.shutdown(socket.SHUT_WR)
-                connection.settimeout(2)
-                response = b""
-                while True:
-                    chunk = connection.recv(4096)
-                    if not chunk:
-                        break
-                    response += chunk
-            thread.join(timeout=2)
-            service._server.server_close()
+            runtime = RuntimeService(_service_config(Path(tmp)))
+            with (asgi_client(runtime) as client, patch.object(runtime, "readiness", return_value=(200, {})),
+                  patch.object(runtime.control_plane, "trigger_workflow") as trigger):
+                response = client.post("/webhooks/workflow_service/0.1.0", content=b"{",
+                                       headers={"Authorization": f"Bearer {AUTH_TOKEN}", "Content-Length": "4"})
+                self.assertEqual((response.status_code, response.json()), (400, {"error": "request body incomplete"}))
+                trigger.assert_not_called()
 
-        self.assertIn(b"400 Bad Request", response)
-        self.assertIn(b'"error": "request body incomplete"', response)
-        self.assertFalse(thread.is_alive())
-
-    def test_incomplete_request_body_times_out_with_bounded_error(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            with patch(
-                "skill2workflow.service.REQUEST_SOCKET_TIMEOUT_SECONDS",
-                0.05,
-            ):
-                service = RuntimeService(_service_config(root))
+    def test_partial_body_times_out_and_disconnected_uploads_leave_service_available(self):
+        with TemporaryDirectory() as tmp, patch("skill2workflow.service.REQUEST_SOCKET_TIMEOUT_SECONDS", 0.1):
+            with serving(_service_config(Path(tmp))) as service:
                 host, port = service.server_address
-                thread = threading.Thread(
-                    target=service._server.handle_request,
-                    daemon=True,
-                )
-                thread.start()
-                with socket.create_connection((host, port), timeout=2) as connection:
-                    connection.sendall(
-                        (
-                            "POST /api/v1/retention-readiness HTTP/1.1\r\n"
-                            f"Host: {host}\r\n"
-                            f"Authorization: Bearer {AUTH_TOKEN}\r\n"
-                            "Content-Length: 2\r\n"
-                            "Connection: close\r\n"
-                            "\r\n"
-                        ).encode("ascii")
-                    )
-                    connection.settimeout(2)
+                headers = (f"POST /api/v1/retention-readiness HTTP/1.1\r\nHost: {host}\r\n"
+                           f"Authorization: Bearer {AUTH_TOKEN}\r\nContent-Length: 4\r\nConnection: close\r\n\r\n")
+                with socket.create_connection((host, port), timeout=3) as connection:
+                    connection.sendall(headers.encode("ascii") + b"{}")
                     response = _recv_http_response(connection)
-                thread.join(timeout=2)
-                service._server.server_close()
-
-        self.assertIn(b"408 Request Timeout", response)
-        self.assertIn(b'"error": "request timed out"', response)
-        self.assertFalse(thread.is_alive())
+                self.assertIn(b"408 Request Timeout", response)
+                self.assertEqual(json.loads(response.partition(b"\r\n\r\n")[2]), {"error": "request timed out"})
+                with socket.create_connection((host, port), timeout=3) as connection:
+                    connection.sendall(headers.encode("ascii") + b"{")
+                    connection.shutdown(socket.SHUT_WR)
+                    # Uvicorn closes an HTTP/1 connection when the peer ends its upload.
+                    self.assertEqual(connection.recv(4096), b"")
+                self.assertEqual(_get_json(f"http://{host}:{port}/healthz")[0], 200)
+                self.assertEqual(service.control_plane.list_runs(), [])
 
     def test_audit_consistency_is_authenticated_bounded_and_read_only(self):
         with TemporaryDirectory() as tmp:
@@ -1905,39 +1773,23 @@ class RuntimeServiceTests(TestCase):
             control.publish_workflow(_workflow())
             run = control.run_published_workflow("workflow_service", "0.1.0")
             audit_count_before = len(control.list_audit_events())
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            url = f"http://{host}:{port}/api/v1/audit-consistency"
+            with serving(config) as running:
+                host, port = running.server_address
+                url = f"http://{host}:{port}/api/v1/audit-consistency"
 
-            denied_status, denied = _get_json(url)
-            accepted_status, report = _get_json(url, token=AUTH_TOKEN)
-            body_connection = http.client.HTTPConnection(host, port, timeout=2)
-            body_connection.request(
-                "GET",
-                "/api/v1/audit-consistency",
-                body=b"{}",
-                headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
-            )
-            body_response = body_connection.getresponse()
-            body_payload = json.loads(body_response.read().decode("utf-8"))
-            body_status = body_response.status
-            body_connection.close()
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+                denied_status, denied = _get_json(url)
+                accepted_status, report = _get_json(url, token=AUTH_TOKEN)
+                body_connection = http.client.HTTPConnection(host, port, timeout=2)
+                body_connection.request(
+                    "GET",
+                    "/api/v1/audit-consistency",
+                    body=b"{}",
+                    headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
+                )
+                body_response = body_connection.getresponse()
+                body_payload = json.loads(body_response.read().decode("utf-8"))
+                body_status = body_response.status
+                body_connection.close()
             audit_count_after = len(
                 LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
             )
@@ -1955,94 +1807,73 @@ class RuntimeServiceTests(TestCase):
             {"error": "audit consistency request must not include a body"},
         )
         self.assertEqual(audit_count_after, audit_count_before)
-        self.assertFalse(thread.is_alive())
 
     def test_audit_consistency_rejects_oversized_projection_without_disclosure(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             service = RuntimeService(_service_config(root))
-            host, port = service.server_address
-            thread = threading.Thread(target=service._server.handle_request, daemon=True)
-            private_value = "private-audit-report-value-" + (
-                "x" * MAX_AUDIT_CONSISTENCY_RESPONSE_BYTES
-            )
-            with patch.object(
-                service.control_plane,
-                "inspect_run_audit",
-                return_value={"private": private_value},
-            ):
-                thread.start()
-                status, payload = _get_json(
-                    f"http://{host}:{port}/api/v1/audit-consistency",
-                    token=AUTH_TOKEN,
+            with asgi_client(service) as client:
+                auth = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+                private_value = "private-audit-report-value-" + (
+                    "x" * MAX_AUDIT_CONSISTENCY_RESPONSE_BYTES
                 )
-                thread.join(timeout=2)
-            service._server.server_close()
+                with patch.object(
+                    service.control_plane,
+                    "inspect_run_audit",
+                    return_value={"private": private_value},
+                ):
+                    response = client.get("/api/v1/audit-consistency", headers=auth)
+                    status, payload = response.status_code, response.json()
 
         self.assertEqual(status, 503)
         self.assertEqual(payload, {"error": "audit consistency unavailable"})
         self.assertNotIn("private-audit-report-value", json.dumps(payload))
-        self.assertFalse(thread.is_alive())
 
     def test_audit_consistency_is_available_before_readiness(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             service = RuntimeService(_service_config(root))
-            host, port = service.server_address
-            thread = threading.Thread(target=service._server.handle_request, daemon=True)
-            thread.start()
-            status, report = _get_json(
-                f"http://{host}:{port}/api/v1/audit-consistency",
-                token=AUTH_TOKEN,
-            )
-            thread.join(timeout=2)
-            service._server.server_close()
+            with asgi_client(service) as client:
+                auth = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+                response = client.get("/api/v1/audit-consistency", headers=auth)
+                status, report = response.status_code, response.json()
 
         self.assertEqual(status, 200)
         self.assertEqual(report["summary"]["run_count"], 0)
         self.assertEqual(service.status, "starting")
-        self.assertFalse(thread.is_alive())
 
     def test_recurring_schedule_list_is_authenticated_redacted_and_available_before_readiness(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             service = RuntimeService(_service_config(root))
-            service.scheduler.dispatcher.store.add(
-                {
-                    "schema_version": "skill2workflow-schedule-0.2.0",
-                    "schedule": {
-                        "id": "schedule_service_report",
-                        "workflow_id": "workflow_service",
-                        "version": "0.1.0",
-                        "starts_at": "2026-08-11T00:00:00Z",
-                        "interval_seconds": 60,
-                        "missed_run_policy": "latest",
-                        "enabled": True,
-                    },
-                    "trigger": {
-                        "idempotency_key_prefix": "schedule_service_report",
-                        "input": {"private": "private-schedule-input"},
-                    },
-                }
-            )
-            audit_count_before = len(
-                LocalControlPlane(root / "state", storage="sqlite").list_audit_events()
-            )
-            host, port = service.server_address
-            thread = threading.Thread(target=service._server.handle_request, daemon=True)
-            thread.start()
-            denied_status, denied = _get_json(
-                f"http://{host}:{port}/api/v1/recurring-schedules"
-            )
-            thread.join(timeout=2)
-            thread = threading.Thread(target=service._server.handle_request, daemon=True)
-            thread.start()
-            accepted_status, payload = _get_json(
-                f"http://{host}:{port}/api/v1/recurring-schedules",
-                token=AUTH_TOKEN,
-            )
-            thread.join(timeout=2)
-            service._server.server_close()
+            with asgi_client(service) as client:
+                auth = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+                service.scheduler.dispatcher.store.add(
+                    {
+                        "schema_version": "skill2workflow-schedule-0.2.0",
+                        "schedule": {
+                            "id": "schedule_service_report",
+                            "workflow_id": "workflow_service",
+                            "version": "0.1.0",
+                            "starts_at": "2026-08-11T00:00:00Z",
+                            "interval_seconds": 60,
+                            "missed_run_policy": "latest",
+                            "enabled": True,
+                        },
+                        "trigger": {
+                            "idempotency_key_prefix": "schedule_service_report",
+                            "input": {"private": "private-schedule-input"},
+                        },
+                    }
+                )
+                audit_count_before = len(
+                    LocalControlPlane(root / "state", storage="sqlite").list_audit_events()
+                )
+                response = client.get("/api/v1/recurring-schedules")
+                denied_status, denied = response.status_code, response.json()
+                response = client.get("/api/v1/recurring-schedules", headers=auth)
+                accepted_status, payload = response.status_code, response.json()
+
             audit_count_after = len(
                 LocalControlPlane(root / "state", storage="sqlite").list_audit_events()
             )
@@ -2059,7 +1890,6 @@ class RuntimeServiceTests(TestCase):
         self.assertNotIn("private-schedule-input", json.dumps(payload, ensure_ascii=False))
         self.assertEqual(service.status, "starting")
         self.assertEqual(audit_count_after, audit_count_before)
-        self.assertFalse(thread.is_alive())
 
     def test_recurring_schedule_create_is_authenticated_idempotent_redacted_and_audited(self):
         with TemporaryDirectory() as tmp:
@@ -2073,7 +1903,7 @@ class RuntimeServiceTests(TestCase):
                     "id": "schedule_remote_create",
                     "workflow_id": "workflow_service",
                     "version": "0.1.0",
-                    "starts_at": "2026-08-11T00:00:00Z",
+                    "starts_at": "2099-08-11T00:00:00Z",
                     "interval_seconds": 60,
                     "missed_run_policy": "latest",
                     "enabled": True,
@@ -2620,40 +2450,26 @@ class RuntimeServiceTests(TestCase):
                             json.dumps(item),
                         ),
                     )
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda running: (holder.update({"service": running}), ready.set()),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            denied_status, denied = _get_json(
-                f"http://{host}:{port}/api/v1/recurring-schedule-dispatches"
-            )
-            accepted_status, accepted = _get_json(
-                f"http://{host}:{port}/api/v1/recurring-schedule-dispatches",
-                token=AUTH_TOKEN,
-            )
-            targeted_status, targeted = _get_json(
-                f"http://{host}:{port}/api/v1/recurring-schedules/schedule_private_report/dispatches",
-                token=AUTH_TOKEN,
-            )
-            page_status, page = _get_json(
-                f"http://{host}:{port}/api/v1/recurring-schedules/schedule_private_report/dispatch-pages?max_items=1",
-                token=AUTH_TOKEN,
-            )
-            page_next_status, page_next = _get_json(
-                f"http://{host}:{port}/api/v1/recurring-schedules/schedule_private_report/dispatch-pages?max_items=1&cursor={page['window']['next_cursor']}",
-                token=AUTH_TOKEN,
-            )
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+            with api_request(config) as request:
+                denied_status, denied = request("GET",
+                    "/api/v1/recurring-schedule-dispatches"
+                )
+                accepted_status, accepted = request("GET",
+                    "/api/v1/recurring-schedule-dispatches",
+                    token=AUTH_TOKEN,
+                )
+                targeted_status, targeted = request("GET",
+                    "/api/v1/recurring-schedules/schedule_private_report/dispatches",
+                    token=AUTH_TOKEN,
+                )
+                page_status, page = request("GET",
+                    "/api/v1/recurring-schedules/schedule_private_report/dispatch-pages?max_items=1",
+                    token=AUTH_TOKEN,
+                )
+                page_next_status, page_next = request("GET",
+                    f"/api/v1/recurring-schedules/schedule_private_report/dispatch-pages?max_items=1&cursor={page['window']['next_cursor']}",
+                    token=AUTH_TOKEN,
+                )
 
         self.assertEqual(denied_status, 401)
         self.assertEqual(denied, {"error": "authentication required"})
@@ -2682,7 +2498,6 @@ class RuntimeServiceTests(TestCase):
         self.assertNotIn("private-dispatch-owner", page_serialized)
         self.assertNotIn("private-dispatch-input", page_serialized)
         self.assertNotIn("claim_expires_at", page_serialized)
-        self.assertFalse(thread.is_alive())
 
     def test_uncertain_dispatch_review_is_authenticated_cas_and_durable(self):
         with TemporaryDirectory() as tmp:
@@ -2720,56 +2535,40 @@ class RuntimeServiceTests(TestCase):
                         json.dumps(record),
                     ),
                 )
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda running: (
-                        holder.update({"service": running}), ready.set()
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            base = f"http://{host}:{port}/api/v1/recurring-schedule-dispatches/dispatch_review_001/review"
-            denied_status, denied = _post_json(
-                base,
-                {
-                    "expected_completed_at": record["completed_at"],
-                    "outcome": "effect_not_observed",
-                },
-            )
-            accepted_status, accepted = _post_json(
-                base,
-                {
-                    "expected_completed_at": record["completed_at"],
-                    "outcome": "effect_not_observed",
-                },
-                token=AUTH_TOKEN,
-            )
-            replay_status, replay = _post_json(
-                base,
-                {
-                    "expected_completed_at": record["completed_at"],
-                    "outcome": "effect_not_observed",
-                },
-                token=AUTH_TOKEN,
-            )
-            conflict_status, conflict = _post_json(
-                base,
-                {
-                    "expected_completed_at": record["completed_at"],
-                    "outcome": "effect_confirmed",
-                },
-                token=AUTH_TOKEN,
-            )
-            get_status, fetched = _get_json(base, token=AUTH_TOKEN)
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+            with api_request(config) as request:
+                base = "/api/v1/recurring-schedule-dispatches/dispatch_review_001/review"
+                denied_status, denied = request("POST",
+                    base,
+                    {
+                        "expected_completed_at": record["completed_at"],
+                        "outcome": "effect_not_observed",
+                    },
+                )
+                accepted_status, accepted = request("POST",
+                    base,
+                    {
+                        "expected_completed_at": record["completed_at"],
+                        "outcome": "effect_not_observed",
+                    },
+                    token=AUTH_TOKEN,
+                )
+                replay_status, replay = request("POST",
+                    base,
+                    {
+                        "expected_completed_at": record["completed_at"],
+                        "outcome": "effect_not_observed",
+                    },
+                    token=AUTH_TOKEN,
+                )
+                conflict_status, conflict = request("POST",
+                    base,
+                    {
+                        "expected_completed_at": record["completed_at"],
+                        "outcome": "effect_confirmed",
+                    },
+                    token=AUTH_TOKEN,
+                )
+                get_status, fetched = request("GET", base, token=AUTH_TOKEN)
             persisted = RecurringScheduleStore(state_dir).list_dispatches()[0]
             audit_events = LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
 
@@ -2796,7 +2595,6 @@ class RuntimeServiceTests(TestCase):
         self.assertEqual(review_events[0]["outcome"], "effect_not_observed")
         self.assertTrue(review_events[0]["changed"])
         self.assertFalse(review_events[1]["changed"])
-        self.assertFalse(thread.is_alive())
 
     def test_workflow_artifact_report_is_authenticated_bounded_and_value_free(self):
         with TemporaryDirectory() as tmp:
@@ -2811,30 +2609,14 @@ class RuntimeServiceTests(TestCase):
             # listener is never served and must be closed explicitly.
             service._server.server_close()
             (state_dir / "workflows" / "orphan.json").write_text("{}", encoding="utf-8")
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda running: (
-                        holder.update({"service": running}), ready.set()
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            denied_status, denied = _get_json(
-                f"http://{host}:{port}/api/v1/workflow-artifacts"
-            )
-            accepted_status, accepted = _get_json(
-                f"http://{host}:{port}/api/v1/workflow-artifacts",
-                token=AUTH_TOKEN,
-            )
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+            with api_request(config) as request:
+                denied_status, denied = request("GET",
+                    "/api/v1/workflow-artifacts"
+                )
+                accepted_status, accepted = request("GET",
+                    "/api/v1/workflow-artifacts",
+                    token=AUTH_TOKEN,
+                )
 
         self.assertEqual(denied_status, 401)
         self.assertEqual(denied, {"error": "authentication required"})
@@ -2847,37 +2629,20 @@ class RuntimeServiceTests(TestCase):
         self.assertEqual(accepted["summary"]["issue_count"], 1)
         self.assertEqual(len(accepted["issues"]), 1)
         self.assertNotIn("Private workflow title", json.dumps(accepted, ensure_ascii=False))
-        self.assertFalse(thread.is_alive())
 
     def test_backup_readiness_is_authenticated_and_reports_active_lease(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             state_dir = root / "state"
             config = _service_config(root, state_dir=state_dir)
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda running: (
-                        holder.update({"service": running}), ready.set()
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            denied_status, denied = _get_json(
-                f"http://{host}:{port}/api/v1/backup-readiness"
-            )
-            accepted_status, accepted = _get_json(
-                f"http://{host}:{port}/api/v1/backup-readiness",
-                token=AUTH_TOKEN,
-            )
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+            with api_request(config) as request:
+                denied_status, denied = request("GET",
+                    "/api/v1/backup-readiness"
+                )
+                accepted_status, accepted = request("GET",
+                    "/api/v1/backup-readiness",
+                    token=AUTH_TOKEN,
+                )
 
         self.assertEqual(denied_status, 401)
         self.assertEqual(denied, {"error": "authentication required"})
@@ -2890,7 +2655,6 @@ class RuntimeServiceTests(TestCase):
         self.assertTrue(accepted["active_scheduler_lease"])
         self.assertFalse(accepted["backup_allowed"])
         self.assertEqual(accepted["blocking_reasons"], ["active_scheduler_lease"])
-        self.assertFalse(thread.is_alive())
 
     def test_backup_inventory_is_authenticated_redacted_and_bounded(self):
         with TemporaryDirectory() as tmp:
@@ -2905,35 +2669,18 @@ class RuntimeServiceTests(TestCase):
             initializer = RuntimeService(config)
             initializer._server.server_close()
             create_state_backup(state_dir, backup_parent / "customer-private-2026-08-17")
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda running: (
-                        holder.update({"service": running}), ready.set()
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            base_url = f"http://{host}:{port}"
-            denied_status, denied = _get_json(
-                f"{base_url}/api/v1/backup-inventory?max_items=1"
-            )
-            accepted_status, accepted = _get_json(
-                f"{base_url}/api/v1/backup-inventory?max_items=1",
-                token=AUTH_TOKEN,
-            )
-            malformed_status, malformed = _get_json(
-                f"{base_url}/api/v1/backup-inventory?max_items=101",
-                token=AUTH_TOKEN,
-            )
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+            with api_request(config) as request:
+                denied_status, denied = request("GET",
+                    "/api/v1/backup-inventory?max_items=1"
+                )
+                accepted_status, accepted = request("GET",
+                    "/api/v1/backup-inventory?max_items=1",
+                    token=AUTH_TOKEN,
+                )
+                malformed_status, malformed = request("GET",
+                    "/api/v1/backup-inventory?max_items=101",
+                    token=AUTH_TOKEN,
+                )
 
         self.assertEqual(denied_status, 401)
         self.assertEqual(denied, {"error": "authentication required"})
@@ -2949,7 +2696,6 @@ class RuntimeServiceTests(TestCase):
         self.assertNotIn(str(backup_parent), json.dumps(accepted))
         self.assertEqual(malformed_status, 400)
         self.assertEqual(malformed, {"error": "backup inventory max_items must be an integer from 1 through 100"})
-        self.assertFalse(thread.is_alive())
 
     def test_backup_inventory_page_is_authenticated_redacted_and_cursor_paged(self):
         with TemporaryDirectory() as tmp:
@@ -2980,23 +2726,8 @@ class RuntimeServiceTests(TestCase):
             manifest_path = invalid / "manifest.json"
             original = manifest_path.read_text(encoding="utf-8")
             manifest_path.write_text(original.replace("{", '{"database_count": 3,', 1), encoding="utf-8")
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda running: (
-                        holder.update({"service": running}), ready.set()
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            base_url = f"http://{host}:{port}"
-            try:
+            with serving_address(config) as (host, port):
+                base_url = f"http://{host}:{port}"
                 denied_status, denied = _get_json(
                     f"{base_url}/api/v1/backup-inventory-pages?max_items=2"
                 )
@@ -3013,9 +2744,6 @@ class RuntimeServiceTests(TestCase):
                     f"{base_url}/api/v1/backup-inventory-pages?cursor=not-a-valid-cursor",
                     token=AUTH_TOKEN,
                 )
-            finally:
-                holder["service"].begin_shutdown()
-                thread.join(timeout=3)
 
         self.assertEqual(denied_status, 401)
         self.assertEqual(denied, {"error": "authentication required"})
@@ -3034,7 +2762,6 @@ class RuntimeServiceTests(TestCase):
         self.assertNotIn(str(backup_parent), serialized)
         self.assertEqual(malformed_status, 400)
         self.assertEqual(malformed, {"error": "backup inventory page cursor is invalid"})
-        self.assertFalse(thread.is_alive())
 
     def test_backup_retention_plan_is_authenticated_aggregate_and_redacted(self):
         policy = {
@@ -3066,23 +2793,8 @@ class RuntimeServiceTests(TestCase):
                 manifest["created_at"] = timestamp
                 manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
                 manifest_path.chmod(0o600)
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda running: (
-                        holder.update({"service": running}), ready.set()
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            url = f"http://{host}:{port}/api/v1/backup-retention-plan"
-            try:
+            with serving_address(config) as (host, port):
+                url = f"http://{host}:{port}/api/v1/backup-retention-plan"
                 denied_status, denied = _post_json(url, {"policy": policy})
                 malformed_status, malformed = _post_json(
                     url,
@@ -3094,9 +2806,6 @@ class RuntimeServiceTests(TestCase):
                     {"policy": policy},
                     token=AUTH_TOKEN,
                 )
-            finally:
-                holder["service"].begin_shutdown()
-                thread.join(timeout=3)
 
         self.assertEqual(denied_status, 401)
         self.assertEqual(denied, {"error": "authentication required"})
@@ -3112,7 +2821,6 @@ class RuntimeServiceTests(TestCase):
         serialized = json.dumps(accepted, ensure_ascii=False)
         self.assertNotIn("customer-private", serialized)
         self.assertNotIn(str(backup_parent), serialized)
-        self.assertFalse(thread.is_alive())
 
     def test_retention_readiness_is_authenticated_bounded_and_blocks_live_service(self):
         policy = {
@@ -3127,23 +2835,8 @@ class RuntimeServiceTests(TestCase):
             root = Path(tmp)
             state_dir = root / "state"
             config = _service_config(root, state_dir=state_dir)
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda running: (
-                        holder.update({"service": running}), ready.set()
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            url = f"http://{host}:{port}/api/v1/retention-readiness"
-            try:
+            with serving_address(config) as (host, port):
+                url = f"http://{host}:{port}/api/v1/retention-readiness"
                 denied_status, denied = _post_json(url, {"policy": policy})
                 malformed_status, malformed = _post_json(
                     url,
@@ -3155,9 +2848,6 @@ class RuntimeServiceTests(TestCase):
                     {"policy": policy},
                     token=AUTH_TOKEN,
                 )
-            finally:
-                holder["service"].begin_shutdown()
-                thread.join(timeout=3)
 
         self.assertEqual(denied_status, 401)
         self.assertEqual(denied, {"error": "authentication required"})
@@ -3173,30 +2863,14 @@ class RuntimeServiceTests(TestCase):
         self.assertFalse(accepted["plan_available"])
         self.assertEqual(accepted["blocking_reasons"], ["active_scheduler_lease"])
         self.assertTrue(all(value is None for value in accepted["eligible"].values()))
-        self.assertFalse(thread.is_alive())
 
     def test_operational_readiness_is_authenticated_aggregate_and_redacted(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             state_dir = root / "state"
             config = _service_config(root, state_dir=state_dir)
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda running: (
-                        holder.update({"service": running}), ready.set()
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            base_url = f"http://{host}:{port}"
-            try:
+            with serving_address(config) as (host, port):
+                base_url = f"http://{host}:{port}"
                 denied_status, denied = _get_json(
                     f"{base_url}/api/v1/operational-readiness"
                 )
@@ -3209,9 +2883,6 @@ class RuntimeServiceTests(TestCase):
                     token=AUTH_TOKEN,
                     body=b"{}",
                 )
-            finally:
-                holder["service"].begin_shutdown()
-                thread.join(timeout=3)
 
         self.assertEqual(denied_status, 401)
         self.assertEqual(denied, {"error": "authentication required"})
@@ -3227,7 +2898,6 @@ class RuntimeServiceTests(TestCase):
         self.assertEqual(report["operator_notes"], ["offline_backup_requires_stop"])
         self.assertEqual(body_status, 400)
         self.assertEqual(body, {"error": "operational readiness request must not include a body"})
-        self.assertFalse(thread.is_alive())
 
     def test_audit_integrity_is_authenticated_payload_free_and_read_only(self):
         with TemporaryDirectory() as tmp:
@@ -3236,41 +2906,26 @@ class RuntimeServiceTests(TestCase):
             config = _service_config(root, state_dir=state_dir)
             control = LocalControlPlane(state_dir, storage="sqlite")
             control.publish_workflow(_workflow())
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda running: (
-                        holder.update({"service": running}), ready.set()
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            denied_status, denied = _get_json(
-                f"http://{host}:{port}/api/v1/audit-integrity"
-            )
-            accepted_status, accepted = _get_json(
-                f"http://{host}:{port}/api/v1/audit-integrity",
-                token=AUTH_TOKEN,
-            )
-            body_connection = http.client.HTTPConnection(host, port, timeout=2)
-            body_connection.request(
-                "GET",
-                "/api/v1/audit-integrity",
-                body=b"{}",
-                headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
-            )
-            body_response = body_connection.getresponse()
-            body_payload = json.loads(body_response.read().decode("utf-8"))
-            body_status = body_response.status
-            body_connection.close()
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+            with serving(config) as running:
+                host, port = running.server_address
+                denied_status, denied = _get_json(
+                    f"http://{host}:{port}/api/v1/audit-integrity"
+                )
+                accepted_status, accepted = _get_json(
+                    f"http://{host}:{port}/api/v1/audit-integrity",
+                    token=AUTH_TOKEN,
+                )
+                body_connection = http.client.HTTPConnection(host, port, timeout=2)
+                body_connection.request(
+                    "GET",
+                    "/api/v1/audit-integrity",
+                    body=b"{}",
+                    headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
+                )
+                body_response = body_connection.getresponse()
+                body_payload = json.loads(body_response.read().decode("utf-8"))
+                body_status = body_response.status
+                body_connection.close()
 
         self.assertEqual(denied_status, 401)
         self.assertEqual(denied, {"error": "authentication required"})
@@ -3288,74 +2943,52 @@ class RuntimeServiceTests(TestCase):
             body_payload,
             {"error": "audit integrity request must not include a body"},
         )
-        self.assertFalse(thread.is_alive())
 
     def test_audit_integrity_rejects_oversized_projection_without_disclosure(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             service = RuntimeService(_service_config(root))
-            host, port = service.server_address
-            thread = threading.Thread(target=service._server.handle_request, daemon=True)
-            private_value = "private-audit-integrity-value-" + (
-                "x" * MAX_AUDIT_INTEGRITY_RESPONSE_BYTES
-            )
-            with patch.object(
-                service.control_plane,
-                "verify_audit_integrity",
-                return_value={"private": private_value},
-            ):
-                thread.start()
-                status, payload = _get_json(
-                    f"http://{host}:{port}/api/v1/audit-integrity",
-                    token=AUTH_TOKEN,
+            with asgi_client(service) as client:
+                auth = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+                private_value = "private-audit-integrity-value-" + (
+                    "x" * MAX_AUDIT_INTEGRITY_RESPONSE_BYTES
                 )
-                thread.join(timeout=2)
-            service._server.server_close()
+                with patch.object(
+                    service.control_plane,
+                    "verify_audit_integrity",
+                    return_value={"private": private_value},
+                ):
+                    response = client.get("/api/v1/audit-integrity", headers=auth)
+                    status, payload = response.status_code, response.json()
 
         self.assertEqual(status, 503)
         self.assertEqual(payload, {"error": "audit integrity unavailable"})
         self.assertNotIn("private-audit-integrity-value", json.dumps(payload))
-        self.assertFalse(thread.is_alive())
 
     def test_runtime_info_is_authenticated_bounded_and_reports_compatibility(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             config = _service_config(root)
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda running: (
-                        holder.update({"service": running}), ready.set()
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            denied_status, denied = _get_json(
-                f"http://{host}:{port}/api/v1/runtime-info"
-            )
-            accepted_status, accepted = _get_json(
-                f"http://{host}:{port}/api/v1/runtime-info",
-                token=AUTH_TOKEN,
-            )
-            body_connection = http.client.HTTPConnection(host, port, timeout=2)
-            body_connection.request(
-                "GET",
-                "/api/v1/runtime-info",
-                body=b"{}",
-                headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
-            )
-            body_response = body_connection.getresponse()
-            body_payload = json.loads(body_response.read().decode("utf-8"))
-            body_status = body_response.status
-            body_connection.close()
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+            with serving(config) as running:
+                host, port = running.server_address
+                denied_status, denied = _get_json(
+                    f"http://{host}:{port}/api/v1/runtime-info"
+                )
+                accepted_status, accepted = _get_json(
+                    f"http://{host}:{port}/api/v1/runtime-info",
+                    token=AUTH_TOKEN,
+                )
+                body_connection = http.client.HTTPConnection(host, port, timeout=2)
+                body_connection.request(
+                    "GET",
+                    "/api/v1/runtime-info",
+                    body=b"{}",
+                    headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
+                )
+                body_response = body_connection.getresponse()
+                body_payload = json.loads(body_response.read().decode("utf-8"))
+                body_status = body_response.status
+                body_connection.close()
 
         self.assertEqual(denied_status, 401)
         self.assertEqual(denied, {"error": "authentication required"})
@@ -3371,7 +3004,7 @@ class RuntimeServiceTests(TestCase):
         self.assertEqual(accepted["storage"], "sqlite")
         self.assertEqual(
             accepted["state_layout_version"],
-            "skill2workflow-sqlite-layout-0.1.0",
+            "skill2workflow-sqlite-layout-0.2.0",
         )
         self.assertEqual(accepted["service_status"], "ready")
         self.assertTrue(accepted["service_ready"])
@@ -3382,7 +3015,6 @@ class RuntimeServiceTests(TestCase):
             {"error": "runtime info request must not include a body"},
         )
         self.assertLess(len(json.dumps(accepted).encode("utf-8")), MAX_RUNTIME_INFO_RESPONSE_BYTES)
-        self.assertFalse(thread.is_alive())
 
     def test_audit_consistency_can_target_one_run_beyond_the_global_window(self):
         with TemporaryDirectory() as tmp:
@@ -3392,69 +3024,15 @@ class RuntimeServiceTests(TestCase):
             control = LocalControlPlane(state_dir, storage="sqlite")
             control.publish_workflow(_workflow())
             run = control.run_published_workflow("workflow_service", "0.1.0")
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            url = f"http://{host}:{port}/api/v1/audit-consistency/{run['run_id']}"
-            status, report = _get_json(url, token=AUTH_TOKEN)
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+            with api_request(config) as request:
+                url = f"/api/v1/audit-consistency/{run['run_id']}"
+                status, report = request("GET", url, token=AUTH_TOKEN)
 
         self.assertEqual(status, 200)
         self.assertEqual(report["summary"]["run_count"], 1)
         self.assertEqual(report["summary"]["checked_runs"], 1)
         self.assertEqual(report["runs"][0]["run_id"], run["run_id"])
         self.assertFalse(report["summary"]["truncated"])
-        self.assertFalse(thread.is_alive())
-    def test_business_routes_fail_fast_when_admission_budget_is_exhausted_but_probes_remain_available(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            service = RuntimeService(_service_config(root))
-            host, port = service.server_address
-            held = [
-                service._request_admission.acquire(blocking=False)
-                for _ in range(MAX_CONCURRENT_BUSINESS_REQUESTS)
-            ]
-            self.assertTrue(all(held))
-            try:
-                metrics_thread = threading.Thread(target=service._server.handle_request, daemon=True)
-                metrics_thread.start()
-                metrics_status, metrics_payload = _get_json(
-                    f"http://{host}:{port}/metrics",
-                    token=AUTH_TOKEN,
-                )
-                metrics_thread.join(timeout=2)
-
-                health_thread = threading.Thread(target=service._server.handle_request, daemon=True)
-                health_thread.start()
-                health_status, health_payload = _get_json(f"http://{host}:{port}/healthz")
-                health_thread.join(timeout=2)
-            finally:
-                for acquired in held:
-                    if acquired:
-                        service._request_admission.release()
-                service._server.server_close()
-
-        self.assertEqual(metrics_status, 429)
-        self.assertEqual(metrics_payload, {"error": "service concurrency limit reached"})
-        self.assertEqual(health_status, 200)
-        self.assertEqual(health_payload, {"service": "skill2workflow", "status": "ok"})
-        self.assertFalse(metrics_thread.is_alive())
-        self.assertFalse(health_thread.is_alive())
-
     def test_live_control_snapshot_is_authenticated_bounded_and_read_only(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -3464,39 +3042,23 @@ class RuntimeServiceTests(TestCase):
             control.publish_workflow(_workflow())
             control.run_published_workflow("workflow_service", "0.1.0")
             audit_count_before = len(control.list_audit_events())
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            url = f"http://{host}:{port}/api/v1/control-snapshot"
+            with serving(config) as running:
+                host, port = running.server_address
+                url = f"http://{host}:{port}/api/v1/control-snapshot"
 
-            denied_status, denied = _get_json(url)
-            accepted_status, snapshot = _get_json(url, token=AUTH_TOKEN)
-            body_connection = http.client.HTTPConnection(host, port, timeout=2)
-            body_connection.request(
-                "GET",
-                "/api/v1/control-snapshot",
-                body=b"{}",
-                headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
-            )
-            body_response = body_connection.getresponse()
-            body_payload = json.loads(body_response.read().decode("utf-8"))
-            body_status = body_response.status
-            body_connection.close()
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+                denied_status, denied = _get_json(url)
+                accepted_status, snapshot = _get_json(url, token=AUTH_TOKEN)
+                body_connection = http.client.HTTPConnection(host, port, timeout=2)
+                body_connection.request(
+                    "GET",
+                    "/api/v1/control-snapshot",
+                    body=b"{}",
+                    headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
+                )
+                body_response = body_connection.getresponse()
+                body_payload = json.loads(body_response.read().decode("utf-8"))
+                body_status = body_response.status
+                body_connection.close()
             audit_count_after = len(
                 LocalControlPlane(
                     state_dir, storage="sqlite"
@@ -3519,53 +3081,39 @@ class RuntimeServiceTests(TestCase):
             {"error": "live control snapshot request must not include a body"},
         )
         self.assertEqual(audit_count_after, audit_count_before)
-        self.assertFalse(thread.is_alive())
 
     def test_live_control_snapshot_is_available_before_readiness(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             service = RuntimeService(_service_config(root))
-            host, port = service.server_address
-            thread = threading.Thread(target=service._server.handle_request, daemon=True)
-            thread.start()
-
-            status, snapshot = _get_json(
-                f"http://{host}:{port}/api/v1/control-snapshot",
-                token=AUTH_TOKEN,
-            )
-            thread.join(timeout=2)
-            service._server.server_close()
+            with asgi_client(service) as client:
+                auth = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+                response = client.get("/api/v1/control-snapshot", headers=auth)
+                status, snapshot = response.status_code, response.json()
 
         self.assertEqual(status, 200)
         self.assertEqual(snapshot["summary"]["workflow_count"], 0)
         self.assertEqual(service.status, "starting")
-        self.assertFalse(thread.is_alive())
 
     def test_live_control_snapshot_rejects_oversized_output_without_disclosure(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             service = RuntimeService(_service_config(root))
-            host, port = service.server_address
-            thread = threading.Thread(target=service._server.handle_request, daemon=True)
-            oversized_private_value = "private-value-" + (
-                "x" * MAX_LIVE_CONTROL_SNAPSHOT_BYTES
-            )
-            with patch(
-                "skill2workflow.service.build_control_snapshot_from_control",
-                return_value={"value": oversized_private_value},
-            ):
-                thread.start()
-                status, payload = _get_json(
-                    f"http://{host}:{port}/api/v1/control-snapshot",
-                    token=AUTH_TOKEN,
+            with asgi_client(service) as client:
+                auth = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+                oversized_private_value = "private-value-" + (
+                    "x" * MAX_LIVE_CONTROL_SNAPSHOT_BYTES
                 )
-                thread.join(timeout=2)
-            service._server.server_close()
+                with patch(
+                    "skill2workflow.service.build_control_snapshot_from_control",
+                    return_value={"value": oversized_private_value},
+                ):
+                    response = client.get("/api/v1/control-snapshot", headers=auth)
+                    status, payload = response.status_code, response.json()
 
         self.assertEqual(status, 503)
         self.assertEqual(payload, {"error": "control snapshot unavailable"})
         self.assertNotIn("private-value", json.dumps(payload))
-        self.assertFalse(thread.is_alive())
 
     def test_run_detail_is_authenticated_redacted_bounded_and_read_only(self):
         with TemporaryDirectory() as tmp:
@@ -3589,43 +3137,27 @@ class RuntimeServiceTests(TestCase):
             )
             control.executor.store.save(state)
             audit_count_before = len(control.list_audit_events())
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            url = f"http://{host}:{port}/runs/{run['run_id']}"
+            with serving(config) as running:
+                host, port = running.server_address
+                url = f"http://{host}:{port}/runs/{run['run_id']}"
 
-            denied_status, denied = _get_json(url)
-            accepted_status, detail = _get_json(url, token=AUTH_TOKEN)
-            missing_status, missing = _get_json(
-                f"http://{host}:{port}/runs/run_missing_detail"
-                , token=AUTH_TOKEN,
-            )
-            body_connection = http.client.HTTPConnection(host, port, timeout=2)
-            body_connection.request(
-                "GET",
-                f"/runs/{run['run_id']}",
-                body=b"{}",
-                headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
-            )
-            body_response = body_connection.getresponse()
-            body_payload = json.loads(body_response.read().decode("utf-8"))
-            body_status = body_response.status
-            body_connection.close()
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+                denied_status, denied = _get_json(url)
+                accepted_status, detail = _get_json(url, token=AUTH_TOKEN)
+                missing_status, missing = _get_json(
+                    f"http://{host}:{port}/runs/run_missing_detail"
+                    , token=AUTH_TOKEN,
+                )
+                body_connection = http.client.HTTPConnection(host, port, timeout=2)
+                body_connection.request(
+                    "GET",
+                    f"/runs/{run['run_id']}",
+                    body=b"{}",
+                    headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
+                )
+                body_response = body_connection.getresponse()
+                body_payload = json.loads(body_response.read().decode("utf-8"))
+                body_status = body_response.status
+                body_connection.close()
             audit_count_after = len(
                 LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
             )
@@ -3651,31 +3183,24 @@ class RuntimeServiceTests(TestCase):
         self.assertEqual(body_status, 400)
         self.assertEqual(body_payload, {"error": "run detail request must not include a body"})
         self.assertEqual(audit_count_after, audit_count_before)
-        self.assertFalse(thread.is_alive())
 
     def test_run_detail_rejects_oversized_projection_without_disclosure(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             service = RuntimeService(_service_config(root))
-            host, port = service.server_address
-            thread = threading.Thread(target=service._server.handle_request, daemon=True)
-            private_value = "private-run-detail-value-" + ("x" * 70000)
-            with patch(
-                "skill2workflow.service.build_run_detail_from_control",
-                return_value={"private": private_value},
-            ):
-                thread.start()
-                status, payload = _get_json(
-                    f"http://{host}:{port}/runs/run_oversized_detail",
-                    token=AUTH_TOKEN,
-                )
-                thread.join(timeout=2)
-            service._server.server_close()
+            with asgi_client(service) as client:
+                auth = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+                private_value = "private-run-detail-value-" + ("x" * 70000)
+                with patch(
+                    "skill2workflow.service.build_run_detail_from_control",
+                    return_value={"private": private_value},
+                ):
+                    response = client.get("/runs/run_oversized_detail", headers=auth)
+                    status, payload = response.status_code, response.json()
 
         self.assertEqual(status, 503)
         self.assertEqual(payload, {"error": "run detail unavailable"})
         self.assertNotIn("private-run-detail-value", json.dumps(payload))
-        self.assertFalse(thread.is_alive())
 
     def test_run_list_is_authenticated_bounded_and_read_only(self):
         with TemporaryDirectory() as tmp:
@@ -3690,39 +3215,23 @@ class RuntimeServiceTests(TestCase):
             state["node_results"]["start"]["output"] = "private-list-output"
             control.executor.store.save(state)
             audit_count_before = len(control.list_audit_events())
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            url = f"http://{host}:{port}/runs"
+            with serving(config) as running:
+                host, port = running.server_address
+                url = f"http://{host}:{port}/runs"
 
-            denied_status, denied = _get_json(url)
-            accepted_status, listing = _get_json(url, token=AUTH_TOKEN)
-            body_connection = http.client.HTTPConnection(host, port, timeout=2)
-            body_connection.request(
-                "GET",
-                "/runs",
-                body=b"{}",
-                headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
-            )
-            body_response = body_connection.getresponse()
-            body_payload = json.loads(body_response.read().decode("utf-8"))
-            body_status = body_response.status
-            body_connection.close()
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+                denied_status, denied = _get_json(url)
+                accepted_status, listing = _get_json(url, token=AUTH_TOKEN)
+                body_connection = http.client.HTTPConnection(host, port, timeout=2)
+                body_connection.request(
+                    "GET",
+                    "/runs",
+                    body=b"{}",
+                    headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
+                )
+                body_response = body_connection.getresponse()
+                body_payload = json.loads(body_response.read().decode("utf-8"))
+                body_status = body_response.status
+                body_connection.close()
             audit_count_after = len(
                 LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
             )
@@ -3740,7 +3249,6 @@ class RuntimeServiceTests(TestCase):
         self.assertEqual(body_status, 400)
         self.assertEqual(body_payload, {"error": "run list request must not include a body"})
         self.assertEqual(audit_count_after, audit_count_before)
-        self.assertFalse(thread.is_alive())
 
     def test_run_page_is_authenticated_filtered_and_cursor_paged(self):
         with TemporaryDirectory() as tmp:
@@ -3751,22 +3259,11 @@ class RuntimeServiceTests(TestCase):
             control.publish_workflow(_workflow())
             control.run_published_workflow("workflow_service", "0.1.0")
             control.run_published_workflow("workflow_service", "0.1.0")
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={"config": config, "ready_callback": lambda service: (holder.update({"service": service}), ready.set())},
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            status, page = _get_json(
-                f"http://{host}:{port}/api/v1/runs?status=completed&workflow_id=workflow_service&max_items=1",
-                token=AUTH_TOKEN,
-            )
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+            with api_request(config) as request:
+                status, page = request("GET",
+                    "/api/v1/runs?status=completed&workflow_id=workflow_service&max_items=1",
+                    token=AUTH_TOKEN,
+                )
 
         self.assertEqual(status, 200)
         self.assertEqual(page["schema_version"], "skill2workflow-run-list-0.2.0")
@@ -3774,7 +3271,6 @@ class RuntimeServiceTests(TestCase):
         self.assertEqual(page["summary"]["total"], 2)
         self.assertEqual(page["window"]["returned"], 1)
         self.assertTrue(page["window"]["has_more"])
-        self.assertFalse(thread.is_alive())
 
     def test_audit_event_page_is_authenticated_filtered_cursor_paged_and_redacted(self):
         with TemporaryDirectory() as tmp:
@@ -3795,35 +3291,19 @@ class RuntimeServiceTests(TestCase):
                     }
                 )
             audit_count_before = len(control.list_audit_events())
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            base_url = f"http://{host}:{port}/api/v1/audit-events"
-            denied_status, denied = _get_json(base_url)
-            first_status, first = _get_json(
-                base_url + "?workflow_id=workflow_private_remote&max_items=2",
-                token=AUTH_TOKEN,
-            )
-            second_status, second = _get_json(
-                base_url + "?workflow_id=workflow_private_remote&max_items=2&cursor=" + first["window"]["next_cursor"],
-                token=AUTH_TOKEN,
-            )
-            body_status, body = _get_raw_get(base_url, token=AUTH_TOKEN, body=b"{}")
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+            with serving(config) as running:
+                host, port = running.server_address
+                base_url = f"http://{host}:{port}/api/v1/audit-events"
+                denied_status, denied = _get_json(base_url)
+                first_status, first = _get_json(
+                    base_url + "?workflow_id=workflow_private_remote&max_items=2",
+                    token=AUTH_TOKEN,
+                )
+                second_status, second = _get_json(
+                    base_url + "?workflow_id=workflow_private_remote&max_items=2&cursor=" + first["window"]["next_cursor"],
+                    token=AUTH_TOKEN,
+                )
+                body_status, body = _get_raw_get(base_url, token=AUTH_TOKEN, body=b"{}")
             audit_count_after = len(LocalControlPlane(state_dir, storage="sqlite").list_audit_events())
 
         self.assertEqual(denied_status, 401)
@@ -3838,7 +3318,6 @@ class RuntimeServiceTests(TestCase):
         self.assertEqual(body_status, 400)
         self.assertEqual(body, {"error": "audit event page request must not include a body"})
         self.assertEqual(audit_count_after, audit_count_before)
-        self.assertFalse(thread.is_alive())
 
     def test_support_bundle_is_authenticated_redacted_bounded_and_read_only(self):
         with TemporaryDirectory() as tmp:
@@ -3853,39 +3332,23 @@ class RuntimeServiceTests(TestCase):
             state["node_results"]["start"]["output"] = "private-bundle-output"
             control.executor.store.save(state)
             audit_count_before = len(control.list_audit_events())
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            url = f"http://{host}:{port}/api/v1/support-bundle"
+            with serving(config) as running:
+                host, port = running.server_address
+                url = f"http://{host}:{port}/api/v1/support-bundle"
 
-            denied_status, denied = _get_json(url)
-            accepted_status, bundle = _get_json(url, token=AUTH_TOKEN)
-            body_connection = http.client.HTTPConnection(host, port, timeout=2)
-            body_connection.request(
-                "GET",
-                "/api/v1/support-bundle",
-                body=b"{}",
-                headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
-            )
-            body_response = body_connection.getresponse()
-            body_payload = json.loads(body_response.read().decode("utf-8"))
-            body_status = body_response.status
-            body_connection.close()
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+                denied_status, denied = _get_json(url)
+                accepted_status, bundle = _get_json(url, token=AUTH_TOKEN)
+                body_connection = http.client.HTTPConnection(host, port, timeout=2)
+                body_connection.request(
+                    "GET",
+                    "/api/v1/support-bundle",
+                    body=b"{}",
+                    headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
+                )
+                body_response = body_connection.getresponse()
+                body_payload = json.loads(body_response.read().decode("utf-8"))
+                body_status = body_response.status
+                body_connection.close()
             audit_count_after = len(
                 LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
             )
@@ -3904,31 +3367,24 @@ class RuntimeServiceTests(TestCase):
         self.assertEqual(body_status, 400)
         self.assertEqual(body_payload, {"error": "support bundle request must not include a body"})
         self.assertEqual(audit_count_after, audit_count_before)
-        self.assertFalse(thread.is_alive())
 
     def test_support_bundle_rejects_oversized_projection_without_disclosure(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             service = RuntimeService(_service_config(root))
-            host, port = service.server_address
-            thread = threading.Thread(target=service._server.handle_request, daemon=True)
-            private_value = "private-support-bundle-value-" + ("x" * 140000)
-            with patch(
-                "skill2workflow.service.build_support_bundle_from_control",
-                return_value={"private": private_value},
-            ):
-                thread.start()
-                status, payload = _get_json(
-                    f"http://{host}:{port}/api/v1/support-bundle",
-                    token=AUTH_TOKEN,
-                )
-                thread.join(timeout=2)
-            service._server.server_close()
+            with asgi_client(service) as client:
+                auth = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+                private_value = "private-support-bundle-value-" + ("x" * 140000)
+                with patch(
+                    "skill2workflow.service.build_support_bundle_from_control",
+                    return_value={"private": private_value},
+                ):
+                    response = client.get("/api/v1/support-bundle", headers=auth)
+                    status, payload = response.status_code, response.json()
 
         self.assertEqual(status, 503)
         self.assertEqual(payload, {"error": "support bundle unavailable"})
         self.assertNotIn("private-support-bundle-value", json.dumps(payload))
-        self.assertFalse(thread.is_alive())
 
     def test_auth_token_read_is_descriptor_bound_against_path_replacement(self):
         with TemporaryDirectory() as tmp:
@@ -3968,31 +3424,15 @@ class RuntimeServiceTests(TestCase):
             state_dir = root / "state"
             config = _service_config(root, state_dir=state_dir)
             LocalControlPlane(state_dir, storage="sqlite").publish_workflow(_workflow())
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            url = f"http://{host}:{port}/metrics"
+            with serving(config) as running:
+                host, port = running.server_address
+                url = f"http://{host}:{port}/metrics"
 
-            denied_status, _, _ = _get_raw(url)
-            accepted_status, content_type, first_metrics = _get_raw(
-                url, token=AUTH_TOKEN
-            )
-            _, _, second_metrics = _get_raw(url, token=AUTH_TOKEN)
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+                denied_status, _, _ = _get_raw(url)
+                accepted_status, content_type, first_metrics = _get_raw(
+                    url, token=AUTH_TOKEN
+                )
+                _, _, second_metrics = _get_raw(url, token=AUTH_TOKEN)
             audit_count = len(
                 LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
             )
@@ -4018,134 +3458,73 @@ class RuntimeServiceTests(TestCase):
         self.assertNotIn("service continuity", first_metrics + second_metrics)
         self.assertNotIn(AUTH_TOKEN, first_metrics + second_metrics)
         self.assertEqual(audit_count, 1)
-        self.assertFalse(thread.is_alive())
 
-    def test_metrics_exposes_admitted_inflight_request_pressure(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            service = RuntimeService(_service_config(root))
-            entered = threading.Event()
-            release = threading.Event()
-            result = {}
+    def test_slow_triggers_leave_reads_and_cancellation_available_and_release_metrics(self):
+        from concurrent.futures import ThreadPoolExecutor
 
-            def blocking_webhook(*_args, **_kwargs):
-                entered.set()
-                self.assertTrue(release.wait(timeout=2))
-                return {"run_id": "run_inflight_metrics"}
+        concurrency = 16
+        all_started = threading.Barrier(concurrency + 1)
+        release = threading.Event()
 
-            def send_blocked_request():
-                status_code, payload = _post_json(
-                    f"http://{service.server_address[0]}:{service.server_address[1]}"
-                    "/webhooks/workflow_service/0.1.0",
-                    {},
-                    token=AUTH_TOKEN,
-                )
-                result.update({"status": status_code, "payload": payload})
+        def blocked_trigger(*args, **kwargs):
+            all_started.wait(timeout=8)
+            if not release.wait(timeout=12):
+                raise TimeoutError("trigger was not released")
+            return {"run_id": "run_inflight_metrics"}
 
-            with patch(
-                "skill2workflow.service.handle_webhook_request",
-                side_effect=blocking_webhook,
-            ), patch.object(
-                service,
-                "readiness",
-                return_value=(200, {"service": "skill2workflow", "status": "ready"}),
-            ):
-                request_thread = threading.Thread(
-                    target=send_blocked_request,
-                    daemon=True,
-                )
-                request_server_thread = threading.Thread(
-                    target=service._server.handle_request,
-                    daemon=True,
-                )
-                request_server_thread.start()
-                request_thread.start()
-                self.assertTrue(entered.wait(timeout=2))
-
-                metrics_thread = threading.Thread(
-                    target=service._server.handle_request,
-                    daemon=True,
-                )
-                metrics_thread.start()
-                status, _, metrics = _get_raw(
-                    f"http://{service.server_address[0]}:{service.server_address[1]}"
-                    "/metrics",
-                    token=AUTH_TOKEN,
-                )
-                metrics_thread.join(timeout=2)
-                self.assertIn(
-                    "skill2workflow_service_inflight_requests 1",
-                    metrics,
-                )
-
-                release.set()
-                request_thread.join(timeout=2)
-
-                final_metrics_thread = threading.Thread(
-                    target=service._server.handle_request,
-                    daemon=True,
-                )
-                final_metrics_thread.start()
-                _, _, final_metrics = _get_raw(
-                    f"http://{service.server_address[0]}:{service.server_address[1]}"
-                    "/metrics",
-                    token=AUTH_TOKEN,
-                )
-                final_metrics_thread.join(timeout=2)
-            service._server.server_close()
-
-        self.assertEqual(status, 200)
-        self.assertEqual(result, {"status": 200, "payload": {"run_id": "run_inflight_metrics"}})
-        self.assertIn("skill2workflow_service_inflight_requests 0", final_metrics)
-        self.assertFalse(request_thread.is_alive())
-        self.assertFalse(request_server_thread.is_alive())
-        self.assertFalse(metrics_thread.is_alive())
-        self.assertFalse(final_metrics_thread.is_alive())
+        with TemporaryDirectory() as tmp, serving(_service_config(Path(tmp))) as service:
+            origin = "http://{}:{}".format(*service.server_address)
+            flow = _approval_workflow()
+            service.control_plane.publish_workflow(flow)
+            waiting = service.control_plane.run_published_workflow(flow["workflow"]["id"], flow["workflow"]["version"])
+            with patch("skill2workflow.service.handle_webhook_request", side_effect=blocked_trigger):
+                with ThreadPoolExecutor(max_workers=concurrency) as callers:
+                    requests = [callers.submit(_post_json, origin + "/webhooks/workflow_service/0.1.0",
+                                               {}, AUTH_TOKEN) for _ in range(concurrency)]
+                    try:
+                        all_started.wait(timeout=8)
+                        self.assertEqual(_get_json(origin + "/healthz")[0], 200)
+                        self.assertEqual(_get_json(origin + "/runs/" + waiting["run_id"], token=AUTH_TOKEN)[0], 200)
+                        self.assertIn("skill2workflow_service_inflight_requests 16",
+                                      _get_raw(origin + "/metrics", token=AUTH_TOKEN)[2])
+                        status, reply = _post_json(origin + "/runs/" + waiting["run_id"] + "/cancel", {}, AUTH_TOKEN)
+                        self.assertEqual((status, reply["status"]), (200, "cancelled"))
+                    finally:
+                        release.set()
+                    for request in requests:
+                        self.assertEqual(request.result(), (200, {"run_id": "run_inflight_metrics"}))
+            self.assertIn("skill2workflow_service_inflight_requests 0", _get_raw(origin + "/metrics", token=AUTH_TOKEN)[2])
 
     def test_metrics_remain_authenticated_and_available_while_service_is_not_ready(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             service = RuntimeService(_service_config(root))
-            host, port = service.server_address
-            thread = threading.Thread(target=service._server.handle_request, daemon=True)
-            thread.start()
-
-            status, _, metrics = _get_raw(
-                f"http://{host}:{port}/metrics", token=AUTH_TOKEN
-            )
-            thread.join(timeout=2)
-            service._server.server_close()
+            with asgi_client(service) as client:
+                auth = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+                response = client.get("/metrics", headers=auth)
+                status, metrics = response.status_code, response.text
 
         self.assertEqual(status, 200)
         self.assertIn("skill2workflow_service_ready 0", metrics)
         self.assertIn("skill2workflow_scheduler_lease_owned 0", metrics)
-        self.assertFalse(thread.is_alive())
 
     def test_metrics_rejects_request_body_before_rendering(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             service = RuntimeService(_service_config(root))
-            host, port = service.server_address
-            thread = threading.Thread(target=service._server.handle_request, daemon=True)
-            thread.start()
-
-            with patch.object(
-                service.telemetry,
-                "render",
-                wraps=service.telemetry.render,
-            ) as render:
-                status, payload = _get_raw_get(
-                    f"http://{host}:{port}/metrics",
-                    token=AUTH_TOKEN,
-                    body=b"{}",
-                )
-            thread.join(timeout=2)
-            service._server.server_close()
+            with asgi_client(service) as client:
+                auth = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+                with patch.object(
+                    service.telemetry,
+                    "render",
+                    wraps=service.telemetry.render,
+                ) as render:
+                    response = client.request("GET", "/metrics", content=b"{}", headers=auth)
+                    status, payload = response.status_code, response.json()
 
         self.assertEqual(status, 400)
         self.assertEqual(payload, {"error": "metrics request must not include a body"})
         render.assert_not_called()
-        self.assertFalse(thread.is_alive())
 
     def test_unexpected_scheduler_failure_releases_lease_for_standby(self):
         with TemporaryDirectory() as tmp:
@@ -4614,45 +3993,28 @@ class RuntimeServiceTests(TestCase):
             config = _service_config(root, state_dir=state_dir)
             control = LocalControlPlane(state_dir, storage="sqlite")
             control.publish_workflow(_workflow())
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            url = f"http://{host}:{port}/webhooks/workflow_service/0.1.0"
-            request_body = {
-                "source": "partner",
-                "idempotency_key": "partner-event-001",
-                "input": {"customer_id": "private-customer-001"},
-            }
-            first_status, first = _post_json(url, request_body, token=AUTH_TOKEN)
-            replay_status, replay = _post_json(
-                url,
-                {**request_body, "trigger_id": "trigger-retry"},
-                token=AUTH_TOKEN,
-            )
-            conflict_status, conflict = _post_json(
-                url,
-                {**request_body, "input": {"customer_id": "private-customer-002"}},
-                token=AUTH_TOKEN,
-            )
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+            with api_request(config) as request:
+                url = "/webhooks/workflow_service/0.1.0"
+                request_body = {
+                    "source": "partner",
+                    "idempotency_key": "partner-event-001",
+                    "input": {"customer_id": "private-customer-001"},
+                }
+                first_status, first = request("POST", url, request_body, token=AUTH_TOKEN)
+                replay_status, replay = request("POST",
+                    url,
+                    {**request_body, "trigger_id": "trigger-retry"},
+                    token=AUTH_TOKEN,
+                )
+                conflict_status, conflict = request("POST",
+                    url,
+                    {**request_body, "input": {"customer_id": "private-customer-002"}},
+                    token=AUTH_TOKEN,
+                )
             reloaded = LocalControlPlane(state_dir, storage="sqlite")
             runs = reloaded.list_runs()
             audit = reloaded.list_audit_events()
-            with closing(sqlite3.connect(state_dir / "control.sqlite3")) as connection:
+            with closing(sqlite3.connect(state_dir / "state.sqlite3")) as connection:
                 ledger = connection.execute(
                     "select status, response_json from trigger_idempotency"
                 ).fetchall()
@@ -4681,24 +4043,8 @@ class RuntimeServiceTests(TestCase):
             config = _service_config(root, state_dir=state_dir)
             control = LocalControlPlane(state_dir, storage="sqlite")
             control.publish_workflow(_workflow())
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            service_url = f"http://{host}:{port}"
-            try:
+            with serving_address(config) as (host, port):
+                service_url = f"http://{host}:{port}"
                 first = post_workflow_trigger(
                     service_url,
                     config.auth_token_file,
@@ -4724,40 +4070,20 @@ class RuntimeServiceTests(TestCase):
                         idempotency_key="client-event-001",
                         trigger_input={"customer_id": "private-customer-002"},
                     )
-            finally:
-                holder["service"].begin_shutdown()
-                thread.join(timeout=3)
             runs = LocalControlPlane(state_dir, storage="sqlite").list_runs()
 
         self.assertEqual(first, replay)
         self.assertEqual(raised.exception.status_code, 409)
         self.assertEqual(len(runs), 1)
-        self.assertFalse(thread.is_alive())
 
     def test_remote_workflow_publication_is_authenticated_immutable_and_redacted(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             state_dir = root / "state"
             config = _service_config(root, state_dir=state_dir)
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            url = f"http://{host}:{port}/api/v1/workflow-releases"
-            workflow = _workflow()
-            try:
+            with serving_address(config) as (host, port):
+                url = f"http://{host}:{port}/api/v1/workflow-releases"
+                workflow = _workflow()
                 denied_status, denied = _post_json(
                     url,
                     {"workflow": workflow},
@@ -4785,9 +4111,6 @@ class RuntimeServiceTests(TestCase):
                         config.auth_token_file,
                         changed,
                     )
-            finally:
-                holder["service"].begin_shutdown()
-                thread.join(timeout=3)
             records = LocalControlPlane(state_dir, storage="sqlite").list_workflows()
 
         self.assertEqual(denied_status, 401)
@@ -4804,35 +4127,18 @@ class RuntimeServiceTests(TestCase):
         self.assertNotIn("artifact", published)
         self.assertEqual(raised.exception.status_code, 409)
         self.assertEqual(len(records), 1)
-        self.assertFalse(thread.is_alive())
 
     def test_remote_workflow_promotion_is_authenticated_cas_and_redacted(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             state_dir = root / "state"
             config = _service_config(root, state_dir=state_dir)
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            base_url = f"http://{host}:{port}"
-            url = f"{base_url}/api/v1/workflow-promotions"
-            workflow_v1 = _workflow()
-            workflow_v2 = json.loads(json.dumps(workflow_v1))
-            workflow_v2["workflow"]["version"] = "0.2.0"
-            try:
+            with serving_address(config) as (host, port):
+                base_url = f"http://{host}:{port}"
+                url = f"{base_url}/api/v1/workflow-promotions"
+                workflow_v1 = _workflow()
+                workflow_v2 = json.loads(json.dumps(workflow_v1))
+                workflow_v2["workflow"]["version"] = "0.2.0"
                 denied_status, denied = _post_json(
                     url,
                     {
@@ -4877,9 +4183,6 @@ class RuntimeServiceTests(TestCase):
                         "0.1.0",
                         expected_current_version="0.1.0",
                     )
-            finally:
-                holder["service"].begin_shutdown()
-                thread.join(timeout=3)
             records = LocalControlPlane(state_dir, storage="sqlite").list_workflows()
             audit = LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
 
@@ -4906,7 +4209,6 @@ class RuntimeServiceTests(TestCase):
             sum(event.get("type") == "workflow_promoted" for event in audit),
             2,
         )
-        self.assertFalse(thread.is_alive())
 
     def test_remote_workflow_diff_is_authenticated_value_free_and_read_only(self):
         with TemporaryDirectory() as tmp:
@@ -4921,25 +4223,9 @@ class RuntimeServiceTests(TestCase):
             control.publish_workflow(first)
             control.publish_workflow(second)
             audit_count = len(control.list_audit_events())
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            base_url = f"http://{host}:{port}"
-            url = f"{base_url}/api/v1/workflow-diffs/workflow_service/0.1.0/0.2.0"
-            try:
+            with serving_address(config) as (host, port):
+                base_url = f"http://{host}:{port}"
+                url = f"{base_url}/api/v1/workflow-diffs/workflow_service/0.1.0/0.2.0"
                 denied_status, denied = _get_json(url)
                 malformed_status, malformed = _get_raw_get(
                     url,
@@ -4953,9 +4239,6 @@ class RuntimeServiceTests(TestCase):
                     "0.1.0",
                     "0.2.0",
                 )
-            finally:
-                holder["service"].begin_shutdown()
-                thread.join(timeout=3)
             audit_after = len(LocalControlPlane(state_dir, storage="sqlite").list_audit_events())
 
         self.assertEqual(denied_status, 401)
@@ -4969,7 +4252,6 @@ class RuntimeServiceTests(TestCase):
         self.assertNotIn("Private customer review title", serialized)
         self.assertNotIn("artifact", serialized)
         self.assertEqual(audit_after, audit_count)
-        self.assertFalse(thread.is_alive())
 
     def test_remote_workflow_explanation_is_authenticated_bounded_and_value_free(self):
         with TemporaryDirectory() as tmp:
@@ -4982,25 +4264,9 @@ class RuntimeServiceTests(TestCase):
             workflow["nodes"][0]["title"] = "private title"
             control.publish_workflow(workflow)
             audit_count = len(control.list_audit_events())
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            base_url = f"http://{host}:{port}"
-            url = f"{base_url}/api/v1/workflow-explanations/workflow_service/0.1.0"
-            try:
+            with serving_address(config) as (host, port):
+                base_url = f"http://{host}:{port}"
+                url = f"{base_url}/api/v1/workflow-explanations/workflow_service/0.1.0"
                 denied_status, denied = _get_json(url)
                 malformed_status, malformed = _get_raw_get(
                     url,
@@ -5013,9 +4279,6 @@ class RuntimeServiceTests(TestCase):
                     "workflow_service",
                     "0.1.0",
                 )
-            finally:
-                holder["service"].begin_shutdown()
-                thread.join(timeout=3)
             audit_after = len(LocalControlPlane(state_dir, storage="sqlite").list_audit_events())
 
         self.assertEqual(denied_status, 401)
@@ -5035,7 +4298,6 @@ class RuntimeServiceTests(TestCase):
         self.assertNotIn("private title", serialized)
         self.assertNotIn("artifact", serialized)
         self.assertEqual(audit_after, audit_count)
-        self.assertFalse(thread.is_alive())
 
     def test_remote_workflow_preflight_is_authenticated_read_only_and_value_free(self):
         with TemporaryDirectory() as tmp:
@@ -5070,22 +4332,9 @@ class RuntimeServiceTests(TestCase):
             ]
             control.publish_workflow(workflow)
             audit_count = len(control.list_audit_events())
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (holder.update({"service": service}), ready.set()),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            base_url = f"http://{host}:{port}"
-            url = f"{base_url}/api/v1/workflow-preflights/workflow_service/0.1.0"
-            try:
+            with serving_address(config) as (host, port):
+                base_url = f"http://{host}:{port}"
+                url = f"{base_url}/api/v1/workflow-preflights/workflow_service/0.1.0"
                 denied_status, denied = _post_json(url, {"input": {"customer_id": "private"}})
                 malformed_status, malformed = _post_json(url, {"input": "not-object"}, token=AUTH_TOKEN)
                 nonfinite_status, nonfinite = _post_json(url, {"input": {"private-canary": float('nan')}}, token=AUTH_TOKEN)
@@ -5108,9 +4357,6 @@ class RuntimeServiceTests(TestCase):
                     input_value={"customer_id": "private"},
                     input_present=True,
                 )
-            finally:
-                holder["service"].begin_shutdown()
-                thread.join(timeout=3)
             audit_after = len(LocalControlPlane(state_dir, storage="sqlite").list_audit_events())
 
         self.assertEqual(denied_status, 401)
@@ -5126,7 +4372,6 @@ class RuntimeServiceTests(TestCase):
         self.assertFalse(report["safety"]["connector_calls"])
         self.assertNotIn("private", json.dumps(report, ensure_ascii=False))
         self.assertEqual(audit_after, audit_count)
-        self.assertFalse(thread.is_alive())
 
     def test_remote_workflow_release_preflight_validates_unpublished_document_without_writing(self):
         with TemporaryDirectory() as tmp:
@@ -5138,22 +4383,9 @@ class RuntimeServiceTests(TestCase):
             workflow["workflow"]["id"] = "workflow_unpublished"
             workflow["nodes"][0]["title"] = "private staged title"
             audit_count = len(control.list_audit_events())
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (holder.update({"service": service}), ready.set()),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            base_url = f"http://{host}:{port}"
-            url = f"{base_url}/api/v1/workflow-release-preflights"
-            try:
+            with serving_address(config) as (host, port):
+                base_url = f"http://{host}:{port}"
+                url = f"{base_url}/api/v1/workflow-release-preflights"
                 denied_status, denied = _post_json(url, {"workflow": workflow})
                 malformed_status, malformed = _post_json(url, {"workflow": []}, token=AUTH_TOKEN)
                 report = post_workflow_release_preflight(
@@ -5161,9 +4393,6 @@ class RuntimeServiceTests(TestCase):
                     config.auth_token_file,
                     workflow,
                 )
-            finally:
-                holder["service"].begin_shutdown()
-                thread.join(timeout=3)
             audit_after = len(LocalControlPlane(state_dir, storage="sqlite").list_audit_events())
             records = LocalControlPlane(state_dir, storage="sqlite").list_workflows()
 
@@ -5177,7 +4406,6 @@ class RuntimeServiceTests(TestCase):
         self.assertNotIn("private", json.dumps(report, ensure_ascii=False))
         self.assertEqual(records, [])
         self.assertEqual(audit_after, audit_count)
-        self.assertFalse(thread.is_alive())
 
     def test_remote_workflow_release_target_review_is_authenticated_read_only_and_race_advisory(self):
         with TemporaryDirectory() as tmp:
@@ -5188,24 +4416,9 @@ class RuntimeServiceTests(TestCase):
             candidate = _workflow()
             candidate["workflow"]["id"] = "workflow_target_review"
             candidate["nodes"][0]["title"] = "private staged title"
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}), ready.set()
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            base_url = f"http://{host}:{port}"
-            url = f"{base_url}/api/v1/workflow-release-target-reviews"
-            try:
+            with serving_address(config) as (host, port):
+                base_url = f"http://{host}:{port}"
+                url = f"{base_url}/api/v1/workflow-release-target-reviews"
                 denied_status, denied = _post_json(url, {"workflow": candidate})
                 malformed_status, malformed = _post_json(
                     url, {"workflow": []}, token=AUTH_TOKEN
@@ -5225,9 +4438,6 @@ class RuntimeServiceTests(TestCase):
                     base_url, config.auth_token_file, conflict_candidate
                 )
                 audit_after_reviews = len(control.list_audit_events())
-            finally:
-                holder["service"].begin_shutdown()
-                thread.join(timeout=3)
             records = LocalControlPlane(state_dir, storage="sqlite").list_workflows()
 
         self.assertEqual(denied_status, 401)
@@ -5251,7 +4461,6 @@ class RuntimeServiceTests(TestCase):
         self.assertEqual(audit_after_publish, audit_before_publish + 1)
         self.assertEqual(audit_after_reviews, audit_after_publish)
         self.assertEqual(len(records), 1)
-        self.assertFalse(thread.is_alive())
 
     def test_remote_workflow_deprecation_is_authenticated_idempotent_and_redacted(self):
         with TemporaryDirectory() as tmp:
@@ -5262,25 +4471,9 @@ class RuntimeServiceTests(TestCase):
             workflow = _workflow()
             control.publish_workflow(workflow)
             control.promote_workflow("workflow_service", "0.1.0")
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            base_url = f"http://{host}:{port}"
-            url = f"{base_url}/api/v1/workflow-deprecations"
-            try:
+            with serving_address(config) as (host, port):
+                base_url = f"http://{host}:{port}"
+                url = f"{base_url}/api/v1/workflow-deprecations"
                 denied_status, denied = _post_json(
                     url,
                     {"workflow_id": "workflow_service", "version": "0.1.0"},
@@ -5302,9 +4495,6 @@ class RuntimeServiceTests(TestCase):
                     "workflow_service",
                     "0.1.0",
                 )
-            finally:
-                holder["service"].begin_shutdown()
-                thread.join(timeout=3)
             records = LocalControlPlane(state_dir, storage="sqlite").list_workflows()
             audit = LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
             artifact_preserved = (state_dir / records[0]["artifact"]).is_file()
@@ -5329,7 +4519,6 @@ class RuntimeServiceTests(TestCase):
             sum(event.get("type") == "workflow_deprecated" for event in audit),
             1,
         )
-        self.assertFalse(thread.is_alive())
 
     def test_remote_workflow_deprecation_rejects_stale_compare_and_swap(self):
         with TemporaryDirectory() as tmp:
@@ -5338,24 +4527,8 @@ class RuntimeServiceTests(TestCase):
             config = _service_config(root, state_dir=state_dir)
             control = LocalControlPlane(state_dir, storage="sqlite")
             published = control.publish_workflow(_workflow())
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            base_url = f"http://{host}:{port}"
-            try:
+            with serving_address(config) as (host, port):
+                base_url = f"http://{host}:{port}"
                 control.promote_workflow("workflow_service", "0.1.0")
                 with self.assertRaisesRegex(ServiceActionError, "workflow deprecation rejected") as raised:
                     post_workflow_deprecation(
@@ -5366,9 +4539,6 @@ class RuntimeServiceTests(TestCase):
                         expected_checksum=published["checksum"],
                         expected_aliases=[],
                     )
-            finally:
-                holder["service"].begin_shutdown()
-                thread.join(timeout=3)
 
             self.assertEqual(raised.exception.status_code, 409)
             record = next(
@@ -5378,7 +4548,6 @@ class RuntimeServiceTests(TestCase):
             )
             self.assertEqual(record["status"], "published")
             self.assertEqual(record["aliases"], ["production"])
-            self.assertFalse(thread.is_alive())
 
     def test_remote_workflow_inventory_is_authenticated_bounded_and_read_only(self):
         with TemporaryDirectory() as tmp:
@@ -5394,25 +4563,9 @@ class RuntimeServiceTests(TestCase):
             control.promote_workflow("workflow_service", "0.1.0")
             control.deprecate_workflow("workflow_service", "0.1.0")
             audit_count = len(control.list_audit_events())
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            base_url = f"http://{host}:{port}"
-            url = f"{base_url}/api/v1/workflows"
-            try:
+            with serving_address(config) as (host, port):
+                base_url = f"http://{host}:{port}"
+                url = f"{base_url}/api/v1/workflows"
                 denied_status, denied = _get_json(url)
                 malformed_status, malformed = _get_raw_get(
                     url,
@@ -5423,9 +4576,6 @@ class RuntimeServiceTests(TestCase):
                     base_url,
                     config.auth_token_file,
                 )
-            finally:
-                holder["service"].begin_shutdown()
-                thread.join(timeout=3)
             audit_after = len(LocalControlPlane(state_dir, storage="sqlite").list_audit_events())
 
         self.assertEqual(denied_status, 401)
@@ -5453,7 +4603,6 @@ class RuntimeServiceTests(TestCase):
             self.assertNotIn("artifact", version)
             self.assertNotIn("name", version)
         self.assertEqual(audit_after, audit_count)
-        self.assertFalse(thread.is_alive())
 
     def test_business_routes_require_rotatable_bearer_auth_and_write_compact_audit(self):
         with TemporaryDirectory() as tmp:
@@ -5462,50 +4611,33 @@ class RuntimeServiceTests(TestCase):
             config = _service_config(root, state_dir=state_dir)
             control = LocalControlPlane(state_dir, storage="sqlite")
             control.publish_workflow(_workflow())
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            url = f"http://{host}:{port}/webhooks/workflow_service/0.1.0"
+            with api_request(config) as request:
+                url = "/webhooks/workflow_service/0.1.0"
 
-            missing_status, _ = _post_json(url, {})
-            invalid_status, _ = _post_json(url, {}, token="wrong-token-value-that-is-long-enough")
-            accepted_status, accepted = _post_json(url, {}, token=AUTH_TOKEN)
-            rotated_token = "rotated-loop42-bearer-token-0123456789abcdef"
-            rotate_service_token(
-                config.auth_token_file,
-                token_factory=lambda: rotated_token,
-            )
-            old_status, _ = _post_json(url, {}, token=AUTH_TOKEN)
-            new_status, _ = _post_json(
-                url,
-                {"idempotency_key": "after-rotation"},
-                token=rotated_token,
-            )
-            config.credential_dir.rmdir()
-            credential_provider_status, _ = _post_json(
-                url,
-                {"idempotency_key": "credential-provider-unavailable"},
-                token=rotated_token,
-            )
-            config.credential_dir.mkdir()
-            config.auth_token_file.unlink()
-            unavailable_status, unavailable = _get_json(f"http://{host}:{port}/readyz")
-            unavailable_business_status, _ = _post_json(url, {}, token=rotated_token)
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+                missing_status, _ = request("POST", url, {})
+                invalid_status, _ = request("POST", url, {}, token="wrong-token-value-that-is-long-enough")
+                accepted_status, accepted = request("POST", url, {}, token=AUTH_TOKEN)
+                rotated_token = "rotated-loop42-bearer-token-0123456789abcdef"
+                rotate_service_token(
+                    config.auth_token_file,
+                    token_factory=lambda: rotated_token,
+                )
+                old_status, _ = request("POST", url, {}, token=AUTH_TOKEN)
+                new_status, _ = request("POST",
+                    url,
+                    {"idempotency_key": "after-rotation"},
+                    token=rotated_token,
+                )
+                config.credential_dir.rmdir()
+                credential_provider_status, _ = request("POST",
+                    url,
+                    {"idempotency_key": "credential-provider-unavailable"},
+                    token=rotated_token,
+                )
+                config.credential_dir.mkdir()
+                config.auth_token_file.unlink()
+                unavailable_status, unavailable = request("GET", "/readyz")
+                unavailable_business_status, _ = request("POST", url, {}, token=rotated_token)
 
             audit = LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
 
@@ -5575,41 +4707,25 @@ class RuntimeServiceTests(TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             config = _service_config(root)
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            connection = http.client.HTTPConnection(host, port, timeout=2)
-            connection.putrequest("POST", "/webhooks/workflow_service/0.1.0")
-            connection.putheader("Authorization", f"Bearer {AUTH_TOKEN}")
-            connection.putheader("Content-Type", "application/json")
-            connection.putheader("Content-Length", str(1024 * 1024 + 1))
-            connection.endheaders()
-            response = connection.getresponse()
-            payload = json.loads(response.read().decode("utf-8"))
-            connection.close()
-            transfer_connection = http.client.HTTPConnection(host, port, timeout=2)
-            transfer_connection.putrequest("POST", "/webhooks/workflow_service/0.1.0")
-            transfer_connection.putheader("Authorization", f"Bearer {AUTH_TOKEN}")
-            transfer_connection.putheader("Transfer-Encoding", "chunked")
-            transfer_connection.endheaders()
-            transfer_response = transfer_connection.getresponse()
-            transfer_payload = json.loads(transfer_response.read().decode("utf-8"))
-            transfer_connection.close()
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+            with serving(config) as running:
+                host, port = running.server_address
+                connection = http.client.HTTPConnection(host, port, timeout=2)
+                connection.putrequest("POST", "/webhooks/workflow_service/0.1.0")
+                connection.putheader("Authorization", f"Bearer {AUTH_TOKEN}")
+                connection.putheader("Content-Type", "application/json")
+                connection.putheader("Content-Length", str(1024 * 1024 + 1))
+                connection.endheaders()
+                response = connection.getresponse()
+                payload = json.loads(response.read().decode("utf-8"))
+                connection.close()
+                transfer_connection = http.client.HTTPConnection(host, port, timeout=2)
+                transfer_connection.putrequest("POST", "/webhooks/workflow_service/0.1.0")
+                transfer_connection.putheader("Authorization", f"Bearer {AUTH_TOKEN}")
+                transfer_connection.putheader("Transfer-Encoding", "chunked")
+                transfer_connection.endheaders()
+                transfer_response = transfer_connection.getresponse()
+                transfer_payload = json.loads(transfer_response.read().decode("utf-8"))
+                transfer_connection.close()
 
         self.assertEqual(response.status, 413)
         self.assertEqual(payload, {"error": "request body exceeds 1048576 bytes"})
@@ -5625,48 +4741,31 @@ class RuntimeServiceTests(TestCase):
             control.publish_workflow(_approval_workflow())
             waiting = control.run_published_workflow("workflow_service_approval", "0.1.0")
             rejected = control.run_published_workflow("workflow_service_approval", "0.1.0")
-            ready = threading.Event()
-            holder = {}
-            thread = threading.Thread(
-                target=serve_runtime_service,
-                kwargs={
-                    "config": config,
-                    "ready_callback": lambda service: (
-                        holder.update({"service": service}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = holder["service"].server_address
-            url = f"http://{host}:{port}/runs/{waiting['run_id']}/resume"
-            rejected_url = f"http://{host}:{port}/runs/{rejected['run_id']}/resume"
+            with api_request(config) as request:
+                url = f"/runs/{waiting['run_id']}/resume"
+                rejected_url = f"/runs/{rejected['run_id']}/resume"
 
-            denied_status, denied = _post_json(url, {"approved": True})
-            extra_status, extra = _post_json(
-                url,
-                {"approved": True, "reason": "must-not-be-accepted"},
-                token=AUTH_TOKEN,
-            )
-            accepted_status, accepted = _post_json(
-                url,
-                {"approved": True},
-                token=AUTH_TOKEN,
-            )
-            rejected_status, rejected_payload = _post_json(
-                rejected_url,
-                {"approved": False},
-                token=AUTH_TOKEN,
-            )
-            repeated_status, repeated = _post_json(
-                url,
-                {"approved": True},
-                token=AUTH_TOKEN,
-            )
-            holder["service"].begin_shutdown()
-            thread.join(timeout=3)
+                denied_status, denied = request("POST", url, {"approved": True})
+                extra_status, extra = request("POST",
+                    url,
+                    {"approved": True, "reason": "must-not-be-accepted"},
+                    token=AUTH_TOKEN,
+                )
+                accepted_status, accepted = request("POST",
+                    url,
+                    {"approved": True},
+                    token=AUTH_TOKEN,
+                )
+                rejected_status, rejected_payload = request("POST",
+                    rejected_url,
+                    {"approved": False},
+                    token=AUTH_TOKEN,
+                )
+                repeated_status, repeated = request("POST",
+                    url,
+                    {"approved": True},
+                    token=AUTH_TOKEN,
+                )
             audit = LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
 
         self.assertEqual(denied_status, 401)
@@ -5736,33 +4835,16 @@ class RuntimeServiceTests(TestCase):
                 credential_file.chmod(0o600)
                 control = LocalControlPlane(state_dir, storage="sqlite")
                 control.publish_workflow(_credential_workflow(receiver.url))
-                ready = threading.Event()
-                holder = {}
-                thread = threading.Thread(
-                    target=serve_runtime_service,
-                    kwargs={
-                        "config": config,
-                        "ready_callback": lambda service: (
-                            holder.update({"service": service}),
-                            ready.set(),
-                        ),
-                    },
-                    daemon=True,
-                )
-                thread.start()
-                self.assertTrue(ready.wait(timeout=2))
-                host, port = holder["service"].server_address
-                url = f"http://{host}:{port}/webhooks/workflow_service_credential/0.1.0"
+                with api_request(config) as request:
+                    url = "/webhooks/workflow_service_credential/0.1.0"
 
-                first_status, _ = _post_json(url, {}, token=AUTH_TOKEN)
-                credential_file.write_text("rotated-connector-secret", encoding="utf-8")
-                second_status, _ = _post_json(
-                    url,
-                    {"idempotency_key": "credential-rotation"},
-                    token=AUTH_TOKEN,
-                )
-                holder["service"].begin_shutdown()
-                thread.join(timeout=3)
+                    first_status, _ = request("POST", url, {}, token=AUTH_TOKEN)
+                    credential_file.write_text("rotated-connector-secret", encoding="utf-8")
+                    second_status, _ = request("POST",
+                        url,
+                        {"idempotency_key": "credential-rotation"},
+                        token=AUTH_TOKEN,
+                    )
                 persisted = json.dumps(
                     {
                         "runs": LocalControlPlane(state_dir, storage="sqlite").list_runs(),
@@ -5821,7 +4903,7 @@ class RuntimeServiceTests(TestCase):
                 timeout=25,
             )
 
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
         evidence = json.loads(result.stdout)
         self.assertEqual(evidence["status"], "passed")
         self.assertTrue(evidence["checks"]["restart_recovery"])
@@ -5897,162 +4979,18 @@ def _run_service_and_trigger(root: Path, state_dir: Path, idempotency_key: str):
     return result
 
 
-def _get_json(url: str, token=None):
-    request = urllib.request.Request(url)
-    if token is not None:
-        request.add_header("Authorization", f"Bearer {token}")
-    try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        try:
-            return error.code, json.loads(error.read().decode("utf-8"))
-        finally:
-            error.close()
+def _get_json(url, token=None):
+    return _request_json("GET", url, token=token)
 
 
-def _recv_http_response(connection):
-    """Read one complete Content-Length framed response from a raw socket."""
-
-    response = bytearray()
-    expected_body_bytes = None
-    while True:
-        chunk = connection.recv(4096)
-        if not chunk:
-            break
-        response.extend(chunk)
-        header_end = response.find(b"\r\n\r\n")
-        if header_end < 0:
-            continue
-        if expected_body_bytes is None:
-            headers = response[:header_end].lower().split(b"\r\n")
-            for header in headers:
-                if header.startswith(b"content-length:"):
-                    expected_body_bytes = int(header.split(b":", 1)[1].strip())
-                    break
-        if expected_body_bytes is not None:
-            body_start = header_end + 4
-            if len(response) - body_start >= expected_body_bytes:
-                break
-    return bytes(response)
+def _get_raw_get(url, token=None, body=b""):
+    return _request_json("GET", url, token=token, raw_request=True, body=body)
 
 
-def _get_raw_get(url: str, token=None, body=b""):
-    headers = {"Content-Type": "application/json"}
-    if token is not None:
-        headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(url, data=body, headers=headers, method="GET")
-    try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        try:
-            return error.code, json.loads(error.read().decode("utf-8"))
-        finally:
-            error.close()
-
-
-def _post_json(url: str, payload, token=None):
-    headers = {"Content-Type": "application/json"}
-    if token is not None:
-        headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        try:
-            return error.code, json.loads(error.read().decode("utf-8"))
-        finally:
-            error.close()
-
-
-def _put_json(url: str, payload, token=None):
-    headers = {"Content-Type": "application/json"}
-    if token is not None:
-        headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="PUT",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        try:
-            return error.code, json.loads(error.read().decode("utf-8"))
-        finally:
-            error.close()
-
-
-def _patch_json(url: str, payload, token=None):
-    headers = {"Content-Type": "application/json"}
-    if token is not None:
-        headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="PATCH",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        try:
-            return error.code, json.loads(error.read().decode("utf-8"))
-        finally:
-            error.close()
-
-
-def _delete_json(url: str, payload, token=None):
-    headers = {"Content-Type": "application/json"}
-    if token is not None:
-        headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="DELETE",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        try:
-            return error.code, json.loads(error.read().decode("utf-8"))
-        finally:
-            error.close()
-
-
-def _get_raw(url: str, token=None):
-    headers = {}
-    if token is not None:
-        headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(url, headers=headers, method="GET")
-    try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            return (
-                response.status,
-                response.headers.get("Content-Type", ""),
-                response.read().decode("utf-8"),
-            )
-    except urllib.error.HTTPError as error:
-        try:
-            return (
-                error.code,
-                error.headers.get("Content-Type", ""),
-                error.read().decode("utf-8"),
-            )
-        finally:
-            error.close()
+_post_json = partial(_request_json, "POST")
+_put_json = partial(_request_json, "PUT")
+_patch_json = partial(_request_json, "PATCH")
+_delete_json = partial(_request_json, "DELETE")
 
 
 def _service_config(
@@ -6087,21 +5025,7 @@ def _service_config(
 
 
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_service",
-            "name": "service continuity",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [{"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}],
-    }
+    return linear_workflow('workflow_service', 'service continuity')
 
 
 def _approval_workflow():

@@ -7,7 +7,6 @@ import argparse
 import json
 import os
 import shutil
-import socket
 import stat
 import subprocess
 import sys
@@ -21,6 +20,9 @@ if str(SRC_ROOT) not in sys.path:
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.skill2workflow_testing.service import (
+    available_port as _available_port,
+)
 from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
 
 
@@ -187,15 +189,6 @@ def _verify_systemd_unit(unit_file: Path):
         "status": "passed" if process.returncode == 0 else "failed",
         "code": "verified" if process.returncode == 0 else "systemd_analyze_rejected",
     }
-
-
-def _available_port() -> int:
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        listener.bind(("127.0.0.1", 0))
-        return int(listener.getsockname()[1])
-    finally:
-        listener.close()
 
 
 if __name__ == "__main__":

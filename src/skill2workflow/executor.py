@@ -11,19 +11,21 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Tuple, Optional, Mapping
 
-from ._deadlines import DEADLINES, MAX_ACTIVE_TIMEOUT_MS, MAX_NODE_TIMEOUT_MS, MAX_WORKFLOW_TIMEOUT_MS
+from ._deadlines import DEADLINES, MAX_ACTIVE_TIMEOUT_MS, MAX_NODE_TIMEOUT_MS, MAX_WORKFLOW_TIMEOUT_MS, milliseconds, policy_timeout
 from ._visit_limit import VISIT_LIMIT_CODE
 from .connectors import (
     BUILTIN_CONNECTOR_IDS,
     EXTERNAL_CONNECTOR_DURABLE_FAILURE,
     ConnectorExecutionError,
+    ConnectorCancelled,
     ConnectorRuntime,
     connector_ref,
 )
 from .storage import ExecutionFencedError, MAX_WORKFLOW_DEADLINE_SWEEP_RUNS, create_run_store
 from .retry_policy import effective_retry_policy
-from .decisions import data_context, evaluate_decision
-
+from .decisions import data_context, evaluate_decision, predicate_context
+from .domain.expr import condition_matches
+from .domain.graph import WorkflowGraph
 
 from .models import RunState, Workflow
 
@@ -201,7 +203,7 @@ class LocalExecutor:
     def __init__(
         self,
         state_dir: Path,
-        storage: str = "json",
+        storage: str = "sqlite",
         credential_provider=None,
         connector_runtime=None,
         execution_owner: str = "",
@@ -209,12 +211,16 @@ class LocalExecutor:
         sleeper: Optional[Callable[[float], None]] = None,
         execution_guard: Optional[Callable[[], None]] = None,
     ):
+        from .persistence import runtime_backend
+        storage = runtime_backend(storage, state_dir)
         self.state_dir = Path(state_dir)
         self.store = create_run_store(self.state_dir, storage)
+        self._storage = storage
         self.credential_provider = credential_provider
         self.connector_runtime = connector_runtime or ConnectorRuntime()
         self.execution_owner = str(execution_owner or "")
         self._execution_guard = execution_guard
+        self._active_graph: ContextVar[WorkflowGraph | None] = ContextVar("active_workflow_graph", default=None)
         self._clock = clock or _now
         self._sleep = sleeper or time.sleep
         self._execution_ids: ContextVar[Optional[Dict[str, str]]] = ContextVar("skill2workflow_execution_ids", default=None)
@@ -234,7 +240,7 @@ class LocalExecutor:
 
     def run(
         self, workflow: Workflow, context: Optional[Dict[str, Any]] = None, *,
-        trigger_fingerprint: str = "",
+        trigger_fingerprint: str = "", assigned_run_id: str = "", branch_execution=None, entry=None,
     ) -> RunState:
         workflow_meta = workflow.get("workflow", {})
         if not isinstance(workflow_meta, dict):
@@ -246,38 +252,34 @@ class LocalExecutor:
         else:
             raise ValueError("run context must be a JSON object")
 
-        timeout_ms = _execution_timeout_ms(workflow)
-        workflow_timeout_ms = _workflow_timeout_ms(workflow)
-
         state: RunState = {
-            "run_id": f"run_{uuid.uuid4().hex[:12]}",
+            "run_id": assigned_run_id or f"run_{uuid.uuid4().hex[:12]}",
             "workflow_id": workflow_meta.get("id", "workflow"),
             "workflow_version": workflow_meta.get("version", "0.1.0"),
             "status": "created",
-            "current_node": workflow.get("entry", "start"),
+            "current_node": entry or workflow.get("entry", "start"),
             "context": run_context,
             "node_results": {},
             "events": [],
             "workflow": workflow,
-            "execution": {
-                "timeout_ms": timeout_ms,
-                "started_at": "",
-                "deadline_at": "",
-                "workflow_timeout_ms": workflow_timeout_ms,
-                "workflow_started_at": "",
-                "workflow_deadline_at": "",
-                "node_timeout_ms": 0,
-                "node_id": "",
-                "node_started_at": "",
-                "node_deadline_at": "",
-            },
+            "execution": _execution_fields(workflow),
         }
+        if workflow.get("schema_version") == "0.3.0":
+            from .api.identity import current_identity
+            from .engine.checkpoints import active_job
+            state["execution"]["identity"] = current_identity()
+            if active_job.get():
+                state["execution"]["job_id"] = active_job.get()
+        if branch_execution:
+            state["execution"].update(branch_execution)
         self._start_workflow_window(state)
         execution_token = None
         if self.execution_owner:
             execution_id = f"execution_{uuid.uuid4().hex}"
+            guard = self._current_execution_guard()
             self.store.start_execution(
                 state, self.execution_owner, execution_id,
+                **({"execution_guard": guard} if guard is not None else {}),
                 **({"trigger_fingerprint": trigger_fingerprint} if trigger_fingerprint else {}),
             )
             execution_ids = dict(self._execution_ids.get() or {})
@@ -285,16 +287,24 @@ class LocalExecutor:
             execution_token = self._execution_ids.set(execution_ids)
         elif trigger_fingerprint:
             self.store.start_trigger_run(state, trigger_fingerprint)
-        else:
-            self._save(state)
+        # For a local unkeyed SQLite run, _drive immediately records the
+        # initial running checkpoint before it executes any workflow nodes.
         try:
             return self._drive(state)
         finally:
             if execution_token is not None:
                 self._execution_ids.reset(execution_token)
 
+    def resolve_child_workflow(self, workflow_id, version):
+        from .control_plane import LocalControlPlane
+        control = LocalControlPlane(self.state_dir, storage=self._storage)
+        workflow, status = control.get_workflow_with_publication_status(workflow_id, version)
+        if status != "published":
+            raise ValueError("sub_workflow requires an exact published version")
+        return workflow
+
     def resume(
-        self, run_id: str, approved: bool = True, *, expected_state: Optional[RunState] = None
+        self, run_id: str, approved: bool = True, *, expected_state: Optional[RunState] = None, form=None, actor_id=None
     ) -> RunState:
         if expected_state is None:
             state = self._load(run_id)
@@ -309,7 +319,22 @@ class LocalExecutor:
 
         workflow = state["workflow"]
         node = self._node_map(workflow)[state["current_node"]]
-        next_node = node.get("on_success") if approved else node.get("on_failure")
+        from .control_plane import _current_waiting_sequence
+        if state["execution"].get("wait"):
+            raise ValueError("run requires its matching signal or timer")
+        grouped = state["execution"].get("group", {}).get("waiting_child")
+        verdict = None
+        if workflow.get("schema_version") == "0.3.0" and ("form_schema" in node or "quorum" in node):
+            from .engine.signals import record_vote
+            sequence = _current_waiting_sequence(state)
+            state, decision = record_vote(self, run_id, node, sequence, actor_id, approved, form)
+            if decision is None:
+                return state
+            approved = decision
+            verdict = state["execution"]["gate_votes"][str(sequence)]
+        elif form is not None and not grouped:
+            raise ValueError("gate has no declared approval form")
+        next_node = node.get("on_success") if approved or grouped else node.get("on_failure")
         if not isinstance(next_node, str):
             raise ValueError(f"run {run_id} cannot resume from {node['id']}")
 
@@ -333,6 +358,39 @@ class LocalExecutor:
                 "execution": "enforced",
                 "timestamp": self._now(),
             }
+            if grouped:
+                frame = state["execution"]["group"]
+                parent_seq = _current_waiting_sequence(state)
+                child_seq = frame["waiting_sequence"]
+                child = self.get_run(grouped)
+                if _current_waiting_sequence(child) != child_seq:
+                    self._save(state)
+                    raise ExecutionFencedError("child approval gate changed")
+                try:
+                    child = self.resume(grouped, approved, form=form, actor_id=actor_id, expected_state=child)
+                except (ValueError, PermissionError):
+                    self._save(state)
+                    raise
+                votes = child["execution"].get("gate_votes", {}).get(str(child_seq))
+                if votes:
+                    parent_votes = state["execution"].setdefault("gate_votes", {})
+                    prior_votes = parent_votes.get(str(parent_seq), {}).get("votes", {})
+                    parent_votes[str(parent_seq)] = copy.deepcopy(votes)
+                    if actor_id in votes["votes"] and actor_id not in prior_votes:
+                        self._event(state, "gate_vote_recorded", node["id"], {"actor_id": actor_id,
+                                    "approved": approved, "waiting_sequence": parent_seq, "child_run_id": grouped})
+                    if "decision" not in votes:
+                        self._save(state)
+                        return state
+                self._event(state, "human_gate_resumed", node["id"],
+                            {"approved": votes["decision"] if votes else approved, "child_run_id": grouped})
+                state["status"] = "running"
+                self._save(state)
+                return self._drive(state)
+            if verdict:
+                result["output"] = {"forms": {actor: vote["form"] for actor, vote in verdict["votes"].items()},
+                                    "approved": approved}
+                state["context"].setdefault("approvals", {})[node["id"]] = result["output"]
             if node.get("type") == "human_gate":
                 result["connector"] = connector_ref(node.get("connector") or {"id": "manual", "kind": "manual"})
             state["node_results"][node["id"]] = result
@@ -352,7 +410,8 @@ class LocalExecutor:
             timed_out = self._fail_if_expired(state, ("workflow_timeout",))
             if timed_out is not None:
                 return timed_out
-            state["current_node"] = next_node
+            if not self._transition(state, next_node, "next" if approved else "failure"):
+                return state
             self._clear_execution_window(state)
             self._save(state)
             if state["status"] == "cancelled":
@@ -362,19 +421,36 @@ class LocalExecutor:
             if execution_token is not None:
                 self._execution_ids.reset(execution_token)
 
+    def resume_from_checkpoint(self, run_id):
+        from .engine.checkpoints import resume_checkpoint
+        return resume_checkpoint(self, self.get_run(run_id))
+
+    def deliver_signal(self, run_id, signal, payload, expected_waiting_sequence):
+        from .engine.signals import wake
+        return wake(self, self.get_run(run_id), "wait_signal", expected_waiting_sequence,
+                    signal=signal, payload=payload)
+
+    def wake_timer(self, run_id, expected_waiting_sequence, *, now=None):
+        from .engine.signals import wake
+        return wake(self, self.get_run(run_id), "timer", expected_waiting_sequence, now=now)
+
     def cancel(self, run_id: str) -> RunState:
         """Request durable cancellation and apply it immediately when safely waiting."""
 
         state, _ = self.request_cancel(run_id)
         return state
 
-    def request_cancel(self, run_id: str):
+    def request_cancel(self, run_id: str, *, on_request=None):
         """Return cancellation state plus whether this call created the request."""
 
         guard = self._current_execution_guard()
-        return self.store.request_cancellation(
+        outcome = self.store.request_cancellation(
             run_id, **({"execution_guard": guard} if guard is not None else {}),
+            **({"on_request": on_request} if on_request else {}),
         )
+        from .engine.io_window import cancel
+        cancel((str(self.state_dir.resolve()), run_id))
+        return outcome
 
     def list_runs(self, limit: Optional[int] = None) -> List[RunState]:
         states = self.store.list() if limit is None else self.store.list_bounded(limit)
@@ -500,7 +576,15 @@ class LocalExecutor:
         if state.get("status") == "cancelled":
             return state
         workflow = state["workflow"]
-        node_map = self._node_map(workflow)
+        graph = self._graph_for(workflow)
+        scope = self._active_graph.set(graph)
+        try:
+            return self._drive_nodes(state, workflow, graph)
+        finally:
+            self._active_graph.reset(scope)
+
+    def _drive_nodes(self, state, workflow, graph):
+        node_map = graph.nodes
         state["status"] = "running"
         self._start_workflow_window(state)
         self._start_execution_window(state)
@@ -508,28 +592,46 @@ class LocalExecutor:
         if state["status"] == "cancelled":
             return state
 
-        cancelled = self._cancel_if_requested(state)
-        if cancelled is not None:
-            return cancelled
-
         visit_limit = len(node_map) + 1
-        for _ in range(visit_limit):
-            cancelled = self._cancel_if_requested(state)
-            if cancelled is not None:
-                return cancelled
+        for visit in range(visit_limit):
+            current_id = state["current_node"]
+            if state["execution"].get("stop_at") == current_id:
+                state["status"] = "completed"
+                self._event(state, "branch_completed", current_id)
+                self._save(state)
+                return state
+            node = node_map[current_id]
+            node_type = node.get("type")
+            # Pure in-memory steps have no external effects. Poll at every
+            # enforced node and at least every 16 visits within a long batch.
+            if visit % 16 == 0 or _execution_kind(node) != "descriptive":
+                cancelled = self._cancel_if_requested(state)
+                if cancelled is not None:
+                    return cancelled
             timed_out = self._fail_if_expired(state, ("workflow_timeout", "execution_timeout"))
             if timed_out is not None:
                 return timed_out
             self._ensure_execution_active(state)
-            current_id = state["current_node"]
-            node = node_map[current_id]
-            node_type = node.get("type")
             self._start_node_window(state, node)
             # No new visit has started yet. Keep the result of a previous visit, if any.
             unstarted = None if current_id in state["node_results"] else {"title": node.get("title", current_id)}
             timed_out = self._fail_if_expired(state, ("node_timeout",), node_result=unstarted)
             if timed_out is not None:
                 return timed_out
+
+            if workflow.get("schema_version") == "0.3.0" and node.get("guard") is not None:
+                guard = node["guard"]
+                if isinstance(guard, str):
+                    guard = graph.guards[guard]
+                if not self._guard_allows(state, guard):
+                    return state
+
+            if workflow.get("schema_version") == "0.3.0" and node_type in {"parallel", "for_each", "sub_workflow"}:
+                from .engine.dag_runner import execute_group
+                stopped = execute_group(self, state, node)
+                if stopped is not None:
+                    return stopped
+                continue
 
             if node_type == "end":
                 state["status"] = "completed"
@@ -560,9 +662,10 @@ class LocalExecutor:
             if node_type == "decision":
                 self._event(state, "node_started", current_id)
                 try:
-                    if workflow.get("schema_version") != "0.2.0":
+                    if workflow.get("schema_version") not in ("0.2.0", "0.3.0"):
                         raise ValueError("unsupported decision version")
-                    target, branch_index = evaluate_decision(node, data_context(state))
+                    conditions = (branch["when"] for branch in node["branches"])
+                    target, branch_index = evaluate_decision(node, predicate_context(state, conditions))
                     if not isinstance(target, str) or target not in node_map:
                         raise ValueError("decision target unavailable")
                 except (KeyError, ValueError, TypeError):
@@ -577,9 +680,15 @@ class LocalExecutor:
                 }
                 self._event(state, "decision_evaluated", current_id, {"branch_index": branch_index})
                 self._event(state, "node_completed", current_id)
-                state["current_node"] = target
+                label = "default" if branch_index is None else f"branch_{branch_index}"
+                if not self._transition(state, target, label):
+                    return state
                 self._save(state)
                 continue
+
+            if workflow.get("schema_version") == "0.3.0" and node_type in {"wait_signal", "timer"}:
+                from .engine.signals import suspend
+                return suspend(self, state, node)
 
             if node_type == "human_gate":
                 state["status"] = "waiting"
@@ -599,13 +708,13 @@ class LocalExecutor:
                     return finished
                 continue
 
-            self._event(state, "node_started", current_id)
+            self._event(state, "node_started", current_id, node=node)
             state["node_results"][current_id] = {
                 "status": "completed",
                 "title": node.get("title", current_id),
                 "timestamp": self._now(),
             }
-            self._event(state, "node_completed", current_id)
+            self._event(state, "node_completed", current_id, node=node)
 
             next_node = node.get("on_success")
             if not isinstance(next_node, str) or next_node not in node_map:
@@ -616,8 +725,14 @@ class LocalExecutor:
                 self._save(state)
                 return state
 
-            state["current_node"] = next_node
-            self._save(state)
+            if not self._transition(state, next_node, "next"):
+                return state
+            # Descriptive steps have no external effects. Their events can be
+            # committed together at the next enforced boundary. The
+            # last visits retain a checkpoint for fence and cancellation races.
+            if (visit + 1 == visit_limit
+                    or (node_type != "start" and _execution_kind(node) != "descriptive")):
+                self._save(state)
 
         # The final visit's result and transition are already durable. The
         # current node is the *next* visit; do not start it or change its result.
@@ -660,18 +775,15 @@ class LocalExecutor:
         workflow = state.get("workflow")
         policy = effective_retry_policy(node.get("retry"), workflow.get("policies") if isinstance(workflow, dict) else None)
         max_attempts, backoff_ms = policy["max_attempts"], policy["backoff_ms"]
-        self._event(
-            state,
-            "node_started",
-            current_id,
-            {"max_attempts": max_attempts, "backoff_ms": backoff_ms},
-        )
-        last_error = ""
+        retry = state["execution"].get("retry", {})
+        if not retry:
+            self._event(state, "node_started", current_id, {"max_attempts": max_attempts, "backoff_ms": backoff_ms})
+        last_error = retry.get("last_error", "")
         connector_result: Dict[str, Any] = {}
         attempts = 0
         recovered = False
 
-        for attempt in range(1, max_attempts + 2):
+        for attempt in range(retry.get("next_attempt", 1), max_attempts + 2):
             cancelled = self._cancel_if_requested(state)
             if cancelled is not None:
                 return cancelled
@@ -694,13 +806,28 @@ class LocalExecutor:
                 return state
             self._ensure_execution_active(state)
             try:
-                if ref["kind"] == "agent" and state["workflow"].get("schema_version") != "0.2.0":
+                if ref["kind"] == "agent" and state["workflow"].get("schema_version") not in ("0.2.0", "0.3.0"):
                     raise ConnectorExecutionError("agent requires Workflow DSL 0.2.0")
-                connector_result = self.connector_runtime.execute_connector(
-                    node,
-                    credential_provider=self.credential_provider,
-                    context=_connector_context(state, current_id),
-                )
+                from .engine.io_window import bind
+                execution = state["execution"]
+                deadlines = [execution[k] for k in ("deadline_at", "node_deadline_at", "workflow_deadline_at", "parent_deadline_at")
+                             if execution.get(k)]
+                remaining = (min(map(_parse_timestamp, deadlines)) - _parse_timestamp(self._now())).total_seconds() if deadlines else None
+                ancestors = [state["run_id"], *execution.get("ancestors", [])]
+                keys = [(str(self.state_dir.resolve()), key) for key in ancestors]
+                with bind(keys, remaining, lambda roots=ancestors: any(self.store.cancellation_requested(key) for key in roots)):
+                    connector_result = self.connector_runtime.execute_connector(
+                        node, credential_provider=self.credential_provider, context=_connector_context(state, node),
+                    )
+            except ConnectorCancelled:
+                self._event(state, "connector_cancelled", current_id, {
+                    "connector_id": ref["id"], "connector_kind": ref["kind"], "connector_status": "unknown",
+                    "attempt": attempt, "max_attempts": max_attempts,
+                })
+                cancelled = self._cancel_if_requested(state)
+                if cancelled is not None:
+                    return cancelled
+                raise
             except ConnectorExecutionError as error:
                 connector_result = {
                     "status": "failed",
@@ -750,6 +877,10 @@ class LocalExecutor:
                         "error": last_error,
                     },
                 )
+            if attempt <= max_attempts and backoff_ms and state["workflow"].get("schema_version") == "0.3.0":
+                from .engine.signals import suspend
+                state["execution"]["retry"] = {"next_attempt": attempt + 1, "last_error": last_error}
+                return suspend(self, state, node, retry_ms=backoff_ms)
             self._save(state)
             if state.get("status") == "cancelled":
                 return state
@@ -762,6 +893,7 @@ class LocalExecutor:
                 if timed_out is not None:
                     return timed_out
 
+        state["execution"].pop("retry", None)
         result_status = str(connector_result.get("status", "failed"))
         external_metadata_policy = _external_metadata_policy(
             self.connector_runtime, ref
@@ -772,7 +904,7 @@ class LocalExecutor:
             external_metadata_policy,
         )
         agent_registered = getattr(self.connector_runtime, "is_agent_connector", lambda connector_id: False)
-        if (state["workflow"].get("schema_version") == "0.2.0" and ref["kind"] == "agent"
+        if (state["workflow"].get("schema_version") in ("0.2.0", "0.3.0") and ref["kind"] == "agent"
                 and agent_registered(ref["id"]) and connector_result.get("agent_output_validated") is True
                 and result_status == "completed"):
             durable_output = copy.deepcopy(connector_result["output"])
@@ -785,6 +917,10 @@ class LocalExecutor:
             audit_summary = _durable_external_metadata(
                 audit_summary, external_metadata_policy
             )
+        if ref["id"] in getattr(self.connector_runtime, "profiles", {}):
+            usage = connector_result.get("usage") or {}
+            audit_summary = {k: usage[k] for k in ("input_tokens", "output_tokens", "cost_microusd")
+                             if type(usage.get(k)) is int and usage[k] >= 0}
         node_result = {
             "status": result_status,
             "title": node.get("title", current_id),
@@ -887,13 +1023,35 @@ class LocalExecutor:
             self._save(state)
             return state
 
-        state["current_node"] = next_node
+        label = "next" if result_status == "completed" else "fallback" if node_result.get("fallback_target") else "failure"
+        if not self._transition(state, next_node, label):
+            return state
         self._save(state)
         return None
 
+    def _guard_allows(self, state, condition):
+        if condition_matches(condition, predicate_context(state, [condition])):
+            return True
+        state.update(status="failed", error_code="guard_denied", error="workflow guard denied the transition")
+        self._clear_execution_window(state)
+        self._clear_workflow_window(state)
+        self._event(state, "run_failed", state["current_node"], {"error_code": "guard_denied"})
+        self._save(state)
+        return False
+
+    def _transition(self, state, target, label):
+        workflow = state["workflow"]
+        if workflow.get("schema_version") == "0.3.0":
+            for condition in self._graph_for(workflow).conditions(state["current_node"], target, label):
+                if not self._guard_allows(state, condition):
+                    return False
+        state["current_node"] = target
+        return True
+
     def _cancel_if_requested(self, state: RunState):
         run_id = str(state.get("run_id", ""))
-        if not run_id or not self.store.cancellation_requested(run_id):
+        ancestors = state.get("execution", {}).get("ancestors", [])
+        if not run_id or not any(self.store.cancellation_requested(key) for key in (run_id, *ancestors)):
             return None
         if str(state.get("status", "")) in {
             "completed",
@@ -911,13 +1069,15 @@ class LocalExecutor:
         self.store.mark_cancellation_applied(run_id)
         return state
 
-    def _event(self, state: RunState, event_type: str, node_id: str, extra: Optional[Dict[str, Any]] = None) -> None:
+    def _event(self, state: RunState, event_type: str, node_id: str, extra: Optional[Dict[str, Any]] = None,
+               *, node=None) -> None:
         event: Dict[str, Any] = {
             "type": event_type,
             "node_id": node_id,
             "timestamp": self._now(),
         }
-        node = self._node_map(state["workflow"]).get(node_id)
+        if node is None:
+            node = self._node_map(state["workflow"]).get(node_id)
         if node:
             event["execution"] = _execution_kind(node)
         if extra:
@@ -928,56 +1088,22 @@ class LocalExecutor:
         return str(self._clock())
 
     def _start_execution_window(self, state: RunState) -> None:
-        execution = state.get("execution")
-        if not isinstance(execution, dict):
-            execution = {
-                "timeout_ms": _execution_timeout_ms(state.get("workflow", {})),
-                "started_at": "",
-                "deadline_at": "",
-                "workflow_timeout_ms": _workflow_timeout_ms(state.get("workflow", {})),
-                "workflow_started_at": "",
-                "workflow_deadline_at": "",
-                "node_timeout_ms": 0,
-                "node_id": "",
-                "node_started_at": "",
-                "node_deadline_at": "",
-            }
-            state["execution"] = execution
-        timeout_ms = _non_negative_int(execution.get("timeout_ms"))
-        if timeout_ms <= 0 or str(execution.get("deadline_at", "")):
-            return
-        started_at = self._now()
-        execution["started_at"] = started_at
-        execution["deadline_at"] = _deadline_after(started_at, timeout_ms)
+        execution = _execution_window(state)
+        timeout = _non_negative_int(execution.get("timeout_ms"))
+        if timeout and not str(execution.get("deadline_at", "")):
+            started = self._now()
+            execution.update(started_at=started, deadline_at=_deadline_after(started, timeout))
 
     def _start_workflow_window(self, state: RunState) -> None:
-        execution = state.get("execution")
-        if not isinstance(execution, dict):
-            execution = {
-                "timeout_ms": _execution_timeout_ms(state.get("workflow", {})),
-                "started_at": "",
-                "deadline_at": "",
-                "workflow_timeout_ms": _workflow_timeout_ms(state.get("workflow", {})),
-                "workflow_started_at": "",
-                "workflow_deadline_at": "",
-                "node_timeout_ms": 0,
-                "node_id": "",
-                "node_started_at": "",
-                "node_deadline_at": "",
-            }
-            state["execution"] = execution
-        execution.setdefault(
-            "workflow_timeout_ms",
-            _workflow_timeout_ms(state.get("workflow", {})),
-        )
-        execution.setdefault("workflow_started_at", "")
-        execution.setdefault("workflow_deadline_at", "")
-        timeout_ms = _non_negative_int(execution.get("workflow_timeout_ms"))
-        if timeout_ms <= 0 or str(execution.get("workflow_deadline_at", "")):
-            return
-        started_at = str(execution.get("workflow_started_at", "")) or self._now()
-        execution["workflow_started_at"] = started_at
-        execution["workflow_deadline_at"] = _deadline_after(started_at, timeout_ms)
+        execution = _execution_window(state)
+        if "workflow_timeout_ms" not in execution:
+            execution["workflow_timeout_ms"] = _workflow_timeout_ms(state.get("workflow"))
+        started = execution.setdefault("workflow_started_at", "")
+        deadline = execution.setdefault("workflow_deadline_at", "")
+        timeout = _non_negative_int(execution["workflow_timeout_ms"])
+        if timeout and not str(deadline):
+            started = str(started) or self._now()
+            execution.update(workflow_started_at=started, workflow_deadline_at=_deadline_after(started, timeout))
 
     def _clear_execution_window(self, state: RunState) -> None:
         execution = state.get("execution")
@@ -1031,6 +1157,8 @@ class LocalExecutor:
         for code in codes:
             deadline_key, budget_key, reason = DEADLINES[code]
             deadline = str(execution.get(deadline_key, ""))
+            if code == "workflow_timeout" and execution.get("parent_deadline_at"):
+                deadline = min(filter(None, [deadline, execution["parent_deadline_at"]]), key=_parse_timestamp)
             if not deadline:
                 continue
             try:
@@ -1055,6 +1183,13 @@ class LocalExecutor:
         return None
 
     def _save(self, state: RunState) -> None:
+        if state["workflow"].get("schema_version") == "0.3.0":
+            from .engine.checkpoints import active_job
+            if active_job.get():
+                state["execution"]["job_id"] = active_job.get()
+        if state["status"] == "failed" and state["workflow"].get("schema_version") == "0.3.0":
+            from .engine.checkpoints import compensate
+            compensate(self, state)
         node_map = self._node_map(state["workflow"])
         for node_id, result in state.get("node_results", {}).items():
             if node_id in node_map:
@@ -1068,7 +1203,7 @@ class LocalExecutor:
                 **({"execution_guard": guard} if guard is not None else {}),
             )
             return
-        self.store.save(state)
+        self.store.save(state, append_events=True)
 
     def _ensure_execution_active(self, state: RunState) -> None:
         run_id = str(state.get("run_id", ""))
@@ -1084,9 +1219,26 @@ class LocalExecutor:
     def _load(self, run_id: str) -> RunState:
         return self.store.load(run_id)
 
-    @staticmethod
-    def _node_map(workflow: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
-        return {node["id"]: node for node in workflow.get("nodes", [])}
+    def _graph_for(self, workflow):
+        active = self._active_graph.get()
+        return active if active is not None and active.workflow is workflow else WorkflowGraph(workflow)
+
+    def _node_map(self, workflow: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+        return self._graph_for(workflow).nodes
+
+
+def _execution_fields(workflow):
+    return {
+        "timeout_ms": _execution_timeout_ms(workflow), "started_at": "", "deadline_at": "",
+        "workflow_timeout_ms": _workflow_timeout_ms(workflow), "workflow_started_at": "", "workflow_deadline_at": "",
+        "node_timeout_ms": 0, "node_id": "", "node_started_at": "", "node_deadline_at": "",
+    }
+
+
+def _execution_window(state):
+    if not isinstance(state.get("execution"), dict):
+        state["execution"] = _execution_fields(state.get("workflow"))
+    return state["execution"]
 
 
 def _durable_connector_failure(ref: Dict[str, str], error: object) -> str:
@@ -1101,17 +1253,28 @@ def _execution_kind(node: Dict[str, Any]) -> str:
     return "descriptive" if node.get("type") in {"step", "verification", "instruction"} else "enforced"
 
 
-def _connector_context(state: RunState, node_id: str) -> Dict[str, Any]:
+def _connector_context(state: RunState, node: dict) -> Dict[str, Any]:
     durable = state.get("context", {})
-    context = copy.deepcopy(durable) if isinstance(durable, dict) else {}
-    if state.get("workflow", {}).get("schema_version") == "0.2.0":
-        context.update(data_context(state))
+    context = dict(durable) if isinstance(durable, dict) else {}
+    if state.get("workflow", {}).get("schema_version") in ("0.2.0", "0.3.0"):
+        binding = node.get("connector", {})
+        dependencies = None
+        if binding.get("kind") == "agent":
+            dependencies = node.get("requires", ())
+        elif binding.get("id") in BUILTIN_CONNECTOR_IDS:
+            dependencies = ()
+        context.update(data_context(state, dependencies, detached=False))
+    context = copy.deepcopy(context)
     context["_execution"] = {
         "workflow_id": str(state.get("workflow_id", "")),
         "workflow_version": str(state.get("workflow_version", "")),
         "run_id": str(state.get("run_id", "")),
-        "node_id": str(node_id),
+        "node_id": node["id"],
     }
+    approved = [key for key, result in state.get("node_results", {}).items()
+                if result.get("status") == "approved" and result.get("approved") is True]
+    if approved:
+        context["_execution"]["approved_gates"] = approved
     return context
 
 
@@ -1120,70 +1283,15 @@ def _now() -> str:
 
 
 def _execution_timeout_ms(workflow: object) -> int:
-    if not isinstance(workflow, dict):
-        return 0
-    policies = workflow.get("policies")
-    if policies is None:
-        return 0
-    if not isinstance(policies, dict):
-        raise ValueError("workflow.policies must be an object")
-    if "default_timeout_ms" not in policies:
-        return 0
-    value = policies.get("default_timeout_ms")
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or value < 0
-        or value > MAX_ACTIVE_TIMEOUT_MS
-    ):
-        raise ValueError(
-            "policies.default_timeout_ms must be an integer between 0 and "
-            f"{MAX_ACTIVE_TIMEOUT_MS}"
-        )
-    return value
+    return policy_timeout(workflow, "default_timeout_ms", MAX_ACTIVE_TIMEOUT_MS)
 
 
 def _workflow_timeout_ms(workflow: object) -> int:
-    if not isinstance(workflow, dict):
-        return 0
-    policies = workflow.get("policies")
-    if policies is None:
-        return 0
-    if not isinstance(policies, dict):
-        raise ValueError("workflow.policies must be an object")
-    if "workflow_timeout_ms" not in policies:
-        return 0
-    value = policies.get("workflow_timeout_ms")
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or value < 0
-        or value > MAX_WORKFLOW_TIMEOUT_MS
-    ):
-        raise ValueError(
-            "policies.workflow_timeout_ms must be an integer between 0 and "
-            f"{MAX_WORKFLOW_TIMEOUT_MS}"
-        )
-    return value
+    return policy_timeout(workflow, "workflow_timeout_ms", MAX_WORKFLOW_TIMEOUT_MS)
 
 
 def _node_timeout_ms(node: object) -> int:
-    """Return the validated active timeout for one node, or zero when absent."""
-
-    if not isinstance(node, dict) or "timeout_ms" not in node:
-        return 0
-    value = node.get("timeout_ms")
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or value < 0
-        or value > MAX_NODE_TIMEOUT_MS
-    ):
-        raise ValueError(
-            "node.timeout_ms must be an integer between 0 and "
-            f"{MAX_NODE_TIMEOUT_MS}"
-        )
-    return value
+    return milliseconds(node.get("timeout_ms", 0), MAX_NODE_TIMEOUT_MS, "node.timeout_ms") if isinstance(node, dict) else 0
 
 
 def _parse_timestamp(value: str) -> datetime:

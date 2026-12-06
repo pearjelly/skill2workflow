@@ -9,16 +9,18 @@ permissions:
 
 jobs:
   test:
-    name: test (Python ${{ matrix.python-version }})
+    name: test (Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.14"]
+        python-version: ["3.10", "3.12", "3.14"]
+        shard: [1, 2]
         include:
-          # Python 3.9 has no setup-python build for Ubuntu 26.04.
-          - python-version: "3.9"
+          - python-version: "3.12"
+            os: ubuntu-latest
+          - python-version: "3.10"
             os: ubuntu-24.04
           - python-version: "3.14"
             os: ubuntu-latest
@@ -29,17 +31,69 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: ${{ matrix.python-version }}
-      - run: PYTHONPATH=src python -m unittest discover -s tests -v
-      - run: python scripts/skill_corpus_benchmark.py --min-accuracy 1 --max-false-human-gates 0 --min-enforced-ratio 0.25
-      - run: python -m py_compile src/skill2workflow/*.py
-      - run: python scripts/package_smoke.py --work-dir /tmp/skill2workflow-package-smoke
-      - run: python scripts/security_boundary_smoke.py --work-dir /tmp/skill2workflow-security-ci
-      - run: python scripts/observability_smoke.py --work-dir /tmp/skill2workflow-observability-ci
-      - run: python scripts/observability_rules_smoke.py
-      - run: python scripts/observability_dashboard_smoke.py
-      - run: python scripts/service_boundary_smoke.py --work-dir /tmp/skill2workflow-service-boundary-ci
-      - run: python scripts/secret_hygiene.py examples/workflows
-      - run: python scripts/secret_hygiene.py --repository-root .
+      - run: python -m pip install --require-hashes -r requirements-runtime.txt
+      - run: python -m pip install -r requirements-dev.txt
+      - if: matrix.python-version != '3.14'
+        run: PYTHONPATH=src python scripts/test_suite.py --workers 4 --shard ${{ matrix.shard }} 2
+      - if: matrix.python-version == '3.14'
+        name: Unit tests and branch coverage
+        env:
+          PYTHONPATH: src
+          COVERAGE_FILE: ${{ runner.temp }}/branch-coverage
+        run: |
+          python -m pip install '.[otel,oidc,postgres]'
+          python scripts/test_suite.py --workers 4 --shard ${{ matrix.shard }} 2 --coverage-file "$COVERAGE_FILE"
+          python -m coverage combine "${{ runner.temp }}"
+          mv "$COVERAGE_FILE" "$COVERAGE_FILE.${{ matrix.shard }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.python-version == '3.14'
+        with:
+          name: branch-data-${{ matrix.shard }}
+          path: ${{ runner.temp }}/branch-coverage.${{ matrix.shard }}
+          if-no-files-found: error
+          retention-days: 1
+      - if: matrix.shard == 1
+        name: Corpus, service and credential boundaries
+        run: |
+          python scripts/skill_corpus_benchmark.py --min-accuracy 1 --max-false-human-gates 0 --min-enforced-ratio 0.25
+          python scripts/security_boundary_smoke.py --work-dir /tmp/skill2workflow-security-ci
+          python scripts/service_boundary_smoke.py --work-dir /tmp/skill2workflow-service-boundary-ci
+          python -m compileall -q src/skill2workflow
+      - if: matrix.shard == 2
+        name: Metrics, observability and repository hygiene
+        run: |
+          python scripts/observability_smoke.py --work-dir /tmp/skill2workflow-observability-ci
+          python scripts/observability_rules_smoke.py
+          python scripts/observability_dashboard_smoke.py
+          python scripts/secret_hygiene.py examples/workflows
+          python scripts/secret_hygiene.py --repository-root .
+
+  branch-coverage:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: branch-data-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/shards
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Verify combined branch coverage against the baseline
+        env:
+          COVERAGE_FILE: ${{ runner.temp }}/branch-coverage
+        run: |
+          test -s "${{ runner.temp }}/shards/branch-coverage.1"
+          test -s "${{ runner.temp }}/shards/branch-coverage.2"
+          python -m coverage combine "${{ runner.temp }}/shards"
+          python -m coverage json -o "${{ runner.temp }}/branches.json"
+          python scripts/refactor_gates.py --coverage "${{ runner.temp }}/branches.json"
 
   code-quality:
     name: lint and core types
@@ -52,10 +106,46 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
+      - run: python -m pip install --require-hashes -r requirements-runtime.txt
       - run: python -m pip install -r requirements-dev.txt
       - run: ruff check src scripts tests
       - run: mypy
+      - run: python scripts/export_contracts.py --check
+      - name: Export the standalone OpenAPI document
+        run: python scripts/export_contracts.py --openapi "${{ runner.temp }}/openapi.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: skill2workflow-openapi
+          path: ${{ runner.temp }}/openapi.json
+          if-no-files-found: error
       - run: PYTHONPATH=src python -m unittest tests.test_schema_conformance -v
+
+  integrations:
+    name: PostgreSQL failover, OIDC and traced crash recovery
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: workflow_test
+          POSTGRES_USER: workflow_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      HALFBEAK_TEST_POSTGRES_DSN: postgresql://workflow_test@127.0.0.1/workflow_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --require-hashes -r requirements-runtime.txt
+      - run: python -m pip install '.[postgres,otel,oidc]'
+      - run: python -m unittest -v tests.test_postgres_jobs tests.test_api_access tests.test_trace_context tests.e2e.test_assisted_workflow tests.e2e.test_checkpoint_recovery
 
   systemd-verify:
     name: systemd unit verification
@@ -68,6 +158,7 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
+      - run: python -m pip install --require-hashes -r requirements-runtime.txt
       - run: python scripts/systemd_service_smoke.py --work-dir /tmp/skill2workflow-systemd-service-ci --systemd-analyze-verify
 
   docker-service:
@@ -91,6 +182,7 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
+      - run: python -m pip install --require-hashes -r requirements-runtime.txt
       - run: python scripts/backup_restore_smoke.py --work-dir /tmp/skill2workflow-backup-ci
       - run: python scripts/state_upgrade_smoke.py --work-dir /tmp/skill2workflow-state-upgrade-ci
       - run: python scripts/retention_smoke.py --work-dir /tmp/skill2workflow-retention-ci
@@ -112,10 +204,10 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
+      - run: python -m pip install --require-hashes -r requirements-runtime.txt
       - run: python scripts/pilot_playbook_smoke.py --work-dir /tmp/skill2workflow-pilot-ci
       - run: python scripts/pilot_scenario_pack_smoke.py --work-dir /tmp/skill2workflow-pilot-pack-ci
       - run: python scripts/external_connector_smoke.py --work-dir /tmp/skill2workflow-external-connector-ci
-      - run: python scripts/quickstart_smoke.py --work-dir /tmp/skill2workflow-quickstart-ci
       - run: python scripts/authoring_delivery_smoke.py --work-dir /tmp/skill2workflow-authoring-delivery-ci
       - run: python scripts/skill_version_smoke.py
 
@@ -130,10 +222,62 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
-      - run: node --test tests/test_*.cjs
-      - run: python scripts/package_smoke.py --work-dir /tmp/skill2workflow-package-artifact-ci
-      - run: python scripts/agent_connector_smoke.py --executable /tmp/skill2workflow-package-artifact-ci/venv/bin/skill2workflow
-      - run: python scripts/draft_input_ui_smoke.py --executable /tmp/skill2workflow-package-artifact-ci/venv/bin/skill2workflow --browser-module-tests
-      - run: python scripts/skill_compile_recovery_smoke.py --executable /tmp/skill2workflow-package-artifact-ci/venv/bin/skill2workflow --browser-module-tests
-      - run: python scripts/reproducible_build.py --work-dir /tmp/skill2workflow-reproducible-build-ci
+      - run: python -m pip install --require-hashes -r requirements-runtime.txt
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --prefix web
+      - run: npm run verify --prefix web
+      - name: Verify checked-in offline browser assets
+        run: |
+          git diff --exit-code -- web/assets
+          test -z "$(git ls-files --others --exclude-standard -- web/assets)"
+      - name: Qualify wheel and run installed quickstart
+        run: PYTHONPATH=src python -m unittest tests.e2e.test_installed_quickstart -v
+        env:
+          SKILL2WORKFLOW_QUICKSTART_E2E_PARENT: ${{ runner.temp }}
+      - name: Exercise the installed assisted-workflow and crash-recovery journey
+        run: '"${{ runner.temp }}/smoke/package/venv/bin/python" -I tests/compat/installed.py enterprise'
+      - name: Prepare Chrome for the installed workspace
+        run: |
+          if ! node --input-type=module <<'JS'
+          import { chromium } from "./web/node_modules/playwright/index.mjs";
+          const browser = await chromium.launch({ channel: "chrome", headless: true });
+          await browser.close();
+          JS
+          then
+            web/node_modules/.bin/playwright-cli install-browser --with-deps chrome
+          fi
+      - name: Verify the installed workspace with a real browser
+        run: |
+          "${{ runner.temp }}/smoke/package/venv/bin/python" -I scripts/editor_http_browser_smoke.py \
+            --playwright-cli "$GITHUB_WORKSPACE/web/node_modules/.bin/playwright-cli" --bundle-handoff
+          SKILL2WORKFLOW_PLAYWRIGHT_MODULE="$GITHUB_WORKSPACE/web/node_modules/playwright/index.mjs" \
+            "${{ runner.temp }}/smoke/package/venv/bin/python" -I tests/compat/installed.py browser
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: skill2workflow-wheelhouse-linux
+          path: |
+            ${{ runner.temp }}/smoke/package/wheelhouse/
+            ${{ runner.temp }}/smoke/package/release-artifact-sbom.json
+            ${{ runner.temp }}/smoke/package/release-artifact-manifest.json
+          if-no-files-found: error
+      - run: python scripts/agent_connector_smoke.py --executable "${{ runner.temp }}/smoke/package/venv/bin/skill2workflow"
+      - run: python scripts/draft_input_ui_smoke.py --executable "${{ runner.temp }}/smoke/package/venv/bin/skill2workflow" --browser-module-tests
+      - run: python scripts/skill_compile_recovery_smoke.py --executable "${{ runner.temp }}/smoke/package/venv/bin/skill2workflow" --browser-module-tests
       - run: python scripts/secret_hygiene.py --repository-root .
+
+  reproducibility:
+    name: independent fixed-epoch wheel builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - run: python scripts/reproducible_build.py --work-dir /tmp/skill2workflow-reproducible-build-ci

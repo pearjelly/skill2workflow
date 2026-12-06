@@ -38,6 +38,49 @@ class ServiceDoctorTests(TestCase):
         opener.assert_not_called()
         self.assertEqual(before, after)
 
+    def test_doctor_checks_tenant_startup_policy_without_opening_its_database(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            initialized = initialize_service_workspace(root / "runtime", port=0)
+            path = Path(initialized["config_file"])
+            config = json.loads(path.read_bytes())
+            policy = root / "access.json"
+            state = root / "tenant-state"
+            state.mkdir(mode=0o700)
+            secrets = root / "tenant-credentials"
+            secrets.mkdir(mode=0o700)
+            profile = root / "adapters.json"
+            notifications = root / "outbound.json"
+            workspace = {"state_dir": str(state), "credential_dir": str(secrets), "adapters_file": str(profile)}
+            access = {"workspaces": {"customer": workspace}}
+            policy.write_text(json.dumps(access))
+            policy.chmod(0o600)
+            config["auth"]["access_file"] = str(policy)
+            path.write_text(json.dumps(config))
+            for change, failed in (("missing profiles", "credentials"), ("invalid notification", "credentials"),
+                                   ("missing key", "auth"), ("missing state", "state")):
+                with self.subTest(change=change):
+                    if change == "invalid notification":
+                        profile.write_text("{}")
+                        profile.chmod(0o600)
+                        workspace["notifications_file"] = str(notifications)
+                        notifications.write_text("[]")
+                        notifications.chmod(0o600)
+                    elif change == "missing key":
+                        del workspace["notifications_file"]
+                        access["keys"] = [{"actor_id": "jane", "tenant_id": "customer", "role": "viewer",
+                                           "token_file": str(root / "private-missing-key")}]
+                    elif change == "missing state":
+                        del access["keys"]
+                        workspace["state_dir"] = str(root / "absent")
+                    policy.write_text(json.dumps(access))
+                    before = _workspace_snapshot(root)
+                    report = diagnose_service(path, check_bind=False)
+                    self.assertEqual(_workspace_snapshot(root), before)
+                    self.assertEqual(report["status"], "not_ready")
+                    self.assertEqual([c["id"] for c in report["checks"] if c["status"] == "failed"], [failed])
+                    self.assertNotIn(str(root), json.dumps(report))
+
     def test_running_service_mode_skips_only_the_bind_check(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / "runtime"
@@ -230,7 +273,10 @@ class ServiceDoctorTests(TestCase):
             config_file = Path(initialized["config_file"])
             service = RuntimeService(load_service_config(config_file))
             service._server.server_close()
-            (root / "state" / "control.sqlite3").write_bytes(b"not sqlite")
+            # Corrupt the active registry itself, including when its newest
+            # committed pages are still in the WAL.
+            with service.control_plane.store._connection() as connection:
+                connection.execute("drop table workflow_versions")
 
             corrupt = diagnose_service(config_file)
             with patch(

@@ -36,6 +36,17 @@ _MAX_RECEIPT_BYTES = 8 * 1024 * 1024
 _MISMATCH = "wheel does not match the expected release manifest"
 
 
+def locked_wheel_dependencies():
+    direct = (Path(__file__).resolve().parents[1] / "requirements-runtime.in").read_text().splitlines()
+    return {line.strip() for line in direct if line.strip() and not line.startswith("#")} | {
+        'PyJWT[crypto]<3,>=2.10; extra == "oidc"',
+        'psycopg[pool]>=3.2; extra == "postgres"',
+        'opentelemetry-api>=1.27; extra == "otel"',
+        'opentelemetry-sdk>=1.27; extra == "otel"',
+        'opentelemetry-exporter-otlp-proto-http>=1.27; extra == "otel"',
+    }
+
+
 def _assets(*paths: str):
     return frozenset("data/share/skill2workflow/" + path for path in paths)
 
@@ -80,8 +91,17 @@ _DATA_LAYOUTS = tuple(accumulate((ui | cli for ui, cli in _DATA_ADDITIONS), froz
 _MAINLINE_UI_LAYOUT = (_DATA_LAYOUTS[4] | _workflows("risk-routing")
                        | _assets("web/editor-helper.js"))
 _DATA_LAYOUTS += (_MAINLINE_UI_LAYOUT, _DATA_LAYOUTS[-1] | _MAINLINE_UI_LAYOUT | _skills("risk-routing"))
+_WORKSPACE_ASSETS = _assets("web/assets/workspace.css", "web/assets/workspace.js", "web/assets/licenses.md")
+_RETIRED_UI = _assets("web/control.css", "web/control.js", "web/app.js", "web/editor-helper.js",
+                      "web/input-review.js", "web/styles.css", *(f"web/vendor/litegraph-0.7.18/{name}"
+                        for name in ("LICENSE", "README.md", "litegraph.css", "litegraph.min.js")))
+_DATA_LAYOUTS += ((_DATA_LAYOUTS[-1] - _RETIRED_UI) | _WORKSPACE_ASSETS | _assets("schemas/openapi.json"),)
+_VENDOR_ASSET = _assets("web/assets/vendor.js")
+_DATA_LAYOUTS += (_DATA_LAYOUTS[-1] | _VENDOR_ASSET,)
+# Current wheels export OpenAPI from the same typed routes they execute.
+_DATA_LAYOUTS += (_DATA_LAYOUTS[-1] - _assets("schemas/openapi.json"),)
 PACKAGED_DATA_FILES = _DATA_LAYOUTS[-1]
-PACKAGED_UI_DATA_FILES = frozenset().union(_MAINLINE_UI_LAYOUT, *(ui for ui, _ in _DATA_ADDITIONS))
+PACKAGED_UI_DATA_FILES = frozenset().union(_VENDOR_ASSET, _WORKSPACE_ASSETS, _MAINLINE_UI_LAYOUT, *(ui for ui, _ in _DATA_ADDITIONS)) - _RETIRED_UI
 
 
 def _read_regular_bytes(path: Path, *, limit=None, expected_size=None):
@@ -154,7 +174,8 @@ def build_release_manifest(wheel: Path, *, expected_artifact=None) -> Dict[str, 
             if dist_info != f"{_PACKAGE_ROOT}-{version}.dist-info":
                 raise RuntimeError("wheel dist-info identity does not match metadata")
             runtime_dependencies = metadata.get_all("Requires-Dist") or []
-            if runtime_dependencies:
+            legacy = not runtime_dependencies and metadata.get("Requires-Python") == ">=3.9"
+            if not legacy and sorted(runtime_dependencies) != sorted(locked_wheel_dependencies()):
                 raise RuntimeError("wheel declares unexpected runtime dependencies")
 
             entries = []
@@ -180,7 +201,7 @@ def build_release_manifest(wheel: Path, *, expected_artifact=None) -> Dict[str, 
             "version": version,
             "requires_python": metadata.get("Requires-Python", ""),
             "license_expression": metadata.get("License-Expression", ""),
-            "runtime_dependencies": [],
+            "runtime_dependencies": sorted(runtime_dependencies),
             "wheel_tags": wheel_tags,
         },
         "files": entries,
@@ -311,7 +332,7 @@ def _validate_member_names(names: List[str]) -> None:
         or path.is_absolute()
         or not path.parts
         or any(part in ("", ".", "..") for part in path.parts)
-        for name, path in zip(names, paths)
+        for name, path in zip(names, paths, strict=True)
     ):
         raise RuntimeError("wheel contains an unsafe member path")
     if any(

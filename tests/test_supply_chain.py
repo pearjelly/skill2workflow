@@ -1,4 +1,6 @@
 import re
+
+import yaml
 from pathlib import Path
 from unittest import TestCase
 
@@ -32,14 +34,12 @@ class SupplyChainContractTests(TestCase):
 
     def test_workflows_use_read_only_permissions_and_bounded_jobs(self):
         for path in self._workflows():
-            workflow = path.read_text(encoding="utf-8")
-            job_count = workflow.count("    runs-on:")
-
-            self.assertIn("\npermissions:\n  contents: read\n", workflow, path)
-            self.assertGreater(job_count, 0, path)
-            self.assertEqual(
-                workflow.count("    timeout-minutes: 30"), job_count, path
-            )
+            workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+            self.assertEqual(workflow["permissions"], {"contents": "read"}, path)
+            self.assertTrue(workflow["jobs"], path)
+            for job in workflow["jobs"].values():
+                self.assertIn("runs-on", job)
+                self.assertIn(job["timeout-minutes"], range(1, 31), path)
 
     def test_checkout_does_not_persist_repository_credentials(self):
         for path in self._workflows():

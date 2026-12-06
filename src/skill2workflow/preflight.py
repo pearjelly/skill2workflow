@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+from .domain.pointers import MISSING as _MISSING, mapping_value as _json_pointer_get
 from ._array_index import bounded_array_index
 from ._http_target_review import http_review_document, local_url_correction, review_http_target
 from ._skill_source import recorded_skill_line, source_field_hint
@@ -24,6 +25,7 @@ from .connectors import (
     _normalize_http_credentials, _plain_unaliased_json_tree, _string_map,
     _validate_http_destination, _validate_http_request_metadata,
 )
+from .domain.pointers import from_tokens
 from .input_schema import InputSchemaValidationError, validate_trigger_input
 from .triggers import MAX_TRIGGER_INPUT_BYTES, normalize_trigger_input
 
@@ -400,7 +402,7 @@ def _http_mapping_failure(request, input_value):
     try:
         if not _plain_unaliased_json_tree(request):
             raise ConnectorExecutionError("HTTP mapping cannot be assessed safely")
-        _mapped_http_request(request, {"input": input_value})
+        _mapped_http_request(request, {"input": input_value}, check_only=True)
     except ConnectorExecutionError as error:
         return _http_mapping_error_code(str(error)), error.mapping_index
     return None, None
@@ -859,7 +861,7 @@ def _declared_input_field(
 def _input_location(path: Sequence[object]) -> str:
     if len(path) == 1:
         return "the input object"
-    pointer = "/" + "/".join(str(part).replace("~", "~0").replace("/", "~1") for part in path[1:])
+    pointer = from_tokens(path[1:])
     return _operator_text(json.dumps(pointer, ensure_ascii=False))
 
 
@@ -1032,29 +1034,6 @@ def _mapping_report(connector: object, input_value: Dict[str, object]) -> Dict[s
         "missing_required_indexes": missing_required,
         "missing_optional_indexes": missing_optional,
     }
-
-
-_MISSING = object()
-
-
-def _json_pointer_get(root: object, pointer: object) -> object:
-    if not isinstance(pointer, str) or not pointer.startswith("/"):
-        return _MISSING
-    current = root
-    for token in pointer.split("/")[1:]:
-        token = token.replace("~1", "/").replace("~0", "~")
-        if isinstance(current, dict):
-            if token not in current:
-                return _MISSING
-            current = current[token]
-        elif isinstance(current, list):
-            index = bounded_array_index(token, len(current))
-            if index is None:
-                return _MISSING
-            current = current[index]
-        else:
-            return _MISSING
-    return current
 
 
 def _safe_path(path: Sequence[object]) -> List[object]:

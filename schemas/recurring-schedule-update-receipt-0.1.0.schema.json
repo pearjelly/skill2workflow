@@ -1,20 +1,61 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://skill2workflow.dev/schemas/recurring-schedule-update-receipt-0.1.0.schema.json",
-  "title": "skill2workflow recurring schedule update receipt",
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["schema_version", "operation_id", "schedule_id", "previous_revision", "revision", "changed", "committed_at"],
-  "properties": {
-    "schema_version": {"const": "skill2workflow-recurring-schedule-update-receipt-0.1.0"},
-    "operation_id": {"type": "string", "minLength": 40, "maxLength": 40, "pattern": "^schedop_[0-9a-f]{32}$"},
-    "schedule_id": {"type": "string", "minLength": 1, "maxLength": 128},
-    "previous_revision": {"$ref": "#/$defs/revision"},
-    "revision": {"$ref": "#/$defs/revision"},
-    "changed": {"type": "boolean", "description": "True exactly when the previous and resulting revisions differ."},
-    "committed_at": {"type": "string", "format": "date-time", "minLength": 25, "maxLength": 25}
-  },
   "$defs": {
-    "revision": {"type": "string", "minLength": 41, "maxLength": 41, "pattern": "^schedrev_[0-9a-f]{32}$"}
-  }
+    "revision": {
+      "maxLength": 41,
+      "minLength": 41,
+      "pattern": "^schedrev_[0-9a-f]{32}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://skill2workflow.dev/schemas/recurring-schedule-update-receipt-0.1.0.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "changed": {
+      "title": "Changed",
+      "type": "boolean"
+    },
+    "committed_at": {
+      "format": "date-time",
+      "maxLength": 25,
+      "minLength": 25,
+      "title": "Committed At",
+      "type": "string"
+    },
+    "operation_id": {
+      "maxLength": 40,
+      "minLength": 40,
+      "pattern": "^schedop_[0-9a-f]{32}$",
+      "title": "Operation Id",
+      "type": "string"
+    },
+    "previous_revision": {
+      "$ref": "#/$defs/revision"
+    },
+    "revision": {
+      "$ref": "#/$defs/revision"
+    },
+    "schedule_id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "title": "Schedule Id",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "skill2workflow-recurring-schedule-update-receipt-0.1.0",
+      "title": "Schema Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "operation_id",
+    "schedule_id",
+    "previous_revision",
+    "revision",
+    "changed",
+    "committed_at"
+  ],
+  "title": "ScheduleUpdateReceipt",
+  "type": "object"
 }

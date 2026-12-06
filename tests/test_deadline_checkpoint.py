@@ -81,11 +81,12 @@ class DeadlineCheckpointTests(TestCase):
 
     def test_service_decision_reports_settled_failure_after_one_real_provider_write(self):
         clock, posts = _TestClock(), []
+        node_budget_ms = 5000
 
         class Receiver(_FixtureHandler):
             def do_POST(self):
                 posts.append(self.path)
-                clock.advance(10)
+                clock.advance(node_budget_ms + 1)
                 self.reply(201, b'{"private":"response"}')
 
         with TemporaryDirectory() as tmp, _service(Path(tmp)) as (svc, _, _, cfg), _serving(Receiver) as origin:
@@ -93,7 +94,9 @@ class DeadlineCheckpointTests(TestCase):
             c.executor._clock = clock
             c.executor.connector_runtime = ConnectorRuntime(http_allowed_origins=[origin])
             w = _plan(origin, "node_timeout", gated=True)
-            # Only the node budget is relevant in this simulated clock.
+            # The provider advances the executor clock. Give the real loopback
+            # transport time to deliver the request before that deadline fires.
+            next(node for node in w["nodes"] if node["id"] == "write")["timeout_ms"] = node_budget_ms
             w["policies"].pop("workflow_timeout_ms")
             c.publish_workflow(w)
             first = c.run_published_workflow("slow", "0.1.0")
@@ -116,12 +119,12 @@ class DeadlineCheckpointTests(TestCase):
             rc, text, err = _invoke(["service-run-events", rid, "--explain-stop", "--format", "text",
                                      "--service-url", url, "--auth-token-file", str(cfg.auth_token_file)])
             self.assertEqual((rc, err), (0, ""))
-            self.assertIn("node execution deadline (node.timeout_ms), 5 ms", text)
+            self.assertIn(f"node execution deadline (node.timeout_ms), {node_budget_ms} ms", text)
             self.assertIn("No connector finish recorded", text)
             rc, trace, err = _invoke(["show", rid, "--gate-trace", str(seq), "--format", "text",
                                       "--state-dir", str(cfg.state_dir), "--storage", "sqlite"])
             self.assertEqual((rc, err), (0, ""))
-            self.assertIn("node execution deadline (node.timeout_ms), 5 ms", trace)
+            self.assertIn(f"node execution deadline (node.timeout_ms), {node_budget_ms} ms", trace)
             self.assertIn("outcome unconfirmed", trace)
             self.assertEqual(_post(svc.server_address, route, body, token=AUTH_TOKEN),
                              (409, {"error": "run is not waiting"}))

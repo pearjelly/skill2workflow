@@ -1,0 +1,248 @@
+"""Offline JSON interchange for unified workspaces and historical JSON directories."""
+
+import hashlib
+import json
+import os
+import re
+from contextlib import closing, contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from . import schema
+from .._directory_publish import publish_directory
+from .._sqlite_access import sqlite_connection
+from .._json_values import unique_json_object
+from ..artifact_io import encode_workflow_artifact, read_workflow_artifact
+from ..backup import create_state_backup, _safe_relative_path, _validate_runtime_state
+from ..control_plane import LocalControlPlane, _safe_artifact_reference
+from ..schedules import MAX_SCHEDULE_FILE_BYTES, RecurringScheduleStore, normalize_schedule_definition
+from ..security.safe_io import read_stable_regular_file, stable_descriptor
+from ..state_layout import CURRENT_STATE_LAYOUT_VERSION, UNIFIED_DATABASE
+from ..storage import (_read_json_control_index, _read_json_run_state, _iter_bounded_audit_lines,
+                       _decode_audit_event, _retention_links, upgrade_run_checkpoints, validate_run_checkpoints)
+
+FORMAT = "skill2workflow-json-exchange-1"
+MAX_LINE = 32 * 1024 * 1024
+FILE = "state.jsonl"
+
+
+@contextmanager
+def _output(source, destination):
+    source, destination = Path(source), Path(destination)
+    if source.is_symlink() or not source.is_dir():
+        raise ValueError("state exchange requires an existing source directory")
+    if destination.exists() or destination.is_symlink() or destination.resolve().is_relative_to(source.resolve()):
+        raise ValueError("state exchange requires a new output outside the source directory")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".state-exchange-", dir=destination.parent) as tmp:
+        stage = Path(tmp)/"workspace"
+        stage.mkdir(mode=0o700)
+        yield source, stage
+        publish_directory(stage, destination, "state exchange output")
+
+
+def _tables(db):
+    tables = {}
+    for name in sorted(schema.table_names(db)):
+        if not re.fullmatch(r"[a-z_]+", name):
+            raise ValueError("unsupported table in state exchange")
+        tables[name] = list(schema.column_names(db, name))
+    return tables
+
+
+def export_json(source, destination):
+    with _output(source, destination) as (root, stage):
+        # Seal all domains while the source is stopped; export the verified copy.
+        sealed = stage.parent/"snapshot"
+        create_state_backup(root, sealed)
+        if not (sealed/UNIFIED_DATABASE).is_file():
+            raise ValueError("upgrade the split workspace before JSON export")
+        digest = hashlib.sha256()
+        with sqlite_connection(sealed / UNIFIED_DATABASE, mode="ro") as db, (stage/FILE).open("xb") as sink:
+            def write(record):
+                raw = json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()+b"\n"
+                if len(raw) > MAX_LINE:
+                    raise ValueError("state exchange record exceeds its byte limit")
+                sink.write(raw)
+                digest.update(raw)
+            tables = _tables(db)
+            write([FORMAT, tables])
+            for table in tables:
+                for row in db.execute(f'select * from "{table}"'):
+                    write(["row", table, row])
+            for (relative,) in db.execute("select artifact from workflow_versions order by record_key"):
+                if not _safe_artifact_reference(relative):
+                    raise ValueError("invalid workflow artifact reference")
+                write(["artifact", relative, read_workflow_artifact(sealed/relative)])
+            for record in _file_records(root):
+                write(record)
+            sink.write(json.dumps(["end", digest.hexdigest()]).encode()+b"\n")
+        (stage/FILE).chmod(0o600)
+    return {"status": "exported", "format": FORMAT}
+
+
+def _read_row(handle):
+    raw = handle.readline(MAX_LINE + 1)
+    if not raw or not raw.endswith(b"\n") or len(raw) > MAX_LINE:
+        raise ValueError("invalid or incomplete state exchange record")
+    try:
+        return raw, json.loads(raw.decode(), object_pairs_hook=unique_json_object)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid state exchange JSON record") from None
+
+
+def _restore_stream(root, stage, control):
+    with stable_descriptor(root/FILE, "state exchange", owner_only=False) as (fd, _), \
+            os.fdopen(os.dup(fd), "rb") as handle, sqlite_connection(control.store.db_path, mode="rw") as db:
+        schema.install(db, schema.JOBS + schema.NOTIFICATIONS)
+        _retention_links.initialize(db)
+        db.commit()
+        raw, header = _read_row(handle)
+        trusted = _tables(db)
+        if (not isinstance(header, list) or len(header) != 2 or header[0] != FORMAT or not isinstance(header[1], dict)
+                or not {"runs", "run_events", "workflow_versions", "audit_events"} <= header[1].keys() <= trusted.keys()):
+            raise ValueError("unrecognized state exchange schema")
+        inserts = {}
+        for table, fields in header[1].items():
+            projection = schema.column_projection(trusted[table], fields)
+            inserts[table] = f'insert into "{table}" ({projection}) values({",".join("?" for _ in fields)})'
+        db.execute("pragma foreign_keys=on")
+        db.execute("begin immediate")
+        db.execute("pragma defer_foreign_keys=on")
+        # Only use trigger DDL from our freshly initialized, trusted schema.
+        triggers = db.execute("select name,sql from sqlite_schema where type='trigger'").fetchall()
+        for name, _ in triggers:
+            db.execute(f'drop trigger "{name}"')
+        for table in header[1]:
+            db.execute(f'delete from "{table}"')
+        digest = hashlib.sha256(raw)
+        sequences = {}
+        while True:
+            raw, row = _read_row(handle)
+            if row == ["end", digest.hexdigest()] and not handle.read(1):
+                break
+            digest.update(raw)
+            if not isinstance(row, list) or len(row) != 3:
+                raise ValueError("invalid state exchange contents or checksum")
+            kind, key, value = row
+            if kind == "row" and isinstance(key, str) and key in header[1] and isinstance(value, list) and len(value) == len(trusted[key]):
+                if key == "sqlite_sequence":
+                    values = dict(zip(header[1][key], value, strict=True))
+                    table, sequence = values["name"], values["seq"]
+                    if not isinstance(table, str) or table not in trusted or type(sequence) is not int or sequence < 0 or table in sequences:
+                        raise ValueError("invalid SQLite sequence in state exchange")
+                    sequences[table] = sequence
+                    continue
+                db.execute(inserts[key], value)
+            elif kind == "artifact" and _safe_artifact_reference(key):
+                relative = _safe_relative_path(key, expected_prefix="workflows", expected_suffix=".json")
+                path = stage/relative
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with path.open("xb") as output:
+                    output.write(encode_workflow_artifact(value))
+                path.chmod(0o600)
+            elif kind in ("schedule", "connectors"):
+                _restore_file(stage, kind, key, value)
+            else:
+                raise ValueError("invalid state exchange record")
+        if "sqlite_sequence" in header[1]:
+            for table, generated in db.execute("select name,seq from sqlite_sequence"):
+                if sequences.get(table, -1) < generated:
+                    raise ValueError("state exchange contains an obsolete SQLite sequence")
+            db.execute("delete from sqlite_sequence")
+            db.executemany("insert into sqlite_sequence values(?,?)", sequences.items())
+        for _, sql in triggers:
+            db.execute(sql)
+        upgrade_run_checkpoints(db)
+        if db.execute("pragma foreign_key_check").fetchone():
+            raise ValueError("inconsistent state exchange references")
+
+
+def _file_records(root):
+    schedules = root / "schedules"
+    if schedules.is_symlink():
+        raise ValueError("unsafe schedule directory")
+    for path in sorted(schedules.glob("*.json")):
+        raw = read_stable_regular_file(path, label="schedule file", max_bytes=MAX_SCHEDULE_FILE_BYTES,
+                                       oversized_message="schedule exceeds size limit", owner_only=False)
+        yield ["schedule", path.stem, json.loads(raw, object_pairs_hook=unique_json_object)]
+    path = root / "connectors.json"
+    if path.exists() or path.is_symlink():
+        raw = read_stable_regular_file(path, label="connector inventory", max_bytes=MAX_LINE,
+                                       oversized_message="connector inventory exceeds size limit", owner_only=False)
+        yield ["connectors", "connectors.json", json.loads(raw, object_pairs_hook=unique_json_object)]
+
+
+def _restore_file(stage, kind, key, document):
+    if kind == "schedule":
+        document = normalize_schedule_definition(document, persisted=True)
+        if document["schedule"]["id"] != key:
+            raise ValueError("schedule document identity mismatch")
+        directory = stage / "schedules"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        path = directory / (key + ".json")
+    elif key == "connectors.json" and isinstance(document, list):
+        path = stage / key
+    else:
+        raise ValueError("invalid connector inventory")
+    with path.open("xb") as output:
+        output.write(json.dumps(document, ensure_ascii=False, allow_nan=False).encode())
+    path.chmod(0o600)
+
+
+def _restore_legacy(root, stage, control):
+    workflows, runs = root/"workflows", root/"runs"
+    audit = root/"audit.log.jsonl"
+    if any(p.is_symlink() for p in (workflows, runs, audit)):
+        raise ValueError("legacy exchange must contain regular files and directories")
+    if not (runs.is_dir() or (workflows/"index.json").is_file() or audit.is_file() or (root/"schedules").is_dir() or (root/"connectors.json").is_file()):
+        raise ValueError("legacy workspace has no workflow, run or audit documents")
+    if (workflows/"index.json").is_file():
+        index = _read_json_control_index(workflows/"index.json", reject_duplicates=True)
+        if not isinstance(index, dict):
+            raise ValueError("invalid legacy workflow index")
+        for key, record in index.items():
+            if (not isinstance(record, dict) or not isinstance(record.get("workflow_id"), str)
+                    or not isinstance(record.get("version"), str)
+                    or key != record["workflow_id"] + "@" + record["version"]):
+                raise ValueError("invalid legacy workflow version identity")
+            relative = _safe_artifact_reference(record.get("artifact"))
+            relative = _safe_relative_path(relative, expected_prefix="workflows", expected_suffix=".json")
+            if (root/relative).parent.is_symlink():
+                raise ValueError("invalid legacy workflow reference")
+            path = stage/relative
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.write_bytes(encode_workflow_artifact(read_workflow_artifact(root/relative)))
+            path.chmod(0o600)
+        control.store.save_index(index)
+    for path in sorted(runs.glob("*.json")):
+        state = _read_json_run_state(path, reject_duplicates=True)
+        if not isinstance(state, dict) or state.get("run_id") != path.stem or not re.fullmatch(r"run_[A-Za-z0-9_-]{1,123}", path.stem):
+            raise ValueError("legacy run identity mismatch")
+        control.executor.store.save(state)
+        if (runs/(path.stem+".cancel")).exists():
+            if state.get("status") not in ("completed","failed","cancelled","interrupted"):
+                control.executor.store.request_cancellation(path.stem)
+    for kind, key, value in _file_records(root):
+        _restore_file(stage, kind, key, value)
+    if audit.is_file():
+        with stable_descriptor(audit, "legacy audit", owner_only=False) as (fd, _), os.fdopen(os.dup(fd), encoding="utf-8") as handle:
+            for line in _iter_bounded_audit_lines(handle):
+                if line.strip():
+                    control.store.append_audit(_decode_audit_event(line))
+
+
+def import_json(source, destination):
+    with _output(source, destination) as (root, stage):
+        with closing(LocalControlPlane(stage, storage="sqlite")) as control:
+            RecurringScheduleStore(stage)
+            if (root/FILE).exists() or (root/FILE).is_symlink():
+                _restore_stream(root, stage, control)
+            else:
+                _restore_legacy(root, stage, control)
+            if control.verify_audit_integrity()["status"] != "valid" or control.inspect_workflow_artifacts()["status"] != "clean":
+                raise ValueError("imported workflow or audit evidence is inconsistent")
+            _validate_runtime_state(stage, expected_layout=CURRENT_STATE_LAYOUT_VERSION)
+            with control.executor.store._snapshot() as db:
+                validate_run_checkpoints(db)
+    return {"status": "imported", "format": FORMAT}

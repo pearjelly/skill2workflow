@@ -42,7 +42,7 @@ class WheelSourceFidelityTests(unittest.TestCase):
             repo = Path(tmp)
             members = {
                 "skill2workflow/__init__.py": b"# current\n",
-                "skill2workflow-0.1.0.dist-info/METADATA": b"Name: skill2workflow\nVersion: 0.1.0\n",
+                "skill2workflow-0.1.0.dist-info/METADATA": b"Name: skill2workflow\nVersion: 0.1.0\nRequires-Python: >=3.9\n",
             }
             module = repo / "src/skill2workflow/__init__.py"
             module.parent.mkdir(parents=True)
@@ -67,7 +67,7 @@ class WheelSourceFidelityTests(unittest.TestCase):
             for name, data in (
                 ("skill2workflow/removed.py", b"old"),
                 ("skill2workflow/__init__.py", b"# changed\n"),
-                ("skill2workflow-0.1.0.data/data/share/skill2workflow/web/app.js", b"old"),
+                ("skill2workflow-0.1.0.data/data/share/skill2workflow/web/assets/workspace.js", b"old"),
             ):
                 with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, "checkout"):
                     verify({**members, name: data})

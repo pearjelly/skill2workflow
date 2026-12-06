@@ -1,69 +1,316 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "CalendarSchedule": {
+      "additionalProperties": false,
+      "properties": {
+        "concurrency_policy": {
+          "enum": [
+            "allow",
+            "forbid",
+            "replace"
+          ],
+          "title": "Concurrency Policy",
+          "type": "string"
+        },
+        "cron": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Cron",
+          "type": "string"
+        },
+        "enabled": {
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "interval_seconds": {
+          "maximum": 0,
+          "minimum": 0,
+          "title": "Interval Seconds",
+          "type": "integer"
+        },
+        "jitter_seconds": {
+          "maximum": 59,
+          "minimum": 0,
+          "title": "Jitter Seconds",
+          "type": "integer"
+        },
+        "last_run_id": {
+          "title": "Last Run Id",
+          "type": "string"
+        },
+        "last_scheduled_for": {
+          "title": "Last Scheduled For",
+          "type": "string"
+        },
+        "last_trigger_id": {
+          "title": "Last Trigger Id",
+          "type": "string"
+        },
+        "missed_run_policy": {
+          "enum": [
+            "latest",
+            "skip"
+          ],
+          "title": "Missed Run Policy",
+          "type": "string"
+        },
+        "next_run_at": {
+          "title": "Next Run At",
+          "type": "string"
+        },
+        "schedule_id": {
+          "minLength": 1,
+          "title": "Schedule Id",
+          "type": "string"
+        },
+        "starts_at": {
+          "title": "Starts At",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "active",
+            "disabled",
+            "other"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "timezone": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Timezone",
+          "type": "string"
+        },
+        "workflow_id": {
+          "title": "Workflow Id",
+          "type": "string"
+        },
+        "workflow_version": {
+          "title": "Workflow Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cron",
+        "timezone",
+        "jitter_seconds",
+        "concurrency_policy",
+        "schedule_id",
+        "workflow_id",
+        "workflow_version",
+        "status",
+        "enabled",
+        "starts_at",
+        "next_run_at",
+        "interval_seconds",
+        "missed_run_policy",
+        "last_scheduled_for",
+        "last_run_id",
+        "last_trigger_id"
+      ],
+      "title": "CalendarSchedule",
+      "type": "object"
+    },
+    "IntervalSchedule": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "interval_seconds": {
+          "maximum": 31536000,
+          "minimum": 1,
+          "title": "Interval Seconds",
+          "type": "integer"
+        },
+        "last_run_id": {
+          "title": "Last Run Id",
+          "type": "string"
+        },
+        "last_scheduled_for": {
+          "title": "Last Scheduled For",
+          "type": "string"
+        },
+        "last_trigger_id": {
+          "title": "Last Trigger Id",
+          "type": "string"
+        },
+        "missed_run_policy": {
+          "enum": [
+            "latest",
+            "skip"
+          ],
+          "title": "Missed Run Policy",
+          "type": "string"
+        },
+        "next_run_at": {
+          "title": "Next Run At",
+          "type": "string"
+        },
+        "schedule_id": {
+          "minLength": 1,
+          "title": "Schedule Id",
+          "type": "string"
+        },
+        "starts_at": {
+          "title": "Starts At",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "active",
+            "disabled",
+            "other"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "workflow_id": {
+          "title": "Workflow Id",
+          "type": "string"
+        },
+        "workflow_version": {
+          "title": "Workflow Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schedule_id",
+        "workflow_id",
+        "workflow_version",
+        "status",
+        "enabled",
+        "starts_at",
+        "next_run_at",
+        "interval_seconds",
+        "missed_run_policy",
+        "last_scheduled_for",
+        "last_run_id",
+        "last_trigger_id"
+      ],
+      "title": "IntervalSchedule",
+      "type": "object"
+    },
+    "ListWindow": {
+      "additionalProperties": false,
+      "properties": {
+        "max_items": {
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Max Items",
+          "type": "integer"
+        },
+        "returned": {
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Returned",
+          "type": "integer"
+        },
+        "total": {
+          "minimum": 0,
+          "title": "Total",
+          "type": "integer"
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "max_items",
+        "returned",
+        "truncated",
+        "total"
+      ],
+      "title": "ListWindow",
+      "type": "object"
+    },
+    "ScheduleCounts": {
+      "additionalProperties": false,
+      "properties": {
+        "active": {
+          "minimum": 0,
+          "title": "Active",
+          "type": "integer"
+        },
+        "disabled": {
+          "minimum": 0,
+          "title": "Disabled",
+          "type": "integer"
+        },
+        "other": {
+          "minimum": 0,
+          "title": "Other",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "active",
+        "disabled",
+        "other"
+      ],
+      "title": "ScheduleCounts",
+      "type": "object"
+    },
+    "StatusSummary_ScheduleCounts_": {
+      "additionalProperties": false,
+      "properties": {
+        "status_counts": {
+          "$ref": "#/$defs/ScheduleCounts"
+        },
+        "total": {
+          "minimum": 0,
+          "title": "Total",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total",
+        "status_counts"
+      ],
+      "title": "StatusSummary[ScheduleCounts]",
+      "type": "object"
+    }
+  },
   "$id": "https://skill2workflow.dev/schemas/recurring-schedule-list-0.1.0.json",
-  "title": "skill2workflow redacted recurring schedule list",
-  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "required": ["schema_version", "summary", "schedules", "window"],
   "properties": {
+    "schedules": {
+      "items": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/CalendarSchedule"
+          },
+          {
+            "$ref": "#/$defs/IntervalSchedule"
+          }
+        ]
+      },
+      "maxItems": 100,
+      "title": "Schedules",
+      "type": "array"
+    },
     "schema_version": {
-      "const": "skill2workflow-recurring-schedule-list-0.1.0"
+      "const": "skill2workflow-recurring-schedule-list-0.1.0",
+      "title": "Schema Version",
+      "type": "string"
     },
     "summary": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["total", "status_counts"],
-      "properties": {
-        "total": {"type": "integer", "minimum": 0},
-        "status_counts": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["active", "disabled", "other"],
-          "properties": {
-            "active": {"type": "integer", "minimum": 0},
-            "disabled": {"type": "integer", "minimum": 0},
-            "other": {"type": "integer", "minimum": 0}
-          }
-        }
-      }
-    },
-    "schedules": {
-      "type": "array",
-      "maxItems": 100,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "schedule_id", "workflow_id", "workflow_version", "status", "enabled",
-          "starts_at", "next_run_at", "interval_seconds", "missed_run_policy",
-          "last_scheduled_for", "last_run_id", "last_trigger_id"
-        ],
-        "properties": {
-          "schedule_id": {"type": "string", "minLength": 1},
-          "workflow_id": {"type": "string"},
-          "workflow_version": {"type": "string"},
-          "status": {"enum": ["active", "disabled", "other"]},
-          "enabled": {"type": "boolean"},
-          "starts_at": {"type": "string"},
-          "next_run_at": {"type": "string"},
-          "interval_seconds": {"type": "integer", "minimum": 1},
-          "missed_run_policy": {"enum": ["latest", "skip"]},
-          "last_scheduled_for": {"type": "string"},
-          "last_run_id": {"type": "string"},
-          "last_trigger_id": {"type": "string"}
-        }
-      }
+      "$ref": "#/$defs/StatusSummary_ScheduleCounts_"
     },
     "window": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["max_items", "total", "returned", "truncated"],
-      "properties": {
-        "max_items": {"type": "integer", "minimum": 1, "maximum": 100},
-        "total": {"type": "integer", "minimum": 0},
-        "returned": {"type": "integer", "minimum": 0, "maximum": 100},
-        "truncated": {"type": "boolean"}
-      }
+      "$ref": "#/$defs/ListWindow"
     }
-  }
+  },
+  "required": [
+    "schema_version",
+    "summary",
+    "schedules",
+    "window"
+  ],
+  "title": "ScheduleList",
+  "type": "object"
 }

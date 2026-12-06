@@ -129,27 +129,31 @@ class ReleaseManifestTests(TestCase):
         # Fingerprints of the *sorted names*, independently read from the
         # release manifests at 1550f91 .. cf7532c and from retained wheels.
         fingerprints = {
-            44: "bd9a836196212da9b193f80e63d99827e35daa2316ac362e2f5e599bbad64560",
-            29: "fc9c1ae3c21da1dd21d3cc0f2c10e8346e4a041e382a55a619d0bdefb8fd43de",
-            18: "151aa9b5a088eb499031dc7db00ab77d37edcab3b0db642873e7aaed6da7d1db",
-            22: "12d4cb1b7ed1752bd009d2ffc4f37157363d08d4733144f91d50372b69c4001e",
-            23: "6f098da1d82295a73ebe26987c7e67f3a12b12cf27234013fa1f34d5bd50f70f",
-            25: "844925cbbdd5da2588449e556d70292f8974ba81c4107eb3ce4fe6063321fccb",
-            26: "d81d0e28bc4d37eff4a3bf30731da826134359e9848da7c8a91d0d69d37c64ca",
-            35: "4c38776d7948e9a33a69ca9def6cd8d5e70a43397e162f15f8c79b3489969cea",
-            36: "279e906aa3bce6c662fc056ea0afad0f29079f4de6bd1fb4f3c24a1bac8678a5",
-            39: "93a766d35b17de9dbf22e6631a7f3aae853a2348f4eba94c938ae00995907486",
-            40: "7f9694756178f92563bbb2e0e5f0670f05ef353d2493ecb02cd0283b41c35e52",
-            41: "236698561b8c7dc634e19c90956ebe02cf1b6ff6774c6730c5c4c8bf7ea43292",
+            (38, "b0f2362b6d8d7983bcd14e3a21fd27168ed245c7bada9920c6c199a463f0a48d"),
+            (44, "bd9a836196212da9b193f80e63d99827e35daa2316ac362e2f5e599bbad64560"),
+            (29, "fc9c1ae3c21da1dd21d3cc0f2c10e8346e4a041e382a55a619d0bdefb8fd43de"),
+            (18, "151aa9b5a088eb499031dc7db00ab77d37edcab3b0db642873e7aaed6da7d1db"),
+            (22, "12d4cb1b7ed1752bd009d2ffc4f37157363d08d4733144f91d50372b69c4001e"),
+            (23, "6f098da1d82295a73ebe26987c7e67f3a12b12cf27234013fa1f34d5bd50f70f"),
+            (25, "844925cbbdd5da2588449e556d70292f8974ba81c4107eb3ce4fe6063321fccb"),
+            (26, "d81d0e28bc4d37eff4a3bf30731da826134359e9848da7c8a91d0d69d37c64ca"),
+            (35, "4c38776d7948e9a33a69ca9def6cd8d5e70a43397e162f15f8c79b3489969cea"),
+            (36, "279e906aa3bce6c662fc056ea0afad0f29079f4de6bd1fb4f3c24a1bac8678a5"),
+            (39, "93a766d35b17de9dbf22e6631a7f3aae853a2348f4eba94c938ae00995907486"),
+            (40, "7f9694756178f92563bbb2e0e5f0670f05ef353d2493ecb02cd0283b41c35e52"),
+            (41, "236698561b8c7dc634e19c90956ebe02cf1b6ff6774c6730c5c4c8bf7ea43292"),
+            (39, "bf59d1bb9188064fffae9bc6966ffa11def4adf3272a07f4aafe50b082b5318c"),
         }
-        self.assertEqual(set(fingerprints), {len(layout) for layout in _DATA_LAYOUTS})
+        actual = set()
+        self.assertEqual(_DATA_LAYOUTS[-1], PACKAGED_DATA_FILES)
         with TemporaryDirectory() as tmp:
             wheel = Path(tmp) / "old.whl"
-            for layout in _DATA_LAYOUTS:
+            for layout in _DATA_LAYOUTS[:-1]:
                 raw = json.dumps(sorted(layout), separators=(",", ":")).encode("ascii")
-                self.assertEqual(hashlib.sha256(raw).hexdigest(), fingerprints[len(layout)])
+                actual.add((len(layout), hashlib.sha256(raw).hexdigest()))
                 _write_wheel(wheel, extra={"skill2workflow-0.1.0.data/" + p: "fixture" for p in layout})
                 self.assertEqual(len(build_release_manifest(wheel)["files"]), len(layout) + 3)
+        self.assertEqual(actual, fingerprints)
 
     def test_only_complete_recorded_data_inventories_are_admitted_for_provenance(self):
         # Populated layouts from preserved wheels: 35, 36, 39, 40 and 41
@@ -166,11 +170,14 @@ class ReleaseManifestTests(TestCase):
             payload = seed_wheel_sources(root)
             wheel = Path(tmp) / "skill2workflow-0.1.0-py3-none-any.whl"
             base = {p.removeprefix("data/share/skill2workflow/") for p in next(x for x in _DATA_LAYOUTS if len(x) == 35)}
+            historical = dict(payload)
+            for retired in base | changes:
+                historical.setdefault(prefix + retired, b"historical fixture")
             for n in range(len(changes) + 1):
                 for selected in combinations(sorted(changes), n):
                     selected = set(selected)
                     with self.subTest(selected=sorted(selected)):
-                        _write_wheel(wheel, extra={prefix + p: payload[prefix + p] for p in base | selected})
+                        _write_wheel(wheel, extra={prefix + p: historical[prefix + p] for p in base | selected})
                         if selected not in extras:
                             with self.assertRaisesRegex(RuntimeError, "unexpected or missing"):
                                 build_release_manifest(wheel)
@@ -178,7 +185,7 @@ class ReleaseManifestTests(TestCase):
                         manifest = build_release_manifest(wheel)
                         self.assertEqual({item['path'][len(prefix):] for item in manifest['files']
                                           if item['path'].startswith(prefix)}, base | selected)
-                        if len(base | selected) == len(PACKAGED_DATA_FILES):
+                        if {prefix + p for p in base | selected} == set(payload):
                             verify_current_wheel_sources(manifest, root)
                         else:
                             with self.assertRaisesRegex(RuntimeError, "missing packaged"):

@@ -5,9 +5,11 @@ import socket
 import threading
 import urllib.error
 import urllib.request
+from scripts.skill2workflow_testing.service import linear_workflow
 from email.message import Message
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler
+from tests.support.http import recv_http_response as _recv_http_response
 from tests.http_fixtures import HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -449,48 +451,10 @@ class WebhookTests(TestCase):
         self.assertFalse(thread.is_alive())
 
 
-def _recv_http_response(connection):
-    """Read one complete Content-Length framed response from a raw socket."""
-
-    response = bytearray()
-    expected_body_bytes = None
-    while True:
-        chunk = connection.recv(4096)
-        if not chunk:
-            break
-        response.extend(chunk)
-        header_end = response.find(b"\r\n\r\n")
-        if header_end < 0:
-            continue
-        if expected_body_bytes is None:
-            headers = response[:header_end].lower().split(b"\r\n")
-            for header in headers:
-                if header.startswith(b"content-length:"):
-                    expected_body_bytes = int(header.split(b":", 1)[1].strip())
-                    break
-        if expected_body_bytes is not None:
-            body_start = header_end + 4
-            if len(response) - body_start >= expected_body_bytes:
-                break
-    return bytes(response)
 
 
 def _workflow(version: str):
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_webhook",
-            "name": "webhook",
-            "version": version,
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [{"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}],
-    }
+    return linear_workflow('workflow_webhook', 'webhook', version)
 
 
 def _mapped_connector_workflow(version: str, url: str):

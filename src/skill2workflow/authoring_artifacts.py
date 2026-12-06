@@ -11,13 +11,15 @@ import tempfile
 from pathlib import Path
 from typing import Dict, Optional
 
-from ._json_values import unique_json_object
+from .ops.bootstrap import write_new_file as _write_private_file
+from ._directory_publish import publish_directory
+from .ops.bundle import file_manifest, parse_member, workflow_manifest
+from .security.safe_io import read_stable_regular_file
 from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from .compiler import (
-    SKILL_COMPILE_REVIEW_SCHEMA_VERSION,
+    compile_review,
     compile_ir_to_workflow,
     summarize_skill_compile,
-    inference_notices,
     validate_workflow_structured,
 )
 from .parser import parse_skill_file
@@ -44,7 +46,6 @@ _ARTIFACT_FILENAMES = (
 )
 _DATA_FILENAMES = _ARTIFACT_FILENAMES[:-1]
 _MAX_TOTAL_ARTIFACT_BYTES = MAX_WORKFLOW_ARTIFACT_BYTES * 3
-_READ_CHUNK_BYTES = 64 * 1024
 
 
 def create_authoring_artifacts(skill: Path, output_dir: Path) -> Dict[str, object]:
@@ -90,32 +91,16 @@ def create_authoring_artifacts(skill: Path, output_dir: Path) -> Dict[str, objec
         for name in _DATA_FILENAMES:
             payload = _json_bytes(artifacts[name])
             _write_private_file(staged / name, payload)
-            files.append(
-                {
-                    "path": name,
-                    "bytes": len(payload),
-                    "sha256": hashlib.sha256(payload).hexdigest(),
-                }
-            )
-        metadata = workflow.get("workflow", {})
+            files.append(file_manifest(name, payload))
         workflow_file = files[0]
         manifest = {
             "schema_version": AUTHORING_ARTIFACT_SCHEMA_VERSION,
-            "workflow": {
-                "id": str(metadata.get("id") or ""),
-                "version": str(metadata.get("version") or ""),
-                "schema_version": str(workflow.get("schema_version") or ""),
-                "status": str(metadata.get("status") or ""),
-                "bytes": workflow_file["bytes"],
-                "sha256": workflow_file["sha256"],
-            },
+            "workflow": workflow_manifest(workflow, workflow_file),
             "review": review,
             "files": files,
         }
         _write_private_file(staged / "manifest.json", _json_bytes(manifest))
-        if destination.exists() or destination.is_symlink():
-            raise ValueError("authoring artifact output directory must not already exist")
-        os.rename(staged, destination)
+        publish_directory(staged, destination, "authoring artifact output directory")
     except Exception:
         shutil.rmtree(staged, ignore_errors=True)
         raise
@@ -124,8 +109,8 @@ def create_authoring_artifacts(skill: Path, output_dir: Path) -> Dict[str, objec
         "schema_version": AUTHORING_ARTIFACT_RESULT_SCHEMA_VERSION,
         "status": "created",
         "valid": True,
-        "workflow_id": str(metadata.get("id") or ""),
-        "workflow_version": str(metadata.get("version") or ""),
+        "workflow_id": manifest["workflow"]["id"],
+        "workflow_version": manifest["workflow"]["version"],
         "output_dir": str(destination),
         "files": list(_ARTIFACT_FILENAMES),
         "workflow_sha256": workflow_file["sha256"],
@@ -145,40 +130,7 @@ def repair_authoring_artifacts(
     A malformed or secret-like source therefore cannot damage a prior set.
     """
 
-    destination = Path(output_dir)
-    backup = Path(backup_dir)
-    _validate_repair_locations(destination, backup)
-    previous = verify_authoring_artifacts(destination)
-    before = destination.lstat()
-
-    staging_parent, candidate, rebuilt = _stage_verified_repair_candidate(skill, destination)
-    try:
-        _assert_repair_target_unchanged(destination, backup, before)
-
-        os.rename(destination, backup)
-        try:
-            os.rename(candidate, destination)
-        except OSError as error:
-            try:
-                os.rename(backup, destination)
-            except OSError as rollback_error:
-                raise RuntimeError("authoring artifact repair rollback failed") from rollback_error
-            raise RuntimeError("authoring artifact repair replacement failed") from error
-    finally:
-        shutil.rmtree(staging_parent, ignore_errors=True)
-
-    return {
-        "schema_version": AUTHORING_ARTIFACT_REPAIR_RESULT_SCHEMA_VERSION,
-        "status": "repaired",
-        "valid": True,
-        "previous_valid": previous.get("valid") is True,
-        "previous_errors": _verification_error_codes(previous),
-        "workflow_id": rebuilt["workflow_id"],
-        "workflow_version": rebuilt["workflow_version"],
-        "output_dir": str(destination),
-        "backup_dir": str(backup),
-        "workflow_sha256": rebuilt["workflow_sha256"],
-    }
+    return _repair(skill, output_dir, backup_dir, apply=True)
 
 
 def preflight_authoring_repair(
@@ -193,20 +145,34 @@ def preflight_authoring_repair(
     remain untouched so an operator can review this result before replacement.
     """
 
+    return _repair(skill, output_dir, backup_dir, apply=False)
+
+
+def _repair(skill, output_dir, backup_dir, *, apply):
     destination = Path(output_dir)
     backup = Path(backup_dir)
     _validate_repair_locations(destination, backup)
     previous = verify_authoring_artifacts(destination)
     before = destination.lstat()
-    staging_parent, _, rebuilt = _stage_verified_repair_candidate(skill, destination)
+    staging_parent, candidate, rebuilt = _stage_verified_repair_candidate(skill, destination)
     try:
         _assert_repair_target_unchanged(destination, backup, before)
+        if apply:
+            publish_directory(destination, backup, "authoring artifact backup directory")
+            try:
+                publish_directory(candidate, destination, "authoring artifact output directory")
+            except (OSError, ValueError) as error:
+                try:
+                    publish_directory(backup, destination, "authoring artifact rollback destination")
+                except (OSError, ValueError) as rollback_error:
+                    raise RuntimeError("authoring artifact repair rollback failed") from rollback_error
+                raise RuntimeError("authoring artifact repair replacement failed") from error
     finally:
         shutil.rmtree(staging_parent, ignore_errors=True)
 
     return {
-        "schema_version": AUTHORING_ARTIFACT_REPAIR_PREFLIGHT_SCHEMA_VERSION,
-        "status": "ready",
+        "schema_version": AUTHORING_ARTIFACT_REPAIR_RESULT_SCHEMA_VERSION if apply else AUTHORING_ARTIFACT_REPAIR_PREFLIGHT_SCHEMA_VERSION,
+        "status": "repaired" if apply else "ready",
         "valid": True,
         "previous_valid": previous.get("valid") is True,
         "previous_errors": _verification_error_codes(previous),
@@ -268,10 +234,10 @@ def _load_verified_authoring_artifacts(
         raise _ArtifactVerificationError("artifact_unreadable") from error
 
     try:
-        workflow = _parse_json_object(members["workflow.json"])
-        graph = _parse_json_object(members["workflow.litegraph.json"])
-        review = _parse_json_object(members["compile-review.json"])
-        manifest = _parse_json_object(members["manifest.json"])
+        workflow = parse_member(members["workflow.json"])
+        graph = parse_member(members["workflow.litegraph.json"])
+        review = parse_member(members["compile-review.json"])
+        manifest = parse_member(members["manifest.json"])
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise _ArtifactVerificationError("artifact_json_invalid") from error
 
@@ -300,20 +266,6 @@ def _load_verified_authoring_artifacts(
 def _json_bytes(value: object) -> bytes:
     return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
-
-def _write_private_file(path: Path, payload: bytes) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except Exception:
-        try:
-            os.close(descriptor)
-        except OSError:
-            pass
-        raise
 
 
 class _ArtifactVerificationError(ValueError):
@@ -442,47 +394,13 @@ def _read_private_member(directory_fd: int, name: str) -> bytes:
         raise _ArtifactVerificationError("artifact_file_unsafe")
     if before.st_mode & 0o077:
         raise _ArtifactVerificationError("artifact_permissions_invalid")
-    if before.st_size > MAX_WORKFLOW_ARTIFACT_BYTES:
-        raise _ArtifactVerificationError("artifact_too_large")
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(name, flags, dir_fd=directory_fd)
     try:
-        opened = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(opened.st_mode)
-            or opened.st_dev != before.st_dev
-            or opened.st_ino != before.st_ino
-        ):
-            raise _ArtifactVerificationError("artifact_file_unsafe")
-        if opened.st_size > MAX_WORKFLOW_ARTIFACT_BYTES:
-            raise _ArtifactVerificationError("artifact_too_large")
-        chunks = []
-        remaining = MAX_WORKFLOW_ARTIFACT_BYTES + 1
-        while remaining:
-            chunk = os.read(descriptor, min(_READ_CHUNK_BYTES, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        payload = b"".join(chunks)
-        if len(payload) > MAX_WORKFLOW_ARTIFACT_BYTES:
-            raise _ArtifactVerificationError("artifact_too_large")
-        after = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-        if after.st_dev != before.st_dev or after.st_ino != before.st_ino:
-            raise _ArtifactVerificationError("artifact_file_unsafe")
-        return payload
-    finally:
-        os.close(descriptor)
-
-
-def _parse_json_object(payload: bytes) -> Dict[str, object]:
-    value = json.loads(payload.decode("utf-8"), parse_constant=_reject_json_constant,
-                       object_pairs_hook=unique_json_object)
-    if not isinstance(value, dict):
-        raise ValueError("artifact JSON must be an object")
-    return value
+        return read_stable_regular_file(Path(name), dir_fd=directory_fd, label="authoring artifact",
+                                        max_bytes=MAX_WORKFLOW_ARTIFACT_BYTES, oversized_message="artifact_too_large",
+                                        preserve_os_errors=True)
+    except ValueError as error:
+        code = "artifact_too_large" if str(error) == "artifact_too_large" else "artifact_file_unsafe"
+        raise _ArtifactVerificationError(code) from error
 
 
 def _validate_manifest(
@@ -497,89 +415,22 @@ def _validate_manifest(
         return "artifact_manifest_invalid"
     if manifest.get("review") != review:
         return "artifact_manifest_invalid"
-    expected_files = [
-        {
-            "path": name,
-            "bytes": len(members[name]),
-            "sha256": hashlib.sha256(members[name]).hexdigest(),
-        }
-        for name in _DATA_FILENAMES
-    ]
+    expected_files = [file_manifest(name, members[name]) for name in _DATA_FILENAMES]
     if manifest.get("files") != expected_files:
         return "artifact_file_digest_mismatch"
-    metadata = workflow.get("workflow")
-    if not isinstance(metadata, dict):
+    if not isinstance(workflow.get("workflow"), dict):
         return "artifact_workflow_invalid"
-    expected_workflow = {
-        "id": str(metadata.get("id") or ""),
-        "version": str(metadata.get("version") or ""),
-        "schema_version": str(workflow.get("schema_version") or ""),
-        "status": str(metadata.get("status") or ""),
-        "bytes": len(members["workflow.json"]),
-        "sha256": hashlib.sha256(members["workflow.json"]).hexdigest(),
-    }
+    expected_workflow = workflow_manifest(workflow, expected_files[0])
     if manifest.get("workflow") != expected_workflow:
         return "artifact_file_digest_mismatch"
     return None
 
 
 def _review_matches_workflow(review: Dict[str, object], workflow: Dict[str, object]) -> bool:
-    if set(review) != {
-        "schema_version",
-        "ordered_step_count",
-        "executable_node_count",
-        "human_gate_count",
-        "verification_node_count",
-        "hard_gate_count",
-        "notices",
-    }:
-        return False
-    if review.get("schema_version") != SKILL_COMPILE_REVIEW_SCHEMA_VERSION:
-        return False
-    count_names = (
-        "ordered_step_count",
-        "executable_node_count",
-        "human_gate_count",
-        "verification_node_count",
-        "hard_gate_count",
-    )
-    if any(
-        isinstance(review.get(name), bool)
-        or not isinstance(review.get(name), int)
-        or review[name] < 0
-        for name in count_names
-    ):
-        return False
-    nodes = workflow.get("nodes")
+    steps = review.get("ordered_step_count")
     guards = workflow.get("guards")
-    if not isinstance(nodes, list) or not isinstance(guards, list):
+    if type(steps) is not int or steps < 0 or not isinstance(guards, list):
         return False
-    types = [node.get("type") for node in nodes if isinstance(node, dict)]
-    executable = sum(
-        node_type in {"step", "human_gate", "tool_call", "verification", "instruction", "decision"}
-        for node_type in types
-    )
-    if review["executable_node_count"] != executable:
-        return False
-    if review["human_gate_count"] != types.count("human_gate"):
-        return False
-    if review["verification_node_count"] != types.count("verification"):
-        return False
-    if review["hard_gate_count"] != len(guards):
-        return False
-    notices = review.get("notices")
-    if not isinstance(notices, list) or any(not isinstance(item, str) for item in notices):
-        return False
-    expected_notices = []
-    if review["ordered_step_count"] == 0:
-        expected_notices.append("checklist_not_found")
-    if review["human_gate_count"] == 0:
-        expected_notices.append("human_gate_not_inferred")
-    if review["verification_node_count"] == 0:
-        expected_notices.append("verification_not_inferred")
-    expected_notices.extend(inference_notices(workflow))
-    return notices == expected_notices
-
-
-def _reject_json_constant(value: str):
-    raise ValueError("artifact JSON must contain finite values")
+    expected = compile_review(workflow, steps, len(guards))
+    return (all(type(review.get(key)) is int for key, value in expected.items() if type(value) is int)
+            and review == expected)

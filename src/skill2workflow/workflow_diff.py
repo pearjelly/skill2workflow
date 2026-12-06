@@ -242,7 +242,7 @@ def _render_diff_text(report: dict, operands, *, bundle: bool, skill_step_counts
         old, new = (_named_item_map(doc["nodes"]) for doc in operands)
     source_review = skill_step_counts is not None
     if source_review:
-        for side, count in zip(("Before", "After"), skill_step_counts):
+        for side, count in zip(("Before", "After"), skill_step_counts, strict=False):
             if count == 0:
                 lines.append(f"{side}: no supported ordered steps; compared the generated review step.")
     if bundle:

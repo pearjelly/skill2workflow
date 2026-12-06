@@ -1,0 +1,299 @@
+"""Optional live PostgreSQL integration. Use a disposable test database."""
+import os
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase, skipUnless
+
+from skill2workflow.control_plane import LocalControlPlane
+from skill2workflow.persistence.postgres import PostgresBackend
+from skill2workflow.triggers import TriggerIdempotencyError
+
+
+@skipUnless(os.environ.get("HALFBEAK_TEST_POSTGRES_DSN"), "requires a disposable PostgreSQL database")
+class PostgresJobsTests(TestCase):
+    def test_skip_locked_cross_connection_replay_fencing_and_tenant_isolation(self):
+        import psycopg
+        dsn = os.environ["HALFBEAK_TEST_POSTGRES_DSN"]
+        with TemporaryDirectory():
+            namespace = uuid.uuid4().hex
+            backends = [PostgresBackend(dsn, workspace=w) for w in (namespace, namespace, namespace + "_other")]
+            first, second, other = (b.job_queue() for b in backends)
+            try:
+                jobs = [first.enqueue("trigger", f"run_{i}", {"n": i}, str(i), str(i)) for i in range(9)]
+                self.assertEqual(second.replay("0", "0"), jobs[0])
+                with self.assertRaises(TriggerIdempotencyError):
+                    second.replay("0", "different")
+                with self.assertRaises(FileNotFoundError):
+                    other.get(jobs[0]["job_id"])
+                now = time.time()
+                with first._pool.connection() as blocker:
+                    blocker.execute("select job_id from worker_jobs where job_id=%s for update", (jobs[0]["job_id"],))
+                    with ThreadPoolExecutor(2) as workers:
+                        futures = [workers.submit(q.claim, owner, 4, 30, now=now) for q, owner in
+                                   ((first, "a"), (second, "b"))]
+                        claims = [f.result(timeout=3) for f in futures]
+                    ids = {x["job_id"] for group in claims for x in group}
+                    self.assertEqual(ids, {j["job_id"] for j in jobs[1:]})
+                key = claims[0][0]["job_id"]
+                self.assertTrue(first.begin(key, "a", now=now+1))
+                second.recover(now=now+31)
+                self.assertEqual(first.get(key)["status"], "uncertain")
+                self.assertFalse(first.finish(key, "a", result={}, now=now+32))
+                self.assertTrue(second.cancel_queued(jobs[0]["run_id"]))
+            finally:
+                for b in backends:
+                    b.close()
+                with psycopg.connect(dsn) as db:
+                    for schema in {b.namespace for b in backends}:
+                        db.execute(f"drop schema {schema} cascade")
+
+    def test_durable_control_and_run_across_separate_service_hosts(self):
+        import psycopg
+        from tests.test_service import _approval_workflow
+
+        dsn = os.environ["HALFBEAK_TEST_POSTGRES_DSN"]
+        name = uuid.uuid4().hex
+        with TemporaryDirectory() as tmp:
+            first = PostgresBackend(dsn, workspace=name)
+            second = PostgresBackend(dsn, workspace=name)
+            try:
+                control = LocalControlPlane(Path(tmp) / "a", storage=first, execution_owner="first")
+                replica = LocalControlPlane(Path(tmp) / "b", storage=second, execution_owner="second")
+                control.publish_workflow(_approval_workflow())
+                request = {"workflow_id": "workflow_service_approval", "version": "0.1.0", "idempotency_key": "ticket1"}
+                waiting = replica.trigger_workflow(request)
+                self.assertEqual(control.trigger_workflow(request), waiting)
+                run_id = waiting["run_id"]
+                self.assertEqual(replica.inspect_workflow_artifacts()["status"], "clean")
+                self.assertEqual(control.get_run(run_id)["status"], "waiting")
+                initial_wait = control.get_run(run_id)
+                with first.connection() as db:
+                    wait_revision, = db.execute("select max(revision) from run_checkpoint_changes where run_id=?", (run_id,)).fetchone()
+                terminal = control.resume_published_run(run_id, approved=True)
+                self.assertEqual(terminal["status"], "completed")
+                self.assertEqual(replica.get_run(run_id)["events"], terminal["events"])
+                self.assertEqual(replica.verify_audit_integrity()["status"], "valid")
+                self.assertEqual(replica.inspect_run_audit_page(1)["status"], "clean")
+                self.assertEqual(replica.inspect_run_audit(summary_only=True)["status"], "clean")
+                self.assertEqual(replica.executor.store.snapshot_runs(limit=1)["items"][0]["run_id"], run_id)
+                with first.connection() as db:
+                    db.execute("delete from run_summaries where run_id=?", (run_id,))
+                    db.execute("update runs set state_json='',status='',updated_at='' where run_id=?", (run_id,))
+                self.assertEqual(replica.executor.store.replay_run(run_id, revision=wait_revision), initial_wait)
+                self.assertEqual(replica.executor.store.rebuild_run_projections(run_id), terminal)
+                self.assertEqual(control.executor.store.get_run_summary(run_id)["status"], "completed")
+                from tests.test_worker_pool import check_concurrent_votes
+                check_concurrent_votes(self, first.job_queue(), second.job_queue())
+                from skill2workflow.persistence import schema
+                with first.connection() as db:
+                    self.assertLessEqual(set(schema.reference_columns()) - {"sqlite_sequence"}, set(schema.table_names(db)))
+                    for table, expected in schema.reference_columns().items():
+                        if table == "sqlite_sequence":
+                            continue
+                        with self.subTest(table=table):
+                            columns = set(schema.column_names(db, table))
+                            generated = {"sequence"} if table == "worker_jobs" else {"retention_sequence"}
+                            self.assertEqual(columns - generated, expected)
+                    previous, = db.execute("select digest from run_checkpoint_workflows where run_id=?", (run_id,)).fetchone()
+                    db.execute("insert into run_workflow_documents values ('replacement','{}')")
+                    db.execute("update run_checkpoint_workflows set digest='replacement' where run_id=?", (run_id,))
+                    self.assertIsNone(db.execute("select 1 from run_workflow_documents where digest=?", (previous,)).fetchone())
+                    db.rollback()
+                self.assertFalse(list(Path(tmp).rglob("*.sqlite3")))
+            finally:
+                first.close()
+                second.close()
+                with psycopg.connect(dsn) as db:
+                    db.execute(f"drop schema {first.namespace} cascade")
+
+    def test_two_service_replicas_admit_execute_and_observe_the_same_queue(self):
+        import psycopg
+        from contextlib import ExitStack
+        from dataclasses import replace
+        from fastapi.testclient import TestClient
+        from skill2workflow.api.app import create_app
+        from skill2workflow.service import RuntimeService
+        from tests.test_service import _service_config, AUTH_TOKEN, _approval_workflow
+        from tests.test_gate_forms import with_second_approver, check_parent_approval
+
+        dsn = os.environ["HALFBEAK_TEST_POSTGRES_DSN"]
+        name = uuid.uuid4().hex
+        headers = {"Authorization": "Bearer " + AUTH_TOKEN, "Idempotency-Key": "replica-ticket"}
+        with TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            secret = root / "dsn"
+            secret.write_text(dsn)
+            secret.chmod(0o600)
+            hosts, clients = [], []
+            for directory in ("host-a", "host-b"):
+                base = root / directory
+                base.mkdir()
+                config = replace(_service_config(base), storage="postgres", postgres_dsn_file=secret,
+                                 postgres_workspace=name, worker_concurrency=2)
+                service = RuntimeService(with_second_approver(config, base))
+                if not hosts:
+                    def drop_schema(namespace=service.backend.namespace):
+                        with psycopg.connect(dsn) as db:
+                            db.execute(f"drop schema {namespace} cascade")
+                    stack.callback(drop_schema)
+                hosts.append(service)
+                stack.callback(service.backend.close)
+                stack.callback(service._server.server_close)
+                service.scheduler.start()
+                stack.callback(service.scheduler.stop)
+                service._status = "ready"
+                self.assertEqual(service.readiness()[0], 200)
+                clients.append(stack.enter_context(TestClient(create_app(service))))
+            from skill2workflow.service_client import wait_for_service_ready
+            from tests.support.runtime import serving_address
+            with serving_address(config) as (host, port):
+                probe = wait_for_service_ready(f"http://{host}:{port}", timeout_seconds=0)
+                self.assertEqual(probe["status"], "ready", probe)
+            self.assertTrue(hosts[0].scheduler.dispatcher.has_current_lease())
+            self.assertFalse(hosts[1].scheduler.dispatcher.has_current_lease())
+            from skill2workflow.domain.operations import OperationalReadiness, RuntimeInfo, SupportBundle
+            for replica in clients:
+                support = SupportBundle.model_validate(replica.get("/api/v1/support-bundle", headers=headers).json())
+                self.assertEqual(support.service.storage, "postgres")
+                info = RuntimeInfo.model_validate(replica.get("/api/v1/runtime-info", headers=headers).json())
+                self.assertEqual(info.state_layout_version, "skill2workflow-postgres-layout-0.2.0")
+                report = OperationalReadiness.model_validate(replica.get("/api/v1/operational-readiness", headers=headers).json())
+                self.assertTrue(report.service.ready)
+                self.assertEqual(report.checks.offline_backup.status, "not_applicable")
+            from tests.test_retention import _policy_v3
+            from skill2workflow.domain.operations import RetentionReadiness
+            for replica in clients:
+                response = replica.post("/api/v1/retention-readiness", headers=headers, json={"policy": _policy_v3()})
+                self.assertEqual(response.status_code, 200, response.text)
+                retention = RetentionReadiness.model_validate(response.json())
+                self.assertTrue(retention.plan_available)
+                self.assertTrue(retention.active_scheduler_lease)
+                self.assertEqual(retention.eligible.terminal_runs, 0)
+            hosts[0].control_plane.publish_workflow(_approval_workflow())
+            self.assertEqual(hosts[1].control_plane.store.workflow_topology_counts(["workflow_service_approval@0.1.0"]),
+                             {"workflow_service_approval@0.1.0": (4, 3)})
+            path = "/api/v1/triggers/workflow_service_approval/0.1.0"
+            queued = clients[0].post(path, headers=headers, json={})
+            self.assertEqual(queued.status_code, 202, queued.text)
+            waited = clients[1].post(path + "?wait_ms=3000", headers=headers, json={})
+            self.assertEqual(waited.json().get("run_status"), "waiting", waited.text)
+            run_id = waited.json()["run_id"]
+            resumed = clients[1].post(f"/api/v1/runs/{run_id}/resume?wait_ms=3000", headers=headers, json={"approved": True})
+            self.assertEqual(resumed.json().get("status"), "completed", resumed.text)
+            self.assertEqual(hosts[0].control_plane.get_run(run_id)["status"], "completed")
+            for action, body, expected in (("cancel", {}, "cancelled"), ("resume", {"approved": True}, "completed")):
+                action_headers = dict(headers, **{"Idempotency-Key": "replica-" + action})
+                waiting = clients[0].post(path + "?wait_ms=3000", headers=action_headers, json={})
+                self.assertEqual(waiting.json().get("run_status"), "waiting", waiting.text)
+                waiting_id = waiting.json()["run_id"]
+                response = clients[1].post(f"/runs/{waiting_id}/{action}", headers=action_headers, json=body)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["status"], expected)
+                self.assertEqual(hosts[0].control_plane.get_run(waiting_id)["status"], expected)
+            self.assertEqual(hosts[1].control_plane.verify_audit_integrity()["status"], "valid")
+            metrics = clients[1].get("/metrics", headers=headers)
+            self.assertIn('skill2workflow_runs{status="completed"} 2', metrics.text)
+            check_parent_approval(self, hosts[0].control_plane, clients[0], clients[1])
+            self.assertFalse(list(root.rglob("*.sqlite3")))
+
+    def test_retention_cli_and_notification_cursors_across_replicas(self):
+        import json
+        import psycopg
+        from contextlib import ExitStack, redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        from skill2workflow.api.notifications import Subscription
+        from skill2workflow.cli import main
+        from skill2workflow.service import SERVICE_SCHEMA_VERSION
+        from tests.test_retention import _policy_v3
+        from tests.test_service import _workflow
+        dsn = os.environ["HALFBEAK_TEST_POSTGRES_DSN"]
+        with TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            name = uuid.uuid4().hex
+            first, second = [PostgresBackend(dsn, workspace=name) for _ in range(2)]
+            def drop():
+                with psycopg.connect(dsn) as db:
+                    db.execute(f"drop schema {first.namespace} cascade")
+            stack.callback(drop)
+            for backend in (first, second):
+                stack.callback(backend.close)
+            control, replica = (LocalControlPlane(root / directory, storage=backend) for directory, backend
+                                in (("first", first), ("second", second)))
+            origin = "http://127.0.0.1:9876"
+            sink = {"id": "results", "url": origin + "/sink", "events": ["run_completed"]}
+            senders = [Subscription(host, sink, None, [origin]) for host in (control, replica)]
+            workflow = _workflow()
+            record = control.publish_workflow(workflow)
+            run = control.run_published_workflow(record["workflow_id"], record["version"])
+            with patch("skill2workflow.api.notifications.request_bytes", return_value=(204, {}, b"")) as send:
+                with ThreadPoolExecutor(2) as pool:
+                    self.assertCountEqual(pool.map(lambda sub: sub.deliver_one(), senders), [True, False])
+                send.assert_called_once()
+            self.assertFalse(Subscription(replica, sink, None, [origin]).deliver_one())
+            with first.connection() as db:
+                db.execute("update runs set updated_at='2000-01-01 00:00:00' where run_id=?", (run["run_id"],))
+            secret = root / "dsn"
+            secret.write_text(dsn)
+            secret.chmod(0o600)
+            config = root / "service.json"
+            config.write_text(json.dumps({"schema_version": SERVICE_SCHEMA_VERSION, "service": {"host":"127.0.0.1","port":8080},
+                "runtime": {"state_dir":str(root/"first"), "storage":"postgres","postgres_dsn_file":str(secret),"postgres_workspace":name},
+                "auth":{"provider":"bearer_token_file","token_file":str(root/"token")},
+                "credentials":{"provider":"directory","directory":str(root/"credentials")}}))
+            config.chmod(0o600)
+            policy = root / "policy.json"
+            policy.write_text(json.dumps(_policy_v3()))
+            out = StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(main(["state", "retention-apply", "--online", "--config", str(config), str(policy)]), 0)
+            self.assertEqual(json.loads(out.getvalue())["deleted_terminal_runs"], 1)
+            self.assertEqual(replica.verify_audit_integrity()["status"], "valid")
+            self.assertFalse(replica.list_audit_events(run_id=run["run_id"]))
+            self.assertTrue(replica.list_audit_events(event_type="retention_batch_pruned"))
+            self.assertEqual(senders[1].status(), "ready")
+            self.assertFalse(list(root.rglob("*.sqlite3")))
+
+    def test_cron_failover_overlap_and_dead_letters(self):
+        import psycopg
+        from skill2workflow.schedules import LocalScheduleRunner, RecurringScheduleDispatcher
+        from tests.test_cron_schedules import _calendar
+        from tests.test_service import _approval_workflow
+        dsn = os.environ["HALFBEAK_TEST_POSTGRES_DSN"]
+        name = uuid.uuid4().hex
+        with TemporaryDirectory() as tmp:
+            backends = [PostgresBackend(dsn, workspace=name) for _ in range(2)]
+            try:
+                first, second = [RecurringScheduleDispatcher(Path(tmp)/str(i), storage=b) for i, b in enumerate(backends)]
+                first.control_plane.publish_workflow(_approval_workflow())
+                cron = _calendar("* * * * *", "UTC", "2026-01-01T00:00:00Z")
+                cron["schedule"].update(workflow_id="workflow_service_approval", version="0.1.0", concurrency_policy="forbid")
+                first.store.add(cron)
+                self.assertTrue(first.try_acquire(now_epoch=1000))
+                self.assertFalse(second.try_acquire(now_epoch=1001))
+                one = first.dispatch_due("2026-01-01T00:00:00Z", now_epoch=1002)
+                self.assertEqual(one["count"], 1, (one, first.store.list_dispatches()))
+                self.assertTrue(second.try_acquire(now_epoch=1015))
+                two = second.dispatch_due("2026-01-01T00:01:00Z", now_epoch=1016)
+                self.assertEqual(two["skipped"], 1)
+                bad = _calendar("* * * * *", "UTC", "2026-01-01T00:02:00Z")
+                bad["schedule"]["id"] = "failed_schedule"
+                second.store.add(bad)
+                self.assertEqual(second.dispatch_due("2026-01-01T00:02:00Z", now_epoch=1017)["failures"], 1)
+                runner = LocalScheduleRunner(Path(tmp)/"operator", storage=backends[0])
+                newest = runner.list_dispatches_bounded(1)
+                self.assertEqual((newest["summary"]["total"], len(newest["dispatches"])), (4, 1))
+                page = first.store.list_dispatches_page(1, schedule_id="failed_schedule")
+                self.assertEqual(page["items"][0]["status"], "failed")
+                self.assertEqual(page["status_counts"]["failed"], 1)
+                letter, = first.store.list_dead_letters()
+                self.assertTrue(second.store.acknowledge_dead_letter(letter["dispatch_id"])["changed"])
+                self.assertEqual(first.store.list_dead_letters(), [])
+            finally:
+                for b in backends:
+                    b.close()
+                with psycopg.connect(dsn) as db:
+                    db.execute(f"drop schema {backends[0].namespace} cascade")

@@ -1,0 +1,8 @@
+# Direct runtime requirements. Setuptools reads this file when building the wheel.
+pydantic==2.14.4
+fastapi==0.162.5
+uvicorn==0.54.0
+httpx[http2]==0.29.0
+PyYAML==6.0.4
+croniter==6.2.4
+markdown-it-py==4.3.0

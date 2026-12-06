@@ -56,7 +56,8 @@
           "enum": [
             "",
             "skill2workflow-sqlite-layout-legacy-unversioned",
-            "skill2workflow-sqlite-layout-0.1.0"
+            "skill2workflow-sqlite-layout-0.1.0",
+            "skill2workflow-sqlite-layout-0.2.0"
           ]
         },
         "workflow_artifact_count": {

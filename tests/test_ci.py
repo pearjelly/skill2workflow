@@ -1,168 +1,79 @@
+"""Check the executable verification matrix and the release evidence boundary."""
+from fnmatch import fnmatchcase
 from pathlib import Path
 from unittest import TestCase
 
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def workflow(name):
+    return yaml.safe_load((ROOT / ".github" / "workflows" / name).read_bytes())
+
+
+def commands(job):
+    return "\n".join(step["run"] for step in job["steps"] if "run" in step)
+
 
 class ContinuousIntegrationContractTests(TestCase):
-    def test_ci_covers_supported_floor_and_primary_runtime_python(self):
-        workflow = (
-            Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
-        ).read_text(encoding="utf-8")
+    def test_unit_shards_partition_the_same_modules_independently_of_discovery_order(self):
+        from collections import Counter
+        from scripts.test_suite import select_shard
+        modules = Counter({"slow": 20, "small": 2, "low": 6, "medium": 12, "other": 6, "tiny": 1})
+        reverse = Counter(dict(reversed(list(modules.items()))))
+        left, right = [select_shard(modules, n, 2) for n in (1, 2)]
+        self.assertFalse(set(left) & set(right))
+        self.assertEqual(left + right, modules)
+        self.assertEqual(select_shard(reverse, 1, 2), left)
+        self.assertLessEqual(abs(sum(left.values()) - sum(right.values())), 2)
 
-        self.assertIn('python-version: ["3.9", "3.14"]', workflow)
-        self.assertIn('python-version: ${{ matrix.python-version }}', workflow)
-        self.assertIn("fail-fast: false", workflow)
+    def test_supported_interpreters_run_the_contracts_and_boundary_drills(self):
+        job = workflow("ci.yml")["jobs"]["test"]
+        matrix = job["strategy"]["matrix"]
+        self.assertEqual(matrix["python-version"], ["3.10", "3.12", "3.14"])
+        self.assertFalse(job["strategy"]["fail-fast"])
+        self.assertEqual({v["python-version"]: v["os"] for v in matrix["include"]}["3.10"], "ubuntu-24.04")
+        self.assertEqual(job["runs-on"], "${{ matrix.os }}")
+        steps = commands(job)
+        self.assertEqual(matrix["shard"], [1, 2])
+        for name in ("test_suite.py", "--shard", "compileall -q src/skill2workflow", "--require-hashes",
+                     "secret_hygiene.py", "security_boundary_smoke.py",
+                     "service_boundary_smoke.py", "observability_smoke.py"):
+            self.assertIn(name, steps)
+        coverage = workflow("ci.yml")["jobs"]["branch-coverage"]
+        self.assertEqual(coverage["needs"], "test")
+        self.assertIn("refactor_gates.py --coverage", commands(coverage))
 
-    def test_each_ci_matrix_entry_runs_release_relevant_checks(self):
-        workflow = (
-            Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
-        ).read_text(encoding="utf-8")
+    def test_deployment_and_installed_qualification(self):
+        jobs = workflow("ci.yml")["jobs"]
+        for job, required in {
+            "operational-gates": ("backup_restore", "state_upgrade", "retention", "cancellation", "interrupted_recovery",
+                                  "schedule", "recurring_scheduler", "service_doctor", "service_soak"),
+            "user-journey-gates": ("pilot_playbook", "pilot_scenario_pack", "external_connector", "authoring_delivery"),
+        }.items():
+            for scenario in required:
+                self.assertIn(f"scripts/{scenario}_smoke.py", commands(jobs[job]))
+        self.assertIn("--systemd-analyze-verify", commands(jobs["systemd-verify"]))
+        self.assertIn("postgres", jobs["integrations"]["services"])
+        artifacts = commands(jobs["artifact-gates"])
+        for stage in ("tests.e2e.test_installed_quickstart", "tests/compat/installed.py enterprise",
+                      "editor_http_browser_smoke.py", "npm run verify", "secret_hygiene.py"):
+            self.assertIn(stage, artifacts)
+        self.assertIn("reproducible_build.py", commands(jobs["reproducibility"]))
+        self.assertNotIn("needs", jobs["reproducibility"])
 
-        self.assertIn("python -m unittest discover -s tests -v", workflow)
-        self.assertIn("python -m py_compile src/skill2workflow/*.py", workflow)
-        self.assertIn("python scripts/package_smoke.py", workflow)
-        self.assertIn("python scripts/security_boundary_smoke.py", workflow)
-        self.assertIn("python scripts/observability_smoke.py", workflow)
-        self.assertIn("python scripts/service_boundary_smoke.py", workflow)
-        self.assertIn("python scripts/secret_hygiene.py examples/workflows", workflow)
-        self.assertIn(
-            "python scripts/secret_hygiene.py --repository-root .", workflow
-        )
-
-    def test_python_floor_uses_an_explicit_supported_runner(self):
-        root = Path(__file__).resolve().parents[1]
-        workflow = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        matrix_job = workflow.split("  test:\n", 1)[1].split("  systemd-verify:\n", 1)[0]
-        self.assertIn("runs-on: ${{ matrix.os }}", matrix_job)
-        self.assertIn('- python-version: "3.9"\n            os: ubuntu-24.04', matrix_job)
-        self.assertIn('- python-version: "3.14"\n            os: ubuntu-latest', matrix_job)
-        release = (root / ".github/workflows/release-preflight.yml").read_text(encoding="utf-8")
-        self.assertIn('python-version: "3.9"', release)
-        self.assertIn("runs-on: ubuntu-24.04", release)
-
-    def test_contributor_guide_explains_the_compatibility_matrix(self):
-        guide = (
-            Path(__file__).resolve().parents[1] / "CONTRIBUTING.md"
-        ).read_text(encoding="utf-8")
-
-        self.assertIn("Python 3.9 and 3.14", guide)
-        self.assertIn("supported floor", guide)
-        self.assertIn("Ubuntu 24.04", guide)
-        self.assertIn("--systemd-analyze-verify", guide)
-
-    def test_ci_verifies_generated_systemd_units_on_linux(self):
-        workflow = (
-            Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
-        ).read_text(encoding="utf-8")
-
-        self.assertIn("systemd-verify:", workflow)
-        self.assertIn("systemd_service_smoke.py", workflow)
-        self.assertIn("--systemd-analyze-verify", workflow)
-
-    def test_ci_runs_recovery_and_state_safety_gates(self):
-        workflow = (
-            Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
-        ).read_text(encoding="utf-8")
-
-        self.assertIn("operational-gates:", workflow)
-        self.assertIn("backup_restore_smoke.py", workflow)
-        self.assertIn("state_upgrade_smoke.py", workflow)
-        self.assertIn("retention_smoke.py", workflow)
-        self.assertIn("cancellation_smoke.py", workflow)
-        self.assertIn("interrupted_recovery_smoke.py", workflow)
-        self.assertIn("schedule_smoke.py", workflow)
-        self.assertIn("recurring_scheduler_smoke.py", workflow)
-        self.assertIn("service_doctor_smoke.py", workflow)
-        self.assertIn(
-            "service_soak_smoke.py --work-dir /tmp/skill2workflow-service-soak-ci --cycles 3 --triggers-per-cycle 6",
-            workflow,
-        )
-
-    def test_ci_runs_local_user_journey_gates(self):
-        workflow = (
-            Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
-        ).read_text(encoding="utf-8")
-
-        self.assertIn("user-journey-gates:", workflow)
-        self.assertIn("name: local user journey gates", workflow)
-        self.assertIn("pilot_playbook_smoke.py", workflow)
-        self.assertIn("pilot_scenario_pack_smoke.py", workflow)
-        self.assertIn("external_connector_smoke.py", workflow)
-        self.assertIn("quickstart_smoke.py", workflow)
-        self.assertIn("authoring_delivery_smoke.py", workflow)
-
-    def test_ci_runs_release_artifact_gates(self):
-        workflow = (
-            Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
-        ).read_text(encoding="utf-8")
-
-        self.assertIn("artifact-gates:", workflow)
-        self.assertIn("name: release artifact gates", workflow)
-        self.assertIn(
-            "package_smoke.py --work-dir /tmp/skill2workflow-package-artifact-ci",
-            workflow,
-        )
-        self.assertIn(
-            "reproducible_build.py --work-dir /tmp/skill2workflow-reproducible-build-ci",
-            workflow,
-        )
-        self.assertIn("secret_hygiene.py --repository-root .", workflow)
-
-    def test_release_preflight_enables_the_production_baseline_bundle(self):
-        workflow = (
-            Path(__file__).resolve().parents[1]
-            / ".github"
-            / "workflows"
-            / "release-preflight.yml"
-        ).read_text(encoding="utf-8")
-        self.assertIn("production_baseline_smoke.py", workflow)
-        self.assertIn("tests/test_production_baseline_smoke.py", workflow)
-        self.assertIn("--production-baseline", workflow)
-        self.assertIn('"docs/api-reference.md"', workflow)
-        self.assertIn('"src/skill2workflow/service_routes/**"', workflow)
-        self.assertIn('--production-baseline-work-dir "$baseline_dir"', workflow)
-        summary = workflow.split('name: Show Production Baseline evidence', 1)[1]
-        self.assertIn('if: ${{ always() }}', summary)
-        self.assertIn('$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/production-baseline-evidence.json', summary)
-        self.assertIn('$GITHUB_STEP_SUMMARY', summary)
-        self.assertNotIn('failures.log', summary)
-        self.assertNotIn('unit-test-diagnostics', summary)
-
-    def test_contributor_and_release_docs_reproduce_production_boundary_drills(self):
-        root = Path(__file__).resolve().parents[1]
-        contributing = (root / "CONTRIBUTING.md").read_text(encoding="utf-8")
-        release = (root / "docs" / "release-process.md").read_text(encoding="utf-8")
-
-        for script in (
-            "security_boundary_smoke.py",
-            "observability_smoke.py",
-            "service_boundary_smoke.py",
-            "service_soak_smoke.py",
-        ):
-            self.assertIn(script, contributing)
-            self.assertIn(script, release)
-        self.assertIn("docker_service_smoke.py", contributing)
-        self.assertIn("docker_service_smoke.py", release)
-
-    def test_contributor_and_release_docs_reproduce_state_safety_gates(self):
-        root = Path(__file__).resolve().parents[1]
-        contributing = (root / "CONTRIBUTING.md").read_text(encoding="utf-8")
-        release = (root / "docs" / "release-process.md").read_text(encoding="utf-8")
-
-        for script in (
-            "backup_restore_smoke.py",
-            "state_upgrade_smoke.py",
-            "retention_smoke.py",
-            "cancellation_smoke.py",
-            "interrupted_recovery_smoke.py",
-            "schedule_smoke.py",
-            "recurring_scheduler_smoke.py",
-            "service_doctor_smoke.py",
-            "production_baseline_smoke.py",
-            "pilot_playbook_smoke.py",
-            "pilot_scenario_pack_smoke.py",
-            "external_connector_smoke.py",
-            "quickstart_smoke.py",
-            "authoring_delivery_smoke.py",
-        ):
-            self.assertIn(script, contributing)
-            self.assertIn(script, release)
+    def test_release_uses_the_supported_floor_and_reports_only_summary_evidence(self):
+        config = workflow("release-preflight.yml")
+        patterns = config[True]["pull_request"]["paths"]  # PyYAML's safe loader reads the YAML 1.1 key 'on' as true.
+        for name in ("docs/api-reference.md", "scripts/production_baseline_smoke.py", "tests/test_production_baseline_smoke.py",
+                     "src/skill2workflow/service_routes/runs.py", "src/skill2workflow/engine/jobs.py"):
+            self.assertTrue(any(fnmatchcase(name, pattern) for pattern in patterns), name)
+        job = config["jobs"]["dry-run"]
+        self.assertEqual(job["runs-on"], "ubuntu-24.04")
+        self.assertIn("3.10", [step.get("with", {}).get("python-version") for step in job["steps"]])
+        self.assertIn("--production-baseline-work-dir", commands(job))
+        summary = next(step for step in job["steps"] if "GITHUB_STEP_SUMMARY" in step.get("run", ""))
+        self.assertEqual(summary["if"], "${{ always() }}")
+        self.assertIn("production-baseline-evidence.json", summary["run"])
+        self.assertNotRegex(summary["run"], r"failures\.log|unit-test-diagnostics")

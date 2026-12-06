@@ -9,6 +9,7 @@ from scripts.release_sbom import (
     SBOM_SCHEMA_VERSION,
     SPDX_VERSION,
     build_release_sbom,
+    build_runtime_sbom,
     write_release_sbom,
 )
 
@@ -76,6 +77,28 @@ class ReleaseSbomTests(TestCase):
             self.assertEqual(json.loads(output.read_text(encoding="utf-8")), sbom)
             self.assertEqual(output.stat().st_mode & 0o777, 0o644)
             self.assertEqual(list(output.parent.glob("*.tmp")), [])
+
+    def test_runtime_cyclonedx_covers_exact_installed_default_wheels(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            items = []
+            for name in ("skill2workflow", "pydantic_core"):
+                wheel = root / f"{name}-1-py3-none-any.whl"
+                wheel.write_bytes(name.encode())
+                items.append({"metadata": {"name": name, "version": "1", "license_expression": "MIT"},
+                              "download_info": {"archive_info": {"hashes": {
+                                  "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()
+                              }}}})
+            bom = build_runtime_sbom(root, {"install": items})
+            self.assertEqual(bom["bomFormat"], "CycloneDX")
+            self.assertEqual(bom["metadata"]["component"]["name"], "skill2workflow")
+            self.assertEqual(bom["components"][0]["purl"], "pkg:pypi/pydantic-core@1")
+            self.assertEqual(build_runtime_sbom(root, {"install": list(reversed(items))}), bom)
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                build_runtime_sbom(root, {"install": items[:1]})
+            wheel.write_bytes(b"changed after installation")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                build_runtime_sbom(root, {"install": items})
 
     def test_sbom_reuses_manifest_safety_boundary(self):
         with TemporaryDirectory() as temporary:

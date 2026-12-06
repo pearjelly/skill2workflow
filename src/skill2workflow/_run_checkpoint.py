@@ -1,0 +1,258 @@
+"""Normalized SQLite checkpoints and immutable workflow documents."""
+
+import hashlib
+import json
+from typing import NamedTuple
+
+from ._json_values import unique_json_object
+from .persistence import schema
+
+FORMAT = "s2w-checkpoint-1"
+REFERENCE = "s2w-run-stream-2"
+_ANCHOR_INTERVAL = 32
+# Encoder options are invariant. encode() creates a fresh traversal for each
+# document and can be reused across threads without sharing per-run data.
+_workflow_json = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode
+_checkpoint_json = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+_event_json = json.JSONEncoder(ensure_ascii=False, sort_keys=True).encode
+
+
+def initialize_documents(db):
+    schema.install(db, schema.CHECKPOINTS)
+    for operation in ("delete", "update of digest"):
+        name = operation.split()[0]
+        db.execute(f"""create trigger if not exists release_workflow_on_{name} after {operation} on run_checkpoint_workflows
+                      begin delete from run_workflow_documents where digest=old.digest and not exists
+                      (select 1 from run_checkpoint_workflows where digest=old.digest); end""")
+
+
+class Checkpoint(NamedTuple):
+    fields_json: str
+    digest: str
+    document: str
+    history: list[str]
+    fields: dict
+    start: int
+    event_bytes: int
+
+    @property
+    def kind(self):
+        return "workflow" if self.document else "events"
+
+
+class Revision(NamedTuple):
+    number: int
+    event_sequence: int
+    event_bytes: int
+    kind: str
+    workflow_digest: str
+    fields: dict
+
+
+EMPTY = Revision(0, 0, 0, "", "", {})
+
+
+def pack(state, max_bytes, validate_size, *, start=0, historical_bytes=0):
+    """Detach lossless histories while keeping the original document size limit."""
+    events = state.get("events")
+    workflow = state.get("workflow")
+    if not isinstance(events, list) or not all(isinstance(e, dict) for e in events[start:]):
+        return None
+    try:
+        document = _workflow_json(workflow) if isinstance(workflow, dict) else ""
+        digest = hashlib.sha256(document.encode()).hexdigest() if document else ""
+        checkpoint = dict(state)
+        del checkpoint["events"]
+        if document:
+            del checkpoint["workflow"]
+        payload = _checkpoint_json(checkpoint)
+        history = list(map(_event_json, events[start:]))
+        event_bytes = historical_bytes + sum(len(row.encode()) for row in history)
+        # Even four-byte UTF-8 and the original spaced separators fit within
+        # this conservative bound. Near the boundary use the exact old codec.
+        upper = 8 * (len(document) + len(payload) + len(events) + 64) + event_bytes
+        if upper > max_bytes:
+            validate_size(state)
+            if len(document.encode()) + len(payload.encode()) + event_bytes > max_bytes:
+                return None
+        return Checkpoint(payload, digest, document, history, checkpoint, start, event_bytes)
+    except (TypeError, UnicodeError, OverflowError, RecursionError) as error:
+        raise ValueError("SQLite run state is not JSON serializable") from error
+
+
+def bind(db, state, prepared, *, expected_digest=""):
+    run_id = state["run_id"]
+    if prepared is None or not prepared.document:
+        db.execute("delete from run_checkpoint_workflows where run_id=?", (run_id,))
+        return
+    digest, document = prepared.digest, prepared.document
+    if expected_digest:
+        if expected_digest != digest:
+            raise ValueError("checkpoint workflow history is immutable")
+        return
+    db.execute("insert or ignore into run_workflow_documents values (?,?)", (digest, document))
+    db.execute("""insert into run_checkpoint_workflows (run_id,digest,record_key)
+                  values (?,?,(select record_key from workflow_versions where record_key=? and checksum=?))
+                  on conflict(run_id) do update set digest=excluded.digest, record_key=excluded.record_key
+                  where run_checkpoint_workflows.digest != excluded.digest
+                     or run_checkpoint_workflows.record_key is not excluded.record_key""",
+               (run_id, digest, f"{state.get('workflow_id')}@{state.get('workflow_version')}", digest))
+
+
+def _diff(previous, current, path=()):
+    for key in previous.keys() - current.keys():
+        yield [*path, key], []
+    for key, value in current.items():
+        prior = previous.get(key)
+        if (key in previous and isinstance(value, dict) and isinstance(prior, dict)
+                and all(isinstance(k, str) for k in value)):
+            yield from _diff(prior, value, (*path, key))
+        elif key not in previous or type(value) is not type(prior) or value != prior or (
+                isinstance(value, (list, float)) and _checkpoint_json(value) != _checkpoint_json(prior)):
+            yield [*path, key], [value]
+
+
+def replay_fields(db, run_id, max_bytes, *, through=2**63-1):
+    """Fold at most one anchor and 31 subsequent changes, in revision order."""
+    # Start at the most recent full anchor. Both databases can seek directly
+    # using the (run_id,revision) key, and large changes are streamed one by one.
+    rows = db.execute("""select revision,event_sequence,event_bytes,kind,workflow_digest,
+        case when typeof(changes_json)='text' and length(cast(changes_json as blob))<=? then changes_json end
+        from run_checkpoint_changes where run_id=? and revision<=? and revision>=(
+            select max(revision)-((max(revision)-1) % ?) from run_checkpoint_changes where run_id=? and revision<=?)
+        order by revision""", (max_bytes, run_id, through, _ANCHOR_INTERVAL, run_id, through))
+    first, cursor, event_bytes, kind, workflow_digest, fields = EMPTY
+    accumulated = 0
+    for revision, sequence, event_bytes, kind, digest, raw in rows:
+        if (raw is None or type(sequence) is not int or sequence < 0 or type(revision) is not int or revision < 1
+                or type(event_bytes) is not int or not 0 <= event_bytes <= max_bytes
+                or kind not in ("workflow", "events", "document")
+                or (kind == "workflow") != bool(digest) or workflow_digest and digest != workflow_digest):
+            raise ValueError("SQLite run checkpoint change is invalid")
+        workflow_digest = digest
+        if not first:
+            fields = json.loads(raw, object_pairs_hook=unique_json_object)
+            if (revision - 1) % _ANCHOR_INTERVAL or not isinstance(fields, dict) or fields.get("run_id") != run_id:
+                raise ValueError("SQLite run checkpoint anchor is unavailable")
+            first, cursor = revision, sequence
+            accumulated = len(raw.encode())
+            continue
+        delta = json.loads(raw, object_pairs_hook=unique_json_object)
+        if revision != first + 1 or sequence < cursor or not isinstance(delta, list):
+            raise ValueError("SQLite run checkpoint revisions are inconsistent")
+        for change in delta:
+            if not isinstance(change, list) or len(change) != 2:
+                raise ValueError("SQLite run checkpoint change is invalid")
+            path, values = change
+            if (not isinstance(path, list) or not path or not all(isinstance(k, str) for k in path)
+                    or path[0] == "run_id" or not isinstance(values, list) or len(values) > 1):
+                raise ValueError("SQLite run checkpoint change is invalid")
+            target = fields
+            for key in path[:-1]:
+                target = target.get(key) if isinstance(target, dict) else None
+            if not isinstance(target, dict) or not values and path[-1] not in target:
+                raise ValueError("SQLite run checkpoint change path is invalid")
+            if values:
+                target[path[-1]] = values[0]
+            else:
+                del target[path[-1]]
+        first, cursor = revision, sequence
+        accumulated += len(raw.encode())
+        if accumulated > max_bytes:
+            accumulated = len(_checkpoint_json(fields).encode())
+            if accumulated > max_bytes:
+                raise ValueError("SQLite run checkpoint exceeds the byte limit")
+    return Revision(first, cursor, event_bytes, kind, workflow_digest, fields)
+
+
+def reference(fields, revision):
+    # Operational fencing queries use these two projections without decoding
+    # private inputs, node results or the event stream.
+    info = {"run_id": fields["run_id"]}
+    execution = fields.get("execution")
+    if isinstance(execution, dict) and execution.get("job_id"):
+        info["execution"] = {"job_id": execution["job_id"]}
+    if fields.get("error_code") == "workflow_timeout":
+        info["error_code"] = "workflow_timeout"
+    return _checkpoint_json([REFERENCE, revision, info])
+
+
+def prepare_change(state, prepared, max_bytes, base):
+    fields = prepared.fields if prepared else state
+    kind = prepared.kind if prepared else "document"
+    run_id = fields["run_id"]
+    revision, cursor, _, previous_kind, _, previous = base
+    sequence = len(state["events"]) if isinstance(state.get("events"), list) else 0
+    if previous_kind == "workflow" and kind != "workflow":
+        raise ValueError("checkpoint workflow history is immutable")
+    if sequence < cursor:
+        raise ValueError("checkpoint event history moved backwards")
+    changes = list(_diff(previous, fields)) if revision else None
+    if revision and not changes and sequence == cursor and kind == previous_kind:
+        return reference(fields, revision), None
+    anchor = revision % _ANCHOR_INTERVAL == 0
+    payload = prepared.fields_json if anchor and prepared else _checkpoint_json(fields if anchor else changes)
+    if len(payload.encode()) > max_bytes:
+        raise ValueError("SQLite run checkpoint change exceeds the byte limit")
+    revision += 1
+    record = (run_id, revision, sequence, prepared.event_bytes if prepared else 0, kind,
+              prepared.digest if prepared else "", payload)
+    return reference(fields, revision), record
+
+
+def append_change(db, change):
+    db.execute("""insert into run_checkpoint_changes
+                  select ?,?,?,?,?,?,?,updated_at from runs where run_id=?""", (*change, change[0]))
+
+
+def replay(db, run_id, max_bytes, *, revision=None, historical=False):
+    through = revision if historical and revision is not None else 2**63-1
+    current, sequence, _, kind, digest, fields = replay_fields(db, run_id, max_bytes, through=through)
+    if not current or revision is not None and current != revision:
+        raise ValueError("SQLite run checkpoint reference is inconsistent")
+    size = len(_checkpoint_json(fields).encode())
+    if size > max_bytes:
+        raise ValueError("SQLite run checkpoint exceeds the byte limit")
+    if kind == "document":
+        return fields
+    return hydrate(db, [FORMAT, sequence, fields], max_bytes=max_bytes, bytes_used=size,
+                   object_pairs_hook=unique_json_object, workflow_document=kind == "workflow",
+                   historical=historical, expected_digest=digest)
+
+
+def hydrate(db, envelope, *, max_bytes, bytes_used, object_pairs_hook, workflow_document=True,
+            historical=False, expected_digest=""):
+    _, event_count, state = envelope
+    if (not isinstance(state, dict) or not isinstance(state.get("run_id"), str)
+            or type(event_count) is not int or not 0 <= event_count <= max_bytes // 2
+            or "events" in state or workflow_document and "workflow" in state):
+        raise ValueError("SQLite run checkpoint is inconsistent")
+    run_id = state["run_id"]
+    remaining = max_bytes - bytes_used
+    if workflow_document:
+        row = db.execute("""select document, w.digest from run_checkpoint_workflows r
+                        join run_workflow_documents w using(digest)
+                        where r.run_id=? and typeof(document)='text' and length(cast(document as blob))<=?""",
+                         (run_id, remaining)).fetchone()
+        if row is None or expected_digest and row[1] != expected_digest or hashlib.sha256(row[0].encode()).hexdigest() != row[1]:
+            raise ValueError("SQLite run checkpoint workflow is unavailable")
+        remaining -= len(row[0].encode())
+        state["workflow"] = json.loads(row[0], object_pairs_hook=object_pairs_hook)
+        if not isinstance(state["workflow"], dict):
+            raise ValueError("SQLite run checkpoint workflow is inconsistent")
+    events = []
+    for sequence, size, raw in db.execute(
+            """select sequence,length(cast(payload_json as blob)),
+                      case when typeof(payload_json)='text' and length(cast(payload_json as blob))<=? then payload_json end
+               from run_events where run_id=? order by sequence limit ?""", (remaining, run_id, event_count if historical else event_count + 1)):
+        if sequence != len(events) + 1 or sequence > event_count or raw is None or size > remaining:
+            raise ValueError("SQLite run checkpoint event history is inconsistent")
+        event = json.loads(raw, object_pairs_hook=object_pairs_hook)
+        if not isinstance(event, dict):
+            raise ValueError("SQLite run checkpoint event is inconsistent")
+        remaining -= size
+        events.append(event)
+    if len(events) != event_count:
+        raise ValueError("SQLite run checkpoint event history is incomplete")
+    state["events"] = events
+    return state

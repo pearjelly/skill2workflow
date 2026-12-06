@@ -12,59 +12,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Optional, TextIO
 
+from .state_layout import runtime_database
 from ._sqlite_access import sqlite_connection
 from .storage import count_due_workflow_deadlines
+from .service_routes import HTTP_ROUTE_LABELS as _ROUTES
 
 
 TELEMETRY_EVENT_SCHEMA_VERSION = "skill2workflow-operational-event-0.1.0"
 _SERVICE = "skill2workflow"
-_ROUTES = (
-    "health",
-    "readiness",
-    "metrics",
-    "control_snapshot",
-    "workflow_artifact_report",
-    "backup_readiness",
-    "backup_inventory",
-    "backup_inventory_page",
-    "backup_retention_plan",
-    "retention_readiness",
-    "operational_readiness",
-    "audit_integrity",
-    "runtime_info",
-    "recurring_schedule_list",
-    "recurring_schedule_edit_state",
-    "recurring_schedule_update_receipt",
-    "recurring_schedule_create",
-    "recurring_schedule_action",
-    "recurring_schedule_update",
-    "recurring_schedule_patch",
-    "recurring_schedule_delete",
-    "recurring_schedule_dispatch_list",
-    "recurring_schedule_dispatch_page",
-    "recurring_schedule_dispatch_review",
-    "recurring_schedule_dispatch_run_review",
-    "audit_consistency",
-    "support_bundle",
-    "run_list",
-    "run_page",
-    "audit_event_list",
-    "run_detail",
-    "workflow_trigger",
-    "trigger_receipt",
-    "trigger_run_review",
-    "workflow_release",
-    "workflow_release_target_review",
-    "workflow_promotion",
-    "workflow_deprecation",
-    "workflow_inventory",
-    "workflow_diff",
-    "workflow_explanation",
-    "workflow_preflight",
-    "run_cancel",
-    "run_resume",
-    "unknown",
-)
+_LATENCY_BOUNDS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 5)
 _STATUS_CLASSES = ("2xx", "4xx", "5xx")
 _WORKFLOW_STATUSES = ("published", "deprecated", "other")
 _RUN_STATUSES = (
@@ -87,14 +43,16 @@ class RuntimeTelemetry:
 
     def __init__(
         self, state_dir: Path, monotonic: Callable[[], float] = time.monotonic, *,
-        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc), backend=None,
     ):
         self.state_dir = Path(state_dir)
+        self.backend = backend
         self._monotonic = monotonic
         self._now = now
         self._started_at = monotonic()
         self._last_deadline_sweep_at = self._started_at
         self._http_counts = Counter()
+        self._latencies = {}
         # This is deliberately process-local and route-free.  The metrics
         # handler itself is excluded so a scrape reports the workload that was
         # already in flight when the scrape began rather than counting itself.
@@ -107,6 +65,28 @@ class RuntimeTelemetry:
         status_class = _status_class(status_code)
         with self._lock:
             self._http_counts[(normalized_route, status_class)] += 1
+
+    def observe_latency(self, route: str, seconds: float):
+        label = route if route in _ROUTES else "unknown"
+        with self._lock:
+            row = self._latencies.setdefault(label, [0] * (len(_LATENCY_BOUNDS) + 2))
+            for index, threshold in enumerate(_LATENCY_BOUNDS):
+                if seconds <= threshold:
+                    row[index] += 1
+            row[-2] += 1
+            row[-1] += seconds
+
+    def _histogram(self):
+        name = "skill2workflow_http_request_duration_seconds"
+        lines = [f"# HELP {name} HTTP latency by bounded route.", f"# TYPE {name} histogram"]
+        with self._lock:
+            rows = [(label, list(row)) for label, row in self._latencies.items()]
+        for label, row in sorted(rows):
+            for index, bound in enumerate((*_LATENCY_BOUNDS, "+Inf")):
+                lines.append(f'{name}_bucket{{route="{label}",le="{bound}"}} {row[index]}')
+            lines.append(f'{name}_count{{route="{label}"}} {row[-2]}')
+            lines.append(f'{name}_sum{{route="{label}"}} {row[-1]:.9f}')
+        return lines
 
     def begin_request(self, route: str) -> bool:
         """Track one admitted non-metrics request for live pressure telemetry."""
@@ -254,6 +234,7 @@ class RuntimeTelemetry:
             "# HELP skill2workflow_service_state Current service lifecycle state.",
             "# TYPE skill2workflow_service_state gauge",
         ]
+        lines.extend(self._histogram())
         for status in ("starting", "ready", "draining", "stopped", "unknown"):
             lines.append(f'skill2workflow_service_state{{status="{status}"}} {int(status == lifecycle)}')
         if due_deadlines is not None:
@@ -308,7 +289,9 @@ class RuntimeTelemetry:
         return counts
 
     def _connection(self, database: str):
-        path = (self.state_dir / database).resolve()
+        if self.backend is not None:
+            return self.backend.connection()
+        path = runtime_database(self.state_dir, database).resolve()
         return sqlite_connection(path, mode="ro")
 
     @staticmethod
@@ -325,7 +308,7 @@ class OperationalEventLogger:
     def __init__(
         self,
         stream: Optional[TextIO] = None,
-        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc), backend=None,
     ):
         self.stream = stream if stream is not None else sys.stdout
         self._now = now

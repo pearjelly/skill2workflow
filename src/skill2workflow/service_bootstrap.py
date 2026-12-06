@@ -12,8 +12,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple
 
+from .ops.bootstrap import write_new_file as _write_private_file
 from .connectors import normalize_http_allowed_origins
 from .credentials import validate_lark_tenant_access_token_config
+from .security.safe_io import directory_identity as _rotation_inode, file_identity as _rotation_file_identity, regular_file_info, require_private_directory as _require_private_directory
 from .service import MAX_AUTH_TOKEN_BYTES, SERVICE_SCHEMA_VERSION, read_service_bearer_token
 
 
@@ -304,36 +306,11 @@ def _owner_only_directory(path: Path) -> None:
     os.chmod(path, 0o700)
 
 
-def _require_private_directory(path: Path, label: str) -> os.stat_result:
-    try:
-        details = Path(path).lstat()
-    except OSError as error:
-        raise ValueError(f"{label} must exist") from error
-    if stat.S_ISLNK(details.st_mode) or not stat.S_ISDIR(details.st_mode):
-        raise ValueError(f"{label} must be a non-symlink directory")
-    if stat.S_IMODE(details.st_mode) & 0o077:
-        raise ValueError(f"{label} must not be accessible by group or others")
-    return details
-
-
 def _require_private_token_file(name: str, directory_fd: int) -> os.stat_result:
     try:
-        details = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        return regular_file_info(name, "service auth token file", dir_fd=directory_fd, owner_only=True)
     except OSError as error:
         raise ValueError("service auth token file is unavailable") from error
-    if stat.S_ISLNK(details.st_mode) or not stat.S_ISREG(details.st_mode):
-        raise ValueError("service auth token file must be a regular non-symlink file")
-    if stat.S_IMODE(details.st_mode) & 0o077:
-        raise ValueError("service auth token file must not be accessible by group or others")
-    return details
-
-
-def _rotation_inode(info: os.stat_result) -> tuple:
-    return info.st_dev, info.st_ino, info.st_mode
-
-
-def _rotation_file_identity(info: os.stat_result) -> tuple:
-    return _rotation_inode(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _require_rotation_directory(parent: Path, fd: int, identity: tuple) -> None:
@@ -415,17 +392,3 @@ def _publish_rotated_token(
             pass
         finally:
             os.close(fd)
-
-
-def _write_private_file(path: Path, value: str) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            descriptor = -1
-            handle.write(value)
-            handle.flush()
-            os.fsync(handle.fileno())
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-    os.chmod(path, 0o600)

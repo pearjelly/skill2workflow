@@ -1,6 +1,24 @@
 """Value-free JSON source admission and finite UTF-8 encoding."""
 
+import hashlib
 import json
+import math
+
+
+def json_equal(left, right):
+    """Compare finite JSON values with distinct boolean and numeric types."""
+    if type(left) is not type(right):
+        return type(left) in (int, float) and type(right) in (int, float) and left == right
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(json_equal(item, right[key]) for key, item in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(json_equal(a, b) for a, b in zip(left, right, strict=True))
+    return left == right
+
+
+def canonical_json_checksum(value):
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 class DuplicateJsonKeyError(ValueError):
@@ -39,3 +57,51 @@ def encode_finite_json(value, *, label: str, indent=None, sort_keys=True, compac
         return text.encode("utf-8")
     except UnicodeEncodeError:
         raise ValueError(f"{label} must be valid UTF-8") from None
+
+
+def bounded_number(token):
+    if len(token) > 128:
+        raise ValueError("oversized number")
+    number = float(token) if any(ch in token for ch in ".eE") else int(token)
+    if isinstance(number, float) and not math.isfinite(number):
+        raise ValueError("nonfinite number")
+    return number
+
+
+class JsonPrecisionError(ValueError):
+    """A protocol number would change value when encoded again."""
+
+
+def decimal_key(value):
+    """Normalize equality without expanding even an extremely small exponent."""
+    coefficient, _, exponent = value.lower().partition('e')
+    whole, _, fraction = coefficient.lstrip('-').partition('.')
+    digits = (whole + fraction).lstrip('0')
+    if not digits:
+        return False, '', 0  # All signed/exponent forms of zero compare equally.
+    significant = digits.rstrip('0')
+    scale = int(exponent or '0') - len(fraction) + len(digits) - len(significant)
+    return coefficient.startswith('-'), significant, scale
+
+
+def exact_number(value):
+    number = bounded_number(value)
+    original = decimal_key(value)
+    if original == decimal_key(str(number)):
+        return number
+    negative, significant, scale = original
+    # Preserve integer-valued decimals exactly instead of rounding to a float.
+    # The guard also bounds expansion independently of the finite-range check.
+    if scale >= 0 and len(significant) + scale <= 4096:
+        return int(('-' if negative else '') + significant + '0' * scale)
+    raise JsonPrecisionError("JSON decimal cannot be represented exactly")
+
+
+def reject_constant(_):
+    raise ValueError("invalid JSON constant")
+
+
+def load_bounded_json(payload, parse_float=exact_number):
+    """Decode finite numbers and unique object keys from a bounded protocol frame."""
+    return json.loads(payload, object_pairs_hook=unique_json_object, parse_int=bounded_number,
+                      parse_float=parse_float, parse_constant=reject_constant)

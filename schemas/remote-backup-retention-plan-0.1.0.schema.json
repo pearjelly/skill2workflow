@@ -1,9 +1,174 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "BackupPlanCounts": {
+      "additionalProperties": false,
+      "properties": {
+        "eligible_backups": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Eligible Backups"
+        },
+        "eligible_bytes": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Eligible Bytes"
+        },
+        "invalid_backups": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Invalid Backups"
+        },
+        "preserved_backups": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Preserved Backups"
+        },
+        "preserved_bytes": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Preserved Bytes"
+        },
+        "valid_backups": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Valid Backups"
+        }
+      },
+      "required": [
+        "valid_backups",
+        "invalid_backups",
+        "eligible_backups",
+        "eligible_bytes",
+        "preserved_backups",
+        "preserved_bytes"
+      ],
+      "title": "BackupPlanCounts",
+      "type": "object"
+    },
+    "BackupPlanWindow": {
+      "additionalProperties": false,
+      "properties": {
+        "max_items": {
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Max Items",
+          "type": "integer"
+        },
+        "returned": {
+          "minimum": 0,
+          "title": "Returned",
+          "type": "integer"
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "max_items",
+        "returned",
+        "truncated"
+      ],
+      "title": "BackupPlanWindow",
+      "type": "object"
+    }
+  },
   "$id": "https://skill2workflow.dev/schemas/remote-backup-retention-plan-0.1.0.schema.json",
-  "title": "skill2workflow redacted remote backup retention plan 0.1.0",
-  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
+  "properties": {
+    "blocking_reasons": {
+      "items": {
+        "const": "inventory_truncated",
+        "type": "string"
+      },
+      "maxItems": 1,
+      "title": "Blocking Reasons",
+      "type": "array"
+    },
+    "expire_before": {
+      "minLength": 1,
+      "title": "Expire Before",
+      "type": "string"
+    },
+    "inventory": {
+      "$ref": "#/$defs/BackupPlanWindow"
+    },
+    "minimum_keep": {
+      "maximum": 1000,
+      "minimum": 1,
+      "title": "Minimum Keep",
+      "type": "integer"
+    },
+    "policy_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Policy Sha256",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "skill2workflow-remote-backup-retention-plan-0.1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "status": {
+      "enum": [
+        "ready",
+        "blocked"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "storage": {
+      "const": "filesystem",
+      "title": "Storage",
+      "type": "string"
+    },
+    "summary": {
+      "$ref": "#/$defs/BackupPlanCounts"
+    }
+  },
   "required": [
     "schema_version",
     "status",
@@ -15,49 +180,6 @@
     "summary",
     "blocking_reasons"
   ],
-  "properties": {
-    "schema_version": {
-      "const": "skill2workflow-remote-backup-retention-plan-0.1.0"
-    },
-    "status": {"enum": ["ready", "blocked"]},
-    "storage": {"const": "filesystem"},
-    "policy_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-    "expire_before": {"type": "string", "format": "date-time"},
-    "minimum_keep": {"type": "integer", "minimum": 1, "maximum": 1000},
-    "inventory": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["max_items", "returned", "truncated"],
-      "properties": {
-        "max_items": {"type": "integer", "minimum": 1, "maximum": 1000},
-        "returned": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "truncated": {"type": "boolean"}
-      }
-    },
-    "summary": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "valid_backups",
-        "invalid_backups",
-        "eligible_backups",
-        "eligible_bytes",
-        "preserved_backups",
-        "preserved_bytes"
-      ],
-      "properties": {
-        "valid_backups": {"type": ["integer", "null"], "minimum": 0},
-        "invalid_backups": {"type": ["integer", "null"], "minimum": 0},
-        "eligible_backups": {"type": ["integer", "null"], "minimum": 0},
-        "eligible_bytes": {"type": ["integer", "null"], "minimum": 0},
-        "preserved_backups": {"type": ["integer", "null"], "minimum": 0},
-        "preserved_bytes": {"type": ["integer", "null"], "minimum": 0}
-      }
-    },
-    "blocking_reasons": {
-      "type": "array",
-      "items": {"enum": ["inventory_truncated"]},
-      "maxItems": 1
-    }
-  }
+  "title": "BackupRetentionPlan",
+  "type": "object"
 }

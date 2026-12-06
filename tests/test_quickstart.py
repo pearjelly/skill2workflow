@@ -1,14 +1,11 @@
-import importlib.util
 import json
 import os
 import shutil
-import subprocess
-import sys
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase, skipUnless
+from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.cli import main
@@ -40,16 +37,16 @@ class InstalledQuickstartTests(TestCase):
                 self.assertTrue(report['backup_allowed'])
                 self.assertFalse(report['active_scheduler_lease'])
                 self.assertFalse(report['scheduler_database_synthesized'])
-                self.assertEqual(report['database_count'], 3)
+                self.assertEqual(report['database_count'], 1)
                 self.assertFalse(json.loads((state / 'state-layout.json').read_text())['service_initialized'])
-                with sqlite_connection(state / 'scheduler.sqlite3', mode='ro') as connection:
+                with sqlite_connection(state / 'state.sqlite3', mode='ro') as connection:
                     for table in ('scheduler_leases', 'recurring_schedules', 'schedule_dispatches'):
                         self.assertEqual(connection.execute('select count(*) from ' + table).fetchone()[0], 0)
                 control = LocalControlPlane(state, storage='sqlite')
                 self.assertEqual(len(control.list_runs()), 1)
                 self.assertEqual(control.get_run(result['run_id'])['status'], 'waiting')
                 if os.name != 'nt':
-                    self.assertEqual((state / 'scheduler.sqlite3').stat().st_mode & 0o077, 0)
+                    self.assertEqual((state / 'state.sqlite3').stat().st_mode & 0o077, 0)
 
     def test_quickstart_waiting_gate_survives_guarded_backup_before_first_service(self):
         from skill2workflow.backup import create_state_backup, restore_state_backup, verify_state_backup
@@ -86,7 +83,7 @@ class InstalledQuickstartTests(TestCase):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / 'quickstart'
             output, error = StringIO(), StringIO()
-            with patch('skill2workflow.schedules.RecurringScheduleStore._initialize',
+            with patch('skill2workflow.quickstart.RecurringScheduleStore',
                        side_effect=OSError('private-scheduler-canary')), \
                     patch.object(LocalControlPlane, 'publish_workflow', autospec=True,
                                  side_effect=LocalControlPlane.publish_workflow) as publish, \
@@ -104,16 +101,15 @@ class InstalledQuickstartTests(TestCase):
         with TemporaryDirectory() as temporary:
             parent = Path(temporary).resolve()
             root, moved = parent / 'quickstart', parent / 'moved'
-            initialize = RecurringScheduleStore._initialize
-
-            def initialize_then_replace(store):
-                initialize(store)
+            def initialize_then_replace(state_dir):
+                store = RecurringScheduleStore(state_dir)
                 root.rename(moved)
                 root.mkdir()
                 (root / 'keep.txt').write_text('unrelated-data', encoding='utf-8')
+                return store
 
             output, error = StringIO(), StringIO()
-            with patch.object(RecurringScheduleStore, '_initialize', new=initialize_then_replace), \
+            with patch('skill2workflow.quickstart.RecurringScheduleStore', new=initialize_then_replace), \
                     patch.object(LocalControlPlane, 'publish_workflow', autospec=True,
                                  side_effect=LocalControlPlane.publish_workflow) as publish, \
                     redirect_stdout(output), redirect_stderr(error):
@@ -122,7 +118,7 @@ class InstalledQuickstartTests(TestCase):
             publish.assert_not_called()
             self.assertEqual({p.name for p in root.iterdir()}, {'keep.txt'})
             self.assertEqual((root / 'keep.txt').read_text(), 'unrelated-data')
-            self.assertTrue((moved / 'state/scheduler.sqlite3').is_file())
+            self.assertTrue((moved / 'state/state.sqlite3').is_file())
             self.assertTrue((moved / 'secrets/ingress-token').is_file())
             self.assertIn('workspace cleanup could not be confirmed', error.getvalue())
             self.assertNotIn(str(root), error.getvalue())
@@ -265,7 +261,7 @@ class InstalledQuickstartTests(TestCase):
                 status = main(['quickstart', '--root', str(root)])
             self.assertEqual((status, stdout.getvalue()), (1, ''))
             self.assertEqual({entry.name for entry in root.iterdir()}, {'keep.txt'})
-            self.assertTrue((moved / 'state' / 'runs.sqlite3').is_file())
+            self.assertTrue((moved / 'state' / 'state.sqlite3').is_file())
             self.assertIn('workspace cleanup could not be confirmed', stderr.getvalue())
 
     def test_quickstart_interrupt_preserves_unverified_root_and_prints_fixed_warning(self):
@@ -522,41 +518,3 @@ Do not execute before a designated reviewer approves.
         self.assertEqual(stderr.getvalue(), "")
         self.assertEqual(result["run_status"], "waiting")
         self.assertNotIn(str(source), stdout.getvalue())
-
-    @skipUnless(importlib.util.find_spec("ensurepip"), "installed quickstart smoke requires ensurepip (python3-venv)")
-    def test_real_process_quickstart_smoke_proves_installed_user_journey(self):
-        with TemporaryDirectory() as temporary:
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    "scripts/quickstart_smoke.py",
-                    "--work-dir",
-                    str(Path(temporary) / "smoke"),
-                    "--package-diagnostics",
-                ],
-                cwd=Path(__file__).resolve().parents[1],
-                capture_output=True,
-                text=True,
-                # Allow the bounded package qualification plus the service drill.
-                timeout=240,
-            )
-            if completed.returncode != 0:
-                from scripts._unit_test_diagnostics import retain_quickstart_package_diagnostics
-                try:
-                    retained = retain_quickstart_package_diagnostics(
-                        Path(temporary) / 'smoke' / 'package-diagnostics')
-                except (OSError, ValueError, RuntimeError):
-                    self.fail('quickstart smoke failed; package diagnostic retention failed')
-                self.fail('quickstart smoke failed; private package diagnostics retained at '
-                          + str(retained) + '\n' + completed.stderr)
-
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        evidence = json.loads(completed.stdout)
-        self.assertEqual(evidence["status"], "passed")
-        self.assertTrue(all(evidence["checks"].values()))
-        for check in ('custom_input_waiting', 'invalid_input_no_workspace',
-                      'network_prefix_refused', 'custom_input_approved_http', 'custom_input_compact_result',
-                      'quickstart_preview_no_workspace', 'required_mapping_no_workspace', 'reviewed_first_run',
-                      'custom_input_rejected_without_http', 'unconfigured_action_refused'):
-            self.assertTrue(evidence['checks'][check])
-        self.assertNotIn("secret", json.dumps(evidence).lower())

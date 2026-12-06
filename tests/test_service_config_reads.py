@@ -14,6 +14,20 @@ from skill2workflow.systemd_service import write_systemd_service_unit
 
 
 class ServiceConfigReadTests(TestCase):
+    def test_optional_paths_and_origin_policy_cannot_be_disabled_by_an_explicit_null(self):
+        from skill2workflow.service import parse_service_config
+        with TemporaryDirectory() as tmp:
+            config, _, _ = self._fixture(tmp)
+            payload = json.loads(config.read_bytes())
+            for section, key in (("runtime", "http_allowed_origins"), ("auth", "access_file"), ("runtime", "adapters_file")):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    parse_service_config({**payload, section: {**payload[section], key: None}})
+            for key in ("backup_parent_dir", "notifications_file"):
+                with self.subTest(key=key):
+                    with self.assertRaises(ValueError) as refused:
+                        parse_service_config({**payload, "runtime": {**payload["runtime"], key: "/private/canary\0file"}})
+                    self.assertNotIn("canary", str(refused.exception))
+
     def _fixture(self, temporary):
         root = Path(temporary)
         workspace = initialize_service_workspace(root / "workspace", port=43210)
@@ -24,6 +38,17 @@ class ServiceConfigReadTests(TestCase):
 
     def _write_unit(self, config, executable, output):
         return write_systemd_service_unit(config, output, service_user="workflow", executable=executable)
+
+    def test_sqlite_rejects_explicit_postgres_fields_even_when_the_values_are_empty(self):
+        from skill2workflow.service import parse_service_config
+        with TemporaryDirectory() as tmp:
+            config, _, _ = self._fixture(tmp)
+            payload = json.loads(config.read_bytes())
+            for name, value in (("postgres_dsn_file", None), ("postgres_workspace", ""), ("postgres_workspace", False)):
+                with self.subTest(name=name, value=value):
+                    document = {**payload, "runtime": {**payload["runtime"], name: value}}
+                    with self.assertRaisesRegex(ValueError, "PostgreSQL settings require PostgreSQL storage"):
+                        parse_service_config(document)
 
     def test_recurring_dispatch_hold_is_explicit_and_requires_a_boolean(self):
         with TemporaryDirectory() as tmp:
@@ -50,11 +75,8 @@ class ServiceConfigReadTests(TestCase):
             payload["runtime"]["recurring_dispatch_enabled"] = False
             config.write_text(json.dumps(payload), encoding="utf-8")
             before = config.read_bytes()
-            from skill2workflow import systemd_service
-            render = systemd_service._render_unit
-            with patch.object(systemd_service, "_render_unit", wraps=render) as rendered:
-                self.assertEqual(self._write_unit(config, executable, output)["status"], "written")
-            self.assertIs(rendered.call_args.kwargs["config"].recurring_dispatch_enabled, False)
+            self.assertEqual(self._write_unit(config, executable, output)["status"], "written")
+            self.assertFalse(load_service_config(config).recurring_dispatch_enabled)
             self.assertIn(f"service --config {config.resolve()}", output.read_text(encoding="utf-8"))
             self.assertEqual(config.read_bytes(), before)
 

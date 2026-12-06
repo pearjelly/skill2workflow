@@ -1,0 +1,174 @@
+import { Graph, layout } from "@dagrejs/dagre";
+import { useMemo, useRef, useState } from "preact/hooks";
+import type { PublishedTopology } from "./client";
+import { ports, type Workflow, type WorkflowNode } from "./topology";
+
+const width = 196;
+const height = 68;
+export function WorkflowGraph({
+  workflow,
+  selected,
+  onSelect,
+  onWire,
+  active,
+}: {
+  workflow: Workflow | PublishedTopology;
+  selected: string;
+  onSelect(id: string): void;
+  onWire?(source: string, port: string, target: string): void;
+  active?: string;
+}) {
+  const diagram = useMemo(() => {
+    const graph = new Graph({ multigraph: true });
+    graph.setGraph({
+      rankdir: "LR",
+      ranksep: 64,
+      nodesep: 32,
+      marginx: 32,
+      marginy: 32,
+    });
+    const ids = new Set(workflow.nodes.map((n) => n.id));
+    for (const node of workflow.nodes)
+      graph.setNode("n:" + node.id, { width, height });
+    workflow.edges.forEach((edge, i) => {
+      if (ids.has(edge.from) && ids.has(edge.to))
+        graph.setEdge("n:" + edge.from, "n:" + edge.to, {}, String(i));
+    });
+    layout(graph);
+    return graph;
+  }, [workflow]);
+  const [drag, setDrag] = useState<{ id: string; port: string } | null>(null);
+  const dim = diagram.graph();
+  const [zoom, setZoom] = useState(1);
+  const viewport = useRef<HTMLDivElement>(null);
+  const graphWidth = dim.width || 160,
+    graphHeight = dim.height || 120;
+  function fit() {
+    const node = viewport.current;
+    if (node)
+      setZoom(
+        Math.min(
+          1,
+          node.clientWidth / graphWidth,
+          Math.max(220, node.clientHeight) / graphHeight,
+        ),
+      );
+  }
+  return (
+    <>
+      <div class="studio-zoom" role="group" aria-label="Canvas zoom">
+        <button
+          aria-label="Zoom out"
+          onClick={() => setZoom((value) => Math.max(0.1, value / 1.25))}
+        >
+          −
+        </button>
+        <output>{Math.round(zoom * 100)}%</output>
+        <button
+          aria-label="Zoom in"
+          onClick={() => setZoom((value) => Math.min(3, value * 1.25))}
+        >
+          +
+        </button>
+        <button onClick={fit}>Fit graph</button>
+      </div>
+      <div ref={viewport} class="studio-graph" aria-label="Workflow topology">
+        <svg
+          viewBox={`0 0 ${graphWidth} ${graphHeight}`}
+          width={graphWidth * zoom}
+          height={graphHeight * zoom}
+          role="group"
+          aria-label="Workflow nodes and connections"
+          onPointerUp={() => setDrag(null)}
+          onPointerCancel={() => setDrag(null)}
+        >
+          <defs>
+            <marker
+              id="flow-arrow"
+              viewBox="0 0 8 8"
+              refX="7"
+              refY="4"
+              markerWidth="7"
+              markerHeight="7"
+              orient="auto"
+            >
+              <path d="M0,0 L8,4 L0,8" fill="#7995a8" />
+            </marker>
+          </defs>
+          {diagram.edges().map((edge) => (
+            <polyline
+              key={edge.name}
+              marker-end="url(#flow-arrow)"
+              points={diagram
+                .edge(edge)
+                .points.map((p: { x: number; y: number }) => p.x + "," + p.y)
+                .join(" ")}
+            />
+          ))}
+          {workflow.nodes.map((node) => {
+            const point = diagram.node("n:" + node.id),
+              outputs = onWire ? ports(node as WorkflowNode) : [];
+            return (
+              <g
+                key={node.id}
+                transform={`translate(${point.x - width / 2} ${point.y - height / 2})`}
+                role="button"
+                tabIndex={0}
+                aria-label={node.title + " (" + node.type + ")"}
+                aria-pressed={selected === node.id}
+                class={
+                  "studio-node" +
+                  (selected === node.id ? " selected" : "") +
+                  (active === node.id ? " running" : "")
+                }
+                onClick={() => onSelect(node.id)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onSelect(node.id);
+                  }
+                }}
+                onPointerUp={() => {
+                  if (drag) onWire?.(drag.id, drag.port, node.id);
+                  setDrag(null);
+                }}
+              >
+                <title>
+                  {node.title} · {node.id}
+                </title>
+                <rect width={width} height={height} rx="9" />
+                <text x="14" y="24" class="kind">
+                  {node.type.replaceAll("_", " ")}
+                </text>
+                <text x="14" y="48">
+                  {node.title.length > 22
+                    ? node.title.slice(0, 21) + "…"
+                    : node.title}
+                </text>
+                {onWire &&
+                  outputs.map(([port], i) => (
+                    <circle
+                      key={port}
+                      cx={width}
+                      cy={((i + 1) * height) / (outputs.length + 1)}
+                      r="6"
+                      class="port"
+                      onPointerDown={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (e.currentTarget.hasPointerCapture(e.pointerId))
+                          e.currentTarget.releasePointerCapture(e.pointerId);
+                        setDrag({ id: node.id, port });
+                      }}
+                    >
+                      <title>{"Drag " + port + " to a node"}</title>
+                    </circle>
+                  ))}
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+    </>
+  );
+}

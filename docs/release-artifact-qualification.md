@@ -42,16 +42,16 @@ against the isolated wheel with source imports disabled.
 
 ### Check build tools before an offline run
 
-The installed product has no third-party runtime dependencies. The package
-qualifier, including the one started by the Quickstart test, still needs pip
-and the setuptools build backend. On a connected machine, use the same Python
-version as the qualification host and save trusted binary wheels outside both
-the checkout and the smoke work directory:
+The product wheel declares its default dependencies from `requirements-runtime.in`.
+The transitive lock in `requirements-runtime.txt` includes wheel hashes and
+Python version markers. Prepare binary wheels on a connected machine with
+the target operating system, architecture and Python version.
 
 ```bash
 wheels="$HOME/.cache/skill2workflow/build-wheels"
 mkdir -p "$wheels"
 python3 -m pip download --only-binary=:all: --no-deps --dest "$wheels" "pip>=23.1" "setuptools>=77.0.1"
+python3 -m pip download --only-binary=:all: --require-hashes --dest "$wheels" -r requirements-runtime.txt
 ```
 
 Copy the directory to the offline host if needed. Before starting the full
@@ -82,12 +82,25 @@ installed product checks. Unset the variable to restore normal pip behavior.
 
 ### Installed evidence
 
-The command creates two isolated environments:
+The qualifier builds the application wheel in `build-venv` and downloads
+the platform's locked runtime wheels into `wheelhouse/`. It installs the
+entire set with `--no-index --require-hashes` into the isolated `venv`,
+runs `pip check`, then exercises the installed console script. It compares
+the installation report against every wheel archive's SHA-256 before writing
+the deterministic CycloneDX 1.6 inventory to `wheelhouse/bom.cdx.json`.
 
-- `build-venv` contains the packaging toolchain and builds exactly one
-  `skill2workflow-*.whl` artifact;
-- `venv` installs only that wheel with `--no-index --no-deps` and runs the
-  installed console script.
+Copy the complete `wheelhouse/` to a matching offline target. After checking
+the lock and SBOM from your qualified build, install into a fresh environment.
+
+```bash
+python3 -m venv runtime
+runtime/bin/python -m pip install --no-index --find-links ./wheelhouse --require-hashes -r wheelhouse/requirements.txt
+runtime/bin/python -m pip check
+runtime/bin/skill2workflow --version
+```
+
+The lock and BOM cover the default runtime. Optional `postgres`, `oidc` and `otel`
+extras require a wheelhouse qualified with the chosen extras.
 
 The two environments are created in parallel in separate directories. Both
 must finish successfully before build-tool installation begins. Both follow
@@ -615,7 +628,7 @@ JSONL state, bytecode, and unexpected top-level trees.
 
 The inspected METADATA also carries canonical Homepage, Documentation,
 Repository, Issues, Changelog, and Security project URLs plus classifiers for
-Python 3.9 through 3.14. The CI matrix targets the supported floor and current
+Python 3.10 through 3.14. The CI matrix targets the supported floor and current
 stable endpoint; require passing evidence for the exact release revision.
 The classifiers make the compatibility intent visible
 to package-index users, while the extra links expose release history and the
@@ -627,12 +640,13 @@ artifact evidence because imports may still resolve from the checkout.
 ## Check build tools before an offline run
 
 On a connected machine with the target Python version, download trusted binary
-wheels for the two build tools. Keep this directory separate from the smoke
+wheels for the build tools and locked runtime. Keep this directory separate from the smoke
 and reproducibility work directories.
 
 ```bash
 wheels="$HOME/.cache/skill2workflow/build-wheels"
 python3 -m pip download --only-binary=:all: --no-deps --dest "$wheels" "pip>=23.1" "setuptools>=77.0.1"
+python3 -m pip download --only-binary=:all: --require-hashes --dest "$wheels" -r requirements-runtime.txt
 ```
 
 Copy the wheels to the offline host. Set the absolute path there and check it

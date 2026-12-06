@@ -1,5 +1,6 @@
 import json
 import threading
+from scripts.skill2workflow_testing.service import approval_workflow, linear_workflow
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler
 from tests.http_fixtures import HTTPServer
@@ -18,6 +19,17 @@ from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES
 
 
 class CliTests(TestCase):
+
+    def assert_service_report(self, operation, command, expected, *sdk_args, **sdk_options):
+        origin = "https://service.example"
+        token = Path("/private/ingress.token")
+        stdout = StringIO()
+        with patch("skill2workflow.cli." + operation, return_value=expected) as action, redirect_stdout(stdout):
+            exit_code = main([*command, "--service-url", origin, "--auth-token-file", str(token)])
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(json.loads(stdout.getvalue()), expected)
+        action.assert_called_once_with(origin, token, *sdk_args, **sdk_options)
+
     def test_remote_preflight_text_format_matches_local_and_preserves_exit_codes(self):
         from skill2workflow.preflight import build_workflow_preflight, render_workflow_preflight_text
         fixture = Path(__file__).resolve().parents[1] / 'examples/workflows/http-connector.workflow.json'
@@ -849,37 +861,18 @@ name: authoring-publish
         cancel.assert_called_once_with("https://service.example", token_file, "run_remote_1")
 
     def test_service_show_command_prints_redacted_run_detail(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-run-detail-0.1.0",
             "run": {"run_id": "run_remote_1", "status": "waiting"},
             "events": [],
             "window": {"max_events": 50, "total": 0, "returned": 0, "truncated": False},
         }
-        with patch(
-            "skill2workflow.cli.fetch_run_detail",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-show",
-                        "run_remote_1",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file, "run_remote_1", detail_version=None)
+        self.assert_service_report(
+            'fetch_run_detail', ['service-show', 'run_remote_1'], expected,
+            'run_remote_1', detail_version=None,
+        )
 
     def test_service_runs_command_prints_redacted_run_list(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-run-list-0.1.0",
             "summary": {
@@ -898,28 +891,11 @@ name: authoring-publish
             "runs": [],
             "window": {"max_items": 100, "total": 0, "returned": 0, "truncated": False},
         }
-        with patch(
-            "skill2workflow.cli.fetch_run_list",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-runs",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file)
+        self.assert_service_report(
+            'fetch_run_list', ['service-runs'], expected,
+        )
 
     def test_service_run_page_command_prints_filtered_cursor_page(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-run-list-0.2.0",
             "summary": {"total": 0, "status_counts": {
@@ -930,43 +906,16 @@ name: authoring-publish
             "runs": [],
             "window": {"max_items": 25, "total": 0, "returned": 0, "has_more": False, "next_cursor": None},
         }
-        with patch(
-            "skill2workflow.cli.fetch_run_page",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-run-page",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                        "--status",
-                        "failed",
-                        "--workflow-id",
-                        "workflow",
-                        "--cursor",
-                        "cursor-token",
-                        "--max-items",
-                        "25",
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            max_items=25,
-            cursor="cursor-token",
-            status="failed",
-            workflow_id="workflow",
+        self.assert_service_report(
+            'fetch_run_page',
+            [
+                'service-run-page', '--status', 'failed', '--workflow-id', 'workflow', '--cursor',
+                'cursor-token', '--max-items', '25',
+            ], expected,
+            max_items=25, cursor='cursor-token', status='failed', workflow_id='workflow',
         )
 
     def test_service_recurring_schedules_command_prints_redacted_inventory(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-recurring-schedule-list-0.1.0",
             "summary": {
@@ -976,28 +925,11 @@ name: authoring-publish
             "schedules": [],
             "window": {"max_items": 100, "total": 0, "returned": 0, "truncated": False},
         }
-        with patch(
-            "skill2workflow.cli.fetch_recurring_schedule_list",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-recurring-schedules",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file)
+        self.assert_service_report(
+            'fetch_recurring_schedule_list', ['service-recurring-schedules'], expected,
+        )
 
     def test_service_recurring_dispatches_command_supports_schedule_filter(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-recurring-schedule-dispatch-list-0.1.0",
             "schedule_id": "schedule_hourly_report",
@@ -1015,32 +947,13 @@ name: authoring-publish
             "dispatches": [],
             "window": {"max_items": 100, "total": 0, "returned": 0, "truncated": False},
         }
-        with patch(
-            "skill2workflow.cli.fetch_recurring_schedule_dispatches",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-recurring-dispatches",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                        "--schedule-id",
-                        "schedule_hourly_report",
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with(
-            "https://service.example", token_file, "schedule_hourly_report"
+        self.assert_service_report(
+            'fetch_recurring_schedule_dispatches',
+            ['service-recurring-dispatches', '--schedule-id', 'schedule_hourly_report'], expected,
+            'schedule_hourly_report',
         )
 
     def test_service_recurring_dispatch_page_command_supports_cursor(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-recurring-schedule-dispatch-page-0.1.0",
             "schedule_id": "schedule_hourly_report",
@@ -1057,35 +970,13 @@ name: authoring-publish
                 "has_more": True, "next_cursor": "next-page",
             },
         }
-        with patch(
-            "skill2workflow.cli.fetch_recurring_schedule_dispatch_page",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-recurring-dispatch-page",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                        "--schedule-id",
-                        "schedule_hourly_report",
-                        "--cursor",
-                        "cursor-token",
-                        "--max-items",
-                        "1",
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            schedule_id="schedule_hourly_report",
-            max_items=1,
-            cursor="cursor-token",
+        self.assert_service_report(
+            'fetch_recurring_schedule_dispatch_page',
+            [
+                'service-recurring-dispatch-page', '--schedule-id', 'schedule_hourly_report', '--cursor',
+                'cursor-token', '--max-items', '1',
+            ], expected,
+            schedule_id='schedule_hourly_report', max_items=1, cursor='cursor-token',
         )
 
     def test_service_recurring_dispatch_review_commands_preserve_cas_and_outcome(self):
@@ -1154,8 +1045,6 @@ name: authoring-publish
         fetch.assert_called_once_with("https://service.example", token_file, "dispatch_001")
 
     def test_service_workflow_artifacts_command_prints_report(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-workflow-artifact-report-0.1.0",
             "status": "clean",
@@ -1176,28 +1065,11 @@ name: authoring-publish
             },
             "issues": [],
         }
-        with patch(
-            "skill2workflow.cli.fetch_workflow_artifact_report",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-workflow-artifacts",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file)
+        self.assert_service_report(
+            'fetch_workflow_artifact_report', ['service-workflow-artifacts'], expected,
+        )
 
     def test_service_backup_readiness_command_prints_report(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-backup-readiness-0.1.0",
             "status": "blocked",
@@ -1210,28 +1082,11 @@ name: authoring-publish
             "backup_allowed": False,
             "blocking_reasons": ["active_scheduler_lease"],
         }
-        with patch(
-            "skill2workflow.cli.fetch_backup_readiness",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-backup-readiness",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file)
+        self.assert_service_report(
+            'fetch_backup_readiness', ['service-backup-readiness'], expected,
+        )
 
     def test_service_backup_inventory_command_prints_inventory(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-remote-backup-inventory-0.1.0",
             "status": "ok",
@@ -1239,32 +1094,12 @@ name: authoring-publish
             "backups": [],
             "window": {"max_items": 7, "returned": 0, "truncated": True},
         }
-        with patch(
-            "skill2workflow.cli.fetch_backup_inventory",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-backup-inventory",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                        "--max-items",
-                        "7",
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with(
-            "https://service.example", token_file, max_items=7
+        self.assert_service_report(
+            'fetch_backup_inventory', ['service-backup-inventory', '--max-items', '7'], expected,
+            max_items=7,
         )
 
     def test_service_backup_inventory_page_command_prints_page(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-remote-backup-inventory-page-0.1.0",
             "status": "ok",
@@ -1278,32 +1113,10 @@ name: authoring-publish
                 "next_cursor": "cursor-next",
             },
         }
-        with patch(
-            "skill2workflow.cli.fetch_backup_inventory_page",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-backup-inventory-page",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                        "--max-items",
-                        "7",
-                        "--cursor",
-                        "cursor-token",
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            max_items=7,
-            cursor="cursor-token",
+        self.assert_service_report(
+            'fetch_backup_inventory_page',
+            ['service-backup-inventory-page', '--max-items', '7', '--cursor', 'cursor-token'], expected,
+            max_items=7, cursor='cursor-token',
         )
 
     def test_service_backup_retention_plan_command_prints_plan(self):
@@ -1382,30 +1195,13 @@ name: authoring-publish
         fetch.assert_called_once_with("https://service.example", token_file, policy)
 
     def test_service_operational_readiness_command_prints_report(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-operational-readiness-0.1.0",
             "status": "ready",
         }
-        with patch(
-            "skill2workflow.cli.fetch_operational_readiness",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-operational-readiness",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file)
+        self.assert_service_report(
+            'fetch_operational_readiness', ['service-operational-readiness'], expected,
+        )
 
     def test_service_probe_command_prints_contract_and_maps_ready_exit_code(self):
         stdout = StringIO()
@@ -1548,8 +1344,6 @@ name: authoring-publish
             wait.assert_not_called()
 
     def test_service_audit_integrity_command_prints_report(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-audit-integrity-0.1.0",
             "status": "valid",
@@ -1559,28 +1353,11 @@ name: authoring-publish
             "first_invalid_sequence": 0,
             "reason": "",
         }
-        with patch(
-            "skill2workflow.cli.fetch_audit_integrity",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-audit-integrity",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file)
+        self.assert_service_report(
+            'fetch_audit_integrity', ['service-audit-integrity'], expected,
+        )
 
     def test_service_runtime_info_command_prints_report(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-runtime-info-0.1.0",
             "package_version": "0.1.0",
@@ -1593,24 +1370,9 @@ name: authoring-publish
             "service_ready": True,
             "scheduler_lease_owned": True,
         }
-        with patch(
-            "skill2workflow.cli.fetch_runtime_info",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-runtime-info",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file)
+        self.assert_service_report(
+            'fetch_runtime_info', ['service-runtime-info'], expected,
+        )
 
     def test_service_trigger_command_loads_input_and_requires_retry_key(self):
         stdout = StringIO()
@@ -2034,8 +1796,6 @@ name: authoring-publish
         review.assert_not_called()
 
     def test_service_workflow_promote_command_uses_cas_options(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-workflow-promotion-0.1.0",
             "workflow_id": "workflow_demo",
@@ -2044,42 +1804,16 @@ name: authoring-publish
             "status": "promoted",
             "checksum": "b" * 64,
         }
-        with patch(
-            "skill2workflow.cli.post_workflow_promotion",
-            return_value=expected,
-        ) as promote:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-workflow-promote",
-                        "workflow_demo",
-                        "--version",
-                        "0.2.0",
-                        "--alias",
-                        "production",
-                        "--expected-current-version",
-                        "0.1.0",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        promote.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            "workflow_demo",
-            "0.2.0",
-            alias="production",
-            expected_current_version="0.1.0",
+        self.assert_service_report(
+            'post_workflow_promotion',
+            [
+                'service-workflow-promote', 'workflow_demo', '--version', '0.2.0', '--alias', 'production',
+                '--expected-current-version', '0.1.0',
+            ], expected,
+            'workflow_demo', '0.2.0', alias='production', expected_current_version='0.1.0',
         )
 
     def test_service_workflow_diff_command_uses_version_options(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-workflow-diff-0.1.0",
             "workflow_id": "workflow_demo",
@@ -2097,39 +1831,15 @@ name: authoring-publish
                 "edges": {"added": [], "removed": [], "changed": []},
             },
         }
-        with patch(
-            "skill2workflow.cli.fetch_workflow_diff",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-workflow-diff",
-                        "workflow_demo",
-                        "--from-version",
-                        "0.1.0",
-                        "--to-version",
-                        "0.2.0",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            "workflow_demo",
-            "0.1.0",
-            "0.2.0",
+        self.assert_service_report(
+            'fetch_workflow_diff',
+            [
+                'service-workflow-diff', 'workflow_demo', '--from-version', '0.1.0', '--to-version', '0.2.0',
+            ], expected,
+            'workflow_demo', '0.1.0', '0.2.0',
         )
 
     def test_service_workflows_command_prints_inventory(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-workflow-inventory-0.1.0",
             "summary": {
@@ -2147,28 +1857,11 @@ name: authoring-publish
             ],
             "window": {"max_items": 100, "total": 1, "returned": 1, "truncated": False},
         }
-        with patch(
-            "skill2workflow.cli.fetch_workflow_inventory",
-            return_value=expected,
-        ) as inventory:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-workflows",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        inventory.assert_called_once_with("https://service.example", token_file)
+        self.assert_service_report(
+            'fetch_workflow_inventory', ['service-workflows'], expected,
+        )
 
     def test_service_workflow_deprecate_command_uses_version_options(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-workflow-deprecation-0.1.0",
             "workflow_id": "workflow_demo",
@@ -2176,36 +1869,13 @@ name: authoring-publish
             "status": "deprecated",
             "checksum": "a" * 64,
         }
-        with patch(
-            "skill2workflow.cli.post_workflow_deprecation",
-            return_value=expected,
-        ) as deprecate:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-workflow-deprecate",
-                        "workflow_demo",
-                        "--version",
-                        "0.1.0",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        deprecate.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            "workflow_demo",
-            "0.1.0",
+        self.assert_service_report(
+            'post_workflow_deprecation',
+            ['service-workflow-deprecate', 'workflow_demo', '--version', '0.1.0'], expected,
+            'workflow_demo', '0.1.0',
         )
 
     def test_service_schedule_state_command_prints_action(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-recurring-schedule-action-0.1.0",
             "schedule_id": "schedule_hourly_report",
@@ -2213,34 +1883,12 @@ name: authoring-publish
             "status": "disabled",
             "changed": True,
         }
-        with patch(
-            "skill2workflow.cli.post_recurring_schedule_state",
-            return_value=expected,
-        ) as action:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-schedule-disable",
-                        "schedule_hourly_report",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        action.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            "schedule_hourly_report",
-            enabled=False,
+        self.assert_service_report(
+            'post_recurring_schedule_state', ['service-schedule-disable', 'schedule_hourly_report'], expected,
+            'schedule_hourly_report', enabled=False,
         )
 
     def test_service_schedule_state_command_accepts_expected_next_run_at(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-recurring-schedule-action-0.1.0",
             "schedule_id": "schedule_hourly_report",
@@ -2248,32 +1896,13 @@ name: authoring-publish
             "status": "active",
             "changed": True,
         }
-        with patch(
-            "skill2workflow.cli.post_recurring_schedule_state",
-            return_value=expected,
-        ) as action:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-schedule-enable",
-                        "schedule_hourly_report",
-                        "--expected-next-run-at",
-                        "2026-08-11T00:00:00Z",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        action.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            "schedule_hourly_report",
-            enabled=True,
-            expected_next_run_at="2026-08-11T00:00:00Z",
+        self.assert_service_report(
+            'post_recurring_schedule_state',
+            [
+                'service-schedule-enable', 'schedule_hourly_report', '--expected-next-run-at',
+                '2026-08-11T00:00:00Z',
+            ], expected,
+            'schedule_hourly_report', enabled=True, expected_next_run_at='2026-08-11T00:00:00Z',
         )
 
     def test_service_recurring_schedule_add_command_prints_create_result(self):
@@ -2429,43 +2058,21 @@ name: authoring-publish
         )
 
     def test_service_recurring_schedule_delete_command_prints_delete_result(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-recurring-schedule-delete-0.1.0",
             "schedule_id": "schedule_remote",
             "deleted": True,
         }
-        with patch(
-            "skill2workflow.cli.delete_recurring_schedule",
-            return_value=expected,
-        ) as delete:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-recurring-schedule-delete",
-                        "schedule_remote",
-                        "--expected-next-run-at",
-                        "2026-08-11T00:00:00+00:00",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        delete.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            "schedule_remote",
-            expected_next_run_at="2026-08-11T00:00:00+00:00",
+        self.assert_service_report(
+            'delete_recurring_schedule',
+            [
+                'service-recurring-schedule-delete', 'schedule_remote', '--expected-next-run-at',
+                '2026-08-11T00:00:00+00:00',
+            ], expected,
+            'schedule_remote', expected_next_run_at='2026-08-11T00:00:00+00:00',
         )
 
     def test_service_audit_consistency_command_prints_report(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-run-audit-report-0.1.0",
             "status": "clean",
@@ -2480,28 +2087,11 @@ name: authoring-publish
             },
             "runs": [],
         }
-        with patch(
-            "skill2workflow.cli.fetch_audit_consistency",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-audit-consistency",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file)
+        self.assert_service_report(
+            'fetch_audit_consistency', ['service-audit-consistency'], expected,
+        )
 
     def test_service_audit_consistency_command_accepts_one_run_id(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-run-audit-report-0.1.0",
             "status": "clean",
@@ -2516,58 +2106,22 @@ name: authoring-publish
             },
             "runs": [],
         }
-        with patch(
-            "skill2workflow.cli.fetch_audit_consistency",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-audit-consistency",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                        "--run-id",
-                        "run_remote_1",
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file, "run_remote_1")
+        self.assert_service_report(
+            'fetch_audit_consistency', ['service-audit-consistency', '--run-id', 'run_remote_1'], expected,
+            'run_remote_1',
+        )
 
     def test_service_audit_events_command_prints_filtered_page(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = _audit_event_page_fixture()
-        with patch("skill2workflow.cli.fetch_audit_events", return_value=expected) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-audit-events",
-                        "--service-url", "https://service.example",
-                        "--auth-token-file", str(token_file),
-                        "--max-items", "10",
-                        "--cursor", "cursor-token",
-                        "--workflow-id", "workflow",
-                        "--workflow-version", "0.1.0",
-                        "--run-id", "run_remote_1",
-                        "--event-type", "connector_failed",
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            max_items=10,
-            cursor="cursor-token",
-            workflow_id="workflow",
-            workflow_version="0.1.0",
-            run_id="run_remote_1",
-            event_type="connector_failed",
+        self.assert_service_report(
+            'fetch_audit_events',
+            [
+                'service-audit-events', '--max-items', '10', '--cursor', 'cursor-token', '--workflow-id',
+                'workflow', '--workflow-version', '0.1.0', '--run-id', 'run_remote_1', '--event-type',
+                'connector_failed',
+            ], expected,
+            max_items=10, cursor='cursor-token', workflow_id='workflow', workflow_version='0.1.0',
+            run_id='run_remote_1', event_type='connector_failed',
         )
 
     def test_service_support_bundle_writes_private_output(self):
@@ -2714,6 +2268,9 @@ name: authoring-publish
             source = root / "legacy"
             output = root / "upgraded"
             backup = root / "pre-upgrade-backup"
+            from skill2workflow.state_layout import SPLIT_STATE_LAYOUT_VERSION, write_state_layout_marker
+            source.mkdir()
+            write_state_layout_marker(source, layout=SPLIT_STATE_LAYOUT_VERSION)
             workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
             with redirect_stdout(StringIO()):
                 self.assertEqual(
@@ -3783,7 +3340,7 @@ name: authoring-publish
             from skill2workflow.control_plane import LocalControlPlane
 
             run_summary = LocalControlPlane(state_dir, storage="sqlite").list_runs()[0]
-            db_exists = (state_dir / "runs.sqlite3").exists()
+            db_exists = (state_dir / "state.sqlite3").exists()
 
         self.assertEqual(publish_exit, 0)
         self.assertEqual(run_exit, 0)
@@ -3839,7 +3396,7 @@ name: authoring-publish
             workflow_records = json.loads(workflows_stdout.getvalue())
             workflow_detail = json.loads(workflow_stdout.getvalue())
             audit_events = json.loads(audit_stdout.getvalue())
-            control_db_exists = (state_dir / "control.sqlite3").exists()
+            control_db_exists = (state_dir / "state.sqlite3").exists()
 
         self.assertEqual(publish_exit, 0)
         self.assertEqual(workflows_exit, 0)
@@ -4560,7 +4117,7 @@ name: authoring-publish
 
             run_state = json.loads(run_stdout.getvalue())
             run_summaries = json.loads(runs_stdout.getvalue())
-            db_exists = (state_dir / "runs.sqlite3").exists()
+            db_exists = (state_dir / "state.sqlite3").exists()
 
         self.assertEqual(run_exit, 0)
         self.assertEqual(runs_exit, 0)
@@ -4850,7 +4407,7 @@ name: authoring-publish
                         str(input_path),
                     ]
                 )
-            self.assertTrue((state_dir / "runs.sqlite3").is_file())
+            self.assertTrue((state_dir / "state.sqlite3").is_file())
 
         result = json.loads(stdout.getvalue())
         self.assertEqual(exit_code, 0)
@@ -5164,41 +4721,11 @@ name: authoring-publish
 
 
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {"id": "workflow_demo", "name": "demo", "version": "0.1.0", "status": "draft"},
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [{"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}],
-    }
+    return linear_workflow('workflow_demo', 'demo')
 
 
 def _approval_workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {"id": "workflow_demo", "name": "demo", "version": "0.1.0", "status": "draft"},
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "review"},
-            {
-                "id": "review",
-                "type": "human_gate",
-                "title": "Review",
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_review", "from": "start", "to": "review", "label": "next"},
-            {"id": "edge_review_end", "from": "review", "to": "end", "label": "next"},
-            {"id": "edge_review_failure", "from": "review", "to": "failure", "label": "failure"},
-        ],
-    }
+    return approval_workflow('workflow_demo', 'demo')
 
 
 def _credential_workflow(url: str):

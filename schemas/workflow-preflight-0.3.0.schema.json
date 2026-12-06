@@ -1,75 +1,692 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://skill2workflow.dev/schemas/workflow-preflight-0.3.0.schema.json",
-  "title": "skill2workflow workflow trigger preflight with HTTP request checks",
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["schema_version", "workflow", "ready", "input", "summary", "nodes", "http_requests", "issues", "safety"],
-  "properties": {
-    "schema_version": {"const": "skill2workflow-workflow-preflight-0.3.0"},
-    "workflow": {"$ref": "workflow-preflight-0.2.0.schema.json#/properties/workflow"},
-    "ready": {"$ref": "workflow-preflight-0.2.0.schema.json#/properties/ready"},
-    "input": {"$ref": "workflow-preflight-0.2.0.schema.json#/properties/input"},
-    "summary": {"$ref": "workflow-preflight-0.2.0.schema.json#/properties/summary"},
-    "nodes": {"$ref": "workflow-preflight-0.2.0.schema.json#/properties/nodes"},
-    "safety": {"$ref": "workflow-preflight-0.2.0.schema.json#/properties/safety"},
-    "http_requests": {
-      "type": "array",
-      "maxItems": 1000,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["node_id", "status"],
-        "properties": {
-          "node_id": {"type": "string", "minLength": 1},
-          "status": {
-            "enum": ["configured", "missing_request", "missing_url", "invalid_url", "invalid_metadata",
-                     "body_too_large", "workflow_origin_blocked", "service_origin_blocked"]
-          }
+  "$defs": {
+    "ConnectorCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "credential_handle_count": {
+          "minimum": 0,
+          "title": "Credential Handle Count",
+          "type": "integer"
+        },
+        "credentials_resolved": {
+          "const": false,
+          "title": "Credentials Resolved",
+          "type": "boolean"
+        },
+        "external_side_effect": {
+          "title": "External Side Effect",
+          "type": "boolean"
+        },
+        "id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "title": "Kind",
+          "type": "string"
         }
-      }
+      },
+      "required": [
+        "id",
+        "kind",
+        "external_side_effect",
+        "credential_handle_count",
+        "credentials_resolved"
+      ],
+      "title": "ConnectorCheck",
+      "type": "object"
     },
-    "issues": {
-      "type": "array",
-      "maxItems": 64,
-      "items": {
-        "anyOf": [
-          {"$ref": "workflow-preflight-0.2.0.schema.json#/properties/issues/items"},
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["code", "severity", "node_id", "path"],
-            "properties": {
-              "code": {
-                "enum": ["http_request_missing", "http_url_missing", "http_url_invalid",
-                         "http_request_metadata_invalid", "http_request_body_too_large",
-                         "http_workflow_origin_blocked", "http_service_origin_blocked"]
-              },
-              "severity": {"const": "error"},
-              "node_id": {"type": "string", "minLength": 1},
-              "path": {"type": "array"}
+    "InputCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "declared_property_count": {
+          "maximum": 128,
+          "minimum": 0,
+          "title": "Declared Property Count",
+          "type": "integer"
+        },
+        "error_code": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
             },
-            "allOf": [
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Error Code"
+        },
+        "error_path": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "maxItems": 16,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Error Path"
+        },
+        "missing_required_count": {
+          "maximum": 128,
+          "minimum": 0,
+          "title": "Missing Required Count",
+          "type": "integer"
+        },
+        "provided": {
+          "title": "Provided",
+          "type": "boolean"
+        },
+        "provided_property_count": {
+          "maximum": 128,
+          "minimum": 0,
+          "title": "Provided Property Count",
+          "type": "integer"
+        },
+        "required_property_count": {
+          "maximum": 128,
+          "minimum": 0,
+          "title": "Required Property Count",
+          "type": "integer"
+        },
+        "status": {
+          "enum": [
+            "valid",
+            "invalid"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "unknown_property_count": {
+          "maximum": 128,
+          "minimum": 0,
+          "title": "Unknown Property Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "provided",
+        "status",
+        "provided_property_count",
+        "declared_property_count",
+        "required_property_count",
+        "missing_required_count",
+        "unknown_property_count",
+        "error_code",
+        "error_path"
+      ],
+      "title": "InputCheck",
+      "type": "object"
+    },
+    "MappingCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "mapped_count": {
+          "minimum": 0,
+          "title": "Mapped Count",
+          "type": "integer"
+        },
+        "mapping_count": {
+          "maximum": 2000,
+          "minimum": 0,
+          "title": "Mapping Count",
+          "type": "integer"
+        },
+        "missing_optional_count": {
+          "minimum": 0,
+          "title": "Missing Optional Count",
+          "type": "integer"
+        },
+        "missing_required_count": {
+          "minimum": 0,
+          "title": "Missing Required Count",
+          "type": "integer"
+        },
+        "status": {
+          "enum": [
+            "not_applicable",
+            "ready",
+            "skipped",
+            "blocked"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "mapping_count",
+        "mapped_count",
+        "missing_required_count",
+        "missing_optional_count"
+      ],
+      "title": "MappingCheck",
+      "type": "object"
+    },
+    "MappingIssue": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "enum": [
+            "input_invalid",
+            "required_mapping_input_missing",
+            "http_query_value_invalid",
+            "http_body_parent_invalid",
+            "http_url_too_large",
+            "http_body_too_large",
+            "http_mapping_invalid"
+          ],
+          "title": "Code",
+          "type": "string"
+        },
+        "node_id": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Node Id"
+        },
+        "path": {
+          "items": {
+            "anyOf": [
               {
-                "if": {"properties": {"code": {"enum": ["http_url_missing", "http_url_invalid", "http_service_origin_blocked"]}}},
-                "then": {"properties": {"path": {"const": ["connector", "request", "url"]}}}
+                "type": "string"
               },
               {
-                "if": {"properties": {"code": {"const": "http_request_body_too_large"}}},
-                "then": {"properties": {"path": {"const": ["connector", "request", "body"]}}}
-              },
-              {
-                "if": {"properties": {"code": {"const": "http_workflow_origin_blocked"}}},
-                "then": {"properties": {"path": {"const": ["connector", "request", "allowed_origins"]}}}
-              },
-              {
-                "if": {"properties": {"code": {"enum": ["http_request_missing", "http_request_metadata_invalid"]}}},
-                "then": {"properties": {"path": {"const": ["connector", "request"]}}}
+                "type": "integer"
               }
             ]
+          },
+          "maxItems": 16,
+          "title": "Path",
+          "type": "array"
+        },
+        "severity": {
+          "const": "error",
+          "title": "Severity",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "severity",
+        "node_id",
+        "path"
+      ],
+      "title": "MappingIssue",
+      "type": "object"
+    },
+    "PreflightCounts": {
+      "additionalProperties": false,
+      "properties": {
+        "blocked_node_count": {
+          "minimum": 0,
+          "title": "Blocked Node Count",
+          "type": "integer"
+        },
+        "connector_node_count": {
+          "minimum": 0,
+          "title": "Connector Node Count",
+          "type": "integer"
+        },
+        "issue_count": {
+          "minimum": 0,
+          "title": "Issue Count",
+          "type": "integer"
+        },
+        "mapping_count": {
+          "maximum": 2000000,
+          "minimum": 0,
+          "title": "Mapping Count",
+          "type": "integer"
+        },
+        "node_count": {
+          "maximum": 1000,
+          "minimum": 0,
+          "title": "Node Count",
+          "type": "integer"
+        },
+        "side_effecting_node_count": {
+          "minimum": 0,
+          "title": "Side Effecting Node Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "node_count",
+        "connector_node_count",
+        "side_effecting_node_count",
+        "mapping_count",
+        "blocked_node_count",
+        "issue_count"
+      ],
+      "title": "PreflightCounts",
+      "type": "object"
+    },
+    "PreflightNode": {
+      "additionalProperties": false,
+      "properties": {
+        "connector": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConnectorCheck"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "input_mapping": {
+          "$ref": "#/$defs/MappingCheck"
+        },
+        "type": {
+          "minLength": 1,
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "connector",
+        "input_mapping"
+      ],
+      "title": "PreflightNode",
+      "type": "object"
+    },
+    "RequestCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "node_id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Node Id",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "configured",
+            "missing_request",
+            "missing_url",
+            "invalid_url",
+            "invalid_metadata",
+            "body_too_large",
+            "workflow_origin_blocked",
+            "service_origin_blocked"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node_id",
+        "status"
+      ],
+      "title": "RequestCheck",
+      "type": "object"
+    },
+    "RequestIssue": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "http_request_missing"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "path": {
+                "const": [
+                  "connector",
+                  "request"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "http_url_missing"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "path": {
+                "const": [
+                  "connector",
+                  "request",
+                  "url"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "http_url_invalid"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "path": {
+                "const": [
+                  "connector",
+                  "request",
+                  "url"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "http_request_metadata_invalid"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "path": {
+                "const": [
+                  "connector",
+                  "request"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "http_request_body_too_large"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "path": {
+                "const": [
+                  "connector",
+                  "request",
+                  "body"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "http_workflow_origin_blocked"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "path": {
+                "const": [
+                  "connector",
+                  "request",
+                  "allowed_origins"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "http_service_origin_blocked"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "path": {
+                "const": [
+                  "connector",
+                  "request",
+                  "url"
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "code": {
+          "enum": [
+            "http_request_missing",
+            "http_url_missing",
+            "http_url_invalid",
+            "http_request_metadata_invalid",
+            "http_request_body_too_large",
+            "http_workflow_origin_blocked",
+            "http_service_origin_blocked"
+          ],
+          "title": "Code",
+          "type": "string"
+        },
+        "node_id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Node Id",
+          "type": "string"
+        },
+        "path": {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "maxItems": 16,
+          "title": "Path",
+          "type": "array"
+        },
+        "severity": {
+          "const": "error",
+          "title": "Severity",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "severity",
+        "node_id",
+        "path"
+      ],
+      "title": "RequestIssue",
+      "type": "object"
+    },
+    "ReviewSafety": {
+      "additionalProperties": false,
+      "properties": {
+        "connector_calls": {
+          "const": false,
+          "title": "Connector Calls",
+          "type": "boolean"
+        },
+        "credentials_resolved": {
+          "const": false,
+          "title": "Credentials Resolved",
+          "type": "boolean"
+        },
+        "raw_values_included": {
+          "const": false,
+          "title": "Raw Values Included",
+          "type": "boolean"
+        },
+        "side_effect_free": {
+          "const": true,
+          "title": "Side Effect Free",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "side_effect_free",
+        "connector_calls",
+        "credentials_resolved",
+        "raw_values_included"
+      ],
+      "title": "ReviewSafety",
+      "type": "object"
+    },
+    "WorkflowState": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "draft",
+            "published",
+            "deprecated"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "version": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "status"
+      ],
+      "title": "WorkflowState",
+      "type": "object"
+    }
+  },
+  "$id": "https://skill2workflow.dev/schemas/workflow-preflight-0.3.0.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "http_requests": {
+      "items": {
+        "$ref": "#/$defs/RequestCheck"
+      },
+      "maxItems": 1000,
+      "title": "Http Requests",
+      "type": "array"
+    },
+    "input": {
+      "$ref": "#/$defs/InputCheck"
+    },
+    "issues": {
+      "items": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/MappingIssue"
+          },
+          {
+            "$ref": "#/$defs/RequestIssue"
           }
         ]
-      }
+      },
+      "maxItems": 64,
+      "title": "Issues",
+      "type": "array"
+    },
+    "nodes": {
+      "items": {
+        "$ref": "#/$defs/PreflightNode"
+      },
+      "maxItems": 1000,
+      "title": "Nodes",
+      "type": "array"
+    },
+    "ready": {
+      "title": "Ready",
+      "type": "boolean"
+    },
+    "safety": {
+      "$ref": "#/$defs/ReviewSafety"
+    },
+    "schema_version": {
+      "const": "skill2workflow-workflow-preflight-0.3.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "summary": {
+      "$ref": "#/$defs/PreflightCounts"
+    },
+    "workflow": {
+      "$ref": "#/$defs/WorkflowState"
     }
-  }
+  },
+  "required": [
+    "schema_version",
+    "workflow",
+    "ready",
+    "input",
+    "summary",
+    "nodes",
+    "issues",
+    "safety",
+    "http_requests"
+  ],
+  "title": "RequestPreflight",
+  "type": "object"
 }

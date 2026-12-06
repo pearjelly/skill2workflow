@@ -32,7 +32,7 @@ class GuardedRestoreAuditTests(TestCase):
             destination = root / 'restore-target'
             create_state_backup(config.state_dir, backup)
             self.assertEqual(verify_state_backup(backup)['status'], 'valid')
-            main_files = ['runs.sqlite3', 'control.sqlite3', 'scheduler.sqlite3', 'manifest.json']
+            main_files = ['state.sqlite3', 'manifest.json']
             before = {name: (backup / name).read_bytes() for name in main_files}
 
             with patch.object(SqliteRunStore, '_read_run_audit_page', wraps=SqliteRunStore._read_run_audit_page) as read:

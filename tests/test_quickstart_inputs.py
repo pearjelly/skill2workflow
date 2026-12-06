@@ -43,6 +43,33 @@ def write_skill(parent, network_first=False, assertion=False):
 
 
 class QuickstartInputTests(TestCase):
+    def test_initial_dag_paths_must_reach_approval_before_an_external_action(self):
+        branch = 'Inspect <!-- skill2workflow: http {"request":{"url":"https://example.invalid"}} -->'
+        flows = [
+            (['Collect <!-- skill2workflow: parallel {"branches":[2,3],"next":4,"max_concurrency":2} -->',
+              'Inspect bill <!-- skill2workflow: step {"next":4} -->', branch, 'Review <!-- skill2workflow: human_gate -->'], False),
+            (['Choose <!-- skill2workflow: decision {"branches":[{"when":{"path":"/input/x","exists":true},"to":2}],"default":3} -->',
+              branch, 'Review <!-- skill2workflow: human_gate -->'], False),
+            (['Choose <!-- skill2workflow: decision {"branches":[{"when":{"path":"/input/x","exists":true},"to":2}],"default":3} -->',
+              'Review first <!-- skill2workflow: human_gate -->', 'Review alternate <!-- skill2workflow: human_gate -->'], True),
+            (['Wait <!-- skill2workflow: timer {"delay_ms":500} -->', 'Review <!-- skill2workflow: human_gate -->'], False),
+        ]
+        for steps, accepted in flows:
+            with self.subTest(steps=steps), TemporaryDirectory() as temporary:
+                parent = Path(temporary)
+                skill = parent / "SKILL.md"
+                skill.write_text("## Steps\n" + "".join(f"{i}. {step}\n" for i, step in enumerate(steps, 1)))
+                root = parent / "workspace"
+                with patch("skill2workflow.connectors._open_http_request", side_effect=AssertionError) as transport:
+                    if accepted:
+                        result = initialize_quickstart_workspace(root, skill_path=skill)
+                        self.assertEqual(result["run_status"], "waiting")
+                    else:
+                        with self.assertRaisesRegex(ValueError, "before the first human gate"):
+                            initialize_quickstart_workspace(root, skill_path=skill, dry_run=True)
+                        self.assertFalse(root.exists())
+                    transport.assert_not_called()
+
     def test_installed_gate_requires_every_input_and_approval_check(self):
         from scripts import package_smoke
         checks = {name: True for name in ('custom_input_waiting', 'invalid_input_no_workspace',

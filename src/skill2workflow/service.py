@@ -6,27 +6,23 @@ import hmac
 import json
 import os as os
 import re
-import selectors
 import signal
 import socket
 import socketserver
 import sqlite3
-import stat
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from . import __version__ as __version__
 from ._json_values import DuplicateJsonKeyError, request_json_object as request_json_object, unique_json_object
-from ._secret_file import read_secret_file, read_stable_regular_file
+from .security.safe_io import require_private_directory as _require_private_directory, file_identity, read_stable_regular_file
 from .backup import (
-    MAX_REMOTE_BACKUP_INVENTORY_ITEMS,
-    MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS,
     build_remote_backup_inventory as build_remote_backup_inventory,
     build_remote_backup_inventory_page as build_remote_backup_inventory_page,
     build_remote_backup_retention_plan as build_remote_backup_retention_plan,
@@ -41,11 +37,12 @@ from .control_plane import (
     MAX_RUN_AUDIT_SUMMARY_RESPONSE_BYTES as MAX_RUN_AUDIT_SUMMARY_RESPONSE_BYTES, RUN_AUDIT_SUMMARY_SCHEMA_VERSION as RUN_AUDIT_SUMMARY_SCHEMA_VERSION,
     WaitingAuditConflict as WaitingAuditConflict, last_recorded_approval as last_recorded_approval, normalize_expected_waiting_sequence, run_audit_page_position,
 )
-from .connectors import ConnectorRuntime, normalize_http_allowed_origins
+from .connectors import ConnectorRuntime
+from .domain.config import ServiceDocument
 from .credentials import (
+    MAX_AUTH_TOKEN_BYTES as MAX_AUTH_TOKEN_BYTES, read_service_bearer_token as read_service_bearer_token,
     DirectoryCredentialProvider,
     LarkTenantAccessTokenCredentialProvider,
-    validate_lark_tenant_access_token_config,
 )
 from .explain import (
     MAX_WORKFLOW_EXPLANATION_BYTES,
@@ -65,7 +62,6 @@ from .dashboard import (
     MAX_LIVE_SNAPSHOT_BYTES,
     MAX_RECURRING_SCHEDULE_LIST_ITEMS as MAX_RECURRING_SCHEDULE_LIST_ITEMS,
     MAX_RECURRING_SCHEDULE_DISPATCH_LIST_ITEMS as MAX_RECURRING_SCHEDULE_DISPATCH_LIST_ITEMS,
-    MAX_RECURRING_SCHEDULE_DISPATCH_PAGE_ITEMS,
     MAX_RECURRING_SCHEDULE_DISPATCH_REVIEW_RESPONSE_BYTES as MAX_RECURRING_SCHEDULE_DISPATCH_REVIEW_RESPONSE_BYTES,
     MAX_RECURRING_SCHEDULE_CREATE_RESPONSE_BYTES as MAX_RECURRING_SCHEDULE_CREATE_RESPONSE_BYTES,
     MAX_RECURRING_SCHEDULE_UPDATE_RESPONSE_BYTES as MAX_RECURRING_SCHEDULE_UPDATE_RESPONSE_BYTES,
@@ -91,7 +87,6 @@ from .dashboard import (
     build_run_list_from_control as build_run_list_from_control,
     build_run_page_from_control as build_run_page_from_control,
     build_audit_event_page_from_control as build_audit_event_page_from_control,
-    MAX_AUDIT_EVENT_LIST_ITEMS,
     build_support_bundle_from_control as build_support_bundle_from_control,
 )
 from .schedules import (
@@ -100,7 +95,7 @@ from .schedules import (
     RecurringScheduleDispatcher, ScheduleKeyRepairConflict as ScheduleKeyRepairConflict, ScheduleRevisionConflict as ScheduleRevisionConflict,
     ScheduleTriggerKeyError as ScheduleTriggerKeyError, SchedulerLeaseError, ScheduleUpdateOperationConflict as ScheduleUpdateOperationConflict,
     valid_recurring_schedule_edit_state as valid_recurring_schedule_edit_state, validate_recurring_schedule_revision,
-    validate_recurring_schedule_update_operation, validate_recurring_schedule_update_operation_id,
+    validate_recurring_schedule_update_operation,
 )
 from .retention import (
     build_state_retention_readiness_report as build_state_retention_readiness_report,
@@ -119,17 +114,19 @@ from .operational_readiness import (
 )
 from .state_layout import ensure_service_state_layout, mark_service_state_initialized
 from .state_layout import (
-    CURRENT_STATE_LAYOUT_VERSION,
+    VERSIONED_LAYOUTS,
     EMPTY_STATE_LAYOUT,
     inspect_state_layout,
     validate_current_state_marker,
 )
 from .telemetry import RuntimeTelemetry
 from .storage import ExecutionFencedError as ExecutionFencedError
+from .service_routes import pagination, route_name as _request_route
 from .triggers import TriggerIdempotencyError as TriggerIdempotencyError
 from .webhooks import (
-    MAX_REQUEST_BODY_BYTES,
-    WebhookError,
+    _content_length as _content_length,
+    MAX_REQUEST_BODY_BYTES as MAX_REQUEST_BODY_BYTES,
+    WebhookError as WebhookError,
     handle_webhook_request as handle_webhook_request,
     read_request_body as read_request_body,
 )
@@ -145,8 +142,6 @@ WORKFLOW_RELEASE_PREFLIGHT_SCHEMA_VERSION = (
 WORKFLOW_PROMOTION_SCHEMA_VERSION = "skill2workflow-workflow-promotion-0.1.0"
 WORKFLOW_DIFF_SCHEMA_VERSION = "skill2workflow-workflow-diff-0.1.0"
 WORKFLOW_DEPRECATION_SCHEMA_VERSION = "skill2workflow-workflow-deprecation-0.1.0"
-_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
-MAX_AUTH_TOKEN_BYTES = 16 * 1024
 MAX_SERVICE_CONFIG_BYTES = 64 * 1024
 MAX_SERVICE_CONFIG_NESTING = 16  # The current config uses at most three nested containers.
 LIVE_CONTROL_SNAPSHOT_MAX_ITEMS = 100
@@ -178,9 +173,6 @@ MAX_WORKFLOW_EXPLANATION_RESPONSE_BYTES = MAX_WORKFLOW_EXPLANATION_BYTES
 MAX_RETENTION_READINESS_RESPONSE_BYTES = 16 * 1024
 MAX_OPERATIONAL_READINESS_RESPONSE_BYTES = 16 * 1024
 MAX_RECURRING_SCHEDULE_ACTION_RESPONSE_BYTES = 16 * 1024
-MAX_CONCURRENT_BUSINESS_REQUESTS = 16
-_TRIGGER_RECEIPT_PATH = "/api/v1/trigger-receipts"
-_TRIGGER_RUN_REVIEW_PATH = "/api/v1/trigger-run-reviews"
 REQUEST_SOCKET_TIMEOUT_SECONDS = 5.0
 WORKFLOW_DEADLINE_SWEEP_INTERVAL_SECONDS = 1.0
 MAX_SERVICE_SCHEDULER_BATCH = 100
@@ -195,8 +187,11 @@ _MUTATING_REQUEST_ROUTES = frozenset(
         "recurring_schedule_update",
         "recurring_schedule_patch",
         "recurring_schedule_delete",
+        "recurring_schedule_dispatch_review",
         "run_resume",
         "run_cancel",
+        "run_signal",
+        "run_checkpoint",
     }
 )
 
@@ -215,6 +210,12 @@ class ServiceConfig:
     http_allowed_origins: Optional[Tuple[str, ...]] = None
     lark_tenant_access_token: Optional[Dict[str, str]] = None
     recurring_dispatch_enabled: bool = True
+    notifications_file: Optional[Path] = None
+    adapters_file: Optional[Path] = None
+    access_file: Optional[Path] = None
+    postgres_dsn_file: Optional[Path] = None
+    postgres_workspace: str = ""
+    worker_concurrency: int = 128
 
     def loopback_origin(self) -> str:
         """Return the configured service origin without opening workspace files."""
@@ -271,108 +272,31 @@ def _check_service_config_nesting(raw: bytes) -> None:
 
 
 def parse_service_config(payload: object) -> ServiceConfig:
-    """Validate a decoded service configuration without reading the filesystem."""
-
-    if not isinstance(payload, dict):
-        raise ValueError("service config must be a JSON object")
-    if set(payload) != {"schema_version", "service", "runtime", "auth", "credentials"}:
-        raise ValueError(
-            "service config must contain only schema_version, service, runtime, auth, and credentials"
-        )
-    if payload.get("schema_version") != SERVICE_SCHEMA_VERSION:
-        raise ValueError(f"service config schema_version must be {SERVICE_SCHEMA_VERSION}")
-
-    service = payload.get("service")
-    runtime = payload.get("runtime")
-    auth = payload.get("auth")
-    credentials = payload.get("credentials")
-    if not isinstance(service, dict) or set(service) != {"host", "port"}:
-        raise ValueError("service config service must contain only host and port")
-    if not isinstance(runtime, dict) or not set(runtime).issubset(
-        {"state_dir", "storage", "backup_parent_dir", "http_allowed_origins", "recurring_dispatch_enabled"}
-    ) or set(runtime) < {"state_dir", "storage"}:
-        raise ValueError(
-            "service config runtime must contain state_dir and storage, with optional "
-            "backup_parent_dir, http_allowed_origins, and recurring_dispatch_enabled"
-        )
-    if not isinstance(auth, dict) or set(auth) != {"provider", "token_file"}:
-        raise ValueError("service config auth must contain only provider and token_file")
-    if auth.get("provider") != "bearer_token_file":
-        raise ValueError("service config auth.provider must be bearer_token_file")
-    if not isinstance(credentials, dict) or not set(credentials).issubset(
-        {"provider", "directory", "lark_tenant_access_token"}
-    ) or set(credentials) < {"provider", "directory"}:
-        raise ValueError("service config credentials must contain provider and directory, with optional lark_tenant_access_token")
-    if credentials.get("provider") != "directory":
-        raise ValueError("service config credentials.provider must be directory")
-
-    host = service.get("host")
-    port = service.get("port")
-    state_dir_value = runtime.get("state_dir")
-    storage = runtime.get("storage")
-    recurring_dispatch_enabled = runtime.get("recurring_dispatch_enabled", True)
-    if type(recurring_dispatch_enabled) is not bool:
-        raise ValueError("service runtime.recurring_dispatch_enabled must be a boolean")
-    auth_token_file = _absolute_path(auth.get("token_file"), "service auth.token_file")
-    credential_dir = _absolute_path(credentials.get("directory"), "service credentials.directory")
-    lark_tenant_access_token = credentials.get("lark_tenant_access_token")
-    if lark_tenant_access_token is not None:
-        if not isinstance(lark_tenant_access_token, dict) or set(lark_tenant_access_token) != {
-            "handle", "app_id", "app_secret_handle"
-        }:
-            raise ValueError("service credentials.lark_tenant_access_token is invalid")
-        try:
-            validate_lark_tenant_access_token_config(
-                handle=lark_tenant_access_token.get("handle"),
-                app_id=lark_tenant_access_token.get("app_id"),
-                app_secret_handle=lark_tenant_access_token.get("app_secret_handle"),
-            )
-        except (TypeError, ValueError):
-            raise ValueError("service credentials.lark_tenant_access_token is invalid") from None
-    backup_parent_dir = (
-        _absolute_path(runtime.get("backup_parent_dir"), "service runtime.backup_parent_dir")
-        if "backup_parent_dir" in runtime
-        else None
-    )
-    try:
-        http_allowed_origins = normalize_http_allowed_origins(
-            runtime.get("http_allowed_origins"),
-            label="service runtime.http_allowed_origins",
-        )
-    except ValueError:
-        raise
-    if not isinstance(host, str) or host not in _LOOPBACK_HOSTS:
-        raise ValueError(
-            "service host must be an explicit loopback address behind the external TLS boundary"
-        )
-    if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
-        raise ValueError("service port must be an integer from 0 through 65535")
-    if not isinstance(state_dir_value, str) or not state_dir_value.strip():
-        raise ValueError("service runtime.state_dir must be a non-empty absolute path")
-    state_dir = Path(state_dir_value)
-    if not state_dir.is_absolute():
-        raise ValueError("service runtime.state_dir must be an absolute path")
-    if storage != "sqlite":
-        raise ValueError("service runtime.storage must be sqlite")
+    """Validate the wire document before constructing local paths or opening files."""
+    doc = ServiceDocument.read(payload)
+    runtime = doc.runtime
+    optional_paths = {key: Path(value) for key, value in runtime.model_dump(exclude_unset=True).items()
+                      if key in ("backup_parent_dir", "adapters_file", "notifications_file", "postgres_dsn_file")}
+    lark = doc.credentials.lark_tenant_access_token
     return ServiceConfig(
-        host=host,
-        port=port,
-        state_dir=state_dir,
-        storage=storage,
-        auth_token_file=auth_token_file,
-        credential_dir=credential_dir,
-        lark_tenant_access_token=lark_tenant_access_token,
-        backup_parent_dir=backup_parent_dir,
-        http_allowed_origins=http_allowed_origins,
-        recurring_dispatch_enabled=recurring_dispatch_enabled,
+        host=doc.service.host, port=doc.service.port, state_dir=Path(runtime.state_dir), storage=runtime.storage,
+        auth_token_file=Path(doc.auth.token_file), credential_dir=Path(doc.credentials.directory),
+        access_file=Path(doc.auth.access_file) if doc.auth.access_file else None,
+        lark_tenant_access_token=lark.model_dump() if lark else None,
+        postgres_workspace=runtime.postgres_workspace, worker_concurrency=runtime.worker_concurrency,
+        recurring_dispatch_enabled=runtime.recurring_dispatch_enabled,
+        http_allowed_origins=tuple(runtime.http_allowed_origins) or None, **optional_paths,
     )
 
 
 class FileBearerTokenAuthenticator:
-    """Authenticate one team token from an external file, rereading it per request."""
+    """Authenticate against the current private token file identity."""
 
     def __init__(self, token_file: Path):
         self.token_file = Path(token_file)
+        self._cache_lock = threading.Lock()
+        self._token_identity = None
+        self._token = ""
         self._read_token()
 
     def is_ready(self) -> bool:
@@ -398,29 +322,20 @@ class FileBearerTokenAuthenticator:
         )
 
     def _read_token(self) -> str:
-        return read_service_bearer_token(self.token_file)
-
-
-def read_service_bearer_token(token_file: Path) -> str:
-    """Read one private Bearer token through a bounded, identity-checked descriptor."""
-
-    payload = read_secret_file(
-        token_file,
-        label="service auth token file",
-        max_bytes=MAX_AUTH_TOKEN_BYTES,
-        oversized_message="service auth token file exceeds the size limit",
-    )
-    try:
-        token = payload.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise ValueError("service auth token file is unavailable") from error
-    if token.endswith("\r\n"):
-        token = token[:-2]
-    elif token.endswith("\n"):
-        token = token[:-1]
-    if len(token.encode("utf-8")) < 32 or "\r" in token or "\n" in token:
-        raise ValueError("service auth token must be one line with at least 32 UTF-8 bytes")
-    return token
+        with self._cache_lock:
+            try:
+                identity = file_identity(self.token_file.lstat())
+                if self._token_identity != identity:
+                    self._token_identity = None
+                    self._token = ""
+                    token = read_service_bearer_token(self.token_file)
+                    if file_identity(self.token_file.lstat()) != identity:
+                        raise ValueError("service auth token file changed while being read")
+                    self._token_identity, self._token = identity, token
+                return self._token
+            except OSError as error:
+                self._token_identity, self._token = None, ""
+                raise ValueError("service auth token file is unavailable") from error
 
 
 class RuntimeService:
@@ -430,8 +345,13 @@ class RuntimeService:
         self.config = config
         validate_service_runtime_environment(config)
         self._workspace_identity = _workspace_directory_identity(config.state_dir)
-        ensure_service_state_layout(config.state_dir)
-        self.telemetry = RuntimeTelemetry(config.state_dir)
+        self.backend = None
+        if config.storage == "postgres":
+            from .persistence.postgres import PostgresBackend
+            self.backend = PostgresBackend.from_config(config)
+        else:
+            ensure_service_state_layout(config.state_dir)
+        self.telemetry = RuntimeTelemetry(config.state_dir, backend=self.backend)
         self.authenticator = FileBearerTokenAuthenticator(config.auth_token_file)
         directory_credentials = DirectoryCredentialProvider(config.credential_dir)
         self.credential_provider = directory_credentials
@@ -440,7 +360,12 @@ class RuntimeService:
                 directory_credentials,
                 **config.lark_tenant_access_token,
             )
+        profiles = None
+        if config.adapters_file:
+            from .adapters.native import load_profiles
+            profiles = load_profiles(config.adapters_file)
         self.connector_runtime = ConnectorRuntime(
+            profiles=profiles,
             http_allowed_origins=config.http_allowed_origins,
         )
         self.scheduler = ServiceScheduleLoop(
@@ -449,25 +374,21 @@ class RuntimeService:
             connector_runtime=self.connector_runtime,
             telemetry=self.telemetry,
             recurring_dispatch_enabled=config.recurring_dispatch_enabled,
+            **({"storage": self.backend} if self.backend else {}),
         )
         self.control_plane = LocalControlPlane(
             config.state_dir,
-            storage=config.storage,
+            storage=self.backend or config.storage,
             credential_provider=self.credential_provider,
             connector_runtime=self.connector_runtime,
             execution_owner=self.scheduler.dispatcher.owner_id,
         )
-        inspect_state_backup_readiness(
-            config.state_dir,
-            require_stopped=False,
-        )
-        mark_service_state_initialized(config.state_dir)
+        if self.backend is None:
+            inspect_state_backup_readiness(config.state_dir, require_stopped=False)
+            mark_service_state_initialized(config.state_dir)
         if _workspace_directory_identity(config.state_dir) != self._workspace_identity:
             raise ValueError("service state directory changed during startup")
         self.event_logger = event_logger
-        self._request_admission = threading.BoundedSemaphore(
-            MAX_CONCURRENT_BUSINESS_REQUESTS
-        )
         # Lifecycle transitions can be driven by the serving thread, a signal
         # handler, or an embedding caller.  An RLock keeps the ready/draining
         # decision atomic and remains safe when a signal is delivered while
@@ -475,8 +396,7 @@ class RuntimeService:
         self._lifecycle_lock = threading.RLock()
         self._status = "starting"
         self._shutdown_writer: Optional[socket.socket] = None
-        self._server = _http_server(config.host, config.port, _handler_for(self))
-        self._server.timeout = 0.2
+        self._server = _RuntimeListener(config.host, config.port)
         self._log_lifecycle("starting")
 
     @property
@@ -494,13 +414,18 @@ class RuntimeService:
             _workspace_proof_for_identity(current, challenge), expected,
         )
 
+    def rejects_during_drain(self, method, path):
+        if self.status != "draining" or method == "GET":
+            return False
+        return _request_route(method, path) in _MUTATING_REQUEST_ROUTES
+
     def readiness(self):
         if self.status != "ready":
             return 503, {"service": "skill2workflow", "status": "not_ready"}
         try:
             if not self.authenticator.is_ready() or not self.credential_provider.is_ready():
                 raise ValueError("security provider unavailable")
-            if not self.scheduler.is_ready():
+            if self.backend is None and not self.scheduler.is_ready():
                 raise ValueError("scheduler lease unavailable")
             self.control_plane.check_workflow_registry()
         except (OSError, sqlite3.Error, ValueError):
@@ -524,32 +449,13 @@ class RuntimeService:
                         # just before select(). No connection to the HTTP port.
                         self._shutdown_writer.close()
 
-    def admit_request(self, route: str) -> str:
-        """Atomically decide whether one request may enter the service.
-
-        The lifecycle decision and business-request semaphore acquisition share
-        one short critical section.  A request admitted before shutdown may
-        finish normally; a mutating request arriving after ``draining`` is
-        published is rejected before authentication, body parsing, or any
-        control-plane side effect.  Read-only diagnostics remain available for
-        shutdown investigation.
-        """
-
-        with self._lifecycle_lock:
-            if self._status == "draining" and route in _MUTATING_REQUEST_ROUTES:
-                return "draining"
-            if route in {"health", "readiness"}:
-                return "allowed"
-            if not self._request_admission.acquire(blocking=False):
-                return "busy"
-            return "admitted"
-
     def serve(self, ready_callback: Optional[Callable[["RuntimeService"], None]] = None) -> None:
         had_primary_error = False
         try:
             try:
                 self.scheduler.start()
-                self._serve_listener(ready_callback)
+                from .api.app import serve_asgi
+                serve_asgi(self, ready_callback)
             except BaseException:
                 had_primary_error = True
                 raise
@@ -568,37 +474,18 @@ class RuntimeService:
                 with self._lifecycle_lock:
                     self._status = "stopped"
                     self._log_lifecycle("stopped")
+                    self.close_storage()
             if cleanup_error is not None and not had_primary_error:
                 raise cleanup_error
 
-    def _serve_listener(self, ready_callback) -> None:
-        reader, writer = socket.socketpair()
-        with reader, writer, selectors.DefaultSelector() as selector:
-            selector.register(reader, selectors.EVENT_READ)
-            selector.register(self._server, selectors.EVENT_READ)
-            try:
-                with self._lifecycle_lock:
-                    self._shutdown_writer = writer
-                    if self._status == "draining":
-                        return
-                    self._status = "ready"
-                    # Signal handlers on this thread can re-enter the RLock
-                    # between the above check and store. EOF is irreversible.
-                    if writer.fileno() == -1:
-                        self._status = "draining"
-                        return
-                    self._log_lifecycle("ready")
-                if ready_callback:
-                    ready_callback(self)
-                while self.status == "ready":
-                    events = selector.select()
-                    if any(key.fileobj is reader for key, _ in events):
-                        return
-                    if events and self.status == "ready":
-                        self._server.handle_request()
-            finally:
-                with self._lifecycle_lock:
-                    self._shutdown_writer = None
+    def close_storage(self):
+        if self.backend is not None:
+            self.backend.close()
+            return
+        dispatcher = self.scheduler.dispatcher
+        dispatcher.store._connections.close()
+        self.control_plane.close()
+        dispatcher.control_plane.close()
 
     def _log_lifecycle(self, status: str) -> None:
         if self.event_logger is None:
@@ -613,7 +500,7 @@ class RuntimeService:
 
 
 def validate_service_runtime_environment(config: ServiceConfig) -> str:
-    """Validate the non-network startup boundary without changing service state."""
+    """Validate runtime inputs and storage before starting the service."""
 
     FileBearerTokenAuthenticator(config.auth_token_file)
     _require_private_directory(config.credential_dir, "service credential directory")
@@ -622,9 +509,12 @@ def validate_service_runtime_environment(config: ServiceConfig) -> str:
 
 
 def validate_service_state_environment(config: ServiceConfig) -> str:
-    """Validate only the private, compatible, read-only SQLite state boundary."""
+    """Check the configured storage catalog without creating runtime state."""
 
     _require_private_directory(config.state_dir, "service state directory")
+    if config.storage == "postgres":
+        from .persistence.postgres import inspect_workspace
+        return inspect_workspace(config)
     layout = inspect_state_layout(config.state_dir)
     if layout == EMPTY_STATE_LAYOUT:
         return layout
@@ -633,21 +523,9 @@ def validate_service_state_environment(config: ServiceConfig) -> str:
     if not marker["service_initialized"]:
         return EMPTY_STATE_LAYOUT
     inspect_state_backup_readiness(config.state_dir, require_stopped=False)
-    if layout != CURRENT_STATE_LAYOUT_VERSION:
+    if layout not in VERSIONED_LAYOUTS:
         raise ValueError("service state layout is not current")
     return layout
-
-
-def _require_private_directory(path: Path, label: str) -> None:
-    value = Path(path)
-    try:
-        details = value.lstat()
-    except OSError as error:
-        raise ValueError(f"{label} must exist") from error
-    if stat.S_ISLNK(details.st_mode) or not stat.S_ISDIR(details.st_mode):
-        raise ValueError(f"{label} must be a non-symlink directory")
-    if stat.S_IMODE(details.st_mode) & 0o077:
-        raise ValueError(f"{label} must not be accessible by group or others")
 
 
 class ServiceScheduleLoop:
@@ -661,7 +539,9 @@ class ServiceScheduleLoop:
         connector_runtime=None,
         *,
         recurring_dispatch_enabled: bool = True,
+        storage="sqlite",
     ):
+        self.distributed = getattr(storage, "name", None) == "postgres"
         if type(recurring_dispatch_enabled) is not bool:
             raise ValueError("recurring dispatch setting must be a boolean")
         self._recurring_dispatch_enabled = recurring_dispatch_enabled
@@ -670,6 +550,7 @@ class ServiceScheduleLoop:
             credential_provider=credential_provider,
             connector_runtime=connector_runtime,
             lease_seconds=10,
+            **({"storage": storage} if self.distributed else {}),
         )
         self.telemetry = telemetry
         self._dispatch_stop = threading.Event()
@@ -740,11 +621,14 @@ class ServiceScheduleLoop:
         with self._dispatch_gate_lock:
             self._dispatch_enabled = False
             self._dispatch_stop.set()
+            self.dispatcher.store.changed.set()
             # Stop new admissions, but preserve recovery for HTTP writes already
             # admitted. A lost lease still invalidates them during drain.
 
     def capture_operator_write_guard(self) -> Callable[[sqlite3.Connection], None]:
         """Bind a request to its recovery generation and transaction-time lease."""
+        if self.distributed:
+            return lambda connection: None  # PostgreSQL schedule CAS takes the workspace writer lock.
         check_recovery = self._capture_recovery_guard()
 
         def check(connection: sqlite3.Connection) -> None:
@@ -755,6 +639,10 @@ class ServiceScheduleLoop:
 
     def capture_execution_guard(self) -> Callable[[], None]:
         """Keep a run mutation on the recovery generation that admitted it."""
+        if self.distributed:
+            # Every ready PostgreSQL replica admits run mutations. The shared
+            # transaction serializes decisions; the scheduler lease owns ticks.
+            return lambda: None
         check_recovery = self._capture_recovery_guard()
 
         def check() -> None:
@@ -818,12 +706,15 @@ class ServiceScheduleLoop:
             self._heartbeat_stop.wait(delay)
 
     def _dispatch(self) -> None:
-        while not self._dispatch_stop.is_set():
-            if not self._admit_dispatch():
+        wake = self.dispatcher.store.changed
+        while True:
+            wake.clear()
+            if self._dispatch_stop.is_set() or not self._admit_dispatch():
                 return
             try:
                 with self._dispatch_gate_lock:
                     generation = self._recovery_generation
+                delay = None
                 if self._admit_scheduler_work(generation):
                     tracked_dispatch = False
                     if self.telemetry is not None:
@@ -846,11 +737,15 @@ class ServiceScheduleLoop:
                                 self.telemetry.end_scheduler_dispatch(tracked_dispatch)
                             except Exception:
                                 pass
+                    next_at = self.dispatcher.store.next_enabled_at()
+                    if next_at is not None:
+                        delay = min(threading.TIMEOUT_MAX, max(0.0, next_at - time.time()))
             except SchedulerLeaseError:
-                pass
+                delay = None
             except Exception as error:
                 self._record_failure(error)
-            self._dispatch_stop.wait(0.2)
+                delay = None
+            wake.wait(delay)
 
     def _poll_deadlines(self) -> None:
         while not self._dispatch_stop.is_set():
@@ -875,6 +770,7 @@ class ServiceScheduleLoop:
             if not self._dispatch_stop.is_set() and not self._last_error:
                 self._recovery_generation += 1
                 self._recovery_complete.set()
+                self.dispatcher.store.changed.set()
 
     def _admit_scheduler_work(self, generation: int) -> bool:
         """Check lease and recovery before admitting scheduled work."""
@@ -945,7 +841,12 @@ class ServiceScheduleLoop:
                     pass  # Metrics must not affect scheduler readiness or durable work.
 
     def _try_recover_scheduler(self) -> None:
-        if not self.dispatcher.try_acquire():
+        if self._last_error or not self.dispatcher.try_acquire():
+            return
+        # The attempt may have waited for the writer while another thread
+        # recorded a fatal fault and released our previous ownership.
+        if self._last_error:
+            self.dispatcher.release()
             return
         try:
             self._recover_after_acquire()
@@ -1007,12 +908,14 @@ def serve_runtime_service(
 ) -> None:
     """Serve until SIGINT/SIGTERM or an explicit graceful shutdown request."""
 
-    service = RuntimeService(config, event_logger=event_logger)
-    previous_handlers = _install_signal_handlers(service)
-    try:
-        service.serve(ready_callback=ready_callback)
-    finally:
-        _restore_signal_handlers(previous_handlers)
+    from .api.tracing import service_exporter
+    with service_exporter():
+        service = RuntimeService(config, event_logger=event_logger)
+        previous_handlers = _install_signal_handlers(service)
+        try:
+            service.serve(ready_callback=ready_callback)
+        finally:
+            _restore_signal_handlers(previous_handlers)
 
 
 def _install_signal_handlers(service: RuntimeService):
@@ -1032,227 +935,17 @@ def _restore_signal_handlers(previous) -> None:
         signal.signal(signum, handler)
 
 
-def _handler_for(service: RuntimeService):
-    from .service_routes import WorkflowRoutes, RunRoutes, ScheduleRoutes, BackupRoutes, OpsRoutes, dispatch
+class _RuntimeListener:
+    """Own the socket passed to Uvicorn, including when startup exits early."""
+    def __init__(self, host, port):
+        address = "127.0.0.1" if host == "localhost" else host
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        self.socket = socket.create_server((address, port), family=family)
+        self.server_address = self.socket.getsockname()
+        self.server_port = self.server_address[1]
 
-    class RuntimeRequestHandler(WorkflowRoutes, RunRoutes, ScheduleRoutes, BackupRoutes, OpsRoutes, BaseHTTPRequestHandler):
-        runtime_service = service
-
-        def setup(self):
-            super().setup()
-            self.connection.settimeout(REQUEST_SOCKET_TIMEOUT_SECONDS)
-
-        def do_GET(self):
-            self._dispatch_request()
-
-        def do_POST(self):
-            self._dispatch_request()
-
-        def do_PUT(self):
-            self._dispatch_request()
-
-        def do_PATCH(self):
-            self._dispatch_request()
-
-        def do_DELETE(self):
-            self._dispatch_request()
-
-        def _dispatch_request(self):
-            started_at = time.monotonic()
-            path = urlsplit(self.path).path
-            route = _request_route(self.command, path)
-            self._response_status = 500
-            self._response_started = False
-            admission = service.admit_request(route)
-            tracked_request = False
-            if admission == "admitted":
-                try:
-                    tracked_request = service.telemetry.begin_request(route)
-                except Exception:
-                    # Metrics are best-effort and must never change request
-                    # admission or turn a successful handler into a failure.
-                    tracked_request = False
-            try:
-                try:
-                    if admission == "draining":
-                        self._send_json(
-                            503,
-                            {"error": "service is draining"},
-                            headers={"Retry-After": "1"},
-                        )
-                    elif admission == "busy":
-                        self._send_json(
-                            429,
-                            {"error": "service concurrency limit reached"},
-                            headers={"Retry-After": "1"},
-                        )
-                    else:
-                        dispatch(self, self.command, path)
-                except (BrokenPipeError, ConnectionResetError, TimeoutError):
-                    self.close_connection = True
-                except Exception:
-                    self._send_internal_error()
-            finally:
-                if admission == "admitted":
-                    try:
-                        service.telemetry.end_request(tracked_request)
-                    except Exception:
-                        pass
-                    service._request_admission.release()
-                try:
-                    service.telemetry.observe_http(route, self._response_status)
-                except Exception:
-                    pass
-                if service.event_logger is not None:
-                    try:
-                        service.event_logger.request_completed(
-                            method=self.command,
-                            route=route,
-                            status_code=self._response_status,
-                            duration_ms=(time.monotonic() - started_at) * 1000,
-                        )
-                    except Exception:
-                        pass
-
-        def _send_internal_error(self) -> None:
-            """Return one fixed error without exposing unexpected exception details."""
-
-            self.close_connection = True
-            if self._response_started:
-                return
-            try:
-                self._send_json(503, {"error": "service unavailable"})
-            except (OSError, ValueError):
-                self.close_connection = True
-
-
-        def _send_json(self, status_code: int, payload: Dict[str, object], headers=None, *, compact=False) -> None:
-            options = {"separators": (",", ":")} if compact else {"indent": 2}
-            data = json.dumps(payload, ensure_ascii=False, **options).encode("utf-8")
-            self._response_status = status_code
-            self._response_started = True
-            self.send_response(status_code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(data)))
-            for name, value in (headers or {}).items():
-                self.send_header(str(name), str(value))
-            self.end_headers()
-            self.wfile.write(data)
-            self.wfile.flush()
-
-        def _send_text(self, status_code: int, payload: str) -> None:
-            data = payload.encode("utf-8")
-            self._response_status = status_code
-            self._response_started = True
-            self.send_response(status_code)
-            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-            self.wfile.flush()
-
-        def log_message(self, format, *args):
-            return
-
-    return RuntimeRequestHandler
-
-
-def _request_route(method: str, path: str) -> str:
-    if method == "GET" and path == "/healthz":
-        return "health"
-    if method == "GET" and path == "/readyz":
-        return "readiness"
-    if method == "GET" and path == "/metrics":
-        return "metrics"
-    if method == "GET" and path == "/api/v1/control-snapshot":
-        return "control_snapshot"
-    if method == "GET" and path == "/api/v1/workflow-artifacts":
-        return "workflow_artifact_report"
-    if method == "GET" and path == "/api/v1/backup-readiness":
-        return "backup_readiness"
-    if method == "GET" and path == "/api/v1/backup-inventory":
-        return "backup_inventory"
-    if method == "GET" and path == "/api/v1/backup-inventory-pages":
-        return "backup_inventory_page"
-    if method == "POST" and path == "/api/v1/backup-retention-plan":
-        return "backup_retention_plan"
-    if method == "POST" and path == "/api/v1/retention-readiness":
-        return "retention_readiness"
-    if method in {"GET", "POST"} and path == "/api/v1/operational-readiness":
-        return "operational_readiness"
-    if method == "GET" and path == "/api/v1/audit-integrity":
-        return "audit_integrity"
-    if method == "GET" and path == "/api/v1/runtime-info":
-        return "runtime_info"
-    if method == "GET" and path == "/api/v1/workflows":
-        return "workflow_inventory"
-    if method == "GET" and _workflow_explanation_parts(path) is not None:
-        return "workflow_explanation"
-    if method == "POST" and _workflow_preflight_parts(path) is not None:
-        return "workflow_preflight"
-    if method == "POST" and _trigger_lookup_parts(path, _TRIGGER_RECEIPT_PATH) is not None:
-        return "trigger_receipt"
-    if method == "POST" and _trigger_lookup_parts(path, _TRIGGER_RUN_REVIEW_PATH) is not None:
-        return "trigger_run_review"
-    if method == "POST" and path == "/api/v1/workflow-release-preflights":
-        return "workflow_release_preflight"
-    if method == "POST" and path == "/api/v1/workflow-release-target-reviews":
-        return "workflow_release_target_review"
-    if method == "POST" and path == "/api/v1/workflow-releases":
-        return "workflow_release"
-    if method == "POST" and path == "/api/v1/workflow-promotions":
-        return "workflow_promotion"
-    if method == "POST" and path == "/api/v1/workflow-deprecations":
-        return "workflow_deprecation"
-    if method == "GET" and _workflow_diff_parts(path) is not None:
-        return "workflow_diff"
-    if method == "GET" and path == "/api/v1/recurring-schedules":
-        return "recurring_schedule_list"
-    if method == "GET" and _recurring_schedule_update_receipt_id(path):
-        return "recurring_schedule_update_receipt"
-    if method == "GET" and _recurring_schedule_update(path):
-        return "recurring_schedule_edit_state"
-    if method == "POST" and path == "/api/v1/recurring-schedules":
-        return "recurring_schedule_create"
-    if method == "PATCH" and _recurring_schedule_patch(path):
-        return "recurring_schedule_patch"
-    if method == "PUT" and _recurring_schedule_update(path):
-        return "recurring_schedule_update"
-    if method == "DELETE" and _recurring_schedule_delete(path):
-        return "recurring_schedule_delete"
-    if method == "GET" and _recurring_schedule_dispatch_list(path) is not None:
-        return "recurring_schedule_dispatch_list"
-    if method == "GET" and _recurring_schedule_dispatch_page(path) is not None:
-        return "recurring_schedule_dispatch_page"
-    if method in {"GET", "POST"} and _recurring_schedule_dispatch_review(path):
-        return "recurring_schedule_dispatch_review"
-    if method == "GET" and _recurring_schedule_dispatch_id(path, "run"):
-        return "recurring_schedule_dispatch_run_review"
-    if method == "POST" and _recurring_schedule_action(path):
-        return "recurring_schedule_action"
-    if method == "GET" and path == "/api/v1/audit-consistency":
-        return "audit_consistency"
-    if method == "GET" and _audit_consistency_run_id(path):
-        return "audit_consistency"
-    if method == "GET" and path == "/api/v1/support-bundle":
-        return "support_bundle"
-    if method == "GET" and path == "/runs":
-        return "run_list"
-    if method == "GET" and path == "/api/v1/runs":
-        return "run_page"
-    if method == "GET" and path == "/api/v1/audit-events":
-        return "audit_event_list"
-    if method == "GET" and _run_detail_id(path):
-        return "run_detail"
-    if path.startswith("/webhooks/"):
-        return "workflow_trigger"
-    if method == "POST" and _resume_run_id(path):
-        return "run_resume"
-    if method == "POST" and _cancel_run_id(path):
-        return "run_cancel"
-    return "unknown"
+    def server_close(self):
+        self.socket.close()
 
 
 def _http_server(host: str, port: int, handler):
@@ -1295,137 +988,10 @@ def _schedule_edit_options(payload: Dict[str, object]) -> Dict[str, object]:
     return options
 
 
-def _recurring_schedule_action(path: str):
-    parts = path.split("/")
-    if (
-        len(parts) != 6
-        or parts[:4] != ["", "api", "v1", "recurring-schedules"]
-        or parts[5] not in {"enable", "disable"}
-    ):
-        return None
-    schedule_id = _decode_schedule_path_id(parts[4])
-    if schedule_id is None:
-        return None
-    return schedule_id, parts[5]
-
-
-def _recurring_schedule_update_receipt_id(path: str) -> str:
-    prefix = "/api/v1/recurring-schedule-update-receipts/"
-    if not path.startswith(prefix):
-        return ""
-    operation_id = path[len(prefix):]
-    try:
-        validate_recurring_schedule_update_operation_id(operation_id)
-    except ValueError:
-        return ""
-    return operation_id
-
-
 def _recurring_schedule_update(path: str):
-    parts = path.split("/")
-    if (
-        len(parts) != 5
-        or parts[:4] != ["", "api", "v1", "recurring-schedules"]
-    ):
-        return ""
-    return _decode_schedule_path_id(parts[4]) or ""
-
-
-def _recurring_schedule_patch(path: str):
-    """Return a safe schedule id for the PATCH mutation route."""
-    return _recurring_schedule_update(path)
-
-
-def _recurring_schedule_delete(path: str):
-    return _recurring_schedule_update(path)
-
-
-def _decode_schedule_path_id(segment: str):
-    try:
-        schedule_id = unquote(segment, errors="strict")
-    except UnicodeDecodeError:
-        return None
-    if (
-        not schedule_id
-        or len(schedule_id) > 128
-        or any(not (char.isalnum() or char in {"-", "_", "."}) for char in schedule_id)
-    ):
-        return None
-    return schedule_id
-
-
-def _recurring_schedule_dispatch_list(path: str):
-    if path == "/api/v1/recurring-schedule-dispatches":
-        return ""
-    parts = path.split("/")
-    if (
-        len(parts) != 6
-        or parts[:4] != ["", "api", "v1", "recurring-schedules"]
-        or parts[5] != "dispatches"
-    ):
-        return None
-    return _decode_schedule_path_id(parts[4])
-
-
-def _recurring_schedule_dispatch_page(path: str):
-    if path == "/api/v1/recurring-schedule-dispatch-pages":
-        return ""
-    parts = path.split("/")
-    if (
-        len(parts) != 6
-        or parts[:4] != ["", "api", "v1", "recurring-schedules"]
-        or parts[5] != "dispatch-pages"
-    ):
-        return None
-    return _decode_schedule_path_id(parts[4])
-
-
-def _recurring_schedule_dispatch_review(path: str):
-    """Return a safe dispatch id for the explicit uncertain-review route."""
-    return _recurring_schedule_dispatch_id(path, "review")
-
-
-def _recurring_schedule_dispatch_id(path: str, action: str):
-    parts = path.split("/")
-    if (
-        len(parts) != 6
-        or parts[:4] != ["", "api", "v1", "recurring-schedule-dispatches"]
-        or parts[5] != action
-    ):
-        return None
-    try:
-        dispatch_id = unquote(parts[4], errors="strict")
-    except UnicodeDecodeError:
-        return None
-    if (
-        not dispatch_id
-        or len(dispatch_id) > 128
-        or any(not (char.isalnum() or char in {"-", "_", "."}) for char in dispatch_id)
-    ):
-        return None
-    return dispatch_id
-
-
-def _cancel_run_id(path: str) -> str:
-    return _run_action_id(path, "cancel")
-
-
-def _resume_run_id(path: str) -> str:
-    return _run_action_id(path, "resume")
-
-
-def _run_detail_id(path: str) -> str:
-    parts = path.split("/")
-    if len(parts) != 3 or parts[0] or parts[1] != "runs":
-        return ""
-    run_id = parts[2]
-    if (
-        not run_id.startswith("run_")
-        or len(run_id) > 128
-        or any(not (char.isalnum() or char in {"_", "-"}) for char in run_id)
-    ):
-        return ""
-    return run_id
+    from .service_routes import resolve
+    route, arguments = resolve("PUT", path)
+    return arguments[0][0] if route and route.name == "recurring_schedule_update" else ""
 
 
 def _approval_outcome_query(request_path: str) -> Optional[int]:
@@ -1438,174 +1004,11 @@ def _approval_outcome_query(request_path: str) -> Optional[int]:
     return normalize_expected_waiting_sequence(int(match.group(1)))
 
 
-def _run_page_query(request_path: str) -> Dict[str, object]:
-    """Parse the bounded query contract for filtered run discovery."""
-
-    try:
-        query = parse_qs(
-            urlsplit(str(request_path)).query,
-            keep_blank_values=True,
-            max_num_fields=8,
-        )
-    except ValueError as error:
-        raise ValueError("run page query is invalid") from error
-    allowed = {"cursor", "max_items", "status", "workflow_id"}
-    if any(key not in allowed for key in query):
-        raise ValueError("run page query contains an unsupported field")
-
-    def one(key: str) -> str:
-        values = query.get(key, [""])
-        if len(values) != 1:
-            raise ValueError(f"run page query field {key} must appear once")
-        return str(values[0])
-
-    raw_limit = one("max_items") or "100"
-    try:
-        max_items = int(raw_limit)
-    except (TypeError, ValueError) as error:
-        raise ValueError("run page max_items must be an integer") from error
-    return {
-        "cursor": one("cursor"),
-        "max_items": max_items,
-        "status": one("status"),
-        "workflow_id": one("workflow_id"),
-    }
-
-
-def _audit_event_page_query(request_path: str) -> Dict[str, object]:
-    """Parse the bounded query contract for remote audit event pages."""
-
-    try:
-        query = parse_qs(
-            urlsplit(str(request_path)).query,
-            keep_blank_values=True,
-            max_num_fields=12,
-        )
-    except ValueError as error:
-        raise ValueError("audit event query is invalid") from error
-    allowed = {
-        "cursor", "max_items", "workflow_id", "workflow_version", "run_id", "event_type"
-    }
-    if any(key not in allowed for key in query):
-        raise ValueError("audit event query contains an unsupported field")
-
-    def one(key: str) -> str:
-        values = query.get(key, [""])
-        if len(values) != 1:
-            raise ValueError(f"audit event query field {key} must appear once")
-        return str(values[0])
-
-    raw_limit = one("max_items") or str(MAX_AUDIT_EVENT_LIST_ITEMS)
-    try:
-        max_items = int(raw_limit)
-    except (TypeError, ValueError) as error:
-        raise ValueError("audit event max_items must be an integer") from error
-    return {
-        "cursor": one("cursor"),
-        "max_items": max_items,
-        "workflow_id": one("workflow_id"),
-        "workflow_version": one("workflow_version"),
-        "run_id": one("run_id"),
-        "event_type": one("event_type"),
-    }
-
-
-def _recurring_schedule_dispatch_page_query(request_path: str) -> Dict[str, object]:
-    """Parse the bounded query contract for cursor-paged dispatch evidence."""
-
-    try:
-        query = parse_qs(
-            urlsplit(str(request_path)).query,
-            keep_blank_values=True,
-            max_num_fields=4,
-        )
-    except ValueError as error:
-        raise ValueError("recurring schedule dispatch page query is invalid") from error
-    allowed = {"cursor", "max_items"}
-    if any(key not in allowed for key in query):
-        raise ValueError("recurring schedule dispatch page query contains an unsupported field")
-
-    def one(key: str) -> str:
-        values = query.get(key, [""])
-        if len(values) != 1:
-            raise ValueError(f"recurring schedule dispatch page query field {key} must appear once")
-        return str(values[0])
-
-    raw_limit = one("max_items") or str(MAX_RECURRING_SCHEDULE_DISPATCH_PAGE_ITEMS)
-    try:
-        max_items = int(raw_limit)
-    except (TypeError, ValueError) as error:
-        raise ValueError("recurring schedule dispatch page max_items must be an integer") from error
-    return {"cursor": one("cursor"), "max_items": max_items}
-
-
-def _backup_inventory_query(request_path: str) -> Dict[str, object]:
-    """Parse the bounded query contract for remote backup inventory."""
-
-    try:
-        query = parse_qs(
-            urlsplit(str(request_path)).query,
-            keep_blank_values=True,
-            max_num_fields=2,
-        )
-    except ValueError as error:
-        raise ValueError("backup inventory query is invalid") from error
-    if any(key not in {"max_items"} for key in query):
-        raise ValueError("backup inventory query contains an unsupported field")
-    values = query.get("max_items", [""])
-    if len(values) != 1:
-        raise ValueError("backup inventory query field max_items must appear once")
-    raw_limit = str(values[0]) or str(MAX_REMOTE_BACKUP_INVENTORY_ITEMS)
-    try:
-        max_items = int(raw_limit)
-    except (TypeError, ValueError) as error:
-        raise ValueError("backup inventory max_items must be an integer") from error
-    if not 1 <= max_items <= MAX_REMOTE_BACKUP_INVENTORY_ITEMS:
-        raise ValueError(
-            "backup inventory max_items must be an integer from 1 through "
-            f"{MAX_REMOTE_BACKUP_INVENTORY_ITEMS}"
-        )
-    return {"max_items": max_items}
-
-
-def _backup_inventory_page_query(request_path: str) -> Dict[str, object]:
-    """Parse the bounded query contract for cursor-paged backup inventory."""
-
-    try:
-        query = parse_qs(
-            urlsplit(str(request_path)).query,
-            keep_blank_values=True,
-            max_num_fields=3,
-        )
-    except ValueError as error:
-        raise ValueError("backup inventory page query is invalid") from error
-    allowed = {"max_items", "cursor"}
-    if any(key not in allowed for key in query):
-        raise ValueError("backup inventory page query contains an unsupported field")
-
-    def one(key: str) -> str:
-        values = query.get(key, [""])
-        if len(values) != 1:
-            raise ValueError(f"backup inventory page query field {key} must appear once")
-        return str(values[0])
-
-    raw_limit = one("max_items") or str(MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS)
-    try:
-        max_items = int(raw_limit)
-    except (TypeError, ValueError) as error:
-        raise ValueError("backup inventory page max_items must be an integer") from error
-    if not 1 <= max_items <= MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS:
-        raise ValueError(
-            "backup inventory page max_items must be an integer from 1 through "
-            f"{MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS}"
-        )
-    cursor = one("cursor")
-    if len(cursor) > 512 or any(
-        character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-        for character in cursor
-    ):
-        raise ValueError("backup inventory page cursor is invalid")
-    return {"max_items": max_items, "cursor": cursor}
+_run_page_query = pagination.RUN_PAGE.parse
+_audit_event_page_query = pagination.AUDIT_PAGE.parse
+_recurring_schedule_dispatch_page_query = pagination.DISPATCH_PAGE.parse
+_backup_inventory_query = pagination.BACKUPS.parse
+_backup_inventory_page_query = pagination.BACKUP_PAGE.parse
 
 
 def _run_audit_page_query(query: str) -> Dict[str, object]:
@@ -1622,124 +1025,3 @@ def _run_audit_page_query(query: str) -> Dict[str, object]:
     cursor = fields.get("cursor", [""])[0]
     run_audit_page_position(max_items, cursor)
     return {"max_items": max_items, "cursor": cursor}
-
-
-def _audit_consistency_run_id(path: str) -> str:
-    parts = path.split("/")
-    if len(parts) != 5 or parts[:3] != ["", "api", "v1"] or parts[3] != "audit-consistency":
-        return ""
-    run_id = parts[4]
-    if (
-        not run_id.startswith("run_")
-        or len(run_id) > 128
-        or any(not (char.isalnum() or char in {"_", "-"}) for char in run_id)
-    ):
-        return ""
-    return run_id
-
-
-def _workflow_diff_parts(path: str):
-    parts = path.split("/")
-    if len(parts) != 7 or parts[:4] != ["", "api", "v1", "workflow-diffs"]:
-        return None
-    values = tuple(unquote(value) for value in parts[4:])
-    if any(not value or len(value) > 128 for value in values):
-        return None
-    if any(
-        any(ord(char) < 0x20 or ord(char) == 0x7F for char in value)
-        for value in values
-    ):
-        return None
-    return values
-
-
-def _workflow_explanation_parts(path: str):
-    parts = path.split("/")
-    if len(parts) != 6 or parts[:4] != ["", "api", "v1", "workflow-explanations"]:
-        return None
-    values = tuple(unquote(value) for value in parts[4:])
-    if any(not value or len(value) > 128 for value in values):
-        return None
-    if any(
-        any(ord(char) < 0x20 or ord(char) == 0x7F for char in value)
-        for value in values
-    ):
-        return None
-    return values
-
-
-def _workflow_preflight_parts(path: str):
-    parts = path.split("/")
-    if len(parts) != 6 or parts[:4] != ["", "api", "v1", "workflow-preflights"]:
-        return None
-    values = tuple(unquote(value) for value in parts[4:])
-    if any(not value or len(value) > 128 for value in values):
-        return None
-    if any(
-        any(ord(char) < 0x20 or ord(char) == 0x7F for char in value)
-        for value in values
-    ):
-        return None
-    return values
-
-
-def _trigger_lookup_parts(path: str, route: str):
-    prefix = route + "/"
-    if not path.startswith(prefix):
-        return None
-    parts = path[len(prefix):].split("/")
-    if len(parts) != 2:
-        return None
-    try:
-        values = tuple(unquote(part, errors="strict") for part in parts)
-    except UnicodeDecodeError:
-        return None
-    if any(not 1 <= len(value) <= 128 or any(
-        ord(char) < 0x20 or ord(char) == 0x7F or char in "/?#" for char in value
-    ) for value in values):
-        return None
-    return values
-
-
-def _run_action_id(path: str, action: str) -> str:
-    parts = path.split("/")
-    if len(parts) != 4 or parts[0] or parts[1] != "runs" or parts[3] != action:
-        return ""
-    run_id = parts[2]
-    if (
-        not run_id.startswith("run_")
-        or len(run_id) > 128
-        or any(not (char.isalnum() or char in {"_", "-"}) for char in run_id)
-    ):
-        return ""
-    return run_id
-
-
-def _content_length(handler: BaseHTTPRequestHandler) -> int:
-    if handler.headers.get("Transfer-Encoding"):
-        raise WebhookError("transfer encoding is not supported", status_code=400)
-    content_lengths = handler.headers.get_all("Content-Length", [])
-    if len(content_lengths) > 1:
-        raise WebhookError("multiple content lengths are not supported", status_code=400)
-    raw_value = content_lengths[0] if content_lengths else "0"
-    try:
-        value = int(raw_value)
-    except ValueError:
-        raise WebhookError("content length must be a non-negative integer", status_code=400) from None
-    if value < 0:
-        raise WebhookError("content length must be a non-negative integer", status_code=400)
-    if value > MAX_REQUEST_BODY_BYTES:
-        raise WebhookError(
-            f"request body exceeds {MAX_REQUEST_BODY_BYTES} bytes",
-            status_code=413,
-        )
-    return value
-
-
-def _absolute_path(value, field: str) -> Path:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{field} must be a non-empty absolute path")
-    path = Path(value)
-    if not path.is_absolute():
-        raise ValueError(f"{field} must be an absolute path")
-    return path

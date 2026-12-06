@@ -40,7 +40,7 @@ class QuickstartPackageDiagnosticTests(TestCase):
                     if enabled:
                         lines = (diagnostic / 'stderr.log').read_text().splitlines()
                         self.assertEqual(len(lines), 2)
-                        for line, stage in zip(lines, ('workspace', 'environments')):
+                        for line, stage in zip(lines, ('workspace', 'environments'), strict=False):
                             self.assertRegex(line, r'^package-stage [0-9]+ms ' + stage + '$')
                         self.assertEqual(json.loads((diagnostic / 'summary.json').read_text())['status'], 'timed_out')
                     else:

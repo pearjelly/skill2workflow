@@ -1,0 +1,273 @@
+"""Request shapes for publication and guarded schedule mutations."""
+from dataclasses import dataclass
+from typing import Annotated, Any, Literal
+
+from pydantic import AfterValidator, ConfigDict, Field, TypeAdapter, ValidationError, WithJsonSchema, with_config
+from typing_extensions import NotRequired, TypedDict
+
+from . import explanation_page, mutations, operations, reviews
+from .api import GraphDocument, Resume, Signal, Trigger
+from .inventory import Digest, Nonempty
+from .reviews import Yes
+from ..backup import MAX_BACKUP_LIST_ITEMS
+from ..webhooks import MAX_REQUEST_BODY_BYTES
+from ..explain import MAX_WORKFLOW_EXPLANATION_BYTES
+from ..preflight import MAX_WORKFLOW_PREFLIGHT_BYTES, MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS
+from ..triggers import MAX_IDEMPOTENCY_KEY_BYTES, _IDEMPOTENCY_KEY_PATTERN
+from ..control_plane import _WORKFLOW_ALIAS_PATTERN, MAX_EXPECTED_WAITING_SEQUENCE
+from ..schedules import DISPATCH_REVIEW_OUTCOMES, _RECURRING_REVISION, _RECURRING_UPDATE_OPERATION
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class RequestFields(TypedDict):
+    pass
+
+
+class Publication(RequestFields):
+    workflow: dict[str, Any]
+
+
+class PublishRequest(Publication):
+    expected_candidate_checksum: NotRequired[Digest]
+
+
+class ReleaseChecks(Publication):
+    report_version: Literal["0.2.0"]
+    input: NotRequired[dict[str, Any]]
+
+
+class WorkflowTarget(RequestFields):
+    workflow_id: Nonempty
+    version: Nonempty
+
+
+class PromoteRequest(RequestFields):
+    workflow_id: str
+    version: str
+    alias: str
+    expected_current_version: str
+
+
+def _unique_aliases(aliases):
+    if len(aliases) != len(set(aliases)):
+        raise ValueError("expected_aliases must be unique")
+    return aliases
+
+
+Alias = Annotated[str, Field(pattern=_WORKFLOW_ALIAS_PATTERN.pattern)]
+
+
+class GuardedDeprecation(WorkflowTarget):
+    expected_checksum: Digest
+    expected_aliases: Annotated[list[Alias], Field(max_length=16, json_schema_extra={"uniqueItems": True}), AfterValidator(_unique_aliases)]
+
+
+class NewSchedule(RequestFields):
+    schedule: dict[str, Any]
+
+
+# The scheduler checks these optional fields, including their dependencies, under
+# each method's existing error vocabulary. Preserve their values until that check.
+Revision = Annotated[Any, WithJsonSchema({"type": "string", "pattern": "^" + _RECURRING_REVISION.pattern + "$"})]
+OperationId = Annotated[Any, WithJsonSchema({"type": "string", "pattern": "^" + _RECURRING_UPDATE_OPERATION.pattern + "$"})]
+Timestamp = Annotated[Any, WithJsonSchema({"type": "string", "minLength": 1, "maxLength": 64})]
+
+
+class ScheduleRevision(RequestFields):
+    expected_revision: NotRequired[Revision]
+
+
+class ScheduleEdit(ScheduleRevision):
+    operation_id: NotRequired[OperationId]
+
+
+class ScheduleUpdateRequest(ScheduleEdit, NewSchedule):
+    expected_next_run_at: Nonempty
+
+
+class ScheduleRepair(ScheduleEdit):
+    expected_next_run_at: Nonempty
+    repair_key_prefix: Annotated[Any, WithJsonSchema({"type": "string", "minLength": 1})]
+
+
+class ScheduleDeleteRequest(ScheduleRevision):
+    expected_next_run_at: Nonempty
+    confirm: Annotated[bool, Field(json_schema_extra={"const": True})]
+
+
+class ScheduleActionRequest(ScheduleEdit):
+    expected_next_run_at: NotRequired[Timestamp]
+
+
+class SkillSource(RequestFields):
+    skill_markdown: str
+    diagnostics: NotRequired[bool]
+
+
+class SkillDiagnostics(RequestFields):
+    skill_markdown: str
+    diagnostics: Yes
+    diagnostic_version: Literal["0.2.0", "0.3.0", "0.4.0", "0.5.0", "0.6.0"]
+
+
+class WorkflowToValidate(RequestFields):
+    # Every JSON value can be submitted for a structured validation finding.
+    workflow: Any
+
+
+class InputPreflight(RequestFields):
+    input: NotRequired[Annotated[dict[str, Any], Field(max_length=MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS)]]
+    report_version: NotRequired[Literal["0.2.0", "0.3.0"]]
+
+
+class DraftInputPreflight(InputPreflight, Publication):
+    pass
+
+
+class TriggerLookup(RequestFields):
+    source: Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[^\x00-\x1f\x7f]+$")]
+    idempotency_key: Annotated[str, Field(min_length=1, max_length=MAX_IDEMPOTENCY_KEY_BYTES, pattern=_IDEMPOTENCY_KEY_PATTERN.pattern)]
+    input: dict[str, Any]
+
+
+class LegacyResume(RequestFields):
+    approved: bool
+    expected_waiting_sequence: NotRequired[Annotated[int, Field(ge=1, le=MAX_EXPECTED_WAITING_SEQUENCE)]]
+    form: NotRequired[dict[str, Any]]
+
+
+class WorkspaceProof(RequestFields):
+    challenge: Annotated[str, Field(min_length=32, max_length=32, pattern="^[0-9a-f]{32}$")]
+    workspace_proof: Digest
+    include_recurring_dispatch: NotRequired[Yes]
+
+
+class ReviewDispatch(RequestFields):
+    expected_completed_at: str
+    # The store checks the value after its lease guard and supplies the established error message.
+    outcome: Annotated[str, WithJsonSchema({"type": "string", "enum": sorted(DISPATCH_REVIEW_OUTCOMES)})]
+
+
+class BackupLimits(RequestFields):
+    expire_before: str
+    minimum_keep: Annotated[int, Field(ge=1, le=MAX_BACKUP_LIST_ITEMS)]
+
+
+class BackupPolicy(RequestFields):
+    schema_version: Literal["skill2workflow-backup-retention-policy-0.1.0"]
+    retention: BackupLimits
+
+
+class BackupRetentionRequest(RequestFields):
+    policy: BackupPolicy
+
+
+class RunRetentionLimits(RequestFields):
+    delete_before: str
+    terminal_run_statuses: list[Literal["completed", "failed", "cancelled", "interrupted"]]
+    terminal_dispatch_statuses: list[Literal["completed", "failed", "skipped", "uncertain"]]
+
+
+class RunRetentionPolicy(RequestFields):
+    schema_version: Literal["skill2workflow-retention-policy-0.1.0", "skill2workflow-retention-policy-0.2.0",
+                            "skill2workflow-retention-policy-0.3.0"]
+    retention: RunRetentionLimits
+
+
+class RunRetentionRequest(RequestFields):
+    policy: RunRetentionPolicy
+
+
+class RequestContract:
+    def __init__(self, shape, *, body_required=True):
+        self.adapter = TypeAdapter(shape)
+        self.body_required = body_required
+
+    def parse(self, payload, message):
+        try:
+            return self.adapter.validate_python(payload)
+        except ValidationError:
+            raise ValueError(message) from None
+
+
+EMPTY_OBJECT = RequestContract(RequestFields)
+COMPILE = RequestContract(SkillSource | SkillDiagnostics)
+VALIDATE = RequestContract(WorkflowToValidate)
+TRIGGER = RequestContract(Trigger, body_required=False)
+LOOKUP = RequestContract(TriggerLookup)
+LEGACY_RESUME = RequestContract(LegacyResume)
+INPUT_PREFLIGHT = RequestContract(InputPreflight, body_required=False)
+DRAFT_PREFLIGHT = RequestContract(DraftInputPreflight)
+WORKSPACE_PROOF = RequestContract(WorkspaceProof)
+DISPATCH_REVIEW = RequestContract(ReviewDispatch)
+BACKUP_POLICY = RequestContract(BackupRetentionRequest)
+RETENTION_POLICY = RequestContract(RunRetentionRequest)
+PUBLISH = RequestContract(PublishRequest)
+RELEASE_REVIEW = RequestContract(Publication)
+RELEASE_PREFLIGHT = RequestContract(Publication | ReleaseChecks)
+PROMOTION = RequestContract(PromoteRequest)
+DEPRECATION = RequestContract(WorkflowTarget | GuardedDeprecation)
+SCHEDULE_WRITES = {"create": RequestContract(NewSchedule), "update": RequestContract(ScheduleUpdateRequest),
+                   "patch": RequestContract(ScheduleUpdateRequest | ScheduleRepair),
+                   "delete": RequestContract(ScheduleDeleteRequest), "action": RequestContract(ScheduleActionRequest)}
+
+@dataclass(frozen=True)
+class OperationContract:
+    """Shared request, responses and size limits for one HTTP operation."""
+    label: str
+    request: RequestContract | None
+    responses: tuple[type, ...]
+    byte_limit: int
+    conflict: str = ""
+    not_found: str = "run not found"
+    reject_duplicate_keys: bool = False
+    request_limit: int = MAX_REQUEST_BODY_BYTES
+
+
+OPERATIONS = {
+    "retention_readiness": OperationContract("retention readiness", RETENTION_POLICY, (operations.RetentionReadiness,), 16 * 1024,
+                                             request_limit=64 * 1024),
+    "backup_retention_plan": OperationContract("backup retention plan", BACKUP_POLICY, (operations.BackupRetentionPlan,), 16 * 1024),
+    "workflow_explanation": OperationContract("workflow explanation", None, (reviews.WorkflowExplanation, explanation_page.WorkflowExplanationPage),
+                                             MAX_WORKFLOW_EXPLANATION_BYTES, not_found="workflow version not found"),
+    "workflow_diff": OperationContract("workflow diff", None, (mutations.WorkflowDiff,), 64 * 1024, not_found="workflow version not found"),
+    "workflow_preflight": OperationContract("workflow preflight", INPUT_PREFLIGHT,
+                                           (reviews.Preflight, reviews.MappingPreflight, reviews.RequestPreflight),
+                                           MAX_WORKFLOW_PREFLIGHT_BYTES, not_found="workflow version not found", reject_duplicate_keys=True),
+    "workflow_release_preflight": OperationContract("workflow release preflight", RELEASE_PREFLIGHT,
+                                                   (reviews.ReleasePreflight, reviews.ReleaseRequestPreflight), MAX_WORKFLOW_PREFLIGHT_BYTES),
+    "workflow_release_target_review": OperationContract("workflow release target review", RELEASE_REVIEW, (reviews.ReleaseTargetReview,),
+                                                       MAX_WORKFLOW_PREFLIGHT_BYTES, reject_duplicate_keys=True),
+    "workflow_release": OperationContract("workflow publication", PUBLISH, (mutations.PublishedRevision,), 16 * 1024,
+                                         conflict="workflow version is immutable", reject_duplicate_keys=True),
+    "workflow_promotion": OperationContract("workflow promotion", PROMOTION, (mutations.WorkflowPromotion,), 16 * 1024,
+                                           "workflow alias precondition failed", "workflow version not found"),
+    "workflow_deprecation": OperationContract("workflow deprecation", DEPRECATION, (mutations.WorkflowDeprecation,), 16 * 1024,
+                                             "workflow deprecation rejected", "workflow version not found"),
+}
+
+REQUESTS = {
+    **{op: contract.request for op, contract in OPERATIONS.items() if contract.request is not None},
+    "workflow_trigger": TRIGGER,
+    "submit_trigger": TRIGGER,
+    "submit_resume": RequestContract(Resume),
+    "submit_signal": RequestContract(Signal),
+    "skill_compile": COMPILE,
+    "graph_import": RequestContract(GraphDocument),
+    "graph_export": RELEASE_REVIEW,
+    "workflow_validation": VALIDATE,
+    "run_resume": LEGACY_RESUME,
+    "draft_input_preflight": DRAFT_PREFLIGHT,
+    "trigger_receipt": LOOKUP,
+    "trigger_run_review": LOOKUP,
+    "record_dispatch_review": DISPATCH_REVIEW,
+    "workspace_readiness": WORKSPACE_PROOF,
+    "run_cancel": EMPTY_OBJECT,
+    "submit_checkpoint": EMPTY_OBJECT,
+    "recurring_schedule_create": SCHEDULE_WRITES["create"],
+    "recurring_schedule_update": SCHEDULE_WRITES["update"],
+    "recurring_schedule_patch": SCHEDULE_WRITES["patch"],
+    "recurring_schedule_delete": SCHEDULE_WRITES["delete"],
+    **{"recurring_schedule_" + action: SCHEDULE_WRITES["action"]
+       for action in ("enable", "disable")},
+}

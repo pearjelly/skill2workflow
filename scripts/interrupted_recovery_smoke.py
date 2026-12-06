@@ -7,7 +7,6 @@ import argparse
 import hashlib
 import json
 import os
-import socket
 import subprocess
 import sys
 import threading
@@ -34,11 +33,16 @@ from skill2workflow.backup import BACKUP_READINESS_SCHEMA_VERSION
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.run_audit_scan import RUN_AUDIT_SCAN_SCHEMA_VERSION
 from skill2workflow.schedules import RECURRING_DISPATCH_RUN_REVIEW_SCHEMA_VERSION, RecurringScheduleStore
+from skill2workflow.state_layout import UNIFIED_DATABASE
 from skill2workflow.service import SERVICE_SCHEMA_VERSION
 from skill2workflow.service_client import ServiceActionError, post_workflow_trigger
 from skill2workflow.triggers import TRIGGER_RUN_REVIEW_SCHEMA_VERSION
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.skill2workflow_testing.service import (
+    available_port as _available_port,
+    wait_until_ready as _wait_until_ready,
+)
 from scripts.skill2workflow_testing._smoke_workspace import smoke_workspace_session
 
 
@@ -355,7 +359,6 @@ def _cold_restore_checks(work_dir, config_path, port, token_file, trigger_args,
     verified = _verified_crash_backup(state_dir, backup)
     source_digest = _fixture_state_checksums(state_dir)
     backup_digest = _fixture_state_checksums(backup)
-    _require_audit_restore_refusal(backup, work_dir / "cold-guarded-restore")
     _restore_crash_diagnostic(backup, diagnostic, verified)
     control = LocalControlPlane(diagnostic, storage="sqlite")
     copied_schedules = RecurringScheduleStore(diagnostic)
@@ -378,7 +381,7 @@ def _cold_restore_checks(work_dir, config_path, port, token_file, trigger_args,
         "cold_backup_blocked_while_lease_live": True,
         "cold_backup_verified_after_lease_expired": True,
         "cold_restore_preserved_unrecovered_state": preserved,
-        "cold_restore_guard_refused_crash_gap": True,
+        "cold_guarded_restore_verified_atomic_audit": True,
         "cold_restore_first_takeover_fenced_both_runs": (
             runs.keys() == before["runs"].keys() and runs.get(waiting["run_id"]) == waiting
             and tickets == expected_tickets and _offline_crash_audit(diagnostic) == offline_before
@@ -426,24 +429,15 @@ def _verified_crash_backup(state_dir, backup):
     created = _cli_json(_run_cli("backup", "--state-dir", str(state_dir), "--output-dir", str(backup)))
     verified = _cli_json(_run_cli("backup-verify", "--backup-dir", str(backup)))
     if (not created or not verified or verified.get("status") != "valid"
-            or verified.get("database_count") != 3 or verified.get("workflow_artifact_count") != 3
+            or verified.get("database_count") != 1 or verified.get("workflow_artifact_count") != 3
             or created != {**verified, "status": "created"}):
         raise RuntimeError("post-crash backup did not verify")
     return verified
 
 
-def _require_audit_restore_refusal(backup, refused):
-    guarded = _run_cli("restore", "--backup-dir", str(backup), "--state-dir", str(refused), "--require-clean-run-audit")
-    if (guarded.returncode != 1 or guarded.stdout
-            or guarded.stderr.strip() != "restore found run audit differences; destination not published"
-            or refused.exists() or any(refused.parent.glob(f".{refused.name}.restore-*"))):
-        raise RuntimeError("guarded restore did not refuse the crash audit gap cleanly")
-
-
 def _restore_crash_diagnostic(backup, diagnostic, verified):
-    # Never bypass a cutover guard in production. Only this private loopback
-    # fixture boots the unguarded copy to check what an incident preserved.
-    restored = _cli_json(_run_cli("restore", "--backup-dir", str(backup), "--state-dir", str(diagnostic)))
+    restored = _cli_json(_run_cli("restore", "--backup-dir", str(backup), "--state-dir", str(diagnostic),
+                                  "--require-clean-run-audit"))
     if restored != {**verified, "status": "restored"}:
         raise RuntimeError("isolated diagnostic copy was not restored")
 
@@ -460,7 +454,6 @@ def _diagnostic_restore_checks(work_dir, config_path, port, token_file, trigger_
     before = _recovery_state(source, schedules)
     source_digest = _fixture_state_checksums(state_dir)
     backup_digest = _fixture_state_checksums(backup)
-    _require_audit_restore_refusal(backup, work_dir / "guarded-restore")
     _restore_crash_diagnostic(backup, diagnostic, verified)
     restored_audit = _offline_crash_audit(diagnostic)
 
@@ -469,7 +462,7 @@ def _diagnostic_restore_checks(work_dir, config_path, port, token_file, trigger_
         go_live_args = ("service-go-live-check", "--config", str(diagnostic_config), "--configured-instance")
         instance = _cli_json(_run_cli(*go_live_args))
         strict = _run_cli(*go_live_args, "--require-clean-run-audit")
-        blocked = json.loads(strict.stdout) if strict.returncode == 1 and not strict.stderr else {}
+        checked = _cli_json(strict)
         trigger_found, dispatch_found = _restored_lookups(
             port, token_file, trigger_args, expected_review, dispatch_id, scheduled_run_id,
         )
@@ -478,16 +471,16 @@ def _diagnostic_restore_checks(work_dir, config_path, port, token_file, trigger_
     restored_schedules = RecurringScheduleStore(diagnostic)
     return {
         "post_crash_backup_verified": True,
-        "audit_guard_refused_crash_gap": True,
+        "guarded_restore_verified_atomic_audit": True,
         "restored_offline_audit_preserved": restored_audit == audit_before == _offline_crash_audit(diagnostic),
         "diagnostic_service_matches_restored_workspace": (
             isinstance(instance, dict) and instance.get("status") == "ready"
             and instance.get("configured_instance") == {"status": "matched"}
         ),
-        "diagnostic_go_live_audit_blocks_cutover": (
-            blocked.get("status") == "not_ready" and blocked.get("configured_instance") == {"status": "matched"}
-            and blocked.get("operational_readiness", {}).get("status") == "ready"
-            and blocked.get("run_audit") == {"status": "attention", "checked_runs": 3, "attention_runs": 2}
+        "diagnostic_go_live_verified_atomic_audit": (
+            checked.get("status") == "ready" and checked.get("configured_instance") == {"status": "matched"}
+            and checked.get("operational_readiness", {}).get("status") == "ready"
+            and checked.get("run_audit") == {"status": "clean", "checked_runs": 3, "attention_runs": 0}
         ),
         "restored_trigger_lookup_preserved": trigger_found,
         "restored_dispatch_lookup_preserved": dispatch_found,
@@ -540,15 +533,15 @@ def _restored_lookups(port, token_file, trigger_args, expected_review, dispatch_
 
 def _offline_crash_audit(state_dir):
     result = _run_cli("audit-consistency", "--scan", "--storage", "sqlite", "--state-dir", str(state_dir))
-    if result.returncode != 1 or result.stderr:
-        raise RuntimeError("offline crash audit did not report attention")
+    if result.returncode != 0 or result.stderr:
+        raise RuntimeError("offline crash audit did not verify the checkpoint audit")
     report = json.loads(result.stdout)
     summary = report["summary"]
-    if (report["schema_version"] != RUN_AUDIT_SCAN_SCHEMA_VERSION or report["status"] != "attention"
+    if (report["schema_version"] != RUN_AUDIT_SCAN_SCHEMA_VERSION or report["status"] != "clean"
             or report["window"]["stop_reason"] != "end" or report["window"]["started_from_cursor"]
-            or summary["checked_runs"] != 3 or summary["attention_runs"] != 2
-            or summary["missing_events"] <= 0 or summary["duplicate_events"] or summary["unexpected_events"]):
-        raise RuntimeError("offline audit did not isolate the two crashed executions' missing evidence")
+            or summary["checked_runs"] != 3 or summary["attention_runs"] != 0
+            or summary["missing_events"] != 0 or summary["duplicate_events"] or summary["unexpected_events"]):
+        raise RuntimeError("offline audit found missing checkpoint evidence")
     return report
 
 
@@ -569,7 +562,7 @@ def _recovery_state(control, schedules):
 def _fixture_state_checksums(directory):
     # Only the small synthetic fixture is read in full. Empty WAL and shared
     # memory coordination sidecars do not contain durable evidence.
-    names = ("runs.sqlite3", "scheduler.sqlite3", "control.sqlite3")
+    names = (UNIFIED_DATABASE,)
     paths = [directory / name for name in (*names, "state-layout.json")]
     wals = (directory / (name + "-wal") for name in names)
     paths.extend(path for path in wals if path.is_file() and path.stat().st_size)
@@ -630,24 +623,6 @@ def _start_service(config_path: Path):
     )
 
 
-def _wait_until_ready(port: int, process: subprocess.Popen, timeout: float) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            detail = process.stderr.read().strip() if process.stderr else ""
-            raise RuntimeError(f"service stopped before readiness: {detail}")
-        try:
-            payload = _request_json(f"http://127.0.0.1:{port}/readyz", timeout=1)
-            if payload.get("status") == "ready":
-                return
-        except urllib.error.HTTPError as error:
-            error.close()
-        except (OSError, urllib.error.URLError):
-            pass
-        time.sleep(0.05)
-    raise RuntimeError("service readiness timed out")
-
-
 def _active_run_id(state_dir: Path, workflow_id: str) -> str:
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
@@ -675,13 +650,7 @@ def _request_text(url: str, token: str) -> str:
 def _run_database(state_dir: Path):
     import sqlite3
 
-    return sqlite3.connect(state_dir / "runs.sqlite3")
-
-
-def _available_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    return sqlite3.connect(state_dir / UNIFIED_DATABASE)
 
 
 class _Provider:

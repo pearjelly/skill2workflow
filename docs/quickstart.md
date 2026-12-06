@@ -165,12 +165,11 @@ package or DSL schema version. See [versioned Skill iteration](skill-workflow-ve
 before preparing subsequent immutable versions. Quickstart still requires a
 new workspace; it never upgrades or replaces an existing one.
 
-Quickstart refuses a non-manual connector before the first human gate on the
-compiled initial success path. HTTP actions and HTTP assertions before approval
-are rejected before initialization. Descriptive preparation steps can precede
-the gate, but the runtime does not perform that preparation.
-This conservative onboarding check does not change the general executor or
-insert a gate into the Skill.
+Quickstart follows each decision and checks the branches of parallel groups and
+loops before it creates the workspace. Each initial path must reach a human gate
+before a connector can contact a provider. Place timers, external signal waits
+and published child or compensation workflows after that gate. Descriptive
+preparation steps can precede approval.
 
 Quickstart also refuses an unconfigured HTTP action before workspace creation,
 including during `--dry-run`. Explicit HTTP declarations require a request.

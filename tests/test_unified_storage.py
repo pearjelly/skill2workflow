@@ -1,0 +1,263 @@
+import sqlite3
+import json
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from skill2workflow.backup import create_state_backup, restore_state_backup, verify_state_backup
+from skill2workflow.control_plane import LocalControlPlane
+from skill2workflow.migration import upgrade_state
+from skill2workflow.schedules import RecurringScheduleStore
+from skill2workflow.state_layout import inspect_state_layout
+from tests.test_backup import _populate_state
+
+
+class UnifiedStorageTests(TestCase):
+    def test_approval_execution_replays_after_dropping_all_materialized_run_projections(self):
+        from tests.test_service import _approval_workflow
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            control = LocalControlPlane(root, storage="sqlite")
+            record = control.publish_workflow(_approval_workflow())
+            waiting = control.run_published_workflow(record["workflow_id"], record["version"])
+            run_id = waiting["run_id"]
+            store = control.executor.store
+            with store._connection() as db:
+                waiting_revision, = db.execute("select max(revision) from run_checkpoint_changes where run_id=?", (run_id,)).fetchone()
+            def discard():
+                with closing(sqlite3.connect(store.db_path)) as db, db:
+                    db.execute("delete from run_summaries")
+                    db.execute("delete from run_deadline_index")
+                    db.execute("update runs set state_json='',status='',current_node='',workflow_id='',workflow_version=''")
+            discard()
+            self.assertEqual(store.rebuild_run_projections(run_id), waiting)
+            terminal = control.resume_published_run(run_id, approved=True)
+            audit = control.store.verify_audit_integrity()
+            discard()
+            control.close()
+            with closing(LocalControlPlane(root, storage="sqlite")) as reopened:
+                self.assertEqual(reopened.get_run(run_id), terminal)
+                self.assertEqual(reopened.executor.store.replay_run(run_id, revision=waiting_revision), waiting)
+                self.assertEqual(reopened.list_runs()[0]["status"], "completed")
+                self.assertEqual(reopened.store.verify_audit_integrity(), audit)
+                self.assertEqual(reopened.inspect_run_audit(run_id=run_id)["status"], "clean")
+
+    def test_replacing_committed_event_history_is_rejected_without_partial_projection_writes(self):
+        from skill2workflow.storage import SqliteRunStore
+        with TemporaryDirectory() as tmp:
+            store = SqliteRunStore(Path(tmp))
+            original = {"run_id": "r", "workflow": {}, "status": "running", "events": [{"type": "first"}]}
+            store.save(original)
+            with self.assertRaisesRegex(ValueError, "history"):
+                store.save({**original, "status": "completed", "events": [{"type": "replacement"}]})
+            self.assertEqual(store.load("r"), original)
+
+    def test_replay_spans_anchor_boundaries_and_retains_only_new_private_values_between_anchors(self):
+        from skill2workflow.storage import SqliteRunStore
+        with TemporaryDirectory() as tmp:
+            store = SqliteRunStore(Path(tmp))
+            seed = {"run_id": "run_many", "workflow": {}, "context": {"input": "immutable input canary"}}
+            for revision in range(1, 67):
+                state = {**seed, "progress": revision, "events": [{"step": i} for i in range(revision)]}
+                store.save(state)
+            with store._connection() as db:
+                anchors = db.execute("select revision from run_checkpoint_changes where changes_json like '%immutable input canary%' order by revision")
+                self.assertEqual(list(anchors), [(1,), (33,), (65,)])
+                self.assertNotIn("immutable input canary", db.execute("select state_json from runs").fetchone()[0])
+            for revision in (1, 2, 32, 33, 34, 65, 66):
+                restored = store.replay_run(seed["run_id"], revision=revision)
+                self.assertEqual((restored["progress"], restored["context"], len(restored["events"])),
+                                 (revision, seed["context"], revision))
+            with store._connection() as db:
+                db.execute("delete from run_checkpoint_changes where revision=65")
+            with self.assertRaisesRegex(ValueError, "anchor"):
+                store.replay_run(seed["run_id"])
+
+    def test_writable_open_upgrades_previous_unified_checkpoint_and_rejects_divergent_cached_state(self):
+        from skill2workflow.storage import SqliteRunStore
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = SqliteRunStore(root)
+            state = {"run_id": "run_historical", "workflow": {"nodes": []}, "context": {"input": "old"},
+                     "events": [{"type": "initial"}], "status": "waiting"}
+            store.save(state)
+            fields = {k: v for k, v in state.items() if k not in ("workflow", "events")}
+            with store._connection() as db:
+                db.execute("drop table run_checkpoint_changes")
+                db.execute("update runs set state_json=?", (json.dumps(["s2w-checkpoint-1", 1, fields]),))
+                db.execute("update run_events set payload_json=?", (json.dumps(state["events"][0], indent=2),))
+            self.assertEqual(SqliteRunStore(root, read_only=True).load(state["run_id"]), state)
+            upgraded = SqliteRunStore(root)
+            self.assertEqual(upgraded.replay_run(state["run_id"], revision=1), state)
+            upgraded.save(state)
+            with upgraded._connection() as db:
+                db.execute("update runs set state_json=?", (json.dumps({**state, "status": "completed"}),))
+            with self.assertRaisesRegex(ValueError, "disagrees"):
+                upgraded.load(state["run_id"])
+            self.assertEqual(upgraded.rebuild_run_projections(state["run_id"]), state)
+
+    def test_cold_read_uses_shared_workflow_and_durable_event_rows(self):
+        from skill2workflow.storage import SqliteRunStore, read_existing_run_state
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = SqliteRunStore(root)
+            workflow = {"description": "immutable DSL canary", "nodes": []}
+            event = {"type": "started", "note": "durable event canary"}
+            states = [{"run_id": name, "workflow": workflow, "events": [event], "status": "running"}
+                      for name in ("run_one", "run_two")]
+            for state in states:
+                store.save(state)
+            with closing(sqlite3.connect(store.db_path)) as db, db:
+                documents = db.execute("select state_json from runs").fetchall()
+                self.assertFalse(any("canary" in checkpoint for (checkpoint,) in documents))
+                self.assertEqual(db.execute("select count(*) from run_workflow_documents").fetchone(), (1,))
+            self.assertEqual(read_existing_run_state(root, "sqlite", "run_one"), states[0])
+            cold = SqliteRunStore(root, read_only=True)
+            self.assertEqual(cold.list(), states)
+            with closing(sqlite3.connect(store.db_path)) as db, db:
+                db.execute("delete from run_events where run_id='run_two'")
+            with self.assertRaisesRegex(ValueError, "checkpoint"):
+                cold.load("run_two")
+
+    def test_audit_batch_reads_the_durable_head_once_and_keeps_duplicate_repairs_idempotent(self):
+        with TemporaryDirectory() as tmp:
+            store = LocalControlPlane(Path(tmp), storage="sqlite").store
+            first, second = ({"type": action, "run_id": "run_batched"} for action in ("started", "ended"))
+            queries = []
+            with store._connection() as db, store.join_checkpoint(db):
+                db.set_trace_callback(queries.append)
+                try:
+                    store.append_audit_batch_if_missing([first, first, second])
+                finally:
+                    db.set_trace_callback(None)
+            self.assertEqual(sum("select digest from audit_events" in sql for sql in queries), 1)
+            self.assertFalse(any("last_insert_rowid" in sql for sql in queries))
+            self.assertEqual(store.list_audit_events(), [first, second])
+            self.assertEqual(store.verify_audit_integrity()["status"], "valid")
+
+    def test_audit_attribution_is_sealed_and_repair_is_independent_of_caller(self):
+        with TemporaryDirectory() as tmp:
+            store = LocalControlPlane(Path(tmp), storage="sqlite").store
+            event = {"type": "run_failed", "run_id": "run_attributed", "reason": "input"}
+            identity = {"actor_id": "member-1", "tenant_id": "acme", "trace_id": "abc"}
+            with patch("skill2workflow.storage.current_identity", return_value=identity):
+                store.append_audit_batch_if_missing([event])
+            with patch("skill2workflow.storage.current_identity", return_value={"actor_id": "retry"}):
+                self.assertTrue(store.audit_event_exists(event))
+                store.append_audit_batch_if_missing([event])
+            self.assertEqual(store.list_audit_events(), [{**event, **identity}])
+            self.assertEqual(store.verify_audit_integrity()["status"], "valid")
+            with closing(sqlite3.connect(store.db_path)) as db, db:
+                db.execute("update audit_events set payload_json = replace(payload_json,'member-1','member-2')")
+            self.assertEqual(store.verify_audit_integrity()["status"], "invalid")
+
+    def test_online_retention_preserves_lease_protected_data_and_hash_chain(self):
+        from skill2workflow.retention import apply_online_retention
+        from skill2workflow.schedules import RecurringScheduleDispatcher
+        from tests.test_retention import _populate_retention_state, _policy
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "state"
+            _populate_retention_state(root)
+            owner = RecurringScheduleDispatcher(root)
+            self.assertTrue(owner.try_acquire())
+            report = apply_online_retention(root, _policy())
+            self.assertEqual(report["deleted_terminal_runs"], 1)
+            self.assertEqual(report["deleted_run_audit_events"], 1)
+            self.assertTrue(owner.has_current_lease())
+            control = LocalControlPlane(root, storage="sqlite")
+            self.assertEqual(control.get_run("run_old_waiting_private")["status"], "waiting")
+            self.assertFalse(control.list_audit_events(run_id="run_old_completed_private"))
+            self.assertEqual(control.store.verify_audit_integrity()["status"], "valid")
+            self.assertEqual(apply_online_retention(root, _policy())["deleted_terminal_runs"], 0)
+            snapshot = Path(tmp) / "backup"
+            create_state_backup(root, snapshot, online=True)
+            self.assertEqual(verify_state_backup(snapshot)["status"], "valid")
+            with closing(sqlite3.connect(control.store.db_path)) as db, db:
+                db.execute("delete from audit_retention_links")
+            self.assertEqual(control.store.verify_audit_integrity()["status"], "invalid")
+
+    def test_failed_terminal_audit_rolls_back_terminal_checkpoint_and_receipt(self):
+        from skill2workflow.storage import _append_audit_connection
+        from tests.test_service import _approval_workflow
+        with TemporaryDirectory() as tmp:
+            control = LocalControlPlane(Path(tmp), storage="sqlite")
+            control.publish_workflow(_approval_workflow())
+            def fail_waiting(db, event, previous_digest=None):
+                if event.get("type") == "run_waiting":
+                    raise OSError("injected audit failure")
+                return _append_audit_connection(db, event, previous_digest)
+            request = {"workflow_id": "workflow_service_approval", "version": "0.1.0", "idempotency_key": "ticket1"}
+            with patch("skill2workflow.storage._append_audit_connection", side_effect=fail_waiting):
+                with self.assertRaises(OSError):
+                    control.trigger_workflow(request)
+            run, = control.list_runs()
+            self.assertEqual(run["status"], "running")
+            self.assertFalse(any(e["type"] == "human_gate_waiting" for e in control.get_run(run["run_id"])["events"]))
+            self.assertEqual(control.store.lookup_trigger_idempotency("workflow_service_approval","0.1.0","ticket1")["status"],
+                             "unresolved")
+            self.assertEqual(control.store.verify_audit_integrity()["status"], "valid")
+
+    def test_upgrade_matches_named_columns_in_a_reordered_split_table(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "split"
+            _populate_state(source)
+            retired = ("retired_fixture", "2025-01-02T03:04:05Z")
+            with closing(sqlite3.connect(source / "scheduler.sqlite3")) as db, db:
+                db.execute("drop table recurring_schedule_tombstones")
+                db.execute("""create table recurring_schedule_tombstones(
+                    deleted_at text not null, schedule_id text primary key)""")
+                db.execute("insert into recurring_schedule_tombstones(schedule_id,deleted_at) values(?,?)", retired)
+            upgrade_state(source, root / "unified", root / "rollback")
+            with closing(sqlite3.connect(root / "unified" / "state.sqlite3")) as db:
+                self.assertEqual(db.execute("select schedule_id,deleted_at from recurring_schedule_tombstones").fetchone(), retired)
+
+    def test_versioned_three_database_upgrade_roundtrip(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "split"
+            _populate_state(source)
+            # Exercise the historical journal format and its byte-level rollback.
+            for path in source.glob("*.sqlite3"):
+                with closing(sqlite3.connect(path)) as db:
+                    db.execute("pragma journal_mode=delete")
+            original = {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()}
+            state = root / "unified"
+            upgrade_state(source, state, root / "rollback")
+            self.assertEqual({p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()}, original)
+            self.assertEqual(inspect_state_layout(state), "skill2workflow-sqlite-layout-0.2.0")
+            control = LocalControlPlane(state, storage="sqlite")
+            scheduler = RecurringScheduleStore(state)
+            self.assertEqual({p.name for p in state.glob("*.sqlite3")}, {"state.sqlite3"})
+            self.assertEqual(control.executor.store.db_path, scheduler.db_path)
+            self.assertEqual(control.store.db_path, scheduler.db_path)
+            with closing(sqlite3.connect(scheduler.db_path)) as migrated:
+                for name in ("runs", "control", "scheduler"):
+                    with closing(sqlite3.connect(source / (name + ".sqlite3"))) as old:
+                        for (table,) in old.execute("select name from sqlite_schema where type='table' and name not like 'sqlite_%'"):
+                            projection = "*"
+                            if table == "runs":
+                                from skill2workflow.storage import SqliteRunStore
+                                legacy = SqliteRunStore(source, read_only=True)
+                                for (run_id,) in old.execute("select run_id from runs"):
+                                    self.assertEqual(legacy.load(run_id), control.get_run(run_id))
+                                projection = "run_id,workflow_id,workflow_version,status,current_node,updated_at"
+                            sql = 'select ' + projection + ' from "' + table + '"'
+                            self.assertCountEqual(old.execute(sql).fetchall(), migrated.execute(sql).fetchall(), table)
+                self.assertEqual(migrated.execute("pragma foreign_key_check").fetchall(), [])
+            self.assertEqual(control.store.verify_audit_integrity()["status"], "valid")
+            snapshot = root / "snapshot"
+            from skill2workflow.schedules import RecurringScheduleDispatcher
+            owner = RecurringScheduleDispatcher(state)
+            self.assertTrue(owner.try_acquire())
+            with self.assertRaisesRegex(ValueError, "active scheduler lease"):
+                create_state_backup(state, snapshot)
+            report = create_state_backup(state, snapshot, online=True)
+            self.assertTrue(owner.has_current_lease())
+            self.assertEqual(report["database_count"], 1)
+            self.assertEqual(verify_state_backup(snapshot)["status"], "valid")
+            restore_state_backup(snapshot, root / "restored")
+            restored = LocalControlPlane(root / "restored", storage="sqlite")
+            self.assertEqual(restored.list_audit_events(), control.list_audit_events())

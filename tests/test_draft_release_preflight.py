@@ -13,11 +13,10 @@ from skill2workflow.service_client import (
     ServiceActionError, post_workflow_release, post_workflow_release_preflight, post_workflow_release_target_review,
 )
 from skill2workflow.cli import main
-from contextlib import contextmanager, redirect_stdout, redirect_stderr
+from contextlib import redirect_stdout, redirect_stderr
 from io import StringIO
-import threading
-from skill2workflow import service
 from tests.test_http_request_preflight import _call, _example
+from tests.support.runtime import serving_address as _runtime
 from tests.test_service import AUTH_TOKEN, _post_json, _service_config
 
 
@@ -28,24 +27,7 @@ def _invoke(arguments):
     return status, output.getvalue(), errors.getvalue()
 
 
-@contextmanager
-def _runtime(config):
-    ready, holder = threading.Event(), {}
-    thread = threading.Thread(target=service.serve_runtime_service, kwargs={
-        'config': config,
-        'ready_callback': lambda instance: (holder.update(service=instance), ready.set()),
-    }, daemon=True)
-    thread.start()
-    try:
-        if not ready.wait(3):
-            raise AssertionError('synthetic runtime did not become ready')
-        yield holder['service'].server_address
-    finally:
-        if 'service' in holder:
-            holder['service'].begin_shutdown()
-        thread.join(3)
-        if thread.is_alive():
-            raise AssertionError('synthetic runtime did not stop')
+
 
 
 REPORT_VERSION = 'skill2workflow-workflow-release-preflight-0.2.0'

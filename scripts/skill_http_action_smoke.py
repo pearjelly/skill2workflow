@@ -139,7 +139,7 @@ def main():
                                           '--input', str(inputs), *common)
                         if rejected.returncode != 1 or 'private-invalid-input-canary' in rejected.stdout + rejected.stderr:
                             raise RuntimeError('Skill input contract refusal qualification failed')
-                    with closing(sqlite3.connect(state_dir / 'control.sqlite3')) as connection:
+                    with closing(sqlite3.connect(state_dir / 'state.sqlite3')) as connection:
                         claimed = connection.execute('select count(*) from trigger_idempotency').fetchone()[0]
                     if (claimed or run('control-runs', *common) != [] or run('audit', *common) != audit_before
                             or len(server.events) != start):

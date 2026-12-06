@@ -1,3 +1,5 @@
+from scripts.skill2workflow_testing.service import linear_workflow
+from tests.support.service_reports import audit_page, dispatch_list, dispatch_page, schedule_list
 import copy
 import json
 import socket
@@ -6,6 +8,7 @@ import time
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler
 from tests.http_fixtures import HTTPServer
+from tests.support.http import authenticated_peer, json_peer, send_json as _send_json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -81,6 +84,17 @@ RUN_ID = "run_service_client_001"
 
 
 class ServiceClientTests(TestCase):
+    def assert_report_request(self, fetch, payload, path, **kwargs):
+        observed = []
+        with authenticated_peer(json_peer("GET", payload, observed=observed), AUTH_TOKEN) as (url, token_file):
+            self.assertEqual(fetch(url, token_file, **kwargs), payload)
+        self.assertEqual(observed, [{"path": path, "authorization": f"Bearer {AUTH_TOKEN}"}])
+
+    def assert_oversize_refused(self, fetch, limit, *args, method="GET"):
+        with authenticated_peer(json_peer(method, b"x" * (limit + 1)), AUTH_TOKEN) as (url, token_file):
+            with self.assertRaises(ServiceActionError):
+                fetch(url, token_file, *args)
+
     def test_preflight_rejects_malformed_status_and_nonboolean_safety(self):
         from skill2workflow.preflight import build_workflow_preflight
         from skill2workflow.service_client import fetch_workflow_preflight
@@ -215,42 +229,19 @@ class ServiceClientTests(TestCase):
     def test_recurring_schedule_delete_uses_authenticated_delete_and_validates_contract(self):
         observed = {}
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_DELETE(self):
-                observed["path"] = self.path
-                observed["method"] = self.command
-                observed["authorization"] = self.headers.get("Authorization")
-                observed["body"] = json.loads(
-                    self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
-                )
-                _send_json(
-                    self,
-                    200,
-                    {
-                        "schema_version": "skill2workflow-recurring-schedule-delete-0.1.0",
-                        "schedule_id": "schedule_hourly_report",
-                        "deleted": True,
-                    },
-                )
+        handler = json_peer("DELETE", {
+            "schema_version": "skill2workflow-recurring-schedule-delete-0.1.0",
+            "schedule_id": "schedule_hourly_report",
+            "deleted": True,
+        }, observed=observed, fields=('path', 'method', 'authorization', 'body'))
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             result = delete_recurring_schedule(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 "schedule_hourly_report",
                 expected_next_run_at="2026-08-11T00:00:00+00:00",
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertTrue(result["deleted"])
         self.assertEqual(observed["method"], "DELETE")
@@ -266,7 +257,6 @@ class ServiceClientTests(TestCase):
                 "confirm": True,
             },
         )
-        self.assertFalse(thread.is_alive())
 
     def test_recurring_schedule_delete_rejects_missing_precondition_before_network(self):
         with TemporaryDirectory() as tmp:
@@ -293,51 +283,28 @@ class ServiceClientTests(TestCase):
         )
         definition["trigger"]["input"] = {"report": "updated"}
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_PUT(self):
-                observed["path"] = self.path
-                observed["method"] = self.command
-                observed["authorization"] = self.headers.get("Authorization")
-                observed["body"] = json.loads(
-                    self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
-                )
-                _send_json(
-                    self,
-                    200,
-                    {
-                        "schema_version": "skill2workflow-recurring-schedule-update-0.1.0",
-                        "schedule_id": "schedule_hourly_report",
-                        "workflow_id": "workflow_recurring_v2",
-                        "workflow_version": "2.0.0",
-                        "status": "active",
-                        "enabled": True,
-                        "starts_at": "2026-08-11T00:00:00+00:00",
-                        "next_run_at": "2026-08-11T00:01:00+00:00",
-                        "interval_seconds": 120,
-                        "missed_run_policy": "latest",
-                        "changed": True,
-                    },
-                )
+        handler = json_peer("PUT", {
+            "schema_version": "skill2workflow-recurring-schedule-update-0.1.0",
+            "schedule_id": "schedule_hourly_report",
+            "workflow_id": "workflow_recurring_v2",
+            "workflow_version": "2.0.0",
+            "status": "active",
+            "enabled": True,
+            "starts_at": "2026-08-11T00:00:00+00:00",
+            "next_run_at": "2026-08-11T00:01:00+00:00",
+            "interval_seconds": 120,
+            "missed_run_policy": "latest",
+            "changed": True,
+        }, observed=observed, fields=('path', 'method', 'authorization', 'body'))
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             result = put_recurring_schedule_update(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 "schedule_hourly_report",
                 definition,
                 expected_next_run_at="2026-08-11T00:00:00+00:00",
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertTrue(result["changed"])
         self.assertEqual(observed["method"], "PUT")
@@ -350,7 +317,6 @@ class ServiceClientTests(TestCase):
                 "expected_next_run_at": "2026-08-11T00:00:00+00:00",
             },
         )
-        self.assertFalse(thread.is_alive())
 
     def test_recurring_schedule_update_rejects_missing_precondition_before_network(self):
         with TemporaryDirectory() as tmp:
@@ -370,51 +336,28 @@ class ServiceClientTests(TestCase):
         observed = {}
         patch_fields = {"workflow_id": "workflow_recurring_v2", "version": "2.0.0", "interval_seconds": 120}
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_PATCH(self):
-                observed["path"] = self.path
-                observed["method"] = self.command
-                observed["authorization"] = self.headers.get("Authorization")
-                observed["body"] = json.loads(
-                    self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
-                )
-                _send_json(
-                    self,
-                    200,
-                    {
-                        "schema_version": "skill2workflow-recurring-schedule-patch-0.1.0",
-                        "schedule_id": "schedule_hourly_report",
-                        "workflow_id": "workflow_recurring_v2",
-                        "workflow_version": "2.0.0",
-                        "status": "active",
-                        "enabled": True,
-                        "starts_at": "2026-08-11T00:00:00+00:00",
-                        "next_run_at": "2026-08-11T00:01:00+00:00",
-                        "interval_seconds": 120,
-                        "missed_run_policy": "latest",
-                        "changed": True,
-                    },
-                )
+        handler = json_peer("PATCH", {
+            "schema_version": "skill2workflow-recurring-schedule-patch-0.1.0",
+            "schedule_id": "schedule_hourly_report",
+            "workflow_id": "workflow_recurring_v2",
+            "workflow_version": "2.0.0",
+            "status": "active",
+            "enabled": True,
+            "starts_at": "2026-08-11T00:00:00+00:00",
+            "next_run_at": "2026-08-11T00:01:00+00:00",
+            "interval_seconds": 120,
+            "missed_run_policy": "latest",
+            "changed": True,
+        }, observed=observed, fields=('path', 'method', 'authorization', 'body'))
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             result = patch_recurring_schedule(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 "schedule_hourly_report",
                 patch_fields,
                 expected_next_run_at="2026-08-11T00:00:00+00:00",
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertTrue(result["changed"])
         self.assertEqual(observed["method"], "PATCH")
@@ -427,7 +370,6 @@ class ServiceClientTests(TestCase):
                 "expected_next_run_at": "2026-08-11T00:00:00+00:00",
             },
         )
-        self.assertFalse(thread.is_alive())
 
     def test_recurring_schedule_patch_rejects_trigger_and_empty_patch_before_network(self):
         with TemporaryDirectory() as tmp:
@@ -455,54 +397,31 @@ class ServiceClientTests(TestCase):
         observed = {}
         definition = _recurring_definition()
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                observed["path"] = self.path
-                observed["authorization"] = self.headers.get("Authorization")
-                observed["body"] = json.loads(
-                    self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
-                )
-                _send_json(
-                    self,
-                    200,
-                    {
-                        "schema_version": "skill2workflow-recurring-schedule-create-0.1.0",
-                        "schedule_id": "schedule_hourly_report",
-                        "workflow_id": "workflow_recurring",
-                        "workflow_version": "1.0.0",
-                        "status": "active",
-                        "enabled": True,
-                        "starts_at": "2026-08-11T00:00:00+00:00",
-                        "next_run_at": "2026-08-11T00:00:00+00:00",
-                        "interval_seconds": 60,
-                        "missed_run_policy": "latest",
-                        "created": True,
-                    },
-                )
+        handler = json_peer("POST", {
+            "schema_version": "skill2workflow-recurring-schedule-create-0.1.0",
+            "schedule_id": "schedule_hourly_report",
+            "workflow_id": "workflow_recurring",
+            "workflow_version": "1.0.0",
+            "status": "active",
+            "enabled": True,
+            "starts_at": "2026-08-11T00:00:00+00:00",
+            "next_run_at": "2026-08-11T00:00:00+00:00",
+            "interval_seconds": 60,
+            "missed_run_policy": "latest",
+            "created": True,
+        }, observed=observed, fields=('path', 'authorization', 'body'))
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             result = post_recurring_schedule_create(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 definition,
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertTrue(result["created"])
         self.assertEqual(observed["path"], "/api/v1/recurring-schedules")
         self.assertEqual(observed["authorization"], f"Bearer {AUTH_TOKEN}")
         self.assertEqual(observed["body"], {"schedule": definition})
-        self.assertFalse(thread.is_alive())
 
     def test_recurring_schedule_create_rejects_invalid_definition_before_network(self):
         with TemporaryDirectory() as tmp:
@@ -519,73 +438,38 @@ class ServiceClientTests(TestCase):
     def test_recurring_schedule_create_accepts_replay_with_advanced_progress(self):
         definition = _recurring_definition()
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                self.rfile.read(int(self.headers["Content-Length"]))
-                _send_json(
-                    self,
-                    200,
-                    {
-                        "schema_version": "skill2workflow-recurring-schedule-create-0.1.0",
-                        "schedule_id": "schedule_hourly_report",
-                        "workflow_id": "workflow_recurring",
-                        "workflow_version": "1.0.0",
-                        "status": "active",
-                        "enabled": True,
-                        "starts_at": "2026-08-11T00:00:00+00:00",
-                        "next_run_at": "2026-08-11T01:00:00+00:00",
-                        "interval_seconds": 60,
-                        "missed_run_policy": "latest",
-                        "created": False,
-                    },
-                )
+        handler = json_peer("POST", {
+            "schema_version": "skill2workflow-recurring-schedule-create-0.1.0",
+            "schedule_id": "schedule_hourly_report",
+            "workflow_id": "workflow_recurring",
+            "workflow_version": "1.0.0",
+            "status": "active",
+            "enabled": True,
+            "starts_at": "2026-08-11T00:00:00+00:00",
+            "next_run_at": "2026-08-11T01:00:00+00:00",
+            "interval_seconds": 60,
+            "missed_run_policy": "latest",
+            "created": False,
+        })
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             result = post_recurring_schedule_create(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 definition,
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertFalse(result["created"])
         self.assertEqual(result["next_run_at"], "2026-08-11T01:00:00+00:00")
-        self.assertFalse(thread.is_alive())
 
     def test_audit_event_page_uses_authenticated_get_and_validates_contract(self):
         observed = []
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed.append({"path": self.path, "authorization": self.headers.get("Authorization")})
-                _send_json(
-                    self,
-                    200,
-                    _audit_event_page_fixture(),
-                )
+        handler = json_peer("GET", audit_page(RUN_ID), observed=observed)
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             page = fetch_audit_events(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 max_items=10,
                 cursor="cursor-token",
@@ -594,14 +478,11 @@ class ServiceClientTests(TestCase):
                 run_id=RUN_ID,
                 event_type="connector_failed",
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(page["schema_version"], "skill2workflow-audit-event-list-0.1.0")
         self.assertEqual(observed[0]["authorization"], f"Bearer {AUTH_TOKEN}")
         for value in ("max_items=10", "cursor=cursor-token", "workflow_id=workflow", "event_type=connector_failed"):
             self.assertIn(value, observed[0]["path"])
-        self.assertFalse(thread.is_alive())
 
     def test_audit_event_page_rejects_unsafe_filter_before_network_access(self):
         with TemporaryDirectory() as tmp:
@@ -613,58 +494,39 @@ class ServiceClientTests(TestCase):
     def test_run_page_uses_authenticated_get_with_filters_and_cursor(self):
         observed = []
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed.append({"path": self.path, "authorization": self.headers.get("Authorization")})
-                _send_json(
-                    self,
-                    200,
-                    {
-                        "schema_version": "skill2workflow-run-list-0.2.0",
-                        "summary": {
-                            "total": 1,
-                            "status_counts": {
-                                "created": 0, "running": 0, "waiting": 0,
-                                "completed": 0, "failed": 1, "cancelled": 0,
-                                "interrupted": 0, "other": 0,
-                            },
-                        },
-                        "filters": {"status": "failed", "workflow_id": "workflow"},
-                        "runs": [],
-                        "window": {
-                            "max_items": 10, "total": 1, "returned": 0,
-                            "has_more": True, "next_cursor": "cursor-token",
-                        },
-                    },
-                )
+        handler = json_peer("GET", {
+            "schema_version": "skill2workflow-run-list-0.2.0",
+            "summary": {
+                "total": 1,
+                "status_counts": {
+                    "created": 0, "running": 0, "waiting": 0,
+                    "completed": 0, "failed": 1, "cancelled": 0,
+                    "interrupted": 0, "other": 0,
+                },
+            },
+            "filters": {"status": "failed", "workflow_id": "workflow"},
+            "runs": [],
+            "window": {
+                "max_items": 10, "total": 1, "returned": 0,
+                "has_more": True, "next_cursor": "cursor-token",
+            },
+        }, observed=observed)
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             page = fetch_run_page(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 status="failed",
                 workflow_id="workflow",
                 cursor="cursor-token",
                 max_items=10,
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(page["schema_version"], "skill2workflow-run-list-0.2.0")
         self.assertEqual(observed[0]["authorization"], f"Bearer {AUTH_TOKEN}")
         self.assertIn("status=failed", observed[0]["path"])
         self.assertIn("workflow_id=workflow", observed[0]["path"])
         self.assertIn("cursor=cursor-token", observed[0]["path"])
-        self.assertFalse(thread.is_alive())
 
     def test_service_probe_returns_fixed_ready_contract_without_credentials(self):
         observed = []
@@ -999,34 +861,17 @@ class ServiceClientTests(TestCase):
             "window": {"max_items": 100, "total": 1, "returned": 1, "truncated": False},
         }
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed["path"] = self.path
-                observed["authorization"] = self.headers.get("Authorization")
-                observed["content_length"] = self.headers.get("Content-Length")
-                _send_json(self, 200, payload)
+        handler = json_peer("GET", payload, observed=observed, fields=('path', 'authorization', 'content_length'))
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             report = fetch_workflow_inventory(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(report, payload)
         self.assertEqual(observed["path"], "/api/v1/workflows")
         self.assertEqual(observed["authorization"], f"Bearer {AUTH_TOKEN}")
-        self.assertFalse(thread.is_alive())
 
     def test_service_workflow_diff_uses_fixed_redacted_contract(self):
         observed = {}
@@ -1058,32 +903,16 @@ class ServiceClientTests(TestCase):
             },
         }
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed["path"] = self.path
-                observed["authorization"] = self.headers.get("Authorization")
-                observed["body"] = self.rfile.read(0)
-                _send_json(self, 200, payload)
+        handler = json_peer("GET", payload, observed=observed, raw_body=True, fields=('path', 'authorization', 'body'))
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             report = fetch_workflow_diff(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 "workflow_remote_release",
                 "1.2.2",
                 "1.2.3",
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(report, payload)
         self.assertEqual(
@@ -1091,7 +920,6 @@ class ServiceClientTests(TestCase):
             "/api/v1/workflow-diffs/workflow_remote_release/1.2.2/1.2.3",
         )
         self.assertEqual(observed["authorization"], f"Bearer {AUTH_TOKEN}")
-        self.assertFalse(thread.is_alive())
 
     def test_service_workflow_deprecate_uses_fixed_redacted_contract(self):
         observed = {}
@@ -1103,33 +931,15 @@ class ServiceClientTests(TestCase):
             "checksum": "a" * 64,
         }
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                observed["path"] = self.path
-                observed["authorization"] = self.headers.get("Authorization")
-                observed["body"] = json.loads(
-                    self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
-                )
-                _send_json(self, 200, payload)
+        handler = json_peer("POST", payload, observed=observed, fields=('path', 'authorization', 'body'))
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             report = post_workflow_deprecation(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 "workflow_remote_release",
                 "1.2.2",
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(report, payload)
         self.assertEqual(observed["path"], "/api/v1/workflow-deprecations")
@@ -1138,7 +948,6 @@ class ServiceClientTests(TestCase):
             observed["body"],
             {"workflow_id": "workflow_remote_release", "version": "1.2.2"},
         )
-        self.assertFalse(thread.is_alive())
 
     def test_service_workflow_deprecate_sends_compare_and_swap_metadata(self):
         observed = {}
@@ -1150,33 +959,17 @@ class ServiceClientTests(TestCase):
             "checksum": "a" * 64,
         }
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                observed["body"] = json.loads(
-                    self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
-                )
-                _send_json(self, 200, payload)
+        handler = json_peer("POST", payload, observed=observed, fields=('body',))
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             report = post_workflow_deprecation(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 "workflow_remote_release",
                 "1.2.2",
                 expected_checksum="a" * 64,
                 expected_aliases=[],
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(report, payload)
         self.assertEqual(
@@ -1188,7 +981,6 @@ class ServiceClientTests(TestCase):
                 "expected_aliases": [],
             },
         )
-        self.assertFalse(thread.is_alive())
 
     def test_service_workflow_deprecate_rejects_incomplete_compare_and_swap(self):
         with TemporaryDirectory() as tmp:
@@ -1242,35 +1034,17 @@ class ServiceClientTests(TestCase):
             "checksum": "b" * 64,
         }
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                observed["path"] = self.path
-                observed["authorization"] = self.headers.get("Authorization")
-                observed["body"] = json.loads(
-                    self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
-                )
-                _send_json(self, 200, payload)
+        handler = json_peer("POST", payload, observed=observed, fields=('path', 'authorization', 'body'))
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             report = post_workflow_promotion(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 "workflow_remote_release",
                 "1.2.3",
                 alias="production",
                 expected_current_version="1.2.2",
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(report, payload)
         self.assertEqual(observed["path"], "/api/v1/workflow-promotions")
@@ -1284,7 +1058,6 @@ class ServiceClientTests(TestCase):
                 "expected_current_version": "1.2.2",
             },
         )
-        self.assertFalse(thread.is_alive())
 
     def test_service_workflow_promote_rejects_unsafe_alias_before_network(self):
         with TemporaryDirectory() as tmp:
@@ -1311,38 +1084,19 @@ class ServiceClientTests(TestCase):
             "checksum": publication_candidate_checksum(workflow),
         }
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                observed["path"] = self.path
-                observed["authorization"] = self.headers.get("Authorization")
-                observed["body"] = json.loads(
-                    self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
-                )
-                _send_json(self, 200, payload)
+        handler = json_peer("POST", payload, observed=observed, fields=('path', 'authorization', 'body'))
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             report = post_workflow_release(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 workflow,
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(report, payload)
         self.assertEqual(observed["path"], "/api/v1/workflow-releases")
         self.assertEqual(observed["authorization"], f"Bearer {AUTH_TOKEN}")
         self.assertEqual(observed["body"], {"workflow": workflow})
-        self.assertFalse(thread.is_alive())
 
     def test_service_workflow_release_preflight_uses_fixed_value_free_contract(self):
         observed = {}
@@ -1368,39 +1122,20 @@ class ServiceClientTests(TestCase):
             },
         }
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                observed["path"] = self.path
-                observed["authorization"] = self.headers.get("Authorization")
-                observed["body"] = json.loads(
-                    self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
-                )
-                _send_json(self, 200, payload)
-
-            def log_message(self, *_args):
-                return
+        handler = json_peer("POST", payload, observed=observed, fields=('path', 'authorization', 'body'))
 
         workflow = _workflow_document()
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             report = post_workflow_release_preflight(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 workflow,
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(report, payload)
         self.assertEqual(observed["path"], "/api/v1/workflow-release-preflights")
         self.assertEqual(observed["authorization"], f"Bearer {AUTH_TOKEN}")
         self.assertEqual(observed["body"], {"workflow": workflow})
-        self.assertFalse(thread.is_alive())
 
     def test_service_workflow_release_target_review_uses_fixed_value_free_contract(self):
         workflow = _workflow_document()
@@ -1429,38 +1164,19 @@ class ServiceClientTests(TestCase):
             },
         }
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                observed["path"] = self.path
-                observed["authorization"] = self.headers.get("Authorization")
-                observed["body"] = json.loads(
-                    self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
-                )
-                _send_json(self, 200, payload)
+        handler = json_peer("POST", payload, observed=observed, fields=('path', 'authorization', 'body'))
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             report = post_workflow_release_target_review(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 workflow,
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(report, payload)
         self.assertEqual(observed["path"], "/api/v1/workflow-release-target-reviews")
         self.assertEqual(observed["authorization"], f"Bearer {AUTH_TOKEN}")
         self.assertEqual(observed["body"], {"workflow": workflow})
-        self.assertFalse(thread.is_alive())
 
     def test_service_workflow_publish_rejects_oversized_request_before_network(self):
         with TemporaryDirectory() as tmp:
@@ -1487,35 +1203,17 @@ class ServiceClientTests(TestCase):
             "input_keys": ["customer_id"],
         }
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                observed["path"] = self.path
-                observed["authorization"] = self.headers.get("Authorization")
-                observed["body"] = json.loads(
-                    self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
-                )
-                _send_json(self, 200, payload)
+        handler = json_peer("POST", payload, observed=observed, fields=('path', 'authorization', 'body'))
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             report = post_workflow_trigger(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 "workflow_remote",
                 "production",
                 idempotency_key="remote-001",
                 trigger_input={"customer_id": "customer_123"},
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(report, payload)
         self.assertEqual(observed["path"], "/webhooks/workflow_remote/production")
@@ -1530,7 +1228,6 @@ class ServiceClientTests(TestCase):
                 "input": {"customer_id": "customer_123"},
             },
         )
-        self.assertFalse(thread.is_alive())
 
     def test_service_trigger_requires_idempotency_and_rejects_unsafe_path_before_network(self):
         with TemporaryDirectory() as tmp:
@@ -1574,73 +1271,10 @@ class ServiceClientTests(TestCase):
         self.assertEqual(raised.exception.status_code, 413)
 
     def test_audit_consistency_uses_authenticated_get_and_validates_contract(self):
-        observed = []
-        payload = _audit_consistency_payload()
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed.append(
-                    {
-                        "path": self.path,
-                        "authorization": self.headers.get("Authorization"),
-                    }
-                )
-                _send_json(self, 200, payload)
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            report = fetch_audit_consistency(
-                f"http://127.0.0.1:{server.server_port}", token_file
-            )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertEqual(report, payload)
-        self.assertEqual(
-            observed,
-            [{"path": "/api/v1/audit-consistency", "authorization": f"Bearer {AUTH_TOKEN}"}],
-        )
-        self.assertFalse(thread.is_alive())
+        self.assert_report_request(fetch_audit_consistency, _audit_consistency_payload(), "/api/v1/audit-consistency")
 
     def test_audit_consistency_rejects_oversized_response(self):
-        body = b"x" * (MAX_AUDIT_CONSISTENCY_RESPONSE_BYTES + 1)
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            with self.assertRaises(ServiceActionError):
-                fetch_audit_consistency(f"http://127.0.0.1:{server.server_port}", token_file)
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertFalse(thread.is_alive())
+        self.assert_oversize_refused(fetch_audit_consistency, MAX_AUDIT_CONSISTENCY_RESPONSE_BYTES)
 
     def test_audit_consistency_can_target_one_safe_run_id(self):
         observed = []
@@ -1654,24 +1288,15 @@ class ServiceClientTests(TestCase):
             def log_message(self, *_args):
                 return
 
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(Handler, AUTH_TOKEN) as (url, token_file):
             report = fetch_audit_consistency(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 run_id=RUN_ID,
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(report, payload)
         self.assertEqual(observed, [f"/api/v1/audit-consistency/{RUN_ID}"])
-        self.assertFalse(thread.is_alive())
 
     def test_audit_consistency_rejects_unsafe_target_before_network_access(self):
         contacted = threading.Event()
@@ -1699,145 +1324,53 @@ class ServiceClientTests(TestCase):
 
         self.assertFalse(contacted.is_set())
     def test_support_bundle_uses_authenticated_get_and_validates_contract(self):
-        observed = []
-        payload = _support_bundle_payload()
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed.append(
-                    {
-                        "path": self.path,
-                        "authorization": self.headers.get("Authorization"),
-                    }
-                )
-                _send_json(self, 200, payload)
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            bundle = fetch_support_bundle(
-                f"http://127.0.0.1:{server.server_port}",
-                token_file,
-            )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertEqual(bundle, payload)
-        self.assertEqual(
-            observed,
-            [
-                {
-                    "path": "/api/v1/support-bundle",
-                    "authorization": f"Bearer {AUTH_TOKEN}",
-                }
-            ],
-        )
-        self.assertFalse(thread.is_alive())
+        self.assert_report_request(fetch_support_bundle, _support_bundle_payload(), "/api/v1/support-bundle")
 
     def test_support_bundle_rejects_oversized_response(self):
-        body = b"x" * (MAX_SUPPORT_BUNDLE_RESPONSE_BYTES + 1)
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            with self.assertRaises(ServiceActionError):
-                fetch_support_bundle(f"http://127.0.0.1:{server.server_port}", token_file)
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertFalse(thread.is_alive())
+        self.assert_oversize_refused(fetch_support_bundle, MAX_SUPPORT_BUNDLE_RESPONSE_BYTES)
 
     def test_run_list_uses_authenticated_get_and_validates_contract(self):
         observed = []
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed.append(
-                    {
-                        "path": self.path,
-                        "authorization": self.headers.get("Authorization"),
-                    }
-                )
-                _send_json(
-                    self,
-                    200,
-                    {
-                        "schema_version": "skill2workflow-run-list-0.1.0",
-                        "summary": {
-                            "total": 1,
-                            "status_counts": {
-                                "created": 0,
-                                "running": 0,
-                                "waiting": 1,
-                                "completed": 0,
-                                "failed": 0,
-                                "cancelled": 0,
-                                "interrupted": 0,
-                                "other": 0,
-                            },
-                        },
-                        "runs": [
-                            {
-                                "run_id": RUN_ID,
-                                "workflow_id": "workflow",
-                                "workflow_version": "0.1.0",
-                                "status": "waiting",
-                                "current_node": "review",
-                                "event_count": 2,
-                                "node_result_count": 0,
-                            }
-                        ],
-                        "window": {
-                            "max_items": 100,
-                            "total": 1,
-                            "returned": 1,
-                            "truncated": False,
-                        },
-                    },
-                )
+        handler = json_peer("GET", {
+            "schema_version": "skill2workflow-run-list-0.1.0",
+            "summary": {
+                "total": 1,
+                "status_counts": {
+                    "created": 0,
+                    "running": 0,
+                    "waiting": 1,
+                    "completed": 0,
+                    "failed": 0,
+                    "cancelled": 0,
+                    "interrupted": 0,
+                    "other": 0,
+                },
+            },
+            "runs": [
+                {
+                    "run_id": RUN_ID,
+                    "workflow_id": "workflow",
+                    "workflow_version": "0.1.0",
+                    "status": "waiting",
+                    "current_node": "review",
+                    "event_count": 2,
+                    "node_result_count": 0,
+                }
+            ],
+            "window": {
+                "max_items": 100,
+                "total": 1,
+                "returned": 1,
+                "truncated": False,
+            },
+        }, observed=observed)
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             listing = fetch_run_list(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(listing["runs"][0]["run_id"], RUN_ID)
         self.assertEqual(
@@ -1849,455 +1382,58 @@ class ServiceClientTests(TestCase):
                 }
             ],
         )
-        self.assertFalse(thread.is_alive())
 
     def test_recurring_schedule_list_uses_authenticated_get_and_validates_contract(self):
-        observed = []
-        payload = _recurring_schedule_list_payload()
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed.append(
-                    {
-                        "path": self.path,
-                        "authorization": self.headers.get("Authorization"),
-                    }
-                )
-                _send_json(self, 200, payload)
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            listing = fetch_recurring_schedule_list(
-                f"http://127.0.0.1:{server.server_port}",
-                token_file,
-            )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertEqual(listing, payload)
-        self.assertEqual(
-            observed,
-            [{
-                "path": "/api/v1/recurring-schedules",
-                "authorization": f"Bearer {AUTH_TOKEN}",
-            }],
-        )
-        self.assertFalse(thread.is_alive())
+        self.assert_report_request(fetch_recurring_schedule_list, schedule_list(), "/api/v1/recurring-schedules")
 
     def test_recurring_schedule_list_rejects_oversized_response(self):
-        body = b"x" * (MAX_RECURRING_SCHEDULE_LIST_RESPONSE_BYTES + 1)
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            with self.assertRaises(ServiceActionError):
-                fetch_recurring_schedule_list(
-                    f"http://127.0.0.1:{server.server_port}", token_file
-                )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertFalse(thread.is_alive())
+        self.assert_oversize_refused(fetch_recurring_schedule_list, MAX_RECURRING_SCHEDULE_LIST_RESPONSE_BYTES)
 
     def test_workflow_artifact_report_uses_authenticated_get_and_validates_contract(self):
-        observed = []
-        payload = _workflow_artifact_report_payload()
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed.append(
-                    {
-                        "path": self.path,
-                        "authorization": self.headers.get("Authorization"),
-                    }
-                )
-                _send_json(self, 200, payload)
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            report = fetch_workflow_artifact_report(
-                f"http://127.0.0.1:{server.server_port}", token_file
-            )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertEqual(report, payload)
-        self.assertEqual(
-            observed,
-            [{
-                "path": "/api/v1/workflow-artifacts",
-                "authorization": f"Bearer {AUTH_TOKEN}",
-            }],
-        )
-        self.assertFalse(thread.is_alive())
+        self.assert_report_request(fetch_workflow_artifact_report, _workflow_artifact_report_payload(), "/api/v1/workflow-artifacts")
 
     def test_workflow_artifact_report_rejects_oversized_response(self):
-        body = b"x" * (MAX_WORKFLOW_ARTIFACT_REPORT_RESPONSE_BYTES + 1)
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            with self.assertRaises(ServiceActionError):
-                fetch_workflow_artifact_report(
-                    f"http://127.0.0.1:{server.server_port}", token_file
-                )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertFalse(thread.is_alive())
+        self.assert_oversize_refused(fetch_workflow_artifact_report, MAX_WORKFLOW_ARTIFACT_REPORT_RESPONSE_BYTES)
 
     def test_backup_readiness_uses_authenticated_get_and_validates_contract(self):
-        observed = []
-        payload = _backup_readiness_payload()
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed.append(
-                    {
-                        "path": self.path,
-                        "authorization": self.headers.get("Authorization"),
-                    }
-                )
-                _send_json(self, 200, payload)
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            report = fetch_backup_readiness(
-                f"http://127.0.0.1:{server.server_port}", token_file
-            )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertEqual(report, payload)
-        self.assertEqual(
-            observed,
-            [{
-                "path": "/api/v1/backup-readiness",
-                "authorization": f"Bearer {AUTH_TOKEN}",
-            }],
-        )
-        self.assertFalse(thread.is_alive())
+        self.assert_report_request(fetch_backup_readiness, _backup_readiness_payload(), "/api/v1/backup-readiness")
 
     def test_backup_readiness_rejects_oversized_response(self):
-        body = b"x" * (MAX_BACKUP_READINESS_RESPONSE_BYTES + 1)
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            with self.assertRaises(ServiceActionError):
-                fetch_backup_readiness(
-                    f"http://127.0.0.1:{server.server_port}", token_file
-                )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertFalse(thread.is_alive())
+        self.assert_oversize_refused(fetch_backup_readiness, MAX_BACKUP_READINESS_RESPONSE_BYTES)
 
     def test_backup_inventory_uses_authenticated_get_and_validates_contract(self):
-        observed = []
-        payload = _backup_inventory_payload()
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed.append(
-                    {
-                        "path": self.path,
-                        "authorization": self.headers.get("Authorization"),
-                    }
-                )
-                _send_json(self, 200, payload)
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            report = fetch_backup_inventory(
-                f"http://127.0.0.1:{server.server_port}",
-                token_file,
-                max_items=7,
-            )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertEqual(report, payload)
-        self.assertEqual(
-            observed,
-            [{
-                "path": "/api/v1/backup-inventory?max_items=7",
-                "authorization": f"Bearer {AUTH_TOKEN}",
-            }],
-        )
-        self.assertFalse(thread.is_alive())
+        self.assert_report_request(fetch_backup_inventory, _backup_inventory_payload(),
+                                    "/api/v1/backup-inventory?max_items=7", max_items=7)
 
     def test_backup_inventory_rejects_oversized_response(self):
-        body = b"x" * (MAX_REMOTE_BACKUP_INVENTORY_RESPONSE_BYTES + 1)
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            with self.assertRaises(ServiceActionError):
-                fetch_backup_inventory(
-                    f"http://127.0.0.1:{server.server_port}", token_file
-                )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertFalse(thread.is_alive())
+        self.assert_oversize_refused(fetch_backup_inventory, MAX_REMOTE_BACKUP_INVENTORY_RESPONSE_BYTES)
 
     def test_backup_inventory_page_uses_authenticated_get_and_validates_contract(self):
-        observed = []
-        payload = _backup_inventory_page_payload()
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed.append(
-                    {
-                        "path": self.path,
-                        "authorization": self.headers.get("Authorization"),
-                    }
-                )
-                _send_json(self, 200, payload)
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            report = fetch_backup_inventory_page(
-                f"http://127.0.0.1:{server.server_port}",
-                token_file,
-                max_items=7,
-                cursor="cursor-token",
-            )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertEqual(report, payload)
-        self.assertEqual(
-            observed,
-            [{
-                "path": "/api/v1/backup-inventory-pages?max_items=7&cursor=cursor-token",
-                "authorization": f"Bearer {AUTH_TOKEN}",
-            }],
-        )
-        self.assertFalse(thread.is_alive())
+        self.assert_report_request(fetch_backup_inventory_page, _backup_inventory_page_payload(),
+                                    "/api/v1/backup-inventory-pages?max_items=7&cursor=cursor-token", max_items=7, cursor='cursor-token')
 
     def test_backup_inventory_page_rejects_oversized_response(self):
-        body = b"x" * (MAX_REMOTE_BACKUP_INVENTORY_PAGE_RESPONSE_BYTES + 1)
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            with self.assertRaises(ServiceActionError):
-                fetch_backup_inventory_page(
-                    f"http://127.0.0.1:{server.server_port}", token_file
-                )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertFalse(thread.is_alive())
+        self.assert_oversize_refused(fetch_backup_inventory_page, MAX_REMOTE_BACKUP_INVENTORY_PAGE_RESPONSE_BYTES)
 
     def test_backup_retention_plan_posts_authenticated_policy_and_validates_contract(self):
         observed = {}
         payload = _backup_retention_plan_payload()
         policy = {"schema_version": "skill2workflow-backup-retention-policy-0.1.0"}
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                observed["path"] = self.path
-                observed["authorization"] = self.headers.get("Authorization")
-                observed["body"] = json.loads(
-                    self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
-                )
-                _send_json(self, 200, payload)
+        handler = json_peer("POST", payload, observed=observed, fields=('path', 'authorization', 'body'))
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             report = fetch_backup_retention_plan(
-                f"http://127.0.0.1:{server.server_port}", token_file, policy
+                url, token_file, policy
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(report, payload)
         self.assertEqual(observed["path"], "/api/v1/backup-retention-plan")
         self.assertEqual(observed["authorization"], f"Bearer {AUTH_TOKEN}")
         self.assertEqual(observed["body"], {"policy": policy})
-        self.assertFalse(thread.is_alive())
 
     def test_backup_retention_plan_rejects_oversized_response(self):
-        body = b"x" * (MAX_REMOTE_BACKUP_RETENTION_PLAN_RESPONSE_BYTES + 1)
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            with self.assertRaises(ServiceActionError):
-                fetch_backup_retention_plan(
-                    f"http://127.0.0.1:{server.server_port}",
-                    token_file,
-                    {},
-                )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertFalse(thread.is_alive())
+        self.assert_oversize_refused(fetch_backup_retention_plan, MAX_REMOTE_BACKUP_RETENTION_PLAN_RESPONSE_BYTES, {}, method='POST')
 
     def test_retention_readiness_posts_policy_and_validates_fixed_contract(self):
         policy = {
@@ -2330,34 +1466,17 @@ class ServiceClientTests(TestCase):
         }
         observed = {}
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                observed["path"] = self.path
-                observed["authorization"] = self.headers.get("Authorization")
-                observed["body"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                _send_json(self, 200, payload)
+        handler = json_peer("POST", payload, observed=observed, fields=('path', 'authorization', 'body'))
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             report = fetch_retention_readiness(
-                f"http://127.0.0.1:{server.server_port}", token_file, policy
+                url, token_file, policy
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(report, payload)
         self.assertEqual(observed["path"], "/api/v1/retention-readiness")
         self.assertEqual(observed["authorization"], f"Bearer {AUTH_TOKEN}")
         self.assertEqual(observed["body"], {"policy": policy})
-        self.assertFalse(thread.is_alive())
 
     def test_retention_readiness_rejects_oversized_response(self):
         policy = {
@@ -2386,21 +1505,12 @@ class ServiceClientTests(TestCase):
             def log_message(self, *_args):
                 return
 
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(Handler, AUTH_TOKEN) as (url, token_file):
             with self.assertRaises(ServiceActionError):
                 fetch_retention_readiness(
-                    f"http://127.0.0.1:{server.server_port}", token_file, policy
+                    url, token_file, policy
                 )
-            thread.join(timeout=2)
-            server.server_close()
 
-        self.assertFalse(thread.is_alive())
 
     @staticmethod
     def _ready_operational_payload():
@@ -2427,35 +1537,7 @@ class ServiceClientTests(TestCase):
         }
 
     def test_operational_readiness_uses_authenticated_get_and_validates_contract(self):
-        payload = self._ready_operational_payload()
-        observed = {}
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed["path"] = self.path
-                observed["authorization"] = self.headers.get("Authorization")
-                _send_json(self, 200, payload)
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            report = fetch_operational_readiness(
-                f"http://127.0.0.1:{server.server_port}", token_file
-            )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertEqual(report, payload)
-        self.assertEqual(observed["path"], "/api/v1/operational-readiness")
-        self.assertEqual(observed["authorization"], f"Bearer {AUTH_TOKEN}")
-        self.assertFalse(thread.is_alive())
+        self.assert_report_request(fetch_operational_readiness, self._ready_operational_payload(), "/api/v1/operational-readiness")
 
     def test_operational_readiness_rejects_contradictions_without_changing_valid_report_order(self):
         valid = self._ready_operational_payload()
@@ -2538,191 +1620,24 @@ class ServiceClientTests(TestCase):
             self.assertFalse(thread.is_alive())
 
     def test_operational_readiness_rejects_oversized_response(self):
-        body = b"x" * (MAX_OPERATIONAL_READINESS_RESPONSE_BYTES + 1)
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            with self.assertRaises(ServiceActionError):
-                fetch_operational_readiness(
-                    f"http://127.0.0.1:{server.server_port}", token_file
-                )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertFalse(thread.is_alive())
+        self.assert_oversize_refused(fetch_operational_readiness, MAX_OPERATIONAL_READINESS_RESPONSE_BYTES)
 
     def test_audit_integrity_uses_authenticated_get_and_validates_contract(self):
-        observed = []
-        payload = _audit_integrity_payload()
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed.append(
-                    {
-                        "path": self.path,
-                        "authorization": self.headers.get("Authorization"),
-                    }
-                )
-                _send_json(self, 200, payload)
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            report = fetch_audit_integrity(
-                f"http://127.0.0.1:{server.server_port}", token_file
-            )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertEqual(report, payload)
-        self.assertEqual(
-            observed,
-            [{
-                "path": "/api/v1/audit-integrity",
-                "authorization": f"Bearer {AUTH_TOKEN}",
-            }],
-        )
-        self.assertFalse(thread.is_alive())
+        self.assert_report_request(fetch_audit_integrity, _audit_integrity_payload(), "/api/v1/audit-integrity")
 
     def test_audit_integrity_rejects_oversized_response(self):
-        body = b"x" * (MAX_AUDIT_INTEGRITY_RESPONSE_BYTES + 1)
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            with self.assertRaises(ServiceActionError):
-                fetch_audit_integrity(
-                    f"http://127.0.0.1:{server.server_port}", token_file
-                )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertFalse(thread.is_alive())
+        self.assert_oversize_refused(fetch_audit_integrity, MAX_AUDIT_INTEGRITY_RESPONSE_BYTES)
 
     def test_runtime_info_uses_authenticated_get_and_validates_contract(self):
-        observed = []
-        payload = _runtime_info_payload()
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed.append(
-                    {
-                        "path": self.path,
-                        "authorization": self.headers.get("Authorization"),
-                    }
-                )
-                _send_json(self, 200, payload)
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            report = fetch_runtime_info(
-                f"http://127.0.0.1:{server.server_port}", token_file
-            )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertEqual(report, payload)
-        self.assertEqual(
-            observed,
-            [{
-                "path": "/api/v1/runtime-info",
-                "authorization": f"Bearer {AUTH_TOKEN}",
-            }],
-        )
-        self.assertFalse(thread.is_alive())
+        self.assert_report_request(fetch_runtime_info, _runtime_info_payload(), "/api/v1/runtime-info")
 
     def test_runtime_info_rejects_oversized_response(self):
-        body = b"x" * (MAX_RUNTIME_INFO_RESPONSE_BYTES + 1)
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            with self.assertRaises(ServiceActionError):
-                fetch_runtime_info(
-                    f"http://127.0.0.1:{server.server_port}", token_file
-                )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertFalse(thread.is_alive())
+        self.assert_oversize_refused(fetch_runtime_info, MAX_RUNTIME_INFO_RESPONSE_BYTES)
 
     def test_recurring_dispatch_list_uses_authenticated_global_and_targeted_paths(self):
         observed = []
-        payload = _recurring_schedule_dispatch_list_payload()
-        targeted_payload = _recurring_schedule_dispatch_list_payload(
+        payload = dispatch_list()
+        targeted_payload = dispatch_list(
             schedule_id="schedule_hourly_report"
         )
 
@@ -2786,74 +1701,24 @@ class ServiceClientTests(TestCase):
         self.assertFalse(second.is_alive())
 
     def test_recurring_dispatch_list_rejects_oversized_response(self):
-        body = b"x" * (MAX_RECURRING_SCHEDULE_DISPATCH_LIST_RESPONSE_BYTES + 1)
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            with self.assertRaises(ServiceActionError):
-                fetch_recurring_schedule_dispatches(
-                    f"http://127.0.0.1:{server.server_port}", token_file
-                )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertFalse(thread.is_alive())
+        self.assert_oversize_refused(fetch_recurring_schedule_dispatches, MAX_RECURRING_SCHEDULE_DISPATCH_LIST_RESPONSE_BYTES)
 
     def test_recurring_dispatch_page_uses_cursor_and_validates_contract(self):
         observed = []
-        payload = _recurring_schedule_dispatch_page_payload(
+        payload = dispatch_page(
             schedule_id="schedule_hourly_report", next_cursor="next-page"
         )
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed.append(
-                    {
-                        "path": self.path,
-                        "authorization": self.headers.get("Authorization"),
-                    }
-                )
-                _send_json(self, 200, payload)
+        handler = json_peer("GET", payload, observed=observed)
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             result = fetch_recurring_schedule_dispatch_page(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 schedule_id="schedule_hourly_report",
                 max_items=1,
                 cursor="cursor-token",
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(result, payload)
         self.assertEqual(
@@ -2863,41 +1728,9 @@ class ServiceClientTests(TestCase):
                 "authorization": f"Bearer {AUTH_TOKEN}",
             }],
         )
-        self.assertFalse(thread.is_alive())
 
     def test_recurring_dispatch_page_rejects_oversized_response(self):
-        body = b"x" * (MAX_RECURRING_SCHEDULE_DISPATCH_PAGE_RESPONSE_BYTES + 1)
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            with self.assertRaises(ServiceActionError):
-                fetch_recurring_schedule_dispatch_page(
-                    f"http://127.0.0.1:{server.server_port}", token_file
-                )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertFalse(thread.is_alive())
+        self.assert_oversize_refused(fetch_recurring_schedule_dispatch_page, MAX_RECURRING_SCHEDULE_DISPATCH_PAGE_RESPONSE_BYTES)
 
     def test_recurring_dispatch_review_posts_cas_payload_and_fetches_projection(self):
         observed = []
@@ -2981,40 +1814,7 @@ class ServiceClientTests(TestCase):
         self.assertFalse(get_thread.is_alive())
 
     def test_recurring_dispatch_review_rejects_oversized_response(self):
-        body = b"x" * (MAX_RECURRING_SCHEDULE_DISPATCH_REVIEW_RESPONSE_BYTES + 1)
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            with self.assertRaises(ServiceActionError):
-                fetch_recurring_schedule_dispatch_review(
-                    f"http://127.0.0.1:{server.server_port}",
-                    token_file,
-                    "dispatch_001",
-                )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertFalse(thread.is_alive())
+        self.assert_oversize_refused(fetch_recurring_schedule_dispatch_review, MAX_RECURRING_SCHEDULE_DISPATCH_REVIEW_RESPONSE_BYTES, 'dispatch_001')
 
     def test_recurring_schedule_state_posts_authenticated_empty_object_and_validates_contract(self):
         observed = []
@@ -3026,35 +1826,15 @@ class ServiceClientTests(TestCase):
             "changed": True,
         }
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                observed.append(
-                    {
-                        "path": self.path,
-                        "authorization": self.headers.get("Authorization"),
-                        "body": self.rfile.read(int(self.headers["Content-Length"])),
-                    }
-                )
-                _send_json(self, 200, payload)
+        handler = json_peer("POST", payload, observed=observed, raw_body=True, fields=('path', 'authorization', 'body'))
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             result = post_recurring_schedule_state(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 "schedule_hourly_report",
                 enabled=False,
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(result, payload)
         self.assertEqual(
@@ -3065,7 +1845,6 @@ class ServiceClientTests(TestCase):
                 "body": b"{}",
             }],
         )
-        self.assertFalse(thread.is_alive())
 
     def test_recurring_schedule_state_can_send_expected_next_run_at_cas_token(self):
         observed = []
@@ -3085,29 +1864,20 @@ class ServiceClientTests(TestCase):
             def log_message(self, *_args):
                 return
 
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(Handler, AUTH_TOKEN) as (url, token_file):
             result = post_recurring_schedule_state(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 "schedule_hourly_report",
                 enabled=False,
                 expected_next_run_at="2026-08-11T00:00:00Z",
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(result, payload)
         self.assertEqual(
             observed,
             [{"expected_next_run_at": "2026-08-11T00:00:00Z"}],
         )
-        self.assertFalse(thread.is_alive())
 
     def test_recurring_schedule_state_rejects_unsafe_identifier_and_contract_drift(self):
         with TemporaryDirectory() as tmp:
@@ -3130,14 +1900,9 @@ class ServiceClientTests(TestCase):
                     expected_next_run_at="\x00",
                 )
 
-            class Handler(BaseHTTPRequestHandler):
-                def do_POST(self):
-                    _send_json(self, 200, {"schema_version": "wrong"})
+            handler = json_peer("POST", {"schema_version": "wrong"})
 
-                def log_message(self, *_args):
-                    return
-
-            server = HTTPServer(("127.0.0.1", 0), Handler)
+            server = HTTPServer(("127.0.0.1", 0), handler)
             thread = threading.Thread(target=server.handle_request, daemon=True)
             thread.start()
             with self.assertRaises(ServiceActionError):
@@ -3154,65 +1919,41 @@ class ServiceClientTests(TestCase):
     def test_run_detail_uses_authenticated_get_and_validates_redacted_contract(self):
         observed = []
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed.append(
-                    {
-                        "path": self.path,
-                        "authorization": self.headers.get("Authorization"),
-                        "content_length": self.headers.get("Content-Length"),
-                    }
-                )
-                _send_json(
-                    self,
-                    200,
-                    {
-                        "schema_version": "skill2workflow-run-detail-0.1.0",
-                        "run": {
-                            "run_id": RUN_ID,
-                            "workflow_id": "workflow",
-                            "workflow_version": "0.1.0",
-                            "status": "waiting",
-                            "current_node": "review",
-                            "event_count": 1,
-                            "node_result_count": 0,
-                            "node_overlays": {},
-                            "created_at": "",
-                            "updated_at": "",
-                        },
-                        "events": [
-                            {
-                                "sequence": 1,
-                                "type": "human_gate_waiting",
-                                "has_error": False,
-                            }
-                        ],
-                        "window": {
-                            "max_events": 50,
-                            "total": 1,
-                            "returned": 1,
-                            "truncated": False,
-                        },
-                    },
-                )
+        handler = json_peer("GET", {
+            "schema_version": "skill2workflow-run-detail-0.1.0",
+            "run": {
+                "run_id": RUN_ID,
+                "workflow_id": "workflow",
+                "workflow_version": "0.1.0",
+                "status": "waiting",
+                "current_node": "review",
+                "event_count": 1,
+                "node_result_count": 0,
+                "node_overlays": {},
+                "created_at": "",
+                "updated_at": "",
+            },
+            "events": [
+                {
+                    "sequence": 1,
+                    "type": "human_gate_waiting",
+                    "has_error": False,
+                }
+            ],
+            "window": {
+                "max_events": 50,
+                "total": 1,
+                "returned": 1,
+                "truncated": False,
+            },
+        }, observed=observed, fields=('path', 'authorization', 'content_length'))
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             detail = fetch_run_detail(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 token_file,
                 RUN_ID,
             )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(detail["run"]["run_id"], RUN_ID)
         self.assertEqual(
@@ -3225,43 +1966,23 @@ class ServiceClientTests(TestCase):
                 }
             ],
         )
-        self.assertFalse(thread.is_alive())
 
     def test_run_detail_rejects_extra_fields_in_provider_response(self):
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                _send_json(
-                    self,
-                    200,
-                    {
-                        "schema_version": "skill2workflow-run-detail-0.1.0",
-                        "run": {"run_id": RUN_ID},
-                        "events": [],
-                        "window": {},
-                        "private": "must-not-be-accepted",
-                    },
-                )
+        handler = json_peer("GET", {
+            "schema_version": "skill2workflow-run-detail-0.1.0",
+            "run": {"run_id": RUN_ID},
+            "events": [],
+            "window": {},
+            "private": "must-not-be-accepted",
+        })
 
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
             with self.assertRaises(ServiceActionError):
                 fetch_run_detail(
-                    f"http://127.0.0.1:{server.server_port}",
+                    url,
                     token_file,
                     RUN_ID,
                 )
-            thread.join(timeout=2)
-            server.server_close()
-
-        self.assertFalse(thread.is_alive())
 
     def test_resume_and_cancel_send_bearer_token_and_exact_json_contracts(self):
         observed = []
@@ -3343,22 +2064,14 @@ class ServiceClientTests(TestCase):
             def log_message(self, *_args):
                 return
 
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(Handler, AUTH_TOKEN) as (url, token_file):
             with self.assertRaises(ServiceActionError) as caught:
                 post_run_resume(
-                    f"http://127.0.0.1:{server.server_port}",
+                    url,
                     token_file,
                     RUN_ID,
                     approved=True,
                 )
-            thread.join(timeout=2)
-            server.server_close()
 
         self.assertEqual(str(caught.exception), "run is not waiting")
         self.assertEqual(caught.exception.status_code, 409)
@@ -3518,113 +2231,6 @@ def _audit_consistency_payload():
     }
 
 
-def _recurring_schedule_list_payload():
-    return {
-        "schema_version": "skill2workflow-recurring-schedule-list-0.1.0",
-        "summary": {
-            "total": 1,
-            "status_counts": {"active": 1, "disabled": 0, "other": 0},
-        },
-        "schedules": [
-            {
-                "schedule_id": "schedule_hourly_report",
-                "workflow_id": "workflow_service",
-                "workflow_version": "0.1.0",
-                "status": "active",
-                "enabled": True,
-                "starts_at": "2026-08-11T00:00:00+00:00",
-                "next_run_at": "2026-08-11T01:00:00+00:00",
-                "interval_seconds": 3600,
-                "missed_run_policy": "latest",
-                "last_scheduled_for": "",
-                "last_run_id": "",
-                "last_trigger_id": "",
-            }
-        ],
-        "window": {
-            "max_items": 100,
-            "total": 1,
-            "returned": 1,
-            "truncated": False,
-        },
-    }
-
-
-def _recurring_schedule_dispatch_list_payload(schedule_id=""):
-    return {
-        "schema_version": "skill2workflow-recurring-schedule-dispatch-list-0.1.0",
-        "schedule_id": schedule_id,
-        "summary": {
-            "total": 1,
-            "status_counts": {
-                "claimed": 0,
-                "completed": 0,
-                "failed": 0,
-                "skipped": 0,
-                "uncertain": 1,
-                "other": 0,
-            },
-        },
-        "dispatches": [
-            {
-                "dispatch_id": "dispatch_001",
-                "schedule_id": "schedule_hourly_report",
-                "scheduled_for": "2026-08-11T00:00:00+00:00",
-                "status": "uncertain",
-                "coalesced_occurrences": 1,
-                "run_id": "run_dispatch_001",
-                "trigger_id": "trigger_dispatch_001",
-                "error_type": "ProviderTimeout",
-                "completed_at": "2026-08-11T00:01:00+00:00",
-            }
-        ],
-        "window": {
-            "max_items": 100,
-            "total": 1,
-            "returned": 1,
-            "truncated": False,
-        },
-    }
-
-
-def _recurring_schedule_dispatch_page_payload(schedule_id="", next_cursor=""):
-    return {
-        "schema_version": "skill2workflow-recurring-schedule-dispatch-page-0.1.0",
-        "schedule_id": schedule_id,
-        "summary": {
-            "total": 1,
-            "status_counts": {
-                "claimed": 0,
-                "completed": 0,
-                "failed": 0,
-                "skipped": 0,
-                "uncertain": 1,
-                "other": 0,
-            },
-        },
-        "dispatches": [
-            {
-                "dispatch_id": "dispatch_001",
-                "schedule_id": "schedule_hourly_report",
-                "scheduled_for": "2026-08-11T00:00:00+00:00",
-                "status": "uncertain",
-                "coalesced_occurrences": 1,
-                "run_id": "run_dispatch_001",
-                "trigger_id": "trigger_dispatch_001",
-                "error_type": "ProviderTimeout",
-                "completed_at": "2026-08-11T00:01:00+00:00",
-            }
-        ],
-        "window": {
-            "max_items": 1,
-            "total": 1,
-            "returned": 1,
-            "has_more": bool(next_cursor),
-            "next_cursor": next_cursor,
-        },
-    }
-
-
 def _recurring_schedule_dispatch_review_payload(changed=False):
     return {
         "schema_version": "skill2workflow-recurring-schedule-dispatch-review-0.1.0",
@@ -3754,45 +2360,6 @@ def _audit_integrity_payload():
     }
 
 
-def _audit_event_page_fixture():
-    return {
-        "schema_version": "skill2workflow-audit-event-list-0.1.0",
-        "filters": {
-            "workflow_id": "workflow",
-            "workflow_version": "0.1.0",
-            "run_id": RUN_ID,
-            "event_type": "connector_failed",
-        },
-        "events": [
-            {
-                "sequence": 1,
-                "type": "connector_failed",
-                "run_id": RUN_ID,
-                "workflow_id": "workflow",
-                "workflow_version": "0.1.0",
-                "timestamp": "2026-08-17T00:00:00Z",
-                "node_id": "call_api",
-                "connector_id": "http",
-                "connector_kind": "http",
-                "connector_status": "failed",
-                "attempt": 1,
-                "max_attempts": 2,
-                "next_attempt": 0,
-                "backoff_ms": 0,
-                "approved": False,
-                "has_error": True,
-            }
-        ],
-        "window": {
-            "max_items": 10,
-            "total": 1,
-            "returned": 1,
-            "truncated": False,
-            "next_cursor": "",
-        },
-    }
-
-
 def _runtime_info_payload():
     return {
         "schema_version": "skill2workflow-runtime-info-0.1.0",
@@ -3809,23 +2376,7 @@ def _runtime_info_payload():
 
 
 def _workflow_document():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_remote_release",
-            "name": "Remote release",
-            "version": "1.2.3",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}
-        ],
-    }
+    return linear_workflow('workflow_remote_release', 'Remote release', '1.2.3')
 
 
 def _recurring_definition():
@@ -3842,13 +2393,3 @@ def _recurring_definition():
         },
         "trigger": {"input": {"private": "private-input"}},
     }
-
-
-def _send_json(handler, status_code, payload):
-    body = json.dumps(payload).encode("utf-8")
-    handler.send_response(status_code)
-    handler.send_header("Content-Type", "application/json")
-    handler.send_header("Cache-Control", "no-store")
-    handler.send_header("Content-Length", str(len(body)))
-    handler.end_headers()
-    handler.wfile.write(body)

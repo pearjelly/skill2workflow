@@ -1,63 +1,163 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "ListWindow": {
+      "additionalProperties": false,
+      "properties": {
+        "max_items": {
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Max Items",
+          "type": "integer"
+        },
+        "returned": {
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Returned",
+          "type": "integer"
+        },
+        "total": {
+          "minimum": 0,
+          "title": "Total",
+          "type": "integer"
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "max_items",
+        "returned",
+        "truncated",
+        "total"
+      ],
+      "title": "ListWindow",
+      "type": "object"
+    },
+    "StatusSummary_WorkflowCounts_": {
+      "additionalProperties": false,
+      "properties": {
+        "status_counts": {
+          "$ref": "#/$defs/WorkflowCounts"
+        },
+        "total": {
+          "minimum": 0,
+          "title": "Total",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total",
+        "status_counts"
+      ],
+      "title": "StatusSummary[WorkflowCounts]",
+      "type": "object"
+    },
+    "WorkflowCounts": {
+      "additionalProperties": false,
+      "properties": {
+        "deprecated": {
+          "minimum": 0,
+          "title": "Deprecated",
+          "type": "integer"
+        },
+        "other": {
+          "minimum": 0,
+          "title": "Other",
+          "type": "integer"
+        },
+        "published": {
+          "minimum": 0,
+          "title": "Published",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "published",
+        "deprecated",
+        "other"
+      ],
+      "title": "WorkflowCounts",
+      "type": "object"
+    },
+    "WorkflowVersion": {
+      "additionalProperties": false,
+      "properties": {
+        "aliases": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 16,
+          "title": "Aliases",
+          "type": "array"
+        },
+        "checksum": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Checksum",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "published",
+            "deprecated",
+            "other"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "version": {
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        },
+        "workflow_id": {
+          "minLength": 1,
+          "title": "Workflow Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workflow_id",
+        "version",
+        "status",
+        "aliases",
+        "checksum"
+      ],
+      "title": "WorkflowVersion",
+      "type": "object"
+    }
+  },
   "$id": "https://skill2workflow.dev/schemas/workflow-inventory-0.1.0.json",
-  "title": "skill2workflow redacted published Workflow inventory",
-  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "required": ["schema_version", "summary", "versions", "window"],
   "properties": {
     "schema_version": {
-      "const": "skill2workflow-workflow-inventory-0.1.0"
+      "const": "skill2workflow-workflow-inventory-0.1.0",
+      "title": "Schema Version",
+      "type": "string"
     },
     "summary": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["total", "status_counts"],
-      "properties": {
-        "total": {"type": "integer", "minimum": 0},
-        "status_counts": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["published", "deprecated", "other"],
-          "properties": {
-            "published": {"type": "integer", "minimum": 0},
-            "deprecated": {"type": "integer", "minimum": 0},
-            "other": {"type": "integer", "minimum": 0}
-          }
-        }
-      }
+      "$ref": "#/$defs/StatusSummary_WorkflowCounts_"
     },
     "versions": {
-      "type": "array",
-      "maxItems": 100,
       "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["workflow_id", "version", "status", "aliases", "checksum"],
-        "properties": {
-          "workflow_id": {"type": "string", "minLength": 1, "maxLength": 128},
-          "version": {"type": "string", "minLength": 1, "maxLength": 128},
-          "status": {"type": "string", "enum": ["published", "deprecated", "other"]},
-          "aliases": {
-            "type": "array",
-            "maxItems": 16,
-            "uniqueItems": true,
-            "items": {"type": "string", "minLength": 1, "maxLength": 64}
-          },
-          "checksum": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
-        }
-      }
+        "$ref": "#/$defs/WorkflowVersion"
+      },
+      "maxItems": 100,
+      "title": "Versions",
+      "type": "array"
     },
     "window": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["max_items", "total", "returned", "truncated"],
-      "properties": {
-        "max_items": {"type": "integer", "minimum": 1, "maximum": 100},
-        "total": {"type": "integer", "minimum": 0},
-        "returned": {"type": "integer", "minimum": 0, "maximum": 100},
-        "truncated": {"type": "boolean"}
-      }
+      "$ref": "#/$defs/ListWindow"
     }
-  }
+  },
+  "required": [
+    "schema_version",
+    "summary",
+    "versions",
+    "window"
+  ],
+  "title": "WorkflowInventory",
+  "type": "object"
 }

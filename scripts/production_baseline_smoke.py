@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -13,7 +14,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,6 +48,7 @@ def run_baseline(
     progress_stream=None,
     unit_test_diagnostics: bool = False,
     require_new_work_dir: bool = False,
+    parallel: bool = False,
 ) -> Dict[str, object]:
     """Run every fixed local production-baseline check and write redacted evidence."""
 
@@ -59,65 +61,58 @@ def run_baseline(
         workspace.chmod(0o700)
         return _run_baseline_in_workspace(
             workspace, command_runner=command_runner, progress_stream=progress_stream,
-            unit_test_diagnostics=unit_test_diagnostics,
+            unit_test_diagnostics=unit_test_diagnostics, parallel=parallel,
         )
 
 
 def _run_baseline_in_workspace(
-    work_dir: Path, *, command_runner, progress_stream, unit_test_diagnostics: bool
+    work_dir: Path, *, command_runner, progress_stream, unit_test_diagnostics: bool, parallel: bool = False
 ) -> Dict[str, object]:
     deadline = time.monotonic() + SUITE_TIMEOUT_SECONDS
     suite = (_suite(work_dir, unit_test_diagnostics=True) if unit_test_diagnostics
              else _suite(work_dir))
-    checks: List[Dict[str, object]] = []
-    for index, (name, command, child_dir) in enumerate(suite, 1):
+    def exercise(index, step):
+        name, command, child_dir = step
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            checks.append({"name": name, "status": "skipped", "reason": "suite_timeout"})
             _write_progress(progress_stream, index, len(suite), name, "skipped")
-            continue
+            return {"name": name, "status": "skipped", "reason": "suite_timeout"}
         _write_progress(progress_stream, index, len(suite), name, "started")
         safe_to_clean = True
         try:
             if command_runner is None:
-                result = _run_command(
-                    command, ROOT,
-                    timeout_seconds=min(
-                        UNIT_TEST_TIMEOUT_SECONDS if name == "unit_tests" else CHECK_TIMEOUT_SECONDS,
-                        remaining,
-                    ),
-                    suite_deadline=deadline,
-                )
+                timeout = UNIT_TEST_TIMEOUT_SECONDS if name == "unit_tests" else CHECK_TIMEOUT_SECONDS
+                result = _run_command(command, ROOT, timeout_seconds=min(timeout, remaining), suite_deadline=deadline)
             else:
-                # Preserve the existing test injection contract; production uses the supervisor.
                 result = command_runner(command, ROOT)
             exit_code, timed_out = _normalize_result(result)
-            checks.append(
-                {
-                    "name": name,
-                    "status": "passed" if exit_code == 0 else "failed",
-                    "exit_code": exit_code,
-                    "timed_out": timed_out,
-                }
-            )
+            check = {"name": name, "status": "passed" if exit_code == 0 else "failed",
+                     "exit_code": exit_code, "timed_out": timed_out}
         except _ProcessCleanupError:
             safe_to_clean = False
             _write_progress(progress_stream, index, len(suite), name, "cleanup_unconfirmed")
             raise
         except (OSError, RuntimeError, ValueError):
-            checks.append(
-                {
-                    "name": name,
-                    "status": "failed",
-                    "exit_code": None,
-                    "timed_out": False,
-                    "reason": "runner_error",
-                }
-            )
+            check = {"name": name, "status": "failed", "exit_code": None, "timed_out": False, "reason": "runner_error"}
         finally:
             if safe_to_clean and child_dir is not None:
                 _remove_owned_path(child_dir)
-        _write_progress(progress_stream, index, len(suite), name, checks[-1]["status"])
+        _write_progress(progress_stream, index, len(suite), name, check["status"])
+        return check
+
+    # Unit tests own their temporary directories. The smoke checks stay ordered
+    # so package qualification and reproducible builds never share a build tree.
+    if parallel and suite and suite[0][0] == "unit_tests":
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            unit = pool.submit(exercise, 1, suite[0])
+            checks = []
+            for index, step in enumerate(suite[1:], 2):
+                if unit.done():
+                    unit.result()  # Stop launching checks after an unconfirmed cleanup.
+                checks.append(exercise(index, step))
+            checks.insert(0, unit.result())
+    else:
+        checks = [exercise(index, step) for index, step in enumerate(suite, 1)]
 
     passed = sum(check["status"] == "passed" for check in checks)
     evidence = {
@@ -134,6 +129,7 @@ def _run_baseline_in_workspace(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, required=True)
+    parser.add_argument("--parallel", action="store_true", help="Run unit tests alongside the ordered smoke checks")
     parser.add_argument("--require-new-work-dir", action="store_true",
                         help="refuse any existing workspace instead of resetting it")
     parser.add_argument(
@@ -148,7 +144,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         evidence = run_baseline(args.work_dir, progress_stream=sys.stderr if args.progress else None,
                                 unit_test_diagnostics=args.unit_test_diagnostics,
-                                require_new_work_dir=args.require_new_work_dir)
+                                require_new_work_dir=args.require_new_work_dir, **({"parallel": True} if args.parallel else {}))
     except (OSError, RuntimeError, ValueError) as error:
         print(str(error), file=sys.stderr)
         return 1
@@ -183,7 +179,7 @@ def _write_progress(stream, index: int, total: int, name: str, status: str) -> N
 
 def _suite(work_dir: Path, *, unit_test_diagnostics=False):
     python = sys.executable
-    source_files = [str(path.relative_to(ROOT)) for path in sorted((SRC / "skill2workflow").glob("*.py"))]
+    source_files = [str(path.relative_to(ROOT)) for path in sorted((SRC / "skill2workflow").rglob("*.py"))]
 
     def script(name: str, *arguments: str, child: Optional[str] = None):
         child_dir = work_dir / child if child is not None else None
@@ -192,7 +188,7 @@ def _suite(work_dir: Path, *, unit_test_diagnostics=False):
             command.extend(("--work-dir", str(child_dir)))
         return (name, command, child_dir)
 
-    unit_command = [python, '-m', 'unittest', 'discover', '-s', 'tests', '-v']
+    unit_command = [python, "scripts/test_suite.py", "--workers", "4"]
     if unit_test_diagnostics:
         unit_command = [python, 'scripts/_unit_test_diagnostics.py', '--output-dir',
                         str(work_dir / 'unit-test-diagnostics')]

@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -22,6 +23,37 @@ except ImportError:  # pragma: no cover - exercised when imported as scripts.rel
 SBOM_SCHEMA_VERSION = "skill2workflow-release-sbom-0.1.0"
 SPDX_VERSION = "SPDX-2.3"
 _PACKAGE_SPDX_ID = "SPDXRef-Package-skill2workflow"
+
+
+def build_runtime_sbom(wheel_dir: Path, installation: dict) -> dict:
+    """Bind the default runtime's CycloneDX 1.6 inventory to the installed wheel bytes."""
+    artifacts = {hashlib.sha256(wheel.read_bytes()).hexdigest() for wheel in wheel_dir.glob("*.whl")}
+    components = []
+    application = None
+    for item in installation["install"]:
+        metadata = item["metadata"]
+        name = re.sub(r"[-_.]+", "-", metadata["name"]).lower()
+        version = metadata["version"]
+        digest = item["download_info"]["archive_info"]["hashes"]["sha256"]
+        if digest not in artifacts:
+            raise ValueError("installed distribution does not match a wheelhouse digest")
+        artifacts.remove(digest)
+        purl = f"pkg:pypi/{name}@{version}"
+        component = {"type": "library", "bom-ref": purl, "name": name, "version": version,
+                     "purl": purl, "hashes": [{"alg": "SHA-256", "content": digest}]}
+        license_expression = metadata.get("license_expression")
+        if license_expression:
+            component["licenses"] = [{"expression": license_expression}]
+        if name == "skill2workflow":
+            component["type"] = "application"
+            application = component
+        else:
+            components.append(component)
+    if application is None or artifacts:
+        raise ValueError("runtime inventory and installed wheelhouse differ")
+    return {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+            "metadata": {"component": application},
+            "components": sorted(components, key=lambda component: component["name"])}
 
 
 def build_release_sbom(wheel: Path) -> Dict[str, object]:

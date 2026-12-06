@@ -2,16 +2,16 @@
 """Prove versioned Skill iteration through the selected CLI, without a provider."""
 import argparse
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
-try:
-    from draft_input_ui_smoke import request
-except ImportError:
-    from scripts.draft_input_ui_smoke import request
+if __package__:
+    from .workspace_smoke import command_environment, running_workspace, workspace_response
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from workspace_smoke import command_environment, running_workspace, workspace_response
 
 
 CHECKS = ('compile', 'artifacts', 'repair', 'bundles', 'publication',
@@ -22,14 +22,7 @@ SKILL = ('---\nname: versioned-team-review\nmetadata:\n  version: unrelated-meta
 
 
 def qualify(executable=None):
-    root = Path(__file__).resolve().parents[1]
-    command = [str(executable)] if executable else [sys.executable, '-m', 'skill2workflow.cli']
-    environment = dict(os.environ)
-    if executable:
-        environment.pop('PYTHONPATH', None)
-        environment['PYTHONNOUSERSITE'] = '1'
-    else:
-        environment['PYTHONPATH'] = str(root / 'src')
+    command, environment = command_environment(executable)
     checks = {name: False for name in CHECKS}
     with tempfile.TemporaryDirectory(prefix='s2w-skill-version-') as temporary:
         directory = Path(temporary)
@@ -51,7 +44,7 @@ def qualify(executable=None):
 
         sources, artifacts, bundles, workflows = [], [], [], []
         versions = ('0.1.0', '0.2.0')
-        for index, (version, delivery) in enumerate(zip(versions, ('Deliver output', 'Deliver reviewed output'))):
+        for index, (version, delivery) in enumerate(zip(versions, ('Deliver output', 'Deliver reviewed output'), strict=True)):
             source = directory / ('v' + str(index + 1) + '-SKILL.md')
             source.write_text(SKILL.replace('VERSION', version).replace('DELIVERY', delivery), encoding='utf-8')
             compiled = run('compile', source, '--review')
@@ -76,7 +69,7 @@ def qualify(executable=None):
         default_source = directory / 'default-SKILL.md'
         default_source.write_text(SKILL.replace('<!-- skill2workflow: workflow_version VERSION -->', '').replace('DELIVERY', 'Deliver output'), encoding='utf-8')
         require(run('compile', default_source)['workflow']['version'] == '0.1.0', 'compile')
-        require(all(w['workflow']['version'] == version for w, version in zip(workflows, versions)), 'artifacts')
+        require(all(w['workflow']['version'] == version for w, version in zip(workflows, versions, strict=True)), 'artifacts')
         difference = run('bundle-diff', bundles[0], bundles[1])
         require(bool(difference['changes']['nodes']['added']), 'bundles')
 
@@ -116,8 +109,9 @@ def qualify(executable=None):
 
         quickstart = run('quickstart', '--skill', sources[1], '--root', directory / 'quickstart')
         require(quickstart['workflow_version'] == versions[1] and quickstart['run_status'] == 'waiting', 'quickstart')
-        status, headers, raw = request(command, environment, directory, 'POST', '/api/v1/skill-compiles',
-                                       json.dumps({'skill_markdown': sources[1].read_text(encoding='utf-8')}).encode())
+        with running_workspace(command, environment, directory, once=True) as port:
+            status, headers, raw = workspace_response(port, 'POST', '/api/v1/skill-compiles',
+                json.dumps({'skill_markdown': sources[1].read_text(encoding='utf-8')}).encode())
         require(status == 200 and headers.get('Cache-Control') == 'no-store'
                 and json.loads(raw)['workflow']['workflow']['version'] == versions[1], 'ui')
 

@@ -1,0 +1,54 @@
+"""Named DSL transitions shared by the compiler, editor and execution engine."""
+
+
+def decision_routes(node):
+    if node.get("type") != "decision":
+        return []
+    branches = node.get("branches")
+    routes = [(f"branch_{index}", branch["to"])
+              for index, branch in enumerate(branches if isinstance(branches, list) else ())
+              if isinstance(branch, dict) and isinstance(branch.get("to"), str)]
+    if isinstance(node.get("default"), str):
+        routes.append(("default", node["default"]))
+    return routes
+
+
+def child_routes(node):
+    if node.get("type") == "parallel" and isinstance(node.get("branches"), list):
+        return [(f"parallel_{index}", target) for index, target in enumerate(node["branches"]) if isinstance(target, str)]
+    if node.get("type") == "for_each" and isinstance(node.get("body"), str):
+        return [("body", node["body"])]
+    return []
+
+
+def declared_routes(node):
+    if node.get("type") == "decision":
+        return decision_routes(node)
+    return [(label, node[field]) for label, field in (("next", "on_success"), ("failure", "on_failure"),
+                                                      ("fallback", "on_fallback")) if node.get(field)] + child_routes(node)
+
+
+def is_route_label(label):
+    return isinstance(label, str) and (label in {"next", "failure", "fallback", "default", "body"}
+                                      or label.startswith(("branch_", "parallel_")))
+
+
+class WorkflowGraph:
+    """Read-only execution indexes shared by branches running the same definition."""
+
+    def __init__(self, workflow):
+        self.workflow = workflow
+        self.nodes = {node["id"]: node for node in workflow.get("nodes", ())}
+        self.guards = {}
+        self._conditions = {}
+        if workflow.get("schema_version") == "0.3.0":
+            self.guards = {guard["id"]: guard["when"] for guard in workflow.get("guards", ()) if "when" in guard}
+            for edge in workflow["edges"]:
+                if edge.get("condition") is not None:
+                    key = edge["from"], edge["to"]
+                    self._conditions.setdefault(key, []).append((edge.get("label"), edge["condition"]))
+
+    def conditions(self, source, target, port):
+        for label, condition in self._conditions.get((source, target), ()):
+            if label == port or not is_route_label(label):
+                yield condition

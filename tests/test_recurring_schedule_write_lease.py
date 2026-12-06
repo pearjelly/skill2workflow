@@ -37,6 +37,33 @@ def _running(config):
 
 
 class RecurringScheduleWriteLeaseTests(TestCase):
+    def test_heartbeat_blocked_on_acquire_yields_to_replica_after_dispatch_failure(self):
+        with TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as pool:
+            loop = service.ServiceScheduleLoop(Path(tmp))
+            replacement = RecurringScheduleDispatcher(Path(tmp), owner_id="replacement-owner", lease_seconds=10)
+            entered, proceed = threading.Event(), threading.Event()
+            acquire = loop.dispatcher.try_acquire
+
+            def blocked_acquire():
+                entered.set()
+                if not proceed.wait(3):
+                    raise AssertionError("acquisition was not released")
+                return acquire()
+
+            with patch.object(loop.dispatcher, "try_acquire", side_effect=blocked_acquire), \
+                    patch.object(loop, "_recover_after_acquire") as recover:
+                pending = pool.submit(loop._try_recover_scheduler)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    loop._record_failure(service.sqlite3.OperationalError("disk I/O error"))
+                finally:
+                    proceed.set()
+                pending.result(timeout=3)
+                self.assertTrue(replacement.try_acquire())
+                recover.assert_not_called()
+                self.assertFalse(loop.is_ready())
+                replacement.release()
+
     def test_lost_lease_after_readiness_refuses_every_remote_schedule_write(self):
         operations = {
             "create": (_post_json, "", {"schedule": _recurring_definition(extra_schedule={

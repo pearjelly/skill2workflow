@@ -6,7 +6,7 @@ This repository is the `skill2workflow` open-source harness.
 
 - Product goal: compile standard Agent `SKILL.md` files into controlled, durable enterprise workflows.
 - Execution truth source: Workflow DSL, not the visual graph.
-- Current implementation language: Python 3.9 standard library for the bootstrap harness.
+- Current implementation language: Python 3.10+ with runtime dependencies locked in `requirements-runtime.txt`.
 - Long-term UI direction: LiteGraph-style visual editor, aligned with the approved spec.
 - Roadmap index: `ROADMAP.md`; approved product spec remains under `docs/superpowers/specs/`.
 - Contributor entry point: `CONTRIBUTING.md`.

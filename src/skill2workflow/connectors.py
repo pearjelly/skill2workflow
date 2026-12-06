@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple, Protocol, Iterable, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from ._array_index import bounded_array_index
+from .domain.pointers import MISSING as _MISSING, mapping_value as _json_pointer_get, tokens as _json_pointer_tokens
 from .credentials import CredentialResolutionError
 from .http_assertions import _request_target_is_wire_safe, evaluate_http_assertions, validate_http_assertion_binding
 from .agent_protocol import AGENT_PROTOCOL_VERSION, agent_node_errors, agent_request
@@ -286,23 +286,16 @@ class ConnectorExecutionError(Exception):
 
 
 
+class ConnectorCancelled(ConnectorExecutionError):
+    """The local transport abandoned an attempt before it observed an outcome."""
+
+
 class _HTTPRedirectRejected(Exception):
     """Internal signal raised when an HTTP response attempts a redirect."""
 
     def __init__(self, code: int):
         self.code = code
         super().__init__(f"HTTP redirect {code}")
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Reject all HTTP redirects before urllib can replay a request."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        try:
-            fp.close()
-        except (AttributeError, OSError):
-            pass
-        raise _HTTPRedirectRejected(int(code))
 
 
 @dataclass(frozen=True)
@@ -321,11 +314,19 @@ class ConnectorRuntime:
         self,
         external_connectors: Optional[List[ExternalConnector]] = None,
         http_allowed_origins: object = None,
+        profiles=None,
     ):
         self.http_allowed_origins = normalize_http_allowed_origins(
             http_allowed_origins,
             label="connector runtime http_allowed_origins",
         )
+        self.profiles = {}
+        if profiles:
+            from .adapters.native import Profile
+            for name, profile in profiles.items():
+                if name in BUILTIN_CONNECTOR_IDS or not isinstance(name, str) or not name:
+                    raise ValueError("invalid native adapter name")
+                self.profiles[name] = Profile.model_validate(profile)
         self._external_connectors: Dict[str, ExternalConnector] = {}
         for connector in external_connectors or []:
             self.register_external_connector(connector)
@@ -341,7 +342,7 @@ class ConnectorRuntime:
         if not isinstance(execution_contract, dict) or execution_contract.get("mode") != "external":
             raise ValueError("external connector manifest must use execution_contract.mode external")
         connector_id = str(connector.manifest.get("id") or "")
-        if connector_id in BUILTIN_CONNECTOR_IDS:
+        if connector_id in BUILTIN_CONNECTOR_IDS or connector_id in self.profiles:
             raise ValueError(f"external connector id conflicts with built-in connector: {connector_id}")
         if not callable(connector.executor):
             raise ValueError("external connector executor must be callable")
@@ -354,6 +355,16 @@ class ConnectorRuntime:
     def list_connectors(self) -> List[Dict[str, Any]]:
         """Return built-in manifests plus explicitly registered external manifests."""
         manifests = default_connectors()
+        for connector_id, profile in self.profiles.items():
+            # The operator profile contains infrastructure and credential handles.
+            # Discovery exposes only the public binding and result protocol.
+            manifest = copy.deepcopy(DEFAULT_CONNECTORS[1])
+            manifest.update(id=connector_id, name=connector_id, kind="agent", description="Configured structured-output adapter",
+                            config_schema={"type": "object", "properties": {"kind": {"const": "agent"}}})
+            manifest["credential_contract"]["targets"] = ["provider"] if profile.credential_handle else []
+            manifest["execution_contract"].update(entrypoint="skill2workflow.adapters.native:execute",
+                                                 protocol=AGENT_PROTOCOL_VERSION, returns=["status", "connector", "output", "usage"])
+            manifests.append(manifest)
         manifests.extend(copy.deepcopy(item.manifest) for item in self._external_connectors.values())
         return manifests
 
@@ -366,6 +377,8 @@ class ConnectorRuntime:
         return durable_metadata_policy(connector.manifest)
 
     def is_agent_connector(self, connector_id: object) -> bool:
+        if str(connector_id) in self.profiles:
+            return True
         connector = self._external_connectors.get(str(connector_id or ""))
         return bool(connector and connector.manifest.get("kind") == "agent"
                     and connector.manifest.get("execution_contract", {}).get("protocol") == AGENT_PROTOCOL_VERSION)
@@ -374,6 +387,9 @@ class ConnectorRuntime:
         """Execute a connector through the built-in path or an explicit external fixture."""
         binding = node.get("connector")
         ref = connector_ref(binding)
+        if ref["id"] in self.profiles:
+            from .adapters.native import execute
+            return execute(self.profiles[ref["id"]], node, credential_provider, context or {}, self.http_allowed_origins)
         if ref["id"] in self._external_connectors:
             if ref["kind"] == "agent" or self.is_agent_connector(ref["id"]):
                 if ref["kind"] != "agent" or not self.is_agent_connector(ref["id"]):
@@ -696,7 +712,6 @@ def _execute_http_connector(
     _validate_http_destination(url, request_spec.get("allowed_origins"))
     data = _encode_http_request_body(body)
     _apply_http_credentials(binding.get("credentials", []), headers, credential_provider, request_host=request_host)
-    _validate_http_request_metadata(url, method, headers)
     if data is not None and not any(key.lower() == "content-type" for key in headers):
         headers["Content-Type"] = "application/json"
     _validate_http_request_metadata(url, method, headers)
@@ -765,13 +780,37 @@ def _encode_http_request_body(body: object) -> Optional[bytes]:
 
 
 def _open_http_request(request: urllib.request.Request, timeout: float):
-    """Open one direct HTTP request without proxy or redirect replay."""
+    """Bridge synchronous callers to the pooled ASGI-compatible transport."""
+    from io import BytesIO
+    import httpx
+    from .adapters.http import request_bytes, ResponseTooLarge
 
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        _NoRedirectHandler(),
-    )
-    return opener.open(request, timeout=timeout)
+    try:
+        wire_headers = {name.title(): value for name, value in request.header_items()}
+        if "Connection" in wire_headers:
+            wire_headers["Connection"] = "close"
+        status, headers, data = request_bytes(request.get_method(), request.full_url.partition("#")[0],
+                                              wire_headers, request.data,
+                                              timeout, MAX_HTTP_PAYLOAD_BYTES)
+    except ResponseTooLarge:
+        raise ConnectorExecutionError(f"http connector response body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes") from None
+    except httpx.TimeoutException:
+        raise TimeoutError from None
+    except (httpx.InvalidURL, httpx.LocalProtocolError):
+        raise ConnectorExecutionError("http connector request metadata is invalid") from None
+    except httpx.HTTPError:
+        raise ConnectorExecutionError("http connector request failed") from None
+    if status in (301, 302, 303, 307, 308) and any(key.lower() == "location" for key in headers):
+        raise _HTTPRedirectRejected(status)
+    if status >= 300:
+        raise urllib.error.HTTPError(request.full_url, status, "", headers, BytesIO(data))
+    class BufferedReply(BytesIO):
+        def __init__(self, body, status_code, response_headers):
+            super().__init__(body)
+            self.status = status_code
+            self.headers = response_headers
+
+    return BufferedReply(data, status, headers)
 
 
 def _http_response_mode(value: object) -> str:
@@ -1013,7 +1052,7 @@ def _apply_http_credentials(
         headers[name] = f"{prefix}{value}"
 
 
-def _mapped_http_request(request_spec: Dict[str, Any], context: object):
+def _mapped_http_request(request_spec: Dict[str, Any], context: object, *, check_only=False):
     input_mapping = request_spec.get("input_mapping", [])
     if input_mapping in (None, []):
         return str(request_spec.get("url") or ""), request_spec.get("body"), {}
@@ -1086,9 +1125,9 @@ def _mapped_http_request(request_spec: Dict[str, Any], context: object):
                     raise _HttpRequestBodyTooLarge()
         except (TypeError, ValueError, OverflowError, RecursionError, UnicodeError) as error:
             raise ConnectorExecutionError("http connector request.body must be JSON serializable") from error
-        body = _materialize_body_overlay(overlay)
+        body = None if check_only else _materialize_body_overlay(overlay)
     elif not body_mapped:
-        body = copy.deepcopy(original_body)
+        body = None if check_only else copy.deepcopy(original_body)
     return url, body, {
         "status": "applied" if mapped_keys else "skipped",
         "input_keys": mapped_keys,
@@ -1155,27 +1194,6 @@ def _query_string_value(value: object) -> str:
     )
 
 
-_MISSING = object()
-
-
-def _json_pointer_get(root: object, pointer: str):
-    current = root
-    for token in _json_pointer_tokens(pointer):
-        if isinstance(current, dict):
-            if token not in current:
-                return _MISSING
-            current = current[token]
-            continue
-        if isinstance(current, list):
-            index = bounded_array_index(token, len(current))
-            if index is None:
-                return _MISSING
-            current = current[index]
-            continue
-        return _MISSING
-    return current
-
-
 def _json_pointer_set_body(body: Dict[str, Any], pointer: str, value: object) -> None:
     tokens = _json_pointer_tokens(pointer)
     if not tokens or tokens[0] != "body" or len(tokens) < 2:
@@ -1190,10 +1208,6 @@ def _json_pointer_set_body(body: Dict[str, Any], pointer: str, value: object) ->
             raise ConnectorExecutionError(f"input mapping target parent is not an object: /body/{token}")
         current = existing
     current[tokens[-1]] = value
-
-
-def _json_pointer_tokens(pointer: str) -> List[str]:
-    return [part.replace("~1", "/").replace("~0", "~") for part in pointer.split("/")[1:]]
 
 
 def _input_key(source: str) -> str:

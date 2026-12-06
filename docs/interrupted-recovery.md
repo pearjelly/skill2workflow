@@ -211,7 +211,7 @@ scheduled request, then sends `SIGKILL` to the service before either response
 is persisted. Before any standby starts, `backup-readiness` and `backup`
 both refuse the unexpired lease. Once it expires, a verified backup retains
 both `running` executions, their active tickets, and the `claimed` dispatch
-without copying the lease. The audit guard refuses this backup for cutover.
+without copying the lease.
 A separate synthetic diagnostic copy takes over first: both runs become
 `interrupted`, the original dispatch becomes `uncertain`, and the existing
 read-only lookups find the original run IDs. The source remains unrecovered
@@ -233,13 +233,11 @@ text. An explicit `no_conclusion` review is recorded and audited separately;
 it leaves the dispatch uncertain and does not create a run.
 
 The drill stops that standby and verifies a second backup of the recovered
-workspace. The clean-audit guard refuses to publish because the crash left
-missing audit events in both interrupted runs. The offline scan of a separate
-diagnostic restore reports the same differences. The drill also starts this
-synthetic loopback copy, checks that the running service uses the copied
-workspace, and repeats the read-only lookups. The normal readiness checks
-pass but `service-go-live-check --require-clean-run-audit` blocks cutover
-because of the two runs with missing audit evidence. Both interrupted runs, the
+workspace. Checkpoints and audit evidence commit together in the unified
+database. The guarded restore succeeds and its offline audit scan reports three
+clean runs. The drill starts the synthetic loopback copy, verifies the workspace
+identity, repeats the read-only lookups, and requires a successful
+`service-go-live-check --require-clean-run-audit`. Both interrupted runs, the
 unconfirmed receipt, the uncertain dispatch and its review, and the waiting
 run are preserved. The original workspace and sealed backup are unchanged by
 the restore and inspection. Across the whole drill the provider sees one

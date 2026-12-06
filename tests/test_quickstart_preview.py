@@ -53,7 +53,7 @@ class QuickstartPreviewTests(TestCase):
             token = Mock(return_value='q' * 48)
             with patch('skill2workflow.connectors._open_http_request') as transport, \
                     patch('skill2workflow.connectors._apply_http_credentials') as credentials:
-                with patch('skill2workflow.schedules.RecurringScheduleStore._initialize') as scheduling:
+                with patch('skill2workflow.quickstart.RecurringScheduleStore') as scheduling:
                     report = initialize_quickstart_workspace(root, dry_run=True, token_factory=token, **options)
                 scheduling.assert_not_called()
                 self.assertTrue(report['ready'])
@@ -285,8 +285,7 @@ class QuickstartPreviewTests(TestCase):
             self.assertEqual(len(supplied['large']), 900000)
 
     def test_body_overlay_json_matches_runtime_serialization(self):
-        from skill2workflow.connectors import _mapped_http_request
-        from skill2workflow.quickstart import _BodyMappingOverlay, _body_overlay_json_chunks
+        from skill2workflow.connectors import _BodyMappingOverlay, _body_overlay_json_chunks, _mapped_http_request
         body = {'first': {'unchanged': '值\n'}, 'existing': 0, 'last': [1, True, None]}
         mappings = [{'from': '/input/a', 'to': '/body/first/new~1key'},
                     {'from': '/input/b', 'to': '/body/existing'},
@@ -303,6 +302,15 @@ class QuickstartPreviewTests(TestCase):
                          json.dumps(runtime_body, ensure_ascii=False))
         self.assertEqual(values['c'], {'prior': None})
         self.assertEqual(body['existing'], 0)
+
+    def test_review_checks_size_without_materializing_a_sendable_request_body(self):
+        from skill2workflow.preflight import _http_mapping_failure
+        from skill2workflow.quickstart import _require_http_mapping_values
+        request = {"url": "https://example.invalid", "input_mapping": [{"from": "/input/x", "to": "/body/x"}]}
+        workflow = {"nodes": [{"connector": {"id": "http", "request": request}}]}
+        with patch("skill2workflow.connectors._materialize_body_overlay", side_effect=AssertionError):
+            self.assertEqual(_http_mapping_failure(request, {"x": [1, 2]}), (None, None))
+            _require_http_mapping_values(workflow, {"x": [1, 2]})
 
     def test_oversized_body_size_check_stops_before_serializing_all_repeated_values(self):
         from skill2workflow.quickstart import _require_http_mapping_values

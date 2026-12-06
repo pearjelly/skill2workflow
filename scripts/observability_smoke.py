@@ -5,11 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import socket
 import subprocess
 import sys
-import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -23,6 +20,12 @@ if str(SRC) not in sys.path:
 from skill2workflow.control_plane import LocalControlPlane
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.skill2workflow_testing.service import (
+    linear_workflow,
+    available_port as _available_port,
+    start_service,
+    wait_until_ready as _wait_until_ready,
+)
 from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
 from skill2workflow.service import SERVICE_SCHEMA_VERSION
 from skill2workflow.telemetry import TELEMETRY_EVENT_SCHEMA_VERSION
@@ -122,7 +125,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
                 and any(line.startswith("skill2workflow_workflow_deadline_sweep_age_seconds ")
                         for line in second_metrics.splitlines())
             ),
-            "low_cardinality_labels": label_keys <= {"status", "route", "status_class"},
+            "low_cardinality_labels": label_keys <= {"status", "route", "status_class", "le"},
             "private_values_absent": all(
                 value not in combined_metrics and value not in serialized_logs
                 for value in private_values
@@ -150,34 +153,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
 
 
 def _start_service(config_path: Path):
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(SRC) + (
-        os.pathsep + environment["PYTHONPATH"] if environment.get("PYTHONPATH") else ""
-    )
-    return subprocess.Popen(
-        [sys.executable, "-m", "skill2workflow.cli", "service", "--config", str(config_path)],
-        cwd=str(ROOT),
-        env=environment,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-
-def _wait_until_ready(port: int, process) -> None:
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError("service stopped before readiness")
-        try:
-            request = urllib.request.Request(f"http://127.0.0.1:{port}/readyz", method="GET")
-            with urllib.request.urlopen(request, timeout=2) as response:
-                if response.status == 200:
-                    return
-        except OSError:
-            pass
-        time.sleep(0.05)
-    raise RuntimeError("service readiness timed out")
+    return start_service(config_path, capture_stdout=True)
 
 
 def _metrics(port: int, token=None):
@@ -234,28 +210,8 @@ def _metric_label_keys(metrics: str):
     return keys
 
 
-def _available_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": PRIVATE_WORKFLOW_ID,
-            "name": "Private observability fixture",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [{"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}],
-    }
+    return linear_workflow(PRIVATE_WORKFLOW_ID, "Private observability fixture")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,95 @@
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import IsolatedAsyncioTestCase
+
+from skill2workflow.control_plane import LocalControlPlane
+from skill2workflow.engine.worker_pool import WorkerPool
+from skill2workflow.triggers import TriggerIdempotencyError
+from tests.test_service import _approval_workflow
+
+
+class WorkerPoolTests(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.control = LocalControlPlane(Path(self.tmp.name), storage="sqlite", execution_owner="test-service")
+        self.control.publish_workflow(_approval_workflow())
+        self.pool = WorkerPool(self.control, workers=2)
+        self.addAsyncCleanup(self.pool.close)
+        self.request = {"workflow_id": "workflow_service_approval", "version": "0.1.0",
+                        "idempotency_key": "ticket.101", "input": {"team": "A"}}
+
+    async def test_submit_replay_wait_and_resume_use_original_run_and_gate(self):
+        a, b = await asyncio.gather(self.pool.submit_trigger(self.request), self.pool.submit_trigger(self.request))
+        self.assertEqual(a, b)
+        self.assertEqual(a["status"], "queued")
+        self.assertNotIn("input", a)
+        with self.assertRaises(TriggerIdempotencyError):
+            await self.pool.submit_trigger({**self.request, "input": {"team": "B"}})
+        await self.pool.start()
+        done = await self.pool.wait(a["job_id"], 3000)
+        self.assertEqual(done["result"]["run_status"], "waiting")
+        self.assertEqual(done["result"]["run_id"], a["run_id"])
+        resume = await self.pool.submit_resume(a["run_id"], True)
+        resumed = await self.pool.wait(resume["job_id"], 3000)
+        self.assertEqual(resumed["result"], {"run_id": a["run_id"], "status": "completed", "approved": True})
+
+    async def test_queued_job_reopens_or_cancels_before_starting_work(self):
+        job = await self.pool.submit_trigger(self.request)
+        await self.pool.close()
+        self.pool = WorkerPool(self.control, workers=1)
+        self.addAsyncCleanup(self.pool.close)
+        self.assertTrue(await self.pool.cancel_queued(job["run_id"]))
+        await self.pool.start()
+        self.assertEqual((await self.pool.get(job["job_id"]))["status"], "cancelled")
+        self.assertEqual(self.control.list_runs(), [])
+
+    async def test_votes_for_same_run_claim_in_order_across_workers(self):
+        check_concurrent_votes(self, self.pool.queue, self.pool.queue)
+
+    async def test_expired_claim_is_fenced_and_unknown_side_effect_never_replayed(self):
+        job = await self.pool.submit_trigger(self.request)
+        store = self.pool.queue
+        claimed, = store.claim("old-worker", 1, 10, now=100)
+        self.assertTrue(store.begin(claimed["job_id"], "old-worker", now=101))
+        store.recover(now=111)
+        self.assertEqual(store.claim("replacement", 1, 10, now=111), [])
+        self.assertEqual((await self.pool.get(job["job_id"]))["status"], "uncertain")
+        self.assertFalse(store.finish(job["job_id"], "old-worker", result={}, now=112))
+
+    async def test_signal_and_persisted_timer_run_through_queue_after_restart(self):
+        from tests.test_engine_checkpoints import chain
+        from skill2workflow.api.identity import bound_identity
+        flow = chain([{"id": "s", "title": "S", "type": "wait_signal", "signal": "go"},
+                      {"id": "t", "title": "T", "type": "timer", "delay_ms": 20}])
+        self.control.publish_workflow(flow)
+        with bound_identity(actor_id="alice", tenant_id="west", trace_id="trace"):
+            trigger = await self.pool.submit_trigger({"workflow_id": "flow", "version": "1"})
+        await self.pool.start()
+        await self.pool.wait(trigger["job_id"], 3000)
+        state = self.control.get_run(trigger["run_id"])
+        self.assertEqual(state["execution"]["identity"]["actor_id"], "alice")
+        signal = await self.pool.submit_signal(state["run_id"], "go", {"ok": True}, state["execution"]["wait"]["sequence"])
+        self.assertEqual((await self.pool.wait(signal["job_id"], 3000))["result"]["status"], "waiting")
+        await self.pool.close()
+        self.pool = WorkerPool(self.control, workers=1)
+        self.addAsyncCleanup(self.pool.close)
+        await self.pool.start()
+        for _ in range(100):
+            if self.control.get_run(state["run_id"])["status"] == "completed":
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual(self.control.get_run(state["run_id"])["status"], "completed")
+
+
+def check_concurrent_votes(test, first, replica):
+    one, two, other = [first.enqueue("resume", run, {}, "vote-" + actor, actor)
+                       for run, actor in (("run_gate", "alice"), ("run_gate", "bob"), ("run_other", "carl"))]
+    claimed = first.claim("first", 3, 60)
+    test.assertEqual({j["job_id"] for j in claimed}, {one["job_id"], other["job_id"]})
+    test.assertEqual(replica.claim("second", 3, 60), [])
+    test.assertTrue(first.begin(one["job_id"], "first"))
+    test.assertEqual(replica.claim("second", 3, 60), [])
+    test.assertTrue(first.finish(one["job_id"], "first", result={}))
+    test.assertEqual([j["job_id"] for j in replica.claim("second", 3, 60)], [two["job_id"]])

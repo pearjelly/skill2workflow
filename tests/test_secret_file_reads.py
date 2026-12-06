@@ -39,6 +39,22 @@ def _after_first_read(path, action):
 
 
 class SecretFileReadTests(TestCase):
+    def test_ingress_cache_reuses_only_the_same_private_file_identity(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "token"
+            _private_file(path, b"a" * 48)
+            auth = FileBearerTokenAuthenticator(path)
+            with patch("skill2workflow.service.read_service_bearer_token", wraps=read_service_bearer_token) as read:
+                for _ in range(2):
+                    self.assertTrue(auth.authenticate("Bearer " + "a" * 48)[0])
+                self.assertEqual(read.call_count, 0)
+                path.chmod(0o644)
+                self.assertFalse(auth.is_ready())
+                path.unlink()
+                _private_file(path, b"b" * 48)
+                self.assertFalse(auth.authenticate("Bearer " + "a" * 48)[0])
+                self.assertTrue(auth.authenticate("Bearer " + "b" * 48)[0])
+
     def test_inflight_ingress_rotation_refuses_the_decision_then_accepts_fresh_token(self):
         with TemporaryDirectory() as tmp, _service(Path(tmp)) as (service, runtime, waiting, config):
             token_file = config.auth_token_file
@@ -55,6 +71,7 @@ class SecretFileReadTests(TestCase):
                 changes.append(True)
 
             def authenticate_during_rotation(header):
+                os.utime(token_file, ns=(1, 1))  # Force a cache miss.
                 with _after_first_read(token_file, rotate):
                     return original_auth(header)
 
@@ -123,6 +140,7 @@ class SecretFileReadTests(TestCase):
                 old = b"a" * 48
                 _private_file(path, old)
                 auth = FileBearerTokenAuthenticator(path)
+                os.utime(path, ns=(2, 2))  # Force a cache miss before injecting the in-flight mutation.
                 inode = path.stat().st_ino
 
                 def modify(change=change, old=old, path=path):

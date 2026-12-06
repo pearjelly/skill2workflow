@@ -103,7 +103,7 @@ class TriggerRunReviewTests(TestCase):
                     self.assertEqual((code, errors), (0, ''))
                     self.assertEqual(json.loads(out), {
                         'schema_version': 'skill2workflow-trigger-run-review-0.1.0', 'run_id': run['run_id'],
-                        'workflow_id': WORKFLOW, 'workflow_version': VERSION, 'run_status': 'completed',
+                        'workflow_id': WORKFLOW, 'workflow_version': VERSION, 'run_status': 'running',
                     })
                     self.assertNotIn(INPUT['record'], out)
                     self.assertNotIn('recover', out)
@@ -165,7 +165,7 @@ class TriggerRunReviewTests(TestCase):
             self.assertIsNone(kept.lookup_trigger_run(_request(key='old')))
             self.assertEqual(kept.lookup_trigger_run(_request())['run_id'], recent['run_id'])
             self.assertEqual(control.lookup_trigger_run(_request(key='old'))['run_id'], old['run_id'])
-            with closing(sqlite3.connect(retained / 'runs.sqlite3')) as connection:
+            with closing(sqlite3.connect(retained / 'state.sqlite3')) as connection:
                 self.assertEqual(connection.execute('select count(*) from trigger_run_bindings').fetchone()[0], 1)
 
     def test_find_run_rejects_wrong_response_and_never_submits(self):

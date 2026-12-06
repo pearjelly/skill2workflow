@@ -62,6 +62,20 @@ external effect did or did not occur merely from a failed dispatch.
 
 The public JSON Schema is [`schemas/recurring-schedule-0.2.0.schema.json`](../schemas/recurring-schedule-0.2.0.schema.json).
 
+### Cron calendars
+
+Use `skill2workflow-schedule-0.3.0` for a calendar definition. Supply `cron` and `timezone` in the `schedule` object, omitting `interval_seconds`. All other author-controlled fields and trigger inputs follow the interval contract. For example, `"cron": "15 9 * * MON-FRI", "timezone": "Asia/Shanghai"` runs at 09:15 local time on weekdays. Each expression has five standard fields. Numeric ranges, lists, steps and English weekday/month abbreviations are supported.
+
+The first occurrence is the first matching instant at or after `starts_at`. The durable cursor and occurrence key use UTC. A local time inside a daylight-saving gap fires at the first valid instant after the gap. A repeated local time in a fall-back fold yields two distinct UTC occurrences. Calendar edits preserve the pending occurrence. The new expression controls subsequent occurrences. Redacted responses include `cron`, `timezone` and an `interval_seconds` value of zero.
+
+`jitter_seconds` sets a stable per-schedule delay of up to 59 seconds. The scheduler hashes the schedule ID to select the delay within this range. The stored UTC cursor includes that delay. Editing the jitter shifts the pending cursor by the change in delay.
+
+`concurrency_policy` defaults to `allow`. With `forbid`, an earlier active run skips the new occurrence. With `replace`, the dispatcher requests cancellation of the earlier runs and admits the replacement once all have reached a terminal state. A cancellation still in progress skips that occurrence. Both guarded policies fence an unresolved earlier claim with unknown effects.
+
+The service waits for the earliest enabled UTC cursor. An operator edit wakes the scheduling thread after commit. A scheduler owner observes edits from another process on its next lease renewal.
+
+[Calendar schedule JSON Schema](../schemas/recurring-schedule-0.3.0.schema.json)
+
 ## Missed-run Policy
 
 Every schedule declares `missed_run_policy`:
@@ -122,6 +136,10 @@ restart recovery into one unbounded lease-held write or unbounded source read.
 The `uncertain` transition never authorizes an automatic retry.
 
 This design suppresses duplicate claims in one SQLite state directory, but it is not exactly-once. A crash can leave execution outcome uncertain, and a downstream system can still accept a duplicate if an operator retries. Use provider-native idempotency for effectful connectors and treat `schedule-dispatches` as the recovery ledger.
+
+## Failed dispatches
+
+`skill2workflow schedule-dispatches --state-dir STATE --dead-letters` lists the newest 100 unacknowledged trigger failures. Use `--schedule-id` and `--limit` to narrow the list. After reviewing a failure, `skill2workflow schedule-dispatches --state-dir STATE --acknowledge DISPATCH_ID` stores the acknowledgement timestamp. The original failure remains visible in the dispatch ledger.
 
 ## SQLite Lease And Standby
 
@@ -389,7 +407,7 @@ PYTHONPATH=src python3 -m skill2workflow.cli schedule-run-due \
   --now 2026-08-11T00:00:00Z
 ```
 
-The legacy `skill2workflow-schedule-0.1.0` format remains a local one-shot JSON schedule for evaluation and compatibility. Each one-shot document is capped at a fixed 2 MiB UTF-8 envelope on save and every read path; an oversized or growing file fails closed before JSON normalization. The long-running service dispatches only the durable `0.2.0` SQLite contract.
+The legacy `skill2workflow-schedule-0.1.0` format remains a local one-shot JSON schedule for evaluation and compatibility. Each one-shot document is capped at a fixed 2 MiB UTF-8 envelope on save and every read path; an oversized or growing file fails closed before JSON normalization. The long-running service dispatches the durable interval and calendar SQLite contracts.
 
 New recurring definitions, including remote creates, reject an id already
 occupied by a one-shot file, even if that file is corrupt or a dangling
@@ -425,4 +443,4 @@ The smoke starts and stops real authenticated service processes and proves recur
 
 ## Deferred Boundaries
 
-Loop 43 does not add cron expressions, calendars, time-zone daylight-saving rules, distributed queues, network-filesystem locking, multi-tenant scheduler isolation, automatic retry of uncertain effects, dispatch retention, or exactly-once execution. Backup/restore, schema migration, bounded observability, and offline terminal-record retention are documented separately; automatic retention scheduling and broader fault-drill evidence remain Production Baseline work.
+Loop 43 does not add distributed queues, network-filesystem locking, multi-tenant scheduler isolation, automatic retry of uncertain effects, dispatch retention, or exactly-once execution. Backup/restore, schema migration, bounded observability, and offline terminal-record retention are documented separately; automatic retention scheduling and broader fault-drill evidence remain Production Baseline work.

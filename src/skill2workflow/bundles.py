@@ -19,7 +19,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Dict, Optional, Tuple
 
 from ._atomic_publish import publish_new_file, staged_file
-from ._json_values import unique_json_object
+from .ops.bundle import file_manifest, parse_member, workflow_manifest
 from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from .compiler import validate_workflow_structured
 from .secret_hygiene import scan_json_value
@@ -35,7 +35,6 @@ MAX_BUNDLE_MEMBER_BYTES = MAX_WORKFLOW_ARTIFACT_BYTES
 MAX_BUNDLE_TOTAL_MEMBER_BYTES = 4 * 1024 * 1024
 MAX_BUNDLE_MEMBERS = 2
 _BUNDLE_MEMBERS = ("manifest.json", "workflow.json")
-_READ_CHUNK_BYTES = 64 * 1024
 
 
 def create_workflow_bundle(
@@ -53,27 +52,13 @@ def create_workflow_bundle(
 
     _validate_bundle_workflow(workflow)
     workflow_bytes = _canonical_json_bytes(workflow, "workflow artifact")
-    workflow_digest = _sha256(workflow_bytes)
-    metadata = workflow.get("workflow", {})
-    connectors = _connector_ids(workflow)
+    member = file_manifest("workflow.json", workflow_bytes)
+    metadata = workflow_manifest(workflow, member)
     manifest = {
         "schema_version": BUNDLE_SCHEMA_VERSION,
-        "workflow": {
-            "id": str(metadata.get("id") or ""),
-            "version": str(metadata.get("version") or ""),
-            "schema_version": str(workflow.get("schema_version") or ""),
-            "status": str(metadata.get("status") or ""),
-            "bytes": len(workflow_bytes),
-            "sha256": workflow_digest,
-        },
-        "files": [
-            {
-                "path": "workflow.json",
-                "bytes": len(workflow_bytes),
-                "sha256": workflow_digest,
-            }
-        ],
-        "connectors": connectors,
+        "workflow": metadata,
+        "files": [member],
+        "connectors": _connector_ids(workflow),
         "secret_hygiene": {"status": "passed", "findings": 0},
     }
     manifest_bytes = _canonical_json_bytes(manifest, "bundle manifest")
@@ -102,7 +87,7 @@ def create_workflow_bundle(
         "valid": True,
         "workflow_id": str(metadata.get("id") or ""),
         "workflow_version": str(metadata.get("version") or ""),
-        "workflow_sha256": workflow_digest,
+        "workflow_sha256": member["sha256"],
         "bundle_bytes": len(archive_bytes),
         "members": list(_BUNDLE_MEMBERS),
     }
@@ -123,16 +108,7 @@ def _new_verification_report() -> Dict[str, object]:
 def _finalize_verification_report(
     report: Dict[str, object], workflow: Dict[str, object]
 ) -> Dict[str, object]:
-    metadata = workflow.get("workflow", {})
-    workflow_digest = report.pop("_workflow_sha256")
-    report["workflow"] = {
-        "id": str(metadata.get("id") or ""),
-        "version": str(metadata.get("version") or ""),
-        "schema_version": str(workflow.get("schema_version") or ""),
-        "status": str(metadata.get("status") or ""),
-        "bytes": report.pop("_workflow_bytes"),
-        "sha256": workflow_digest,
-    }
+    report["workflow"] = workflow_manifest(workflow, report.pop("_member"))
     report["valid"] = True
     report["errors"] = []
     return report
@@ -155,28 +131,11 @@ def verify_workflow_bundle(bundle: Path) -> Dict[str, object]:
     report["bundle_bytes"] = len(raw)
     report["bundle_sha256"] = _sha256(raw)
     try:
-        with zipfile.ZipFile(io.BytesIO(raw), "r"):
-            pass
-    except zipfile.BadZipFile:
-        report["errors"] = [{"code": "bundle_unreadable", "path": "$"}]
-        return report
-
-    try:
         inspected = _inspect_bundle(raw, report)
-    except (
-        OSError,
-        ValueError,
-        UnicodeDecodeError,
-        json.JSONDecodeError,
-        zipfile.BadZipFile,
-        NotImplementedError,
-        RuntimeError,
-        EOFError,
-        TypeError,
-        KeyError,
-        AttributeError,
-        RecursionError,
-    ):
+    except _BundleUnreadable:
+        _invalid(report, "bundle_unreadable", "$")
+        return report
+    except _ARCHIVE_ERRORS:
         _invalid(report, "invalid_archive", "$")
         return report
 
@@ -250,20 +209,7 @@ def _read_inspected_contents(
         report["bundle_bytes"] = len(raw)
         report["bundle_sha256"] = _sha256(raw)
         inspected = _inspect_bundle(raw, report, draft_review=draft_review)
-    except (
-        OSError,
-        ValueError,
-        UnicodeDecodeError,
-        json.JSONDecodeError,
-        zipfile.BadZipFile,
-        NotImplementedError,
-        RuntimeError,
-        EOFError,
-        TypeError,
-        KeyError,
-        AttributeError,
-        RecursionError,
-    ) as error:
+    except _ARCHIVE_ERRORS as error:
         raise ValueError("workflow bundle verification failed") from error
     if inspected is None:
         raise ValueError("workflow bundle verification failed")
@@ -363,10 +309,20 @@ def _compare_verified_bundles(from_bundle, to_bundle, expected_from_bundle_sha25
     return result, from_workflow, to_workflow
 
 
-def _inspect_bundle(raw: bytes, report: Dict[str, object], *, draft_review: bool = False) -> Optional[Tuple[Dict[str, object], bytes]]:
-    archive = zipfile.ZipFile(io.BytesIO(raw), "r")
+class _BundleUnreadable(ValueError):
+    pass
 
+
+_ARCHIVE_ERRORS = (OSError, ValueError, zipfile.BadZipFile, RuntimeError, EOFError, TypeError, KeyError, AttributeError)
+
+
+def _inspect_bundle(raw: bytes, report: Dict[str, object], *, draft_review: bool = False) -> Optional[Tuple[Dict[str, object], bytes]]:
     try:
+        archive = zipfile.ZipFile(io.BytesIO(raw), "r")
+    except zipfile.BadZipFile as error:
+        raise _BundleUnreadable() from error
+
+    with archive:
         infos = archive.infolist()
         report["members"] = len(infos)
         if len(infos) > MAX_BUNDLE_MEMBERS:
@@ -391,12 +347,13 @@ def _inspect_bundle(raw: bytes, report: Dict[str, object], *, draft_review: bool
             )
 
         try:
-            manifest = _parse_object(member_data["manifest.json"])
-            workflow = _parse_object(member_data["workflow.json"])
+            manifest = parse_member(member_data["manifest.json"])
+            workflow = parse_member(member_data["workflow.json"])
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
             return _invalid(report, "invalid_json", "$")
 
-        manifest_error = _validate_manifest(manifest, workflow, member_data["workflow.json"])
+        member = file_manifest("workflow.json", member_data["workflow.json"])
+        manifest_error = _validate_manifest(manifest, workflow, member)
         if manifest_error:
             return _invalid(report, manifest_error[0], manifest_error[1])
         document = workflow
@@ -415,11 +372,8 @@ def _inspect_bundle(raw: bytes, report: Dict[str, object], *, draft_review: bool
         if findings:
             return _invalid(report, "secret_like_value", "$.workflow")
 
-        report["_workflow_bytes"] = len(member_data["workflow.json"])
-        report["_workflow_sha256"] = _sha256(member_data["workflow.json"])
+        report["_member"] = member
         return workflow, member_data["workflow.json"]
-    finally:
-        archive.close()
 
 
 def _validate_bundle_workflow(workflow: object) -> None:
@@ -487,70 +441,22 @@ def _check_output_path(path: Path, *, overwrite: bool) -> None:
 
 
 def _read_bundle_bytes(path: Path) -> bytes:
-    before = path.lstat()
-    if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
-        raise ValueError("workflow bundle must be a regular non-symlink file")
-    if before.st_size > MAX_BUNDLE_ARCHIVE_BYTES:
-        raise ValueError(f"workflow bundle exceeds {MAX_BUNDLE_ARCHIVE_BYTES} bytes")
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(path, flags)
-    try:
-        opened = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(opened.st_mode)
-            or opened.st_dev != before.st_dev
-            or opened.st_ino != before.st_ino
-        ):
-            raise ValueError("workflow bundle changed while being read")
-        chunks = []
-        remaining = MAX_BUNDLE_ARCHIVE_BYTES + 1
-        while remaining:
-            chunk = os.read(descriptor, min(_READ_CHUNK_BYTES, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        raw = b"".join(chunks)
-        if len(raw) > MAX_BUNDLE_ARCHIVE_BYTES:
-            raise ValueError(f"workflow bundle exceeds {MAX_BUNDLE_ARCHIVE_BYTES} bytes")
-        after = path.lstat()
-        if after.st_dev != before.st_dev or after.st_ino != before.st_ino:
-            raise ValueError("workflow bundle changed while being read")
-        if after.st_size > MAX_BUNDLE_ARCHIVE_BYTES:
-            raise ValueError(f"workflow bundle exceeds {MAX_BUNDLE_ARCHIVE_BYTES} bytes")
-        return raw
-    finally:
-        os.close(descriptor)
+    from .security.safe_io import read_stable_regular_file
+    return read_stable_regular_file(path, label="workflow bundle", max_bytes=MAX_BUNDLE_ARCHIVE_BYTES,
+                                    oversized_message=f"workflow bundle exceeds {MAX_BUNDLE_ARCHIVE_BYTES} bytes",
+                                    owner_only=False, preserve_os_errors=True)
 
 
 def _read_member_bounded(archive: zipfile.ZipFile, info: zipfile.ZipInfo, limit: int) -> bytes:
     with archive.open(info, "r") as handle:
-        chunks = []
-        remaining = limit + 1
-        while remaining:
-            chunk = handle.read(min(_READ_CHUNK_BYTES, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        raw = b"".join(chunks)
+        raw = handle.read(limit + 1)
     if len(raw) > limit:
         raise ValueError("bundle member exceeds size limit")
     return raw
 
 
-def _parse_object(raw: bytes) -> Dict[str, object]:
-    value = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant,
-                       object_pairs_hook=unique_json_object)
-    if not isinstance(value, dict):
-        raise ValueError("bundle JSON member must be an object")
-    return value
-
-
 def _validate_manifest(
-    manifest: Dict[str, object], workflow: Dict[str, object], workflow_bytes: bytes
+    manifest: Dict[str, object], workflow: Dict[str, object], member: dict
 ) -> Optional[Tuple[str, str]]:
     if set(manifest) != {
         "schema_version",
@@ -577,23 +483,9 @@ def _validate_manifest(
     actual_meta = workflow.get("workflow")
     if not isinstance(actual_meta, dict):
         return "invalid_workflow", "$.workflow"
-    expected = {
-        "id": str(actual_meta.get("id") or ""),
-        "version": str(actual_meta.get("version") or ""),
-        "schema_version": str(workflow.get("schema_version") or ""),
-        "status": str(actual_meta.get("status") or ""),
-        "bytes": len(workflow_bytes),
-        "sha256": _sha256(workflow_bytes),
-    }
-    if workflow_meta != expected:
+    if workflow_meta != workflow_manifest(workflow, member):
         return "manifest_workflow_mismatch", "$.manifest.workflow"
-    files = manifest.get("files")
-    expected_file = {
-        "path": "workflow.json",
-        "bytes": len(workflow_bytes),
-        "sha256": _sha256(workflow_bytes),
-    }
-    if files != [expected_file]:
+    if manifest.get("files") != [member]:
         return "manifest_files_mismatch", "$.manifest.files"
     expected_connectors = _connector_ids(workflow)
     if manifest.get("connectors") != expected_connectors:
@@ -661,7 +553,3 @@ def _is_absolute_local_source_path(reference: str) -> bool:
         or PureWindowsPath(reference).is_absolute()
         or reference.lower().startswith("file://")
     )
-
-
-def _reject_json_constant(value: str):
-    raise ValueError("bundle JSON must contain finite values")

@@ -86,15 +86,15 @@ class InterruptedRunRecoveryTests(TestCase):
                       "scheduled_find_run_text_guides_recovery", "scheduled_lookup_read_only",
                       "scheduled_review_does_not_replay", "scheduled_provider_called_once"):
             self.assertIs(evidence["checks"][check], True)
-        for check in ("post_crash_backup_verified", "audit_guard_refused_crash_gap",
+        for check in ("post_crash_backup_verified", "guarded_restore_verified_atomic_audit",
                       "restored_offline_audit_preserved", "diagnostic_service_matches_restored_workspace",
-                      "diagnostic_go_live_audit_blocks_cutover",
+                      "diagnostic_go_live_verified_atomic_audit",
                       "restored_trigger_lookup_preserved", "restored_dispatch_lookup_preserved",
                       "restored_recovery_state_preserved", "diagnostic_restore_left_source_unchanged",
                       "diagnostic_restore_did_not_replay"):
             self.assertIs(evidence["checks"].get(check), True, check)
         for check in ("cold_backup_blocked_while_lease_live", "cold_backup_verified_after_lease_expired",
-                      "cold_restore_preserved_unrecovered_state", "cold_restore_guard_refused_crash_gap",
+                      "cold_restore_preserved_unrecovered_state", "cold_guarded_restore_verified_atomic_audit",
                       "cold_restore_first_takeover_fenced_both_runs", "cold_restore_claim_became_uncertain",
                       "cold_restore_lookups_preserved", "cold_restore_did_not_change_source_or_replay"):
             self.assertIs(evidence["checks"].get(check), True, check)
@@ -449,8 +449,8 @@ class InterruptedRunRecoveryTests(TestCase):
                     service.scheduler.dispatcher.control_plane.executor.execution_owner,
                     owner,
                 )
-                self.assertFalse(service._server.daemon_threads)
-                self.assertTrue(service._server.block_on_close)
+                self.assertEqual(service._server.socket.getsockname(), service.server_address)
+                self.assertGreater(service.server_address[1], 0)
             finally:
                 service._server.server_close()
 
@@ -622,20 +622,20 @@ class InterruptedRunRecoveryTests(TestCase):
             create_state_backup(state_dir, backup)
             verify_state_backup(backup)
             restore_state_backup(backup, restored)
-            with closing(sqlite3.connect(restored / "runs.sqlite3")) as connection, connection:
+            with closing(sqlite3.connect(restored / "state.sqlite3")) as connection, connection:
                 row = connection.execute(
                     "select status from run_executions where run_id = ?",
                     (waiting["run_id"],),
                 ).fetchone()
 
-            with closing(sqlite3.connect(state_dir / "runs.sqlite3")) as connection, connection:
+            with closing(sqlite3.connect(state_dir / "state.sqlite3")) as connection, connection:
                 connection.execute("drop table run_executions")
                 connection.execute("create table run_executions (run_id text)")
                 connection.commit()
             with self.assertRaisesRegex(ValueError, "incompatible layout"):
                 inspect_state_backup_readiness(state_dir, require_stopped=False)
 
-            with closing(sqlite3.connect(state_dir / "runs.sqlite3")) as connection, connection:
+            with closing(sqlite3.connect(state_dir / "state.sqlite3")) as connection, connection:
                 connection.execute("drop table run_executions")
                 connection.execute(
                     """

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import os
 import re
 import stat
 from pathlib import Path
 from typing import Dict, Optional
 
+from .ops.bootstrap import write_new_file
 from .service import ServiceConfig, _read_service_config_payload, parse_service_config
 
 
@@ -35,37 +35,16 @@ def write_systemd_service_unit(
     """
 
     config_file, payload = _read_private_service_config(config_path)
-    loaded = parse_service_config(payload)
-    config = ServiceConfig(
-        host=loaded.host,
-        port=loaded.port,
-        state_dir=_private_directory(loaded.state_dir, "service state directory"),
-        storage=loaded.storage,
-        auth_token_file=_private_regular_file(
-            loaded.auth_token_file,
-            "service auth token",
-        ),
-        credential_dir=_private_directory(
-            loaded.credential_dir,
-            "service credential directory",
-        ),
-        backup_parent_dir=(
-            _private_directory(loaded.backup_parent_dir, "service backup parent directory")
-            if loaded.backup_parent_dir is not None
-            else None
-        ),
-        http_allowed_origins=loaded.http_allowed_origins,
-        recurring_dispatch_enabled=loaded.recurring_dispatch_enabled,
-    )
+    config = parse_service_config(payload)
     unit_file = _new_unit_file(output_path)
     user = _identity(service_user, "service user")
     group = _identity(service_group or user, "service group")
     command = _regular_executable(executable)
-    _validate_unit_paths(config_file, config, command)
+    writable, protected = _unit_paths(config_file, config, command)
     rendered = _render_unit(
         unit_name=unit_file.name,
         config_file=config_file,
-        config=config,
+        writable=writable, protected=protected,
         service_user=user,
         service_group=group,
         executable=command,
@@ -79,7 +58,7 @@ def write_systemd_service_unit(
         "service_user": user,
         "service_group": group,
         "config_file": str(config_file),
-        "state_dir": str(config.state_dir),
+        "state_dir": str(writable[0]),
     }
 
 
@@ -186,37 +165,36 @@ def _regular_executable(path: Path) -> Path:
         raise ValueError("service executable must be a regular executable file") from error
 
 
-def _validate_unit_paths(config_file: Path, config: ServiceConfig, executable: Path) -> None:
-    values = {
-        "service config": config_file,
-        "service state directory": config.state_dir,
-        "service auth token": config.auth_token_file,
-        "service credential directory": config.credential_dir,
-        "service executable": executable,
-    }
-    if config.backup_parent_dir is not None:
-        values["service backup parent directory"] = config.backup_parent_dir
-    for label, path in values.items():
-        _unit_argument(label, path)
-
+def _unit_paths(config_file: Path, config: ServiceConfig, executable: Path):
     if config.port == 0:
         raise ValueError("service config port must be nonzero for a supervised service")
-
-    writable = config.state_dir
-    for label, protected in (
-        ("service config", config_file),
-        ("service auth token", config.auth_token_file),
-        ("service credential directory", config.credential_dir),
-        ("service executable", executable),
-    ):
-        if _paths_overlap(writable, protected):
-            raise ValueError(f"{label} must not overlap the writable service state directory")
-    if config.backup_parent_dir is not None and _paths_overlap(
-        writable, config.backup_parent_dir
-    ):
-        raise ValueError(
-            "service backup parent directory must not overlap the writable service state directory"
-        )
+    writable = [_private_directory(config.state_dir, "service state directory")]
+    protected = [("service config", config_file), ("service auth token", _private_regular_file(config.auth_token_file, "service auth token")),
+                 ("service credential directory", _private_directory(config.credential_dir, "service credential directory"))]
+    if config.backup_parent_dir:
+        protected.append(("service backup parent directory", _private_directory(config.backup_parent_dir, "service backup parent directory")))
+    files = [config.access_file, config.adapters_file, config.notifications_file, config.postgres_dsn_file]
+    if config.access_file:
+        from .api.auth import Access, private_json
+        policy = Access.model_validate(private_json(config.access_file))
+        for workspace in policy.workspaces.values():
+            writable.append(_private_directory(workspace.state_dir, "tenant state directory"))
+            protected.append(("tenant credential directory", _private_directory(workspace.credential_dir, "tenant credential directory")))
+            files.extend([workspace.adapters_file, workspace.notifications_file])
+        files.extend(key.token_file for key in policy.keys)
+        if policy.oidc:
+            files.append(policy.oidc.jwks_file)
+    protected.extend(("service private configuration", _private_regular_file(path, "service private configuration"))
+                     for path in files if path)
+    for i, state in enumerate(writable):
+        _unit_argument("service state directory", state)
+        if any(_paths_overlap(state, peer) for peer in writable[:i]):
+            raise ValueError("tenant state directories must be disjoint")
+        for label, path in [*protected, ("service executable", executable)]:
+            _unit_argument(label, path)
+            if _paths_overlap(state, path):
+                raise ValueError(f"{label} must not overlap the writable service state directory")
+    return writable, [path for _, path in protected]
 
 
 def _unit_argument(label: str, path: Path) -> str:
@@ -229,23 +207,15 @@ def _unit_argument(label: str, path: Path) -> str:
 
 
 def _paths_overlap(first: Path, second: Path) -> bool:
-    try:
-        first.relative_to(second)
-        return True
-    except ValueError:
-        pass
-    try:
-        second.relative_to(first)
-        return True
-    except ValueError:
-        return False
+    return first.is_relative_to(second) or second.is_relative_to(first)
 
 
 def _render_unit(
     *,
     unit_name: str,
     config_file: Path,
-    config: ServiceConfig,
+    writable: list[Path],
+    protected: list[Path],
     service_user: str,
     service_group: str,
     executable: Path,
@@ -253,16 +223,6 @@ def _render_unit(
     """Return a deterministic unit with no credential values or environment."""
 
     config_value = _unit_argument("service config", config_file)
-    state_value = _unit_argument("service state directory", config.state_dir)
-    token_value = _unit_argument("service auth token", config.auth_token_file)
-    credential_value = _unit_argument(
-        "service credential directory", config.credential_dir
-    )
-    backup_value = (
-        _unit_argument("service backup parent directory", config.backup_parent_dir)
-        if config.backup_parent_dir is not None
-        else ""
-    )
     executable_value = _unit_argument("service executable", executable)
     return "\n".join(
         (
@@ -308,9 +268,8 @@ def _render_unit(
             "SystemCallArchitectures=native",
             "CapabilityBoundingSet=",
             "AmbientCapabilities=",
-            f"ReadWritePaths={state_value}",
-            f"ReadOnlyPaths={config_value} {token_value} {credential_value}"
-            + (f" {backup_value}" if backup_value else ""),
+            "ReadWritePaths=" + " ".join(map(str, writable)),
+            "ReadOnlyPaths=" + " ".join(map(str, protected)),
             "",
             "[Install]",
             "WantedBy=multi-user.target",
@@ -320,22 +279,9 @@ def _render_unit(
 
 
 def _write_new_unit(path: Path, content: str) -> None:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
     try:
-        descriptor = os.open(path, flags, 0o644)
+        write_new_file(path, content, mode=0o644)
     except FileExistsError as error:
         raise ValueError("systemd unit output must not already exist") from error
     except OSError as error:
         raise ValueError("systemd unit output could not be created") from error
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            descriptor = -1
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-            os.fchmod(handle.fileno(), 0o644)
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)

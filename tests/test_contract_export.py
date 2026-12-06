@@ -1,0 +1,107 @@
+import json
+from pathlib import Path
+from unittest import TestCase
+
+from skill2workflow.api.app import create_app
+
+
+class ExportedContractTests(TestCase):
+    def test_published_openapi_matches_runtime_including_execution_and_authoring(self):
+        import hashlib
+        from skill2workflow.api.__main__ import openapi_bytes
+        wire = openapi_bytes()
+        stored = (Path(__file__).resolve().parents[1] / "schemas/openapi.sha256").read_text().strip()
+        self.assertEqual(hashlib.sha256(wire).hexdigest(), stored)
+        schema = json.loads(wire)
+        self.assertEqual(schema["openapi"], "3.1.0")
+        for path in ("/api/v1/skill-compiles", "/api/v1/triggers/{workflow_id}/{version}", "/api/v1/workflow-validations"):
+            self.assertIn("requestBody", schema["paths"][path]["post"])
+        self.assertIn("bearer", schema["components"]["securitySchemes"]["Bearer"]["scheme"])
+
+    def test_offline_openapi_export_matches_the_service_and_works_without_a_listener(self):
+        import subprocess
+        import sys
+        completed = subprocess.run([sys.executable, "-m", "skill2workflow.api"], capture_output=True, check=True)
+        self.assertEqual(json.loads(completed.stdout), create_app().openapi())
+
+    def test_read_only_definition_excludes_actions_inputs_and_credential_handles(self):
+        from fastapi.testclient import TestClient
+        from tempfile import TemporaryDirectory
+        from tests.test_service import _service_config, _approval_workflow, AUTH_TOKEN
+        from skill2workflow.service import RuntimeService
+        with TemporaryDirectory() as tmp:
+            runtime = RuntimeService(_service_config(Path(tmp)))
+            self.addCleanup(runtime._server.server_close)
+            dsl = _approval_workflow()
+            dsl["nodes"][0]["metadata"] = {"sensitive": "not-shared"}
+            runtime.control_plane.publish_workflow(dsl)
+            path = "/api/v1/workflow-definitions/workflow_service_approval/0.1.0"
+            with TestClient(create_app(runtime)) as http:
+                self.assertEqual(http.get(path).status_code, 401)
+                response = http.get(path, headers={"Authorization": "Bearer " + AUTH_TOKEN})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["entry"], dsl["entry"])
+                self.assertNotIn("not-shared", response.text)
+                self.assertEqual(http.get("/examples/workflows/approval-flow.workflow.json").status_code, 200)
+
+    def test_v3_node_kinds_inherit_the_same_field_contract(self):
+        from skill2workflow.domain.schema import workflow_schema
+        from jsonschema import Draft202012Validator
+        schema = workflow_schema("0.3.0")
+        variants = schema["$defs"]["node"]["oneOf"]
+        for variant in variants:
+            definition = schema["$defs"][variant["$ref"].split("/")[-1]]
+            self.assertIn({"$ref": "#/$defs/node_fields"}, definition["allOf"])
+            self.assertNotIn("timeout_ms", definition["properties"])
+        common = schema["$defs"]["node_fields"]
+        self.assertIn("id", common["required"])
+        self.assertEqual(common["properties"]["timeout_ms"]["maximum"], 86400000)
+        Draft202012Validator.check_schema(schema)
+
+    def test_dag_node_schema_rejects_missing_or_unbounded_fanout_before_execution(self):
+        from pydantic import ValidationError
+        from skill2workflow.domain.dsl import WorkflowV3
+        from tests.test_dag_runner import dag
+        from jsonschema import Draft202012Validator
+        schema = Draft202012Validator(WorkflowV3.model_json_schema(by_alias=True))
+        for group, field, invalid in (("parallel", "branches", [5]), ("parallel", "max_concurrency", 65),
+                                      ("for_each", "max_items", 0), ("for_each", "items", "/credentials/key")):
+            flow = dag(group)
+            self.assertTrue(schema.is_valid(flow))
+            flow["nodes"][1][field] = invalid
+            with self.subTest(group=group, field=field):
+                self.assertFalse(schema.is_valid(flow))
+                with self.assertRaises(ValidationError):
+                    WorkflowV3.model_validate(flow)
+
+    def test_explicit_tool_output_contract_agrees_with_public_dsl(self):
+        from jsonschema import Draft202012Validator
+        from skill2workflow.compiler import validate_workflow_structured
+        from skill2workflow.domain.schema import workflow_schema
+        from tests.test_dag_runner import dag
+        flow = dag()
+        published = Draft202012Validator(workflow_schema("0.3.0"))
+        for schema, valid in (({"type": "object"}, True), ({"type": "string"}, False),
+                              ({"type": "object", "properties": {"item": {"type": "missing"}}}, False)):
+            with self.subTest(schema=schema):
+                flow["nodes"][2]["output_schema"] = schema
+                self.assertEqual(published.is_valid(flow), valid)
+                issues = validate_workflow_structured(flow)
+                self.assertEqual(not issues, valid)
+                if issues:
+                    self.assertEqual(issues[0]["path"][:3], ["nodes", 2, "output_schema"])
+
+    def test_all_published_dsl_schemas_are_versioned_projections_with_stable_anchors(self):
+        from skill2workflow.domain.schema import workflow_schema
+        from jsonschema import Draft202012Validator
+        directory = Path(__file__).resolve().parents[1] / "schemas"
+        for version in ("0.1.0", "0.2.0", "0.3.0"):
+            with self.subTest(version=version):
+                filename = "workflow.schema.json" if version == "0.1.0" else f"workflow-{version}.schema.json"
+                schema = workflow_schema(version)
+                self.assertEqual(json.loads((directory / filename).read_bytes()), schema)
+                self.assertEqual(schema["$id"], f"https://skill2workflow.dev/schemas/workflow-{version}.json")
+                for anchor in ("workflow_metadata", "node", "edge", "connector_binding", "policies",
+                               "retry_policy", "input_schema", "input_schema_node"):
+                    self.assertIn(anchor, schema["$defs"])
+                Draft202012Validator.check_schema(schema)

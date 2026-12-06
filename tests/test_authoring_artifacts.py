@@ -337,3 +337,13 @@ class AuthoringArtifactTests(TestCase):
         manifest["workflow"]["bytes"] = len(payload)
         manifest["workflow"]["sha256"] = hashlib.sha256(payload).hexdigest()
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    def test_verified_review_counts_enforced_http_assertion_in_source_skill(self):
+        skill = Path(__file__).resolve().parents[1] / "examples/skills/http-action-flow/SKILL.md"
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary) / "review"
+            create_authoring_artifacts(skill, directory)
+            review = json.loads((directory / "compile-review.json").read_bytes())
+            self.assertEqual(review["verification_node_count"], 1)
+            self.assertTrue(verify_authoring_artifacts(directory)["valid"])
+            self.assertTrue(load_verified_authoring_workflow(directory)["nodes"])

@@ -1,32 +1,15 @@
 """Bounded JSON response assertions; no expressions or executable source."""
 
 import json
-import math
 import re
 from urllib.parse import urlsplit
 
+from ._json_values import JsonPrecisionError, bounded_number as _number, decimal_key, load_bounded_json as _load_json
+from .domain.pointers import MISSING as MISSING, lookup as json_pointer_value
 from .frontmatter import SkillHttpSchemeError, SkillHttpTargetError, SkillHttpUrlError, SkillNumberPrecisionError
 
 
 CONFIG_ERROR = "http assertion configuration is invalid"
-MISSING = object()
-
-
-def json_pointer_value(document, path):
-    """Resolve an RFC 6901 pointer, distinguishing absent values from null."""
-    actual = document
-    try:
-        for token in path.split("/")[1:] if path else []:
-            token = token.replace("~1", "/").replace("~0", "~")
-            if isinstance(actual, dict):
-                actual = actual[token]
-            elif isinstance(actual, list) and re.fullmatch(r"0|[1-9][0-9]{0,8}", token):
-                actual = actual[int(token)]
-            else:
-                return MISSING
-    except (KeyError, IndexError):
-        return MISSING
-    return actual
 
 
 def json_scalar_equal(actual, expected):
@@ -71,28 +54,6 @@ def validate_http_assertion_binding(binding):
     return None
 
 
-def _object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate key")
-        result[key] = value
-    return result
-
-
-def _number(value):
-    if len(value) > 128:
-        raise ValueError("oversized number")
-    result = float(value) if any(char in value for char in ".eE") else int(value)
-    if isinstance(result, float) and not math.isfinite(result):
-        raise ValueError("nonfinite number")
-    return result
-
-
-def _constant(value):
-    raise ValueError("invalid constant")
-
-
 class _ResponseDecimal(str):
     """Keep a response number's bounded token without binary rounding."""
 
@@ -104,43 +65,16 @@ def _response_decimal(value):
     return _ResponseDecimal(value)
 
 
-def _decimal_key(value):
-    """Normalize equality without expanding even an extremely small exponent."""
-    coefficient, _, exponent = value.lower().partition('e')
-    whole, _, fraction = coefficient.lstrip('-').partition('.')
-    digits = (whole + fraction).lstrip('0')
-    if not digits:
-        return False, '', 0  # All signed/exponent forms of zero compare equally.
-    significant = digits.rstrip('0')
-    scale = int(exponent or '0') - len(fraction) + len(digits) - len(significant)
-    return coefficient.startswith('-'), significant, scale
-
-
-def _load_json(payload, parse_float):
-    return json.loads(payload, object_pairs_hook=_object, parse_int=_number,
-                      parse_float=parse_float, parse_constant=_constant)
-
-
 def load_assertion_json(payload):
     return _load_json(payload, _number)
 
 
-def _source_number(value):
-    number = _number(value)
-    original = _decimal_key(value)
-    if original == _decimal_key(str(number)):
-        return number
-    negative, significant, scale = original
-    # Preserve integer-valued decimals exactly instead of rounding to a float.
-    # The guard also bounds expansion independently of the finite-range check.
-    if scale >= 0 and len(significant) + scale <= 4096:
-        return int(('-' if negative else '') + significant + '0' * scale)
-    raise SkillNumberPrecisionError()
-
-
 def load_skill_json(payload):
     """Read source numbers without changing their authored decimal value."""
-    return _load_json(payload, _source_number)
+    try:
+        return _load_json(payload)
+    except JsonPrecisionError:
+        raise SkillNumberPrecisionError() from None
 
 
 def skill_http_assertion_binding(config):
@@ -203,7 +137,7 @@ def evaluate_http_assertions(payload, checks):
         expected = check["equals"]
         # JSON numbers compare numerically; booleans never equal 0 or 1.
         if type(actual) in (int, _ResponseDecimal) and type(expected) in (int, float):
-            matches = _decimal_key(str(actual)) == _decimal_key(str(expected))
+            matches = decimal_key(str(actual)) == decimal_key(str(expected))
         else:
             matches = json_scalar_equal(actual, expected)
         if not matches:

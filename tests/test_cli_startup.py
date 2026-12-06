@@ -203,6 +203,13 @@ print(json.dumps({"before":before,"after":loaded(),"calls":calls,"probe_loaded":
         for call in report['calls'][1:]:
             self.assertIn('usage: skill2workflow', call['stdout'])
 
+    def test_selecting_a_runtime_binding_imports_only_its_owner(self):
+        report = self.observe('''binding=cli.probe_sqlite_locks
+print(json.dumps({"module":binding.__module__,"after":loaded_service_runtime()}))
+''')
+        self.assertEqual(report["module"], "skill2workflow.sqlite_lock_probe")
+        self.assertEqual(report["after"], [])
+
     def test_argument_refusals_do_not_load_execution_or_service_modules(self):
         report = self.observe('''calls=[invoke(arguments) for arguments in ([],["unknown-command"],["ui","--unknown-option"],["backup-readiness","--state-dir","private-path","--format","unknown"],["sqlite-lock-probe","--iterations","0"])]
 print(json.dumps({"after":loaded(),"calls":calls}))
@@ -261,7 +268,7 @@ print(json.dumps(dict(builds=count,localized=localized,help_same=help1==help2,in
         with ThreadPoolExecutor(max_workers=2) as workers:
             results = list(workers.map(parse, ['https://one.invalid', 'https://two.invalid']))
         self.assertIsNot(results[0][0], results[1][0])
-        for (parser, again, actual, omitted), expected in zip(results, ['https://one.invalid', 'https://two.invalid']):
+        for (parser, again, actual, omitted), expected in zip(results, ['https://one.invalid', 'https://two.invalid'], strict=True):
             self.assertIs(parser, again)
             self.assertEqual(actual, [expected])
             self.assertIsNone(omitted)

@@ -6,6 +6,7 @@ import copy
 import re
 from typing import Dict, Iterable, List, Optional, Tuple
 
+from .domain.graph import declared_routes
 from ._json_values import encode_finite_json
 
 
@@ -99,42 +100,65 @@ def workflow_to_litegraph(
     }
 
 
+_LIFECYCLE_EVENT_KEYS = frozenset({"type", "node_id", "execution", "timestamp"})
+_BASIC_RESULT_KEYS = frozenset({"status", "title", "execution", "timestamp"})
+_EMPTY_CONNECTOR_EVIDENCE = {
+    "attempts": 0, "max_attempts": 0, "backoff_ms": 0, "connector_id": "",
+    "connector_kind": "", "connector_status": "", "error": "",
+}
+
+
 def run_overlay_for_nodes(
     node_ids: Iterable[str],
     run_state: Optional[RunState],
     audit_events: Optional[List[Dict[str, object]]] = None,
+    *, compact: bool = False,
 ) -> Dict[str, Dict[str, object]]:
     """Return compact read-only run evidence keyed by workflow node id."""
 
-    normalized_node_ids = [str(node_id) for node_id in node_ids]
-    events_by_node = _events_by_node(run_state.get("events", []) if isinstance(run_state, dict) else [])
+    run_state = run_state if isinstance(run_state, dict) else {}
+    results = run_state.get("node_results", {})
+    results = results if isinstance(results, dict) else {}
+    current = run_state.get("current_node")
+    events_by_node = _events_by_node(run_state.get("events", []))
     audit_by_node = _events_by_node(audit_events or [])
     overlays: Dict[str, Dict[str, object]] = {}
-    for node_id in normalized_node_ids:
+    for node_id in map(str, node_ids):
         node_events = events_by_node.get(node_id, [])
         node_audit_events = audit_by_node.get(node_id, [])
-        result = _node_result(run_state, node_id)
+        result = results.get(node_id)
+        result = result if isinstance(result, dict) else {}
         latest_event = node_events[-1] if node_events else {}
+        types = [event.get("type") for event in node_events]
         overlay = {
-            "node_id": node_id,
-            "status": _run_status(node_id, run_state),
-            "current": bool(isinstance(run_state, dict) and run_state.get("current_node") == node_id),
+            "status": _node_status(result, current == node_id, run_state),
+            "current": current == node_id,
             "event_count": len(node_events),
             "latest_event_type": _overlay_string(latest_event.get("type", "")) if isinstance(latest_event, dict) else "",
             "result_status": str(result.get("status", "")) if result else "",
             "execution": _overlay_text(result, node_events, "execution"),
-            "attempts": _overlay_int(result.get("attempts") if result else None, node_events, "attempt"),
-            "max_attempts": _overlay_int(result.get("max_attempts") if result else None, node_events, "max_attempts"),
-            "backoff_ms": _overlay_int(result.get("backoff_ms") if result else None, node_events, "backoff_ms"),
-            "retry_count": sum(1 for event in node_events if event.get("type") == "node_retrying"),
-            "recovered": any(event.get("type") == "node_recovered" for event in node_events),
-            "connector_id": _overlay_text(result, node_events, "connector_id"),
-            "connector_kind": _overlay_text(result, node_events, "connector_kind"),
-            "connector_status": _overlay_text(result, node_events, "connector_status"),
-            "error": _overlay_error(result, node_events),
+            "retry_count": types.count("node_retrying"),
+            "recovered": "node_recovered" in types,
             "audit_event_count": len(node_audit_events),
         }
-        overlays[node_id] = overlay
+        if result.keys() <= _BASIC_RESULT_KEYS and all(event.keys() <= _LIFECYCLE_EVENT_KEYS for event in node_events):
+            if not compact:
+                overlay.update(_EMPTY_CONNECTOR_EVIDENCE)
+        else:
+            overlay.update(
+                attempts=_overlay_int(result.get("attempts"), node_events, "attempt"),
+                max_attempts=_overlay_int(result.get("max_attempts"), node_events, "max_attempts"),
+                backoff_ms=_overlay_int(result.get("backoff_ms"), node_events, "backoff_ms"),
+                connector_id=_overlay_text(result, node_events, "connector_id"),
+                connector_kind=_overlay_text(result, node_events, "connector_kind"),
+                connector_status=_overlay_text(result, node_events, "connector_status"),
+                error=_overlay_error(result, node_events),
+            )
+        if compact:
+            overlays[node_id] = {key: value for key, value in overlay.items()
+                                 if (value != "not_started" if key == "status" else bool(value))}
+        else:
+            overlays[node_id] = {"node_id": node_id, **overlay}
     return overlays
 
 
@@ -469,30 +493,8 @@ def _workflow_edges(workflow: Workflow, nodes: List[Dict[str, object]]) -> List[
             if isinstance(edge, dict) and edge.get("from") is not None and edge.get("to") is not None
         ]
 
-    derived_edges = []
-    for node in nodes:
-        node_id = node.get("id")
-        if node.get("type") == "decision":
-            for index, branch in enumerate(node.get("branches", [])):
-                derived_edges.append({"id": f"derived_{node_id}_branch_{index}", "from": node_id, "to": branch["to"], "label": f"branch_{index}"})
-            derived_edges.append({"id": f"derived_{node_id}_default", "from": node_id, "to": node.get("default"), "label": "default"})
-            continue
-        for transition, label in (
-            ("on_success", "success"),
-            ("on_failure", "failure"),
-            ("on_fallback", "fallback"),
-        ):
-            target = node.get(transition)
-            if target:
-                derived_edges.append(
-                    {
-                        "id": f"derived_{node_id}_{label}",
-                        "from": node_id,
-                        "to": target,
-                        "label": label,
-                    }
-                )
-    return derived_edges
+    return [{"id": f"derived_{node['id']}_{name}", "from": node["id"], "to": target, "label": name}
+            for node in nodes for name, target in _output_ports(node) if target]
 
 
 def _assert_matching_node_ids(
@@ -566,7 +568,7 @@ def _graph_edge_set(graph: LiteGraph) -> set:
             output = source_outputs[source_slot]
             if isinstance(output, dict):
                 output_name = str(output.get("name") or "success")
-        if output_name not in {"failure", "fallback", "default"} and not re.fullmatch(r"branch_[0-9]+", output_name):
+        if output_name not in {"failure", "fallback", "default", "body"} and not re.fullmatch(r"(?:branch|parallel)_[0-9]+", output_name):
             output_name = "success"
         if source_graph_id in graph_workflow_ids and target_graph_id in graph_workflow_ids:
             edges.add((graph_workflow_ids[source_graph_id], graph_workflow_ids[target_graph_id], output_name))
@@ -601,9 +603,6 @@ def _litegraph_node(
 ) -> Dict[str, object]:
     node_id = str(node["id"])
     node_type = str(node.get("type") or "step")
-    has_success = bool(node.get("on_success"))
-    has_failure = bool(node.get("on_failure"))
-    has_fallback = bool(node.get("on_fallback"))
     source = _source_metadata(node)
 
     properties = {
@@ -637,32 +636,13 @@ def _litegraph_node(
         "mode": 0,
         "title": str(node.get("title") or node_id),
         "inputs": [] if node_type == "start" else [{"name": "in", "type": "flow", "link": None}],
-        "outputs": ([{"name": name, "type": "flow", "links": []} for name in _decision_output_names(node)]
-                    if node_type == "decision" else _outputs(has_success, has_failure, has_fallback)),
+        "outputs": [{"name": name, "type": "flow", "links": []} for name, _ in _output_ports(node)],
         "properties": properties,
     }
 
 
-def _outputs(has_success: bool, has_failure: bool, has_fallback: bool) -> List[Dict[str, object]]:
-    return [
-        {"name": name, "type": "flow", "links": []}
-        for name in _output_names(has_success, has_failure, has_fallback)
-    ]
-
-
-def _decision_output_names(node):
-    return [f"branch_{index}" for index, _ in enumerate(node.get("branches", []))] + ["default"]
-
-
-def _output_names(has_success: bool, has_failure: bool, has_fallback: bool) -> List[str]:
-    names = []
-    if has_success:
-        names.append("success")
-    if has_failure:
-        names.append("failure")
-    if has_fallback:
-        names.append("fallback")
-    return names
+def _output_ports(node):
+    return [("success" if label == "next" else label, target) for label, target in declared_routes(node)]
 
 
 def _source_metadata(node: Dict[str, object]) -> Dict[str, object]:
@@ -686,50 +666,33 @@ def _node_position(graph_id: int, node_type: str) -> List[int]:
 def _run_status(node_id: str, run_state: Optional[RunState]) -> str:
     if not run_state:
         return "not_started"
+    return _node_status(_node_result(run_state, node_id), run_state.get("current_node") == node_id, run_state)
 
-    node_results = run_state.get("node_results", {})
-    if isinstance(node_results, dict):
-        result = node_results.get(node_id)
-        if isinstance(result, dict) and result.get("status"):
-            return _overlay_string(result["status"])
 
-    if run_state.get("current_node") == node_id:
+def _node_status(result, current, run_state):
+    if result.get("status"):
+        return _overlay_string(result["status"])
+    if current:
         return _overlay_string(run_state.get("status")) or "active"
-
     return "not_started"
 
 
 def _source_slot(edge: Dict[str, object], source_node: Dict[str, object]) -> int:
+    ports = _output_ports(source_node)
     label = str(edge.get("label") or "").lower()
-    if source_node.get("type") == "decision":
-        names = _decision_output_names(source_node)
-        return names.index(label) if label in names else 0
-    if label not in {"success", "failure", "fallback"}:
-        if edge.get("to") == source_node.get("on_fallback"):
-            label = "fallback"
-        elif edge.get("to") == source_node.get("on_failure"):
-            label = "failure"
-        else:
-            label = "success"
-    output_names = _output_names(
-        bool(source_node.get("on_success")),
-        bool(source_node.get("on_failure")),
-        bool(source_node.get("on_fallback")),
-    )
-    return output_names.index(label) if label in output_names else 0
+    for i, (name, _) in enumerate(ports):
+        if name == label:
+            return i
+    # Legacy unlabeled links resolve fallback and failure before success.
+    for i in reversed(range(len(ports))):
+        if edge.get("to") == ports[i][1]:
+            return i
+    return 0
 
 
 def _edge_label(edge: Dict[str, object], source_node: Dict[str, object]) -> str:
-    """Use the same branch slot for topology checks as for visualization."""
-    if source_node.get("type") == "decision":
-        names = _decision_output_names(source_node)
-        return names[_source_slot(edge, source_node)] if names else "default"
-    names = _output_names(
-        bool(source_node.get("on_success")),
-        bool(source_node.get("on_failure")),
-        bool(source_node.get("on_fallback")),
-    )
-    return names[_source_slot(edge, source_node)] if names else "success"
+    ports = _output_ports(source_node)
+    return ports[_source_slot(edge, source_node)][0] if ports else "success"
 
 
 def _attach_output_link(node: Dict[str, object], source_slot: int, link_id: int) -> None:

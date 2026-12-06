@@ -1,7 +1,6 @@
 """Read-only branch scope for a real local published approval handoff."""
 
 import json
-from contextlib import contextmanager
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,6 +10,7 @@ from unittest.mock import patch
 from skill2workflow.rehearsal import _bound_plan, _receiver, _start
 from skill2workflow.sqlite_lock_probe import _wal_writer
 from skill2workflow.storage import SqliteRunStore
+from tests.support.sqlite import before_query, install_run_fixture
 from tests.test_approval_preconditions import _approve_in_wal_writer, _control, _sequence
 from tests.test_approval_review import _invoke, _quickstart
 from tests.test_bundle_gate_preview import _routes
@@ -61,7 +61,7 @@ class ApprovalEffectsTests(TestCase):
                 self.assertIn("missing a required mapping source", text.split("Reject: start at")[1])
                 for sensitive in (origin, PRIVATE, "/query/private", "/input/absent", "unreachable"):
                     self.assertNotIn(sensitive, raw + text)
-            for result, mode in zip(previous, ([], ["--show-effects"])):
+            for result, mode in zip(previous, ([], ["--show-effects"]), strict=True):
                 self.assertNotIn("http_request_checks", json.loads(result[1]))
                 self.assertEqual(_invoke([*args, *mode, "--format", "json"]), result)
             self.assertEqual(control.get_run(run["run_id"]), run)
@@ -74,6 +74,7 @@ class ApprovalEffectsTests(TestCase):
             store = SqliteRunStore(Path(temp))
             for context in (None, {"input": PRIVATE}, {"input": {"large": PRIVATE * 65536}}):
                 with self.subTest(context_type=type(context)), store._connection() as db:
+                    db.execute("delete from run_checkpoint_changes where run_id=?", (run["run_id"],))
                     db.execute("update runs set state_json=? where run_id=?",
                                (json.dumps({**run, "context": context}), run["run_id"]))
                 self.assertEqual(_invoke([*args, "--show-effects"])[0], 0)
@@ -92,10 +93,16 @@ class ApprovalEffectsTests(TestCase):
             self.assertEqual((code, err), (0, ""))
             self.assertEqual(json.loads(raw)["http_request_checks"], [])
             self.assertIn("No reachable HTTP requests", _invoke(args)[1])
+            report = json.loads(raw)
+            report["effects"]["approve"]["referenced_workflows"] = [{"node_id": "prepare", "role": "compensation"}]
+            from skill2workflow.approval_review import render_approval_review_text
+            rendered = render_approval_review_text(report)
+            self.assertIn("Review its published definition", rendered)
+            self.assertNotIn("No reachable HTTP requests", rendered)
             nodes = {node["id"]: node for node in run["workflow"]["nodes"]}
             nodes["prepare"]["connector"] = {"id": "http", "request": {"url": "http://127.0.0.1:1",
                 "input_mapping": [{"from": "/input/source", "to": "/query/target"}]}}
-            control.executor.store.save(run)
+            install_run_fixture(control.executor.store, run)
             with patch("skill2workflow.preflight.MAX_HTTP_MAPPING_PREFLIGHT_WORK_BYTES", 1):
                 for fmt in ("text", "json"):
                     self.assertEqual(_invoke([*args, "--format", fmt]), (
@@ -169,18 +176,9 @@ class ApprovalEffectsTests(TestCase):
             control, _, waiting = _control(root)
             args = ["approval-review", waiting["run_id"], "--state-dir", temp, "--http-request-checks", "--format", "json"]
             original, changed = SqliteRunStore._connection, []
-            @contextmanager
-            def during_read(store):
-                with original(store) as connection:
-                    if store.read_only:
-                        def before_saved_workflow(sql):
-                            if not changed and "select state_json from runs" in sql.lower():
-                                changed.append(commit(root, waiting["run_id"]))
-                        connection.set_trace_callback(before_saved_workflow)
-                    yield connection
-
             with _wal_writer(control.executor.store.db_path, _approve_in_wal_writer) as commit:
-                with patch.object(SqliteRunStore, "_connection", during_read):
+                opening = before_query(original, "select state_json from runs", lambda: changed.append(commit(root, waiting["run_id"])))
+                with patch.object(SqliteRunStore, "_connection", opening):
                     code, raw, err = _invoke(args)
                 self.assertEqual((code, err, changed), (0, "", [("gate_two", ["effect_one"])]))
                 old = json.loads(raw)
@@ -205,9 +203,16 @@ class ApprovalEffectsTests(TestCase):
             checked = json.loads(_invoke([*args, "--http-request-checks", "--format", "json"])[1])
             self.assertEqual((checked["effects"], checked["http_request_checks"], checked["operator_commands"]),
                              (None, None, report["operator_commands"]))
+        with TemporaryDirectory() as temp:
+            result, args = _quickstart(Path(temp))
+            store = SqliteRunStore(Path(result["state_dir"]))
+            saved = store.load(result["run_id"])
             graph = saved["workflow"]
             graph["nodes"].extend({"id": f"unused_{i}", "type": "end"} for i in range(1000))
-            store.save(saved)
+            # Simulate an oversized historical document presented for a read-only review.
+            with store._connection() as db:
+                db.execute("delete from run_checkpoint_changes where run_id=?", (result["run_id"],))
+                db.execute("update runs set state_json=? where run_id=?", (json.dumps(saved), result["run_id"]))
             for fmt in ("text", "json"):
                 code, out, err = _invoke([*args, "--show-effects", "--format", fmt])
                 self.assertEqual((code, out, err), (1, "", "approval effects unavailable; no decision commands generated\n"))

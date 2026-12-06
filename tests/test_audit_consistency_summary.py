@@ -22,7 +22,10 @@ class AuditConsistencySummaryTests(TestCase):
             ids = [f'run_z{number:031x}' for number in range(256)]
             # Model a committed run-state projection without its separate audit emission.
             for run_id in ids:
-                control.executor.store.save({**seed, 'run_id': run_id, 'updated_at': '2099-01-01T00:00:00Z'})
+                control.executor.store.save({**seed, 'run_id': run_id})
+            # The window uses the storage timestamp, independently of the workflow document.
+            with control.executor.store._connection() as db:
+                db.execute("update runs set updated_at = '2000-01-01' where run_id = ?", (seed['run_id'],))
             self.assertEqual(control.verify_audit_integrity()['status'], 'valid')
             expected = control.inspect_run_audit()['summary']
             self.assertEqual((expected['run_count'], expected['checked_runs'], expected['attention_runs']), (257, 256, 256))

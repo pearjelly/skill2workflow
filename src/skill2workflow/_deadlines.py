@@ -9,3 +9,18 @@ DEADLINES = {
     "node_timeout": ("node_deadline_at", "node_timeout_ms", "workflow node active execution exceeded timeout_ms"),
     "execution_timeout": ("deadline_at", "timeout_ms", "workflow active execution exceeded default_timeout_ms"),
 }
+
+
+def milliseconds(value, maximum, label):
+    if type(value) is not int or not 0 <= value <= maximum:
+        raise ValueError(f"{label} must be an integer between 0 and {maximum}")
+    return value
+
+
+def policy_timeout(workflow, key, maximum):
+    policies = workflow.get("policies") if isinstance(workflow, dict) else None
+    if policies is None:
+        return 0
+    if not isinstance(policies, dict):
+        raise ValueError("workflow.policies must be an object")
+    return milliseconds(policies.get(key, 0), maximum, f"policies.{key}")

@@ -32,6 +32,18 @@ Never deliver before approval.
 
 
 class ExecutionNotesTests(TestCase):
+    def test_control_nodes_have_executable_notes_and_schema_valid_behavior(self):
+        schema = json.loads((Path(__file__).resolve().parents[1] / "schemas/workflow-explanation-page-0.1.0.schema.json").read_bytes())
+        behavior_schema = schema["$defs"]["node"]["properties"]["behavior"]
+        self.assertEqual(set(behavior_schema) - {"type", "title"}, {"enum"})
+        self.assertEqual(behavior_schema.get("type", "string"), "string")
+        for kind in ("decision", "parallel", "for_each", "sub_workflow", "timer", "wait_signal"):
+            with self.subTest(kind=kind):
+                facts = explain.node_execution_facts({"type": kind}, 1, {})
+                self.assertEqual(facts["behavior"], kind)
+                self.assertIn(facts["behavior"], behavior_schema["enum"])
+                self.assertNotIn("records progress", explain.describe_node_execution(facts))
+
     def test_http_target_notes_point_to_dsl_and_only_valid_recorded_skill_lines(self):
         workflow = _workflow()
         node = workflow['nodes'][2]

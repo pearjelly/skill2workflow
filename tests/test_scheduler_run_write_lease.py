@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from skill2workflow._sqlite_access import SQLiteRuntimeConnections
 from skill2workflow.schedules import RecurringScheduleDispatcher, SchedulerLeaseError
 from skill2workflow.service import ServiceScheduleLoop
 from skill2workflow.storage import _upsert_sqlite_state
@@ -24,11 +25,13 @@ def _due_waiting(config):
 
 
 class SchedulerRunWriteLeaseTests(TestCase):
-    def _race_writer(self, store, operation, after_wait):
-        """Hold the real writer until the worker starts its SQLite transaction."""
+    def _queue_behind_takeover(self, replacement, operation, after_wait=None):
+        """Start an old worker while a real lease takeover is waiting to commit."""
         attempted = threading.Event()
-        original = store._connection
+        opened = SQLiteRuntimeConnections.connection
+        takeover_connection = replacement.store._connection
         worker = None
+        result = None
 
         def run():
             nonlocal worker
@@ -36,20 +39,35 @@ class SchedulerRunWriteLeaseTests(TestCase):
             return operation()
 
         @contextmanager
-        def trace():
-            with original() as connection:
-                if threading.get_ident() == worker:
+        def observe(pool):
+            with opened(pool) as connection:
+                tracing = threading.get_ident() == worker
+                if tracing:
                     connection.set_trace_callback(
                         lambda sql: attempted.set() if sql.lower() == "begin immediate" else None
                     )
-                yield connection
+                try:
+                    yield connection
+                finally:
+                    if tracing:
+                        connection.set_trace_callback(None)
 
-        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(store, "_connection", side_effect=trace):
-            with original() as connection:
-                connection.execute("begin immediate")
-                result = pool.submit(run)
-                self.assertTrue(attempted.wait(3), "worker did not reach the contended writer")
-                after_wait(connection)
+        @contextmanager
+        def before_commit():
+            nonlocal result
+            with takeover_connection() as connection:
+                yield connection
+                if threading.get_ident() == worker:
+                    return
+                result = executor.submit(run)
+                self.assertTrue(attempted.wait(3), "old worker did not reach the contended writer")
+                if after_wait is not None:
+                    after_wait(connection)
+
+        with ThreadPoolExecutor(max_workers=1) as executor, patch.object(
+            SQLiteRuntimeConnections, "connection", observe
+        ), patch.object(replacement.store, "_connection", before_commit):
+            self.assertTrue(replacement.try_acquire(now_epoch=time.time() + 20))
             with self.assertRaises(SchedulerLeaseError):
                 result.result(timeout=6)
 
@@ -67,19 +85,15 @@ class SchedulerRunWriteLeaseTests(TestCase):
                     scheduler._mark_recovery_complete()
                 generation = None if force else scheduler._recovery_generation
 
-                def take_over(_, mode=mode, replacement=replacement, scheduler=scheduler):
-                    if mode == "recovered_generation":
-                        scheduler.dispatcher.release()
-                        self.assertTrue(scheduler.dispatcher.try_acquire(now_epoch=time.time()))
-                        scheduler._mark_recovery_complete()
-                    else:
-                        self.assertTrue(replacement.try_acquire(now_epoch=time.time() + 20))
+                def next_generation(_connection, scheduler=scheduler):
+                    scheduler._mark_recovery_complete()
 
                 try:
-                    self._race_writer(
-                        scheduler.dispatcher.control_plane.executor.store,
+                    same_owner = mode == "recovered_generation"
+                    self._queue_behind_takeover(
+                        scheduler.dispatcher if same_owner else replacement,
                         lambda force=force, generation=generation, scheduler=scheduler: scheduler._sweep_workflow_deadlines(force=force, generation=generation),
-                        take_over,
+                        next_generation if same_owner else None,
                     )
                     self.assertEqual(control.get_run(waiting["run_id"]), waiting)
                     self.assertEqual(control.list_audit_events(run_id=waiting["run_id"], event_type="run_failed"), [])
@@ -138,7 +152,6 @@ class SchedulerRunWriteLeaseTests(TestCase):
             running["status"], running["current_node"] = "running", "effect_one"
 
             def replace_and_publish(connection):
-                self.assertTrue(replacement.try_acquire(now_epoch=time.time() + 20))
                 _upsert_sqlite_state(connection, running)
                 connection.execute(
                     """insert into run_executions
@@ -148,8 +161,8 @@ class SchedulerRunWriteLeaseTests(TestCase):
                 )
 
             try:
-                self._race_writer(
-                    scheduler.dispatcher.control_plane.executor.store,
+                self._queue_behind_takeover(
+                    replacement,
                     scheduler._recover_after_acquire, replace_and_publish,
                 )
                 self.assertEqual(control.get_run(waiting["run_id"]), running)
@@ -161,7 +174,7 @@ class SchedulerRunWriteLeaseTests(TestCase):
                 scheduler.stop()
                 replacement.release()
 
-    def test_old_deadline_audit_append_does_not_advance_a_successful_sweep(self):
+    def test_old_deadline_writer_leaves_state_and_audit_for_new_owner(self):
         with TemporaryDirectory() as tmp:
             config = _service_config(Path(tmp))
             control, waiting = _due_waiting(config)
@@ -171,19 +184,17 @@ class SchedulerRunWriteLeaseTests(TestCase):
             self.assertTrue(scheduler.dispatcher.try_acquire(now_epoch=time.time()))
             scheduler._mark_recovery_complete()
             try:
-                self._race_writer(
-                    scheduler.dispatcher.control_plane.store,
+                self._queue_behind_takeover(
+                    replacement,
                     lambda: scheduler._sweep_workflow_deadlines(generation=scheduler._recovery_generation),
-                    lambda _: self.assertTrue(replacement.try_acquire(now_epoch=time.time() + 20)),
                 )
-                failed = control.get_run(waiting["run_id"])
-                self.assertEqual(failed["error_code"], "workflow_timeout")
+                self.assertEqual(control.get_run(waiting["run_id"]), waiting)
                 self.assertEqual(control.list_audit_events(run_id=waiting["run_id"], event_type="run_failed"), [])
                 telemetry.observe_workflow_deadline_sweep_completed.assert_not_called()
                 self.assertEqual(scheduler.dispatcher.control_plane._workflow_timeout_audit_after, "")
                 replacement.control_plane.expire_workflow_deadlines()
                 self.assertEqual(len(control.list_audit_events(run_id=waiting["run_id"], event_type="run_failed")), 1)
-                self.assertEqual(control.get_run(waiting["run_id"]), failed)
+                self.assertEqual(control.get_run(waiting["run_id"])["error_code"], "workflow_timeout")
             finally:
                 scheduler.stop()
                 replacement.release()

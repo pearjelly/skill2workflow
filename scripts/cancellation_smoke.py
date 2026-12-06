@@ -5,15 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import socket
 import sqlite3
-import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -32,8 +27,16 @@ if str(SRC) not in sys.path:
 from skill2workflow.control_plane import LocalControlPlane
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.skill2workflow_testing.service import (
+    request_json,
+    available_port as _available_port,
+    start_service as _start_service,
+    stop_service,
+    wait_until_ready as _wait_until_ready,
+)
 from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
 from skill2workflow.retention import apply_state_retention
+from skill2workflow.state_layout import UNIFIED_DATABASE
 from skill2workflow.service import SERVICE_SCHEMA_VERSION
 
 
@@ -182,7 +185,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
         for event in running_state.get("events", [])
         if isinstance(event, dict)
     ]
-    with closing(sqlite3.connect(state_dir / "runs.sqlite3")) as connection:
+    with closing(sqlite3.connect(state_dir / UNIFIED_DATABASE)) as connection:
         connection.execute(
             "update runs set updated_at = '2025-01-01 00:00:00' where run_id = ?",
             (running_state["run_id"],),
@@ -206,14 +209,14 @@ def _run_in_workspace(work_dir: Path) -> dict:
             },
         },
     )
-    with closing(sqlite3.connect(retained_dir / "runs.sqlite3")) as connection:
+    with closing(sqlite3.connect(retained_dir / UNIFIED_DATABASE)) as connection:
         retained_running_count = int(
             connection.execute(
                 "select count(*) from runs where run_id = ?",
                 (running_state["run_id"],),
             ).fetchone()[0]
         )
-    with closing(sqlite3.connect(state_dir / "runs.sqlite3")) as connection:
+    with closing(sqlite3.connect(state_dir / UNIFIED_DATABASE)) as connection:
         source_running_count = int(
             connection.execute(
                 "select count(*) from runs where run_id = ?",
@@ -229,7 +232,10 @@ def _run_in_workspace(work_dir: Path) -> dict:
                 cancel_status == 200
                 and cancel_result.get("status") == "cancel_requested"
             ),
-            "external_attempt_recorded": "connector_completed" in running_events,
+            "external_attempt_recorded": (
+                running_events.count("connector_started") == 1
+                and sum(running_events.count(kind) for kind in ("connector_completed", "connector_cancelled")) == 1
+            ),
             "successor_suppressed": (
                 running_state.get("status") == "cancelled"
                 and "end" not in running_state.get("node_results", {})
@@ -268,66 +274,14 @@ def _run_in_workspace(work_dir: Path) -> dict:
     return evidence
 
 
-def _start_service(config_path: Path):
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(SRC) + (
-        os.pathsep + environment["PYTHONPATH"] if environment.get("PYTHONPATH") else ""
-    )
-    return subprocess.Popen(
-        [sys.executable, "-m", "skill2workflow.cli", "service", "--config", str(config_path)],
-        cwd=str(ROOT),
-        env=environment,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-
 def _stop_service(process) -> None:
-    if process.poll() is None:
-        process.terminate()
-    try:
-        exit_code = process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=5)
-        raise RuntimeError("service did not stop after SIGTERM") from None
-    if exit_code != 0:
-        stderr = process.stderr.read().strip() if process.stderr else ""
-        raise RuntimeError(f"service exited with {exit_code}: {stderr}")
+    code, stderr = stop_service(process)
+    if code:
+        raise RuntimeError(f"service exited with {code}: {stderr}")
 
 
-def _wait_until_ready(port: int, process) -> None:
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            stderr = process.stderr.read().strip() if process.stderr else ""
-            raise RuntimeError(f"service stopped before readiness: {stderr}")
-        try:
-            status, payload = _request_json(f"http://127.0.0.1:{port}/readyz")
-            if status == 200 and payload.get("status") == "ready":
-                return
-        except OSError:
-            pass
-        time.sleep(0.05)
-    raise RuntimeError("service readiness timed out")
-
-
-def _request_json(url: str, method="GET", payload=None, token=""):
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(url, data=data, method=method)
-    if data is not None:
-        request.add_header("Content-Type", "application/json")
-    if token:
-        request.add_header("Authorization", f"Bearer {token}")
-    try:
-        with urllib.request.urlopen(request, timeout=6) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        try:
-            return error.code, json.loads(error.read().decode("utf-8"))
-        finally:
-            error.close()
+def _request_json(url, method="GET", payload=None, token=None):
+    return request_json(url, method, payload, token or None, timeout=6)
 
 
 def _only_running_run(state_dir: Path) -> str:
@@ -364,12 +318,6 @@ def _provider_handler(started, release):
             return
 
     return ProviderHandler
-
-
-def _available_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _connector_workflow(provider_port: int):

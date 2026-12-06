@@ -2,9 +2,6 @@ import ast
 import copy
 import http.client
 import json
-import threading
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -13,7 +10,7 @@ from unittest.mock import Mock
 
 from skill2workflow import service, ui, webhooks
 from skill2workflow.control_plane import LocalControlPlane
-from tests.http_fixtures import HTTPServer
+from tests.support.runtime import serving_address as _runtime
 from tests.test_service import AUTH_TOKEN, _approval_workflow, _service_config, _workflow
 
 
@@ -30,24 +27,7 @@ def _post(address, route, body, *, token=''):
         connection.close()
 
 
-@contextmanager
-def _runtime(config):
-    ready, holder = threading.Event(), {}
-    thread = threading.Thread(target=service.serve_runtime_service, kwargs={
-        'config': config,
-        'ready_callback': lambda instance: (holder.update(service=instance), ready.set()),
-    }, daemon=True)
-    thread.start()
-    try:
-        if not ready.wait(3):
-            raise AssertionError('synthetic runtime did not become ready')
-        yield holder['service'].server_address
-    finally:
-        if 'service' in holder:
-            holder['service'].begin_shutdown()
-        thread.join(3)
-        if thread.is_alive():
-            raise AssertionError('synthetic runtime did not stop')
+
 
 
 class HttpJsonAdmissionTests(TestCase):
@@ -150,70 +130,38 @@ class HttpJsonAdmissionTests(TestCase):
                 self.assertEqual(len(control.list_workflows()), 1)
                 self.assertFalse(any(event['type'] in {'run_started', 'run_resumed'} for event in control.list_audit_events()))
 
-    def test_ui_rejects_ambiguity_before_local_compile_validation_or_forwarding(self):
-        observed = []
+    def test_workspace_and_service_refuse_ambiguous_bodies_without_a_business_write(self):
+        from tests.support.http import workspace_gateway
 
-        class Upstream(BaseHTTPRequestHandler):
-            def do_POST(self):
-                observed.append(self.rfile.read(int(self.headers['Content-Length'])))
-                body = b'{"error":"synthetic unavailable"}'
-                self.send_response(503)
-                self.send_header('Content-Length', str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *_args):
-                pass
-
-        upstream = HTTPServer(('127.0.0.1', 0), Upstream)
-        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
-        upstream_thread.start()
-        try:
-            with TemporaryDirectory() as directory:
-                token = Path(directory) / 'token'
-                token.write_text(AUTH_TOKEN, encoding='utf-8')
-                token.chmod(0o600)
-                ready, holder = threading.Event(), {}
-                thread = threading.Thread(target=ui.serve_ui, kwargs={
-                    'host': '127.0.0.1', 'port': 0,
-                    'service_url': 'http://127.0.0.1:{}'.format(upstream.server_port),
-                    'auth_token_file': token,
-                    'ready_callback': lambda server: (holder.update(server=server), ready.set()),
-                }, daemon=True)
-                thread.start()
-                try:
-                    self.assertTrue(ready.wait(3))
-                    address = holder['server'].server_address
-                    workflow_json = json.dumps(_workflow())
-                    duplicate_workflow = '{"workflow":' + workflow_json + ',"workflow":' + workflow_json + '}'
-                    cases = [
-                        ('skill-compiles', '{"skill_markdown":"# Demo\\n## Steps\\n1. Record.","skill_markdown":"# Demo\\n## Steps\\n1. Record."}'),
-                        ('workflow-validations', duplicate_workflow),
-                        ('workflow-input-preflights', '{"workflow_id":"workflow_service","version":"0.1.0","input":{"same":1,"same":2}}'),
-                        ('workflow-input-triggers', '{"workflow_id":"workflow_service","version":"0.1.0","idempotency_key":"same-key","input":{},"input":{}}'),
-                        ('workflow-releases', duplicate_workflow),
-                        ('workflow-release-preflights', duplicate_workflow),
-                        ('workflow-release-target-reviews', duplicate_workflow),
-                        ('runs/run_0123456789abcdef/resume', '{"approved":false,"approved":true}'),
-                    ]
-                    for route, body in cases:
-                        with self.subTest(route=route):
-                            status, payload = _post(address, '/api/v1/' + route, body)
+        with TemporaryDirectory() as directory:
+            config = _service_config(Path(directory))
+            control = LocalControlPlane(config.state_dir, storage="sqlite")
+            workflow = _workflow()
+            control.publish_workflow(workflow)
+            document = json.dumps(workflow)
+            duplicate_workflow = '{"workflow":' + document + ',"workflow":' + document + '}'
+            cases = {
+                "/api/v1/skill-compiles": '{"skill_markdown":"private-one","skill_markdown":"private-two"}',
+                "/api/v1/workflow-validations": duplicate_workflow,
+                "/api/v1/workflow-preflights/workflow_service/0.1.0": '{"input":{"same":1,"same":2}}',
+                "/api/v1/triggers/workflow_service/0.1.0?wait_ms=3000": '{"input":{},"input":{}}',
+                "/api/v1/workflow-releases": duplicate_workflow,
+                "/api/v1/workflow-release-preflights": duplicate_workflow,
+                "/api/v1/workflow-release-target-reviews": duplicate_workflow,
+                "/runs/run_0123456789abcdef/resume": '{"approved":false,"approved":true}',
+            }
+            with _runtime(config) as service_address:
+                service_url = "http://{}:{}".format(*service_address)
+                with workspace_gateway(service_url=service_url, token_file=config.auth_token_file, once=False) as port:
+                    for path, raw in cases.items():
+                        with self.subTest(path=path):
+                            status, result = _post(("127.0.0.1", port), path, raw)
                             self.assertEqual(status, 400)
-                            self.assertNotIn('private-', json.dumps(payload))
-                    self.assertEqual(observed, [])
-                    status, _ = _post(address, '/api/v1/workflow-validations', '{"workflow":' + workflow_json + '}')
-                    self.assertEqual(status, 200)
-                finally:
-                    if 'server' in holder:
-                        holder['server'].shutdown()
-                    thread.join(3)
-                    self.assertFalse(thread.is_alive())
-        finally:
-            upstream.shutdown()
-            upstream.server_close()
-            upstream_thread.join(3)
-            self.assertFalse(upstream_thread.is_alive())
+                            self.assertNotIn("private-", json.dumps(result))
+                    self.assertEqual(_post(("127.0.0.1", port), "/api/v1/workflow-validations",
+                                           '{"workflow":' + document + '}')[0], 200)
+            self.assertEqual(control.list_runs(), [])
+            self.assertEqual(len(control.list_workflows()), 1)
 
     def test_every_http_json_reader_has_duplicate_field_admission(self):
         # Inspect the actual imported module, including an installed wheel;

@@ -2,21 +2,12 @@
 
 from __future__ import annotations
 
-import argparse
 import json
-import shutil
 import tempfile
 from pathlib import Path
 from typing import Dict
 
-from skill2workflow.compiler import validate_workflow
-from skill2workflow.connectors import ConnectorRuntime
-from skill2workflow.control_plane import LocalControlPlane
-from skill2workflow.credentials import StaticCredentialProvider
-from skill2workflow.dashboard import build_control_snapshot
-from skill2workflow.external_connectors import load_external_connector
-from .pilot import DEFAULT_UI_URL
-from skill2workflow.visualizer import workflow_to_litegraph
+from .connector_journey import journey_report, publish_fixture, run_cli
 from skill2workflow.webhooks import handle_webhook_request
 
 
@@ -30,32 +21,9 @@ def run_lark_task_pilot(
     reset: bool = True,
 ) -> Dict[str, object]:
     """Run the sales renewal risk pilot through a manual gate and Lark task dry-run."""
-    repo_root = Path(repo_root).resolve()
-    work_dir = Path(work_dir).resolve()
-    if reset:
-        _reset_work_dir(repo_root, work_dir)
-
-    artifacts_dir = work_dir / "artifacts"
-    state_dir = work_dir / "state"
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
-    state_dir.mkdir(parents=True, exist_ok=True)
-
-    external_connector = load_external_connector(repo_root / "examples" / "connectors" / "lark_task_connector.py")
-    default_connector_ids = [manifest["id"] for manifest in ConnectorRuntime().list_connectors()]
-    runtime = ConnectorRuntime([external_connector])
-    connector_ids = [manifest["id"] for manifest in runtime.list_connectors()]
-
     workflow = build_lark_task_pilot_workflow()
-    errors = validate_workflow(workflow)
-    if errors:
-        raise ValueError("; ".join(errors))
-
-    control = LocalControlPlane(
-        state_dir,
-        credential_provider=StaticCredentialProvider({"lark_bot_access_token": LOCAL_SECRET}),
-        connector_runtime=runtime,
-    )
-    control.publish_workflow(workflow)
+    control = publish_fixture(repo_root, work_dir, reset, label="Lark task pilot", fixture="lark_task_connector.py",
+                              credentials={"lark_bot_access_token": LOCAL_SECRET}, workflow=workflow)
     trigger_payload = {
         "source": "local-webhook",
         "idempotency_key": "sales-renewal-risk-001",
@@ -75,77 +43,15 @@ def run_lark_task_pilot(
         run_state = control.resume_published_run(run_id, approved=True)
         gate_summary = _gate_summary(run_state, approved=True)
 
-    audit_events = control.list_audit_events(run_id=run_id)
-    completed_events = [event for event in audit_events if event.get("type") == "connector_completed"]
-    connector_summary = _connector_summary(completed_events[0] if completed_events else {})
-    snapshot = build_control_snapshot(state_dir, connector_runtime=runtime)
-    litegraph_overlay = workflow_to_litegraph(workflow, run_state=run_state, audit_events=audit_events)
-
-    workflow_path = artifacts_dir / "workflow.json"
-    trigger_path = artifacts_dir / "trigger-response.json"
-    run_path = artifacts_dir / "run.json"
-    audit_path = artifacts_dir / "audit.json"
-    snapshot_path = artifacts_dir / "control-plane-snapshot.json"
-    overlay_path = artifacts_dir / "workflow.overlay.litegraph.json"
-    connectors_path = artifacts_dir / "connectors.json"
-
-    _write_json(workflow_path, workflow)
-    _write_json(trigger_path, trigger_response)
-    _write_json(run_path, run_state)
-    _write_json(audit_path, audit_events)
-    _write_json(snapshot_path, snapshot)
-    _write_json(overlay_path, litegraph_overlay)
-    _write_json(connectors_path, runtime.list_connectors())
-
-    return {
-        "ok": True,
-        "work_dir": str(work_dir),
-        "state_dir": str(state_dir),
-        "scenario": {
-            "id": "sales_renewal_risk_followup",
-            "control": "manual_gate_before_lark_task",
-        },
-        "workflow_id": "workflow_lark_task_pilot",
-        "workflow_version": "0.1.0",
-        "run_id": run_id,
-        "run_status": run_state.get("status", ""),
-        "default_connector_ids": default_connector_ids,
-        "connector_ids": connector_ids,
-        "trigger_response": trigger_response,
-        "trigger_summary": _trigger_summary(trigger_payload),
-        "gate_summary": gate_summary,
-        "connector_summary": connector_summary,
-        "snapshot_summary": snapshot.get("summary", {}),
-        "artifacts": {
-            "workflow": str(workflow_path),
-            "trigger_response": str(trigger_path),
-            "run": str(run_path),
-            "audit": str(audit_path),
-            "snapshot": str(snapshot_path),
-            "litegraph_overlay": str(overlay_path),
-            "connectors": str(connectors_path),
-        },
-        "commands": {
-            "run_lark_task_pilot": f"python3 scripts/lark_task_pilot_smoke.py --work-dir {work_dir}",
-            "serve_ui": "python3 -m http.server 4173",
-            "ui_url": DEFAULT_UI_URL,
-        },
-    }
+    report = journey_report(control, workflow, trigger_response, command="run_lark_task_pilot",
+                            script="lark_task_pilot_smoke", lark=True, overlay=True)
+    report.update(scenario={"id": "sales_renewal_risk_followup", "control": "manual_gate_before_lark_task"},
+                  trigger_response=trigger_response, trigger_summary=_trigger_summary(trigger_payload), gate_summary=gate_summary)
+    return report
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="lark_task_pilot_smoke",
-        description="Generate and run the local sales renewal Lark/Feishu task pilot.",
-    )
-    parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2])
-    parser.add_argument("--work-dir", type=Path, default=DEFAULT_WORK_DIR)
-    parser.add_argument("--no-reset", action="store_true", help="Keep existing Lark task pilot artifacts.")
-    args = parser.parse_args(argv)
-
-    result = run_lark_task_pilot(args.repo_root, args.work_dir, reset=not args.no_reset)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
+    return run_cli(argv, run_lark_task_pilot, DEFAULT_WORK_DIR, description="Generate and run the local sales renewal Lark/Feishu task pilot.")
 
 
 def _pilot_trigger_input() -> Dict[str, object]:
@@ -284,41 +190,3 @@ def _gate_summary(run_state: Dict[str, object], approved: bool) -> Dict[str, obj
         "resumed": bool(result),
         "approved": bool(result.get("approved")) if isinstance(result, dict) else approved,
     }
-
-
-def _connector_summary(event: Dict[str, object]) -> Dict[str, object]:
-    metadata = event.get("connector_metadata", {})
-    if not isinstance(metadata, dict):
-        metadata = {}
-    return {
-        "connector_id": str(event.get("connector_id", "")),
-        "connector_status": str(event.get("connector_status", "")),
-        "credential_status": str(event.get("credential_status", "")),
-        "credential_handles": [str(handle) for handle in event.get("credential_handles", [])]
-        if isinstance(event.get("credential_handles"), list)
-        else [],
-        "input_mapping_status": str(event.get("input_mapping_status", "")),
-        "input_mapping_keys": [str(key) for key in event.get("input_mapping_keys", [])]
-        if isinstance(event.get("input_mapping_keys"), list)
-        else [],
-        "operation": str(metadata.get("operation", "")),
-        "mode": str(metadata.get("mode", "")),
-        "task_title_present": bool(metadata.get("task_title_present")),
-        "task_description_present": bool(metadata.get("task_description_present")),
-        "assignee_present": bool(metadata.get("assignee_present")),
-        "due_at_present": bool(metadata.get("due_at_present")),
-    }
-
-
-def _reset_work_dir(repo_root: Path, work_dir: Path) -> None:
-    if work_dir == repo_root or repo_root in work_dir.parents:
-        raise ValueError("Lark task pilot work_dir must be outside the repository when reset is enabled")
-    if work_dir == Path(work_dir.anchor):
-        raise ValueError("Lark task pilot work_dir cannot be a filesystem root")
-    if work_dir.exists():
-        shutil.rmtree(work_dir)
-
-
-def _write_json(path: Path, value: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")

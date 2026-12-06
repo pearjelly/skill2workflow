@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import re
 import copy
+from graphlib import CycleError, TopologicalSorter
 from typing import Any, Dict, List, Set
 from urllib.parse import urlsplit
 
+from ._deadlines import MAX_ACTIVE_TIMEOUT_MS, MAX_NODE_TIMEOUT_MS, MAX_WORKFLOW_TIMEOUT_MS, milliseconds
+from .retry_policy import MAX_RETRY_BACKOFF_MS
 from ._skill_source import source_field_hint
 from ._json_values import encode_finite_json
 from .connectors import MAX_HTTP_ALLOWED_ORIGINS, MAX_HTTP_ORIGIN_BYTES, default_connector_binding
@@ -17,8 +20,11 @@ from .skill_input import skill_input_schema_contract
 from .skill_version import skill_workflow_version
 from .inference import infer_legacy_step, infer_step
 from .decisions import decision_errors
+from .domain.graph import child_routes, decision_routes as _decision_targets, declared_routes
+from .domain.pointers import from_tokens, tokens
+from .domain.expr import expression_atoms, guard_errors, OPERATORS
 from .agent_protocol import agent_node_errors, skill_agent_config
-from .workflow_shapes import validate_workflow_shapes
+from .workflow_shapes import legacy_shape_diagnostics, validate_workflow_shapes
 
 from .models import SkillIR, Workflow
 ValidationError = Dict[str, Any]
@@ -92,7 +98,7 @@ def compile_ir_to_workflow(ir: SkillIR, *, legacy_inference: bool = False) -> Wo
             _validate_connector_binding({"id": node_id, "type": explicit_type, "connector": explicit_connector}, index, errors)
             if errors:
                 raise ValueError("Invalid Skill step annotation")
-        elif explicit_type is not None and explicit_type not in {"human_gate", "step", "decision"}:
+        elif explicit_type is not None and explicit_type not in {"human_gate", "step", "decision", "parallel", "for_each", "sub_workflow", "wait_signal", "timer"}:
             raise ValueError("Unsupported explicit Skill step type")
         inferred_type, term = classify_step(f"{title} {detail}")
         node_type = explicit_type or inferred_type
@@ -200,7 +206,7 @@ def compile_ir_to_workflow(ir: SkillIR, *, legacy_inference: bool = False) -> Wo
     }
     if input_schema is not None:
         workflow['input_schema'] = input_schema
-    if any(step.get("node_type") == "decision" or step.get("next") is not None or step.get("agent") is not None for step in steps):
+    if any("extension" in step or step.get("node_type") == "decision" or step.get("next") is not None or step.get("agent") is not None for step in steps):
         step_ids = [node["id"] for node in nodes[1:-2]]
         for index, step in enumerate(steps, start=1):
             if step.get("agent") is not None:
@@ -218,10 +224,6 @@ def summarize_skill_compile(ir: SkillIR, workflow: Workflow) -> Dict[str, Any]:
     inferred; it does not validate business intent or alter runtime behavior.
     """
 
-    node_types = []
-    nodes = workflow.get("nodes") if isinstance(workflow, dict) else None
-    if isinstance(nodes, list):
-        node_types = [node.get("type") for node in nodes if isinstance(node, dict)]
     ordered_step_details = ir.get("ordered_step_details") if isinstance(ir, dict) else None
     ordered_steps = ir.get("ordered_steps") if isinstance(ir, dict) else None
     if isinstance(ordered_step_details, list):
@@ -232,6 +234,15 @@ def summarize_skill_compile(ir: SkillIR, workflow: Workflow) -> Dict[str, Any]:
         ordered_step_count = 0
     hard_gates = ir.get("hard_gates") if isinstance(ir, dict) else None
     hard_gate_count = len(hard_gates) if isinstance(hard_gates, list) else 0
+    return compile_review(workflow, ordered_step_count, hard_gate_count)
+
+
+def compile_review(workflow, ordered_step_count, hard_gate_count):
+    """Derive the value-free review used by compilation and offline verification."""
+    node_types = []
+    nodes = workflow.get("nodes") if isinstance(workflow, dict) else None
+    if isinstance(nodes, list):
+        node_types = [node.get("type") for node in nodes if isinstance(node, dict)]
     human_gate_count = node_types.count("human_gate")
     verification_node_count = node_types.count("verification") + sum(
         1 for node in (nodes if isinstance(nodes, list) else []) if isinstance(node, dict)
@@ -240,7 +251,8 @@ def summarize_skill_compile(ir: SkillIR, workflow: Workflow) -> Dict[str, Any]:
         and node["connector"].get("id") == "http_assert"
     )
     executable_node_count = sum(
-        node_type in {"step", "human_gate", "tool_call", "verification", "instruction", "decision"}
+        node_type in {"step", "human_gate", "tool_call", "verification", "instruction", "decision",
+                      "parallel", "for_each", "sub_workflow", "wait_signal", "timer"}
         for node_type in node_types
     )
     notices = []
@@ -275,20 +287,26 @@ def validate_workflow_notices(workflow: Workflow) -> List[ValidationError]:
     if not isinstance(workflow, dict):
         return notices
     for key in ("guards", "state_schema", "checkpoints"):
-        if workflow.get(key):
+        if key == "guards" and workflow.get("schema_version") == "0.3.0":
+            for index, guard in enumerate(workflow.get("guards") or []):
+                if not isinstance(guard, dict) or "when" not in guard:
+                    notice([key, index])
+        elif workflow.get(key):
             notice([key])
     nodes = workflow.get("nodes")
     for index, node in enumerate(nodes if isinstance(nodes, list) else []):
         if isinstance(node, dict):
             for key in ("guard", "requires", "produces"):
-                if (key == "requires" and workflow.get("schema_version") == "0.2.0"
+                if (key == "requires" and workflow.get("schema_version") in ("0.2.0", "0.3.0")
                         and isinstance(node.get("connector"), dict) and node["connector"].get("kind") == "agent"):
+                    continue
+                if key == "guard" and workflow.get("schema_version") == "0.3.0":
                     continue
                 if node.get(key):
                     notice(["nodes", index, key])
     edges = workflow.get("edges")
     for index, edge in enumerate(edges if isinstance(edges, list) else []):
-        if isinstance(edge, dict) and edge.get("condition"):
+        if workflow.get("schema_version") != "0.3.0" and isinstance(edge, dict) and edge.get("condition"):
             notice(["edges", index, "condition"])
     return notices
 
@@ -297,7 +315,7 @@ def validate_workflow_structured(workflow: object, *, legacy_diagnostics: bool =
     """Validate first, then optionally translate field diagnostics for older clients."""
     errors = _validate_workflow_document(workflow)
     if legacy_diagnostics and errors and isinstance(workflow, dict):
-        return _legacy_shape_diagnostics(workflow, errors)
+        return legacy_shape_diagnostics(workflow, errors)
     return errors
 
 
@@ -311,11 +329,11 @@ def _validate_workflow_document(workflow: object) -> List[ValidationError]:
                 [],
             )
         ]
-    if not isinstance(workflow.get("schema_version"), str) or workflow.get("schema_version") not in {"0.1.0", "0.2.0"}:
+    if not isinstance(workflow.get("schema_version"), str) or workflow.get("schema_version") not in {"0.1.0", "0.2.0", "0.3.0"}:
         errors.append(
             _validation_error(
                 "unsupported_schema_version",
-                "workflow.schema_version must be 0.1.0 or 0.2.0",
+                "workflow.schema_version must be 0.1.0, 0.2.0 or 0.3.0",
                 ["schema_version"],
             )
         )
@@ -342,7 +360,7 @@ def _validate_workflow_document(workflow: object) -> List[ValidationError]:
             )
         )
 
-    shape_errors = validate_workflow_shapes(workflow)
+    shape_errors, typed_errors = validate_workflow_shapes(workflow)
     if shape_errors:
         return errors + shape_errors
 
@@ -428,6 +446,8 @@ def _validate_workflow_document(workflow: object) -> List[ValidationError]:
         _validate_connector_binding(node, index, errors)
         if isinstance(node.get("connector"), dict) and node["connector"].get("kind") == "agent":
             errors.extend(agent_node_errors(node, index, workflow.get("schema_version")))
+        elif node_type == "tool_call" and workflow.get("schema_version") == "0.3.0" and "output_schema" in node:
+            errors.extend(validate_input_schema_contract(node["output_schema"], ["nodes", index, "output_schema"]))
         for key in _TRANSITION_KEYS:
             target = node.get(key)
             if target is not None and target not in node_map:
@@ -439,15 +459,19 @@ def _validate_workflow_document(workflow: object) -> List[ValidationError]:
                     )
                 )
 
-    edge_pairs = _validate_edges(edges, node_map, errors)
-    _validate_transition_edges(node_map, edge_pairs, errors, node_index_map, edges)
-    if workflow.get("schema_version") == "0.2.0" and _has_cycle(node_map):
-        errors.append(_validation_error("workflow_cycle", "Workflow DSL 0.2.0 requires a DAG", ["nodes"]))
-    elif workflow.get("schema_version") == "0.2.0":
-        _validate_agent_dependencies(node_map, entry, node_index_map, errors)
+    successors = {key: _transition_targets(node) for key, node in node_map.items()}
+    decisions = {key: dict(_decision_targets(node)) for key, node in node_map.items() if node.get("type") == "decision"}
+    pairs, labelled = _validate_edges(edges, node_map, successors, decisions, errors)
+    _validate_transition_edges(node_map, pairs, labelled, decisions, node_index_map, errors)
+    if workflow.get("schema_version") == "0.3.0" and not errors:
+        from .engine.dag_runner import validate_dag
+        errors.extend(guard_errors(workflow, node_map))
+        errors.extend(validate_dag(workflow, node_map, successors, pairs))
+    if workflow.get("schema_version") in ("0.2.0", "0.3.0"):
+        _validate_dag_dependencies(node_map, successors, entry, node_index_map, errors)
 
     if entry in node_map:
-        reachable = _reachable_nodes(node_map, str(entry))
+        reachable = _reachable_nodes(successors, str(entry))
         unreachable = sorted(set(node_map) - reachable)
         if unreachable:
             errors.append(
@@ -460,95 +484,18 @@ def _validate_workflow_document(workflow: object) -> List[ValidationError]:
 
     _validate_policies(workflow.get("policies"), errors)
 
-    return errors
-
-
-def _legacy_shape_diagnostics(workflow: Dict[str, Any], shape_errors: List[ValidationError]) -> List[ValidationError]:
-    """Translate overlapping diagnostics without changing the admission decision."""
-    errors: List[ValidationError] = []
-    workflow_meta = workflow.get("workflow")
-    if isinstance(workflow_meta, dict):
-        for key in ("id", "name", "version"):
-            value = workflow_meta.get(key)
-            if not isinstance(value, str) or not value:
-                errors.append(_validation_error(
-                    "workflow_metadata_invalid", f"workflow.{key} must be a non-empty string", ["workflow", key],
-                ))
-        status = workflow_meta.get("status")
-        if not isinstance(status, str) or status not in {"draft", "published", "deprecated"}:
-            errors.append(_validation_error(
-                "workflow_metadata_invalid", "workflow.status must be draft, published, or deprecated",
-                ["workflow", "status"],
-            ))
-        if "description" in workflow_meta and not isinstance(workflow_meta["description"], str):
-            errors.append(_validation_error(
-                "workflow_metadata_invalid", "workflow.description must be a string", ["workflow", "description"],
-            ))
-
-    nodes, edges = workflow.get("nodes"), workflow.get("edges")
-    if isinstance(nodes, list) and isinstance(edges, list):
-        errors.extend(_validate_graph_field_shapes(workflow, nodes, edges))
-    paths = {tuple(error["path"]) for error in shape_errors}
-    translated = [error for error in errors if tuple(error["path"]) in paths]
-    translated_paths = {tuple(error["path"]) for error in translated}
-    return translated + [error for error in shape_errors if tuple(error["path"]) not in translated_paths]
-
-
-def _validate_graph_field_shapes(workflow: Dict[str, Any], nodes: list, edges: list) -> List[ValidationError]:
-    """Admit graph keys before topology and connector-id set membership."""
-    errors: List[ValidationError] = []
-
-    entry = workflow.get("entry")
-    if not isinstance(entry, str) or not entry:
-        errors.append(_validation_error("entry_missing",
-                                       "workflow.entry must reference an existing node", ["entry"]))
-    for index, node in enumerate(nodes):
-        if not isinstance(node, dict):
-            continue  # The existing object-shape diagnostic remains below.
-        path = ["nodes", index]
-        node_id, node_type = node.get("id"), node.get("type")
-        if not isinstance(node_id, str) or not node_id:
-            errors.append(_validation_error("node_id_invalid", "node id must be a non-empty string",
-                                           path + ["id"]))
-        if not isinstance(node_type, str) or not node_type:
-            errors.append(_validation_error("node_type_invalid", "node type must be a non-empty string",
-                                           path + ["type"]))
-        for key in _TRANSITION_KEYS:
-            # Keep omitted/null optional transitions and existing empty-string
-            # transition diagnostics; only non-string declared targets are new.
-            target = node.get(key)
-            if target is not None and not isinstance(target, str):
-                errors.append(_validation_error("node_transition_target_invalid",
-                                               f"{key} must be a string or null", path + [key]))
-        connector = node.get("connector")
-        if (isinstance(connector, dict) and connector.get("id") is not None
-                and not isinstance(connector["id"], str)):
-            # Missing/null/empty connector ids retain connector_binding_missing.
-            errors.append(_validation_error("connector_id_invalid", "connector.id must be a string",
-                                           path + ["connector", "id"]))
-    for index, edge in enumerate(edges):
-        if not isinstance(edge, dict):
-            continue
-        path = ["edges", index]
-        edge_id, source, target = edge.get("id"), edge.get("from"), edge.get("to")
-        if not isinstance(edge_id, str) or not edge_id:
-            errors.append(_validation_error("edge_id_invalid", "edge id must be a non-empty string",
-                                           path + ["id"]))
-        if not isinstance(source, str) or not source:
-            errors.append(_validation_error("edge_source_invalid", "edge.from must be a non-empty string",
-                                           path + ["from"]))
-        if not isinstance(target, str) or not target:
-            errors.append(_validation_error("edge_target_invalid", "edge.to must be a non-empty string",
-                                           path + ["to"]))
+    if workflow.get("schema_version") == "0.3.0" and not errors:
+        return typed_errors
     return errors
 
 
 def _validate_edges(
     edges: List[Dict[str, Any]],
     node_map: Dict[object, Dict[str, Any]],
+    successors, decisions,
     errors: List[ValidationError],
-) -> Set[tuple]:
-    edge_pairs = set()
+):
+    edge_pairs, labelled = set(), set()
     for index, edge in enumerate(edges):
         if not isinstance(edge, dict):
             errors.append(_validation_error("edge_not_object", "all edges must be objects", ["edges", index]))
@@ -584,13 +531,15 @@ def _validate_edges(
             )
 
         if source in node_map and target in node_map:
-            if node_map[source].get("type") == "decision" and dict(_decision_targets(node_map[source])).get(edge.get("label")) != target:
+            label = edge.get("label")
+            if isinstance(label, str):
+                labelled.add((source, target, label))
+            if source in decisions and (not isinstance(label, str) or decisions[source].get(label) != target):
                 errors.append(_validation_error(
                     "decision_edge_invalid", "decision edge label must identify its branch/default destination", ["edges", index],
                 ))
             edge_pairs.add((source, target))
-            transition_targets = _transition_targets(node_map[source])
-            if target not in transition_targets:
+            if target not in successors[source]:
                 errors.append(
                     _validation_error(
                         "edge_not_declared_by_transition",
@@ -599,16 +548,10 @@ def _validate_edges(
                     )
                 )
 
-    return edge_pairs
+    return edge_pairs, labelled
 
 
-def _validate_transition_edges(
-    node_map: Dict[object, Dict[str, Any]],
-    edge_pairs: Set[tuple],
-    errors: List[ValidationError],
-    node_index_map: Dict[object, int],
-    edges: List[Dict[str, Any]],
-) -> None:
+def _validate_transition_edges(node_map, edge_pairs, labelled, decisions, node_index_map, errors):
     for node_id, node in node_map.items():
         if node.get("type") in {"end", "failure"}:
             continue
@@ -625,16 +568,12 @@ def _validate_transition_edges(
                     )
                 )
 
-        if node.get("type") == "decision":
-            for label, target in _decision_targets(node):
-                if target in node_map and not any(
-                    isinstance(edge, dict) and edge.get("from") == node_id
-                    and edge.get("to") == target and edge.get("label") == label for edge in edges
-                ):
-                    errors.append(_validation_error(
-                        "transition_edge_missing", f"{node_id}.{label} must have matching edge to {target}",
-                        ["nodes", node_index_map.get(node_id, 0), label],
-                    ))
+        for label, target in decisions.get(node_id, {}).items():
+            if target in node_map and (node_id, target, label) not in labelled:
+                errors.append(_validation_error(
+                    "transition_edge_missing", f"{node_id}.{label} must have matching edge to {target}",
+                    ["nodes", node_index_map[node_id], label],
+                ))
 
 
 def _validate_connector_binding(
@@ -696,98 +635,37 @@ def _validate_policies(policies: object, errors: List[ValidationError]) -> None:
         )
         return
     _validate_retry_policy(policies.get("default_retry"), ["policies", "default_retry"], errors)
-    if "default_timeout_ms" in policies:
-        value = policies.get("default_timeout_ms")
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int)
-            or value < 0
-            or value > 86_400_000
-        ):
-            errors.append(
-                _validation_error(
-                    "policy_timeout_invalid",
-                    "policies.default_timeout_ms must be an integer between 0 and 86400000",
-                    ["policies", "default_timeout_ms"],
-                )
-            )
-    if "workflow_timeout_ms" in policies:
-        value = policies.get("workflow_timeout_ms")
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int)
-            or value < 0
-            or value > 2_592_000_000
-        ):
-            errors.append(
-                _validation_error(
-                    "policy_workflow_timeout_invalid",
-                    "policies.workflow_timeout_ms must be an integer between 0 and 2592000000",
-                    ["policies", "workflow_timeout_ms"],
-                )
-            )
+    for key, maximum, code in (("default_timeout_ms", MAX_ACTIVE_TIMEOUT_MS, "policy_timeout_invalid"),
+                               ("workflow_timeout_ms", MAX_WORKFLOW_TIMEOUT_MS, "policy_workflow_timeout_invalid")):
+        _check_milliseconds(policies, key, maximum, f"policies.{key}", code, ["policies"], errors)
 
 
-def _validate_retry_policy(
-    retry: object,
-    path: List[object],
-    errors: List[ValidationError],
-) -> None:
+def _check_milliseconds(source, key, maximum, label, code, path, errors):
+    if key in source:
+        try:
+            milliseconds(source[key], maximum, label)
+        except ValueError as error:
+            errors.append(_validation_error(code, str(error), path + [key]))
+
+
+def _validate_retry_policy(retry, path, errors):
     if retry is None:
         return
     if not isinstance(retry, dict):
         errors.append(_validation_error("retry_invalid", "retry policy must be an object", path))
         return
-    max_attempts = retry.get("max_attempts")
-    if max_attempts is not None and (
-        isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 0
-    ):
-        errors.append(
-            _validation_error(
-                "retry_max_attempts_invalid",
-                "retry.max_attempts must be a non-negative integer",
-                path + ["max_attempts"],
-            )
-        )
-    backoff_ms = retry.get("backoff_ms")
-    if backoff_ms is not None and (
-        isinstance(backoff_ms, bool)
-        or not isinstance(backoff_ms, int)
-        or backoff_ms < 0
-        or backoff_ms > 60000
-    ):
-        errors.append(
-            _validation_error(
-                "retry_backoff_invalid",
-                "retry.backoff_ms must be an integer between 0 and 60000",
-                path + ["backoff_ms"],
-            )
-        )
+    attempts = retry.get("max_attempts")
+    if attempts is not None and (type(attempts) is not int or attempts < 0):
+        errors.append(_validation_error("retry_max_attempts_invalid", "retry.max_attempts must be a non-negative integer",
+                                        path + ["max_attempts"]))
+    if retry.get("backoff_ms") is not None:
+        _check_milliseconds(retry, "backoff_ms", MAX_RETRY_BACKOFF_MS, "retry.backoff_ms",
+                            "retry_backoff_invalid", path, errors)
 
 
-def _validate_node_timeout(
-    node: Dict[str, Any],
-    index: int,
-    errors: List[ValidationError],
-) -> None:
-    """Validate the additive per-node active execution timeout."""
-
-    if "timeout_ms" not in node:
-        return
-    value = node.get("timeout_ms")
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or value < 0
-        or value > 86_400_000
-    ):
-        errors.append(
-            _validation_error(
-                "node_timeout_invalid",
-                f"{node.get('id')} timeout_ms must be an integer between 0 and 86400000",
-                ["nodes", index, "timeout_ms"],
-            )
-        )
+def _validate_node_timeout(node, index, errors):
+    _check_milliseconds(node, "timeout_ms", MAX_NODE_TIMEOUT_MS, f"{node.get('id')} timeout_ms",
+                        "node_timeout_invalid", ["nodes", index], errors)
 
 
 def _validate_http_connector_request(
@@ -956,39 +834,8 @@ def _validation_error(code: str, message: str, path: List[object]) -> Validation
 def _transition_targets(node: Dict[str, Any]) -> Set[object]:
     targets = {node[key] for key in _TRANSITION_KEYS if node.get(key) is not None}
     targets.update(target for _, target in _decision_targets(node))
+    targets.update(target for _, target in child_routes(node))
     return targets
-
-
-def _decision_targets(node):
-    if node.get("type") != "decision":
-        return []
-    branches = node.get("branches")
-    targets = [
-        (f"branch_{index}", branch["to"])
-        for index, branch in enumerate(branches if isinstance(branches, list) else [])
-        if isinstance(branch, dict) and isinstance(branch.get("to"), str)
-    ]
-    if isinstance(node.get("default"), str):
-        targets.append(("default", node["default"]))
-    return targets
-
-
-def _has_cycle(node_map):
-    targets = {key: _transition_targets(node) & set(node_map) for key, node in node_map.items()}
-    incoming = dict.fromkeys(node_map, 0)
-    for destinations in targets.values():
-        for destination in destinations:
-            incoming[destination] += 1
-    ready = [key for key, count in incoming.items() if count == 0]
-    visited = 0
-    while ready:
-        source = ready.pop()
-        visited += 1
-        for target in targets[source]:
-            incoming[target] -= 1
-            if incoming[target] == 0:
-                ready.append(target)
-    return visited != len(node_map)
 
 
 def _resolve_step_reference(reference, steps, step_ids):
@@ -1005,35 +852,34 @@ def _resolve_step_reference(reference, steps, step_ids):
     raise ValueError("Invalid Skill step reference")
 
 
-def _validate_agent_dependencies(
-    node_map: Dict[str, Dict[str, Any]], entry: object,
-    indexes: Dict[Any, int], errors: List[ValidationError],
-) -> None:
-    if entry not in node_map:
+def _validate_dag_dependencies(node_map, successors, entry, indexes, errors):
+    parents: dict[str, set[str]] = {key: set() for key in node_map}
+    for source, destinations in successors.items():
+        for target in destinations:
+            if target in parents:
+                parents[target].add(source)
+    try:
+        ordered = list(TopologicalSorter(parents).static_order())
+    except CycleError:
+        errors.append(_validation_error("workflow_cycle", "Workflow DSL 0.2.0 requires a DAG", ["nodes"]))
         return
-    parents: Dict[str, Set[str]] = {node_id: set() for node_id in node_map}
-    outgoing = {node_id: set(node_map) & _transition_targets(node) for node_id, node in node_map.items()}
-    for source, targets in outgoing.items():
-        for target in targets:
-            parents[target].add(source)
-    incoming = {node_id: len(sources) for node_id, sources in parents.items()}
-    ready = [node_id for node_id, count in incoming.items() if count == 0]
-    dominators: Dict[str, Set[str]] = {}
-    while ready:
-        node_id = ready.pop()
-        sources = parents[node_id]
-        inherited = set.intersection(*(dominators[source] for source in sources)) if sources else set()
-        dominators[node_id] = inherited | {node_id}
-        for target in outgoing[node_id]:
-            incoming[target] -= 1
-            if incoming[target] == 0:
-                ready.append(target)
-    for node_id, node in node_map.items():
-        if not isinstance(node.get("connector"), dict) or node["connector"].get("kind") != "agent":
-            continue
-        requires = node.get("requires", [])
-        if not isinstance(requires, list):
-            continue
+
+    agents = {key: node["requires"] for key, node in node_map.items()
+              if isinstance(node.get("connector"), dict) and node["connector"].get("kind") == "agent"
+              and isinstance(node.get("requires"), list) and node["requires"]}
+    if not agents or entry not in node_map:
+        return
+    # Only named output dependencies can be observed by an agent. Keeping every
+    # ancestor here would take quadratic memory even for a simple step chain.
+    required = {key for values in agents.values() for key in values if isinstance(key, str)}
+    dominators: dict[str, set[str]] = {}
+    for key in ordered:
+        sources = parents[key]
+        available = set.intersection(*(dominators[source] for source in sources)) if sources else set()
+        if key in required:
+            available.add(key)
+        dominators[key] = available
+    for node_id, requires in agents.items():
         for dependency_index, dependency in enumerate(requires):
             if not isinstance(dependency, str) or dependency not in node_map:
                 code = "agent_dependency_missing"
@@ -1051,6 +897,15 @@ def _compile_decisions(workflow, steps, step_ids):
     workflow["schema_version"] = "0.2.0"
     for index, step in enumerate(steps, start=1):
         node = workflow["nodes"][index]
+        if "extension" in step:
+            workflow["schema_version"] = "0.3.0"
+            node.update(copy.deepcopy(step["extension"]))
+            if node["type"] == "parallel":
+                if not isinstance(node.get("branches"), list):
+                    raise ValueError("Invalid Skill step annotation")
+                node["branches"] = [_resolve_step_reference(ref, steps, step_ids) for ref in node["branches"]]
+            if node["type"] == "for_each":
+                node["body"] = _resolve_step_reference(node.get("body"), steps, step_ids)
         if node["type"] == "decision":
             config = step.get("decision")
             if not isinstance(config, dict) or set(config) != {"branches", "default"}:
@@ -1066,28 +921,26 @@ def _compile_decisions(workflow, steps, step_ids):
                     raise ValueError("Invalid Skill step annotation")
                 branch["to"] = _resolve_step_reference(branch["to"], steps, step_ids)
                 condition = branch["when"]
-                if isinstance(condition, dict) and isinstance(condition.get("path"), str) and condition["path"].startswith("/nodes/"):
-                    parts = condition["path"].split("/")
-                    reference = parts[2].replace("~1", "/").replace("~0", "~")
-                    parts[2] = _resolve_step_reference(reference, steps, step_ids).replace("~", "~0").replace("/", "~1")
-                    condition["path"] = "/".join(parts)
+                try:
+                    atoms = list(expression_atoms(condition))
+                except ValueError:
+                    raise ValueError("Invalid Skill step annotation") from None
+                if not set(condition).issubset(OPERATORS | {"path"}):
+                    workflow["schema_version"] = "0.3.0"
+                for atom in atoms:
+                    if atom["path"].startswith("/nodes/"):
+                        parts = tokens(atom["path"])
+                        parts[1] = _resolve_step_reference(parts[1], steps, step_ids)
+                        atom["path"] = from_tokens(parts)
         elif step.get("next") is not None:
             node["on_success"] = _resolve_step_reference(step["next"], steps, step_ids)
     edges = []
     for node in workflow["nodes"]:
-        transitions = _decision_targets(node) if node.get("type") == "decision" else [
-            (label, node[key]) for key, label in (("on_success", "next"), ("on_failure", "failure"), ("on_fallback", "fallback"))
-            if node.get(key)
-        ]
-        for label, target in transitions:
+        for label, target in declared_routes(node):
             edges.append({"id": f"edge_{node['id']}_{label}", "from": node["id"], "to": target, "label": label, "condition": None})
     workflow["edges"] = edges
     if validate_workflow_structured(workflow):
         raise ValueError("Invalid Skill step annotation")
-
-
-def _node_type_for_step(title: str) -> str:
-    return infer_step(title)[0]
 
 
 def inference_notices(workflow: Workflow) -> List[str]:
@@ -1122,6 +975,7 @@ def _step_records_from_ir(ir: SkillIR) -> List[Dict[str, Any]]:
                     "node_type": item.get("node_type"),
                     "connector": item.get("connector"),
                     "decision": item.get("decision"),
+                    **({"extension": item["extension"]} if "extension" in item else {}),
                     "next": item.get("next"),
                     "agent": item.get("agent"),
                     **({"http_retry": item["http_retry"]} if "http_retry" in item else {}),
@@ -1161,7 +1015,7 @@ def _action_for_node(node_type: str, title: str) -> Dict[str, str]:
     return {"kind": "agent_instruction", "instruction": title}
 
 
-def _reachable_nodes(node_map: Dict[object, Dict[str, Any]], entry: str) -> Set[str]:
+def _reachable_nodes(successors, entry: str) -> Set[str]:
     seen: Set[str] = set()
     stack = [entry]
     while stack:
@@ -1169,10 +1023,7 @@ def _reachable_nodes(node_map: Dict[object, Dict[str, Any]], entry: str) -> Set[
         if node_id in seen:
             continue
         seen.add(node_id)
-        node = node_map[node_id]
-        for target in _transition_targets(node):
-            if isinstance(target, str) and target in node_map:
-                stack.append(target)
+        stack.extend(target for target in successors[node_id] if target in successors)
     return seen
 
 

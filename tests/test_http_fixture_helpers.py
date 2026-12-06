@@ -83,9 +83,11 @@ class HttpFixtureHelperTests(TestCase):
         self.assertEqual(Path(tests.__file__).resolve().parent, ROOT / 'tests')
         for name in ('test_cli', 'test_connectors', 'test_control_plane', 'test_executor',
                      'test_live_snapshot', 'test_schedules', 'test_service', 'test_service_client',
-                     'test_ui', 'test_webhooks', 'test_workflow_explanation_remote'):
+                     'test_webhooks', 'test_workflow_explanation_remote'):
             source = (ROOT / 'tests' / (name + '.py')).read_text(encoding='utf-8')
             self.assertIn('from tests.http_fixtures import HTTPServer', source)
             self.assertNotIn('from http.server import BaseHTTPRequestHandler, HTTPServer', source)
+        from tests.support import http as workspace_http
+        self.assertIs(workspace_http.HTTPServer, importlib.import_module('tests.http_fixtures').HTTPServer)
         static = (ROOT / 'tests/test_ui_static_boundary.py').read_text(encoding='utf-8')
         self.assertIn("patch('skill2workflow.ui.ThreadingHTTPServer', ThreadingHTTPServer)", static)

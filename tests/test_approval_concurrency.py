@@ -10,6 +10,7 @@ from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.executor import LocalExecutor
 from skill2workflow.service import serve_runtime_service
 from skill2workflow.storage import ExecutionFencedError
+from tests.support.storage_layout import split_layout
 from tests.test_http_json_admission import _post
 from tests.test_service import AUTH_TOKEN, _service_config
 
@@ -245,11 +246,10 @@ class ApprovalConcurrencyTests(TestCase):
                 old.start()
                 try:
                     self.assertTrue(first_saved.wait(2))
-                    # The control plane first repairs the committed gate-one
-                    # audit while that request is still returning. A subsequent
-                    # explicit gate-two decision may then acquire its own ticket.
-                    repaired = control.resume_published_run(waiting['run_id'], approved=True)
-                    self.assertEqual(repaired['current_node'], 'gate_two')
+                    # The first gate and its decision audit commit together even while
+                    # the original request is still returning. A second caller sees the new gate.
+                    self.assertEqual(control.get_run(waiting['run_id'])['current_node'], 'gate_two')
+                    self.assertEqual(len(control.list_audit_events(run_id=waiting['run_id'], event_type='run_resumed')), 1)
                     self.assertEqual(runtime.calls, ['effect_one'])
                     new.start()
                     self.assertTrue(runtime.second_started.wait(2))
@@ -275,6 +275,8 @@ class ApprovalConcurrencyTests(TestCase):
         for storage in ('json', 'sqlite'):
             for audit_failure in (False, True):
                 with self.subTest(storage=storage, audit_failure=audit_failure), TemporaryDirectory() as directory:
+                    if audit_failure:
+                        split_layout(directory, storage)
                     runtime = _RecordingRuntime()
                     control = LocalControlPlane(Path(directory), storage=storage, connector_runtime=runtime,
                                                 execution_owner='service-owner-a' if storage == 'sqlite' else '')

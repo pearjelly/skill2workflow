@@ -12,6 +12,33 @@ from skill2workflow.compiler import (
 
 
 class CompilerTests(TestCase):
+    def test_cycle_through_a_long_chain_has_a_structured_diagnostic(self):
+        size = 1200
+        names = [f"step_{index}" for index in range(size)]
+        chain = list(zip(names, names[1:] + [names[0]], strict=True))
+        workflow = {
+            "schema_version": "0.2.0", "entry": names[0],
+            "workflow": {"id": "long_chain", "name": "Long chain", "version": "1", "status": "draft"},
+            "nodes": [{"id": a, "type": "step", "title": a, "on_success": b} for a, b in chain],
+            "edges": [{"id": "to_" + b, "from": a, "to": b} for a, b in chain],
+        }
+        self.assertIn("workflow_cycle", [row["code"] for row in validate_workflow_structured(workflow)])
+        workflow["nodes"][-1] = {"id": names[-1], "type": "end", "title": "Done"}
+        workflow["edges"].pop()
+        self.assertEqual(validate_workflow_structured(workflow), [])
+
+    def test_decision_requires_each_label_even_when_two_ports_share_a_destination(self):
+        workflow = {"schema_version": "0.2.0", "entry": "choose",
+                    "workflow": {"id": "shared", "name": "Shared", "version": "1", "status": "draft"},
+                    "nodes": [{"id": "choose", "title": "Choose", "type": "decision", "default": "end",
+                               "branches": [{"when": {"path": "/input/ok", "exists": True}, "to": "end"}]},
+                              {"id": "end", "type": "end", "title": "Done"}],
+                    "edges": [{"id": "fallback", "from": "choose", "to": "end", "label": "default"}]}
+        missing = [row["path"] for row in validate_workflow_structured(workflow) if row["code"] == "transition_edge_missing"]
+        self.assertEqual(missing, [["nodes", 0, "branch_0"]])
+        workflow["edges"].append({"id": "first", "from": "choose", "to": "end", "label": "branch_0"})
+        self.assertEqual(validate_workflow_structured(workflow), [])
+
     def test_skill_compile_review_is_source_free_and_reports_inferred_controls(self):
         ir = {
             "metadata": {"name": "review"},

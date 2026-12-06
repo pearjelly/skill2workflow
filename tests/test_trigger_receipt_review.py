@@ -92,7 +92,7 @@ class TriggerReceiptReviewTests(TestCase):
                                  '"workflow_id":"workflow_service","workflow_version":"0.1.0",'
                                  '"run_id":"run_test","run_status":"waiting","source":"service-cli",'
                                  '"idempotency_key":"duplicate","input_keys":["term"]}')
-            with closing(sqlite3.connect(config.state_dir / 'control.sqlite3')) as connection:
+            with closing(sqlite3.connect(config.state_dir / 'state.sqlite3')) as connection:
                 connection.execute("update trigger_idempotency set status='completed', response_json=? "
                                    "where idempotency_key='corrupt'", ('{"private":true}',))
                 connection.execute("update trigger_idempotency set status='completed', response_json=? "

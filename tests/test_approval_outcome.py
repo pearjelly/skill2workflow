@@ -12,6 +12,7 @@ from threading import Event
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
+import skill2workflow
 from skill2workflow import service_client
 from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.control_plane import LocalControlPlane
@@ -201,14 +202,24 @@ class ApprovalOutcomeTests(TestCase):
             self.assertEqual(json.loads(_invoke(original + ['--outcome-only'])[1])['status'], 'unconfirmed')
             self.assertEqual(runtime.calls, [])
 
-            handler = service._server.RequestHandlerClass
+            from skill2workflow.api.app import Resources as handler
             send = handler._send_json
             dropped = []
+            response_started = Event()
 
             def lose_response(request, status, payload, **kwargs):
                 if request.command == 'POST' and request.path == f'/runs/{run_id}/resume' and status == 200:
                     dropped.append(payload['approved'])
-                    request.close_connection = True
+                    from starlette.responses import Response
+
+                    class DroppedResponse(Response):
+                        async def __call__(self, scope, receive, send):
+                            await send({"type": "http.response.start", "status": 200,
+                                        "headers": [(b"content-length", b"100")]})
+                            response_started.set()
+                            # Uvicorn closes an incomplete HTTP/1 response at return.
+
+                    request.response = DroppedResponse()
                     return
                 return send(request, status, payload, **kwargs)
 
@@ -218,6 +229,7 @@ class ApprovalOutcomeTests(TestCase):
             self.assertIn('outcome not confirmed', stderr)
             self.assertIn('--outcome-only', stderr)
             self.assertNotIn('private-', stderr)
+            self.assertTrue(response_started.wait(2))
             self.assertEqual(dropped, [True])
 
             later = service.control_plane.get_run(run_id)
@@ -262,7 +274,7 @@ class ApprovalOutcomeTests(TestCase):
             admitted, release, response_finished = Event(), Event(), Event()
             control = service.control_plane
             resume = control.resume_published_run
-            handler = service._server.RequestHandlerClass
+            from skill2workflow.api.app import Resources as handler
             send = handler._send_json
             responses = []
 
@@ -284,7 +296,7 @@ class ApprovalOutcomeTests(TestCase):
             # Use the same package as the running test, including in wheel qualification.
             command = [sys.executable, '-I', '-c', 'import sys; sys.path.insert(0, sys.argv.pop(1)); '
                        'from skill2workflow.cli import main; raise SystemExit(main())',
-                       str(Path(service_client.__file__).resolve().parents[1]), *decision]
+                       str(Path(skill2workflow.__file__).resolve().parents[1]), *decision]
             with patch.object(control, 'resume_published_run', new=pause_before_commit), \
                     patch.object(handler, '_send_json', new=observe_response):
                 try:

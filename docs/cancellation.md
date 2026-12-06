@@ -12,7 +12,7 @@ PYTHONPATH=src python3 -m skill2workflow.cli cancel-run run_0123456789ab \
   --storage sqlite
 ```
 
-The public `cancel-run` command is intentionally SQLite-only. JSON storage remains available for dependency-light evaluation, but it does not provide the cross-process serialization required for a production cancellation guarantee.
+The local `cancel-run` command uses SQLite. For a PostgreSQL workspace, use the authenticated service route.
 
 Through the service, send an authenticated empty JSON object:
 
@@ -54,23 +54,13 @@ decision to the event or audit history, or start the next connector. If the
 approval was already saved and execution started, cancellation remains
 cooperative and applies at the next safe point.
 
-The runtime uses a `run_cancellations` table in `runs.sqlite3`, separate from the whole-run JSON snapshot. This avoids losing a request when an executor saves state it loaded earlier. The ledger contains only `run_id`, request/apply timestamps, and the fixed `requested` or `applied` status. It is an additive table within the current layout: older valid state can start without it, and the service creates it before accepting work; backup verification validates its exact columns whenever it is present.
-
-The run state and control audit are separate SQLite databases. A process can
-commit the cancellation request before the audit append completes; in that
-small failure window the service may return `503` even though the request is
-already durable. Retry the same cancellation after the service is healthy.
-The retry does not execute the workflow again and only fills missing bounded
-audit evidence. Use `service-show` or `service-audit-consistency` after a
-repeated `503` to distinguish an unavailable service from an evidence gap.
+The `run_cancellations` table records the run ID, request and application times, and status. The current SQLite layout commits the ledger, run checkpoint and audit evidence in one transaction in `state.sqlite3`. PostgreSQL uses a single workspace transaction. Retrying a request returns the durable decision. On a historical split SQLite layout, retrying after an interrupted commit fills missing audit evidence.
 
 ## External Side-effect Boundary
 
-Cancellation does not interrupt an external request that a connector already sent. Python threads, HTTP servers, and remote providers do not offer a portable safe kill primitive, and closing a local socket would not prove that the provider abandoned the operation.
+Cancellation closes an in-flight pooled HTTP request and records `connector_cancelled` with connector status `unknown`. The provider may already have received and applied the request. Check its idempotency record before retrying an external operation.
 
-When cancellation arrives during a connector call, that attempt is allowed to return or time out. Its completion or failure evidence is persisted, the run becomes `cancelled`, and no retry or successor node starts. Operators must inspect connector evidence and rely on provider idempotency or a separately designed compensation workflow before assuming that no external side effect occurred.
-
-This contract does not provide forceful thread termination, provider-side task deletion, transaction rollback across systems, or compensation.
+The worker handling the call receives a local wakeup or observes the durable cancellation ticket from another replica. A response that arrived first retains its completion or failure event. Other connector implementations can finish or time out at their own boundary. In both cases the executor records `run_cancelled` and suppresses retries and successor nodes.
 
 ## Service Concurrency And Shutdown
 
@@ -86,7 +76,7 @@ If the process stops after a request is persisted but before the executor reache
 
 ## Backup, Observability, And Retention
 
-Verified backups copy the complete `runs.sqlite3` database and validate the cancellation ledger when present. Restores therefore preserve both terminal `cancelled` state and pending requests.
+Verified SQLite backups copy the complete state database and validate the cancellation ledger when present. Restores therefore preserve both terminal `cancelled` state and pending requests.
 For older state with a terminal run and a leftover active ticket, verification
 requires matching cancellation or deadline-sweep evidence. Takeover releases
 that ticket without rewriting the terminal result.

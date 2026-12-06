@@ -3,13 +3,13 @@
 import copy
 import http.client
 import json
-import threading
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from tests.support.sqlite import install_run_fixture
 from skill2workflow.service_client import fetch_run_detail
 from skill2workflow.service import RuntimeService
 from tests.test_approval_concurrency import _workflow
@@ -37,7 +37,7 @@ class RunEventPageTests(TestCase):
                     marker = {"type": "run_failed", "node_id": first["current_node"], "error_code": code,
                               field: budget, "error": secret, "source": secret, "timestamp": "t"}
                     state = dict(first, events=[*first["events"], marker], status="failed")
-                    store.save(state)
+                    install_run_fixture(store, state)
                     with patch("skill2workflow.storage._decode_sqlite_run_state", side_effect=AssertionError("raw run")), \
                             patch.object(c, "list_audit_events", side_effect=AssertionError("audit scan")):
                         rc, raw, err = _invoke(args + ["--explain-stop", "--limit", "1"])
@@ -75,7 +75,7 @@ class RunEventPageTests(TestCase):
             ):
                 with self.subTest(status=status, kind=kind, payload=payload):
                     event = {"type": kind, "node_id": first["current_node"], "error": "private-value", **payload}
-                    store.save(dict(first, events=[event], status=status))
+                    install_run_fixture(store, dict(first, events=[event], status=status))
                     page = build_event_page(store, rid, limit=1, before_sequence=None, explain_stop=True)
                     self.assertIsNone(page["runtime_limit"])
                     self.assertNotIn("private-value", render_event_page(page) + json.dumps(page))
@@ -89,7 +89,7 @@ class RunEventPageTests(TestCase):
             self.assertEqual(_get_json(route + "&event_page=1", AUTH_TOKEN)[0], 400)
             self.assertEqual(_get_json(route.replace("event_page=2", "event_page=3"), AUTH_TOKEN)[0], 400)
             event = {"type": "run_failed", "node_id": first["current_node"], "error_code": "node_timeout", "timeout_ms": 5}
-            store.save(dict(first, status="failed", events=[event]))
+            install_run_fixture(store, dict(first, status="failed", events=[event]))
             code, page = _get_json(route, AUTH_TOKEN)
             self.assertEqual(code, 200)
             _, legacy = _get_json(route.replace("event_page=2", "event_page=1"), AUTH_TOKEN)
@@ -236,7 +236,7 @@ class RunEventPageTests(TestCase):
                  "connector_status": "running", "output": {"body": secret}, "headers": {"private": secret}},
                 {"type": "run_interrupted", "node_id": "a\nnode", "error": secret}]
             state["status"] = "interrupted"
-            store.save(state)
+            install_run_fixture(store, state)
             url = f"http://127.0.0.1:{service.server_address[1]}/runs/{rid}?event_page=1"
             code, page = _get_json(url, AUTH_TOKEN)
             self.assertEqual(code, 200)
@@ -293,21 +293,17 @@ class RunEventPageTests(TestCase):
             events = [{"type": "connector_started", "node_id": "界" * 256, "timestamp": "t",
                        "attempt": 1, "connector_id": "界" * 256, "connector_status": "running"}
                       for _ in range(50)]
-            service.control_plane.executor.store.save(dict(first, events=events, status="running"))
+            install_run_fixture(service.control_plane.executor.store, dict(first, events=events, status="running"))
             standby = RuntimeService(cfg)
-            try:
+            from tests.support.runtime import asgi_client
+            with asgi_client(standby) as client:
                 self.assertEqual(standby.status, "starting")
-                url = f"http://127.0.0.1:{standby.server_address[1]}/runs/{rid}?event_page=1"
                 for limit, expected in ((50, 503), (1, 200)):
-                    listener = threading.Thread(target=standby._server.handle_request, daemon=True)
-                    listener.start()
-                    code, page = _get_json(url + f"&limit={limit}", AUTH_TOKEN)
-                    listener.join(2)
-                    self.assertFalse(listener.is_alive())
-                    self.assertEqual(code, expected)
+                    response = client.get(f"/runs/{rid}?event_page=1&limit={limit}",
+                                          headers={"Authorization": f"Bearer {AUTH_TOKEN}"})
+                    self.assertEqual(response.status_code, expected)
+                page = response.json()
                 self.assertEqual(page["events"][0]["sequence"], 50)
                 self.assertEqual(standby.status, "starting")
                 from skill2workflow.run_event_page import render_event_page
                 self.assertIn("No connector finish recorded after start #50", render_event_page(page))
-            finally:
-                standby._server.server_close()

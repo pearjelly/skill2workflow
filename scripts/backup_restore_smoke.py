@@ -5,9 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shutil
-import socket
 import subprocess
 import sys
 import time
@@ -30,9 +28,17 @@ from skill2workflow.backup import (
 from skill2workflow.control_plane import LocalControlPlane
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.skill2workflow_testing.service import (
+    write_config as _write_config, open_json as _open_json, linear_workflow,
+    available_port as _available_port,
+    source_environment as _source_environment,
+    start_service as _start_service,
+    stop_service,
+    wait_until_ready as _wait_until_ready,
+)
 from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
 from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringScheduleStore
-from skill2workflow.service import SERVICE_SCHEMA_VERSION
+from skill2workflow.state_layout import UNIFIED_DATABASE
 
 
 AUTH_TOKEN = "backup-restore-smoke-token-0123456789abcdef"
@@ -154,7 +160,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
 
     tampered_dir = work_dir / "tampered-backup"
     shutil.copytree(backup_dir, tampered_dir)
-    with (tampered_dir / "runs.sqlite3").open("ab") as handle:
+    with (tampered_dir / UNIFIED_DATABASE).open("ab") as handle:
         handle.write(b"tampered")
     try:
         verify_state_backup(tampered_dir)
@@ -198,50 +204,6 @@ def _run_in_workspace(work_dir: Path) -> dict:
         json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     return evidence
-
-
-def _write_config(
-    path: Path,
-    state_dir: Path,
-    token_file: Path,
-    credential_dir: Path,
-    port: int,
-    *, hold_dispatch: bool = False,
-) -> Path:
-    runtime = {"state_dir": str(state_dir), "storage": "sqlite"}
-    if hold_dispatch:
-        runtime["recurring_dispatch_enabled"] = False
-    path.write_text(
-        json.dumps(
-            {
-                "schema_version": SERVICE_SCHEMA_VERSION,
-                "service": {"host": "127.0.0.1", "port": port},
-                "runtime": runtime,
-                "auth": {
-                    "provider": "bearer_token_file",
-                    "token_file": str(token_file),
-                },
-                "credentials": {
-                    "provider": "directory",
-                    "directory": str(credential_dir),
-                },
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    path.chmod(0o600)
-    return path
-
-
-def _source_environment():
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(SRC) + (
-        os.pathsep + environment["PYTHONPATH"]
-        if environment.get("PYTHONPATH")
-        else ""
-    )
-    return environment
 
 
 def _check_restored_offline_audit(state_dir: Path) -> bool:
@@ -290,29 +252,8 @@ def _check_enabled_process_refuses_hold(config_path: Path) -> bool:
             and report["recurring_dispatch"] == {"status": "enabled"})
 
 
-def _start_service(config_path: Path):
-    return subprocess.Popen(
-        [sys.executable, "-m", "skill2workflow.cli", "service", "--config", str(config_path)],
-        cwd=str(ROOT),
-        env=_source_environment(),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-
 def _stop_service(process) -> int:
-    if process.poll() is None:
-        process.terminate()
-    try:
-        return process.wait(timeout=5)
-    except subprocess.TimeoutExpired as error:
-        process.kill()
-        process.wait(timeout=5)
-        raise RuntimeError("restored service did not stop after SIGTERM") from error
-    finally:
-        if process.stderr is not None:
-            process.stderr.close()
+    return stop_service(process)[0]
 
 
 def _reports_dispatch_mode(port: int, *, enabled: bool) -> bool:
@@ -333,22 +274,6 @@ def _wait_for_due_dispatch(schedules: RecurringScheduleStore) -> None:
     raise RuntimeError("normal restart did not finish the due dispatch")
 
 
-def _wait_until_ready(port: int, process) -> None:
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            stderr = process.stderr.read().strip() if process.stderr else ""
-            raise RuntimeError(f"restored service stopped before readiness: {stderr}")
-        try:
-            status, payload = _request_json(port, "/readyz")
-            if status == 200 and payload.get("status") == "ready":
-                return
-        except OSError:
-            pass
-        time.sleep(0.05)
-    raise RuntimeError("restored service readiness timed out")
-
-
 def _post_trigger(port: int):
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}/webhooks/{WORKFLOW_ID}/0.1.0",
@@ -360,29 +285,6 @@ def _post_trigger(port: int):
         method="POST",
     )
     return _open_json(request)
-
-
-def _request_json(port: int, path: str):
-    return _open_json(
-        urllib.request.Request(f"http://127.0.0.1:{port}{path}", method="GET")
-    )
-
-
-def _open_json(request):
-    try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        try:
-            return error.code, json.loads(error.read().decode("utf-8"))
-        finally:
-            error.close()
-
-
-def _available_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _trigger(key: str):
@@ -412,23 +314,7 @@ def _due_schedule():
 
 
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": WORKFLOW_ID,
-            "name": "Backup restore smoke",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}
-        ],
-    }
+    return linear_workflow(WORKFLOW_ID, "Backup restore smoke")
 
 
 if __name__ == "__main__":

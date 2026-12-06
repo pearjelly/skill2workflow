@@ -18,7 +18,6 @@ MAX_TRIGGER_INPUT_BYTES = 1024 * 1024
 TRIGGER_RUN_REVIEW_SCHEMA_VERSION = "skill2workflow-trigger-run-review-0.1.0"
 MAX_TRIGGER_RUN_REVIEW_BYTES = 4096
 _IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_.:+-]+$")
-_TRIGGER_REVIEW_RUN_ID = re.compile(r"run_[A-Za-z0-9_-]{1,124}")
 
 
 class TriggerIdempotencyError(ValueError):
@@ -134,22 +133,12 @@ def trigger_response(trigger: Trigger, state: Dict[str, object]) -> Dict[str, ob
 
 def valid_trigger_run_review(report: object, workflow_id=None) -> bool:
     """Validate the bounded, value-free run locator at both wire boundaries."""
-    if not isinstance(report, dict) or set(report) != {
-        "schema_version", "run_id", "workflow_id", "workflow_version", "run_status",
-    }:
+    from .domain.run_detail import TriggerRunReview
+    try:
+        result = TriggerRunReview.model_validate(report)
+        return workflow_id is None or result.workflow_id == workflow_id
+    except ValueError:
         return False
-    run_id, version, status = report["run_id"], report["workflow_version"], report["run_status"]
-    reported_workflow = report["workflow_id"]
-    return (
-        report["schema_version"] == TRIGGER_RUN_REVIEW_SCHEMA_VERSION
-        and _valid_run_review_text(reported_workflow)
-        and (workflow_id is None or reported_workflow == workflow_id)
-        and isinstance(run_id, str) and _TRIGGER_REVIEW_RUN_ID.fullmatch(run_id) is not None
-        and _valid_run_review_text(version)
-        and isinstance(status, str) and status in {
-            "created", "running", "waiting", "completed", "failed", "cancelled", "interrupted",
-        }
-    )
 
 
 def render_trigger_run_review_text(report: Dict[str, object]) -> str:
@@ -190,11 +179,6 @@ def _render_saved_run_text(report: Dict[str, object], *, dispatch_id: Optional[s
         lines.extend(["Finding a run does not resolve the dispatch. Do not replay it based on this lookup.",
                       "This lookup did not write a review or start a run."])
     return "\n".join(lines) + "\n"
-
-
-def _valid_run_review_text(value: object) -> bool:
-    return (isinstance(value, str) and 1 <= len(value) <= 128
-            and all(ord(char) >= 0x20 and ord(char) != 0x7f and not 0xd800 <= ord(char) <= 0xdfff for char in value))
 
 
 def trigger_run_context(trigger: Trigger) -> Dict[str, object]:

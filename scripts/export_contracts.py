@@ -1,0 +1,66 @@
+"""Export the same OpenAPI document served by the installed runtime."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
+from skill2workflow.api.__main__ import openapi_bytes
+from scripts.response_schemas import responses
+from skill2workflow.domain.schema import workflow_schema
+from skill2workflow.domain.config import ServiceDocument
+
+
+def service_config_schema():
+    """Keep the config's published local fragment and inline section paths."""
+    schema = ServiceDocument.model_json_schema()
+    definitions = schema.pop("$defs")
+    for section, field in schema["properties"].items():
+        if "$ref" in field:
+            schema["properties"][section] = definitions.pop(field["$ref"].split("/")[-1])
+    descriptor = definitions.pop("LarkTenantToken")
+    descriptor["type"] = ["object", "null"]
+    schema["properties"]["credentials"]["properties"]["lark_tenant_access_token"] = descriptor
+    schema["properties"]["runtime"]["properties"]["recurring_dispatch_enabled"].pop("title", None)
+    return {**schema, "$defs": definitions, "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://skill2workflow.dev/schemas/service-config-0.2.0.schema.json",
+            "title": "skill2workflow self-hosted service configuration"}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--openapi", metavar="PATH", type=Path, help="Write just the current OpenAPI document")
+    args = parser.parse_args()
+    if args.openapi is not None:
+        args.openapi.write_bytes(openapi_bytes())
+        return 0
+    schemas = responses()
+    schemas["service-config-0.2.0.schema.json"] = service_config_schema()
+    for version in ("0.1.0", "0.2.0", "0.3.0"):
+        name = "workflow.schema.json" if version == "0.1.0" else f"workflow-{version}.schema.json"
+        schemas[name] = workflow_schema(version)
+    def write_or_check(filename, schema):
+        path = ROOT / "schemas" / filename
+        content = json.dumps(schema, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        if args.check:
+            return path.is_file() and path.read_text(encoding="utf-8") == content
+        path.write_text(content, encoding="utf-8")
+        return True
+
+    if not all(write_or_check(name, value) for name, value in schemas.items()):
+        return 1
+    wire = openapi_bytes()
+    digest = hashlib.sha256(wire).hexdigest() + "\n"
+    fingerprint = ROOT / "schemas/openapi.sha256"
+    if args.check:
+        return 0 if fingerprint.is_file() and fingerprint.read_text(encoding="ascii") == digest else 1
+    fingerprint.write_text(digest, encoding="ascii")
+    (ROOT / "schemas/openapi.json").write_bytes(wire)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

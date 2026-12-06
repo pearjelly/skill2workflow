@@ -2,21 +2,24 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
+import re
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime
+from itertools import pairwise
 from pathlib import Path
+
 from typing import Dict, List, Optional
 
+from ._cursors import decode_cursor, encode_cursor
+from .scheduler import calendar_fields
 from ._visit_limit import recorded_visit_limit
 from .control_plane import (
     LocalControlPlane,
     WORKFLOW_ARTIFACT_REPORT_SCHEMA_VERSION,
 )
-from .visualizer import run_overlay_for_nodes
-from .storage import SqliteControlStore, SqliteRunStore
+from .storage import SqliteControlStore, SqliteRunStore, _OVERLAY_DEFAULTS
 
 
 SNAPSHOT_SCHEMA_VERSION = "skill2workflow-control-snapshot-0.1.0"
@@ -67,65 +70,29 @@ def build_recurring_schedule_dispatch_review_response(
 
     if not isinstance(review, dict):
         raise ValueError("recurring dispatch review must be an object")
-    fields = {
-        "dispatch_id",
-        "schedule_id",
-        "scheduled_for",
-        "status",
-        "expected_completed_at",
-        "outcome",
-        "reviewed_at",
-        "changed",
-    }
-    if set(review) - fields:
+    from pydantic import ValidationError
+    from .domain.mutations import DispatchReview
+
+    if "schema_version" in review:
         raise ValueError("recurring dispatch review contains unknown fields")
-    if not isinstance(changed, bool):
+    if "changed" in review and type(review["changed"]) is not bool:
         raise ValueError("recurring dispatch review change state must be boolean")
-    if "changed" in review and not isinstance(review.get("changed"), bool):
-        raise ValueError("recurring dispatch review change state must be boolean")
-    dispatch_id = _safe_string(review.get("dispatch_id", ""))
-    schedule_id = _safe_string(review.get("schedule_id", ""))
-    if not dispatch_id or not schedule_id:
-        raise ValueError("recurring dispatch review identifiers must be non-empty")
-    if review.get("status") != "uncertain":
-        raise ValueError("recurring dispatch review status must remain uncertain")
-    outcome = review.get("outcome")
-    if outcome not in {"effect_confirmed", "effect_not_observed", "no_conclusion"}:
-        raise ValueError("recurring dispatch review outcome is invalid")
-    if any(
-        not isinstance(review.get(field), str) or not review.get(field)
-        for field in ("scheduled_for", "expected_completed_at", "reviewed_at")
-    ):
-        raise ValueError("recurring dispatch review timestamps must be non-empty")
-    return {
-        "schema_version": RECURRING_SCHEDULE_DISPATCH_REVIEW_SCHEMA_VERSION,
-        "dispatch_id": dispatch_id,
-        "schedule_id": schedule_id,
-        "scheduled_for": str(review["scheduled_for"]),
-        "status": "uncertain",
-        "expected_completed_at": str(review["expected_completed_at"]),
-        "outcome": str(outcome),
-        "reviewed_at": str(review["reviewed_at"]),
-        "changed": changed,
-    }
+    try:
+        return DispatchReview.model_validate({
+            **review, "schema_version": RECURRING_SCHEDULE_DISPATCH_REVIEW_SCHEMA_VERSION, "changed": changed,
+        }).model_dump()
+    except ValidationError:
+        raise ValueError("recurring dispatch review is invalid") from None
 
 
-def build_recurring_schedule_create_response(
-    definition: Dict[str, object],
-    *,
-    created: bool,
-) -> Dict[str, object]:
-    """Project one schedule mutation without returning trigger metadata."""
-
-    if not isinstance(definition, dict) or not isinstance(
-        definition.get("schedule"), dict
-    ):
+def _schedule_mutation(definition, schema, action, flag, value):
+    if not isinstance(definition, dict) or not isinstance(definition.get("schedule"), dict):
         raise ValueError("recurring schedule definition must be normalized")
+    if not isinstance(value, bool):
+        raise ValueError(f"recurring schedule {action} state must be boolean")
     schedule = definition["schedule"]
-    if not isinstance(created, bool):
-        raise ValueError("recurring schedule creation state must be boolean")
     return {
-        "schema_version": RECURRING_SCHEDULE_CREATE_SCHEMA_VERSION,
+        "schema_version": schema,
         "schedule_id": str(schedule.get("id", "")),
         "workflow_id": str(schedule.get("workflow_id", "")),
         "workflow_version": str(schedule.get("version", "")),
@@ -134,67 +101,22 @@ def build_recurring_schedule_create_response(
         "starts_at": str(schedule.get("starts_at", "")),
         "next_run_at": str(schedule.get("next_run_at", "")),
         "interval_seconds": int(schedule.get("interval_seconds", 0)),
+        **calendar_fields(schedule),
         "missed_run_policy": str(schedule.get("missed_run_policy", "")),
-        "created": created,
+        flag: value,
     }
 
 
-def build_recurring_schedule_update_response(
-    definition: Dict[str, object],
-    *,
-    changed: bool,
-) -> Dict[str, object]:
-    """Project one schedule definition update without returning trigger data."""
-
-    if not isinstance(definition, dict) or not isinstance(
-        definition.get("schedule"), dict
-    ):
-        raise ValueError("recurring schedule definition must be normalized")
-    if not isinstance(changed, bool):
-        raise ValueError("recurring schedule update state must be boolean")
-    schedule = definition["schedule"]
-    return {
-        "schema_version": RECURRING_SCHEDULE_UPDATE_SCHEMA_VERSION,
-        "schedule_id": str(schedule.get("id", "")),
-        "workflow_id": str(schedule.get("workflow_id", "")),
-        "workflow_version": str(schedule.get("version", "")),
-        "status": str(schedule.get("status", "")),
-        "enabled": bool(schedule.get("enabled", False)),
-        "starts_at": str(schedule.get("starts_at", "")),
-        "next_run_at": str(schedule.get("next_run_at", "")),
-        "interval_seconds": int(schedule.get("interval_seconds", 0)),
-        "missed_run_policy": str(schedule.get("missed_run_policy", "")),
-        "changed": changed,
-    }
+def build_recurring_schedule_create_response(definition, *, created):
+    return _schedule_mutation(definition, RECURRING_SCHEDULE_CREATE_SCHEMA_VERSION, "creation", "created", created)
 
 
-def build_recurring_schedule_patch_response(
-    definition: Dict[str, object],
-    *,
-    changed: bool,
-) -> Dict[str, object]:
-    """Project a safe schedule patch without returning trigger data."""
+def build_recurring_schedule_update_response(definition, *, changed):
+    return _schedule_mutation(definition, RECURRING_SCHEDULE_UPDATE_SCHEMA_VERSION, "update", "changed", changed)
 
-    if not isinstance(definition, dict) or not isinstance(
-        definition.get("schedule"), dict
-    ):
-        raise ValueError("recurring schedule definition must be normalized")
-    if not isinstance(changed, bool):
-        raise ValueError("recurring schedule patch state must be boolean")
-    schedule = definition["schedule"]
-    return {
-        "schema_version": RECURRING_SCHEDULE_PATCH_SCHEMA_VERSION,
-        "schedule_id": str(schedule.get("id", "")),
-        "workflow_id": str(schedule.get("workflow_id", "")),
-        "workflow_version": str(schedule.get("version", "")),
-        "status": str(schedule.get("status", "")),
-        "enabled": bool(schedule.get("enabled", False)),
-        "starts_at": str(schedule.get("starts_at", "")),
-        "next_run_at": str(schedule.get("next_run_at", "")),
-        "interval_seconds": int(schedule.get("interval_seconds", 0)),
-        "missed_run_policy": str(schedule.get("missed_run_policy", "")),
-        "changed": changed,
-    }
+
+def build_recurring_schedule_patch_response(definition, *, changed):
+    return _schedule_mutation(definition, RECURRING_SCHEDULE_PATCH_SCHEMA_VERSION, "patch", "changed", changed)
 
 
 def build_recurring_schedule_delete_response(
@@ -218,13 +140,13 @@ def build_recurring_schedule_delete_response(
 
 def build_control_snapshot(
     state_dir: Path,
-    storage: str = "json",
+    storage: str = "sqlite",
     connector_runtime=None,
     max_items: Optional[int] = None,
 ) -> Dict[str, object]:
     """Build a read-only control-plane snapshot from existing local state."""
-    control = LocalControlPlane(Path(state_dir), storage=storage, connector_runtime=connector_runtime)
-    return build_control_snapshot_from_control(control, max_items=max_items)
+    with closing(LocalControlPlane(Path(state_dir), storage=storage, connector_runtime=connector_runtime)) as control:
+        return build_control_snapshot_from_control(control, max_items=max_items)
 
 
 def build_control_snapshot_from_control(
@@ -241,37 +163,34 @@ def build_control_snapshot_from_control(
     ):
         raise ValueError("max_items must be an integer from 1 through 1000")
 
-    bounded_storage = bool(
-        max_items is not None
-        and hasattr(control.store, "snapshot_window")
-        and hasattr(control.executor.store, "snapshot_window")
-    )
-    if bounded_storage:
+    if max_items is not None:
         control_window = control.store.snapshot_window(max_items)
-        run_window = control.executor.snapshot_window(max_items)
         workflows = control_window["workflows"]
         audit_events = control_window["audit_events"]
-        selected_runs = run_window["items"]
         workflow_total = int(control_window["workflow_total"])
-        run_total = int(run_window["total"])
         audit_total = int(control_window["audit_total"])
         workflow_status_counts = control_window["workflow_status_counts"]
-        run_status_counts = run_window["status_counts"]
     else:
-        all_workflows = control.list_workflows()
-        all_audit_events = control.list_audit_events()
-        all_runs = control.list_runs()
-        workflows = _tail(all_workflows, max_items)
-        audit_events = _tail(all_audit_events, max_items)
-        selected_runs = _tail(all_runs, max_items)
-        workflow_total = len(all_workflows)
-        run_total = len(all_runs)
-        audit_total = len(all_audit_events)
-        workflow_status_counts = _status_counts(all_workflows)
-        run_status_counts = _run_status_counts(all_runs)
+        workflows = control.list_workflows()
+        audit_events = control.list_audit_events()
+        workflow_total = len(workflows)
+        audit_total = len(audit_events)
+        workflow_status_counts = _status_counts(workflows)
+
+    window = control.executor.store.snapshot_runs(max_items)
+    runs = window["items"]
+    run_total = window["total"]
+    run_status_counts = window["status_counts"]
+    overlays_by_run = {run["run_id"]: run["node_overlays"] for run in runs}
+    for event in audit_events:
+        overlays = overlays_by_run.get(event.get("run_id"))
+        if overlays:
+            overlay = overlays.get(str(event.get("node_id", "")))
+            if overlay is not None:
+                overlay["audit_event_count"] += 1
+
     all_connectors = control.list_connectors()
     connectors = _tail(all_connectors, max_items)
-    runs = [_run_summary(control, run, audit_events) for run in selected_runs]
     all_version_comparisons = _version_comparisons(control, workflows)
     version_comparisons = _tail(all_version_comparisons, max_items)
 
@@ -309,13 +228,13 @@ def build_control_snapshot_from_control(
 def build_run_detail(
     state_dir: Path,
     run_id: str,
-    storage: str = "json",
+    storage: str = "sqlite",
     max_events: int = MAX_RUN_DETAIL_EVENTS,
 ) -> Dict[str, object]:
     """Build one bounded, operator-safe detail view without exposing run state."""
 
-    control = LocalControlPlane(Path(state_dir), storage=storage)
-    return build_run_detail_from_control(control, run_id, max_events=max_events)
+    with closing(LocalControlPlane(Path(state_dir), storage=storage)) as control:
+        return build_run_detail_from_control(control, run_id, max_events=max_events)
 
 
 class _LocalRunReview:
@@ -355,13 +274,13 @@ def build_local_run_review(
 
 def build_run_list(
     state_dir: Path,
-    storage: str = "json",
+    storage: str = "sqlite",
     max_items: int = MAX_RUN_LIST_ITEMS,
 ) -> Dict[str, object]:
     """Build a bounded, operator-safe list of recent run summaries."""
 
-    control = LocalControlPlane(Path(state_dir), storage=storage)
-    return build_run_list_from_control(control, max_items=max_items)
+    with closing(LocalControlPlane(Path(state_dir), storage=storage)) as control:
+        return build_run_list_from_control(control, max_items=max_items)
 
 
 def build_run_list_from_control(
@@ -370,24 +289,11 @@ def build_run_list_from_control(
 ) -> Dict[str, object]:
     """Project recent runs without loading workflow, context, or result payloads."""
 
-    if (
-        isinstance(max_items, bool)
-        or not isinstance(max_items, int)
-        or max_items <= 0
-        or max_items > MAX_RUN_LIST_ITEMS
-    ):
-        raise ValueError("max_items must be a positive bounded integer")
-    bounded_sqlite = hasattr(control.executor.store, "snapshot_window")
-    if bounded_sqlite:
-        window = control.executor.snapshot_window(max_items)
-        total = int(window["total"])
-        selected = window["items"]
-        status_counts = _fixed_run_status_counts(window.get("status_counts", {}))
-    else:
-        all_runs = control.list_runs()
-        total = len(all_runs)
-        selected = _tail(all_runs, max_items)
-        status_counts = _fixed_run_status_counts(all_runs)
+    _validate_limit(max_items, MAX_RUN_LIST_ITEMS, "max_items")
+    window = control.executor.snapshot_window(max_items)
+    total = int(window["total"])
+    selected = window["items"]
+    status_counts = _fixed_run_status_counts(window.get("status_counts", {}))
     runs = [_safe_run_summary(run) for run in selected if isinstance(run, dict)]
     return {
         "schema_version": RUN_LIST_SCHEMA_VERSION,
@@ -396,12 +302,7 @@ def build_run_list_from_control(
             "status_counts": status_counts,
         },
         "runs": runs,
-        "window": {
-            "max_items": max_items,
-            "total": total,
-            "returned": len(runs),
-            "truncated": len(runs) < total,
-        },
+        "window": {"max_items": max_items, **_window(total, len(runs))},
     }
 
 
@@ -444,13 +345,7 @@ def build_local_run_page(
 
 
 def _build_run_page(read_page, *, max_items, cursor, status, workflow_id) -> Dict[str, object]:
-    if (
-        isinstance(max_items, bool)
-        or not isinstance(max_items, int)
-        or max_items <= 0
-        or max_items > MAX_RUN_PAGE_ITEMS
-    ):
-        raise ValueError("max_items must be a positive bounded integer")
+    _validate_limit(max_items, MAX_RUN_PAGE_ITEMS, "max_items")
     normalized_status = str(status or "")
     if normalized_status and normalized_status not in _RUN_STATUS_VALUES[:-1]:
         raise ValueError("run page status is invalid")
@@ -503,92 +398,28 @@ def build_recurring_schedule_list_from_store(
 ) -> Dict[str, object]:
     """Project recurring schedule definitions without exposing trigger input."""
 
-    if (
-        isinstance(max_items, bool)
-        or not isinstance(max_items, int)
-        or max_items <= 0
-        or max_items > MAX_RECURRING_SCHEDULE_LIST_ITEMS
-    ):
-        raise ValueError("max_items must be a positive bounded integer")
-    compact_store = hasattr(schedule_store, "list_compact_bounded")
-    if compact_store:
-        bounded = schedule_store.list_compact_bounded(max_items)
-        selected = bounded["items"]
-        total = int(bounded["total"])
-        status_counts = {"active": 0, "disabled": 0, "other": 0}
-        for status, count in bounded["status_counts"].items():
-            bucket = status if status in {"active", "disabled"} else "other"
-            status_counts[bucket] += int(count)
-    elif hasattr(schedule_store, "list_bounded"):
-        bounded = schedule_store.list_bounded(max_items)
-        selected = bounded["items"]
-        total = int(bounded["total"])
-        status_counts = dict(bounded["status_counts"])
-    else:
-        schedules = schedule_store.list()
-        total = len(schedules)
-        selected = schedules[-max_items:]
-        status_counts = {"active": 0, "disabled": 0, "other": 0}
-        for schedule in schedules:
-            meta = schedule.get("schedule") if isinstance(schedule, dict) else None
-            if not isinstance(meta, dict):
-                status_counts["other"] += 1
-                continue
-            status = _safe_string(meta.get("status", ""))
-            status_counts[status if status in {"active", "disabled"} else "other"] += 1
+    _validate_limit(max_items, MAX_RECURRING_SCHEDULE_LIST_ITEMS, "max_items")
+    bounded = schedule_store.list_compact_bounded(max_items)
+    total = int(bounded["total"])
+    status_counts = {"active": 0, "disabled": 0, "other": 0}
+    for status, count in bounded["status_counts"].items():
+        status_counts[status if status in status_counts else "other"] += int(count)
     projected = []
-    for schedule in selected:
+    for schedule in bounded["items"]:
         if not isinstance(schedule, dict):
             continue
-        if compact_store:
-            status = _safe_string(schedule.get("status", ""))
-            normalized_status = status if status in {"active", "disabled"} else "other"
-            projected.append(
-                {
-                    "schedule_id": _safe_string(schedule.get("schedule_id", "")),
-                    "workflow_id": _safe_string(schedule.get("workflow_id", "")),
-                    "workflow_version": _safe_string(schedule.get("workflow_version", "")),
-                    "status": normalized_status,
-                    "enabled": bool(schedule.get("enabled", False)),
-                    "starts_at": _safe_string(schedule.get("starts_at", "")),
-                    "next_run_at": _safe_string(schedule.get("next_run_at", "")),
-                    "interval_seconds": _safe_non_negative_int(
-                        schedule.get("interval_seconds", 0)
-                    ),
-                    "missed_run_policy": _safe_string(
-                        schedule.get("missed_run_policy", "")
-                    ),
-                    "last_scheduled_for": _safe_string(
-                        schedule.get("last_scheduled_for", "")
-                    ),
-                    "last_run_id": _safe_string(schedule.get("last_run_id", "")),
-                    "last_trigger_id": _safe_string(
-                        schedule.get("last_trigger_id", "")
-                    ),
-                }
-            )
-            continue
-        meta = schedule.get("schedule")
-        if not isinstance(meta, dict):
-            continue
-        status = _safe_string(meta.get("status", ""))
-        normalized_status = status if status in {"active", "disabled"} else "other"
-        projected.append(
-            {
-                "schedule_id": _safe_string(meta.get("id", "")),
-                "workflow_id": _safe_string(meta.get("workflow_id", "")),
-                "workflow_version": _safe_string(meta.get("version", "")),
-                "status": normalized_status,
-                "enabled": bool(meta.get("enabled", False)),
-                "starts_at": _safe_string(meta.get("starts_at", "")),
-                "next_run_at": _safe_string(meta.get("next_run_at", "")),
-                "interval_seconds": _safe_non_negative_int(meta.get("interval_seconds", 0)),
-                "missed_run_policy": _safe_string(meta.get("missed_run_policy", "")),
-                "last_scheduled_for": _safe_string(meta.get("last_scheduled_for", "")),
-                "last_run_id": _safe_string(meta.get("last_run_id", "")),
-                "last_trigger_id": _safe_string(meta.get("last_trigger_id", "")),
-            }
-        )
+        status = _safe_string(schedule.get("status"))
+        projected.append({
+            **{field: _safe_string(schedule.get(field)) for field in (
+                "schedule_id", "workflow_id", "workflow_version", "starts_at",
+                "next_run_at", "missed_run_policy", "last_scheduled_for",
+                "last_run_id", "last_trigger_id",
+            )},
+            "status": status if status in status_counts else "other",
+            "enabled": bool(schedule.get("enabled")),
+            "interval_seconds": _safe_non_negative_int(schedule.get("interval_seconds")),
+            **calendar_fields(schedule),
+        })
     return {
         "schema_version": RECURRING_SCHEDULE_LIST_SCHEMA_VERSION,
         "summary": {
@@ -596,12 +427,7 @@ def build_recurring_schedule_list_from_store(
             "status_counts": status_counts,
         },
         "schedules": projected,
-        "window": {
-            "max_items": max_items,
-            "total": total,
-            "returned": len(projected),
-            "truncated": len(projected) < total,
-        },
+        "window": {"max_items": max_items, **_window(total, len(projected))},
     }
 
 
@@ -612,60 +438,12 @@ def build_recurring_schedule_dispatch_list_from_store(
 ) -> Dict[str, object]:
     """Project recent dispatch metadata without lease or trigger payloads."""
 
-    if (
-        isinstance(max_items, bool)
-        or not isinstance(max_items, int)
-        or max_items <= 0
-        or max_items > MAX_RECURRING_SCHEDULE_DISPATCH_LIST_ITEMS
-    ):
-        raise ValueError("max_items must be a positive bounded integer")
+    _validate_limit(max_items, MAX_RECURRING_SCHEDULE_DISPATCH_LIST_ITEMS, "max_items")
     normalized_schedule_id = _safe_string(schedule_id)
-    if hasattr(schedule_store, "list_dispatches_bounded"):
-        bounded = schedule_store.list_dispatches_bounded(
-            max_items,
-            schedule_id=normalized_schedule_id,
-        )
-        selected = bounded["items"]
-        total = int(bounded["total"])
-        status_counts = dict(bounded["status_counts"])
-    else:
-        records = schedule_store.list_dispatches(schedule_id=normalized_schedule_id)
-        total = len(records)
-        selected = records[-max_items:]
-        status_counts = {
-            "claimed": 0,
-            "completed": 0,
-            "failed": 0,
-            "skipped": 0,
-            "uncertain": 0,
-            "other": 0,
-        }
-        for record in records:
-            status = _safe_string(record.get("status", "")) if isinstance(record, dict) else ""
-            status_counts[status if status in status_counts and status != "other" else "other"] += 1
-    projected = []
-    for record in selected:
-        if not isinstance(record, dict):
-            continue
-        status = _safe_string(record.get("status", ""))
-        normalized_status = status if status in {
-            "claimed", "completed", "failed", "skipped", "uncertain"
-        } else "other"
-        projected.append(
-            {
-                "dispatch_id": _safe_string(record.get("dispatch_id", "")),
-                "schedule_id": _safe_string(record.get("schedule_id", "")),
-                "scheduled_for": _safe_string(record.get("scheduled_for", "")),
-                "status": normalized_status,
-                "coalesced_occurrences": _safe_non_negative_int(
-                    record.get("coalesced_occurrences", 0)
-                ),
-                "run_id": _safe_string(record.get("run_id", "")),
-                "trigger_id": _safe_string(record.get("trigger_id", "")),
-                "error_type": _safe_dispatch_error_type(record.get("error_type", "")),
-                "completed_at": _safe_string(record.get("completed_at", "")),
-            }
-        )
+    bounded = schedule_store.list_dispatches_bounded(max_items, schedule_id=normalized_schedule_id)
+    total = int(bounded["total"])
+    status_counts = _fixed_dispatch_status_counts(bounded["status_counts"])
+    projected = [_safe_dispatch_summary(row) for row in bounded["items"] if isinstance(row, dict)]
     return {
         "schema_version": RECURRING_SCHEDULE_DISPATCH_LIST_SCHEMA_VERSION,
         "schedule_id": normalized_schedule_id,
@@ -674,12 +452,7 @@ def build_recurring_schedule_dispatch_list_from_store(
             "status_counts": status_counts,
         },
         "dispatches": projected,
-        "window": {
-            "max_items": max_items,
-            "total": total,
-            "returned": len(projected),
-            "truncated": len(projected) < total,
-        },
+        "window": {"max_items": max_items, **_window(total, len(projected))},
     }
 
 
@@ -692,13 +465,7 @@ def build_recurring_schedule_dispatch_page_from_store(
 ) -> Dict[str, object]:
     """Project one cursor-paged dispatch window without trigger payloads."""
 
-    if (
-        isinstance(max_items, bool)
-        or not isinstance(max_items, int)
-        or max_items <= 0
-        or max_items > MAX_RECURRING_SCHEDULE_DISPATCH_PAGE_ITEMS
-    ):
-        raise ValueError("max_items must be a positive bounded integer")
+    _validate_limit(max_items, MAX_RECURRING_SCHEDULE_DISPATCH_PAGE_ITEMS, "max_items")
     normalized_schedule_id = _safe_string(schedule_id)
     before_scheduled_for, before_dispatch_id = _decode_dispatch_page_cursor(cursor)
     reader = getattr(schedule_store, "list_dispatches_page", None)
@@ -773,13 +540,7 @@ def build_workflow_artifact_report_from_control(
 ) -> Dict[str, object]:
     """Project the value-free artifact report for a bounded remote read."""
 
-    if (
-        isinstance(max_issues, bool)
-        or not isinstance(max_issues, int)
-        or max_issues <= 0
-        or max_issues > 256
-    ):
-        raise ValueError("max_issues must be a positive bounded integer")
+    _validate_limit(max_issues, 256, "max_issues")
     report = control.inspect_workflow_artifacts(max_issues=max_issues)
     summary = dict(report.get("summary", {}))
     issues = list(report.get("issues", []))
@@ -799,34 +560,12 @@ def build_workflow_inventory_from_control(
 ) -> Dict[str, object]:
     """Project bounded published-version metadata without workflow content."""
 
-    if (
-        isinstance(max_items, bool)
-        or not isinstance(max_items, int)
-        or max_items <= 0
-        or max_items > MAX_WORKFLOW_INVENTORY_ITEMS
-    ):
-        raise ValueError("max_items must be a positive bounded integer")
+    _validate_limit(max_items, MAX_WORKFLOW_INVENTORY_ITEMS, "max_items")
 
-    bounded_sqlite = hasattr(control.store, "snapshot_window")
-    if bounded_sqlite:
-        window = control.store.snapshot_window(max_items)
-        total = int(window.get("workflow_total", 0))
-        selected = list(window.get("workflows", []))
-        raw_counts = window.get("workflow_status_counts", {})
-    else:
-        all_workflows = control.list_workflows()
-        ordered = sorted(
-            all_workflows,
-            key=lambda record: (
-                str(record.get("published_at", "")),
-                str(record.get("workflow_id", "")),
-                str(record.get("version", "")),
-            ),
-        )
-        total = len(ordered)
-        selected = _tail(ordered, max_items)
-        raw_counts = _status_counts(ordered)
-
+    window = control.store.snapshot_window(max_items)
+    total = int(window["workflow_total"])
+    selected = window["workflows"]
+    raw_counts = window["workflow_status_counts"]
     status_counts = {"published": 0, "deprecated": 0, "other": 0}
     for status, count in (raw_counts.items() if isinstance(raw_counts, dict) else ()):
         normalized = status if status in {"published", "deprecated"} else "other"
@@ -879,12 +618,7 @@ def build_workflow_inventory_from_control(
             "status_counts": status_counts,
         },
         "versions": versions,
-        "window": {
-            "max_items": max_items,
-            "total": total,
-            "returned": len(versions),
-            "truncated": len(versions) < total,
-        },
+        "window": {"max_items": max_items, **_window(total, len(versions))},
     }
 
 
@@ -912,8 +646,10 @@ def build_support_bundle_from_control(
 ) -> Dict[str, object]:
     """Build one fixed, redacted diagnostic package from live service state."""
 
-    if storage != "sqlite":
-        raise ValueError("support bundle requires sqlite storage")
+    from .domain.operations import SupportRoutes
+
+    if storage not in {"sqlite", "postgres"}:
+        raise ValueError("unsupported service storage")
     if service_status not in {"starting", "ready", "draining", "stopped", "unknown"}:
         raise ValueError("support bundle service status is invalid")
     run_list = build_run_list_from_control(control)
@@ -924,43 +660,8 @@ def build_support_bundle_from_control(
     )
     # Keep the 0.1.0 support-bundle contract stable when new telemetry routes
     # are added; the live metrics endpoint remains the complete route matrix.
-    http_requests = dict(observability.get("http_requests", {}))
-    http_requests.pop("audit_consistency", None)
-    http_requests.pop("recurring_schedule_list", None)
-    http_requests.pop("recurring_schedule_edit_state", None)
-    http_requests.pop("recurring_schedule_update_receipt", None)
-    http_requests.pop("recurring_schedule_create", None)
-    http_requests.pop("recurring_schedule_action", None)
-    http_requests.pop("recurring_schedule_update", None)
-    http_requests.pop("recurring_schedule_patch", None)
-    http_requests.pop("recurring_schedule_delete", None)
-    http_requests.pop("recurring_schedule_dispatch_list", None)
-    http_requests.pop("recurring_schedule_dispatch_page", None)
-    http_requests.pop("recurring_schedule_dispatch_review", None)
-    http_requests.pop("recurring_schedule_dispatch_run_review", None)
-    http_requests.pop("workflow_artifact_report", None)
-    http_requests.pop("backup_readiness", None)
-    http_requests.pop("backup_inventory", None)
-    http_requests.pop("backup_inventory_page", None)
-    http_requests.pop("backup_retention_plan", None)
-    http_requests.pop("retention_readiness", None)
-    http_requests.pop("operational_readiness", None)
-    http_requests.pop("audit_integrity", None)
-    http_requests.pop("runtime_info", None)
-    http_requests.pop("workflow_release", None)
-    http_requests.pop("workflow_release_target_review", None)
-    http_requests.pop("workflow_promotion", None)
-    http_requests.pop("workflow_deprecation", None)
-    http_requests.pop("workflow_inventory", None)
-    http_requests.pop("workflow_diff", None)
-    http_requests.pop("workflow_explanation", None)
-    http_requests.pop("workflow_preflight", None)
-    http_requests.pop("trigger_receipt", None)
-    http_requests.pop("trigger_run_review", None)
-    http_requests.pop("run_page", None)
-    http_requests.pop("audit_event_list", None)
-    observability = dict(observability)
-    observability["http_requests"] = http_requests
+    requests = observability["http_requests"]
+    observability = {**observability, "http_requests": {route: requests[route] for route in SupportRoutes.model_fields}}
     return {
         "schema_version": SUPPORT_BUNDLE_SCHEMA_VERSION,
         "service": {
@@ -1003,150 +704,67 @@ def _safe_run_summary(run: Dict[str, object]) -> Dict[str, object]:
     }
 
 
-def _fixed_run_status_counts(value: object) -> Dict[str, int]:
+def _fixed_run_status_counts(value: dict) -> Dict[str, int]:
     counts = {status: 0 for status in _RUN_STATUS_VALUES}
-    if isinstance(value, list):
-        for run in value:
-            if isinstance(run, dict):
-                status = _safe_string(run.get("status", ""))
-                counts[status if status in _RUN_STATUS_VALUES[:-1] else "other"] += 1
-    elif isinstance(value, dict):
-        for status, count in value.items():
-            normalized = status if status in _RUN_STATUS_VALUES[:-1] else "other"
-            counts[normalized] += _safe_non_negative_int(count)
+    for status, count in value.items():
+        normalized = status if status in _RUN_STATUS_VALUES[:-1] else "other"
+        counts[normalized] += _safe_non_negative_int(count)
     return counts
 
 
-def _encode_run_page_cursor(value: object) -> str:
-    if not isinstance(value, dict) or set(value) != {"updated_at", "run_id"}:
-        raise ValueError("run page cursor is invalid")
-    updated_at = str(value.get("updated_at", ""))
-    run_id = str(value.get("run_id", ""))
-    _validate_run_page_cursor_parts(updated_at, run_id)
-    raw = json.dumps(
-        {"updated_at": updated_at, "run_id": run_id},
-        ensure_ascii=True,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+def _ordered_page_fields(value, stamp, identifier, label, *, allow_naive=False):
+    if not isinstance(value, dict) or value.keys() != {stamp, identifier}:
+        raise ValueError(f"{label} cursor is invalid")
+    timestamp, item_id = str(value[stamp]), str(value[identifier])
+    try:
+        parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    except (ValueError, OverflowError) as error:
+        raise ValueError(f"{label} cursor is invalid") from error
+    if parsed.tzinfo is None and not (allow_naive and len(timestamp) == 19):
+        raise ValueError(f"{label} cursor is invalid")
+    prefix = identifier.removesuffix("id")
+    if len(item_id) > 128 or not item_id.startswith(prefix) or not re.fullmatch(r"[A-Za-z0-9_-]+", item_id):
+        raise ValueError(f"{label} cursor is invalid")
+    return {stamp: timestamp, identifier: item_id}
 
 
-def _decode_run_page_cursor(cursor: str):
-    normalized = str(cursor or "")
-    if not normalized:
+def _encode_run_page_cursor(value):
+    return encode_cursor(_ordered_page_fields(value, "updated_at", "run_id", "run page", allow_naive=True))
+
+
+def _decode_run_page_cursor(cursor):
+    if not cursor:
         return "", ""
-    if len(normalized) > 512 or any(
-        character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-        for character in normalized
-    ):
-        raise ValueError("run page cursor is invalid")
-    try:
-        raw = base64.urlsafe_b64decode(normalized + "=" * (-len(normalized) % 4))
-        value = json.loads(raw.decode("utf-8"))
-    except (binascii.Error, UnicodeDecodeError, ValueError, json.JSONDecodeError) as error:
-        raise ValueError("run page cursor is invalid") from error
-    if not isinstance(value, dict) or set(value) != {"updated_at", "run_id"}:
-        raise ValueError("run page cursor is invalid")
-    updated_at = str(value.get("updated_at", ""))
-    run_id = str(value.get("run_id", ""))
-    _validate_run_page_cursor_parts(updated_at, run_id)
-    return updated_at, run_id
+    fields = decode_cursor(str(cursor), keys={"updated_at", "run_id"}, label="run page")
+    return tuple(_ordered_page_fields(fields, "updated_at", "run_id", "run page", allow_naive=True).values())
 
 
-def _validate_run_page_cursor_parts(updated_at: str, run_id: str) -> None:
-    try:
-        parsed = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
-    except (TypeError, ValueError, OverflowError) as error:
-        raise ValueError("run page cursor is invalid") from error
-    if parsed.tzinfo is None and len(updated_at) != 19:
-        raise ValueError("run page cursor is invalid")
-    if not run_id.startswith("run_") or len(run_id) > 128:
-        raise ValueError("run page cursor is invalid")
-    if any(character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-" for character in run_id):
-        raise ValueError("run page cursor is invalid")
+def _encode_dispatch_page_cursor(value):
+    return encode_cursor(_ordered_page_fields(value, "scheduled_for", "dispatch_id", "dispatch page"))
 
 
-def _encode_audit_page_cursor(sequence: object) -> str:
-    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence <= 0:
-        raise ValueError("audit event cursor is invalid")
-    raw = json.dumps({"sequence": sequence}, separators=(",", ":"), sort_keys=True).encode("ascii")
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-
-
-def _encode_dispatch_page_cursor(value: object) -> str:
-    if not isinstance(value, dict) or set(value) != {"scheduled_for", "dispatch_id"}:
-        raise ValueError("dispatch page cursor is invalid")
-    scheduled_for = str(value.get("scheduled_for", ""))
-    dispatch_id = str(value.get("dispatch_id", ""))
-    _validate_dispatch_page_cursor_parts(scheduled_for, dispatch_id)
-    raw = json.dumps(
-        {"scheduled_for": scheduled_for, "dispatch_id": dispatch_id},
-        ensure_ascii=True,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-
-
-def _decode_dispatch_page_cursor(cursor: str):
-    normalized = str(cursor or "")
-    if not normalized:
+def _decode_dispatch_page_cursor(cursor):
+    if not cursor:
         return "", ""
-    if len(normalized) > 512 or any(
-        character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-        for character in normalized
-    ):
-        raise ValueError("dispatch page cursor is invalid")
-    try:
-        raw = base64.urlsafe_b64decode(normalized + "=" * (-len(normalized) % 4))
-        value = json.loads(raw.decode("utf-8"))
-    except (binascii.Error, UnicodeDecodeError, ValueError, json.JSONDecodeError) as error:
-        raise ValueError("dispatch page cursor is invalid") from error
-    if not isinstance(value, dict) or set(value) != {"scheduled_for", "dispatch_id"}:
-        raise ValueError("dispatch page cursor is invalid")
-    scheduled_for = str(value.get("scheduled_for", ""))
-    dispatch_id = str(value.get("dispatch_id", ""))
-    _validate_dispatch_page_cursor_parts(scheduled_for, dispatch_id)
-    return scheduled_for, dispatch_id
+    fields = decode_cursor(str(cursor), keys={"scheduled_for", "dispatch_id"}, label="dispatch page")
+    return tuple(_ordered_page_fields(fields, "scheduled_for", "dispatch_id", "dispatch page").values())
 
 
-def _validate_dispatch_page_cursor_parts(scheduled_for: str, dispatch_id: str) -> None:
-    try:
-        parsed = datetime.fromisoformat(scheduled_for.replace("Z", "+00:00"))
-    except (TypeError, ValueError, OverflowError) as error:
-        raise ValueError("dispatch page cursor is invalid") from error
-    if parsed.tzinfo is None:
-        raise ValueError("dispatch page cursor is invalid")
-    if not dispatch_id.startswith("dispatch_") or len(dispatch_id) > 128:
-        raise ValueError("dispatch page cursor is invalid")
-    if any(
-        character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
-        for character in dispatch_id
-    ):
-        raise ValueError("dispatch page cursor is invalid")
-
-
-def _decode_audit_page_cursor(cursor: str) -> int:
-    normalized = str(cursor or "")
-    if not normalized:
-        return 0
-    if len(normalized) > 128 or any(
-        character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-        for character in normalized
-    ):
-        raise ValueError("audit event cursor is invalid")
-    try:
-        raw = base64.urlsafe_b64decode(normalized + "=" * (-len(normalized) % 4))
-        value = json.loads(raw.decode("ascii"))
-    except (binascii.Error, UnicodeDecodeError, ValueError, json.JSONDecodeError) as error:
-        raise ValueError("audit event cursor is invalid") from error
-    if not isinstance(value, dict) or set(value) != {"sequence"}:
-        raise ValueError("audit event cursor is invalid")
-    sequence = value.get("sequence")
-    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence <= 0:
+def _audit_cursor_sequence(sequence):
+    if type(sequence) is not int or sequence <= 0:
         raise ValueError("audit event cursor is invalid")
     return sequence
+
+
+def _encode_audit_page_cursor(sequence):
+    return encode_cursor({"sequence": _audit_cursor_sequence(sequence)})
+
+
+def _decode_audit_page_cursor(cursor):
+    if not cursor:
+        return 0
+    value = decode_cursor(str(cursor), keys={"sequence"}, label="audit event", limit=128)
+    return _audit_cursor_sequence(value["sequence"])
 
 
 def _validate_audit_filter(value: object, field: str, limit: int) -> str:
@@ -1172,67 +790,19 @@ def build_run_detail_from_control(
     bounded status evidence and an allowlisted event tail are returned.
     """
 
-    if (
-        isinstance(max_events, bool)
-        or not isinstance(max_events, int)
-        or max_events <= 0
-        or max_events > MAX_RUN_DETAIL_EVENTS
-    ):
-        raise ValueError("max_events must be a positive bounded integer")
-    compact_reader = getattr(control.executor, "get_run_detail_projection", None)
-    compact_state = compact_reader(str(run_id), max_events) if callable(compact_reader) else None
-    if isinstance(compact_state, dict):
-        state = compact_state
-        events = state.get("events", [])
-        if not isinstance(events, list):
-            events = []
-        total_event_count = _safe_non_negative_int(state.get("event_count", len(events)))
-        audit_events = control.list_audit_events(
-            run_id=str(run_id),
-            limit=max_events,
-        )
-        node_ids = [
-            str(node_id)
-            for node_id in state.get("node_ids", [])
-            if isinstance(node_id, str) and node_id
-        ]
-        current_node = _safe_string(state.get("current_node", ""))
-        if current_node and current_node not in node_ids:
-            node_ids.append(current_node)
-        compact_overlays = state.get("node_overlays", {})
-        if not isinstance(compact_overlays, dict):
-            raise ValueError("SQLite run detail projection is invalid")
-        safe_overlays = _safe_compact_run_overlays(
-            node_ids, compact_overlays, audit_events, current_node, state
-        )
-    else:
-        state = control.get_run(str(run_id))
-        events = state.get("events", [])
-        if not isinstance(events, list):
-            events = []
-        # Keep the source read bounded as well as the response.  The overlay
-        # only exposes the same fixed event tail, so loading the complete
-        # per-run audit history would add cost without adding operator-visible
-        # information.
-        audit_events = control.list_audit_events(
-            run_id=str(run_id),
-            limit=max_events,
-        )
-        workflow = state.get("workflow", {})
-        node_ids = [
-            node.get("id")
-            for node in _items(workflow, "nodes")
-            if isinstance(node, dict) and isinstance(node.get("id"), str) and node.get("id")
-        ]
-        current_node = _safe_string(state.get("current_node", ""))
-        if current_node and current_node not in node_ids:
-            node_ids.append(current_node)
-        overlays = run_overlay_for_nodes(node_ids, state, audit_events)
-        safe_overlays = {
-            node_id: _safe_run_overlay(overlay)
-            for node_id, overlay in overlays.items()
-        }
-        total_event_count = len(events)
+    _validate_limit(max_events, MAX_RUN_DETAIL_EVENTS, "max_events")
+    state = control.executor.get_run_detail_projection(str(run_id), max_events)
+    events = state["events"]
+    total_event_count = state["event_count"]
+    current_node = _safe_string(state.get("current_node", ""))
+    node_ids = [node_id for node_id in state["node_ids"] if isinstance(node_id, str) and node_id]
+    if current_node and current_node not in node_ids:
+        node_ids.append(current_node)
+    compact_overlays = state.get("node_overlays")
+    if not isinstance(compact_overlays, dict):
+        raise ValueError("run detail projection is invalid")
+    audit_events = control.list_audit_events(run_id=str(run_id), limit=max_events)
+    safe_overlays = _safe_compact_run_overlays(node_ids, compact_overlays, audit_events, current_node, state)
     returned_events = events[-max_events:]
     start_index = max(0, total_event_count - len(returned_events))
     safe_events = []
@@ -1267,26 +837,15 @@ def build_run_detail_from_control(
             "status": _safe_string(state.get("status", "")),
             "current_node": current_node,
             "event_count": total_event_count,
-            "node_result_count": _safe_non_negative_int(
-                state.get("node_result_count", 0)
-                if "node_result_count" in state
-                else (
-                    len(state.get("node_results", {}))
-                    if isinstance(state.get("node_results", {}), dict)
-                    else 0
-                )
-            ),
+            "node_result_count": _safe_non_negative_int(state.get("node_result_count")),
+            **({"approval_waiting_sequence": state["approval_waiting_sequence"]}
+               if detail_version == "0.2.0" and "approval_waiting_sequence" in state else {}),
             "node_overlays": safe_overlays,
             "created_at": _safe_string(state.get("created_at", "")),
             "updated_at": _safe_string(state.get("updated_at", "")),
         },
         "events": safe_events,
-        "window": {
-            "max_events": max_events,
-            "total": total_event_count,
-            "returned": len(safe_events),
-            "truncated": len(safe_events) < total_event_count,
-        },
+        "window": {"max_events": max_events, **_window(total_event_count, len(safe_events))},
     }
 
 
@@ -1302,13 +861,7 @@ def build_audit_event_page_from_control(
 ) -> Dict[str, object]:
     """Project one bounded, redacted SQLite audit page for remote operators."""
 
-    if (
-        isinstance(max_items, bool)
-        or not isinstance(max_items, int)
-        or max_items <= 0
-        or max_items > MAX_AUDIT_EVENT_LIST_ITEMS
-    ):
-        raise ValueError("max_items must be a positive bounded integer")
+    _validate_limit(max_items, MAX_AUDIT_EVENT_LIST_ITEMS, "max_items")
     filters = {
         "workflow_id": _validate_audit_filter(workflow_id, "workflow_id", 128),
         "workflow_version": _validate_audit_filter(workflow_version, "workflow_version", 128),
@@ -1354,49 +907,6 @@ def build_audit_event_page_from_control(
     }
 
 
-_RUN_OVERLAY_FIELDS = (
-    "node_id",
-    "status",
-    "current",
-    "event_count",
-    "latest_event_type",
-    "result_status",
-    "execution",
-    "attempts",
-    "max_attempts",
-    "retry_count",
-    "recovered",
-    "connector_id",
-    "connector_kind",
-    "connector_status",
-    "audit_event_count",
-)
-_RUN_EVENT_FIELDS = (
-    "sequence",
-    "type",
-    "node_id",
-    "timestamp",
-    "approved",
-    "attempt",
-    "max_attempts",
-    "connector_id",
-    "connector_kind",
-    "connector_status",
-    "has_error",
-    "execution",
-    "branch_index",
-)
-
-
-def _safe_run_overlay(overlay: Dict[str, object]) -> Dict[str, object]:
-    """Keep operational overlay fields while replacing raw errors with a flag."""
-
-    safe = {field: overlay.get(field) for field in _RUN_OVERLAY_FIELDS}
-    safe["execution"] = overlay.get("execution") if overlay.get("execution") in {"descriptive", "enforced"} else ""
-    safe["has_error"] = bool(overlay.get("error")) or bool(overlay.get("has_error"))
-    return safe
-
-
 def _safe_compact_run_overlays(
     node_ids: List[str],
     compact_overlays: Dict[str, object],
@@ -1413,21 +923,21 @@ def _safe_compact_run_overlays(
         node_id = _safe_string(event.get("node_id", ""))
         if node_id:
             audit_counts[node_id] = audit_counts.get(node_id, 0) + 1
-    projected: Dict[str, Dict[str, object]] = {}
+    from .domain.run_detail import ExecutionOverlay
+
+    projected = {}
     for node_id in node_ids:
         overlay = compact_overlays.get(node_id)
         if not isinstance(overlay, dict):
-            overlay = {
-                "node_id": node_id,
-                "status": _safe_string(state.get("status", ""))
-                if current_node == node_id
-                else "not_started",
-                "current": current_node == node_id,
-            }
-        else:
-            overlay = dict(overlay)
-        overlay["audit_event_count"] = audit_counts.get(node_id, 0)
-        projected[node_id] = _safe_run_overlay(overlay)
+            overlay = dict(_OVERLAY_DEFAULTS, current=current_node == node_id,
+                           status=state["status"] if current_node == node_id else "not_started")
+        safe = {key: overlay.get(key) for key in ExecutionOverlay.model_fields}
+        safe.update(node_id=node_id, audit_event_count=audit_counts.get(node_id, 0),
+                    has_error=bool(overlay.get("error") or overlay.get("has_error")))
+        try:
+            projected[node_id] = ExecutionOverlay.model_validate(safe).model_dump()
+        except ValueError:
+            raise ValueError("run detail projection is invalid") from None
     return projected
 
 
@@ -1435,7 +945,11 @@ def redacted_run_event(event: Dict[str, object], sequence: int) -> Dict[str, obj
     """Project one event using a fixed allowlist; never copy arbitrary payloads."""
 
     safe: Dict[str, object] = {"sequence": _safe_non_negative_int(sequence)}
-    for field in _RUN_EVENT_FIELDS[1:]:
+    from .domain.run_detail import ExecutionEvent
+
+    for field in ExecutionEvent.__annotations__:
+        if field == "sequence":
+            continue
         if field == "has_error":
             safe[field] = bool(event.get("error") or event.get("last_error")
                                or (event.get("type") == "run_failed" and event.get("error_code") in
@@ -1521,6 +1035,11 @@ def _tail(items: List[object], max_items: Optional[int]) -> List[object]:
     return list(items[-max_items:])
 
 
+def _validate_limit(value: int, maximum: int, field: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
+        raise ValueError(f"{field} must be a positive bounded integer")
+
+
 def _window(total: int, returned: int) -> Dict[str, object]:
     return {
         "total": total,
@@ -1529,57 +1048,10 @@ def _window(total: int, returned: int) -> Dict[str, object]:
     }
 
 
-def _run_summary(
-    control: LocalControlPlane,
-    run: Dict[str, object],
-    audit_events: Optional[List[Dict[str, object]]] = None,
-) -> Dict[str, object]:
-    run_id = str(run.get("run_id", ""))
-    detail = control.get_run(run_id) if run_id else run
-    events = run.get("events", [])
-    if not events:
-        events = detail.get("events", [])
-    if not isinstance(events, list):
-        events = []
-    node_results = run.get("node_results", {})
-    if not node_results:
-        node_results = detail.get("node_results", {})
-    if not isinstance(node_results, dict):
-        node_results = {}
-    workflow = detail.get("workflow", {})
-    nodes = _items(workflow, "nodes") if isinstance(workflow, dict) else []
-    node_ids = [str(node.get("id")) for node in nodes if isinstance(node, dict) and node.get("id")]
-    run_audit_events = [
-        event
-        for event in (audit_events or [])
-        if str(event.get("run_id", "")) == run_id
-    ]
-    return {
-        "run_id": run_id,
-        "workflow_id": run.get("workflow_id", ""),
-        "workflow_version": run.get("workflow_version", ""),
-        "status": run.get("status", ""),
-        "current_node": run.get("current_node", ""),
-        "event_count": len(events),
-        "node_result_count": len(node_results),
-        "node_overlays": run_overlay_for_nodes(node_ids, detail, run_audit_events),
-        "created_at": run.get("created_at", ""),
-        "updated_at": run.get("updated_at", ""),
-    }
-
-
 def _status_counts(workflows: List[Dict[str, object]]) -> Dict[str, int]:
     counts: Dict[str, int] = {}
     for record in workflows:
         status = str(record.get("status", "unknown"))
-        counts[status] = counts.get(status, 0) + 1
-    return dict(sorted(counts.items()))
-
-
-def _run_status_counts(runs: List[Dict[str, object]]) -> Dict[str, int]:
-    counts: Dict[str, int] = {}
-    for run in runs:
-        status = str(run.get("status", "unknown"))
         counts[status] = counts.get(status, 0) + 1
     return dict(sorted(counts.items()))
 
@@ -1593,29 +1065,32 @@ def _version_comparisons(
         workflow_id = str(record.get("workflow_id", ""))
         by_workflow.setdefault(workflow_id, []).append(record)
 
-    comparisons: List[Dict[str, object]] = []
+    keys = [f"{workflow_id}@{record['version']}" for workflow_id, records in by_workflow.items()
+            if len(records) > 1 for record in records]
+    counts = control.store.workflow_topology_counts(keys)
+    comparisons = []
     for workflow_id, records in sorted(by_workflow.items()):
-        ordered = sorted(records, key=lambda record: str(record.get("version", "")))
-        for previous, current in zip(ordered, ordered[1:]):
-            previous_version = str(previous.get("version", ""))
-            current_version = str(current.get("version", ""))
-            previous_workflow = control.get_workflow(workflow_id, previous_version)
-            current_workflow = control.get_workflow(workflow_id, current_version)
-            previous_nodes = _items(previous_workflow, "nodes")
-            current_nodes = _items(current_workflow, "nodes")
-            previous_edges = _items(previous_workflow, "edges")
-            current_edges = _items(current_workflow, "edges")
-            comparisons.append(
-                {
-                    "workflow_id": workflow_id,
-                    "versions": [previous_version, current_version],
-                    "from_status": previous.get("status", ""),
-                    "to_status": current.get("status", ""),
-                    "checksum_changed": previous.get("checksum") != current.get("checksum"),
-                    "node_count_delta": len(current_nodes) - len(previous_nodes),
-                    "edge_count_delta": len(current_edges) - len(previous_edges),
-                }
-            )
+        if len(records) < 2:
+            continue
+        ordered = sorted(records, key=lambda record: str(record["version"]))
+        for record in ordered:
+            version = str(record["version"])
+            key = f"{workflow_id}@{version}"
+            if key not in counts:
+                # Registries written before topology projections still verify their immutable artifact.
+                workflow = control.get_workflow(workflow_id, version)
+                counts[key] = (len(workflow["nodes"]), len(workflow.get("edges", [])))
+        for previous, current in pairwise(ordered):
+            old_version, new_version = str(previous["version"]), str(current["version"])
+            previous_nodes, previous_edges = counts[f"{workflow_id}@{old_version}"]
+            current_nodes, current_edges = counts[f"{workflow_id}@{new_version}"]
+            comparisons.append({
+                "workflow_id": workflow_id, "versions": [old_version, new_version],
+                "from_status": previous.get("status", ""), "to_status": current.get("status", ""),
+                "checksum_changed": previous.get("checksum") != current.get("checksum"),
+                "node_count_delta": current_nodes - previous_nodes,
+                "edge_count_delta": current_edges - previous_edges,
+            })
     return comparisons
 
 
@@ -1718,8 +1193,3 @@ def _event_counts(events: List[Dict[str, object]]) -> Dict[str, int]:
         event_type = str(event.get("type", "unknown"))
         counts[event_type] = counts.get(event_type, 0) + 1
     return dict(sorted(counts.items()))
-
-
-def _items(value: Dict[str, object], key: str) -> List[object]:
-    items = value.get(key, [])
-    return items if isinstance(items, list) else []

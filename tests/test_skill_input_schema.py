@@ -199,7 +199,7 @@ class SkillInputSchemaTests(TestCase):
                 self.assertEqual(control.list_audit_events(), audit)
                 transport.assert_not_called()
                 if storage == 'sqlite':
-                    with closing(sqlite3.connect(root / 'control.sqlite3')) as connection:
+                    with closing(sqlite3.connect(root / 'state.sqlite3')) as connection:
                         self.assertEqual(connection.execute('select count(*) from trigger_idempotency').fetchone()[0], 0)
                 admitted = control.trigger_workflow({'workflow_id': workflow['workflow']['id'], 'version': '0.1.0',
                                                     'idempotency_key': 'same-key', 'input': {'record_id': 'r', 'count': 2}})

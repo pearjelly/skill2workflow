@@ -9,13 +9,15 @@ import os
 import re
 import stat
 import tempfile
+import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from pathlib import PurePosixPath
 from typing import Callable, Dict, List, Optional, Tuple
 
-from ._json_values import unique_json_object
+from .security.safe_io import path_has_symlink_component
+from ._json_values import canonical_json_checksum, unique_json_object
 from ._deadlines import DEADLINES
 from ._visit_limit import VISIT_LIMIT_CODE
 from .connectors import default_connectors
@@ -34,7 +36,7 @@ from .executor import (
     RunState,
 )
 from .input_schema import InputSchemaValidationError, validate_trigger_input
-from .storage import ExecutionFencedError, MAX_EXPECTED_WAITING_SEQUENCE, MAX_INTERRUPTED_RECOVERY_BATCH, create_control_store, runtime_audit_event_type
+from .storage import ExecutionFencedError, MAX_EXPECTED_WAITING_SEQUENCE, MAX_INTERRUPTED_RECOVERY_BATCH, create_control_store, logical_audit_event, observe_run_checkpoints, runtime_audit_event_type
 from .triggers import (
     TRIGGER_RUN_REVIEW_SCHEMA_VERSION,
     TriggerIdempotencyError,
@@ -170,14 +172,17 @@ class LocalControlPlane:
     def __init__(
         self,
         state_dir: Path,
-        storage: str = "json",
+        storage: str = "sqlite",
         credential_provider=None,
         connector_runtime=None,
         execution_owner: str = "",
         execution_guard=None,
     ):
+        from .persistence import runtime_backend
+        storage = runtime_backend(storage, state_dir)
         self.state_dir = Path(state_dir)
-        self.storage = storage
+        self.storage = getattr(storage, "name", storage)
+        self.backend = storage
         self._workflow_timeout_audit_after = ""
         self.workflows_dir = self.state_dir / "workflows"
         self.connectors_path = self.state_dir / "connectors.json"
@@ -191,8 +196,17 @@ class LocalControlPlane:
             **({"execution_guard": execution_guard} if execution_guard is not None else {}),
         )
         self.store = create_control_store(self.state_dir, storage=storage)
+        self._unified = self.store.db_path == self.executor.store.db_path
+        if self._unified:
+            self.executor.store.enable_atomic_timeout_audits()
         self.workflows_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.mkdir(parents=True, exist_ok=True)
+
+    def close(self):
+        """Release local pooled connections. The owner of an injected PostgreSQL backend closes its pool."""
+        if self.storage == "sqlite":
+            self.store._runtime.close()
+            self.executor.store._runtime.close()
 
     def publish_workflow(
         self, workflow: Workflow, *, expected_candidate_checksum: Optional[str] = None,
@@ -215,18 +229,6 @@ class LocalControlPlane:
             raise WorkflowCandidateMismatch()
 
         artifact_path = self._artifact_path(workflow_id, version)
-        artifact_path.parent.mkdir(parents=True, exist_ok=True)
-        index = self._load_index() if self.storage != "sqlite" else {}
-        existing_record = index.get(_record_key(workflow_id, version))
-
-        artifact_created = _ensure_immutable_artifact(
-            artifact_path,
-            published,
-            checksum,
-            workflow_id=workflow_id,
-            version=version,
-            root=self.state_dir,
-        )
         now = _now()
         record = {
             "workflow_id": workflow_id,
@@ -237,37 +239,27 @@ class LocalControlPlane:
             "artifact": str(artifact_path.relative_to(self.state_dir)),
             "published_at": now,
         }
+        event = {"type": "workflow_published", "workflow_id": workflow_id, "workflow_version": version,
+                 "checksum": checksum, "timestamp": now}
+        if hasattr(self.store, "publish_document"):
+            encode_workflow_artifact(published)  # Enforce the same published document byte budget.
+            return self.store.publish_document(record, published, audit_event=event)
+        artifact_path.parent.mkdir(parents=True, exist_ok=True)
+        artifact_created = _ensure_immutable_artifact(
+            artifact_path,
+            published,
+            checksum,
+            workflow_id=workflow_id,
+            version=version,
+            root=self.state_dir,
+        )
         try:
-            if self.storage == "sqlite" and hasattr(self.store, "publish_workflow_record"):
-                return self.store.publish_workflow_record(
-                    record,
-                    artifact_path=artifact_path,
-                    audit_event={
-                        "type": "workflow_published",
-                        "workflow_id": workflow_id,
-                        "workflow_version": version,
-                        "checksum": checksum,
-                        "timestamp": now,
-                    },
-                )
-            if existing_record:
-                return existing_record
-            index[_record_key(workflow_id, version)] = record
-            self._save_index(index)
-            self._append_audit(
-                {
-                    "type": "workflow_published",
-                    "workflow_id": workflow_id,
-                    "workflow_version": version,
-                    "checksum": checksum,
-                    "timestamp": now,
-                }
+            return self.store.publish_workflow_record(
+                record, artifact_path=artifact_path,
+                topology=(len(published["nodes"]), len(published["edges"])), audit_event=event,
             )
-            return record
         except BaseException:
-            if artifact_created and self.storage == "sqlite" and hasattr(
-                self.store, "cleanup_unregistered_artifact"
-            ):
+            if artifact_created:
                 try:
                     self.store.cleanup_unregistered_artifact(
                         _record_key(workflow_id, version),
@@ -296,56 +288,20 @@ class LocalControlPlane:
         normalized_checksum, normalized_aliases = _normalize_deprecation_precondition(
             expected_checksum, expected_aliases
         )
-        if self.storage == "sqlite" and hasattr(self.store, "deprecate_workflow_record"):
-            deprecated_at = _now()
-            return self.store.deprecate_workflow_record(
-                workflow_id,
-                version,
-                deprecated_at=deprecated_at,
-                expected_checksum=normalized_checksum,
-                expected_aliases=normalized_aliases,
-                audit_event={
-                    "type": "workflow_deprecated",
-                    "workflow_id": workflow_id,
-                    "workflow_version": version,
-                    "timestamp": deprecated_at,
-                },
-            )
-
-        index = self._load_index()
-        key = _record_key(workflow_id, version)
-        if key not in index:
-            raise ValueError(f"workflow version not found: {workflow_id}@{version}")
-
-        record = dict(index[key])
-        if normalized_checksum:
-            current_checksum = str(record.get("checksum", ""))
-            current_aliases = sorted(_record_aliases(record))
-            if (
-                current_checksum != normalized_checksum
-                or current_aliases != normalized_aliases
-            ):
-                raise ValueError("workflow deprecation precondition failed")
-        was_deprecated = record.get("status") == "deprecated"
-        aliases_removed = bool(_record_aliases(record))
-        if aliases_removed:
-            record.pop("aliases", None)
-        if not was_deprecated:
-            record["status"] = "deprecated"
-            record["deprecated_at"] = _now()
-        if aliases_removed or not was_deprecated:
-            index[key] = record
-            self._save_index(index)
-        if not was_deprecated:
-            self._append_audit(
-                {
-                    "type": "workflow_deprecated",
-                    "workflow_id": workflow_id,
-                    "workflow_version": version,
-                    "timestamp": record["deprecated_at"],
-                }
-            )
-        return record
+        deprecated_at = _now()
+        return self.store.deprecate_workflow_record(
+            workflow_id,
+            version,
+            deprecated_at=deprecated_at,
+            expected_checksum=normalized_checksum,
+            expected_aliases=normalized_aliases,
+            audit_event={
+                "type": "workflow_deprecated",
+                "workflow_id": workflow_id,
+                "workflow_version": version,
+                "timestamp": deprecated_at,
+            },
+        )
 
     def promote_workflow(
         self,
@@ -357,81 +313,25 @@ class LocalControlPlane:
         """Point a stable alias at one version with an optional CAS guard."""
 
         normalized_alias = _normalize_workflow_alias(alias)
-        if self.storage == "sqlite" and hasattr(self.store, "promote_workflow_alias"):
-            target = dict(self._workflow_record(workflow_id, version))
-            if target.get("status") != "published":
-                raise ValueError(f"workflow version is not published: {workflow_id}@{version}")
-            # Verify before changing alias metadata so a corrupted release cannot
-            # become reachable through a stable production target.
-            self.get_workflow(workflow_id, version)
-            return self.store.promote_workflow_alias(
-                workflow_id,
-                version,
-                normalized_alias,
-                expected_current_version=expected_current_version,
-                audit_event={
-                    "type": "workflow_promoted",
-                    "workflow_id": workflow_id,
-                    "workflow_version": version,
-                    "alias": normalized_alias,
-                    "timestamp": _now(),
-                },
-            )
-        index = self._load_index()
-        target_key = _record_key(workflow_id, version)
-        if target_key not in index:
-            raise ValueError(f"workflow version not found: {workflow_id}@{version}")
-        target = dict(index[target_key])
+        target = dict(self._workflow_record(workflow_id, version))
         if target.get("status") != "published":
             raise ValueError(f"workflow version is not published: {workflow_id}@{version}")
         # Verify before changing alias metadata so a corrupted release cannot
         # become reachable through a stable production target.
         self.get_workflow(workflow_id, version)
-        current_versions = _published_alias_versions(
-            index, workflow_id, normalized_alias
+        return self.store.promote_workflow_alias(
+            workflow_id,
+            version,
+            normalized_alias,
+            expected_current_version=expected_current_version,
+            audit_event={
+                "type": "workflow_promoted",
+                "workflow_id": workflow_id,
+                "workflow_version": version,
+                "alias": normalized_alias,
+                "timestamp": _now(),
+            },
         )
-        if expected_current_version and current_versions != [str(expected_current_version)]:
-            raise ValueError(
-                f"workflow alias precondition failed: {workflow_id}@{normalized_alias}"
-            )
-        if current_versions == [version] and normalized_alias in _record_aliases(target):
-            return target
-        changed = False
-        for key, existing in list(index.items()):
-            if str(existing.get("workflow_id", "")) != str(workflow_id):
-                continue
-            existing_aliases = _record_aliases(existing)
-            if normalized_alias not in existing_aliases:
-                continue
-            updated = dict(existing)
-            existing_aliases.remove(normalized_alias)
-            if existing_aliases:
-                updated["aliases"] = existing_aliases
-            else:
-                updated.pop("aliases", None)
-            index[key] = updated
-            changed = True
-
-        target = dict(index[target_key])
-        target_aliases = _record_aliases(target)
-        if normalized_alias not in target_aliases:
-            target_aliases.append(normalized_alias)
-            target["aliases"] = sorted(set(target_aliases))
-            index[target_key] = target
-            changed = True
-
-        if changed:
-            self._save_index(index)
-            self._append_audit(
-                {
-                    "type": "workflow_promoted",
-                    "workflow_id": workflow_id,
-                    "workflow_version": version,
-                    "alias": normalized_alias,
-                    "timestamp": _now(),
-                }
-            )
-        return target
 
     def list_workflows(self) -> List[WorkflowRecord]:
         records = list(self._load_index().values())
@@ -440,10 +340,7 @@ class LocalControlPlane:
     def check_workflow_registry(self) -> int:
         """Check registry readability without materializing SQLite records."""
 
-        counter = getattr(self.store, "count_workflow_records", None)
-        if callable(counter):
-            return int(counter())
-        return len(self.list_workflows())
+        return self.store.count_workflow_records()
 
     def inspect_workflow_artifacts(
         self, max_issues: int = MAX_WORKFLOW_ARTIFACT_REPORT_ISSUES
@@ -452,25 +349,9 @@ class LocalControlPlane:
 
         _validate_artifact_issue_limit(max_issues)
 
-        bounded_sqlite = all(
-            hasattr(self.store, name)
-            for name in (
-                "count_workflow_records",
-                "iter_workflow_records",
-                "count_referenced_artifacts",
-                "artifact_reference_exists",
-            )
-        )
-        if bounded_sqlite:
-            registry_records = self.store.count_workflow_records()
-            records = self.store.iter_workflow_records()
-            referenced_count = self.store.count_referenced_artifacts()
-        else:
-            index = self._load_index()
-            registry_records = len(index)
-            records = sorted(index.items(), key=lambda item: str(item[0]))
-            referenced = set()
-            referenced_count = None
+        registry_records = self.store.count_workflow_records()
+        records = self.store.iter_workflow_records()
+        referenced_count = self.store.count_referenced_artifacts()
         issues = []
         healthy = 0
         issue_counts = {
@@ -502,30 +383,20 @@ class LocalControlPlane:
                     )
                 )
                 continue
-            if not bounded_sqlite:
-                referenced.add(relative)
             path = self.state_dir.joinpath(*PurePosixPath(relative).parts)
-            issue_kind = _inspect_artifact_file(
-                self.state_dir,
-                path,
-                str(record.get("checksum", "")),
-            )
+            if hasattr(self.store, "artifact_issue"):
+                issue_kind = self.store.artifact_issue(record)
+            else:
+                issue_kind = _inspect_artifact_file(self.state_dir, path, str(record.get("checksum", "")))
             if issue_kind:
                 record_issue(_artifact_issue(issue_kind, relative, workflow_id, version))
             else:
                 healthy += 1
 
         filesystem_count = 0
-        filesystem = [] if not bounded_sqlite else None
         for relative in _iter_workflow_artifacts(self.workflows_dir, self.state_dir):
             filesystem_count += 1
-            if bounded_sqlite:
-                if not self.store.artifact_reference_exists(relative):
-                    record_issue(_artifact_issue("orphaned", relative))
-            else:
-                filesystem.append(relative)
-        if not bounded_sqlite:
-            for relative in sorted(set(filesystem) - referenced):
+            if not self.store.artifact_reference_exists(relative):
                 record_issue(_artifact_issue("orphaned", relative))
 
         issues.sort(key=lambda issue: (str(issue["kind"]), str(issue["artifact"])))
@@ -537,7 +408,7 @@ class LocalControlPlane:
             "status": "clean" if issue_count == 0 else "attention",
             "summary": {
                 "registry_records": registry_records,
-                "referenced_artifacts": referenced_count if bounded_sqlite else len(referenced),
+                "referenced_artifacts": referenced_count,
                 "filesystem_artifacts": filesystem_count,
                 "healthy": healthy,
                 "issue_count": issue_count,
@@ -556,7 +427,7 @@ class LocalControlPlane:
         """
 
         if summary_only:
-            if run_id or self.storage != "sqlite":
+            if run_id:
                 raise ValueError("run audit summary requires a global SQLite window")
             total_runs, summaries = self.executor.store.list_bounded_with_count(MAX_RUN_AUDIT_REPORT_RUNS)
             if len(summaries) != min(total_runs, MAX_RUN_AUDIT_REPORT_RUNS):
@@ -596,8 +467,6 @@ class LocalControlPlane:
 
     def inspect_run_audit_page(self, max_items: int = MAX_RUN_AUDIT_PAGE_ITEMS, *, cursor: str = "") -> Dict[str, object]:
         """Walk immutable run IDs without scanning or materializing the whole history."""
-        if self.storage != "sqlite":
-            raise ValueError("run audit pages require SQLite state")
         return build_run_audit_page(self.executor.store.read_run_audit_page, self.store.audit_event_type_counts,
                                     max_items=max_items, cursor=cursor)
 
@@ -690,9 +559,11 @@ class LocalControlPlane:
     def _read_recorded_workflow(
         self, record: WorkflowRecord, workflow_id: str, version: str,
     ) -> Workflow:
+        if hasattr(self.store, "read_workflow"):
+            return self.store.read_workflow(record)
         artifact_path = self.state_dir / str(record.get("artifact", ""))
         try:
-            if _path_has_symlink_component(self.state_dir, artifact_path):
+            if path_has_symlink_component(self.state_dir, artifact_path):
                 raise ValueError("published workflow artifact path is unsafe")
             workflow = read_workflow_artifact(artifact_path)
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as error:
@@ -705,14 +576,14 @@ class LocalControlPlane:
             raise ValueError(
                 f"published workflow artifact checksum unavailable: {workflow_id}@{version}"
             )
-        if _checksum(workflow) != expected_checksum:
+        if canonical_json_checksum(workflow) != expected_checksum:
             raise ValueError(
                 f"published workflow artifact checksum mismatch: {workflow_id}@{version}"
             )
         return workflow
 
     def run_published_workflow(self, workflow_id: str, version: str, trigger: Dict[str, object] = None, *,
-                               trigger_fingerprint: str = "") -> RunState:
+                               trigger_fingerprint: str = "", assigned_run_id: str = "") -> RunState:
         record = self._workflow_record(workflow_id, version)
         if record.get("status") != "published":
             raise ValueError(f"workflow version is not published: {workflow_id}@{version}")
@@ -726,8 +597,44 @@ class LocalControlPlane:
 
         started_at = _now()
         context = trigger_run_context(trigger) if trigger else None
+        options = {"trigger_fingerprint": trigger_fingerprint} if trigger_fingerprint else {}
+        if self._unified:
+            run_id = assigned_run_id or "run_" + uuid.uuid4().hex[:12]
+            started = False
+            def project(db, state, start_index):
+                nonlocal started
+                with self.store.join_checkpoint(db):
+                    events = [] if started else [self._run_started_event(state, workflow_id, version, trigger, started_at)]
+                    events.extend(self._runtime_audit_events(state, workflow_id, version, start_index=start_index))
+                    settled = state["status"] not in {"created", "running"}
+                    if settled:
+                        events.append(self._run_terminal_event(state, workflow_id, version))
+                    if settled and state.get("error_code") == "workflow_timeout":
+                        self._append_missing_audit_events(events)
+                    else:
+                        self._append_audit_batch(events)
+                    if settled and trigger_fingerprint:
+                        self.store.complete_trigger_idempotency(
+                            workflow_id, str(trigger.get("idempotency_version", version)), str(trigger["idempotency_key"]),
+                            trigger_fingerprint, trigger_response(trigger, state),
+                        )
+                    started = True
+
+            with observe_run_checkpoints(run_id, project, descendants=self._audit_child_checkpoint):
+                return self.executor.run(workflow, context=context, assigned_run_id=run_id, **options)
         state = self.executor.run(workflow, context=context,
-                                  **({"trigger_fingerprint": trigger_fingerprint} if trigger_fingerprint else {}))
+                                  **({"assigned_run_id": assigned_run_id} if assigned_run_id else {}), **options)
+        events = [self._run_started_event(state, workflow_id, version, trigger, started_at)]
+        events.extend(self._runtime_audit_events(state, workflow_id, version))
+        events.append(self._run_terminal_event(state, workflow_id, version))
+        if state.get("error_code") == "workflow_timeout":
+            self._append_missing_audit_events(events)
+        else:
+            self._append_audit_batch(events)
+        return state
+
+    @staticmethod
+    def _run_started_event(state, workflow_id, version, trigger, started_at):
         started_event = {
             "type": "run_started",
             "run_id": state["run_id"],
@@ -737,6 +644,10 @@ class LocalControlPlane:
         }
         if trigger:
             started_event.update(trigger_audit_fields(trigger))
+        return started_event
+
+    @staticmethod
+    def _run_terminal_event(state, workflow_id, version):
         terminal_event = {
             "type": f"run_{state['status']}",
             "run_id": state["run_id"],
@@ -746,29 +657,20 @@ class LocalControlPlane:
         }
         if state.get("error_code"):
             terminal_event["error_code"] = str(state["error_code"])
+        if state["workflow"].get("schema_version") == "0.3.0" and state["events"]:
+            terminal_event["timestamp"] = state["events"][-1]["timestamp"]
         is_workflow_timeout = state.get("error_code") == "workflow_timeout"
         if is_workflow_timeout:
             terminal_event = _workflow_timeout_audit_event(state, workflow_id, version)
         elif state.get("error_code") == VISIT_LIMIT_CODE or state.get("error_code") in DEADLINES:
             terminal_event["timestamp"] = _terminal_checkpoint_timestamp(state)
-        events = (
-            [started_event]
-            + self._runtime_audit_events(state, workflow_id, version)
-            + [terminal_event]
-        )
-        if is_workflow_timeout:
-            # A sweep can repair the committed terminal state before this
-            # writer publishes its audit batch. Both use the same payload.
-            self._append_missing_audit_events(events)
-        else:
-            self._append_audit_batch(events)
-        return state
+        return terminal_event
 
     def lookup_trigger_receipt(self, request: Dict[str, object]) -> Optional[Dict[str, object]]:
         """Read a matching completed SQLite claim without admission or registry access."""
         trigger = normalize_trigger_request(request)
         key = str(trigger["idempotency_key"])
-        if not key or self.storage != "sqlite":
+        if not key:
             raise ValueError("trigger receipt lookup requires SQLite and an idempotency key")
         existing = self._lookup_trigger_claim(str(trigger["workflow_id"]), str(trigger["version"]), key)
         if existing is None:
@@ -778,7 +680,7 @@ class LocalControlPlane:
     def lookup_trigger_run(self, request: Dict[str, object]) -> Optional[Dict[str, object]]:
         """Find run-state evidence bound to the exact request, not a replay receipt."""
         trigger = normalize_trigger_request(request)
-        if self.storage != "sqlite" or not trigger["idempotency_key"]:
+        if not trigger["idempotency_key"]:
             raise ValueError("trigger run lookup requires SQLite and an idempotency key")
         return self.lookup_bound_trigger_run(str(trigger["workflow_id"]), trigger_request_fingerprint(trigger))
 
@@ -796,19 +698,20 @@ class LocalControlPlane:
         except (TypeError, ValueError, RecursionError) as error:
             raise TriggerIdempotencyError("unresolved") from error
 
-    def trigger_workflow(self, request: Dict[str, object]) -> Dict[str, object]:
+    def trigger_workflow(self, request: Dict[str, object], *, pinned_version: str = "", assigned_run_id: str = "") -> Dict[str, object]:
         """Trigger a published workflow through the local control-plane boundary."""
 
         trigger = normalize_trigger_request(request)
         workflow_id = str(trigger["workflow_id"])
         requested_version = str(trigger["version"])
-        workflow_version = self.resolve_workflow_version(workflow_id, requested_version)
+        workflow_version = pinned_version or self.resolve_workflow_version(workflow_id, requested_version)
+        allocation = {"assigned_run_id": assigned_run_id} if assigned_run_id else {}
         trigger["idempotency_version"] = requested_version
         trigger["version"] = workflow_version
         idempotency_key = str(trigger.get("idempotency_key", ""))
-        if self.storage != "sqlite" or not idempotency_key:
+        if not idempotency_key:
             self._validate_trigger_input(workflow_id, workflow_version, trigger.get("input", {}))
-            return self._execute_trigger(trigger)
+            return self._execute_trigger(trigger, **allocation)
 
         record = self._workflow_record(workflow_id, workflow_version)
         if record.get("status") != "published":
@@ -849,14 +752,15 @@ class LocalControlPlane:
             return _replay_trigger_claim(claim, request_fingerprint, trigger)
 
         try:
-            response = self._execute_trigger(trigger, trigger_fingerprint=request_fingerprint)
-            self.store.complete_trigger_idempotency(
-                workflow_id,
-                idempotency_version,
-                idempotency_key,
-                request_fingerprint,
-                response,
-            )
+            response = self._execute_trigger(trigger, trigger_fingerprint=request_fingerprint, **allocation)
+            if not self._unified:
+                self.store.complete_trigger_idempotency(
+                    workflow_id,
+                    idempotency_version,
+                    idempotency_key,
+                    request_fingerprint,
+                    response,
+                )
             return response
         except BaseException:
             self.store.mark_trigger_idempotency_unresolved(
@@ -870,29 +774,14 @@ class LocalControlPlane:
     def resolve_workflow_version(self, workflow_id: str, version: str) -> str:
         """Resolve an exact version or a published stable alias to its version."""
 
-        requested = str(version)
-        resolver = getattr(self.store, "resolve_workflow_version", None)
-        if callable(resolver):
-            return str(resolver(workflow_id, requested))
-        index = self._load_index()
-        if _record_key(workflow_id, requested) in index:
-            return requested
-        matches = [
-            str(record.get("version", ""))
-            for record in index.values()
-            if str(record.get("workflow_id", "")) == str(workflow_id)
-            and record.get("status") == "published"
-            and requested in _record_aliases(record)
-        ]
-        if len(matches) > 1:
-            raise ValueError(f"workflow alias is ambiguous: {workflow_id}@{requested}")
-        return matches[0] if matches else requested
+        return self.store.resolve_workflow_version(str(workflow_id), str(version))
 
-    def _execute_trigger(self, trigger: Dict[str, object], *, trigger_fingerprint: str = "") -> Dict[str, object]:
+    def _execute_trigger(self, trigger: Dict[str, object], *, trigger_fingerprint: str = "", assigned_run_id: str = "") -> Dict[str, object]:
         state = self.run_published_workflow(
             str(trigger["workflow_id"]),
             str(trigger["version"]),
             trigger=trigger,
+            **({"assigned_run_id": assigned_run_id} if assigned_run_id else {}),
             **({"trigger_fingerprint": trigger_fingerprint} if trigger_fingerprint else {}),
         )
         return trigger_response(trigger, state)
@@ -907,17 +796,48 @@ class LocalControlPlane:
         except InputSchemaValidationError as error:
             raise ValueError(str(error)) from error
 
+    def _audit_child_checkpoint(self, db, state, first):
+        run_id, workflow, version = state["run_id"], state["workflow_id"], state["workflow_version"]
+        base = {"run_id": run_id, "workflow_id": workflow, "workflow_version": version}
+        events = self._runtime_audit_events(state, workflow, version, start_index=first)
+        fresh = state["events"][first:]
+        if state["status"] == "created":
+            events.append({**base, "type": "run_started", "parent_run_id": state["execution"]["parent_run_id"], "timestamp": _now()})
+        for event in fresh:
+            if event["type"] == "human_gate_resumed":
+                events.append({**base, "type": "run_resumed", "approved": event["approved"],
+                               "execution": "enforced", "timestamp": event["timestamp"]})
+        if fresh and state["status"] not in ("created", "running") and fresh[-1]["type"] != "gate_vote_recorded":
+            events.append({**base, "type": "run_" + state["status"], "timestamp": fresh[-1]["timestamp"]})
+        with self.store.join_checkpoint(db):
+            self._append_audit_batch(events)
+
+    def audit_continuation(self, state):
+        """Backfill durable execution evidence after a signal, timer, or checkpoint continuation."""
+        run_id, workflow, version = state["run_id"], state["workflow_id"], state["workflow_version"]
+        batch = self._runtime_audit_events(state, workflow, version)
+        lifecycle = {"signal_waiting": "run_waiting", "timer_waiting": "run_waiting", "child_waiting": "run_waiting",
+                     "run_interrupted": "run_interrupted"}
+        for event in state["events"]:
+            if event["type"] in lifecycle:
+                batch.append({"type": lifecycle[event["type"]], "run_id": run_id, "workflow_id": workflow,
+                              "workflow_version": version, "timestamp": event["timestamp"]})
+        if state["status"] != "waiting":
+            batch.append({"type": "run_" + state["status"], "run_id": run_id, "workflow_id": workflow,
+                          "workflow_version": version, "timestamp": state["events"][-1]["timestamp"]})
+        self._append_missing_audit_events(batch)
+
     def resume_published_run(
-        self, run_id: str, approved: bool = True, *, expected_waiting_sequence: int = None
+        self, run_id: str, approved: bool = True, *, expected_waiting_sequence: int = None, form=None, actor_id=None
     ) -> RunState:
         if expected_waiting_sequence is not None:
             normalize_expected_waiting_sequence(expected_waiting_sequence)
         if not isinstance(approved, bool):
             raise ValueError('approved must be a boolean')
         current = self.executor.get_run(run_id)
-        return self._resume_published_snapshot(run_id, current, approved, expected_waiting_sequence)
+        return self._resume_published_snapshot(run_id, current, approved, expected_waiting_sequence, form=form, actor_id=actor_id)
 
-    def _resume_published_snapshot(self, run_id, current, approved, expected_waiting_sequence):
+    def _resume_published_snapshot(self, run_id, current, approved, expected_waiting_sequence, *, form=None, actor_id=None):
         """Carry one loaded decision target through audit recovery and the executor's atomic claim."""
         workflow_id = str(current.get("workflow_id", "workflow"))
         workflow_version = str(current.get("workflow_version", "0.1.0"))
@@ -969,12 +889,40 @@ class LocalControlPlane:
             if isinstance(current.get("events"), list)
             else 0
         )
-        state = self.executor.resume(run_id, approved=approved, expected_state=current)
+        options = {"form": form, "actor_id": actor_id} if form is not None or actor_id is not None else {}
+        if self._unified:
+            base = {"run_id": run_id, "workflow_id": workflow_id, "workflow_version": workflow_version}
+            def project(db, state, first):
+                fresh = state["events"][first:]
+                batch = []
+                for event in fresh:
+                    if event.get("type") == "human_gate_resumed":
+                        batch.append({**base, "type": "run_resumed", "execution": "enforced",
+                                      "approved": event["approved"], "timestamp": event["timestamp"]})
+                batch.extend(self._runtime_audit_events(state, workflow_id, workflow_version,
+                                                        start_index=first, require_saved_time=True))
+                if state["status"] not in ("created", "running") and fresh:
+                    final = fresh[-1]
+                    if final["type"] in ("human_gate_waiting", "run_completed", "run_failed", "run_cancelled", "run_interrupted",
+                                          "timer_waiting", "signal_waiting", "child_waiting") or state["status"] == "failed":
+                        terminal = {**base, "type": "run_" + state["status"], "timestamp": final["timestamp"]}
+                        if state.get("error_code"):
+                            terminal["error_code"] = state["error_code"]
+                        batch.append(terminal)
+                with self.store.join_checkpoint(db):
+                    self._append_audit_batch(batch)
+            with observe_run_checkpoints(run_id, project, descendants=self._audit_child_checkpoint):
+                return self.executor.resume(run_id, approved=approved, expected_state=current, **options)
+        state = self.executor.resume(run_id, approved=approved, expected_state=current, **options)
+        votes = [{"type": "gate_vote_recorded", "run_id": run_id, "workflow_id": workflow_id,
+                  "workflow_version": workflow_version, **event} for event in state["events"]
+                 if event.get("type") == "gate_vote_recorded"]
+        if votes:
+            self._append_missing_audit_events(votes)
         events = state.get("events")
-        if not isinstance(events, list) or not any(
-            isinstance(event, dict) and event.get("type") == "human_gate_resumed"
-            for event in events[previous_event_count:]
-        ):
+        resumed_at = next((i for i in range(previous_event_count, len(events))
+                           if events[i].get("type") == "human_gate_resumed"), None)
+        if resumed_at is None:
             # A cancellation can win before a legacy ownerless resume saves.
             # Project only a decision actually present in this run segment.
             return state
@@ -983,8 +931,8 @@ class LocalControlPlane:
                 state,
                 workflow_id,
                 workflow_version,
-                start_index=previous_event_count,
-                approved=approved,
+                start_index=resumed_at,
+                approved=events[resumed_at]["approved"],
             )
         )
         return state
@@ -1018,7 +966,7 @@ class LocalControlPlane:
                     continue
                 row = dict(row, timestamp=expected["timestamp"])
             # Match canonical JSON types as well as values (true is not 1).
-            if json.dumps(row, sort_keys=True) == json.dumps(expected, sort_keys=True):
+            if json.dumps(logical_audit_event(row), sort_keys=True) == json.dumps(logical_audit_event(expected), sort_keys=True):
                 matched += 1
             else:
                 matched = None
@@ -1099,7 +1047,17 @@ class LocalControlPlane:
         workflow_id = str(current.get("workflow_id", "workflow"))
         workflow_version = str(current.get("workflow_version", "0.1.0"))
         self._workflow_record(workflow_id, workflow_version)
+        if self._unified:
+            def project(db, state):
+                with self.store.join_checkpoint(db):
+                    self._append_cancel_audit(state, run_id, workflow_id, workflow_version)
+            state, _newly_requested = self.executor.request_cancel(run_id, on_request=project)
+            return state
         state, _newly_requested = self.executor.request_cancel(run_id)
+        self._append_cancel_audit(state, run_id, workflow_id, workflow_version)
+        return state
+
+    def _append_cancel_audit(self, state, run_id, workflow_id, workflow_version):
         events = [
             {
                 "type": "run_cancel_requested",
@@ -1124,7 +1082,6 @@ class LocalControlPlane:
                 }
             )
         self._append_missing_audit_event_types(run_id, events)
-        return state
 
     def list_runs(self, limit: int = None) -> List[RunState]:
         return self.executor.list_runs(limit=limit)
@@ -1134,8 +1091,6 @@ class LocalControlPlane:
 
     def read_recorded_approval(self, run_id: str, waiting_sequence: int) -> Optional[bool]:
         """Inspect the indexed SQLite gate evidence without replay or audit repair."""
-        if self.storage != "sqlite":
-            raise ValueError("approval outcome requires SQLite state")
         return self.executor.store.read_recorded_approval(run_id, waiting_sequence)
 
     def recover_interrupted_runs(self) -> int:
@@ -1229,6 +1184,14 @@ class LocalControlPlane:
     ) -> Dict[str, int]:
         """Expire waiting deadlines and reconcile their terminal audit evidence."""
 
+        if self._unified:
+            return self.executor.store.expire_and_audit(
+                self.executor._now() if now is None else now, limit,
+                lambda state: _workflow_timeout_audit_event(
+                    state, str(state.get("workflow_id", "workflow")), str(state.get("workflow_version", "0.1.0"))
+                ),
+                write_guard,
+            )
         guard_options = {"write_guard": write_guard} if write_guard is not None else {}
         expired = self.executor.expire_workflow_deadlines(now=now, limit=limit, **guard_options)
         candidates = {
@@ -1236,22 +1199,13 @@ class LocalControlPlane:
             for state in expired
             if str(state.get("run_id", ""))
         }
-        next_after = ""
-        if self.storage == "sqlite":
-            # Reconciliation has its own bounded budget so a steady stream
-            # of new expiries cannot indefinitely starve older repairs.
-            historical_ids, next_after = self.executor.workflow_timeout_page(
-                limit, self._workflow_timeout_audit_after
-            )
-            for run_id in historical_ids:
-                candidates.setdefault(run_id, None)
-        else:
-            remaining = max(0, int(limit) - len(candidates))
-            historical = self.executor.list_workflow_timeout_runs(limit=remaining) if remaining else []
-            for state in historical:
-                run_id = str(state.get("run_id", ""))
-                if run_id:
-                    candidates.setdefault(run_id, state)
+        # Reconciliation has its own bounded budget so a steady stream
+        # of new expiries cannot indefinitely starve older repairs.
+        historical_ids, next_after = self.executor.workflow_timeout_page(
+            limit, self._workflow_timeout_audit_after
+        )
+        for run_id in historical_ids:
+            candidates.setdefault(run_id, None)
         audit_events = []
         for run_id, state in candidates.items():
             # Older versions could emit the same terminal type with another
@@ -1307,10 +1261,7 @@ class LocalControlPlane:
     ) -> Dict[str, object]:
         """Read a bounded SQLite audit page without exposing raw state."""
 
-        reader = getattr(self.store, "audit_page", None)
-        if not callable(reader):
-            raise ValueError("audit event pages require sqlite storage")
-        return reader(
+        return self.store.audit_page(
             max_items,
             before_sequence=before_sequence,
             workflow_id=workflow_id,
@@ -1341,6 +1292,8 @@ class LocalControlPlane:
             "workflow_trigger",
             "run_cancel",
             "run_resume",
+            "run_signal",
+            "run_checkpoint",
             "run_list",
             "run_page",
             "run_detail",
@@ -1369,132 +1322,27 @@ class LocalControlPlane:
             event["reason"] = normalized_reason
         self._append_audit(event)
 
-    def record_recurring_schedule_change(
-        self,
-        schedule_id: str,
-        enabled: bool,
-        changed: bool,
-    ) -> None:
-        """Persist bounded evidence for an authenticated schedule mutation."""
+    def _record_schedule_mutation(self, schedule_id, event_type, label, **flags):
+        normalized_id = _audit_identifier(schedule_id, "schedule_id must be a safe schedule identifier")
+        if any(not isinstance(value, bool) for value in flags.values()):
+            raise ValueError(f"{label} state must be boolean")
+        self._append_audit({"type": event_type, "schedule_id": normalized_id, **flags, "timestamp": _now()})
 
-        normalized_id = str(schedule_id)
-        if (
-            not normalized_id
-            or len(normalized_id) > 128
-            or any(not (char.isalnum() or char in {"-", "_", "."}) for char in normalized_id)
-        ):
-            raise ValueError("schedule_id must be a safe schedule identifier")
-        if not isinstance(enabled, bool) or not isinstance(changed, bool):
-            raise ValueError("schedule mutation state must be boolean")
-        self._append_audit(
-            {
-                "type": "recurring_schedule_updated",
-                "schedule_id": normalized_id,
-                "enabled": enabled,
-                "changed": changed,
-                "timestamp": _now(),
-            }
-        )
+    def record_recurring_schedule_change(self, schedule_id: str, enabled: bool, changed: bool) -> None:
+        self._record_schedule_mutation(schedule_id, "recurring_schedule_updated", "schedule mutation",
+                                       enabled=enabled, changed=changed)
 
-    def record_recurring_schedule_created(
-        self,
-        schedule_id: str,
-        created: bool,
-    ) -> None:
-        """Persist bounded evidence for a remote schedule create or replay."""
+    def record_recurring_schedule_created(self, schedule_id: str, created: bool) -> None:
+        self._record_schedule_mutation(schedule_id, "recurring_schedule_created", "schedule creation", created=created)
 
-        normalized_id = str(schedule_id)
-        if (
-            not normalized_id
-            or len(normalized_id) > 128
-            or any(not (char.isalnum() or char in {"-", "_", "."}) for char in normalized_id)
-        ):
-            raise ValueError("schedule_id must be a safe schedule identifier")
-        if not isinstance(created, bool):
-            raise ValueError("schedule creation state must be boolean")
-        self._append_audit(
-            {
-                "type": "recurring_schedule_created",
-                "schedule_id": normalized_id,
-                "created": created,
-                "timestamp": _now(),
-            }
-        )
+    def record_recurring_schedule_patched(self, schedule_id: str, changed: bool) -> None:
+        self._record_schedule_mutation(schedule_id, "recurring_schedule_patched", "recurring schedule patch", changed=changed)
 
-    def record_recurring_schedule_patched(
-        self,
-        schedule_id: str,
-        changed: bool,
-    ) -> None:
-        """Persist bounded evidence for a remote safe schedule patch."""
+    def record_recurring_schedule_definition_updated(self, schedule_id: str, changed: bool) -> None:
+        self._record_schedule_mutation(schedule_id, "recurring_schedule_definition_updated", "schedule update", changed=changed)
 
-        normalized_id = str(schedule_id)
-        if (
-            not normalized_id
-            or len(normalized_id) > 128
-            or any(not (char.isalnum() or char in {"-", "_", "."}) for char in normalized_id)
-        ):
-            raise ValueError("schedule_id must be a safe schedule identifier")
-        if not isinstance(changed, bool):
-            raise ValueError("recurring schedule patch state must be boolean")
-        self._append_audit(
-            {
-                "type": "recurring_schedule_patched",
-                "schedule_id": normalized_id,
-                "changed": changed,
-                "timestamp": _now(),
-            }
-        )
-
-    def record_recurring_schedule_definition_updated(
-        self,
-        schedule_id: str,
-        changed: bool,
-    ) -> None:
-        """Persist value-free evidence for a remote definition update."""
-
-        normalized_id = str(schedule_id)
-        if (
-            not normalized_id
-            or len(normalized_id) > 128
-            or any(not (char.isalnum() or char in {"-", "_", "."}) for char in normalized_id)
-        ):
-            raise ValueError("schedule_id must be a safe schedule identifier")
-        if not isinstance(changed, bool):
-            raise ValueError("schedule update state must be boolean")
-        self._append_audit(
-            {
-                "type": "recurring_schedule_definition_updated",
-                "schedule_id": normalized_id,
-                "changed": changed,
-                "timestamp": _now(),
-            }
-        )
-
-    def record_recurring_schedule_deleted(
-        self,
-        schedule_id: str,
-        deleted: bool,
-    ) -> None:
-        """Persist value-free evidence for a remote schedule retirement."""
-
-        normalized_id = str(schedule_id)
-        if (
-            not normalized_id
-            or len(normalized_id) > 128
-            or any(not (char.isalnum() or char in {"-", "_", "."}) for char in normalized_id)
-        ):
-            raise ValueError("schedule_id must be a safe schedule identifier")
-        if not isinstance(deleted, bool):
-            raise ValueError("schedule deletion state must be boolean")
-        self._append_audit(
-            {
-                "type": "recurring_schedule_deleted",
-                "schedule_id": normalized_id,
-                "deleted": deleted,
-                "timestamp": _now(),
-            }
-        )
+    def record_recurring_schedule_deleted(self, schedule_id: str, deleted: bool) -> None:
+        self._record_schedule_mutation(schedule_id, "recurring_schedule_deleted", "schedule deletion", deleted=deleted)
 
     def record_recurring_schedule_dispatch_review(
         self,
@@ -1505,18 +1353,8 @@ class LocalControlPlane:
     ) -> None:
         """Persist bounded evidence for an explicit uncertain-dispatch review."""
 
-        normalized_dispatch_id = str(dispatch_id)
-        normalized_schedule_id = str(schedule_id)
-        for value, label in (
-            (normalized_dispatch_id, "dispatch_id"),
-            (normalized_schedule_id, "schedule_id"),
-        ):
-            if (
-                not value
-                or len(value) > 128
-                or any(not (char.isalnum() or char in {"-", "_", "."}) for char in value)
-            ):
-                raise ValueError(f"{label} must be a safe identifier")
+        normalized_dispatch_id = _audit_identifier(dispatch_id, "dispatch_id must be a safe identifier")
+        normalized_schedule_id = _audit_identifier(schedule_id, "schedule_id must be a safe identifier")
         if not isinstance(outcome, str) or outcome not in {
             "effect_confirmed", "effect_not_observed", "no_conclusion"
         }:
@@ -1544,14 +1382,7 @@ class LocalControlPlane:
         return default_connectors()
 
     def _workflow_record(self, workflow_id: str, version: str) -> WorkflowRecord:
-        direct = getattr(self.store, "get_workflow_record", None)
-        if callable(direct):
-            return direct(workflow_id, version)
-        index = self._load_index()
-        key = _record_key(workflow_id, version)
-        if key not in index:
-            raise ValueError(f"workflow version not found: {workflow_id}@{version}")
-        return index[key]
+        return self.store.get_workflow_record(workflow_id, version)
 
     def _artifact_path(self, workflow_id: str, version: str) -> Path:
         return self.workflows_dir / _safe_name(workflow_id) / f"{_safe_name(version)}.json"
@@ -1581,13 +1412,7 @@ class LocalControlPlane:
         missing = self._missing_audit_events(events)
         if not missing:
             return
-        append_if_missing = getattr(self.store, "append_audit_batch_if_missing", None)
-        if callable(append_if_missing):
-            append_if_missing(missing, **({"write_guard": write_guard} if write_guard is not None else {}))
-            return
-        if write_guard is not None:
-            write_guard()
-        self._append_audit_batch(missing)
+        self.store.append_audit_batch_if_missing(missing, write_guard=write_guard)
 
     def _append_missing_audit_event_types(
         self, run_id: str, events: List[AuditEvent]
@@ -1668,7 +1493,7 @@ class LocalControlPlane:
                 "credential_handles",
                 "connector_metadata",
                 "execution",
-                "branch_index",
+                "branch_index", "waiting_sequence", "child_run_id", "actor_id", "approved",
             ):
                 if key in event:
                     audit_event[key] = event[key]
@@ -1757,19 +1582,6 @@ def _record_aliases(record: WorkflowRecord) -> List[str]:
     return aliases
 
 
-def _published_alias_versions(
-    index: Dict[str, WorkflowRecord], workflow_id: str, alias: str
-) -> List[str]:
-    versions = {
-        str(record.get("version", ""))
-        for record in index.values()
-        if str(record.get("workflow_id", "")) == str(workflow_id)
-        and record.get("status") == "published"
-        and alias in _record_aliases(record)
-    }
-    return sorted(version for version in versions if version)
-
-
 def _workflow_diff_record(record: WorkflowRecord) -> Dict[str, object]:
     return {
         "version": str(record.get("version", "")),
@@ -1777,11 +1589,6 @@ def _workflow_diff_record(record: WorkflowRecord) -> Dict[str, object]:
         "checksum": str(record.get("checksum", "")),
         "aliases": sorted(_record_aliases(record)),
     }
-
-
-def _checksum(value: object) -> str:
-    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _ensure_immutable_artifact(
@@ -1798,7 +1605,7 @@ def _ensure_immutable_artifact(
     payload = encode_workflow_artifact(workflow)
 
     def verify_existing() -> None:
-        if _path_has_symlink_component(root, path):
+        if path_has_symlink_component(root, path):
             raise ValueError(
                 f"published workflow artifact unavailable: {workflow_id}@{version}"
             )
@@ -1808,12 +1615,12 @@ def _ensure_immutable_artifact(
             raise ValueError(
                 f"published workflow artifact unavailable: {workflow_id}@{version}"
             ) from error
-        if _checksum(existing) != checksum:
+        if canonical_json_checksum(existing) != checksum:
             raise ValueError(
                 f"published workflow version is immutable: {workflow_id}@{version}"
             )
 
-    if _path_has_symlink_component(root, path):
+    if path_has_symlink_component(root, path):
         raise ValueError(
             f"published workflow artifact unavailable: {workflow_id}@{version}"
         )
@@ -1832,7 +1639,8 @@ def _ensure_immutable_artifact(
             handle.flush()
             os.fsync(handle.fileno())
         try:
-            os.link(temporary_name, str(path))
+            from ._atomic_publish import publish_new_file
+            publish_new_file(Path(temporary_name), path, prefer_rename=True)
             return True
         except FileExistsError:
             verify_existing()
@@ -1873,7 +1681,7 @@ def _safe_artifact_reference(value: object):
 
 
 def _inspect_artifact_file(state_dir: Path, path: Path, checksum: str):
-    if _path_has_symlink_component(state_dir, path):
+    if path_has_symlink_component(state_dir, path):
         return "unsafe_artifact"
     try:
         details = path.lstat()
@@ -1889,32 +1697,9 @@ def _inspect_artifact_file(state_dir: Path, path: Path, checksum: str):
         workflow = read_workflow_artifact(path)
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
         return "invalid_json"
-    if not checksum or _checksum(workflow) != checksum:
+    if not checksum or canonical_json_checksum(workflow) != checksum:
         return "checksum_mismatch"
     return None
-
-
-def _path_has_symlink_component(root: Path, path: Path) -> bool:
-    try:
-        relative = Path(path).relative_to(Path(root))
-    except ValueError:
-        return True
-    current = Path(root)
-    try:
-        if stat.S_ISLNK(current.lstat().st_mode):
-            return True
-    except OSError:
-        return True
-    for part in relative.parts:
-        current = current / part
-        try:
-            if stat.S_ISLNK(current.lstat().st_mode):
-                return True
-        except FileNotFoundError:
-            return False
-        except OSError:
-            return True
-    return False
 
 
 def _iter_workflow_artifacts(root: Path, state_dir: Path):
@@ -1997,6 +1782,13 @@ def _load_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _audit_identifier(value, error):
+    identifier = str(value)
+    if not 1 <= len(identifier) <= 128 or any(not (ch.isalnum() or ch in "-_.") for ch in identifier):
+        raise ValueError(error)
+    return identifier
+
+
 def _safe_name(value: str) -> str:
     text = str(value)
     if text in {"", ".", ".."}:
@@ -2026,7 +1818,9 @@ def _writer_utc_timestamp(value: object) -> bool:
 
 
 def _promote_runtime_event(event_type: str) -> bool:
-    return event_type.startswith("connector_") or event_type in {
+    return event_type.startswith(("connector_", "compensation_")) or event_type in {
+        "checkpoint_resumed", "gate_vote_recorded", "signal_received", "timer_elapsed", "retry_timer_elapsed",
+        "child_woken", "child_waiting", "timer_waiting", "signal_waiting",
         "node_completed",
         "decision_evaluated",
         "node_retrying",
@@ -2084,6 +1878,8 @@ def _expected_run_audit_counts_from_summary(
     for event_type, count in event_counts.items():
         normalized_type = str(event_type)
         count = max(0, int(count))
+        if normalized_type in ("timer_waiting", "signal_waiting", "child_waiting"):
+            expected["run_waiting"] += count
         if _promote_runtime_event(normalized_type):
             expected[normalized_type] += count
         elif normalized_type == "human_gate_resumed":

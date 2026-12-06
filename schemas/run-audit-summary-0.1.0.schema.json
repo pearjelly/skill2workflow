@@ -1,26 +1,83 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://skill2workflow.dev/schemas/run-audit-summary-0.1.0.json",
-  "title": "skill2workflow bounded run audit consistency summary",
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["schema_version", "status", "summary"],
-  "properties": {
-    "schema_version": {"const": "skill2workflow-run-audit-summary-0.1.0"},
-    "status": {"enum": ["clean", "attention"]},
-    "summary": {
-      "type": "object",
+  "$defs": {
+    "FullAuditTotals": {
       "additionalProperties": false,
-      "required": ["run_count", "checked_runs", "attention_runs", "missing_events", "duplicate_events", "unexpected_events", "truncated"],
       "properties": {
-        "run_count": {"type": "integer", "minimum": 0},
-        "checked_runs": {"type": "integer", "minimum": 0, "maximum": 256},
-        "attention_runs": {"type": "integer", "minimum": 0, "maximum": 256},
-        "missing_events": {"type": "integer", "minimum": 0},
-        "duplicate_events": {"type": "integer", "minimum": 0},
-        "unexpected_events": {"type": "integer", "minimum": 0},
-        "truncated": {"type": "boolean"}
-      }
+        "attention_runs": {
+          "minimum": 0,
+          "title": "Attention Runs",
+          "type": "integer"
+        },
+        "checked_runs": {
+          "maximum": 256,
+          "minimum": 0,
+          "title": "Checked Runs",
+          "type": "integer"
+        },
+        "duplicate_events": {
+          "minimum": 0,
+          "title": "Duplicate Events",
+          "type": "integer"
+        },
+        "missing_events": {
+          "minimum": 0,
+          "title": "Missing Events",
+          "type": "integer"
+        },
+        "run_count": {
+          "minimum": 0,
+          "title": "Run Count",
+          "type": "integer"
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
+        },
+        "unexpected_events": {
+          "minimum": 0,
+          "title": "Unexpected Events",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "checked_runs",
+        "attention_runs",
+        "missing_events",
+        "duplicate_events",
+        "unexpected_events",
+        "run_count",
+        "truncated"
+      ],
+      "title": "FullAuditTotals",
+      "type": "object"
     }
-  }
+  },
+  "$id": "https://skill2workflow.dev/schemas/run-audit-summary-0.1.0.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "skill2workflow-run-audit-summary-0.1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "status": {
+      "enum": [
+        "clean",
+        "attention"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "summary": {
+      "$ref": "#/$defs/FullAuditTotals"
+    }
+  },
+  "required": [
+    "schema_version",
+    "status",
+    "summary"
+  ],
+  "title": "RunAuditSummary",
+  "type": "object"
 }

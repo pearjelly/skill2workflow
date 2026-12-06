@@ -1,26 +1,157 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://skill2workflow.dev/schemas/run-event-page-0.1.0.schema.json",
-  "title": "Redacted run event page",
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["schema_version", "run_id", "run_status", "events", "window"],
-  "properties": {
-    "schema_version": {"const": "skill2workflow-run-event-page-0.1.0"},
-    "run_id": {"type": "string", "maxLength": 128},
-    "run_status": {"enum": ["created", "running", "waiting", "completed", "failed", "cancelled", "interrupted"]},
-    "events": {"type": "array", "maxItems": 50, "items": {"$ref": "run-detail-0.1.0.schema.json#/$defs/event"}},
-    "window": {
-      "type": "object",
+  "$defs": {
+    "DetailEvent": {
       "additionalProperties": false,
-      "required": ["limit", "before_sequence", "total", "next_before_sequence"],
       "properties": {
-        "limit": {"type": "integer", "minimum": 1, "maximum": 50},
-        "before_sequence": {"$ref": "#/$defs/cursor"},
-        "total": {"type": "integer", "minimum": 0, "maximum": 1000000000},
-        "next_before_sequence": {"$ref": "#/$defs/cursor"}
-      }
+        "approved": {
+          "title": "Approved",
+          "type": "boolean"
+        },
+        "attempt": {
+          "minimum": 0,
+          "title": "Attempt",
+          "type": "integer"
+        },
+        "connector_id": {
+          "title": "Connector Id",
+          "type": "string"
+        },
+        "connector_kind": {
+          "title": "Connector Kind",
+          "type": "string"
+        },
+        "connector_status": {
+          "title": "Connector Status",
+          "type": "string"
+        },
+        "has_error": {
+          "title": "Has Error",
+          "type": "boolean"
+        },
+        "max_attempts": {
+          "minimum": 0,
+          "title": "Max Attempts",
+          "type": "integer"
+        },
+        "node_id": {
+          "title": "Node Id",
+          "type": "string"
+        },
+        "sequence": {
+          "minimum": 0,
+          "title": "Sequence",
+          "type": "integer"
+        },
+        "timestamp": {
+          "title": "Timestamp",
+          "type": "string"
+        },
+        "type": {
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sequence",
+        "type",
+        "has_error"
+      ],
+      "title": "DetailEvent",
+      "type": "object"
+    },
+    "EventHistoryWindow": {
+      "additionalProperties": false,
+      "properties": {
+        "before_sequence": {
+          "$ref": "#/$defs/cursor"
+        },
+        "limit": {
+          "maximum": 50,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "next_before_sequence": {
+          "$ref": "#/$defs/cursor"
+        },
+        "total": {
+          "maximum": 1000000000,
+          "minimum": 0,
+          "title": "Total",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "limit",
+        "before_sequence",
+        "total",
+        "next_before_sequence"
+      ],
+      "title": "EventHistoryWindow",
+      "type": "object"
+    },
+    "EventSequence": {
+      "maximum": 1000000000,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "cursor": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EventSequence"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
-  "$defs": {"cursor": {"type": ["integer", "null"], "minimum": 1, "maximum": 1000000000}}
+  "$id": "https://skill2workflow.dev/schemas/run-event-page-0.1.0.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "events": {
+      "items": {
+        "$ref": "#/$defs/DetailEvent"
+      },
+      "maxItems": 50,
+      "title": "Events",
+      "type": "array"
+    },
+    "run_id": {
+      "maxLength": 128,
+      "title": "Run Id",
+      "type": "string"
+    },
+    "run_status": {
+      "enum": [
+        "created",
+        "running",
+        "waiting",
+        "completed",
+        "failed",
+        "cancelled",
+        "interrupted"
+      ],
+      "title": "Run Status",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "skill2workflow-run-event-page-0.1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "window": {
+      "$ref": "#/$defs/EventHistoryWindow"
+    }
+  },
+  "required": [
+    "schema_version",
+    "run_id",
+    "run_status",
+    "events",
+    "window"
+  ],
+  "title": "RunEventPage",
+  "type": "object"
 }

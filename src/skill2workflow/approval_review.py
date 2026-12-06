@@ -92,9 +92,9 @@ def _bound_effects_output(text: str) -> None:
         raise ValueError("approval effects unavailable; no decision commands generated")
 
 
-def build_service_approval_review(service_url: str, token_file: Path, run_id: str) -> Dict[str, object]:
+def build_service_approval_review(service_url: str, token_file: Path, run_id: str, *, form_file: Path = None) -> Dict[str, object]:
     """Fetch one authenticated detail and emit commands for its observed gate."""
-    from .service_client import fetch_run_detail, service_endpoint
+    from .client.operations import fetch_run_detail, service_endpoint
 
     if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
         raise ValueError("approval review requires a valid run ID")
@@ -130,17 +130,40 @@ def build_service_approval_review(service_url: str, token_file: Path, run_id: st
 
     target_args = [run_id, "--service-url", origin, "--auth-token-file", str(token_path)]
     inspect = ["skill2workflow", "service-show", *target_args]
+    gate = None
+    observed_visit = raw_run.get("approval_waiting_sequence", sequence)
+    if run["status"] == "waiting" and (form_file is not None or "approval_waiting_sequence" in raw_run):
+        from .client import WorkflowClient
+        gate = WorkflowClient(origin, token_path).approval(run_id).gate
+        if gate is None or gate.expected_waiting_sequence != observed_visit or sequence is not None and sequence != observed_visit:
+            sequence = None
+            gate = None
+        else:
+            sequence = gate.expected_waiting_sequence
     approve = (["skill2workflow", "service-resume", *target_args,
                 "--expected-waiting-sequence", str(sequence)] if sequence is not None else None)
-    report = _approval_report(SERVICE_APPROVAL_REVIEW_SCHEMA_VERSION, run, sequence, inspect, approve)
+    if gate is not None and approve is not None:
+        if gate.node.form_schema is not None:
+            path = str(form_file.absolute()) if form_file is not None else "approval-form.json"
+            if len(path.encode("utf-8")) > 4096 or operator_text(path) != path:
+                raise ValueError("approval form file path is invalid")
+            approve += ["--form-file", path]
+        else:
+            approve += ["--wait-ms", "30000"]
+    schema = "skill2workflow-service-approval-review-0.2.0" if gate is not None else SERVICE_APPROVAL_REVIEW_SCHEMA_VERSION
+    report = _approval_report(schema, run, sequence, inspect, approve)
     report["service_url"] = origin
+    if gate is not None:
+        from .domain.reviews import ServiceGateReview
+        report["gate"] = gate.model_dump(exclude_unset=True)
+        ServiceGateReview.model_validate(report)
     return report
 
 
 def fetch_service_approval_outcome(service_url: str, token_file: Path, run_id: str,
                                    waiting_sequence: int, *, approved: bool) -> Dict[str, object]:
     """Look up an exact observed decision, without issuing or repairing it."""
-    from .service_client import fetch_run_approval_evidence
+    from .client.operations import fetch_run_approval_evidence
 
     sequence = _approval_outcome_sequence(run_id, waiting_sequence, approved)
     detail = fetch_run_approval_evidence(service_url, token_file, run_id, sequence)
@@ -295,6 +318,14 @@ def render_approval_review_text(report: Dict[str, object], *, source_hints=None)
     ])
     if report["status"] == "ready_for_review":
         lines.extend(["", f"Observed waiting event: #{report['waiting_event_sequence']}"])
+        if gate := report.get("gate"):
+            node = gate["node"]
+            quorum = node.get("quorum", {})
+            lines.append(f"Approval gate {operator_text(node['id'])} · {gate['votes_recorded']}/{quorum.get('required', 1)} votes")
+            if node.get("form_schema") is not None:
+                form_path = commands["approve_run"][commands["approve_run"].index("--form-file") + 1]
+                lines.append("Save the form answers in " + shlex.quote(form_path) + " using this JSON schema:")
+                lines.append(json.dumps(node["form_schema"], ensure_ascii=True, sort_keys=True))
         if report.get("effects") is not None:
             from .gate_preview import render_gate_effect_lines
 
@@ -302,7 +333,8 @@ def render_approval_review_text(report: Dict[str, object], *, source_hints=None)
             lines.extend(render_gate_effect_lines(report["effects"], http_checks=report.get("http_request_checks", ()),
                                                  source_hints=source_hints))
             if "http_request_checks" in report:
-                if not report["http_request_checks"]:
+                references = any(branch.get("referenced_workflows") for branch in report["effects"].values())
+                if not report["http_request_checks"] and not references:
                     lines.append("\nNo reachable HTTP requests before the next gate or stop.")
                 lines.append("Checks use saved input and workflow policy only; deployment policy, credentials and "
                              "provider availability are unverified. To enforce these checks for your chosen branch, "

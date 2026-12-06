@@ -1,9 +1,188 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "count_map": {
+      "$ref": "#/$defs/summary/properties/status_counts"
+    },
+    "non_negative_integer": {
+      "$ref": "#/$defs/summary/properties/workflow_count"
+    },
+    "object_list": {
+      "$ref": "#/properties/workflows"
+    },
+    "summary": {
+      "additionalProperties": false,
+      "properties": {
+        "audit_event_count": {
+          "minimum": 0,
+          "title": "Audit Event Count",
+          "type": "integer"
+        },
+        "connector_count": {
+          "minimum": 0,
+          "title": "Connector Count",
+          "type": "integer"
+        },
+        "run_count": {
+          "minimum": 0,
+          "title": "Run Count",
+          "type": "integer"
+        },
+        "run_status_counts": {
+          "additionalProperties": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "Run Status Counts",
+          "type": "object"
+        },
+        "status_counts": {
+          "additionalProperties": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "Status Counts",
+          "type": "object"
+        },
+        "workflow_count": {
+          "minimum": 0,
+          "title": "Workflow Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "workflow_count",
+        "run_count",
+        "audit_event_count",
+        "connector_count",
+        "status_counts",
+        "run_status_counts"
+      ],
+      "title": "SnapshotSummary",
+      "type": "object"
+    },
+    "window": {
+      "additionalProperties": false,
+      "properties": {
+        "audit_events": {
+          "$ref": "#/$defs/window_stats"
+        },
+        "connectors": {
+          "$ref": "#/$defs/window_stats"
+        },
+        "max_items": {
+          "minimum": 1,
+          "title": "Max Items",
+          "type": "integer"
+        },
+        "runs": {
+          "$ref": "#/$defs/window_stats"
+        },
+        "version_comparisons": {
+          "$ref": "#/$defs/window_stats"
+        },
+        "workflows": {
+          "$ref": "#/$defs/window_stats"
+        }
+      },
+      "required": [
+        "max_items",
+        "workflows",
+        "runs",
+        "audit_events",
+        "connectors",
+        "version_comparisons"
+      ],
+      "title": "SnapshotWindow",
+      "type": "object"
+    },
+    "window_stats": {
+      "additionalProperties": false,
+      "properties": {
+        "returned": {
+          "minimum": 0,
+          "title": "Returned",
+          "type": "integer"
+        },
+        "total": {
+          "minimum": 0,
+          "title": "Total",
+          "type": "integer"
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "total",
+        "returned",
+        "truncated"
+      ],
+      "title": "WindowStats",
+      "type": "object"
+    }
+  },
   "$id": "https://skill2workflow.dev/schemas/control-snapshot-0.1.0.schema.json",
-  "title": "skill2workflow Control Snapshot 0.1.0",
-  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
+  "properties": {
+    "audit_events": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Audit Events",
+      "type": "array"
+    },
+    "connectors": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Connectors",
+      "type": "array"
+    },
+    "operator_insights": {
+      "additionalProperties": true,
+      "title": "Operator Insights",
+      "type": "object"
+    },
+    "runs": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Runs",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "skill2workflow-control-snapshot-0.1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "summary": {
+      "$ref": "#/$defs/summary"
+    },
+    "version_comparisons": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Version Comparisons",
+      "type": "array"
+    },
+    "window": {
+      "$ref": "#/$defs/window"
+    },
+    "workflows": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Workflows",
+      "type": "array"
+    }
+  },
   "required": [
     "schema_version",
     "summary",
@@ -14,136 +193,6 @@
     "version_comparisons",
     "operator_insights"
   ],
-  "properties": {
-    "schema_version": {
-      "const": "skill2workflow-control-snapshot-0.1.0"
-    },
-    "summary": {
-      "$ref": "#/$defs/summary"
-    },
-    "workflows": {
-      "$ref": "#/$defs/object_list"
-    },
-    "runs": {
-      "$ref": "#/$defs/object_list"
-    },
-    "audit_events": {
-      "$ref": "#/$defs/object_list"
-    },
-    "connectors": {
-      "$ref": "#/$defs/object_list"
-    },
-    "version_comparisons": {
-      "$ref": "#/$defs/object_list"
-    },
-    "operator_insights": {
-      "type": "object"
-    },
-    "window": {
-      "$ref": "#/$defs/window"
-    }
-  },
-  "$defs": {
-    "non_negative_integer": {
-      "type": "integer",
-      "minimum": 0
-    },
-    "count_map": {
-      "type": "object",
-      "additionalProperties": {
-        "$ref": "#/$defs/non_negative_integer"
-      }
-    },
-    "summary": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "workflow_count",
-        "run_count",
-        "audit_event_count",
-        "connector_count",
-        "status_counts",
-        "run_status_counts"
-      ],
-      "properties": {
-        "workflow_count": {
-          "$ref": "#/$defs/non_negative_integer"
-        },
-        "run_count": {
-          "$ref": "#/$defs/non_negative_integer"
-        },
-        "audit_event_count": {
-          "$ref": "#/$defs/non_negative_integer"
-        },
-        "connector_count": {
-          "$ref": "#/$defs/non_negative_integer"
-        },
-        "status_counts": {
-          "$ref": "#/$defs/count_map"
-        },
-        "run_status_counts": {
-          "$ref": "#/$defs/count_map"
-        }
-      }
-    },
-    "object_list": {
-      "type": "array",
-      "items": {
-        "type": "object"
-      }
-    },
-    "window_stats": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "total",
-        "returned",
-        "truncated"
-      ],
-      "properties": {
-        "total": {
-          "$ref": "#/$defs/non_negative_integer"
-        },
-        "returned": {
-          "$ref": "#/$defs/non_negative_integer"
-        },
-        "truncated": {
-          "type": "boolean"
-        }
-      }
-    },
-    "window": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "max_items",
-        "workflows",
-        "runs",
-        "audit_events",
-        "connectors",
-        "version_comparisons"
-      ],
-      "properties": {
-        "max_items": {
-          "type": "integer",
-          "minimum": 1
-        },
-        "workflows": {
-          "$ref": "#/$defs/window_stats"
-        },
-        "runs": {
-          "$ref": "#/$defs/window_stats"
-        },
-        "audit_events": {
-          "$ref": "#/$defs/window_stats"
-        },
-        "connectors": {
-          "$ref": "#/$defs/window_stats"
-        },
-        "version_comparisons": {
-          "$ref": "#/$defs/window_stats"
-        }
-      }
-    }
-  }
+  "title": "LiveSnapshot",
+  "type": "object"
 }

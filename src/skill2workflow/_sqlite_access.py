@@ -6,7 +6,7 @@ import sys
 import threading
 from collections import deque
 from contextlib import closing, contextmanager
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 from weakref import WeakValueDictionary
 
@@ -111,3 +111,87 @@ def sqlite_connection(path: Path, *, mode: str = "rwc", timeout: float = 5):
             opened = sqlite3.connect(path.absolute().as_uri() + "?mode=" + mode, uri=True, timeout=timeout)
         with closing(opened) as connection, connection:
             yield connection
+
+
+class _RuntimeConnection(sqlite3.Connection):
+    @cached_property
+    def checkpoint_documents(self):
+        # The copy-on-write layout is fixed for this file. Pool recycling
+        # opens a fresh handle if another workspace replaces it.
+        from .persistence.schema import has_table
+        return has_table(self, "run_checkpoint_workflows")
+
+
+class _RuntimeHandle:
+    """A handle owned by one thread and one runtime store."""
+
+    def __init__(self, path, *, wal=True):
+        # Thread-local storage controls access. The store itself may be
+        # disposed by a different thread after workers have exited.
+        self.db = sqlite3.connect(path, timeout=5, check_same_thread=False, factory=_RuntimeConnection)
+        try:
+            if wal and self.db.execute("pragma journal_mode=wal").fetchone() != ("wal",):
+                raise sqlite3.OperationalError("SQLite WAL mode unavailable")
+            self.db.execute("pragma synchronous=normal")
+            self.db.execute("pragma foreign_keys=on")
+            self.db.execute("pragma cache_size=-32000")
+            self.pid = os.getpid()
+            info = path.stat()
+            self.identity = info.st_dev, info.st_ino
+        except BaseException:
+            self.db.close()
+            raise
+        self.in_use = False
+
+    def __del__(self):
+        db = getattr(self, "db", None)
+        if db is not None:
+            db.close()
+
+
+class SQLiteRuntimeConnections:
+    """Keep at most one idle writer per store/thread, outside any transaction."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._local = threading.local()
+
+    def close(self):
+        """Drop handles for all threads; active context managers finish their own handle."""
+        self._local = threading.local()
+
+    @contextmanager
+    def connection(self):
+        if _needs_mode_isolation():
+            # This Apple build needs mode admission over the full lifetime
+            # of the handle and cannot cold-open a WAL database read-only.
+            with sqlite_mode_guard(self.path, read_only=False):
+                handle = _RuntimeHandle(self.path, wal=False)
+                with closing(handle.db), handle.db:
+                    yield handle.db
+            return
+        local = self._local
+        handle = getattr(local, "handle", None)
+        if handle is not None:
+            try:
+                info = self.path.stat()
+                current = (info.st_dev, info.st_ino) == handle.identity
+            except FileNotFoundError:
+                current = False
+            if not current or handle.pid != os.getpid():
+                local.handle = handle = None
+        if handle is None:
+            local.handle = handle = _RuntimeHandle(self.path)
+        del local
+        if handle.in_use:
+            # A nested call must neither commit nor roll back its caller.
+            nested = _RuntimeHandle(self.path)
+            with closing(nested.db), nested.db:
+                yield nested.db
+            return
+        handle.in_use = True
+        try:
+            with handle.db:
+                yield handle.db
+        finally:
+            handle.in_use = False

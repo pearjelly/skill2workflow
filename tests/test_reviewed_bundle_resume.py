@@ -116,18 +116,20 @@ class ReviewedBundleResumeTests(TestCase):
             first, review, args = self.start(root, "json")
             decide = ["resume", first["run_id"], *args, *review]
             self.assertEqual(_invoke(decide)[0], 0)
-            path = root / "state" / "runs" / (first["run_id"] + ".json")
-            state = json.loads(path.read_bytes())
+            store = SqliteRunStore(root / "state")
+            state = store.load(first["run_id"])
             seq = first["event_count"]
             prefix, decision = state["events"][:seq], state["events"][seq]
-            for events in (prefix[:-1], prefix,
+            for index, events in enumerate((prefix[:-1], prefix,
                            [*prefix, {"type": "note"}, prefix[-1], decision],
                            [*prefix, {**decision, "approved": "true"}],
                            [*prefix, {**decision, "node_id": "other_gate"}],
-                           [*prefix[:-1], {**prefix[-1], "node_id": "other_gate"}, decision]):
-                with self.subTest(events=len(events)):
-                    path.write_text(json.dumps({**state, "events": events}), encoding="utf-8")
-                    code, out, err = _invoke(decide + ["--outcome-only"])
+                           [*prefix[:-1], {**prefix[-1], "node_id": "other_gate"}, decision])):
+                with self.subTest(case=index, events=len(events)):
+                    fixture = root / f"history-{index}"
+                    SqliteRunStore(fixture).save({**state, "events": events})
+                    code, out, err = _invoke(["resume", first["run_id"], "--state-dir", str(fixture),
+                                              "--storage", "json", *review, "--outcome-only"])
                     self.assertEqual((code, err), (1, ""))
                     report = json.loads(out)
                     self.assertEqual((report["status"], report["recorded_approved"], report["decision_event_sequence"]),
@@ -196,7 +198,7 @@ class ReviewedBundleResumeTests(TestCase):
                 self.assertEqual(_invoke(decide)[:2], (1, ""))
                 self.assertEqual(json.loads(_invoke(["show", other["run_id"], *args])[1]), other)
                 if storage == "sqlite":
-                    with closing(sqlite3.connect(root / "state" / "runs.sqlite3")) as db:
+                    with closing(sqlite3.connect(root / "state" / "state.sqlite3")) as db:
                         self.assertEqual(dict(db.execute("select run_id,status from run_executions")),
                                          {run: "interrupted", other["run_id"]: "active"})
 
@@ -213,7 +215,7 @@ class ReviewedBundleResumeTests(TestCase):
                 self.assertEqual(_invoke(["show", run, *args]), before)
                 self.assertEqual(json.loads(_invoke(decide + ["--outcome-only"])[1])["status"], "unconfirmed")
                 if storage == "sqlite":
-                    with closing(sqlite3.connect(root / "state" / "runs.sqlite3")) as db:
+                    with closing(sqlite3.connect(root / "state" / "state.sqlite3")) as db:
                         self.assertEqual(db.execute("select status from run_executions where run_id=?", (run,)).fetchone(),
                                          ("released",))
                 self.assertEqual(_invoke(decide + ["--reject"])[0], 0)
@@ -243,17 +245,16 @@ class ReviewedBundleResumeTests(TestCase):
             root = Path(tmp)
             first, review, args = self.start(root, "json")
             run = first["run_id"]
-            run_path = root / "state" / "runs" / (run + ".json")
-            run_path.chmod(0o600)
-            original_mode = run_path.stat().st_mode & 0o777
-            before = run_path.read_bytes()
+            store = SqliteRunStore(root / "state")
+            before = store.load(run)
+            original_mode = store.db_path.stat().st_mode & 0o777
             decide = ["resume", run, *args, *review]
-            with patch("skill2workflow.storage.os.replace", side_effect=KeyboardInterrupt):
+            # Interrupt inside the writer transaction after the primary row and events.
+            with patch("skill2workflow.storage._upsert_sqlite_summary", side_effect=KeyboardInterrupt):
                 self.assertEqual(_invoke(decide)[:2], (130, ""))
-            self.assertEqual(run_path.read_bytes(), before)
-            self.assertEqual(list(run_path.parent.iterdir()), [run_path])
+            self.assertEqual(store.load(run), before)
             self.assertEqual(_invoke(decide + ["--reject"])[0], 0)
-            self.assertEqual(run_path.stat().st_mode & 0o777, original_mode)
+            self.assertEqual(store.db_path.stat().st_mode & 0o777, original_mode)
 
     def test_a_foreign_ticket_is_not_released_and_failed_cleanup_never_claims_interruption(self):
         with TemporaryDirectory() as tmp:
@@ -275,7 +276,7 @@ class ReviewedBundleResumeTests(TestCase):
                              expected_state={}, approved=True), "unchanged")
             self.assertEqual(_invoke(show), before)
             self.assertEqual(_invoke(decide + ["--outcome-only"])[0], 0)
-            with closing(sqlite3.connect(root / "state" / "runs.sqlite3")) as db:
+            with closing(sqlite3.connect(root / "state" / "state.sqlite3")) as db:
                 self.assertEqual(db.execute("select status from run_executions where run_id=?", (run,)).fetchone(),
                                  ("active",))
 

@@ -5,6 +5,7 @@ This alphabetical reference lists public top-level guides; implementation plans
 and delivery history remain in the [loop archive](loops/history.md).
 Current priorities are in [the roadmap](../ROADMAP.md).
 
+- [Architecture refactor plan](architecture-refactor-10x-plan.md) and [qualification results](architecture-refactor-status.md)
 - [Audit Event Boundary](audit-event-boundary.md)
 - [Authenticated Human-Gate Decisions](human-approval.md)
 - [Authenticated Ingress And Production Credentials](security-boundary.md)
@@ -16,6 +17,7 @@ Current priorities are in [the roadmap](../ROADMAP.md).
 - [Bounded Local Audit Evidence Export](audit-evidence.md)
 - [CLI JSON Input Boundary](cli-input-boundary.md)
 - [Connector Runtime](connectors.md)
+- [Durable execution, approvals and recovery](durable-execution.md)
 - [Controlled Lark/Feishu Live Pilot Runbook](controlled-live-pilot.md)
 - [Controlled Pilot Deferral Review](controlled-pilot-deferral-review.md)
 - [Credential Boundary And Secret Hygiene](credential-boundary.md)
@@ -85,8 +87,8 @@ Current priorities are in [the roadmap](../ROADMAP.md).
 
 ## Command reference
 
-Run these from the repository root. CLI state defaults to SQLite; add
-`--storage json` to every operation on an existing JSON workspace. Demo and
+Run these from the repository root. CLI state defaults to SQLite. Migrate
+historical JSON state with `state import-json --state-dir SOURCE --output-dir NEW`. Demo and
 smoke scripts run from the checkout and are excluded from runtime wheels.
 
 - Tests: `PYTHONPATH=src python3 -m unittest discover -s tests -v`
@@ -99,9 +101,7 @@ smoke scripts run from the checkout and are excluded from runtime wheels.
 - Validate HTTP connector example: `PYTHONPATH=src python3 -m skill2workflow.cli validate examples/workflows/http-connector.workflow.json --format json`
 - Visualize HTTP connector example: `PYTHONPATH=src python3 -m skill2workflow.cli visualize examples/workflows/http-connector.workflow.json -o examples/workflows/http-connector.litegraph.json`
 - Example fixture sync: `PYTHONPATH=src python3 -m unittest tests.test_examples -v`
-- Web preview: `python3 -m http.server 4173`, then open `http://localhost:4173/web/`
-- Control UI preview: `python3 -m http.server 4173`, then open `http://localhost:4173/web/control.html`
-- Installed UI preview: `skill2workflow ui --port 4173`, then open `http://127.0.0.1:4173/web/`; add `--service-url` and `--auth-token-file` only for the fixed read-only live snapshot proxy
+- Installed UI preview: `skill2workflow ui --port 4173`, then open `http://127.0.0.1:4173/web/`; add `--service-url` and `--auth-token-file` to connect the workspace to the live service
 - Secure service bootstrap: `PYTHONPATH=src python3 -m skill2workflow.cli service-init --root /tmp/skill2workflow-service --port 8080`
 - Rotate service ingress token: `PYTHONPATH=src python3 -m skill2workflow.cli service-token-rotate --config /tmp/skill2workflow-runtime/config/service.json`
 - Installed controlled quickstart: `PYTHONPATH=src python3 -m skill2workflow.cli quickstart --root /tmp/skill2workflow-quickstart --port 8080`
@@ -132,8 +132,8 @@ smoke scripts run from the checkout and are excluded from runtime wheels.
 - Control snapshot: `PYTHONPATH=src python3 -m skill2workflow.cli control-snapshot --state-dir /tmp/skill2workflow-control -o /tmp/skill2workflow-control-snapshot.json`
 - First-run demo: `python3 scripts/demo_bootstrap.py --work-dir /tmp/skill2workflow-demo`
 - Pilot smoke: `python3 scripts/pilot_playbook_smoke.py --work-dir /tmp/skill2workflow-pilot`
-- Controlled Lark pilot: `python3 scripts/controlled_lark_pilot.py --help`
-- Controlled Lark preflight: `python3 scripts/controlled_lark_pilot.py preflight --input /tmp/skill2workflow-private-case.json`
+- Controlled Lark pilot: `python3 archive/lark-pilot/controlled_lark_pilot.py --help`
+- Controlled Lark preflight: `python3 archive/lark-pilot/controlled_lark_pilot.py preflight --input /tmp/skill2workflow-private-case.json`
 - State upgrade plan: `PYTHONPATH=src python3 -m skill2workflow.cli state-upgrade-plan --state-dir /tmp/skill2workflow-legacy-state`
 - State upgrade: `PYTHONPATH=src python3 -m skill2workflow.cli state-upgrade --state-dir /tmp/skill2workflow-legacy-state --backup-dir /tmp/skill2workflow-pre-upgrade-backup --output-dir /tmp/skill2workflow-upgraded-state`
 - State upgrade smoke: `python3 scripts/state_upgrade_smoke.py --work-dir /tmp/skill2workflow-state-upgrade-loop45`
@@ -159,3 +159,72 @@ smoke scripts run from the checkout and are excluded from runtime wheels.
 - Quality gates (development environment): `ruff check src scripts tests` and `mypy`
 - Schema conformance (development environment): `PYTHONPATH=src python3 -m unittest tests.test_schema_conformance -v`
 - Installed Agent drill: `python3 scripts/agent_connector_smoke.py --executable /tmp/skill2workflow-package-smoke/venv/bin/skill2workflow`
+
+### Offline workspace and Python client
+
+Open `/web/` on the loopback UI to load an example, a local Workflow DSL file
+or a SKILL.md. The topology editor writes transitions and edges together.
+Choose the DSL version before adding a parallel group or timer. Check the test
+input, review the immutable target checksum and publish from the same draft.
+The Control plane tab opens a published run, resumes its event stream from the
+last displayed sequence and follows it until a terminal event. The workspace
+reads the current role from `GET /api/v1/workspace-access`. Viewers can inspect
+a waiting gate, approvers can submit the form and operators can cancel the run.
+Choose **Edit form as JSON** to include additional properties or paste nested
+arrays and objects. The token file stays on the local proxy. The Source tab edits
+the full DSL. Open an exported LiteGraph file to recover
+its embedded workflow and compatible graph edits.
+
+Contributors rebuild the checked-in assets with Node 22.12 or newer:
+
+```sh
+python scripts/export_contracts.py
+npm ci --prefix web
+npm run build --prefix web
+npm test --prefix web
+```
+
+The installed wheel can export its complete OpenAPI 3.1 document without contacting a running service:
+
+```sh
+python -m skill2workflow.api > openapi.json
+```
+
+CI publishes the same standalone document as the `skill2workflow-openapi` artifact. Its SHA-256 is recorded in `schemas/openapi.sha256`.
+
+The frontend build, type check, test and development commands regenerate TypeScript types from the exported OpenAPI document. Run `npm run dev --prefix web` alongside the local UI to rebuild the served assets as you edit. The wheel includes the application, its independently cached Preact/Dagre module and local dependency licenses.
+
+The Python client takes the service origin and owner-only bearer file. Durable
+submissions return a job receipt by default. Passing `wait_ms` can return the
+finished operation's receipt within that time budget.
+
+```python
+from pathlib import Path
+from skill2workflow.client import WorkflowClient
+from skill2workflow.domain.api import Trigger
+
+client = WorkflowClient("http://127.0.0.1:8080", Path("secrets/ingress.token"))
+job = client.trigger("workflow_approval_flow", "0.1.0",
+                     Trigger(input={}, idempotency_key="review-001"))
+print(client.job(job.job_id).status)
+```
+
+`client.explain(workflow_id, version)` returns the execution summary for a published version. Use `client.explanation_page(workflow_id, version, node_page=1)` to inspect twenty nodes at a time. Pass its `workflow_checksum` as `expected_checksum` on later pages to bind the read to the same document.
+
+`client.preflight(workflow_id, version, input=example, report_version="0.3.0")` checks the input against the published workflow and the service's HTTP request policy. `client.diff(workflow_id, old_version, new_version)` compares two published versions. `client.promote` accepts an expected current alias version, and `client.deprecate` accepts the observed checksum and alias list. Both return typed receipts.
+
+Use `review = client.review_publication(workflow)` to read the target and candidate checksum. Publish the reviewed candidate with `client.publish(workflow, expected_candidate_checksum=review.candidate_checksum)`. The resulting receipt includes its immutable revision and checksum.
+
+Read the current schedule with `observed = client.schedule(schedule_id)`. Pass that observation to `client.patch_schedule(observed, changes)`, `client.update_schedule(observed, definition)`, `client.set_schedule_enabled(observed, enabled)`, or `client.delete_schedule(observed)`. Each mutation checks the observed configuration revision and next run time. For a guarded edit with an `operation_id`, use `client.schedule_receipt(operation_id)` to confirm the recorded outcome.
+
+
+### Workspace filter benchmark
+
+With the web development dependencies installed and local Chrome available,
+run `node scripts/bench_workspace.mjs 2a432eb` from the repository root.
+The benchmark uploads the same 400-run offline fixture into both application
+versions in one Chromium process. It alternates seven paired trials after two
+warmups. First key to verified result includes a fixed 8 ms gap between
+characters. Last key to result and input to next animation frame measure
+render timing separately. Chromium's main-thread and script counters report
+CPU work during the interaction. The command prints all trial results as JSON.

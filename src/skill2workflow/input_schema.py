@@ -9,6 +9,9 @@ run before a durable trigger idempotency claim or an external connector call.
 from __future__ import annotations
 
 import json
+
+from ._json_values import json_equal
+from .domain.pointers import from_tokens as _json_pointer
 import math
 from typing import Dict, List, Optional, Sequence
 
@@ -17,23 +20,15 @@ INPUT_SCHEMA_MAX_BYTES = 64 * 1024
 INPUT_SCHEMA_MAX_DEPTH = 8
 INPUT_SCHEMA_MAX_PROPERTIES = 128
 INPUT_SCHEMA_MAX_ENUM_ITEMS = 128
-_SUPPORTED_TYPES = {"array", "boolean", "integer", "null", "number", "object", "string"}
-_SUPPORTED_KEYS = {
-    "type",
-    "properties",
-    "required",
-    "additionalProperties",
-    "items",
-    "minLength",
-    "maxLength",
-    "minimum",
-    "maximum",
-    "enum",
-}
-_OBJECT_KEYS = {"properties", "required", "additionalProperties"}
-_ARRAY_KEYS = {"items"}
-_STRING_KEYS = {"minLength", "maxLength"}
-_NUMBER_KEYS = {"minimum", "maximum"}
+INPUT_KEYWORD_GROUPS = (
+    (("object",), ("properties", "required", "additionalProperties")),
+    (("array",), ("items",)),
+    (("string",), ("minLength", "maxLength")),
+    (("number", "integer"), ("minimum", "maximum")),
+    (("boolean", "null"), ()),
+)
+_KEYS_BY_TYPE = {kind: set(keys) | {"type", "enum"} for kinds, keys in INPUT_KEYWORD_GROUPS for kind in kinds}
+_SUPPORTED_KEYS = set.union(*_KEYS_BY_TYPE.values())
 
 
 class InputSchemaValidationError(ValueError):
@@ -133,7 +128,7 @@ def _validate_schema_node(
         )
 
     schema_type = schema.get("type")
-    if not isinstance(schema_type, str) or schema_type not in _SUPPORTED_TYPES:
+    if not isinstance(schema_type, str) or schema_type not in _KEYS_BY_TYPE:
         errors.append(
             _error(
                 "input_schema_type_invalid",
@@ -169,24 +164,9 @@ def _validate_schema_node(
                     _error("input_schema_enum_invalid", "input_schema.enum must be finite JSON", path + ["enum"])
                 )
 
-    allowed_for_type = {
-        "object": _OBJECT_KEYS,
-        "array": _ARRAY_KEYS,
-        "string": _STRING_KEYS,
-        "integer": _NUMBER_KEYS,
-        "number": _NUMBER_KEYS,
-        "boolean": set(),
-        "null": set(),
-    }[schema_type]
-    for key in sorted(set(schema) & (_OBJECT_KEYS | _ARRAY_KEYS | _STRING_KEYS | _NUMBER_KEYS)):
-        if key not in allowed_for_type:
-            errors.append(
-                _error(
-                    "input_schema_keyword_invalid",
-                    f"input_schema keyword {key} is not valid for type {schema_type}",
-                    path + [key],
-                )
-            )
+    for key in sorted(schema.keys() & (_SUPPORTED_KEYS - _KEYS_BY_TYPE[schema_type])):
+        errors.append(_error("input_schema_keyword_invalid",
+                             f"input_schema keyword {key} is not valid for type {schema_type}", path + [key]))
 
     if schema_type == "object":
         properties = schema.get("properties", {})
@@ -249,7 +229,7 @@ def _validate_value(schema: Dict[str, object], value: object, path: List[object]
         errors.append(_error("input_type", f"trigger input at {_json_pointer(path)} has the wrong type", path))
         return
     enum = schema.get("enum")
-    if isinstance(enum, list) and not any(_json_equal(value, candidate) for candidate in enum):
+    if isinstance(enum, list) and not any(type(value) is type(candidate) and json_equal(value, candidate) for candidate in enum):
         errors.append(_error("input_enum", f"trigger input at {_json_pointer(path)} is not an allowed value", path))
         return
     if schema_type == "object":
@@ -327,16 +307,6 @@ def _valid_int(value: object) -> bool:
 def _valid_number(value: object) -> bool:
     # Integers are finite without conversion; preserve their exact value for bounds.
     return _valid_int(value) or (isinstance(value, float) and math.isfinite(value))
-
-
-def _json_equal(left: object, right: object) -> bool:
-    if isinstance(left, bool) or isinstance(right, bool):
-        return type(left) is type(right) and left == right
-    return type(left) is type(right) and left == right
-
-
-def _json_pointer(path: Sequence[object]) -> str:
-    return "/" + "/".join(str(part).replace("~", "~0").replace("/", "~1") for part in path)
 
 
 def _error(code: str, message: str, path: Sequence[object]) -> Dict[str, object]:

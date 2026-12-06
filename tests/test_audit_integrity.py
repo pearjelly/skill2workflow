@@ -1,6 +1,6 @@
 import json
-import shutil
 import sqlite3
+from scripts.skill2workflow_testing.service import linear_workflow
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,7 +26,7 @@ class AuditIntegrityTests(TestCase):
                 state = Path(tmp) / "state"
                 control = LocalControlPlane(state, storage="sqlite")
                 control.publish_workflow(_workflow())
-                database = state / "control.sqlite3"
+                database = state / "state.sqlite3"
                 with closing(sqlite3.connect(database)) as setup:
                     self.assertEqual(setup.execute("pragma journal_mode=wal").fetchone()[0], "wal")
                 before = control.verify_audit_integrity()
@@ -55,7 +55,7 @@ class AuditIntegrityTests(TestCase):
             with self.subTest(caller_transaction=caller_transaction), TemporaryDirectory() as tmp:
                 state = Path(tmp) / "state"
                 LocalControlPlane(state, storage="sqlite").publish_workflow(_workflow())
-                with closing(sqlite3.connect(state / "control.sqlite3")) as reader:
+                with closing(sqlite3.connect(state / "state.sqlite3")) as reader:
                     if caller_transaction:
                         reader.execute("begin")
                     with self.assertRaisesRegex(RuntimeError, "synthetic read failure"):
@@ -71,7 +71,7 @@ class AuditIntegrityTests(TestCase):
             control = LocalControlPlane(state, storage="sqlite")
             control.publish_workflow(_workflow())
             before = control.verify_audit_integrity()
-            with closing(sqlite3.connect(state / "control.sqlite3")) as writer:
+            with closing(sqlite3.connect(state / "state.sqlite3")) as writer:
                 writer.execute("begin immediate")
                 _append_audit_connection(writer, {"type":"uncommitted_event"})
                 result = _verify_audit_integrity_connection(writer)
@@ -86,7 +86,7 @@ class AuditIntegrityTests(TestCase):
             state = Path(tmp) / "state"
             control = LocalControlPlane(state, storage="sqlite")
             control.publish_workflow(_workflow())
-            database = state / "control.sqlite3"
+            database = state / "state.sqlite3"
             with closing(sqlite3.connect(database)) as setup:
                 self.assertEqual(setup.execute("pragma journal_mode=wal").fetchone()[0], "wal")
             expected = control.audit_page(10)
@@ -106,7 +106,7 @@ class AuditIntegrityTests(TestCase):
             state = Path(tmp) / "state"
             control = LocalControlPlane(state, storage="sqlite")
             control.publish_workflow(_workflow())
-            database = state / "control.sqlite3"
+            database = state / "state.sqlite3"
             before = database.read_bytes()
             with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as reader:
                 result = _verify_audit_integrity_connection(reader)
@@ -123,7 +123,8 @@ class AuditIntegrityTests(TestCase):
                 control = LocalControlPlane(root / "state", storage="sqlite")
                 control.publish_workflow(_workflow())
                 database = root / ("audit" + suffix + ".sqlite3")
-                shutil.copy2(root / "state" / "control.sqlite3", database)
+                with control.store._connection() as source, closing(sqlite3.connect(database)) as target:
+                    source.backup(target)
                 result = verify_audit_integrity(database)
                 self.assertEqual(result["status"], "valid")
                 self.assertFalse((root / "audit").exists())
@@ -135,7 +136,8 @@ class AuditIntegrityTests(TestCase):
                 control = LocalControlPlane(root / "state", storage="sqlite")
                 control.publish_workflow(_workflow())
                 decoy = root / "audit"
-                shutil.copy2(root / "state" / "control.sqlite3", decoy)
+                with control.store._connection() as source, closing(sqlite3.connect(decoy)) as target:
+                    source.backup(target)
                 before = decoy.read_bytes()
                 missing = root / ("audit" + suffix)
                 with self.assertRaises(sqlite3.OperationalError):
@@ -152,7 +154,7 @@ class AuditIntegrityTests(TestCase):
             control.run_published_workflow("workflow_audit_integrity", "0.1.0")
 
             valid = control.verify_audit_integrity()
-            with closing(sqlite3.connect(state_dir / "control.sqlite3")) as connection, connection:
+            with closing(sqlite3.connect(state_dir / "state.sqlite3")) as connection, connection:
                 payload = json.loads(
                     connection.execute(
                         "select payload_json from audit_events where sequence = 2"
@@ -197,7 +199,7 @@ class AuditIntegrityTests(TestCase):
             state_dir = Path(tmp) / "state"
             control = LocalControlPlane(state_dir, storage="sqlite")
             control.publish_workflow(_workflow())
-            with closing(sqlite3.connect(state_dir / "control.sqlite3")) as connection, connection:
+            with closing(sqlite3.connect(state_dir / "state.sqlite3")) as connection, connection:
                 rows = connection.execute(
                     """
                     select sequence, event_type, workflow_id, workflow_version,
@@ -225,7 +227,7 @@ class AuditIntegrityTests(TestCase):
                 connection.execute("drop table audit_events_current")
             migrated = LocalControlPlane(state_dir, storage="sqlite")
             result = migrated.verify_audit_integrity()
-            with closing(sqlite3.connect(state_dir / "control.sqlite3")) as connection:
+            with closing(sqlite3.connect(state_dir / "state.sqlite3")) as connection:
                 columns = {
                     row[1]
                     for row in connection.execute("pragma table_info(audit_events)").fetchall()
@@ -267,7 +269,7 @@ class AuditIntegrityTests(TestCase):
             control = LocalControlPlane(state_dir, storage="sqlite")
             control.publish_workflow(_workflow())
             RecurringScheduleStore(state_dir)
-            with closing(sqlite3.connect(state_dir / "control.sqlite3")) as connection, connection:
+            with closing(sqlite3.connect(state_dir / "state.sqlite3")) as connection, connection:
                 connection.execute(
                     "update audit_events set payload_json = ? where sequence = 1",
                     (json.dumps({"type": "tampered"}),),
@@ -281,7 +283,7 @@ class AuditIntegrityTests(TestCase):
             state_dir = Path(tmp) / "state"
             control = LocalControlPlane(state_dir, storage="sqlite")
             control.publish_workflow(_workflow())
-            with closing(sqlite3.connect(state_dir / "control.sqlite3")) as connection, connection:
+            with closing(sqlite3.connect(state_dir / "state.sqlite3")) as connection, connection:
                 connection.execute(
                     "update audit_events set event_type = 'tampered' where sequence = 1"
                 )
@@ -296,7 +298,7 @@ class AuditIntegrityTests(TestCase):
             control = LocalControlPlane(state_dir, storage="sqlite")
             control.publish_workflow(_workflow())
 
-            with closing(sqlite3.connect(state_dir / "control.sqlite3")) as raw:
+            with closing(sqlite3.connect(state_dir / "state.sqlite3")) as raw:
                 connection = _NoAuditFetchAllConnection(raw)
                 with raw:
                     _rebuild_audit_integrity_connection(connection)
@@ -365,20 +367,4 @@ class _AfterCountConnection:
 
 
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_audit_integrity",
-            "name": "Audit integrity",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}
-        ],
-    }
+    return linear_workflow('workflow_audit_integrity', 'Audit integrity')

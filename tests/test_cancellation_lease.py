@@ -18,7 +18,7 @@ from skill2workflow.storage import ExecutionFencedError
 from tests.test_approval_concurrency import _RecordingRuntime
 from tests.test_recurring_schedule_write_lease import _running
 from tests.test_service import AUTH_TOKEN, _post_json, _service_config
-from tests.test_service_approval_lease import _decision, _url, _waiting
+from tests.test_service_approval_lease import _decision, _take_over_behind_writer, _url, _waiting
 
 
 def _cancel_url(runtime, run_id):
@@ -109,11 +109,7 @@ class CancellationLeaseTests(TestCase):
                     request = pool.submit(_post_json, _cancel_url(runtime, run_id), {}, token=AUTH_TOKEN)
                     try:
                         self.assertTrue(entered.wait(3))
-                        with control.executor.store._connection() as connection:
-                            connection.execute("begin immediate")
-                            resume.set()
-                            self.assertTrue(attempted.wait(3))
-                            self.assertTrue(replacement.try_acquire(now_epoch=time.time() + 20))
+                        _take_over_behind_writer(self, replacement, resume, attempted)
                     finally:
                         resume.set()
                     self.assertEqual(request.result(timeout=5), (503, {"error": "service is not ready"}))

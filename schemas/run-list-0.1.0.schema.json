@@ -1,80 +1,207 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://skill2workflow.dev/schemas/run-list-0.1.0.schema.json",
-  "title": "skill2workflow authenticated run list",
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["schema_version", "summary", "runs", "window"],
-  "properties": {
-    "schema_version": {"const": "skill2workflow-run-list-0.1.0"},
-    "summary": {"$ref": "#/$defs/summary"},
-    "runs": {
-      "type": "array",
-      "items": {"$ref": "#/$defs/run"},
-      "maxItems": 100
-    },
-    "window": {"$ref": "#/$defs/window"}
-  },
   "$defs": {
-    "nonNegativeInteger": {"type": "integer", "minimum": 0},
-    "summary": {
-      "type": "object",
+    "RunCounts": {
       "additionalProperties": false,
-      "required": ["total", "status_counts"],
       "properties": {
-        "total": {"$ref": "#/$defs/nonNegativeInteger"},
-        "status_counts": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "created", "running", "waiting", "completed", "failed",
-            "cancelled", "interrupted", "other"
-          ],
-          "properties": {
-            "created": {"$ref": "#/$defs/nonNegativeInteger"},
-            "running": {"$ref": "#/$defs/nonNegativeInteger"},
-            "waiting": {"$ref": "#/$defs/nonNegativeInteger"},
-            "completed": {"$ref": "#/$defs/nonNegativeInteger"},
-            "failed": {"$ref": "#/$defs/nonNegativeInteger"},
-            "cancelled": {"$ref": "#/$defs/nonNegativeInteger"},
-            "interrupted": {"$ref": "#/$defs/nonNegativeInteger"},
-            "other": {"$ref": "#/$defs/nonNegativeInteger"}
-          }
+        "cancelled": {
+          "minimum": 0,
+          "title": "Cancelled",
+          "type": "integer"
+        },
+        "completed": {
+          "minimum": 0,
+          "title": "Completed",
+          "type": "integer"
+        },
+        "created": {
+          "minimum": 0,
+          "title": "Created",
+          "type": "integer"
+        },
+        "failed": {
+          "minimum": 0,
+          "title": "Failed",
+          "type": "integer"
+        },
+        "interrupted": {
+          "minimum": 0,
+          "title": "Interrupted",
+          "type": "integer"
+        },
+        "other": {
+          "minimum": 0,
+          "title": "Other",
+          "type": "integer"
+        },
+        "running": {
+          "minimum": 0,
+          "title": "Running",
+          "type": "integer"
+        },
+        "waiting": {
+          "minimum": 0,
+          "title": "Waiting",
+          "type": "integer"
         }
-      }
+      },
+      "required": [
+        "created",
+        "running",
+        "waiting",
+        "completed",
+        "failed",
+        "cancelled",
+        "interrupted",
+        "other"
+      ],
+      "title": "RunCounts",
+      "type": "object"
+    },
+    "nonNegativeInteger": {
+      "$ref": "#/$defs/run/properties/event_count"
     },
     "run": {
-      "type": "object",
       "additionalProperties": false,
-      "required": [
-        "run_id", "workflow_id", "workflow_version", "status", "current_node",
-        "event_count", "node_result_count"
-      ],
       "properties": {
-        "run_id": {"type": "string", "pattern": "^run_[A-Za-z0-9_-]{1,123}$"},
-        "workflow_id": {"type": "string"},
-        "workflow_version": {"type": "string"},
+        "current_node": {
+          "title": "Current Node",
+          "type": "string"
+        },
+        "event_count": {
+          "minimum": 0,
+          "title": "Event Count",
+          "type": "integer"
+        },
+        "node_result_count": {
+          "minimum": 0,
+          "title": "Node Result Count",
+          "type": "integer"
+        },
+        "run_id": {
+          "maxLength": 128,
+          "pattern": "^run_[A-Za-z0-9_-]{1,124}$",
+          "title": "Run Id",
+          "type": "string"
+        },
         "status": {
           "enum": [
-            "created", "running", "waiting", "completed", "failed",
-            "cancelled", "interrupted", "other"
-          ]
+            "created",
+            "running",
+            "waiting",
+            "completed",
+            "failed",
+            "cancelled",
+            "interrupted",
+            "other"
+          ],
+          "title": "Status",
+          "type": "string"
         },
-        "current_node": {"type": "string"},
-        "event_count": {"$ref": "#/$defs/nonNegativeInteger"},
-        "node_result_count": {"$ref": "#/$defs/nonNegativeInteger"}
-      }
+        "workflow_id": {
+          "title": "Workflow Id",
+          "type": "string"
+        },
+        "workflow_version": {
+          "title": "Workflow Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "workflow_id",
+        "workflow_version",
+        "status",
+        "current_node",
+        "event_count",
+        "node_result_count"
+      ],
+      "title": "RunRow",
+      "type": "object"
+    },
+    "summary": {
+      "additionalProperties": false,
+      "properties": {
+        "status_counts": {
+          "$ref": "#/$defs/RunCounts"
+        },
+        "total": {
+          "minimum": 0,
+          "title": "Total",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total",
+        "status_counts"
+      ],
+      "title": "StatusSummary[RunCounts]",
+      "type": "object"
     },
     "window": {
-      "type": "object",
       "additionalProperties": false,
-      "required": ["max_items", "total", "returned", "truncated"],
       "properties": {
-        "max_items": {"type": "integer", "minimum": 1, "maximum": 100},
-        "total": {"$ref": "#/$defs/nonNegativeInteger"},
-        "returned": {"$ref": "#/$defs/nonNegativeInteger"},
-        "truncated": {"type": "boolean"}
-      }
+        "max_items": {
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Max Items",
+          "type": "integer"
+        },
+        "returned": {
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Returned",
+          "type": "integer"
+        },
+        "total": {
+          "minimum": 0,
+          "title": "Total",
+          "type": "integer"
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "max_items",
+        "returned",
+        "truncated",
+        "total"
+      ],
+      "title": "ListWindow",
+      "type": "object"
     }
-  }
+  },
+  "$id": "https://skill2workflow.dev/schemas/run-list-0.1.0.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "runs": {
+      "items": {
+        "$ref": "#/$defs/run"
+      },
+      "maxItems": 100,
+      "title": "Runs",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "skill2workflow-run-list-0.1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "summary": {
+      "$ref": "#/$defs/summary"
+    },
+    "window": {
+      "$ref": "#/$defs/window"
+    }
+  },
+  "required": [
+    "schema_version",
+    "summary",
+    "runs",
+    "window"
+  ],
+  "title": "RunList",
+  "type": "object"
 }

@@ -1,4 +1,5 @@
 import json
+from scripts.skill2workflow_testing.service import approval_workflow, linear_workflow
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -27,6 +28,21 @@ from skill2workflow.telemetry import RuntimeTelemetry
 
 
 class DashboardTests(TestCase):
+    def test_dispatch_review_builder_emits_the_shared_public_contract(self):
+        from skill2workflow.dashboard import build_recurring_schedule_dispatch_review_response
+        from skill2workflow.domain.mutations import DispatchReview
+        review = {"dispatch_id": "dispatch_001", "schedule_id": "daily", "status": "uncertain",
+                  "scheduled_for": "2026-01-01T00:00:00Z", "expected_completed_at": "2026-01-01T00:00:01Z",
+                  "reviewed_at": "2026-01-01T00:03:00Z", "outcome": "effect_confirmed", "changed": True}
+        report = build_recurring_schedule_dispatch_review_response(review)
+        self.assertEqual(DispatchReview.model_validate(report).model_dump(), report)
+        self.assertFalse(report["changed"])
+        for fields in ({"outcome": ["private-value"]}, {"dispatch_id": "x" * 129}, {"schema_version": "private-value"}):
+            with self.subTest(fields=fields):
+                with self.assertRaises(ValueError) as caught:
+                    build_recurring_schedule_dispatch_review_response({**review, **fields})
+                self.assertNotIn("private-value", str(caught.exception))
+
     def test_workflow_inventory_is_bounded_redacted_and_storage_compatible(self):
         for storage in ("json", "sqlite"):
             with self.subTest(storage=storage), TemporaryDirectory() as tmp:
@@ -107,73 +123,75 @@ class DashboardTests(TestCase):
         self.assertNotIn("private connector value", serialized)
         self.assertTrue(first["events"][0]["has_error"])
 
-    def test_sqlite_bounded_snapshot_does_not_call_unbounded_list_paths(self):
+    def test_sqlite_snapshot_projects_legacy_overlays_without_run_documents(self):
+        from skill2workflow.visualizer import run_overlay_for_nodes
+
         with TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
             control = LocalControlPlane(state_dir, storage="sqlite")
-            control.publish_workflow(_workflow(version="1.0.0", node_title="Start v1"))
-            control.publish_workflow(_workflow(version="1.1.0", node_title="Start v2"))
-            control.run_published_workflow("workflow_dashboard", "1.0.0")
-            control.run_published_workflow("workflow_dashboard", "1.1.0")
+            control.publish_workflow(_failing_connector_workflow(version="1.0.0"))
+            run = control.run_published_workflow("workflow_connector_failure", "1.0.0")
+            with control.executor.store._connection() as connection:
+                # Reproduce the pre-snapshot summary table in an existing layout.
+                connection.execute("alter table run_summaries rename to old_summaries")
+                connection.execute("""create table run_summaries as
+                    select run_id, workflow_id, workflow_version, status, current_node,
+                           event_count, node_result_count, updated_at, detail_projection_json
+                    from old_summaries""")
+                connection.execute("create unique index summary_pk on run_summaries(run_id)")
+                connection.execute("drop table old_summaries")
+            control = LocalControlPlane(state_dir, storage="sqlite")
+            with control.executor.store._connection() as connection:
+                connection.execute("update runs set state_json = 'unreadable'")
 
-            original_audit_list = control.store.list_audit_events
+            with patch.object(control, "get_run", side_effect=AssertionError("N+1 run read")):
+                for limit in (None, 2):
+                    with self.subTest(limit=limit):
+                        snapshot = build_control_snapshot_from_control(control, max_items=limit)
+                        summary, = snapshot["runs"]
+                        related = [event for event in snapshot["audit_events"]
+                                   if event.get("run_id") == run["run_id"]]
+                        expected = run_overlay_for_nodes(
+                            [node["id"] for node in run["workflow"]["nodes"]], run, related
+                        )
+                        self.assertEqual(summary["node_overlays"], expected)
+                        self.assertEqual(summary["event_count"], len(run["events"]))
+                        self.assertEqual(summary["node_result_count"], len(run["node_results"]))
+                        self.assertNotIn("context", summary)
 
-            def bounded_audit_list(*args, **kwargs):
-                if kwargs.get("limit") is None:
-                    raise AssertionError("unbounded audit read")
-                return original_audit_list(*args, **kwargs)
+    def test_bounded_snapshot_does_not_call_unbounded_list_paths(self):
+        for storage in ("sqlite", "json"):
+            with self.subTest(storage=storage), TemporaryDirectory() as tmp:
+                state_dir = Path(tmp)
+                control = LocalControlPlane(state_dir, storage=storage)
+                control.publish_workflow(_workflow(version="1.0.0", node_title="Start v1"))
+                control.publish_workflow(_workflow(version="1.1.0", node_title="Start v2"))
+                control.run_published_workflow("workflow_dashboard", "1.0.0")
+                control.run_published_workflow("workflow_dashboard", "1.1.0")
 
-            with patch.object(
-                control.store,
-                "list_audit_events",
-                side_effect=bounded_audit_list,
-            ), patch.object(
-                control.executor.store,
-                "list",
-                side_effect=AssertionError("unbounded run read"),
-            ):
-                snapshot = build_control_snapshot_from_control(control, max_items=1)
+                def bounded_audit_list(*args, original=control.store.list_audit_events, **kwargs):
+                    if kwargs.get("limit") is None:
+                        raise AssertionError("unbounded audit read")
+                    return original(*args, **kwargs)
 
-        self.assertEqual(snapshot["summary"]["workflow_count"], 2)
-        self.assertEqual(snapshot["summary"]["run_count"], 2)
-        self.assertEqual(len(snapshot["workflows"]), 1)
-        self.assertEqual(len(snapshot["runs"]), 1)
-        self.assertEqual(len(snapshot["audit_events"]), 1)
-        self.assertTrue(snapshot["window"]["workflows"]["truncated"])
-        self.assertTrue(snapshot["window"]["runs"]["truncated"])
+                with patch.object(
+                    control.store,
+                    "list_audit_events",
+                    side_effect=bounded_audit_list,
+                ), patch.object(
+                    control.executor.store,
+                    "list",
+                    side_effect=AssertionError("unbounded run read"),
+                ):
+                    snapshot = build_control_snapshot_from_control(control, max_items=1)
 
-    def test_json_bounded_snapshot_does_not_call_unbounded_list_paths(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            control = LocalControlPlane(state_dir)
-            control.publish_workflow(_workflow(version="1.0.0", node_title="Start v1"))
-            control.publish_workflow(_workflow(version="1.1.0", node_title="Start v2"))
-            control.run_published_workflow("workflow_dashboard", "1.0.0")
-            control.run_published_workflow("workflow_dashboard", "1.1.0")
-
-            original_audit_list = control.store.list_audit_events
-
-            def bounded_audit_list(*args, **kwargs):
-                if kwargs.get("limit") is None:
-                    raise AssertionError("unbounded audit read")
-                return original_audit_list(*args, **kwargs)
-
-            with patch.object(
-                control.store,
-                "list_audit_events",
-                side_effect=bounded_audit_list,
-            ), patch.object(
-                control.executor.store,
-                "list",
-                side_effect=AssertionError("unbounded run read"),
-            ):
-                snapshot = build_control_snapshot_from_control(control, max_items=1)
-
-        self.assertEqual(snapshot["summary"]["workflow_count"], 2)
-        self.assertEqual(snapshot["summary"]["run_count"], 2)
-        self.assertEqual(len(snapshot["workflows"]), 1)
-        self.assertEqual(len(snapshot["runs"]), 1)
-        self.assertEqual(len(snapshot["audit_events"]), 1)
+            self.assertEqual(snapshot["summary"]["workflow_count"], 2)
+            self.assertEqual(snapshot["summary"]["run_count"], 2)
+            self.assertEqual(len(snapshot["workflows"]), 1)
+            self.assertEqual(len(snapshot["runs"]), 1)
+            self.assertEqual(len(snapshot["audit_events"]), 1)
+            self.assertTrue(snapshot["window"]["workflows"]["truncated"])
+            self.assertTrue(snapshot["window"]["runs"]["truncated"])
 
     def test_bounded_snapshot_reports_total_and_returned_windows(self):
         with TemporaryDirectory() as tmp:
@@ -256,6 +274,29 @@ class DashboardTests(TestCase):
         self.assertTrue(comparison["checksum_changed"])
         self.assertEqual(comparison["node_count_delta"], 0)
         self.assertEqual(comparison["edge_count_delta"], 0)
+
+    def test_version_comparisons_use_published_counts_and_support_older_registry_rows(self):
+        with TemporaryDirectory() as tmp:
+            control = LocalControlPlane(Path(tmp))
+            for version in ("1.0.0", "1.1.0"):
+                control.publish_workflow(_workflow(version, "Start " + version))
+            updated = _approval_workflow("1.2.0")
+            updated["workflow"]["id"] = "workflow_dashboard"
+            control.publish_workflow(updated)
+            with patch.object(control, "get_workflow", side_effect=AssertionError("full artifact read")):
+                whole = build_control_snapshot_from_control(control)["version_comparisons"]
+                bounded = build_control_snapshot_from_control(control, max_items=2)["version_comparisons"]
+            self.assertEqual([row["versions"] for row in whole],
+                             [["1.0.0", "1.1.0"], ["1.1.0", "1.2.0"]])
+            self.assertEqual(bounded, whole[-1:])
+            self.assertEqual((bounded[0]["node_count_delta"], bounded[0]["edge_count_delta"]), (2, 2))
+            with control.store._connection() as db:
+                db.execute("delete from workflow_topology_counts where record_key=?",
+                           ("workflow_dashboard@1.1.0",))
+            with patch.object(control, "get_workflow", wraps=control.get_workflow) as read:
+                self.assertEqual(build_control_snapshot_from_control(control)["version_comparisons"], whole)
+                read.assert_called_once_with("workflow_dashboard", "1.1.0")
+            control.close()
 
     def test_build_control_snapshot_derives_operator_insights(self):
         with TemporaryDirectory() as tmp:
@@ -391,6 +432,20 @@ class DashboardTests(TestCase):
         ):
             self.assertNotIn(private_value, serialized)
         self.assertIn("has_error", projected["run"]["node_overlays"]["start"])
+
+    def test_run_detail_rejects_nested_values_in_persisted_operator_fields(self):
+        with TemporaryDirectory() as tmp:
+            control = LocalControlPlane(Path(tmp))
+            control.publish_workflow(_workflow(version="1.0.0", node_title="Start"))
+            run_id = control.run_published_workflow("workflow_dashboard", "1.0.0")["run_id"]
+            with control.executor.store._connection() as db:
+                value, = db.execute("SELECT detail_projection_json FROM run_summaries WHERE run_id=?", (run_id,)).fetchone()
+                projection = json.loads(value)
+                node = projection["node_ids"][0]
+                projection["node_overlays"].setdefault(node, {})["connector_id"] = {"private": "fixture"}
+                db.execute("UPDATE run_summaries SET detail_projection_json=? WHERE run_id=?", (json.dumps(projection), run_id))
+            with self.assertRaisesRegex(ValueError, "^run detail projection is invalid$"):
+                build_run_detail_from_control(control, run_id)
 
     def test_run_detail_reads_only_the_bounded_audit_tail(self):
         with TemporaryDirectory() as tmp:
@@ -672,21 +727,7 @@ class DashboardTests(TestCase):
 
 
 def _workflow(version: str, node_title: str):
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_dashboard",
-            "name": "dashboard",
-            "version": version,
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": node_title, "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [{"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}],
-    }
+    return linear_workflow('workflow_dashboard', 'dashboard', version, start_title=node_title)
 
 
 def _recurring_schedule_definition(
@@ -711,33 +752,7 @@ def _recurring_schedule_definition(
 
 
 def _approval_workflow(version: str):
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_waiting",
-            "name": "waiting",
-            "version": version,
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "review"},
-            {
-                "id": "review",
-                "type": "human_gate",
-                "title": "Review",
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_review", "from": "start", "to": "review", "label": "next"},
-            {"id": "edge_review_end", "from": "review", "to": "end", "label": "next"},
-            {"id": "edge_review_failure", "from": "review", "to": "failure", "label": "failure"},
-        ],
-    }
+    return approval_workflow('workflow_waiting', 'waiting', version)
 
 
 def _failing_connector_workflow(version: str):

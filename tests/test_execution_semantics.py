@@ -10,8 +10,9 @@ from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.dashboard import build_run_detail_from_control
 from skill2workflow.executor import LocalExecutor
+from tests.support.sqlite import install_run_fixture
 from skill2workflow.parser import parse_skill_text
-from skill2workflow.service_client import _validate_run_detail, ServiceActionError
+from skill2workflow.client.operations import _checked_detail, ServiceActionError
 
 
 class ExecutionSemanticsTests(TestCase):
@@ -26,7 +27,7 @@ class ExecutionSemanticsTests(TestCase):
                     event.pop("execution", None)
                 for result in state["node_results"].values():
                     result.pop("execution", None)
-                control.executor.store.save(state)
+                install_run_fixture(control.executor.store, state)
                 control._append_audit_batch([
                     {"type": kind, "run_id": state["run_id"], "workflow_id": state["workflow_id"],
                      "workflow_version": state["workflow_version"], "timestamp": state["events"][0]["timestamp"]}
@@ -71,10 +72,10 @@ class ExecutionSemanticsTests(TestCase):
                 detail = build_run_detail_from_control(control, state["run_id"])
                 self.assertEqual(detail["schema_version"], "skill2workflow-run-detail-0.2.0")
                 self.assertEqual(detail["run"]["node_overlays"][gate]["execution"], "enforced")
-                _validate_run_detail(detail, state["run_id"])
+                self.assertEqual(_checked_detail(detail, state["run_id"]).run.run_id, state["run_id"])
                 detail["run"]["node_overlays"][gate]["execution"] = "incorrect"
                 with self.assertRaises(ServiceActionError):
-                    _validate_run_detail(detail, state["run_id"])
+                    _checked_detail(detail, state["run_id"])
                 stdout = StringIO()
                 with redirect_stdout(stdout):
                     self.assertEqual(main(["control-run", state["run_id"], "--state-dir", temporary, "--storage", storage]), 0)

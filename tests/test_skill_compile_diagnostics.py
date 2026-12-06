@@ -1,6 +1,5 @@
 import ast
 import json
-import re
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -365,12 +364,9 @@ class SkillCompileDiagnosticTests(TestCase):
             self.assertEqual(skill_compile_diagnostic(error, http_extended=True), {
                 'schema_version': HTTP_VERSION, 'code': 'skill_invalid', 'line': None})
 
-    def test_editor_validation_code_allowlist_covers_current_compiler_contract(self):
+    def test_all_compiler_codes_are_projected_without_source_values(self):
+        from skill2workflow.api.authoring import _local_workflow_validation_error
         root = Path(__file__).resolve().parents[1]
-        source = (root / 'web' / 'app.js').read_text(encoding='utf-8')
-        match = re.search(r'const KNOWN_WORKFLOW_VALIDATION_CODES = new Set\(\[(.*?)\]\);', source, re.S)
-        self.assertIsNotNone(match)
-        displayed = set(re.findall(r'"([a-z0-9_]+)"', match.group(1)))
         codes = {'workflow_invalid', 'workflow_field_invalid', 'node_title_invalid',
                  'agent_dependency_missing', 'agent_dependency_not_dominating'}
         for filename, function in [('compiler.py', '_validation_error'), ('input_schema.py', '_error'),
@@ -385,7 +381,11 @@ class SkillCompileDiagnosticTests(TestCase):
                     code = node.args[0].value
                     if filename != 'input_schema.py' or code.startswith('input_schema_'):
                         codes.add(code)
-        self.assertEqual(displayed, codes)
+        for code in codes:
+            with self.subTest(code=code):
+                projected = _local_workflow_validation_error(
+                    {"code": code, "path": ["nodes", 2, "private-key"], "message": "private-source"})
+                self.assertEqual(projected, {"code": code, "node_index": 2})
 
     def test_extended_schema_keeps_legacy_codes_and_adds_only_the_fence_reason(self):
         root = Path(__file__).resolve().parents[1] / 'schemas'
@@ -462,33 +462,18 @@ class SkillCompileDiagnosticTests(TestCase):
         self.assertEqual(ir['ordered_steps'], ['Ask for approval', 'Verify draft', 'Deliver output'])
         self.assertEqual([step['line'] for step in ir['ordered_step_details']], [5, 6, 10])
 
-    def test_installed_browser_module_flag_requires_recovery_and_draft_ownership_suites(self):
-        import subprocess
+    def test_installed_browser_module_flag_checks_the_served_workspace(self):
         from scripts.skill_compile_recovery_smoke import qualify
-        original = subprocess.run
-        commands = []
 
-        def selected_run(command, **kwargs):
-            if command[0] == 'node':
-                module = Path(kwargs['env']['S2W_INPUT_REVIEW_MODULE'])
-                self.assertEqual(module.name, 'input-review.js')
-                self.assertTrue(module.is_file())
-                numeric = Path(kwargs['env']['S2W_NUMBER_DIAGNOSTICS'])
-                rows = json.loads(numeric.read_text(encoding='utf-8'))
-                self.assertEqual(len(rows), 3)
-                self.assertEqual([row['reply']['diagnostic']['line'] for row in rows], [2, 2, 1])
-                self.assertTrue(all(row['reply']['diagnostic']['code'] == 'number_precision_loss' for row in rows))
-                commands.append(command)
-                return subprocess.CompletedProcess(command, 0, stdout=b'', stderr=b'')
-            return original(command, **kwargs)
+        def verify(directory, bundle, port):
+            self.assertGreater(port, 0)
+            self.assertTrue(directory.is_dir())
+            self.assertIn(b"/api/v1/skill-compiles", bundle)
+            self.assertIn(b"/api/v1/workflow-validations", bundle)
 
-        with patch('scripts.skill_compile_recovery_smoke.subprocess.run', side_effect=selected_run):
-            self.assertTrue(qualify(browser_module_tests=True)['browser_module_verified'])
-        self.assertEqual(len(commands), 1)
-        self.assertIn(str(Path(__file__).resolve().parent / 'test_skill_compile_recovery.cjs'), commands[0])
-        self.assertIn(str(Path(__file__).resolve().parent / 'test_draft_load_ownership.cjs'), commands[0])
-        self.assertIn(str(Path(__file__).resolve().parent / 'test_node_execution_note.cjs'), commands[0])
-        self.assertIn(str(Path(__file__).resolve().parent / 'test_http_inspector.cjs'), commands[0])
+        with patch("scripts.workspace_module_smoke.verify_workspace_bundle", side_effect=verify) as checked:
+            self.assertTrue(qualify(browser_module_tests=True)["browser_module_verified"])
+            checked.assert_called_once()
 
     def test_installed_gate_requires_complete_diagnostic_legacy_cli_and_module_evidence(self):
         from scripts import package_smoke
@@ -564,7 +549,7 @@ class SkillCompileDiagnosticTests(TestCase):
         legacy = self.post(text)
         opted = self.post(text, True)
         self.assertEqual(legacy, opted)
-        with patch('skill2workflow.ui.parse_skill_text', side_effect=ValueError('private-message-canary')):
+        with patch('skill2workflow.api.authoring.parse_skill_text', side_effect=ValueError('private-message-canary')):
             status, raw = self.post(text, True)
         self.assertEqual(status, 400)
         self.assertEqual(json.loads(raw)['diagnostic'], {'schema_version': VERSION, 'code': 'skill_invalid', 'line': None})

@@ -5,12 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import socket
-import subprocess
 import sys
 import threading
-import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler
@@ -30,6 +26,13 @@ if str(SRC) not in sys.path:
 from skill2workflow.control_plane import LocalControlPlane
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.skill2workflow_testing.service import (
+    open_json as _open_json,
+    available_port as _available_port,
+    start_service as _start_service,
+    stop_service,
+    wait_until_ready as _wait_until_ready,
+)
 from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
 from skill2workflow.service import SERVICE_SCHEMA_VERSION
 from skill2workflow.service_bootstrap import rotate_service_token
@@ -143,48 +146,8 @@ def _run_in_workspace(work_dir: Path) -> dict:
     return evidence
 
 
-def _start_service(config_path: Path):
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(SRC) + (
-        os.pathsep + environment["PYTHONPATH"] if environment.get("PYTHONPATH") else ""
-    )
-    return subprocess.Popen(
-        [sys.executable, "-m", "skill2workflow.cli", "service", "--config", str(config_path)],
-        cwd=str(ROOT),
-        env=environment,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-
 def _stop_service(process):
-    if process.poll() is None:
-        process.terminate()
-    try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=5)
-        raise RuntimeError("service did not stop after SIGTERM") from None
-    if process.stderr is not None:
-        process.stderr.close()
-
-
-def _wait_until_ready(port: int, process) -> None:
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            stderr = process.stderr.read().strip() if process.stderr else ""
-            raise RuntimeError(f"service stopped before readiness: {stderr}")
-        try:
-            status, payload = _get_json(f"http://127.0.0.1:{port}/readyz")
-            if status == 200 and payload.get("status") == "ready":
-                return
-        except OSError:
-            pass
-        time.sleep(0.05)
-    raise RuntimeError("service readiness timed out")
+    return stop_service(process)[0]
 
 
 def _request(port: int, token=None, idempotency_key=""):
@@ -202,23 +165,6 @@ def _request(port: int, token=None, idempotency_key=""):
 
 def _get_json(url: str):
     return _open_json(urllib.request.Request(url, method="GET"))
-
-
-def _open_json(request):
-    try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        try:
-            return error.code, json.loads(error.read().decode("utf-8"))
-        finally:
-            error.close()
-
-
-def _available_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _workflow(url: str):

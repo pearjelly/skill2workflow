@@ -1,0 +1,180 @@
+from pathlib import Path
+from unittest import TestCase
+from unittest.mock import patch
+
+from skill2workflow.client import WorkflowClient
+from skill2workflow.domain.api import Trigger
+from skill2workflow.service_client import ServiceActionError
+
+
+class ClientContractTests(TestCase):
+    def test_route_urls_encode_segments_and_preserve_legacy_and_durable_targets(self):
+        from skill2workflow.service_routes import ENDPOINTS, ROUTES, resolve, url_for
+
+        self.assertEqual(len(ROUTES), len({route.operation for route in ROUTES}))
+        self.assertEqual(url_for("run_resume", run_id="run_one"), "/runs/run_one/resume")
+        self.assertEqual(url_for("submit_resume", run_id="run_one"), "/api/v1/runs/run_one/resume")
+        path = url_for("workflow_diff", workflow_id="客户 A", from_version="v#1", to_version="v?2")
+        self.assertEqual(resolve("GET", path)[1][0], (("客户 A", "v#1", "v?2"),))
+        self.assertEqual(ENDPOINTS["recurring_schedule_enable"].method, "POST")
+        self.assertTrue(url_for("recurring_schedule_disable", schedule_id="monthly").endswith("/monthly/disable"))
+        with self.assertRaises(ValueError):
+            url_for("run_detail", run_id="run_one", private="unrelated")
+        with self.assertRaises(ValueError):
+            url_for("run_detail")
+
+    def test_discovery_binds_requested_filter_and_page_size(self):
+        from skill2workflow.domain.resources import AUDIT_EVENTS
+        from tests.support.service_reports import audit_page
+        sdk = WorkflowClient("http://127.0.0.1", Path("unused"))
+        with patch("skill2workflow.client.operations._get_json", return_value=audit_page("run_a")):
+            for options in ({"run_id": "run_b", "max_items": 10}, {"run_id": "run_a", "max_items": 3}):
+                with self.subTest(options=options), self.assertRaises(ServiceActionError):
+                    sdk.read(AUDIT_EVENTS, **options)
+
+    def test_dispatch_page_is_bound_to_requested_window_and_schedule(self):
+        from skill2workflow.service_client import fetch_recurring_schedule_dispatch_page
+        from tests.support.service_reports import dispatch_page
+        for schedule_id, max_items in (("schedule_hourly_report", 2), ("schedule_b", 1)):
+            with self.subTest(schedule=schedule_id, size=max_items):
+                with patch("skill2workflow.client.operations._get_json", return_value=dispatch_page("schedule_hourly_report")):
+                    with self.assertRaises(ServiceActionError):
+                        fetch_recurring_schedule_dispatch_page("http://127.0.0.1", Path("unused"),
+                                                               schedule_id=schedule_id, max_items=max_items)
+
+    def test_schedule_sdk_requires_the_observed_revision_and_redacts_receipts(self):
+        from tempfile import TemporaryDirectory
+        from tests.support.runtime import serving_address
+        from tests.test_recurring_schedule_update_receipt import _definition, _operation, SCHEDULE
+        from tests.test_service import _service_config
+        with TemporaryDirectory() as tmp:
+            config = _service_config(Path(tmp))
+            with serving_address(config) as (host, port):
+                sdk = WorkflowClient(f"http://{host}:{port}", config.auth_token_file)
+                created = sdk.create_schedule(_definition("private-schedule-input"))
+                self.assertTrue(created.created)
+                initial = sdk.schedule(SCHEDULE)
+                op = _operation(8)
+                changed = sdk.patch_schedule(initial, {"interval_seconds": 180}, operation_id=op)
+                self.assertEqual(changed.interval_seconds, 180)
+                confirmed = sdk.schedule_receipt(op)
+                self.assertEqual(confirmed.previous_revision, initial.revision)
+                with self.assertRaises(ServiceActionError) as stale:
+                    sdk.set_schedule_enabled(initial, True)
+                self.assertEqual(stale.exception.status_code, 409)
+                current = sdk.schedule(SCHEDULE)
+                self.assertEqual(current.revision, confirmed.revision)
+                self.assertTrue(sdk.set_schedule_enabled(current, True).changed)
+                disabled = sdk.update_schedule(sdk.schedule(SCHEDULE), _definition("updated-private-input"))
+                self.assertFalse(disabled.enabled)
+                self.assertTrue(sdk.delete_schedule(sdk.schedule(SCHEDULE)).deleted)
+                self.assertNotIn("private", confirmed.model_dump_json())
+
+    def test_guarded_approval_network_and_invalid_receipts_remain_unconfirmed(self):
+        from skill2workflow.client.operations import ApprovalOutcomeUnconfirmed
+        from skill2workflow.domain.api import Resume
+        sdk = WorkflowClient("http://127.0.0.1", Path("unused"))
+        vote = Resume(approved=True, form={"memo": "private"}, expected_waiting_sequence=4)
+        for reply in (ServiceActionError(status_code=503),
+                      {"run_id": "run_x", "status": "running", "approved": True},
+                      {"run_id": "run_x", "status": "waiting", "approved": True, "votes_recorded": -1}):
+            with self.subTest(reply=reply), patch.object(sdk, "_call", side_effect=[reply]) as post:
+                with self.assertRaises(ApprovalOutcomeUnconfirmed):
+                    sdk.resume("run_x", vote, wait_ms=1000)
+                post.assert_called_once()
+
+    def test_openapi_uses_domain_types_without_reading_schema_files(self):
+        from skill2workflow.api.app import create_app
+        app = create_app()
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("read static contract")):
+            schema = app.openapi()
+        self.assertIn("RunEventPage020", schema["components"]["schemas"])
+        self.assertEqual(schema["security"], [{"Bearer": []}])
+        self.assertEqual(schema["paths"]["/healthz"]["get"]["security"], [])
+        submit = schema["paths"]["/api/v1/triggers/{workflow_id}/{version}"]["post"]
+        self.assertIn("wait_ms", {entry["name"] for entry in submit["parameters"]})
+        for path, methods in schema["paths"].items():
+            for method, operation in methods.items():
+                if method in {"post", "put", "patch", "delete"}:
+                    with self.subTest(path=path, method=method):
+                        self.assertIn("requestBody", operation)
+                for code, response in operation["responses"].items():
+                    content = response.get("content", {})
+                    if code.startswith("2") and "application/json" in content:
+                        with self.subTest(path=path, method=method, status=code):
+                            self.assertTrue(content["application/json"]["schema"])
+
+    def test_review_dag_forms_with_typed_client_and_legacy_projections(self):
+        from copy import deepcopy
+        from tempfile import TemporaryDirectory
+        from skill2workflow.client import operations
+        from tests.test_dag_runner import dag
+        from tests.test_http_json_admission import _runtime
+        from tests.test_service import _service_config
+
+        with TemporaryDirectory() as tmp:
+            config = _service_config(Path(tmp))
+            with _runtime(config) as (host, port):
+                url = f"http://{host}:{port}"
+                token = config.auth_token_file
+                sdk = WorkflowClient(url, token)
+                old = dag()
+                gate = old["nodes"][2]
+                gate.update(type="human_gate", connector={"id": "manual", "kind": "manual"},
+                            form_schema={"type": "object", "properties": {"memo": {"type": "string"}}},
+                            quorum={"required": 1, "approvers": ["alice", "bob"]})
+                new = deepcopy(old)
+                new["workflow"]["version"] = "2"
+                new["nodes"][2]["quorum"]["required"] = 2
+                new["nodes"][2]["form_schema"]["required"] = ["memo"]
+                revisions = []
+                for draft in (old, new):
+                    review = sdk.review_publication(draft)
+                    revisions.append(sdk.publish(draft, expected_candidate_checksum=review.candidate_checksum))
+                preflight = sdk.preflight("fan", "2", report_version="0.3.0")
+                self.assertTrue(preflight.ready)
+                self.assertEqual(preflight.nodes[1].type, "parallel")
+                self.assertEqual(operations.fetch_workflow_preflight(url, token, "fan", "2", http_request_checks=True),
+                                 preflight.model_dump(by_alias=True, exclude_unset=True))
+                explanation = sdk.explain("fan", "2")
+                self.assertEqual(explanation.summary.human_gate_count, 1)
+                self.assertEqual(explanation.nodes[1].type, "parallel")
+                page = sdk.explanation_page("fan", "2", node_page=1)
+                self.assertEqual([row.behavior for row in page.nodes[1:3]], ["parallel", "wait_for_approval"])
+                self.assertEqual(sdk.explanation_page("fan", "2", node_page=1, expected_checksum=page.workflow_checksum), page)
+                for options, code in (({"node_page": 2}, 400), ({"node_page": 1, "expected_checksum": "0"*64}, 409)):
+                    with self.assertRaises(ServiceActionError) as rejected:
+                        sdk.explanation_page("fan", "2", **options)
+                    self.assertEqual(rejected.exception.status_code, code)
+                self.assertEqual(sdk.diff("fan", "1", "2").changes.nodes.changed, ["left"])
+                self.assertEqual(sdk.topology("fan", "2").nodes[2].quorum.required, 2)
+                self.assertEqual(sdk.promote("fan", "2", alias="stable").alias, "stable")
+                receipt = sdk.deprecate("fan", "1", expected_checksum=revisions[0].checksum, expected_aliases=[])
+                self.assertEqual((receipt.version, receipt.status), ("1", "deprecated"))
+
+    def test_cancel_binds_receipt_identity_and_requires_a_status(self):
+        sdk = WorkflowClient("http://127.0.0.1", Path("unused"))
+        for response in ({"run_id": "run_other", "status": "cancelled"}, {"run_id": "run_test", "status": ""}):
+            with self.subTest(response=response), patch("skill2workflow.client.operations._post_json",
+                                                         return_value=response), self.assertRaises(ServiceActionError):
+                sdk.cancel("run_test")
+
+    def test_sdk_validation_errors_do_not_expose_unreviewed_response_values(self):
+        sdk = WorkflowClient("http://127.0.0.1", Path("unused"))
+        malformed = {"job_id": "job_" + "a" * 32, "operation": {"private": "response-canary"}}
+        with patch.object(sdk, "_call", return_value=malformed), self.assertRaises(ServiceActionError) as caught:
+            sdk.job(malformed["job_id"])
+        self.assertNotIn("response-canary", str(caught.exception))
+
+    def test_trigger_receipt_binds_requested_version_and_allows_workflow_aliases(self):
+        sdk = WorkflowClient("http://127.0.0.1", Path("unused"))
+        receipt = {"trigger_id": "trigger_example", "workflow_id": "example", "workflow_version": "2.0",
+                   "run_id": "run_test", "run_status": "waiting", "source": "local-webhook",
+                   "idempotency_key": "", "input_keys": []}
+        with patch.object(sdk, "_call", return_value={**receipt, "run_id": "another/resource"}):
+            with self.assertRaises(ServiceActionError):
+                sdk.trigger("example", "2.0", Trigger(), wait_ms=100)
+        with patch.object(sdk, "_call", return_value=receipt):
+            with self.assertRaises(ServiceActionError):
+                sdk.trigger("example", "1.0", Trigger(), wait_ms=100)
+            self.assertEqual(sdk.trigger("example", "stable", Trigger(), wait_ms=100).workflow_version, "2.0")

@@ -29,6 +29,21 @@ def _decision(waiting):
     return {"approved": True, "expected_waiting_sequence": len(waiting["events"])}
 
 
+def _take_over_behind_writer(test, replacement, proceed, attempting):
+    """Commit a real takeover once an admitted request is queued on the unified writer."""
+    opened = replacement.store._connection
+
+    @contextmanager
+    def before_commit():
+        with opened() as db:
+            yield db
+            proceed.set()
+            test.assertTrue(attempting.wait(3))
+
+    with patch.object(replacement.store, "_connection", before_commit):
+        test.assertTrue(replacement.try_acquire(now_epoch=time.time() + 20))
+
+
 class ServiceApprovalLeaseTests(TestCase):
     def test_delayed_approval_cannot_use_a_replacement_or_recovered_lease(self):
         for mode in ("replacement", "same-process", "drain"):
@@ -127,11 +142,7 @@ class ServiceApprovalLeaseTests(TestCase):
                                             token=AUTH_TOKEN)
                     try:
                         self.assertTrue(before_write.wait(3))
-                        with control.executor.store._connection() as lock:
-                            lock.execute("begin immediate")
-                            proceed.set()
-                            self.assertTrue(attempting.wait(3))
-                            self.assertTrue(replacement.try_acquire(now_epoch=time.time() + 20))
+                        _take_over_behind_writer(self, replacement, proceed, attempting)
                     finally:
                         proceed.set()
                     self.assertEqual(submitted.result(timeout=5), (503, {"error": "service is not ready"}))

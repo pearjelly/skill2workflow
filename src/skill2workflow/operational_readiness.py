@@ -12,7 +12,7 @@ from .dashboard import (
     MAX_REMOTE_WORKFLOW_ARTIFACT_REPORT_ISSUES,
     build_workflow_artifact_report_from_control,
 )
-from .state_layout import CURRENT_STATE_LAYOUT_VERSION, inspect_state_layout
+from .state_layout import VERSIONED_LAYOUTS, inspect_state_layout
 
 
 OPERATIONAL_READINESS_SCHEMA_VERSION = (
@@ -45,11 +45,8 @@ def _workspace_proof_for_identity(identity: tuple[int, int], challenge: str) -> 
 
 
 def validate_workspace_readiness_request(payload):
-    required = {"challenge", "workspace_proof"}
-    if (not isinstance(payload, dict) or set(payload) not in (required, required | {"include_recurring_dispatch"})
-            or ("include_recurring_dispatch" in payload and payload["include_recurring_dispatch"] is not True)
-            or not _workspace_hex(payload["challenge"], 32) or not _workspace_hex(payload["workspace_proof"], 64)):
-        raise ValueError("operational readiness workspace check rejected")
+    from .domain.requests import WORKSPACE_PROOF
+    payload = WORKSPACE_PROOF.parse(payload, "operational readiness workspace check rejected")
     return payload["challenge"], payload["workspace_proof"]
 
 
@@ -63,7 +60,7 @@ def _operational_readiness_blockers(*, service_ready: bool, state_layout: str,
     reasons = []
     if not service_ready:
         reasons.append("service_not_ready")
-    if state_layout != CURRENT_STATE_LAYOUT_VERSION:
+    if state_layout not in VERSIONED_LAYOUTS and state_layout != "skill2workflow-postgres-layout-0.2.0":
         reasons.append("state_layout_not_current")
     if artifacts == "attention":
         reasons.append("workflow_artifacts_attention")
@@ -78,21 +75,33 @@ def _operational_readiness_blockers(*, service_ready: bool, state_layout: str,
     return reasons
 
 
+def service_layout_version(service):
+    if service.config.storage == "postgres":
+        return service.backend.layout_version
+    return inspect_state_layout(Path(service.config.state_dir))
+
+
 def build_operational_readiness_report(service) -> Dict[str, object]:
     """Build one fixed, value-free readiness report without changing state."""
 
     state_dir = Path(service.config.state_dir)
-    state_layout = inspect_state_layout(state_dir)
+    state_layout = service_layout_version(service)
+    postgres = service.config.storage == "postgres"
     artifact = _artifact_check(service)
     audit = _audit_check(service)
-    backup = _backup_check(state_dir)
+    if postgres:
+        backup = {"status": "not_applicable", "active_scheduler_lease": None}
+        notes = ["postgres_backup_requires_external_verification"]
+    else:
+        backup = _backup_check(state_dir)
+        notes = ["offline_backup_requires_stop"] if backup["status"] == "blocked" else []
 
     # The scans can outlast a shutdown or lease transition. Check the live
     # admission facts after them, and never call a known contradiction ready.
     readiness_status, _ = service.readiness()
     scheduler_lease_owned = bool(service.scheduler.dispatcher.has_lease())
     lifecycle_status = service.status
-    service_ready = readiness_status == 200 and scheduler_lease_owned and lifecycle_status == "ready"
+    service_ready = readiness_status == 200 and (postgres or scheduler_lease_owned) and lifecycle_status == "ready"
     blocking_reasons = _operational_readiness_blockers(
         service_ready=service_ready, state_layout=state_layout, artifacts=artifact["status"],
         audit=audit["status"], backup=backup["status"],
@@ -114,11 +123,7 @@ def build_operational_readiness_report(service) -> Dict[str, object]:
             "offline_backup": backup,
         },
         "blocking_reasons": blocking_reasons,
-        "operator_notes": (
-            ["offline_backup_requires_stop"]
-            if backup["status"] == "blocked"
-            else []
-        ),
+        "operator_notes": notes,
     }
 
 

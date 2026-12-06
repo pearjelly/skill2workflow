@@ -2,16 +2,16 @@
 """Qualify safe Skill compile recovery through the selected CLI and owned loopback."""
 import argparse
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
-try:
-    from draft_input_ui_smoke import request
-except ImportError:
-    from scripts.draft_input_ui_smoke import request
+if __package__:
+    from .workspace_smoke import command_environment, running_workspace, workspace_response
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from workspace_smoke import command_environment, running_workspace, workspace_response
 
 
 VERSION = 'skill2workflow-skill-compile-diagnostic-0.1.0'
@@ -36,18 +36,10 @@ NUMERIC_CASES = (
 
 
 def qualify(executable=None, browser_module_tests=False):
-    root = Path(__file__).resolve().parents[1]
-    command = [str(executable)] if executable else [sys.executable, '-m', 'skill2workflow.cli']
-    environment = dict(os.environ)
-    if executable:
-        environment.pop('PYTHONPATH', None)
-        environment['PYTHONNOUSERSITE'] = '1'
-    else:
-        environment['PYTHONPATH'] = str(root / 'src')
+    command, environment = command_environment(executable)
     verified = diagnostics = legacy = cli = 0
-    with tempfile.TemporaryDirectory(prefix='s2w-compile-recovery-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='s2w-compile-recovery-') as temporary, running_workspace(command, environment, temporary) as port:
         directory = Path(temporary)
-        fixtures = []
         cases = [
             (DUPLICATE, True, 'frontmatter_duplicate_key', 4),
             ('---\nname: reviewed\ndescription: "private-value-canary\n---', True, 'frontmatter_invalid', 3),
@@ -60,7 +52,7 @@ def qualify(executable=None, browser_module_tests=False):
             payload = {'skill_markdown': source}
             if flag is not None:
                 payload['diagnostics'] = flag
-            status, headers, raw = request(command, environment, directory, 'POST', '/api/v1/skill-compiles', json.dumps(payload).encode())
+            status, headers, raw = workspace_response(port, 'POST', '/api/v1/skill-compiles', json.dumps(payload).encode())
             reply = json.loads(raw)
             if headers.get('Cache-Control') != 'no-store':
                 raise RuntimeError('Skill compile cache boundary failed')
@@ -76,7 +68,6 @@ def qualify(executable=None, browser_module_tests=False):
                     raise RuntimeError('Skill compile recovery contract failed')
                 if code:
                     diagnostics += 1
-                    fixtures.append({'source': source, 'reply': reply})
                 elif index in (4, 5):
                     legacy += 1
             elif status != 200 or set(reply) != {'workflow', 'review'} or reply['workflow']['workflow']['id'] != 'workflow_reviewed':
@@ -86,7 +77,7 @@ def qualify(executable=None, browser_module_tests=False):
             payload = {'skill_markdown': source, 'diagnostics': True}
             if version:
                 payload['diagnostic_version'] = version
-            status, headers, raw = request(command, environment, directory, 'POST', '/api/v1/skill-compiles', json.dumps(payload).encode())
+            status, headers, raw = workspace_response(port, 'POST', '/api/v1/skill-compiles', json.dumps(payload).encode())
             reply = json.loads(raw)
             if headers.get('Cache-Control') != 'no-store':
                 raise RuntimeError('Fence compile cache boundary failed')
@@ -98,8 +89,6 @@ def qualify(executable=None, browser_module_tests=False):
                         (b'private-value-canary', str(directory).encode(), b'Traceback')):
                     raise RuntimeError('Fence compile refusal boundary failed')
                 diagnostics += 1
-                if version:
-                    fixtures.append({'source': source, 'reply': reply})
             else:
                 if status != 200 or set(reply) != {'workflow', 'review'} or b'private-value-canary' in raw:
                     raise RuntimeError('Fence compile correction failed')
@@ -107,7 +96,7 @@ def qualify(executable=None, browser_module_tests=False):
                 if [node['title'] for node in steps] != ['Ask for approval', 'Verify draft', 'Deliver output'] or [node['metadata']['source']['line'] for node in steps] != [5, 6, 10]:
                     raise RuntimeError('Fence compile correction lost steps')
             verified += 1
-        status, headers, raw = request(command, environment, directory, 'POST', '/api/v1/skill-compiles',
+        status, headers, raw = workspace_response(port, 'POST', '/api/v1/skill-compiles',
                                        json.dumps({'skill_markdown': HTTP_SCHEME, 'diagnostics': True,
                                                    'diagnostic_version': '0.3.0'}).encode())
         reply = json.loads(raw)
@@ -117,10 +106,9 @@ def qualify(executable=None, browser_module_tests=False):
                     'code': 'http_scheme_case', 'line': 2}}
                 or b'private-value-canary' in raw):
             raise RuntimeError('HTTP scheme diagnostic qualification failed')
-        fixtures.append({'source': HTTP_SCHEME, 'reply': reply})
         diagnostics += 1
         verified += 1
-        status, headers, raw = request(command, environment, directory, 'POST', '/api/v1/skill-compiles',
+        status, headers, raw = workspace_response(port, 'POST', '/api/v1/skill-compiles',
                                        json.dumps({'skill_markdown': HTTP_TARGET, 'diagnostics': True,
                                                    'diagnostic_version': '0.4.0'}).encode())
         reply = json.loads(raw)
@@ -130,10 +118,9 @@ def qualify(executable=None, browser_module_tests=False):
                     'code': 'http_target_unescaped', 'line': 2}}
                 or b'private-value-canary' in raw):
             raise RuntimeError('HTTP target diagnostic qualification failed')
-        fixtures.append({'source': HTTP_TARGET, 'reply': reply})
         diagnostics += 1
         verified += 1
-        status, headers, raw = request(command, environment, directory, 'POST', '/api/v1/skill-compiles',
+        status, headers, raw = workspace_response(port, 'POST', '/api/v1/skill-compiles',
                                        json.dumps({'skill_markdown': COMMENT, 'diagnostics': True,
                                                    'diagnostic_version': '0.5.0'}).encode())
         comment_reply = json.loads(raw)
@@ -145,9 +132,8 @@ def qualify(executable=None, browser_module_tests=False):
             raise RuntimeError('HTML comment diagnostic qualification failed')
         diagnostics += 1
         verified += 1
-        numeric_fixtures = []
         for number_source, line in NUMERIC_CASES:
-            status, headers, raw = request(command, environment, directory, 'POST', '/api/v1/skill-compiles',
+            status, headers, raw = workspace_response(port, 'POST', '/api/v1/skill-compiles',
                                            json.dumps({'skill_markdown': number_source, 'diagnostics': True,
                                                        'diagnostic_version': '0.6.0'}).encode())
             if (status != 400 or headers.get('Cache-Control') != 'no-store' or len(raw) > 1024
@@ -156,10 +142,9 @@ def qualify(executable=None, browser_module_tests=False):
                         'code': 'number_precision_loss', 'line': line}}
                     or any(value in raw for value in (b'private-canary', b'1e-9999', str(directory).encode()))):
                 raise RuntimeError('Numeric precision diagnostic qualification failed')
-            numeric_fixtures.append({'source': number_source, 'reply': json.loads(raw)})
             diagnostics += 1
             verified += 1
-        status, headers, raw = request(command, environment, directory, 'POST', '/api/v1/skill-compiles',
+        status, headers, raw = workspace_response(port, 'POST', '/api/v1/skill-compiles',
                                        json.dumps({'skill_markdown': NUMERIC_CASES[0][0].replace('1e-9999', '0.1'),
                                                    'diagnostics': True, 'diagnostic_version': '0.6.0'}).encode())
         if (status != 200 or headers.get('Cache-Control') != 'no-store'
@@ -167,7 +152,7 @@ def qualify(executable=None, browser_module_tests=False):
                 or json.loads(raw)['workflow']['nodes'][1]['connector']['assertions'][0]['equals'] != 0.1):
             raise RuntimeError('Numeric precision correction qualification failed')
         verified += 1
-        status, headers, raw = request(command, environment, directory, 'POST', '/api/v1/skill-compiles',
+        status, headers, raw = workspace_response(port, 'POST', '/api/v1/skill-compiles',
                                        json.dumps({'skill_markdown': INFERRED_ACTION, 'diagnostics': True}).encode())
         action_reply = json.loads(raw)
         if status != 200 or headers.get('Cache-Control') != 'no-store' or set(action_reply) != {'workflow', 'review'}:
@@ -180,17 +165,9 @@ def qualify(executable=None, browser_module_tests=False):
         verified += 1
         if list(directory.iterdir()):
             raise RuntimeError('Skill compile requests created unexpected state')
-        modules = {}
-        for name, url in [('app.js', '/web/app.js'), ('input-review.js', '/web/input-review.js'),
-                          ('editor-helper.js', '/web/editor-helper.js'), ('editor-json.js', '/web/editor-json.js'),
-                          ('index.html', '/web/'),
-                          ('litegraph.js', '/web/vendor/litegraph-0.7.18/litegraph.min.js')]:
-            status, headers, raw = request(command, environment, directory, 'GET', url)
-            if name == 'index.html' and headers.get('X-Skill2workflow-Editor-Helpers') != 'local-v1':
-                raise RuntimeError('Installed editor helper marker missing')
-            if status != 200 or not raw:
-                raise RuntimeError('Skill compile editor module unavailable')
-            modules[name] = raw
+        status, _, bundle = workspace_response(port, 'GET', '/web/assets/workspace.js')
+        if status != 200 or b'/api/v1/skill-compiles' not in bundle:
+            raise RuntimeError("installed workspace compiler unavailable")
         for name, source, expected_status in [('invalid-SKILL.md', DUPLICATE, 1), ('corrected-SKILL.md', CORRECTED, 0), ('unclosed-SKILL.md', UNCLOSED, 1), ('http-scheme-SKILL.md', HTTP_SCHEME, 1), ('http-target-SKILL.md', HTTP_TARGET, 1)]:
             path = directory / name
             path.write_text(source, encoding='utf-8')
@@ -225,29 +202,11 @@ def qualify(executable=None, browser_module_tests=False):
                 cli += 1
                 verified += 1
         if browser_module_tests:
-            for name, raw in modules.items():
-                (directory / name).write_bytes(raw)
-            reports = directory / 'diagnostics.json'
-            reports.write_text(json.dumps(fixtures), encoding='utf-8')
-            action_report = directory / 'inferred-action.json'
-            action_report.write_text(json.dumps({'source': INFERRED_ACTION, 'reply': action_reply}), encoding='utf-8')
-            comment_report = directory / 'comment-diagnostic.json'
-            comment_report.write_text(json.dumps(comment_reply), encoding='utf-8')
-            number_report = directory / 'number-diagnostics.json'
-            number_report.write_text(json.dumps(numeric_fixtures), encoding='utf-8')
-            node_environment = dict(environment, S2W_EDITOR_MODULE=str(directory / 'app.js'),
-                                    S2W_EDITOR_TRANSPORT=str(directory / 'editor-helper.js'),
-                                    S2W_INPUT_REVIEW_MODULE=str(directory / 'input-review.js'),
-                                    S2W_EDITOR_VENDOR=str(directory / 'litegraph.js'), S2W_COMPILE_DIAGNOSTICS=str(reports),
-                                    S2W_COMPILE_ACTION=str(action_report), S2W_EDITOR_INDEX=str(directory / 'index.html'),
-                                    S2W_COMMENT_DIAGNOSTIC=str(comment_report), S2W_NUMBER_DIAGNOSTICS=str(number_report))
-            subprocess.run(['node', '--test', str(root / 'tests/test_skill_compile_recovery.cjs'),
-                            str(root / 'tests/test_editor_helper_transport.cjs'),
-                            str(root / 'tests/test_draft_load_ownership.cjs'),
-                            str(root / 'tests/test_node_execution_note.cjs'),
-                            str(root / 'tests/test_http_notice_navigation.cjs'),
-                            str(root / 'tests/test_http_inspector.cjs')], cwd=str(directory), env=node_environment,
-                           capture_output=True, check=True, timeout=20)
+            if __package__:
+                from .workspace_module_smoke import verify_workspace_bundle
+            else:
+                from workspace_module_smoke import verify_workspace_bundle
+            verify_workspace_bundle(directory, bundle, port)
     result = {'ok': True, 'installed': executable is not None, 'cases_verified': verified,
               'diagnostic_cases_verified': diagnostics, 'legacy_cases_verified': legacy,
               'cli_cases_verified': cli, 'module_served': True}

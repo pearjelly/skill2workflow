@@ -1,11 +1,13 @@
 """Bounded structural preview of the two continuations of one reviewed gate."""
 
 import json
+from graphlib import TopologicalSorter
 
 from ._http_target_review import review_http_target
 from ._operator_text import operator_text
 from ._skill_source import source_field_hint
-from .compiler import validate_workflow_structured
+from .compiler import validate_workflow_structured, _decision_targets
+from .engine.dag_runner import entries
 from .explain import MAX_WORKFLOW_EXPLANATION_BYTES, MAX_WORKFLOW_EXPLANATION_EDGES, MAX_WORKFLOW_EXPLANATION_NODES
 from .preflight import HTTP_ISSUE_GUIDANCE, check_scoped_http_requests
 from .retry_policy import effective_retry_policy
@@ -38,47 +40,96 @@ def _connector(node, policies):
             "attempt_limit_per_visit": 1 + effective_retry_policy(node.get("retry"), policies)["max_attempts"]}
 
 
-def _branch(nodes, entry, policies):
-    # Stop at a gate, even if it is another visit to the gate being reviewed.
-    # Active ancestors distinguish a cycle from two routes joining at one node.
-    seen, active, terminals = set(), set(), set()
-    gates, connectors = [], []
-    may_repeat = False
-    stack = [(entry, False)]
+def _routes(node):
+    """Possible parent-cursor transitions, in the executor's order."""
+    kind = node["type"]
+    if kind == "decision":
+        return [target for _, target in _decision_targets(node)]
+    if kind in ("end", "failure", "human_gate"):
+        return []
+    targets = [node["on_success"]] if node.get("on_success") else []
+    if kind in ("tool_call", "parallel", "for_each", "sub_workflow"):
+        failed = node.get("on_fallback") or node.get("on_failure")
+        if failed:
+            targets.append(failed)
+    return targets
+
+
+def _gate_routes(nodes):
+    routes = {key: _routes(node) for key, node in nodes.items()}
+    joins = {node["on_success"] for node in nodes.values() if node["type"] == "parallel"}
+    if joins:
+        # DSL 0.3 is acyclic. In reverse topological order we already know if
+        # every child can finish its own path before another human approval.
+        dependencies = {key: [*routes[key], *entries(node)] for key, node in nodes.items()}
+        reachable = {}
+        for key in TopologicalSorter(dependencies).static_order():
+            node = nodes[key]
+            if node["type"] == "parallel" and any(node["on_success"] not in reachable[child] for child in entries(node)):
+                routes[key] = routes[key][1:]
+            reachable[key] = set().union(*(reachable[target] for target in routes[key]))
+            if key in joins:
+                reachable[key].add(key)
+    return routes
+
+
+def before_next_gate(nodes, entry, routes=None):
+    """Visit parent and child paths through the first human gates, marking back edges."""
+    routes = _gate_routes(nodes) if routes is None else routes
+    seen, active = set(), set()
+    stack = [(entry, None, False)]
     while stack:
-        node_id, leaving = stack.pop()
+        node_id, stop, leaving = stack.pop()
+        if node_id == stop:
+            continue
+        frame = (node_id, stop)
         if leaving:
-            active.remove(node_id)
+            active.remove(frame)
             continue
-        if node_id in active:
-            may_repeat = True
-        if node_id in seen:
+        if frame in seen:
+            if frame in active:
+                yield nodes[node_id], stop, True
             continue
-        seen.add(node_id)
+        seen.add(frame)
         node = nodes[node_id]
+        yield node, stop, False
+        active.add(frame)
+        stack.append((node_id, stop, True))
+        stack.extend((target, stop, False) for target in reversed(routes[node_id]))
+        stack.extend((target, node["on_success"], False) for target in reversed(entries(node)))
+
+
+def _branch(nodes, entry, policies, routes):
+    terminals = set()
+    gates, connectors, references = {}, {}, {}
+    may_repeat = False
+    for node, stop, repeated in before_next_gate(nodes, entry, routes):
+        if repeated:
+            may_repeat = True
+            continue
+        node_id = node["id"]
         kind = node["type"]
         if kind == "human_gate":
-            gates.append(node_id)
+            gates[node_id] = None
             continue
         if kind in ("end", "failure"):
-            terminals.add("completed" if kind == "end" else "failed")
+            if stop is None:
+                terminals.add("completed" if kind == "end" else "failed")
             continue
-        active.add(node_id)
-        stack.append((node_id, True))
         if kind == "tool_call":
-            connectors.append(_connector(node, policies))
-            # Exactly the executor's transition after unsuccessful dispatch:
-            # fallback takes precedence, not a third independently reachable route.
-            failed = node.get("on_fallback") or node.get("on_failure")
-            if failed:
-                stack.append((failed, False))
-            else:
-                terminals.add("failed")
-        # Ordinary instruction/verification nodes record progress then follow
-        # on_success. Visual edges and connector metadata do not dispatch them.
-        stack.append((node["on_success"], False))
-    return {"starts_at": entry, "connector_nodes": connectors, "next_gates": gates,
-            "terminal_states": sorted(terminals), "may_repeat_nodes": may_repeat}
+            connectors[node_id] = _connector(node, policies)
+        elif kind == "for_each":
+            may_repeat |= node["max_items"] > 1
+        elif kind == "sub_workflow":
+            references[node_id] = {"node_id": node_id, "role": kind}
+        if (stop is None and kind in ("tool_call", "parallel", "for_each", "sub_workflow")
+                and not (node.get("on_fallback") or node.get("on_failure"))):
+            terminals.add("failed")
+    report = {"starts_at": entry, "connector_nodes": list(connectors.values()), "next_gates": list(gates),
+              "terminal_states": sorted(terminals), "may_repeat_nodes": may_repeat}
+    if references:
+        report["referenced_workflows"] = list(references.values())
+    return report
 
 
 def _bounded(text):
@@ -110,7 +161,15 @@ def _reviewed_branches(workflow, summary, choices):
         if (gate["type"] != "human_gate" or workflow["workflow"]["id"] != summary["workflow_id"]
                 or workflow["workflow"]["version"] != summary["workflow_version"]):
             raise ValueError(invalid)
-        branches = {choice: _branch(nodes, gate[_DECISIONS[choice]], workflow.get("policies")) for choice in choices}
+        routes = _gate_routes(nodes)
+        branches = {choice: _branch(nodes, gate[_DECISIONS[choice]], workflow.get("policies"), routes) for choice in choices}
+        # Compensation can include nodes completed before this gate. Their
+        # published children live outside the saved workflow document.
+        if workflow.get("schema_version") == "0.3.0":
+            compensations = [{"node_id": node["id"], "role": "compensation"} for node in raw if node.get("compensation")]
+            if compensations:
+                for report in branches.values():
+                    report.setdefault("referenced_workflows", []).extend(compensations)
     except (KeyError, TypeError, ValueError, RecursionError, AttributeError):
         raise ValueError(invalid) from None
     return nodes, branches
@@ -145,6 +204,8 @@ def require_gate_http_ready(workflow, summary, *, approved, saved_input):
     """Refuse before submission if any HTTP request in the selected continuation is blocked."""
     choice = _decision(approved)
     nodes, branches = _reviewed_branches(workflow, summary, (choice,))
+    if branches[choice].get("referenced_workflows"):
+        raise GateHttpRequestBlocked(f"{choice} branch references another workflow. Review its published HTTP requests separately.")
     hints = {}
     for row in _check_branch_requests(nodes, branches, saved_input, hints):
         if row["status"] != "passed":
@@ -197,7 +258,10 @@ def render_gate_effect_lines(branches, *, selected_decision=None, http_checks=()
         branch = branches[choice]
         selected = " (selected)" if choice == selected_decision else ""
         lines.extend(["", f"{choice.title()}{selected}: start at {operator_text(branch['starts_at'])}"])
-        if not branch["connector_nodes"]:
+        for reference in branch.get("referenced_workflows", ()):
+            label = "Child workflow" if reference["role"] == "sub_workflow" else "Possible compensation"
+            lines.append(f"  {label} at {operator_text(reference['node_id'])}. Review its published definition separately.")
+        if not branch["connector_nodes"] and not branch.get("referenced_workflows"):
             lines.append("  No connector nodes on these paths.")
         for connector in branch["connector_nodes"]:
             kind = connector["kind"]

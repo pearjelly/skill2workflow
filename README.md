@@ -17,7 +17,7 @@ and publish an immutable version for execution.
 
 - **Compile and validate:** turn a supported `SKILL.md` into an inspectable
   [Workflow DSL](docs/workflow-dsl-contract.md) artifact.
-- **Review visually:** inspect and edit workflows in a bundled LiteGraph editor;
+- **Review visually:** inspect and edit workflows in a bundled topology editor;
   the DSL remains the execution source of truth.
 - **Keep a human in control:** pause at approval gates and explicitly approve
   or reject a waiting run.
@@ -33,15 +33,17 @@ SKILL.md -> Skill IR -> Workflow DSL -> Immutable publication
 Authenticated service -> Durable run -> Human decision -> Audit / recovery
 ```
 
-**Status: Self-hosted Beta.** The supported deployment is a single-tenant
-runtime for one team, using Python 3.9+ and SQLite for production persistence.
-It does not claim exactly-once execution, hosted multi-tenancy, built-in TLS,
-or automatic reconciliation of unknown external side effects. See the
-[product boundary](#current-product-boundary) before deployment.
+**Status: Self-hosted Beta.** This checkout runs on Python 3.10+.
+SQLite is the default for a single service. The PostgreSQL extra supports multiple
+replicas. Operators can configure tenant workspaces and role-based access.
+After an interrupted external call, the default recovery policy requires operator
+review. Replayable operations must declare their side effects.
+[Crash recovery](docs/durable-execution.md)
+[Deployment guide](docs/service.md) · [Refactor acceptance record](docs/architecture-refactor-status.md)
 
 ## Fastest Controlled Journey
 
-Requires Python 3.9+ and a new, unused workspace path. Clone the repository,
+Requires Python 3.10+ and a new, unused workspace path. Clone the repository,
 install from the checkout, and start the bundled example:
 
 ```bash
@@ -136,15 +138,13 @@ directories and directories already in use are refused before writes.
 skill2workflow ui --port 4173
 ```
 
-Open [the editor](http://127.0.0.1:4173/web/) or
-[the control-plane inspector](http://127.0.0.1:4173/web/control.html).
-The loopback UI bundles its LiteGraph assets locally and needs no CDN.
-Received a `.s2w` file? [Open its verified workflow in the editor](docs/workflow-bundles.md#open-a-received-bundle-in-the-editor).
+Open [the workspace](http://127.0.0.1:4173/web/). Load a bundled example,
+select a local SKILL.md or import a saved DSL or LiteGraph file. Edit nodes
+and connections in **Topology**, or edit the whole workflow in **Source**.
+Choose **Check input** to run a preflight against the draft. Use **Save DSL**
+and **Save graph** to download a pair that can be checked by the CLI.
+[Open a verified Bundle in the editor](docs/workflow-bundles.md#open-a-received-bundle-in-the-editor).
 
-Choose a local Skill and select **Compile SKILL**, inspect the draft and
-validate before publication. Compilation is not execution. The editor can
-check ephemeral, non-secret input, preserve newer drafts during imports and
-export allowlisted edits back through Workflow DSL validation.
 To see [which Skill lines record progress, wait for approval or attempt a
 request](docs/workflow-explanation.md#review-a-skill-before-saving-a-workflow),
 run `skill2workflow explain --skill SKILL.md --format text --execution-notes`.
@@ -209,14 +209,11 @@ input contracts and versions.
 | Diagnose and recover | [Service Doctor](docs/service-doctor.md), [run detail](docs/run-detail.md), [backup/restore](docs/backup-restore.md), [interrupted recovery](docs/interrupted-recovery.md) |
 | Extend integrations safely | [Connectors](docs/connectors.md), [credentials](docs/credential-boundary.md), [runtime policy](docs/runtime-policy.md) |
 
-Use SQLite for the self-hosted production boundary. JSON/JSONL remain available
-for local examples and evaluation. Business input is durable run data, not a
-credential store; secrets belong behind credential handles, not in Skills,
-Workflow DSL or shared fixtures.
-
-Cancellation is cooperative and cannot undo an in-flight external effect.
-Unknown effects require operator reconciliation, not automatic replay.
-Public ingress needs separately managed TLS and deployment review.
+Store business input in the workspace and keep secrets behind credential handles.
+Existing JSON workspaces can be imported into a fresh SQLite directory. Use
+`state-upgrade` for a legacy SQLite layout. External calls with uncertain
+side effects require operator reconciliation. Public ingress requires a TLS
+terminator. [Service guide](docs/service.md) · [Recovery behavior](docs/durable-execution.md)
 
 For a task-oriented route through all features, use the
 [documentation guide](docs/README.md); the [complete guide reference](docs/reference.md)
@@ -232,10 +229,10 @@ The approved five layers are:
 4. Durable Executor
 5. Enterprise Control Plane
 
-Published workflow versions are immutable. Run state, registry metadata and
-audit evidence use JSON/JSONL or SQLite; the graph and read-only reports do not
-override Workflow DSL. See the [DSL contract](docs/workflow-dsl-contract.md)
-and [compatibility policy](docs/workflow-dsl-compatibility.md).
+Published workflow versions are immutable. SQLite or PostgreSQL persists
+run checkpoints, events, approvals and audit evidence. The executor uses the
+published DSL to choose what runs next. [DSL contract](docs/workflow-dsl-contract.md) ·
+[Compatibility policy](docs/workflow-dsl-compatibility.md)
 
 ## Repository Layout
 
@@ -253,14 +250,11 @@ ROADMAP.md           Current maturity, goals and exit criteria
 
 ## Roadmap
 
-Current maturity: Self-hosted Beta, a self-hosted, single-tenant runtime for one team.
-Delivery Loops 1-285 are complete and preserved in the [history archive](docs/loops/history.md).
-Loop 40 completed a paid assisted Pilot, scoped to one live connector action
-([redacted evidence](docs/pilot-evidence/loop-40/), [pilot boundary](docs/controlled-live-pilot.md)).
-Unreleased DSL 0.2 adds decisions and structured Agent results. Next priorities
-are executable Skill coverage, a real Agent adapter, visual authoring and
-sustained Production Baseline evidence. See `ROADMAP.md` for the
-[current goals and exit criteria](ROADMAP.md).
+The project remains in Self-hosted Beta. This checkout adds DSL 0.3, structured
+model and MCP adapters, multi-replica execution and an offline topology editor.
+The roadmap tracks refactor acceptance and operational qualification.
+[Current goals](ROADMAP.md) · [Acceptance record](docs/architecture-refactor-status.md) ·
+[Completed loops 1–285](docs/loops/history.md) · [Loop 40 pilot evidence](docs/pilot-evidence/loop-40/)
 
 ## Community
 

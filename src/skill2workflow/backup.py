@@ -2,34 +2,41 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
 import hashlib
 import heapq
 import json
 import os
-import shutil
 import sqlite3
 import stat
 import tempfile
 import time
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional, Tuple
 
+from .security.safe_io import new_output_path
+from .persistence import schema
+from .security.safe_io import file_identity, read_stable_regular_file, stable_descriptor
 from ._directory_publish import publish_directory
-from ._json_values import unique_json_object
+from ._cursors import decode_cursor, encode_cursor
+from ._json_values import canonical_json_checksum, unique_json_object
 from ._sqlite_access import sqlite_connection
-from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES, read_workflow_artifact
+from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES, read_workflow_artifact_bytes
 from .state_layout import (
     CURRENT_STATE_LAYOUT_VERSION,
     LEGACY_STATE_LAYOUT_VERSION,
     STATE_LAYOUT_MARKER,
     inspect_state_layout,
+    database_names,
+    runtime_database,
+    read_state_layout_marker_bytes,
+    UNIFIED_DATABASE,
+    VERSIONED_LAYOUTS,
     validate_current_state_marker,
 )
-from .storage import verify_audit_integrity
+from .storage import _verify_audit_integrity_connection
 
 
 BACKUP_SCHEMA_VERSION = "skill2workflow-state-backup-0.1.0"
@@ -49,10 +56,6 @@ REMOTE_BACKUP_INVENTORY_PAGE_SCHEMA_VERSION = (
 MAX_BACKUP_LIST_ITEMS = 1000
 MAX_BACKUP_MANIFEST_BYTES = 16 * 1024 * 1024
 _BACKUP_CHUNK_BYTES = 1024 * 1024
-_BACKUP_READ_FLAGS = (
-    os.O_RDONLY | getattr(os, "O_BINARY", 0)
-    | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-)
 _BACKUP_DIR_FD = (
     os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
     and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
@@ -62,110 +65,23 @@ MAX_REMOTE_BACKUP_INVENTORY_ITEMS = 100
 MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS = 100
 STATE_LAYOUT_VERSION = CURRENT_STATE_LAYOUT_VERSION
 _DATABASES = ("control.sqlite3", "runs.sqlite3", "scheduler.sqlite3")
-_REQUIRED_TABLES = {
-    "control.sqlite3": {"workflow_versions", "audit_events"},
-    "runs.sqlite3": {"runs", "run_events"},
-    "scheduler.sqlite3": {
-        "recurring_schedules",
-        "schedule_dispatches",
-        "scheduler_leases",
-    },
-}
-_REQUIRED_COLUMNS = {
-    "control.sqlite3": {
-        "workflow_versions": {
-            "record_key", "workflow_id", "name", "version", "status", "checksum",
-            "artifact", "published_at", "deprecated_at", "record_json",
-        },
-        "audit_events": {
-            "sequence", "event_type", "workflow_id", "workflow_version", "run_id",
-            "timestamp", "payload_json",
-        },
-    },
-    "runs.sqlite3": {
-        "runs": {
-            "run_id", "workflow_id", "workflow_version", "status", "current_node",
-            "state_json", "updated_at",
-        },
-        "run_events": {
-            "run_id", "sequence", "event_type", "node_id", "timestamp", "payload_json",
-        },
-    },
-    "scheduler.sqlite3": {
-        "recurring_schedules": {"schedule_id", "definition_json", "updated_at"},
-        "schedule_dispatches": {
-            "dispatch_id", "schedule_id", "scheduled_for", "status", "owner_id",
-            "claim_expires_at", "record_json",
-        },
-        "scheduler_leases": {"lease_name", "owner_id", "expires_at"},
-    },
-}
-_OPTIONAL_COLUMNS = {
-    "control.sqlite3": {
-        "workflow_alias_index": {"workflow_id", "alias", "record_key"},
-        "trigger_idempotency": {
-            "workflow_id",
-            "workflow_version",
-            "idempotency_key",
-            "request_fingerprint",
-            "status",
-            "response_json",
-            "created_at",
-            "updated_at",
-        },
-    },
-    "runs.sqlite3": {
-        "trigger_run_bindings": {"request_fingerprint", "run_id", "workflow_id", "workflow_version"},
-        "run_deadline_index": {"run_id", "deadline_us"},
-        "run_cancellations": {
-            "run_id",
-            "requested_at",
-            "status",
-            "applied_at",
-        },
-        "run_executions": {
-            "run_id",
-            "owner_id",
-            "execution_id",
-            "status",
-            "claimed_at",
-            "updated_at",
-        },
-        "run_summaries": {
-            "run_id",
-            "workflow_id",
-            "workflow_version",
-            "status",
-            "current_node",
-            "event_count",
-            "node_result_count",
-            "updated_at",
-            "detail_projection_json",
-        },
-    },
-    "scheduler.sqlite3": {
-        "dispatch_trigger_bindings": {"dispatch_id", "workflow_id", "request_fingerprint"},
-        "recurring_schedule_revisions": {"schedule_id", "revision"},
-        "recurring_schedule_update_receipts": {
-            "sequence", "operation_id", "schedule_id", "previous_revision", "revision", "changed", "committed_at",
-        },
-        "recurring_schedule_summaries": {
-            "schedule_id",
-            "workflow_id",
-            "workflow_version",
-            "status",
-            "enabled",
-            "starts_at",
-            "next_run_at",
-            "interval_seconds",
-            "missed_run_policy",
-            "last_activity_at",
-            "last_scheduled_for",
-            "last_run_id",
-            "last_trigger_id",
-            "updated_at",
-        },
-    },
+# Historical split files need only the original tables. Validate newer
+# projections against the runtime schema whenever the file contains them.
+_BACKUP_TABLES = {
+    "control.sqlite3": (
+        {"workflow_versions", "audit_events"},
+        {"workflow_alias_index", "workflow_topology_counts", "trigger_idempotency"},
+    ),
+    "runs.sqlite3": (
+        {"runs", "run_events"},
+        {"trigger_run_bindings", "run_deadline_index", "run_cancellations", "run_executions", "run_summaries",
+         "run_workflow_documents", "run_checkpoint_workflows", "run_checkpoint_changes", "worker_jobs", "run_timers"},
+    ),
+    "scheduler.sqlite3": (
+        {"recurring_schedules", "schedule_dispatches", "scheduler_leases"},
+        {"dispatch_trigger_bindings", "recurring_schedule_revisions", "recurring_schedule_update_receipts",
+         "recurring_schedule_summaries"},
+    ),
 }
 _MANIFEST_KEYS = {
     "schema_version",
@@ -181,6 +97,32 @@ _MANIFEST_KEYS = {
 _FILE_KEYS = {"path", "kind", "size_bytes", "sha256"}
 
 
+def _backup_source(state_dir):
+    source = _existing_directory(state_dir, "state directory")
+    layout = inspect_state_layout(source)
+    if layout not in VERSIONED_LAYOUTS and layout != LEGACY_STATE_LAYOUT_VERSION:
+        raise ValueError("state backup requires initialized SQLite state")
+    files = _require_database_files(source, allow_missing_scheduler=layout == LEGACY_STATE_LAYOUT_VERSION, layout=layout)
+    return source, layout, files
+
+
+def _active_backup_lease(scheduler, now_epoch, *, require_stopped):
+    now = time.time() if now_epoch is None else float(now_epoch)
+    active = scheduler.execute("select 1 from scheduler_leases where expires_at > ? limit 1", (now,)).fetchone()
+    if active and require_stopped:
+        raise ValueError("state backup requires the service to be stopped; active scheduler lease found")
+    return bool(active)
+
+
+@contextmanager
+def _publish_backup_directory(destination, label, prefix):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{destination.name}.{prefix}-", dir=destination.parent) as temp:
+        staging = Path(temp)
+        yield staging
+        publish_directory(staging, destination, label)
+
+
 def inspect_state_backup_readiness(
     state_dir: Path,
     now_epoch: float = None,
@@ -188,33 +130,17 @@ def inspect_state_backup_readiness(
 ) -> Dict[str, object]:
     """Read and validate the complete offline state boundary without changing it."""
 
-    source = _existing_directory(state_dir, "state directory")
-    layout = inspect_state_layout(source)
-    if layout not in {CURRENT_STATE_LAYOUT_VERSION, LEGACY_STATE_LAYOUT_VERSION}:
-        raise ValueError("state backup requires initialized SQLite state")
-    source_databases = _require_database_files(
-        source,
-        allow_missing_scheduler=layout == LEGACY_STATE_LAYOUT_VERSION,
-    )
-    scheduler_synthesized = source_databases["scheduler.sqlite3"] is None
-    for database in _DATABASES:
+    source, layout, source_databases = _backup_source(state_dir)
+    scheduler_synthesized = source_databases.get("scheduler.sqlite3", False) is None
+    for database in source_databases:
         if database == "scheduler.sqlite3" and scheduler_synthesized:
             continue
         _validate_database(source / database, database)
-    current_epoch = time.time() if now_epoch is None else float(now_epoch)
-    active = None
+    active_lease = False
     if not scheduler_synthesized:
-        with sqlite_connection(source / "scheduler.sqlite3", mode="ro") as scheduler:
-            active = scheduler.execute(
-                "select count(*) from scheduler_leases where expires_at > ?",
-                (current_epoch,),
-            ).fetchone()
-    active_lease = bool(active and int(active[0]) > 0)
-    if require_stopped and active_lease:
-        raise ValueError(
-            "state backup requires the service to be stopped; active scheduler lease found"
-        )
-    with sqlite_connection(source / "control.sqlite3", mode="ro") as control:
+        with sqlite_connection(runtime_database(source, "scheduler.sqlite3"), mode="ro") as scheduler:
+            active_lease = _active_backup_lease(scheduler, now_epoch, require_stopped=require_stopped)
+    with sqlite_connection(runtime_database(source, "control.sqlite3"), mode="ro") as control:
         records = _iter_workflow_artifact_records(control)
         artifact_count = 0
         for relative_path, checksum in records:
@@ -224,7 +150,7 @@ def inspect_state_backup_readiness(
         "schema_version": BACKUP_SCHEMA_VERSION,
         "status": "ready",
         "state_layout_version": layout,
-        "database_count": len(_DATABASES),
+        "database_count": len(source_databases),
         "workflow_artifact_count": artifact_count,
         "active_scheduler_lease": active_lease,
         "scheduler_database_synthesized": scheduler_synthesized,
@@ -289,67 +215,45 @@ def create_state_backup(
     state_dir: Path,
     output_dir: Path,
     now_epoch: float = None,
+    *, online: bool = False,
 ) -> Dict[str, object]:
     """Create one verified owner-only snapshot while all SQLite writers are locked."""
 
-    source = _existing_directory(state_dir, "state directory")
-    source_layout = inspect_state_layout(source)
-    if source_layout not in {
-        CURRENT_STATE_LAYOUT_VERSION,
-        LEGACY_STATE_LAYOUT_VERSION,
-    }:
-        raise ValueError("state backup requires initialized SQLite state")
-    output = _new_path(output_dir, "backup output directory")
+    source, source_layout, source_databases = _backup_source(state_dir)
+    if online and source_layout != CURRENT_STATE_LAYOUT_VERSION:
+        raise ValueError("online backup requires a unified SQLite state layout")
+    output = new_output_path(output_dir, "backup output directory")
     if _is_within(output, source):
         raise ValueError("backup output directory must be outside the state directory")
-    source_databases = _require_database_files(
-        source,
-        allow_missing_scheduler=source_layout == LEGACY_STATE_LAYOUT_VERSION,
-    )
-    scheduler_synthesized = source_databases["scheduler.sqlite3"] is None
-    output.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(
-        tempfile.mkdtemp(prefix=f".{output.name}.tmp-", dir=str(output.parent))
-    )
-    staging.chmod(0o700)
-    completed = False
-    try:
+    scheduler_synthesized = source_databases.get("scheduler.sqlite3", False) is None
+    with _publish_backup_directory(output, "backup output directory", "tmp") as staging:
         with ExitStack() as stack:
-            guards = _lock_databases(
-                source,
-                stack,
-                source_databases,
-            )
-            scheduler = guards.get("scheduler.sqlite3")
-            current_epoch = time.time() if now_epoch is None else float(now_epoch)
-            active = (
-                scheduler.execute(
-                    "select count(*) from scheduler_leases where expires_at > ?",
-                    (current_epoch,),
-                ).fetchone()
-                if scheduler is not None
-                else None
-            )
-            if active and int(active[0]) > 0:
-                raise ValueError(
-                    "state backup requires the service to be stopped; active scheduler lease found"
-                )
-            artifact_records = _iter_workflow_artifact_records(guards["control.sqlite3"])
-            for database in _DATABASES:
+            # A unified WAL snapshot covers all three domains atomically.
+            # Legacy split backups still require a stopped, fenced source.
+            guards = ({} if online else
+                      _lock_databases(source, stack, source_databases))
+            scheduler = guards.get(UNIFIED_DATABASE) or guards.get("scheduler.sqlite3")
+            if scheduler is not None:
+                _active_backup_lease(scheduler, now_epoch, require_stopped=True)
+            for database in source_databases:
                 destination = staging / database
                 if database == "scheduler.sqlite3" and scheduler_synthesized:
                     _initialize_empty_scheduler_database(destination)
                 else:
                     _backup_database(source / database, destination, source_databases[database])
-                if database == "scheduler.sqlite3":
+                if database in ("scheduler.sqlite3", UNIFIED_DATABASE):
                     with closing(sqlite3.connect(destination)) as connection:
                         connection.execute("delete from scheduler_leases")
                         connection.commit()
                 _validate_database(destination, database)
                 destination.chmod(0o600)
-            for relative_path, checksum in artifact_records:
-                _copy_workflow_artifact(source, staging, relative_path, checksum)
-            if source_layout == CURRENT_STATE_LAYOUT_VERSION:
+            # Read the immutable artifact inventory from the same database
+            # snapshot that will be shipped, even if a publish races a backup.
+            catalog = UNIFIED_DATABASE if source_layout == CURRENT_STATE_LAYOUT_VERSION else "control.sqlite3"
+            with sqlite_connection(staging / catalog, mode="ro") as registry:
+                for relative_path, checksum in _iter_workflow_artifact_records(registry):
+                    _validate_workflow_artifact(source, relative_path, checksum, copy_to=staging)
+            if source_layout in VERSIONED_LAYOUTS:
                 _copy_state_layout_marker(source, staging)
             for database, identity in source_databases.items():
                 _require_source_database_identity(source / database, identity)
@@ -363,7 +267,7 @@ def create_state_backup(
             "state_layout_version": source_layout,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "storage": "sqlite",
-            "database_count": len(_DATABASES),
+            "database_count": len(source_databases),
             "workflow_artifact_count": workflow_count,
             "scheduler_leases_cleared": True,
             "scheduler_database_synthesized": scheduler_synthesized,
@@ -371,11 +275,6 @@ def create_state_backup(
         }
         _write_backup_manifest(staging / "manifest.json", manifest)
         report = _state_summary("created", _verify_backup_directory(staging))
-        publish_directory(staging, output, "backup output directory")
-        completed = True
-    finally:
-        if not completed and staging.exists():
-            shutil.rmtree(staging)
     return report
 
 
@@ -407,34 +306,8 @@ def list_state_backups(
         or scan_limit < 1
     ):
         raise ValueError("backup scan limit must be a positive integer")
-    parent = _existing_directory(parent_dir, "backup parent directory")
-    _require_owner_only_directory(parent, "backup parent directory")
-    selected = []
-    total = 0
-    for candidate in parent.iterdir():
-        if candidate.is_symlink() or not candidate.is_dir():
-            continue
-        total += 1
-        if scan_limit is not None and total > scan_limit:
-            break
-        metadata, sort_key = _backup_inventory_metadata(candidate)
-        item = (sort_key, candidate.name, metadata)
-        if len(selected) < limit:
-            heapq.heappush(selected, item)
-        elif sort_key > selected[0][0]:
-            heapq.heapreplace(selected, item)
-
-    backups = []
-    for _, name, metadata in sorted(selected, key=lambda item: item[0]):
-        candidate = parent / name
-        item = {"name": name, **metadata}
-        try:
-            manifest = _verify_backup_directory(candidate)
-            item.update(_backup_inventory_summary(manifest))
-            item["status"] = "valid"
-        except (OSError, sqlite3.Error, ValueError):
-            item["status"] = "invalid"
-        backups.append(item)
+    total, selected = _select_backups(parent_dir, limit, scan_limit=scan_limit)
+    backups = [{"name": path.name, **_checked_backup_item(path, metadata)} for _, path, metadata in reversed(selected)]
     return {
         "schema_version": BACKUP_LIST_SCHEMA_VERSION,
         "status": "ok",
@@ -460,39 +333,42 @@ def build_remote_backup_inventory(
     so this projection retains only integrity, age, layout, and size metadata.
     """
 
-    if (
-        isinstance(max_items, bool)
-        or not isinstance(max_items, int)
-        or not 1 <= max_items <= MAX_REMOTE_BACKUP_INVENTORY_ITEMS
-    ):
-        raise ValueError(
-            "remote backup inventory max_items must be an integer from 1 through "
-            f"{MAX_REMOTE_BACKUP_INVENTORY_ITEMS}"
-        )
-    inventory = list_state_backups(parent_dir, limit=max_items)
-    backups = []
-    for item in reversed(inventory["backups"]):
-        backups.append(
-            {
-                "status": str(item["status"]),
-                "created_at": str(item["created_at"]),
-                "state_layout_version": str(item["state_layout_version"]),
-                "workflow_artifact_count": int(item["workflow_artifact_count"]),
-                "file_count": int(item["file_count"]),
-                "total_bytes": int(item["total_bytes"]),
-            }
-        )
+    _remote_limit(max_items, MAX_REMOTE_BACKUP_INVENTORY_ITEMS, "remote backup inventory")
+    total, selected = _select_backups(parent_dir, max_items)
+    backups = [_checked_backup_item(path, metadata) for _, path, metadata in selected]
     return {
-        "schema_version": REMOTE_BACKUP_INVENTORY_SCHEMA_VERSION,
-        "status": "ok",
-        "total": int(inventory["total"]),
-        "backups": backups,
-        "window": {
-            "max_items": max_items,
-            "returned": len(backups),
-            "truncated": bool(inventory["window"]["truncated"]),
-        },
+        "schema_version": REMOTE_BACKUP_INVENTORY_SCHEMA_VERSION, "status": "ok",
+        "total": total, "backups": backups,
+        "window": {"max_items": max_items, "returned": len(backups), "truncated": total > len(backups)},
     }
+
+
+def _remote_limit(limit, maximum, label):
+    if type(limit) is not int or not 1 <= limit <= maximum:
+        raise ValueError(f"{label} max_items must be an integer from 1 through {maximum}")
+
+
+def _select_backups(parent_dir, limit, *, scan_limit=None, paged=False, before=None):
+    parent = _existing_directory(parent_dir, "backup parent directory")
+    _require_owner_only_directory(parent, "backup parent directory")
+    total = 0
+
+    def candidates():
+        nonlocal total
+        for path in parent.iterdir():
+            if path.is_symlink() or not path.is_dir():
+                continue
+            total += 1
+            if scan_limit is not None and total > scan_limit:
+                return
+            metadata, key = _backup_inventory_metadata(path)
+            if paged:
+                key = _remote_backup_inventory_order_key(path, key)
+            if before is None or key < before:
+                yield key, path, metadata
+
+    selected = heapq.nlargest(limit, candidates(), key=lambda item: (item[0], item[1].name))
+    return total, selected
 
 
 def build_remote_backup_inventory_page(
@@ -507,42 +383,12 @@ def build_remote_backup_inventory_page(
     filesystem path across the service boundary.
     """
 
-    if (
-        isinstance(max_items, bool)
-        or not isinstance(max_items, int)
-        or not 1 <= max_items <= MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS
-    ):
-        raise ValueError(
-            "remote backup inventory page max_items must be an integer from 1 through "
-            f"{MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS}"
-        )
+    _remote_limit(max_items, MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS, "remote backup inventory page")
     cursor_key = _decode_remote_backup_inventory_cursor(cursor)
-    parent = _existing_directory(parent_dir, "backup parent directory")
-    _require_owner_only_directory(parent, "backup parent directory")
-
-    selected = []
-    total = 0
-    for candidate in parent.iterdir():
-        if candidate.is_symlink() or not candidate.is_dir():
-            continue
-        total += 1
-        metadata, sort_key = _backup_inventory_metadata(candidate)
-        order_key = _remote_backup_inventory_order_key(candidate, sort_key)
-        if cursor_key is not None and order_key >= cursor_key:
-            continue
-        item = (order_key, candidate.name, metadata, candidate)
-        if len(selected) < max_items + 1:
-            heapq.heappush(selected, item)
-        elif (order_key, candidate.name) > (selected[0][0], selected[0][1]):
-            heapq.heapreplace(selected, item)
-
+    total, selected = _select_backups(parent_dir, max_items + 1, paged=True, before=cursor_key)
     has_more = len(selected) > max_items
-    selected = sorted(selected, key=lambda item: (item[0], item[1]), reverse=True)
     selected = selected[:max_items]
-    backups = [
-        _redacted_remote_backup_item(candidate, metadata)
-        for _, _, metadata, candidate in selected
-    ]
+    backups = [_checked_backup_item(path, metadata) for _, path, metadata in selected]
     next_cursor = ""
     if has_more and selected:
         next_cursor = _encode_remote_backup_inventory_cursor(selected[-1][0])
@@ -561,24 +407,11 @@ def build_remote_backup_inventory_page(
     }
 
 
-def _redacted_remote_backup_item(
-    candidate: Path, metadata: Dict[str, object]
-) -> Dict[str, object]:
-    item = dict(metadata)
+def _checked_backup_item(path, metadata):
     try:
-        manifest = _verify_backup_directory(candidate)
-        item.update(_backup_inventory_summary(manifest))
-        item["status"] = "valid"
-    except (OSError, sqlite3.Error, ValueError):
-        item["status"] = "invalid"
-    return {
-        "status": str(item["status"]),
-        "created_at": str(item["created_at"]),
-        "state_layout_version": str(item["state_layout_version"]),
-        "workflow_artifact_count": int(item["workflow_artifact_count"]),
-        "file_count": int(item["file_count"]),
-        "total_bytes": int(item["total_bytes"]),
-    }
+        return {"status": "valid", **_inventory_verified_summary(path)}
+    except (OSError, ValueError, sqlite3.Error):
+        return {**metadata, "status": "invalid"}
 
 
 def _remote_backup_inventory_order_key(
@@ -598,35 +431,13 @@ def _encode_remote_backup_inventory_cursor(
     value: Tuple[int, str, str]
 ) -> str:
     rank, sort_value, name_digest = value
-    raw = json.dumps(
-        {"rank": rank, "sort_value": sort_value, "name_digest": name_digest},
-        ensure_ascii=True,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return encode_cursor({"rank": rank, "sort_value": sort_value, "name_digest": name_digest})
 
 
-def _decode_remote_backup_inventory_cursor(
-    cursor: str,
-) -> Optional[Tuple[int, str, str]]:
-    if not isinstance(cursor, str):
-        raise ValueError("remote backup inventory cursor is invalid")
-    normalized = cursor
-    if not normalized:
+def _decode_remote_backup_inventory_cursor(cursor):
+    if cursor == "":
         return None
-    if len(normalized) > 512 or any(
-        character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-        for character in normalized
-    ):
-        raise ValueError("remote backup inventory cursor is invalid")
-    try:
-        raw = base64.urlsafe_b64decode(normalized + "=" * (-len(normalized) % 4))
-        value = json.loads(raw.decode("utf-8"))
-    except (binascii.Error, UnicodeDecodeError, ValueError, json.JSONDecodeError) as error:
-        raise ValueError("remote backup inventory cursor is invalid") from error
-    if not isinstance(value, dict) or set(value) != {"rank", "sort_value", "name_digest"}:
-        raise ValueError("remote backup inventory cursor is invalid")
+    value = decode_cursor(cursor, keys={"rank", "sort_value", "name_digest"}, label="remote backup inventory")
     rank = value.get("rank")
     sort_value = value.get("sort_value")
     name_digest = value.get("name_digest")
@@ -701,7 +512,7 @@ def build_backup_retention_plan(
     base = {
         "schema_version": BACKUP_RETENTION_PLAN_SCHEMA_VERSION,
         "storage": "filesystem",
-        "policy_sha256": _policy_checksum(normalized),
+        "policy_sha256": canonical_json_checksum(normalized),
         "expire_before": normalized["retention"]["expire_before"],
         "minimum_keep": normalized["retention"]["minimum_keep"],
         "inventory": inventory["window"],
@@ -830,20 +641,12 @@ def restore_state_backup(backup_dir: Path, state_dir: Path, *, require_clean_run
         raise ValueError("require_clean_run_audit must be a boolean")
     backup = _existing_directory(backup_dir, "backup directory")
     manifest = _verify_backup_directory(backup)
-    if require_clean_run_audit and manifest["state_layout_version"] != CURRENT_STATE_LAYOUT_VERSION:
+    if require_clean_run_audit and manifest["state_layout_version"] not in VERSIONED_LAYOUTS:
         raise ValueError("restore run audit check requires current SQLite layout; destination not published")
-    destination = _new_path(state_dir, "restore state directory")
+    destination = new_output_path(state_dir, "restore state directory")
     if _is_within(destination, backup):
         raise ValueError("restore state directory must be outside the backup directory")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(
-        tempfile.mkdtemp(
-            prefix=f".{destination.name}.restore-", dir=str(destination.parent)
-        )
-    )
-    staging.chmod(0o700)
-    completed = False
-    try:
+    with _publish_backup_directory(destination, "restore state directory", "restore") as staging:
         for entry in manifest["files"]:
             relative = PurePosixPath(str(entry["path"]))
             target = staging.joinpath(*relative.parts)
@@ -866,11 +669,6 @@ def restore_state_backup(backup_dir: Path, state_dir: Path, *, require_clean_run
                 raise ValueError("restore run audit check unavailable; destination not published") from None
             if not clean:
                 raise ValueError("restore found run audit differences; destination not published")
-        publish_directory(staging, destination, "restore state directory")
-        completed = True
-    finally:
-        if not completed and staging.exists():
-            shutil.rmtree(staging)
     return _state_summary("restored", manifest)
 
 
@@ -880,18 +678,37 @@ def _lock_databases(
     source_databases: Dict[str, Optional[Tuple[int, int]]],
 ):
     guards = {}
-    for name in ("scheduler.sqlite3", "control.sqlite3", "runs.sqlite3"):
+    for name in ((UNIFIED_DATABASE,) if UNIFIED_DATABASE in source_databases else
+                 ("scheduler.sqlite3", "control.sqlite3", "runs.sqlite3")):
         path = state_dir / name
         identity = source_databases[name]
         _require_source_database_identity(path, identity)
         if identity is None:
             continue
+        wal = path.with_name(path.name + "-wal")
+        try:
+            preserve_wal = wal.stat().st_size > 0
+        except FileNotFoundError:
+            preserve_wal = False
+        no_checkpoint = getattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", None)
+        # Older Python builds lack sqlite3_db_config. Keep a read-only snapshot
+        # until the writer closes so SQLite cannot obtain its final exclusive lock.
+        if preserve_wal and no_checkpoint is None:
+            reader = stack.enter_context(closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)))
         connection = stack.enter_context(closing(sqlite3.connect(
             path.as_uri() + "?mode=rw", uri=True, timeout=5,
         )))
         _require_source_database_identity(path, identity)
+        # The fencing handle only locks the source. Closing the last read/write
+        # handle would otherwise merge its WAL into the rollback copy on Linux.
+        if preserve_wal and no_checkpoint is not None:
+            connection.setconfig(no_checkpoint, True)
         connection.execute("begin immediate")
-        _require_tables(connection, name)
+        if preserve_wal and no_checkpoint is None:
+            reader.execute("begin")
+            reader.execute("select count(*) from sqlite_schema").fetchone()
+        for domain in (_DATABASES if name == UNIFIED_DATABASE else (name,)):
+            _require_tables(connection, domain)
         _require_source_database_identity(path, identity)
         guards[name] = connection
     return guards
@@ -924,65 +741,16 @@ def _backup_database(
         _require_source_database_identity(source_path, identity)
         with closing(sqlite3.connect(destination_path)) as destination:
             source.backup(destination)
+            # Ship a single independent file, including every committed WAL
+            # frame. Read-only backup verification must not need sidecars.
+            destination.execute("pragma journal_mode=delete")
         _require_source_database_identity(source_path, identity)
 
 
-def _initialize_empty_scheduler_database(path: Path) -> None:
-    with closing(sqlite3.connect(path)) as connection:
-        connection.execute(
-            """
-            create table recurring_schedules (
-                schedule_id text primary key,
-                definition_json text not null,
-                updated_at text not null
-            )
-            """
-        )
-        connection.execute(
-            """
-            create table schedule_dispatches (
-                dispatch_id text primary key,
-                schedule_id text not null,
-                scheduled_for text not null,
-                status text not null,
-                owner_id text not null,
-                claim_expires_at real not null,
-                record_json text not null,
-                unique(schedule_id, scheduled_for)
-            )
-            """
-        )
-        connection.execute(
-            """
-            create table scheduler_leases (
-                lease_name text primary key,
-                owner_id text not null,
-                expires_at real not null
-            )
-            """
-        )
-        connection.execute(
-            """
-            create table recurring_schedule_summaries (
-                schedule_id text primary key,
-                workflow_id text not null,
-                workflow_version text not null,
-                status text not null,
-                enabled integer not null,
-                starts_at text not null,
-                next_run_at text not null,
-                interval_seconds integer not null,
-                missed_run_policy text not null,
-                last_activity_at text not null,
-                last_scheduled_for text not null,
-                last_run_id text not null,
-                last_trigger_id text not null,
-                updated_at text not null,
-                foreign key (schedule_id) references recurring_schedules(schedule_id) on delete cascade
-            )
-            """
-        )
-        connection.commit()
+def _initialize_empty_scheduler_database(path):
+    from .schedules import RecurringScheduleStore
+    with closing(sqlite3.connect(path)) as connection, connection:
+        RecurringScheduleStore.initialize_schema(connection)
 
 
 def _iter_workflow_artifact_records(connection):
@@ -1004,31 +772,11 @@ def _iter_workflow_artifact_records(connection):
         yield path, checksum
 
 
-def _workflow_artifact_records(connection) -> List[Tuple[str, str]]:
-    """Return the compatibility list form for callers that need all records."""
-
-    return list(_iter_workflow_artifact_records(connection))
-
-
-def _copy_workflow_artifact(
-    source_root: Path,
-    target_root: Path,
-    relative_path: str,
-    expected_checksum: str,
-) -> None:
-    source, relative = _validate_workflow_artifact(
-        source_root, relative_path, expected_checksum
-    )
-    target = target_root.joinpath(*relative.parts)
-    _make_owner_only_parents(target_root, relative)
-    shutil.copyfile(source, target)
-    target.chmod(0o600)
-
-
 def _validate_workflow_artifact(
     source_root: Path,
     relative_path: str,
     expected_checksum: str,
+    *, copy_to: Path = None,
 ):
     relative = _safe_relative_path(
         relative_path, expected_prefix="workflows", expected_suffix=".json"
@@ -1037,24 +785,28 @@ def _validate_workflow_artifact(
     _require_regular_no_symlink(source, "workflow artifact")
     _require_no_symlink_components(source_root, relative)
     try:
-        payload = read_workflow_artifact(source)
+        raw = read_workflow_artifact_bytes(source)
+        payload = json.loads(raw.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError("workflow artifact is not valid UTF-8 JSON") from error
-    if _json_checksum(payload) != expected_checksum:
+    if canonical_json_checksum(payload) != expected_checksum:
         raise ValueError("workflow artifact checksum does not match control state")
-    return source, relative
+    if copy_to is not None:
+        _make_owner_only_parents(copy_to, relative)
+        target = copy_to.joinpath(*relative.parts)
+        target.write_bytes(raw)
+        target.chmod(0o600)
 
 
 def _copy_state_layout_marker(source_root: Path, target_root: Path) -> None:
-    validate_current_state_marker(source_root)
-    source = source_root / STATE_LAYOUT_MARKER
     target = target_root / STATE_LAYOUT_MARKER
-    shutil.copyfile(source, target)
+    target.write_bytes(read_state_layout_marker_bytes(source_root / STATE_LAYOUT_MARKER))
     target.chmod(0o600)
 
 
 def _manifest_entries(root: Path) -> List[Dict[str, object]]:
-    paths = [root / name for name in _DATABASES]
+    databases = database_names(inspect_state_layout(root))
+    paths = [root / name for name in databases]
     if (root / STATE_LAYOUT_MARKER).exists():
         paths.append(root / STATE_LAYOUT_MARKER)
     paths.extend(sorted((root / "workflows").rglob("*.json")) if (root / "workflows").exists() else [])
@@ -1066,7 +818,7 @@ def _manifest_entries(root: Path) -> List[Dict[str, object]]:
                 "path": relative,
                 "kind": (
                     "sqlite"
-                    if relative in _DATABASES
+                    if relative in databases
                     else "state_layout"
                     if relative == STATE_LAYOUT_MARKER
                     else "workflow_artifact"
@@ -1096,13 +848,13 @@ def _verify_backup_directory(backup: Path) -> Dict[str, object]:
             workflow_paths.add(path_text)
         else:
             state_layout_paths.add(path_text)
-    if database_paths != set(_DATABASES):
-        raise ValueError("backup manifest must contain exactly the three SQLite databases")
+    if database_paths != set(database_names(manifest["state_layout_version"])):
+        raise ValueError("backup manifest database files do not match its layout")
     if len(workflow_paths) != manifest["workflow_artifact_count"]:
         raise ValueError("backup workflow artifact count does not match manifest")
     expected_layout_paths = (
         {STATE_LAYOUT_MARKER}
-        if manifest["state_layout_version"] == CURRENT_STATE_LAYOUT_VERSION
+        if manifest["state_layout_version"] in VERSIONED_LAYOUTS
         else set()
     )
     if state_layout_paths != expected_layout_paths:
@@ -1138,7 +890,7 @@ def _open_backup_directory(path, parent_fd=None):
         os.close(fd)
 
 
-def _verify_backup_tree(backup: Path, declared: Dict[PurePosixPath, Dict[str, object]]) -> None:
+def _verify_backup_tree(backup: Path, declared, *, identities=None) -> None:
     """Walk only directories implied by the manifest and stop on the first extra."""
     root = PurePosixPath(".")
     expected = {root: {"manifest.json": False}}
@@ -1150,6 +902,9 @@ def _verify_backup_tree(backup: Path, declared: Dict[PurePosixPath, Dict[str, ob
 
     def check(directory: PurePosixPath, fd=None):
         children = expected[directory]
+        if identities is not None:
+            info = os.fstat(fd) if fd is not None else (backup / directory).lstat()
+            identities.append((str(directory), file_identity(info)))
         with os.scandir(fd if fd is not None else backup / directory) as entries:
             for entry in entries:
                 is_directory = children.pop(entry.name, None)
@@ -1162,6 +917,8 @@ def _verify_backup_tree(backup: Path, declared: Dict[PurePosixPath, Dict[str, ob
                             check(child, child_fd)
                 elif is_directory is not False or not entry.is_file(follow_symlinks=False):
                     raise ValueError("backup directory contains undeclared or missing files")
+                elif identities is not None:
+                    identities.append((str(directory / entry.name), file_identity(entry.stat(follow_symlinks=False))))
         if children:
             raise ValueError("backup directory contains undeclared or missing files")
 
@@ -1170,6 +927,29 @@ def _verify_backup_tree(backup: Path, declared: Dict[PurePosixPath, Dict[str, ob
             check(root, fd)
     else:
         check(root)
+
+
+def _inventory_fingerprint(backup):
+    manifest = _read_backup_manifest(backup)
+    declared = [_validate_file_entry(entry) for entry in manifest["files"]]
+    identities = []
+    _verify_backup_tree(backup, declared, identities=identities)
+    digest = hashlib.sha256()
+    for record in sorted(identities):
+        digest.update(json.dumps(record, ensure_ascii=True).encode())
+    return digest.digest()
+
+
+@lru_cache(maxsize=128)
+def _verified_inventory_summary(backup, fingerprint):
+    summary = _backup_inventory_summary(_verify_backup_directory(backup))
+    if _inventory_fingerprint(backup) != fingerprint:
+        raise ValueError("backup changed during inventory verification")
+    return summary
+
+
+def _inventory_verified_summary(backup):
+    return _verified_inventory_summary(backup, _inventory_fingerprint(backup))
 
 
 def _stream_backup_member(
@@ -1184,7 +964,6 @@ def _stream_backup_member(
                 for name in relative.parts[:-1]:
                     directory_fd = stack.enter_context(_open_backup_directory(name, directory_fd))
                 name = relative.name
-                before = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
             else:
                 directory_fd, name = None, path
                 if backup.is_symlink():
@@ -1192,45 +971,21 @@ def _stream_backup_member(
                 _require_owner_only_directory(backup, "backup directory")
                 _require_no_symlink_components(backup, relative)
                 _require_owner_only_parent_directories(backup, relative)
-                before = path.lstat()
-        except OSError as error:
-            raise ValueError(changed) from error
-        if not stat.S_ISREG(before.st_mode):
-            raise ValueError("backup file must be a regular non-symlink file")
-        if stat.S_IMODE(before.st_mode) & 0o077:
-            raise ValueError("backup file must not be accessible by group or others")
-        if before.st_size != size:
-            raise ValueError(f"backup file size mismatch: {relative}")
-        identity = _backup_file_identity(before)
-        try:
-            fd = os.open(name, _BACKUP_READ_FLAGS, dir_fd=directory_fd)
-        except OSError as error:
-            raise ValueError(changed) from error
-        stack.callback(os.close, fd)
-        if _backup_file_identity(os.fstat(fd)) != identity:
-            raise ValueError(changed)
-
-        remaining = size
-        while remaining:
-            chunk = os.read(fd, min(_BACKUP_CHUNK_BYTES, remaining))
-            if not chunk:
+            fd, observed = stack.enter_context(stable_descriptor(name, "backup file", dir_fd=directory_fd))
+            if observed != size:
+                raise ValueError(f"backup file size mismatch: {relative}")
+            remaining = size
+            while remaining:
+                chunk = os.read(fd, min(_BACKUP_CHUNK_BYTES, remaining))
+                if not chunk:
+                    raise ValueError(changed)
+                consume(chunk)
+                remaining -= len(chunk)
+            if os.read(fd, 1) or backup.is_symlink() or not os.path.samestat(os.fstat(fd), path.lstat()):
                 raise ValueError(changed)
-            consume(chunk)
-            remaining -= len(chunk)
-        if os.read(fd, 1):
-            raise ValueError(changed)
-        if backup.is_symlink():
-            raise ValueError(changed)
-        _require_no_symlink_components(backup, relative)
-        try:
-            unchanged = (
-                _backup_file_identity(os.fstat(fd)) == identity
-                and _backup_file_identity(path.lstat()) == identity
-            )
+            _require_no_symlink_components(backup, relative)
         except OSError as error:
             raise ValueError(changed) from error
-        if not unchanged:
-            raise ValueError(changed)
 
 
 def _verify_backup_member(backup: Path, relative: PurePosixPath, entry: Dict[str, object]) -> None:
@@ -1251,15 +1006,12 @@ def _validate_manifest_shape(manifest: object) -> None:
         raise ValueError("backup manifest has an invalid shape")
     if manifest.get("schema_version") != BACKUP_SCHEMA_VERSION:
         raise ValueError(f"backup schema_version must be {BACKUP_SCHEMA_VERSION}")
-    if manifest.get("state_layout_version") not in (
-        CURRENT_STATE_LAYOUT_VERSION,
-        LEGACY_STATE_LAYOUT_VERSION,
-    ):
+    if manifest.get("state_layout_version") not in (*VERSIONED_LAYOUTS, LEGACY_STATE_LAYOUT_VERSION):
         raise ValueError("backup state_layout_version is unsupported")
     if manifest.get("storage") != "sqlite":
         raise ValueError("backup storage must be sqlite")
-    if type(manifest.get("database_count")) is not int or manifest["database_count"] != 3:
-        raise ValueError("backup database_count must be 3")
+    if type(manifest.get("database_count")) is not int or manifest["database_count"] != len(database_names(manifest["state_layout_version"])):
+        raise ValueError("backup database_count does not match the layout")
     if type(manifest.get("workflow_artifact_count")) is not int or manifest["workflow_artifact_count"] < 0:
         raise ValueError("backup workflow_artifact_count must be a non-negative integer")
     if manifest.get("scheduler_leases_cleared") is not True:
@@ -1267,7 +1019,7 @@ def _validate_manifest_shape(manifest: object) -> None:
     if type(manifest.get("scheduler_database_synthesized")) is not bool:
         raise ValueError("backup scheduler_database_synthesized must be a boolean")
     if (
-        manifest.get("state_layout_version") == CURRENT_STATE_LAYOUT_VERSION
+        manifest.get("state_layout_version") in VERSIONED_LAYOUTS
         and manifest["scheduler_database_synthesized"]
     ):
         raise ValueError("current-layout backup cannot claim a synthesized scheduler database")
@@ -1283,7 +1035,7 @@ def _validate_file_entry(entry: object) -> PurePosixPath:
     kind = entry.get("kind")
     if kind == "sqlite":
         relative = _safe_relative_path(path)
-        if relative.as_posix() not in _DATABASES:
+        if relative.as_posix() not in (*_DATABASES, UNIFIED_DATABASE):
             raise ValueError("unsafe backup path")
     elif kind == "workflow_artifact":
         relative = _safe_relative_path(
@@ -1319,30 +1071,35 @@ def _validate_runtime_state(
     actual_layout = inspect_state_layout(root)
     if actual_layout != expected_layout:
         raise ValueError("backup state layout marker does not match manifest")
-    if actual_layout == CURRENT_STATE_LAYOUT_VERSION:
+    if actual_layout in VERSIONED_LAYOUTS:
         validate_current_state_marker(root)
-    for database in _DATABASES:
+    for database in database_names(actual_layout):
         _validate_database(root / database, database)
-    with sqlite_connection(root / "scheduler.sqlite3", mode="ro") as connection:
+    with sqlite_connection(runtime_database(root, "scheduler.sqlite3"), mode="ro") as connection:
         leases = connection.execute("select count(*) from scheduler_leases").fetchone()
         if leases and int(leases[0]) != 0:
             raise ValueError("backup scheduler lease table must be empty")
     remaining = set(expected_artifacts) if expected_artifacts is not None else None
-    with sqlite_connection(root / "control.sqlite3", mode="ro") as connection:
+    with sqlite_connection(runtime_database(root, "control.sqlite3"), mode="ro") as connection:
+        if actual_layout == CURRENT_STATE_LAYOUT_VERSION and schema.has_table(connection, "run_checkpoint_changes"):
+            invalid = connection.execute("""with heads as (
+                select run_id,min(revision) as first,max(revision) as last,count(*) as revisions
+                from run_checkpoint_changes group by run_id)
+                select 1 from heads h join run_checkpoint_changes c on c.run_id=h.run_id and c.revision=h.last
+                left join run_checkpoint_workflows w on w.run_id=h.run_id
+                where h.first!=1 or h.last!=h.revisions or c.kind not in ('workflow','events','document')
+                    or (c.kind='workflow' and (w.digest is null or w.digest!=c.workflow_digest))
+                    or (c.kind!='document' and c.event_sequence!=(
+                        select count(*) from run_events e where e.run_id=h.run_id)) limit 1""").fetchone()
+            if invalid:
+                raise ValueError("backup run checkpoint history is inconsistent")
         records = _iter_workflow_artifact_records(connection)
         for relative_path, expected_checksum in records:
             if remaining is not None:
                 if relative_path not in remaining:
                     raise ValueError("backup workflow artifacts do not match control state")
                 remaining.remove(relative_path)
-            path = root.joinpath(*PurePosixPath(relative_path).parts)
-            _require_regular_no_symlink(path, "workflow artifact")
-            try:
-                payload = read_workflow_artifact(path)
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-                raise ValueError("workflow artifact is not valid UTF-8 JSON") from error
-            if _json_checksum(payload) != expected_checksum:
-                raise ValueError("workflow artifact checksum does not match control state")
+            _validate_workflow_artifact(root, relative_path, expected_checksum)
     if remaining:
         raise ValueError("backup workflow artifacts do not match control state")
 
@@ -1354,9 +1111,12 @@ def _validate_database(path: Path, name: str) -> None:
             integrity = connection.execute("pragma integrity_check").fetchone()
             if not integrity or str(integrity[0]).lower() != "ok":
                 raise ValueError(f"SQLite integrity check failed: {name}")
-            _require_tables(connection, name)
-            if name == "control.sqlite3":
-                audit_result = verify_audit_integrity(path)
+            if name == UNIFIED_DATABASE and connection.execute("pragma foreign_key_check").fetchone():
+                raise ValueError(f"SQLite foreign key check failed: {name}")
+            for domain in (_DATABASES if name == UNIFIED_DATABASE else (name,)):
+                _require_tables(connection, domain)
+            if name in ("control.sqlite3", UNIFIED_DATABASE):
+                audit_result = _verify_audit_integrity_connection(connection)
                 if audit_result.get("status") == "invalid":
                     raise ValueError("SQLite audit integrity check failed")
     except sqlite3.Error as error:
@@ -1381,46 +1141,20 @@ def _require_empty_synthesized_scheduler(path: Path) -> None:
 
 
 def _require_tables(connection, name: str) -> None:
-    rows = connection.execute(
-        "select name from sqlite_master where type = 'table'"
-    ).fetchall()
-    names = {str(row[0]) for row in rows}
-    missing = _REQUIRED_TABLES[name] - names
-    if missing:
+    names = set(schema.table_names(connection))
+    required, optional = _BACKUP_TABLES[name]
+    if required - names:
         raise ValueError(f"SQLite database is missing required tables: {name}")
-    for table, required_columns in _REQUIRED_COLUMNS[name].items():
-        columns = {
-            str(row[1])
-            for row in connection.execute(f'pragma table_info("{table}")').fetchall()
-        }
-        if name == "control.sqlite3" and table == "audit_events":
-            audit_columns = {
-                *required_columns,
-                "prev_digest",
-                "digest",
-            }
-            if columns not in {frozenset(required_columns), frozenset(audit_columns)}:
-                raise ValueError(f"SQLite table has an incompatible layout: {name}:{table}")
-            continue
-        if columns != required_columns:
-            raise ValueError(f"SQLite table has an incompatible layout: {name}:{table}")
-    for table, required_columns in _OPTIONAL_COLUMNS.get(name, {}).items():
-        if table not in names:
-            continue
-        columns = {
-            str(row[1])
-            for row in connection.execute(f'pragma table_info("{table}")').fetchall()
-        }
-        if (
-            name == "runs.sqlite3"
-            and table == "run_summaries"
-            and columns == required_columns - {"detail_projection_json"}
-        ):
-            # A pre-detail-projection backup is still a valid optional
-            # summary layout; opening it with the current runtime upgrades the
-            # projection in place before serving detail reads.
-            continue
-        if columns != required_columns:
+    for table in (required | optional) & names:
+        columns = set(schema.column_names(connection, table))
+        expected = schema.reference_columns()[table]
+        layouts = [expected]
+        if table == "audit_events":
+            layouts.append(expected - {"prev_digest", "digest"})
+        elif table == "run_summaries":
+            # Restoring older backups rebuilds the missing dashboard projections.
+            layouts.extend((expected - {"snapshot_errors_json"}, expected - {"detail_projection_json", "snapshot_errors_json"}))
+        if columns not in layouts:
             raise ValueError(f"SQLite table has an incompatible layout: {name}:{table}")
     if name == "runs.sqlite3" and "run_executions" in names:
         _validate_run_execution_ledger(connection, has_cancellations="run_cancellations" in names)
@@ -1502,11 +1236,12 @@ def _validate_legacy_terminal_tickets(connection, has_cancellations: bool) -> No
 def _require_database_files(
     state_dir: Path,
     allow_missing_scheduler: bool = False,
+    *, layout: str = LEGACY_STATE_LAYOUT_VERSION,
 ) -> Dict[str, Optional[Tuple[int, int]]]:
     """Validate the source and record identities for subsequent backup checks."""
 
     identities = {}
-    for name in _DATABASES:
+    for name in database_names(layout):
         try:
             identity = _source_database_identity(state_dir / name)
         except OSError as error:
@@ -1580,15 +1315,6 @@ def _existing_directory(path: Path, label: str) -> Path:
     return value.resolve()
 
 
-def _new_path(path: Path, label: str) -> Path:
-    value = Path(path).expanduser()
-    absolute = value if value.is_absolute() else Path.cwd() / value
-    resolved = absolute.resolve(strict=False)
-    if resolved.exists() or absolute.is_symlink():
-        raise ValueError(f"{label} must not already exist")
-    return resolved
-
-
 def _require_regular_no_symlink(path: Path, label: str) -> None:
     try:
         details = path.lstat()
@@ -1622,21 +1348,6 @@ def _file_checksum(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def _policy_checksum(policy: Dict[str, object]) -> str:
-    payload = json.dumps(
-        policy,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
-
-
-def _json_checksum(value: object) -> str:
-    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _aware_timestamp(value: object, label: str) -> str:
@@ -1707,51 +1418,15 @@ def _write_backup_manifest(path: Path, manifest: Dict[str, object]) -> None:
     path.chmod(0o600)
 
 
-def _backup_file_identity(info: os.stat_result) -> tuple:
-    return (
-        info.st_dev, info.st_ino, info.st_mode, info.st_size,
-        info.st_mtime_ns, info.st_ctime_ns,
-    )
-
-
-def _read_manifest_bytes(path: Path) -> bytearray:
+def _read_manifest_bytes(path: Path) -> bytes:
     try:
-        before = path.lstat()
-    except OSError as error:
+        return read_stable_regular_file(path, label="backup manifest", max_bytes=MAX_BACKUP_MANIFEST_BYTES,
+                                        oversized_message=f"backup manifest exceeds {MAX_BACKUP_MANIFEST_BYTES} bytes",
+                                        preserve_os_errors=True)
+    except FileNotFoundError as error:
         raise ValueError("backup manifest is missing") from error
-    if not stat.S_ISREG(before.st_mode):
-        raise ValueError("backup manifest must be a regular non-symlink file")
-    if stat.S_IMODE(before.st_mode) & 0o077:
-        raise ValueError("backup manifest must not be accessible by group or others")
-    _require_manifest_size(before.st_size)
-    identity = _backup_file_identity(before)
-    changed = "backup manifest changed or could not be read safely"
-    # A regular file replaced by a FIFO between lstat and open must not
-    # block the verifier or the service's read-only inventory endpoint.
-    try:
-        descriptor = os.open(path, _BACKUP_READ_FLAGS)
-        try:
-            if _backup_file_identity(os.fstat(descriptor)) != identity:
-                raise ValueError(changed)
-            payload = bytearray()
-            while len(payload) <= MAX_BACKUP_MANIFEST_BYTES:
-                remaining = MAX_BACKUP_MANIFEST_BYTES + 1 - len(payload)
-                chunk = os.read(descriptor, min(64 * 1024, remaining))
-                if not chunk:
-                    break
-                payload.extend(chunk)
-            _require_manifest_size(len(payload))
-            if (
-                len(payload) != before.st_size
-                or _backup_file_identity(os.fstat(descriptor)) != identity
-                or _backup_file_identity(path.lstat()) != identity
-            ):
-                raise ValueError(changed)
-        finally:
-            os.close(descriptor)
     except OSError as error:
-        raise ValueError(changed) from error
-    return payload
+        raise ValueError("backup manifest changed or could not be read safely") from error
 
 
 def _manifest_integer(value: str) -> int:

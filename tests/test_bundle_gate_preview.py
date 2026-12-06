@@ -70,6 +70,70 @@ def _routes(*, cycle=False):
 
 
 class BundleGatePreviewTests(TestCase):
+    def test_approval_preview_follows_parallel_iteration_and_decision_routes(self):
+        from skill2workflow.gate_preview import gate_effects
+        from tests.test_dag_runner import dag
+        review = {"current_node": "approve", "workflow_id": "fan", "workflow_version": "1"}
+        for kind, ids in (("parallel", ["left", "right"]), ("for_each", ["left"])):
+            flow = dag(kind)
+            flow["nodes"][0]["on_success"] = "approve"
+            flow["nodes"].append({"id": "approve", "title": "Approve", "type": "human_gate",
+                                  "on_success": "choose", "on_failure": "failure"})
+            flow["nodes"].append({"id": "choose", "title": "Choose", "type": "decision", "default": "end",
+                                  "branches": [{"when": {"path": "/input/go", "equals": True},
+                                                "to": "collect"}]})
+            flow["edges"][0]["to"] = "approve"
+            for src, target in (("approve", "choose"), ("approve", "failure"), ("choose", "collect"), ("choose", "end")):
+                label = ("branch_0" if target == "collect" else "default") if src == "choose" else "next"
+                flow["edges"].append({"id": src + "_" + target, "from": src, "to": target, "label": label})
+            from skill2workflow.compiler import validate_workflow_structured
+            self.assertEqual(validate_workflow_structured(flow), [])
+            with self.subTest(kind=kind):
+                branches = gate_effects(flow, review)
+                self.assertEqual([row["node_id"] for row in branches["approve"]["connector_nodes"]], ids)
+                self.assertEqual(branches["approve"]["may_repeat_nodes"], kind == "for_each")
+                self.assertEqual(branches["reject"]["connector_nodes"], [])
+
+    def test_parallel_continuation_waits_for_a_gate_in_every_required_branch(self):
+        from skill2workflow.gate_preview import gate_effects
+        from tests.test_dag_runner import dag
+        flow = dag()
+        flow["nodes"][0].update(type="human_gate", on_failure="failure")
+        flow["edges"].append({"id": "decline", "from": "start", "to": "failure"})
+        left, join = flow["nodes"][2], flow["nodes"][4]
+        left.update(type="human_gate")
+        del left["connector"]
+        join.update(type="tool_call", connector={"id": "downstream", "kind": "tool"})
+        review = {"current_node": "start", "workflow_id": "fan", "workflow_version": "1"}
+        branch = gate_effects(flow, review)["approve"]
+        self.assertEqual(branch["next_gates"], ["left"])
+        self.assertEqual([item["node_id"] for item in branch["connector_nodes"]], ["right"])
+        self.assertNotIn("completed", branch["terminal_states"])
+
+    def test_child_definition_and_compensation_are_explicit_in_effects_and_selected_http_checks(self):
+        from skill2workflow.gate_preview import gate_effects, render_gate_effect_lines, require_gate_http_ready, GateHttpRequestBlocked
+        from tests.test_dag_runner import dag
+        flow = dag()
+        review = {"current_node": "gate", "workflow_id": "fan", "workflow_version": "1"}
+        gate = {"type": "human_gate", "id": "gate", "title": "Gate", "on_success": "collect", "on_failure": "failure"}
+        flow["nodes"][0]["on_success"] = "gate"
+        flow["edges"][0]["to"] = "gate"
+        flow["nodes"].append(gate)
+        flow["edges"] += [{"id": "gate_" + target, "from": "gate", "to": target} for target in ("collect", "failure")]
+        left = flow["nodes"][2]
+        left.update(type="sub_workflow", workflow_id="child", version="1")
+        del left["connector"]
+        branches = gate_effects(flow, review)
+        self.assertEqual(branches["approve"]["referenced_workflows"], [{"node_id": "left", "role": "sub_workflow"}])
+        self.assertNotIn("referenced_workflows", branches["reject"])
+        require_gate_http_ready(flow, review, approved=False, saved_input={})
+        with self.assertRaisesRegex(GateHttpRequestBlocked, "approve"):
+            require_gate_http_ready(flow, review, approved=True, saved_input={})
+        left["compensation"] = {"workflow_id": "undo", "version": "1"}
+        branches = gate_effects(flow, review)
+        self.assertEqual(branches["reject"]["referenced_workflows"], [{"node_id": "left", "role": "compensation"}])
+        self.assertIn("Possible compensation at left", "\n".join(render_gate_effect_lines(branches)))
+
     def test_opt_in_http_checks_use_saved_input_and_only_this_gates_connectors(self):
         for backend in ("json", "sqlite"):
             with self.subTest(backend=backend), TemporaryDirectory() as temp:

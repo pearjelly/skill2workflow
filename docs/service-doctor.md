@@ -210,3 +210,5 @@ fixed check ordering, nonzero failure exits, unsafe permission detection, busy
 address detection, and value redaction.
 Use a dedicated work directory outside the checkout. The drill refuses unmarked
 contents; `--no-reset` still requires a path that does not exist.
+
+For configured workspaces, Doctor checks private access keys and pinned OIDC keys, tenant state and credential directories, adapter profiles, and notification policies. The report groups failures under the existing auth, credentials and state check IDs. These checks read local configuration without invoking providers or creating a tenant database.

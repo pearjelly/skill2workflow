@@ -82,8 +82,17 @@ def _file_version(info):
     return (info.st_dev, info.st_ino, info.st_nlink, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def publish_new_file(staged: Path, destination: Path) -> None:
+def publish_new_file(staged: Path, destination: Path, *, prefer_rename: bool = False) -> None:
     """Install a complete sibling file only at a free name. Caller cleans up staging."""
+    if prefer_rename:
+        # Unlinking the temporary name after link() updates the published inode's
+        # ctime. Immutable artifact readers validate that timestamp during reads.
+        try:
+            _rename_noreplace(staged, destination)
+            return
+        except OSError as error:
+            if error.errno not in _UNSUPPORTED:
+                raise
     try:
         os.link(staged, destination)
         return

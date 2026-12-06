@@ -8,6 +8,15 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ### Added
 
+- Workflow DSL 0.3 adds parallel execution, bounded iteration, published sub-workflows,
+  compensation, durable waits and structured approval forms with authenticated voters.
+- The ASGI service supports isolated workspaces, role-based keys, optional OIDC,
+  SSE, OpenTelemetry and pooled PostgreSQL replicas. SQLite workspaces use a single WAL
+  database. Operators can copy legacy SQLite state or import a JSON workspace into a new directory.
+- The packaged offline editor supports topology changes, preflight, publishing and
+  approval. Native model and MCP adapters support operator-configured providers.
+  [Execution guide](docs/durable-execution.md) · [Refactor acceptance](docs/architecture-refactor-status.md)
+
 - Quickstart can bind a reviewed preview to the exact Skill, compiled workflow,
   business input and workspace settings. A changed preview is refused before
   the workspace is created; matching runs still wait for human approval.

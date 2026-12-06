@@ -134,7 +134,7 @@ class QuickstartExecutionNotesTests(TestCase):
             base = ["quickstart", "--root", str(root), "--skill", str(Path(temporary) / "missing.SKILL.md")]
             for options in ([], ["--format", "text"], ["--dry-run"], ["--dry-run", "--format", "json"]):
                 with self.subTest(options=options), \
-                        patch("skill2workflow.cli._load_command_dependencies") as load, \
+                        patch("skill2workflow._cli_runtime.import_module") as load, \
                         patch("skill2workflow.quickstart.read_skill_text") as reading, \
                         patch("skill2workflow.quickstart._provision_service_workspace") as provision:
                     status, text, errors = _cli(*base, *options, "--execution-notes")
