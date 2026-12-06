@@ -10,6 +10,23 @@ from skill2workflow.cli import main
 
 
 class GroupedCLITests(TestCase):
+    def test_flat_and_grouped_commands_install_the_same_callable(self):
+        from skill2workflow.cli import _build_command_parser, _command_parser
+        from skill2workflow.command_groups import grouped_arguments
+        commands = (
+            ["example-skill"], ["example-input"], ["skills", "rehearse", "two-stage-http"],
+            ["state", "backup-readiness", "--state-dir", "."],
+            ["bundles", "explain", "fixture.s2w"], ["bundle-service-release-preflight", "fixture.s2w",
+             "--service-url", "http://127.0.0.1:1", "--auth-token-file", "token"],
+        )
+        for spelling in commands:
+            with self.subTest(spelling=spelling):
+                argv = grouped_arguments(spelling)
+                full = _command_parser().parse_args(argv)
+                console = _build_command_parser(argv[0]).parse_args(argv)
+                self.assertTrue(callable(getattr(full, "func", None)))
+                self.assertEqual(full.func, console.func)
+
     def test_release_modes_verify_bundle_before_input_token_or_state(self):
         import json
         from skill2workflow.bundles import create_workflow_bundle

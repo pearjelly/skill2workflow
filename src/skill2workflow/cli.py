@@ -71,24 +71,10 @@ class _ConsoleRoot(argparse.ArgumentParser):
         return _command_parser().format_usage()
 
 
-_HANDLER_ALIASES = {
-    "bundle-explain": "explain",
-    "bundle-preflight": "preflight",
-    "authoring-publish": "publish",
-    "bundle-publish": "publish",
-}
-_INLINE_COMMANDS = {"example-input", "example-skill", "rehearse", "backup-readiness"}
-
-
 def _command_handler(command):
-    if command.name in _INLINE_COMMANDS:
-        return None
     if command.operation:
         return _invoke_operation
-    name = _HANDLER_ALIASES.get(command.name, command.name)
-    if "release_action" in command.defaults:
-        name = "service-release"
-    return globals()["cmd_" + name.replace("-", "_")]
+    return globals()["cmd_" + (command.handler or command.name).replace("-", "_")]
 
 
 def _build_command_parser(command_hint=None) -> argparse.ArgumentParser:
@@ -128,33 +114,35 @@ def _main(argv=None) -> int:
     for rejects, message in COMMANDS[args.command].refusals:
         if rejects(args):
             parser.error(message)
-    if args.command == "backup-readiness":
-        return _local_backup_readiness(args.state_dir, output_format=args.format)
-    if args.command in {"example-skill", "example-input"}:
-        if args.name is None:
-            print("\n".join(EXAMPLE_SKILL_NAMES if args.command == "example-skill" else sorted(EXAMPLE_INPUTS)))
-            return 0
-        if args.command == "example-input":
-            source = json.dumps(EXAMPLE_INPUTS[args.name], indent=2) + "\n"
-        else:
-            from .example_skills import read_example_skill
-            source = read_example_skill(args.name)
-        output = getattr(sys.stdout, "buffer", None)
-        if output is None:
-            sys.stdout.write(source)
-        else:
-            output.write(source.encode("utf-8"))
-        return 0
-    if args.command == "rehearse":
-        if args.example == "http-action-flow":
-            from .rehearsal_action import rehearse_http_action
-            return rehearse_http_action(sys.stdin, sys.stdout, sys.stderr, ready=args.provider_result != "not-ready")
-        if args.example == "http-operation-retry":
-            from .rehearsal_retry import rehearse_operation_retry
-            return rehearse_operation_retry(sys.stdin, sys.stdout, sys.stderr)
-        from .rehearsal import rehearse_two_stage
-        return rehearse_two_stage(sys.stdin, sys.stdout, sys.stderr)
     return args.func(args)
+
+
+def cmd_example_skill(args):
+    if args.name is None:
+        print("\n".join(EXAMPLE_SKILL_NAMES if args.command == "example-skill" else sorted(EXAMPLE_INPUTS)))
+        return 0
+    if args.command == "example-input":
+        source = json.dumps(EXAMPLE_INPUTS[args.name], indent=2) + "\n"
+    else:
+        from .example_skills import read_example_skill
+        source = read_example_skill(args.name)
+    output = getattr(sys.stdout, "buffer", None)
+    if output is None:
+        sys.stdout.write(source)
+    else:
+        output.write(source.encode("utf-8"))
+    return 0
+
+
+def cmd_rehearse(args):
+    if args.example == "http-action-flow":
+        from .rehearsal_action import rehearse_http_action
+        return rehearse_http_action(sys.stdin, sys.stdout, sys.stderr, ready=args.provider_result != "not-ready")
+    if args.example == "http-operation-retry":
+        from .rehearsal_retry import rehearse_operation_retry
+        return rehearse_operation_retry(sys.stdin, sys.stdout, sys.stderr)
+    from .rehearsal import rehearse_two_stage
+    return rehearse_two_stage(sys.stdin, sys.stdout, sys.stderr)
 
 
 def cmd_compile(args: argparse.Namespace) -> int:
@@ -746,11 +734,7 @@ def cmd_service_wait(args: argparse.Namespace) -> int:
         service_url, timeout_seconds=args.timeout_seconds, poll_interval_seconds=args.poll_interval_seconds))
 
 
-def cmd_service_workflow_preflight(args):
-    return _remote_workflow_preflight(args)
-
-
-def _remote_workflow_preflight(args, *, candidate=False):
+def cmd_service_workflow_preflight(args, *, candidate=False):
     try:
         workflow = _workflow_candidate(args) if candidate else None
         check = _PreflightOperands(args)
@@ -770,7 +754,7 @@ def _remote_workflow_preflight(args, *, candidate=False):
 
 def cmd_service_release(args):
     if args.http_request_checks:
-        return _remote_workflow_preflight(args, candidate=True)
+        return cmd_service_workflow_preflight(args, candidate=True)
     return _service_action(lambda: runtime.post_workflow_release_preflight(
         args.service_url, args.auth_token_file, _workflow_candidate(args)))
 
@@ -1297,16 +1281,16 @@ def _state_action(kind, callback) -> int:
         return _failure(f"state {kind} operation failed")
 
 
-def _local_backup_readiness(state_dir: Path, *, output_format: str = "json") -> int:
+def cmd_backup_readiness(args) -> int:
     from .backup import build_state_backup_readiness_report, render_state_backup_readiness_text
 
     try:
-        report = build_state_backup_readiness_report(state_dir)
+        report = build_state_backup_readiness_report(args.state_dir)
     except (ValueError, OSError, sqlite3.Error):
         return _failure("backup readiness unavailable", 2)
     except KeyboardInterrupt:
         return _failure("backup readiness interrupted", 130)
-    return _report(report, render_state_backup_readiness_text if output_format == "text" else None, success=("backup_allowed", True))
+    return _report(report, render_state_backup_readiness_text if args.format == "text" else None, success=("backup_allowed", True))
 
 
 def _workspace_action(callback, kind, *, interrupt=False, diagnostic=str) -> int:

@@ -5,9 +5,22 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from skill2workflow.service_bootstrap import _pin_workspace
+from tests.support.cli import invoke_cli
 
 
 class WorkspaceOwnershipChecks:
+    def assert_uncertain_cli(self, command, stage, error, exit_code, *messages):
+        root = self.root / "private-path-canary"
+        with patch("skill2workflow.service_bootstrap._pin_workspace", return_value=None), \
+                patch(stage, side_effect=error("private-error-canary")):
+            status, output, diagnostic = invoke_cli(command, "--root", root)
+        self.assertEqual((status, output), (exit_code, ""))
+        self.assertTrue((root / "secrets/ingress-token").is_file())
+        for message in ("workspace cleanup could not be confirmed", *messages):
+            self.assertIn(message, diagnostic)
+        for private in ("private-path-canary", "private-error-canary"):
+            self.assertNotIn(private, diagnostic)
+
     def test_publication_failure_keeps_replacement_directory_or_symlink(self):
         for use_symlink in (False, True):
             with self.subTest(symlink=use_symlink), TemporaryDirectory() as temporary:

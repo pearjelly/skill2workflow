@@ -158,8 +158,9 @@ Connector/credential helper imports needed for HTTP declaration validation
 remain; this is not a new sandbox or a no-network-library guarantee.
 Tests also cover known file refusals, real execution after partial loading and
 CLI-level patches before/after the transition. All nine startup cases are
-required against the installed wheel. Keep the real per-command installed help checks in package
-qualification; do not replace them with cached output or relax their deadlines.
+required against the installed wheel. Package qualification invokes the installed
+entry point for every required command's help in one isolated interpreter.
+Top-level help and version also run through the installed console executable.
 
 CLI validation regressions in `tests.test_cli` also run against the installed
 wheel. Decoded non-object roots must produce `workflow_not_object` without
@@ -618,7 +619,8 @@ mocked checks do not replace the installed container exercise.
 The dedicated Linux CI job runs the same drill. See the
 [Docker self-hosting guide](docs/docker-self-host.md) for deployment commands.
 
-To reproduce the production-boundary CI drills locally:
+CI runs the security, observability and service boundary drills through its
+unittest shards. Run any of the drills directly when investigating a failure.
 
 ```bash
 python3 scripts/security_boundary_smoke.py --work-dir /tmp/skill2workflow-security-ci

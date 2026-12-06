@@ -1425,6 +1425,10 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ### Fixed
 
+- Audit evidence export checks that the staged JSON file still matches the
+  descriptor it wrote before publishing. A substituted staging file causes
+  export to fail.
+
 - The editor now shows line breaks in imported HTTP URLs instead of displaying
   a different, apparently valid address. Removing the break updates the draft
   and both exports; a newly pasted multiline URL is not silently joined or saved.

@@ -4,16 +4,16 @@ import os
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
 from unittest.mock import patch
 
 from tests.support.workspace_ownership import WorkspaceOwnershipChecks
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.quickstart import initialize_quickstart_workspace
 from tests.support.cli import invoke_cli
+from tests.support.state import StateWorkspaceTestCase
 
 
-class InstalledQuickstartTests(WorkspaceOwnershipChecks, TestCase):
+class InstalledQuickstartTests(WorkspaceOwnershipChecks, StateWorkspaceTestCase):
     publication_target = "skill2workflow.quickstart.LocalControlPlane.publish_workflow"
     publication_error = ValueError
 
@@ -56,73 +56,70 @@ class InstalledQuickstartTests(WorkspaceOwnershipChecks, TestCase):
     def test_quickstart_waiting_gate_survives_guarded_backup_before_first_service(self):
         from skill2workflow.backup import create_state_backup, restore_state_backup, verify_state_backup
 
-        with TemporaryDirectory() as temporary:
-            parent = Path(temporary)
-            result = initialize_quickstart_workspace(parent / 'quickstart', port=0,
-                                                    trigger_input={'record': 'business-input-canary'},
-                                                    token_factory=lambda: 'q' * 48)
-            state = Path(result['state_dir'])
-            control = LocalControlPlane(state, storage='sqlite')
-            original_run = control.get_run(result['run_id'])
-            original_workflow = control.get_workflow(result['workflow_id'], result['workflow_version'])
+        parent = self.root
+        result = initialize_quickstart_workspace(parent / 'quickstart', port=0,
+                                                trigger_input={'record': 'business-input-canary'},
+                                                token_factory=lambda: 'q' * 48)
+        state = Path(result['state_dir'])
+        control = LocalControlPlane(state, storage='sqlite')
+        original_run = control.get_run(result['run_id'])
+        original_workflow = control.get_workflow(result['workflow_id'], result['workflow_version'])
 
-            def durable_files():
-                return {p.relative_to(state): p.read_bytes() for p in state.rglob('*') if p.is_file()
-                        and not p.name.endswith('-shm') and (not p.name.endswith('-wal') or p.stat().st_size)}
+        def durable_files():
+            return {p.relative_to(state): p.read_bytes() for p in state.rglob('*') if p.is_file()
+                    and not p.name.endswith('-shm') and (not p.name.endswith('-wal') or p.stat().st_size)}
 
-            before = durable_files()
-            backup = parent / 'backup'
-            create_state_backup(state, backup)
-            self.assertEqual(verify_state_backup(backup)['status'], 'valid')
-            restored = parent / 'restored'
-            self.assertEqual(restore_state_backup(backup, restored, require_clean_run_audit=True)['status'], 'restored')
-            copy = LocalControlPlane(restored, storage='sqlite')
-            self.assertEqual(copy.get_run(result['run_id']), original_run)
-            self.assertEqual(copy.get_workflow(result['workflow_id'], result['workflow_version']), original_workflow)
-            self.assertEqual(len(copy.list_runs()), 1)
-            self.assertFalse(any(event['type'] == 'human_gate_resumed' for event in original_run['events']))
-            self.assertEqual(durable_files(), before)
-            self.assertEqual(control.get_run(result['run_id'])['status'], 'waiting')
+        before = durable_files()
+        backup = parent / 'backup'
+        create_state_backup(state, backup)
+        self.assertEqual(verify_state_backup(backup)['status'], 'valid')
+        restored = parent / 'restored'
+        self.assertEqual(restore_state_backup(backup, restored, require_clean_run_audit=True)['status'], 'restored')
+        copy = LocalControlPlane(restored, storage='sqlite')
+        self.assertEqual(copy.get_run(result['run_id']), original_run)
+        self.assertEqual(copy.get_workflow(result['workflow_id'], result['workflow_version']), original_workflow)
+        self.assertEqual(len(copy.list_runs()), 1)
+        self.assertFalse(any(event['type'] == 'human_gate_resumed' for event in original_run['events']))
+        self.assertEqual(durable_files(), before)
+        self.assertEqual(control.get_run(result['run_id'])['status'], 'waiting')
 
     def test_quickstart_scheduler_initialization_failure_cleans_owned_workspace(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary) / 'quickstart'
-            with patch('skill2workflow.quickstart.RecurringScheduleStore',
-                       side_effect=OSError('private-scheduler-canary')), \
-                    patch.object(LocalControlPlane, 'publish_workflow', autospec=True,
-                                 side_effect=LocalControlPlane.publish_workflow) as publish:
-                status, output, error = invoke_cli('quickstart', '--root', str(root), '--port', '0')
-            self.assertEqual((status, output), (1, ''))
-            self.assertIn('quickstart operation failed', error)
-            self.assertNotIn('private-scheduler-canary', error)
-            publish.assert_not_called()
-            self.assertFalse(root.exists())
+        root = self.root / 'quickstart'
+        with patch('skill2workflow.quickstart.RecurringScheduleStore',
+                   side_effect=OSError('private-scheduler-canary')), \
+                patch.object(LocalControlPlane, 'publish_workflow', autospec=True,
+                             side_effect=LocalControlPlane.publish_workflow) as publish:
+            status, output, error = invoke_cli('quickstart', '--root', str(root), '--port', '0')
+        self.assertEqual((status, output), (1, ''))
+        self.assertIn('quickstart operation failed', error)
+        self.assertNotIn('private-scheduler-canary', error)
+        publish.assert_not_called()
+        self.assertFalse(root.exists())
 
     def test_quickstart_refuses_workspace_replaced_during_scheduler_initialization(self):
         from skill2workflow.schedules import RecurringScheduleStore
 
-        with TemporaryDirectory() as temporary:
-            parent = Path(temporary).resolve()
-            root, moved = parent / 'quickstart', parent / 'moved'
-            def initialize_then_replace(state_dir):
-                store = RecurringScheduleStore(state_dir)
-                root.rename(moved)
-                root.mkdir()
-                (root / 'keep.txt').write_text('unrelated-data', encoding='utf-8')
-                return store
+        parent = self.root.resolve()
+        root, moved = parent / 'quickstart', parent / 'moved'
+        def initialize_then_replace(state_dir):
+            store = RecurringScheduleStore(state_dir)
+            root.rename(moved)
+            root.mkdir()
+            (root / 'keep.txt').write_text('unrelated-data', encoding='utf-8')
+            return store
 
-            with patch('skill2workflow.quickstart.RecurringScheduleStore', new=initialize_then_replace), \
-                    patch.object(LocalControlPlane, 'publish_workflow', autospec=True,
-                                 side_effect=LocalControlPlane.publish_workflow) as publish:
-                status, output, error = invoke_cli('quickstart', '--root', str(root), '--port', '0')
-            self.assertEqual((status, output), (1, ''))
-            publish.assert_not_called()
-            self.assertEqual({p.name for p in root.iterdir()}, {'keep.txt'})
-            self.assertEqual((root / 'keep.txt').read_text(), 'unrelated-data')
-            self.assertTrue((moved / 'state/state.sqlite3').is_file())
-            self.assertTrue((moved / 'secrets/ingress-token').is_file())
-            self.assertIn('workspace cleanup could not be confirmed', error)
-            self.assertNotIn(str(root), error)
+        with patch('skill2workflow.quickstart.RecurringScheduleStore', new=initialize_then_replace), \
+                patch.object(LocalControlPlane, 'publish_workflow', autospec=True,
+                             side_effect=LocalControlPlane.publish_workflow) as publish:
+            status, output, error = invoke_cli('quickstart', '--root', str(root), '--port', '0')
+        self.assertEqual((status, output), (1, ''))
+        publish.assert_not_called()
+        self.assertEqual({p.name for p in root.iterdir()}, {'keep.txt'})
+        self.assertEqual((root / 'keep.txt').read_text(), 'unrelated-data')
+        self.assertTrue((moved / 'state/state.sqlite3').is_file())
+        self.assertTrue((moved / 'secrets/ingress-token').is_file())
+        self.assertIn('workspace cleanup could not be confirmed', error)
+        self.assertNotIn(str(root), error)
 
     def test_input_qualification_receiver_starts_without_reverse_dns(self):
         from scripts.skill2workflow_testing.quickstart_smoke import _qualify_input_quickstart
@@ -153,158 +150,121 @@ class InstalledQuickstartTests(WorkspaceOwnershipChecks, TestCase):
         from scripts.quickstart_input_smoke import INPUT_CHECKS
         from scripts.skill2workflow_testing.quickstart_smoke import _run_installed_quickstart
 
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            token = root / "ingress.token"
-            token.write_text("local-test-token")
-            unexpected = ["skill2workflow", "control-run", "other"]
-            initialized = {"state_dir": str(root), "config_file": str(root / "service.json"), "token_file": str(token),
-                           "run_id": "one", "operator_commands": {"inspect_run": unexpected}}
-            def invoke(argv, **kwargs):
-                _, command, *args = argv
-                if command == "quickstart":
-                    workspace = Path(args[args.index("--root") + 1])
-                    if workspace.name == "custom-quickstart":
-                        (workspace / "example").mkdir(parents=True)
-                        (workspace / "example" / "workflow.json").write_text("{}")
-                    report = initialized
-                elif command == "control-run" and args[0] == "one":
-                    report = {"current_node": "gate", "events": [{"type": "human_gate_waiting", "node_id": "gate"}]}
-                else:
-                    self.fail("unexpected CLI handoff executed")
-                return subprocess.CompletedProcess(argv, 0, json.dumps(report), "")
+        root = self.root
+        token = root / "ingress.token"
+        token.write_text("local-test-token")
+        unexpected = ["skill2workflow", "control-run", "other"]
+        initialized = {"state_dir": str(root), "config_file": str(root / "service.json"), "token_file": str(token),
+                       "run_id": "one", "operator_commands": {"inspect_run": unexpected}}
+        def invoke(argv, **kwargs):
+            _, command, *args = argv
+            if command == "quickstart":
+                workspace = Path(args[args.index("--root") + 1])
+                if workspace.name == "custom-quickstart":
+                    (workspace / "example").mkdir(parents=True)
+                    (workspace / "example" / "workflow.json").write_text("{}")
+                report = initialized
+            elif command == "control-run" and args[0] == "one":
+                report = {"current_node": "gate", "events": [{"type": "human_gate_waiting", "node_id": "gate"}]}
+            else:
+                self.fail("unexpected CLI handoff executed")
+            return subprocess.CompletedProcess(argv, 0, json.dumps(report), "")
 
-            with patch("subprocess.run", side_effect=invoke):
-                with self.assertRaisesRegex(RuntimeError, "^quickstart evidence checks failed$"):
-                    _run_installed_quickstart(root, {"console_script": "installed-cli",
-                                                     "quickstart_input_checks": dict.fromkeys(INPUT_CHECKS, True)})
+        with patch("subprocess.run", side_effect=invoke):
+            with self.assertRaisesRegex(RuntimeError, "^quickstart evidence checks failed$"):
+                _run_installed_quickstart(root, {"console_script": "installed-cli",
+                                                 "quickstart_input_checks": dict.fromkeys(INPUT_CHECKS, True)})
 
     def test_quickstart_warns_when_cleanup_cannot_be_confirmed(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary) / 'private-path-canary'
-            with patch('skill2workflow.service_bootstrap._pin_workspace', return_value=None), \
-                 patch('skill2workflow.quickstart.LocalControlPlane.publish_workflow',
-                       side_effect=OSError('private-error-canary')):
-                status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
-            self.assertEqual(status, 1)
-            self.assertEqual(stdout, '')
-            self.assertIn('quickstart operation failed', stderr)
-            self.assertIn('workspace cleanup could not be confirmed', stderr)
-            self.assertIn('ingress secret', stderr)
-            self.assertNotIn('private-path-canary', stderr)
-            self.assertNotIn('private-error-canary', stderr)
-            self.assertTrue((root / 'secrets' / 'ingress-token').is_file())
+        self.assert_uncertain_cli("quickstart", self.publication_target, OSError, 1,
+                                  "quickstart operation failed", "ingress secret")
 
     def test_quickstart_reports_unconfirmed_bootstrap_cleanup(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary) / 'private-path-canary'
-            with patch('skill2workflow.service_bootstrap._pin_workspace', return_value=None), \
-                 patch('skill2workflow.service_bootstrap.os.replace', side_effect=OSError('private-error-canary')):
-                status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
-            self.assertEqual(status, 1)
-            self.assertIn('workspace cleanup could not be confirmed', stderr)
-            self.assertNotIn('private-path-canary', stderr)
-            self.assertNotIn('private-error-canary', stderr)
-            self.assertTrue((root / 'secrets' / 'ingress-token').exists())
+        self.assert_uncertain_cli("quickstart", "skill2workflow.service_bootstrap.os.replace", OSError, 1)
 
     def test_quickstart_preinitialization_refusal_has_no_cleanup_warning(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary) / 'existing'
-            root.mkdir()
-            status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
-            self.assertEqual(status, 1)
-            self.assertNotIn('workspace cleanup could not be confirmed', stderr)
+        root = self.root / 'existing'
+        root.mkdir()
+        status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
+        self.assertEqual(status, 1)
+        self.assertNotIn('workspace cleanup could not be confirmed', stderr)
 
     def test_quickstart_value_error_keeps_message_and_warns_about_residual_workspace(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary) / 'workspace'
-            with patch('skill2workflow.service_bootstrap._pin_workspace', return_value=None), \
-                 patch('skill2workflow.quickstart.LocalControlPlane.publish_workflow',
-                       side_effect=ValueError('publication refused')):
-                status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
-            self.assertEqual(status, 1)
-            self.assertTrue(stderr.startswith('publication refused\n'))
-            self.assertIn('workspace cleanup could not be confirmed', stderr)
+        root = self.root / 'workspace'
+        with patch('skill2workflow.service_bootstrap._pin_workspace', return_value=None), \
+             patch('skill2workflow.quickstart.LocalControlPlane.publish_workflow',
+                   side_effect=ValueError('publication refused')):
+            status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
+        self.assertEqual(status, 1)
+        self.assertTrue(stderr.startswith('publication refused\n'))
+        self.assertIn('workspace cleanup could not be confirmed', stderr)
 
     def test_quickstart_refuses_a_replacement_at_the_service_bootstrap_handoff(self):
-        with TemporaryDirectory() as temporary:
-            parent = Path(temporary).resolve()
-            root, moved = parent / 'quickstart', parent / 'moved'
-            chmod = os.chmod
+        parent = self.root.resolve()
+        root, moved = parent / 'quickstart', parent / 'moved'
+        chmod = os.chmod
 
-            def replace_after_config(path, mode, *args, **kwargs):
-                chmod(path, mode, *args, **kwargs)
-                if Path(path) == root / 'config' / 'service.json':
-                    root.rename(moved)
-                    root.mkdir()
-                    (root / 'keep.txt').write_text('unrelated-data', encoding='utf-8')
-
-            with patch('skill2workflow.service_bootstrap.os.chmod', side_effect=replace_after_config), \
-                 patch('skill2workflow.quickstart.LocalControlPlane.publish_workflow',
-                       side_effect=OSError('private-publication-error')) as publish:
-                status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
-            self.assertEqual((root / 'keep.txt').read_text(encoding='utf-8'), 'unrelated-data')
-            self.assertEqual({entry.name for entry in root.iterdir()}, {'keep.txt'})
-            self.assertTrue((moved / 'secrets' / 'ingress-token').is_file())
-            publish.assert_not_called()
-            self.assertEqual((status, stdout), (1, ''))
-            self.assertIn('workspace cleanup could not be confirmed', stderr)
-            self.assertNotIn(str(root), stderr)
-
-    def test_quickstart_does_not_report_success_if_initial_run_moves_the_root(self):
-        with TemporaryDirectory() as temporary:
-            parent = Path(temporary).resolve()
-            root, moved = parent / 'quickstart', parent / 'moved'
-            run = LocalControlPlane.run_published_workflow
-
-            def move_after_run(control, *args, **kwargs):
-                result = run(control, *args, **kwargs)
+        def replace_after_config(path, mode, *args, **kwargs):
+            chmod(path, mode, *args, **kwargs)
+            if Path(path) == root / 'config' / 'service.json':
                 root.rename(moved)
                 root.mkdir()
                 (root / 'keep.txt').write_text('unrelated-data', encoding='utf-8')
-                return result
 
-            with patch.object(LocalControlPlane, 'run_published_workflow', new=move_after_run):
-                status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
-            self.assertEqual((status, stdout), (1, ''))
-            self.assertEqual({entry.name for entry in root.iterdir()}, {'keep.txt'})
-            self.assertTrue((moved / 'state' / 'state.sqlite3').is_file())
-            self.assertIn('workspace cleanup could not be confirmed', stderr)
+        with patch('skill2workflow.service_bootstrap.os.chmod', side_effect=replace_after_config), \
+             patch('skill2workflow.quickstart.LocalControlPlane.publish_workflow',
+                   side_effect=OSError('private-publication-error')) as publish:
+            status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
+        self.assertEqual((root / 'keep.txt').read_text(encoding='utf-8'), 'unrelated-data')
+        self.assertEqual({entry.name for entry in root.iterdir()}, {'keep.txt'})
+        self.assertTrue((moved / 'secrets' / 'ingress-token').is_file())
+        publish.assert_not_called()
+        self.assertEqual((status, stdout), (1, ''))
+        self.assertIn('workspace cleanup could not be confirmed', stderr)
+        self.assertNotIn(str(root), stderr)
+
+    def test_quickstart_does_not_report_success_if_initial_run_moves_the_root(self):
+        parent = self.root.resolve()
+        root, moved = parent / 'quickstart', parent / 'moved'
+        run = LocalControlPlane.run_published_workflow
+
+        def move_after_run(control, *args, **kwargs):
+            result = run(control, *args, **kwargs)
+            root.rename(moved)
+            root.mkdir()
+            (root / 'keep.txt').write_text('unrelated-data', encoding='utf-8')
+            return result
+
+        with patch.object(LocalControlPlane, 'run_published_workflow', new=move_after_run):
+            status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
+        self.assertEqual((status, stdout), (1, ''))
+        self.assertEqual({entry.name for entry in root.iterdir()}, {'keep.txt'})
+        self.assertTrue((moved / 'state' / 'state.sqlite3').is_file())
+        self.assertIn('workspace cleanup could not be confirmed', stderr)
 
     def test_quickstart_interrupt_preserves_unverified_root_and_prints_fixed_warning(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary) / 'private-path-canary'
-            with patch('skill2workflow.service_bootstrap._pin_workspace', return_value=None), \
-                 patch.object(LocalControlPlane, 'publish_workflow', side_effect=KeyboardInterrupt('private-error-canary')):
-                status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
-            self.assertEqual((status, stdout), (130, ''))
-            self.assertTrue((root / 'secrets' / 'ingress-token').is_file())
-            self.assertIn('quickstart interrupted', stderr)
-            self.assertIn('workspace cleanup could not be confirmed', stderr)
-            self.assertNotIn('private-path-canary', stderr)
-            self.assertNotIn('private-error-canary', stderr)
+        self.assert_uncertain_cli("quickstart", self.publication_target, KeyboardInterrupt, 130, "quickstart interrupted")
 
     def test_quickstart_compiles_publishes_and_waits_at_a_real_human_gate(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary) / "quickstart"
-            secret = "q" * 48
+        root = self.root / "quickstart"
+        secret = "q" * 48
 
-            result = initialize_quickstart_workspace(
-                root,
-                port=0,
-                token_factory=lambda: secret,
-            )
-            skill_path = root / "example" / "SKILL.md"
-            workflow_path = root / "example" / "workflow.json"
-            workflow = json.loads(workflow_path.read_text(encoding="utf-8"))
-            control = LocalControlPlane(root / "state", storage="sqlite")
-            waiting = control.get_run(str(result["run_id"]))
-            completed = control.resume_published_run(
-                str(result["run_id"]), approved=True
-            )
-            skill_exists = skill_path.is_file()
-            skill_mode = skill_path.stat().st_mode & 0o077
-            workflow_mode = workflow_path.stat().st_mode & 0o077
+        result = initialize_quickstart_workspace(
+            root,
+            port=0,
+            token_factory=lambda: secret,
+        )
+        skill_path = root / "example" / "SKILL.md"
+        workflow_path = root / "example" / "workflow.json"
+        workflow = json.loads(workflow_path.read_text(encoding="utf-8"))
+        control = LocalControlPlane(root / "state", storage="sqlite")
+        waiting = control.get_run(str(result["run_id"]))
+        completed = control.resume_published_run(
+            str(result["run_id"]), approved=True
+        )
+        skill_exists = skill_path.is_file()
+        skill_mode = skill_path.stat().st_mode & 0o077
+        workflow_mode = workflow_path.stat().st_mode & 0o077
 
         self.assertEqual(result["status"], "ready_for_review")
         self.assertEqual(result["run_status"], "waiting")
@@ -329,24 +289,22 @@ class InstalledQuickstartTests(WorkspaceOwnershipChecks, TestCase):
             self.assertEqual(workflow_mode, 0)
 
     def test_quickstart_refuses_existing_root_without_mutation(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary) / "quickstart"
-            root.mkdir()
-            sentinel = root / "keep"
-            sentinel.write_text("keep", encoding="utf-8")
+        root = self.root / "quickstart"
+        root.mkdir()
+        sentinel = root / "keep"
+        sentinel.write_text("keep", encoding="utf-8")
 
-            with self.assertRaisesRegex(ValueError, "must not already exist"):
-                initialize_quickstart_workspace(root)
+        with self.assertRaisesRegex(ValueError, "must not already exist"):
+            initialize_quickstart_workspace(root)
 
-            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
 
     def test_quickstart_accepts_a_custom_controlled_skill_without_source_path_leakage(
         self,
     ):
-        with TemporaryDirectory() as temporary:
-            parent = Path(temporary)
-            source = parent / "customer-skill.md"
-            source_text = """---
+        parent = self.root
+        source = parent / "customer-skill.md"
+        source_text = """---
 name: customer-controlled-review
 description: A customer-owned review path.
 ---
@@ -361,22 +319,22 @@ Do not execute before a designated reviewer approves.
 2. Ask the designated reviewer for approval
 3. Record completion
 """
-            source.write_text(source_text, encoding="utf-8")
-            root = parent / "quickstart"
+        source.write_text(source_text, encoding="utf-8")
+        root = parent / "quickstart"
 
-            result = initialize_quickstart_workspace(
-                root,
-                port=0,
-                skill_path=source,
-                token_factory=lambda: "q" * 48,
-            )
-            copied = (root / "example" / "SKILL.md").read_text(encoding="utf-8")
-            workflow = json.loads(
-                (root / "example" / "workflow.json").read_text(encoding="utf-8")
-            )
-            waiting = LocalControlPlane(root / "state", storage="sqlite").get_run(
-                str(result["run_id"])
-            )
+        result = initialize_quickstart_workspace(
+            root,
+            port=0,
+            skill_path=source,
+            token_factory=lambda: "q" * 48,
+        )
+        copied = (root / "example" / "SKILL.md").read_text(encoding="utf-8")
+        workflow = json.loads(
+            (root / "example" / "workflow.json").read_text(encoding="utf-8")
+        )
+        waiting = LocalControlPlane(root / "state", storage="sqlite").get_run(
+            str(result["run_id"])
+        )
 
         self.assertEqual(result["workflow_id"], "workflow_customer_controlled_review")
         self.assertEqual(result["run_status"], "waiting")
@@ -388,45 +346,42 @@ Do not execute before a designated reviewer approves.
     def test_custom_quickstart_refuses_skill_without_a_human_gate_before_workspace_creation(
         self,
     ):
-        with TemporaryDirectory() as temporary:
-            parent = Path(temporary)
-            source = parent / "uncontrolled-skill.md"
-            source.write_text(
-                "## Checklist\n\n1. Perform an uncontrolled action\n",
-                encoding="utf-8",
-            )
-            root = parent / "quickstart"
+        parent = self.root
+        source = parent / "uncontrolled-skill.md"
+        source.write_text(
+            "## Checklist\n\n1. Perform an uncontrolled action\n",
+            encoding="utf-8",
+        )
+        root = parent / "quickstart"
 
-            with self.assertRaisesRegex(ValueError, "human gate"):
-                initialize_quickstart_workspace(root, port=0, skill_path=source)
+        with self.assertRaisesRegex(ValueError, "human gate"):
+            initialize_quickstart_workspace(root, port=0, skill_path=source)
 
-            self.assertFalse(root.exists())
+        self.assertFalse(root.exists())
 
     def test_quickstart_removes_owned_workspace_when_publication_fails(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary) / "quickstart"
+        root = self.root / "quickstart"
 
-            with patch(
-                "skill2workflow.quickstart.LocalControlPlane.publish_workflow",
-                side_effect=ValueError("simulated publish failure"),
-            ):
-                with self.assertRaisesRegex(ValueError, "simulated publish failure"):
-                    initialize_quickstart_workspace(
-                        root, token_factory=lambda: "q" * 48
-                    )
+        with patch(
+            "skill2workflow.quickstart.LocalControlPlane.publish_workflow",
+            side_effect=ValueError("simulated publish failure"),
+        ):
+            with self.assertRaisesRegex(ValueError, "simulated publish failure"):
+                initialize_quickstart_workspace(
+                    root, token_factory=lambda: "q" * 48
+                )
 
-            supports_cleanup = (hasattr(os, 'O_DIRECTORY') and hasattr(os, 'O_NOFOLLOW')
-                                and getattr(shutil.rmtree, 'avoids_symlink_attacks', False))
-            self.assertEqual(root.exists(), not supports_cleanup)
+        supports_cleanup = (hasattr(os, 'O_DIRECTORY') and hasattr(os, 'O_NOFOLLOW')
+                            and getattr(shutil.rmtree, 'avoids_symlink_attacks', False))
+        self.assertEqual(root.exists(), not supports_cleanup)
 
     def test_quickstart_cli_output_is_compact_and_secret_free(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary) / "quickstart"
-            exit_code, stdout, stderr = invoke_cli("quickstart", "--root", str(root), "--port", "0")
-            result = json.loads(stdout)
-            secret = (root / "secrets" / "ingress-token").read_text(
-                encoding="utf-8"
-            ).strip()
+        root = self.root / "quickstart"
+        exit_code, stdout, stderr = invoke_cli("quickstart", "--root", str(root), "--port", "0")
+        result = json.loads(stdout)
+        secret = (root / "secrets" / "ingress-token").read_text(
+            encoding="utf-8"
+        ).strip()
 
         self.assertEqual(exit_code, 0)
         self.assertEqual(stderr, "")
@@ -435,21 +390,20 @@ Do not execute before a designated reviewer approves.
         self.assertNotIn(secret, stdout)
 
     def test_quickstart_cli_accepts_custom_skill(self):
-        with TemporaryDirectory() as temporary:
-            parent = Path(temporary)
-            source = parent / "custom.SKILL.md"
-            source.write_text(
-                """## Checklist
+        parent = self.root
+        source = parent / "custom.SKILL.md"
+        source.write_text(
+            """## Checklist
 
 1. Prepare the review
 2. Ask for approval
 """,
-                encoding="utf-8",
-            )
-            root = parent / "quickstart"
-            exit_code, stdout, stderr = invoke_cli(
-                "quickstart", "--root", str(root), "--port", "0", "--skill", str(source),
-            )
+            encoding="utf-8",
+        )
+        root = parent / "quickstart"
+        exit_code, stdout, stderr = invoke_cli(
+            "quickstart", "--root", str(root), "--port", "0", "--skill", str(source),
+        )
 
         result = json.loads(stdout)
         self.assertEqual(exit_code, 0)

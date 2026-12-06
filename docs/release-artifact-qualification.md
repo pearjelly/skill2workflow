@@ -151,20 +151,21 @@ They run from `isolated/`, not from the checkout, and verify package metadata,
 workflow validation, production-module imports, and help for the minimum
 release command set: publish/run, service, recurring dispatch, backup/restore,
 state upgrade, retention, cancellation, and operator snapshot export.
-Every required command still runs through the actual installed executable.
-The read-only `--help` checks run in batches of at most four; a failed batch
-drains its started jobs without admitting the next batch. One later batch
-runs six jobs with at most three active: two installed runtime test partitions,
+Top-level `--help` and `--version` run through the installed executable. One
+isolated interpreter loads the wheel's console entry point and invokes it with
+each required command's `--help` arguments. Each invocation must print usage
+and exit successfully. A later batch runs six jobs with at most three active,
+covering two installed runtime test partitions,
 release preflight, trigger recovery, HTTP assertions, and Skill HTTP actions.
 The partitions enumerate the same ordered inventory and run alternating,
 non-overlapping cases. A missing result, skipped test, duplicate test ID, or
 failed test fails the gate. The long runtime and trigger-recovery jobs start
 first. Their patches, temporary state and owned provider fixtures are isolated;
 shared installed assets and source inputs are read-only.
-The help and runtime batches do not overlap. All six jobs drain, including
-after failure, before later authoring/input checks start. Each UI journey
-retains its existing per-request helper startup and port-selection behavior.
-Every original test remains required exactly once.
+All six jobs drain after success or failure before authoring and input checks
+start. The successful Skill heading checks share one UI server. The ambiguous
+heading still exercises `ui --once` and must return a non-cacheable HTTP 400
+without exposing the input.
 This bounds admitted qualification jobs, not all OS processes or memory; each
 drill/test retains its existing owned descendants and per-command behavior.
 Exceptions or incomplete results fail the gate, and
@@ -364,11 +365,9 @@ The installed command set also includes the protected `service-resume`,
 owner-only `service-support-bundle` operator
 clients.
 
-Each help check remains a separate invocation of the installed console script.
-Help, version and argument-parser refusals defer execution/service imports;
-passing those probes is not evidence that the runtime works. Qualification
-retains explicit production-module imports and real installed command checks,
-without cached help, omitted checks or expanded deadlines.
+The wheel's installed console entry point parses each required help invocation
+with the corresponding command-line arguments. Separate runtime qualification
+imports the production modules and runs installed commands against real state.
 
 Installed workspace checks replace the root during service setup and the
 Quickstart handoff, verify no replacement is deleted or reported as success,

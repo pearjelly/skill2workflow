@@ -5,37 +5,26 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from tests.support.deployment import UnitWorkspace
+from tests.support.state import StateWorkspaceTestCase
 from tests.support.smoke import check_workspace_smoke
 from skill2workflow.service_bootstrap import initialize_service_workspace
 from skill2workflow.systemd_service import write_systemd_service_unit
 from scripts.systemd_service_smoke import _verify_systemd_unit
 
 
-class SystemdServiceUnitTests(TestCase):
+class SystemdServiceUnitTests(StateWorkspaceTestCase):
+    def unit(self, **options):
+        return UnitWorkspace(self.root, token_factory=lambda: "t" * 48, **options)
+
     def test_writes_one_hardened_non_overwriting_unit_without_secret_value(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workspace = root / "workspace"
-            initialized = initialize_service_workspace(
-                workspace,
-                token_factory=lambda: "t" * 48,
-            )
-            executable = root / "bin" / "skill2workflow"
-            executable.parent.mkdir()
-            executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            executable.chmod(0o700)
-            output = root / "skill2workflow-team-a.service"
+        unit = self.unit(executable=self.root / "bin" / "skill2workflow", script="#!/bin/sh\nexit 0\n")
+        output = self.root / "skill2workflow-team-a.service"
 
-            result = write_systemd_service_unit(
-                Path(initialized["config_file"]),
-                output,
-                service_user="workflow",
-                service_group="operators",
-                executable=executable,
-            )
+        result = unit.write(output, service_group="operators")
 
-            content = output.read_text(encoding="utf-8")
-            output_mode = output.stat().st_mode & 0o777
+        content = output.read_text(encoding="utf-8")
+        output_mode = output.stat().st_mode & 0o777
 
         self.assertEqual(
             result["schema_version"],
@@ -49,9 +38,9 @@ class SystemdServiceUnitTests(TestCase):
         self.assertIn("[Install]", content)
         self.assertIn("User=workflow", content)
         self.assertIn("Group=operators", content)
-        executable_path = executable.resolve()
-        config_path = Path(initialized["config_file"]).resolve()
-        state_path = Path(initialized["state_dir"]).resolve()
+        executable_path = unit.executable.resolve()
+        config_path = unit.config.resolve()
+        state_path = unit.state.resolve()
         self.assertIn(f"ExecStart={executable_path} service --config {config_path}", content)
         self.assertIn(f"ReadWritePaths={state_path}", content)
         self.assertIn(f"ReadOnlyPaths={config_path}", content)
@@ -92,213 +81,93 @@ class SystemdServiceUnitTests(TestCase):
         )
 
     def test_rejects_existing_output_and_unsafe_service_identity_or_path(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            initialized = initialize_service_workspace(
-                root / "workspace",
-                token_factory=lambda: "t" * 48,
-            )
-            executable = root / "skill2workflow"
-            executable.write_text("#!/bin/sh\n", encoding="utf-8")
-            executable.chmod(0o700)
-            output = root / "skill2workflow.service"
-            output.write_text("existing", encoding="utf-8")
+        unit = self.unit()
+        unit.output.write_text("existing", encoding="utf-8")
 
-            with self.assertRaisesRegex(ValueError, "must not already exist"):
-                write_systemd_service_unit(
-                    Path(initialized["config_file"]),
-                    output,
-                    service_user="workflow",
-                    executable=executable,
-                )
-            with self.assertRaisesRegex(ValueError, "service user"):
-                write_systemd_service_unit(
-                    Path(initialized["config_file"]),
-                    root / "fresh.service",
-                    service_user="workflow\nExecStart=/bin/false",
-                    executable=executable,
-                )
-            with self.assertRaisesRegex(ValueError, "service executable"):
-                write_systemd_service_unit(
-                    Path(initialized["config_file"]),
-                    root / "another.service",
-                    service_user="workflow",
-                    executable=Path("/unsafe path/skill2workflow"),
-                )
+        with self.assertRaisesRegex(ValueError, "must not already exist"):
+            unit.write()
+        with self.assertRaisesRegex(ValueError, "service user"):
+            unit.write(self.root / "fresh.service", user="workflow\nExecStart=/bin/false")
+        with self.assertRaisesRegex(ValueError, "service executable"):
+            unit.write(self.root / "another.service", executable=Path("/unsafe path/skill2workflow"))
 
     def test_requires_an_absolute_service_unit_name_and_a_regular_executable(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            initialized = initialize_service_workspace(
-                root / "workspace",
-                token_factory=lambda: "t" * 48,
-            )
-            executable = root / "skill2workflow"
-            executable.write_text("#!/bin/sh\n", encoding="utf-8")
-            executable.chmod(0o700)
+        unit = self.unit()
 
-            with self.assertRaisesRegex(ValueError, "absolute"):
-                write_systemd_service_unit(
-                    Path(initialized["config_file"]),
-                    Path("skill2workflow.service"),
-                    service_user="workflow",
-                    executable=executable,
-                )
-            with self.assertRaisesRegex(ValueError, "name"):
-                write_systemd_service_unit(
-                    Path(initialized["config_file"]),
-                    root / "skill2workflow.timer",
-                    service_user="workflow",
-                    executable=executable,
-                )
-            os.unlink(executable)
-            executable.mkdir()
-            with self.assertRaisesRegex(ValueError, "regular executable"):
-                write_systemd_service_unit(
-                    Path(initialized["config_file"]),
-                    root / "missing-command.service",
-                    service_user="workflow",
-                    executable=executable,
-                )
+        with self.assertRaisesRegex(ValueError, "absolute"):
+            unit.write(Path("skill2workflow.service"))
+        with self.assertRaisesRegex(ValueError, "name"):
+            unit.write(self.root / "skill2workflow.timer")
+        unit.executable.unlink()
+        unit.executable.mkdir()
+        with self.assertRaisesRegex(ValueError, "regular executable"):
+            unit.write(self.root / "missing-command.service")
 
     def test_rejects_ephemeral_listener_configurations(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            initialized = initialize_service_workspace(
-                root / "workspace",
-                port=0,
-                token_factory=lambda: "t" * 48,
-            )
-            executable = root / "skill2workflow"
-            executable.write_text("#!/bin/sh\n", encoding="utf-8")
-            executable.chmod(0o700)
+        unit = self.unit(port=0)
 
-            with self.assertRaisesRegex(ValueError, "port must be nonzero"):
-                write_systemd_service_unit(
-                    Path(initialized["config_file"]),
-                    root / "skill2workflow.service",
-                    service_user="workflow",
-                    executable=executable,
-                )
+        with self.assertRaisesRegex(ValueError, "port must be nonzero"):
+            unit.write()
 
     def test_rejects_an_unsafe_credential_directory_before_writing_output(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            initialized = initialize_service_workspace(
-                root / "workspace",
-                token_factory=lambda: "t" * 48,
-            )
-            credential_dir = Path(initialized["credential_directory"])
-            credential_dir.chmod(0o755)
-            executable = root / "skill2workflow"
-            executable.write_text("#!/bin/sh\n", encoding="utf-8")
-            executable.chmod(0o700)
-            output = root / "skill2workflow.service"
+        unit = self.unit()
+        unit.credentials.chmod(0o755)
 
-            with self.assertRaisesRegex(ValueError, "credential directory.*group or others"):
-                write_systemd_service_unit(
-                    Path(initialized["config_file"]),
-                    output,
-                    service_user="workflow",
-                    executable=executable,
-                )
+        with self.assertRaisesRegex(ValueError, "credential directory.*group or others"):
+            unit.write()
 
-            self.assertFalse(output.exists())
+        self.assertFalse(unit.output.exists())
 
     def test_rejects_an_executable_inside_writable_state_before_writing_output(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            initialized = initialize_service_workspace(
-                root / "workspace",
-                token_factory=lambda: "t" * 48,
-            )
-            executable = Path(initialized["state_dir"]) / "skill2workflow"
-            executable.write_text("#!/bin/sh\n", encoding="utf-8")
-            executable.chmod(0o700)
-            output = root / "skill2workflow.service"
+        unit = self.unit()
+        executable = unit.executable.replace(unit.state / "skill2workflow")
 
-            with self.assertRaisesRegex(ValueError, "executable.*writable service state"):
-                write_systemd_service_unit(
-                    Path(initialized["config_file"]),
-                    output,
-                    service_user="workflow",
-                    executable=executable,
-                )
+        with self.assertRaisesRegex(ValueError, "executable.*writable service state"):
+            unit.write(executable=executable)
 
-            self.assertFalse(output.exists())
+        self.assertFalse(unit.output.exists())
 
     def test_rejects_oversized_or_invalid_config_before_writing_output(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            initialized = initialize_service_workspace(
-                root / "workspace",
-                token_factory=lambda: "t" * 48,
-            )
-            config = Path(initialized["config_file"])
-            executable = root / "skill2workflow"
-            executable.write_text("#!/bin/sh\n", encoding="utf-8")
-            executable.chmod(0o700)
-            oversized_output = root / "oversized.service"
-            config.write_bytes(config.read_bytes() + b" " * (64 * 1024))
-            config.chmod(0o600)
+        unit = self.unit()
+        config = unit.config
+        oversized_output = self.root / "oversized.service"
+        config.write_bytes(config.read_bytes() + b" " * (64 * 1024))
+        config.chmod(0o600)
 
-            with self.assertRaisesRegex(ValueError, "exceeds the size limit"):
-                write_systemd_service_unit(
-                    config,
-                    oversized_output,
-                    service_user="workflow",
-                    executable=executable,
-                )
+        with self.assertRaisesRegex(ValueError, "exceeds the size limit"):
+            unit.write(oversized_output)
 
-            self.assertFalse(oversized_output.exists())
-            config.write_bytes(b"\xff")
-            config.chmod(0o600)
-            invalid_output = root / "invalid.service"
-            with self.assertRaisesRegex(ValueError, "service config is unavailable"):
-                write_systemd_service_unit(
-                    config,
-                    invalid_output,
-                    service_user="workflow",
-                    executable=executable,
-                )
+        self.assertFalse(oversized_output.exists())
+        config.write_bytes(b"\xff")
+        config.chmod(0o600)
+        invalid_output = self.root / "invalid.service"
+        with self.assertRaisesRegex(ValueError, "service config is unavailable"):
+            unit.write(invalid_output)
 
-            self.assertFalse(invalid_output.exists())
+        self.assertFalse(invalid_output.exists())
 
     def test_public_output_mode_is_set_on_the_open_descriptor(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            initialized = initialize_service_workspace(
-                root / "workspace",
-                token_factory=lambda: "t" * 48,
-            )
-            executable = root / "skill2workflow"
-            executable.write_text("#!/bin/sh\n", encoding="utf-8")
-            executable.chmod(0o700)
-            output = root / "skill2workflow.service"
+        unit = self.unit()
 
-            used = []
-            original = os.fchmod
-            def record(descriptor, mode):
-                used.append((os.fstat(descriptor).st_ino, mode))
-                original(descriptor, mode)
+        used = []
+        original = os.fchmod
+        def record(descriptor, mode):
+            used.append((os.fstat(descriptor).st_ino, mode))
+            original(descriptor, mode)
 
-            with patch("os.fsync", side_effect=OSError("could not flush unit")), \
-                    self.assertRaisesRegex(ValueError, "could not be created"):
-                write_systemd_service_unit(
-                    Path(initialized["config_file"]), output, service_user="workflow", executable=executable
-                )
-            self.assertFalse(output.exists())
-            self.assertEqual(set(root.iterdir()), {root / "workspace", executable})
+        with patch("os.fsync", side_effect=OSError("could not flush unit")), \
+                self.assertRaisesRegex(ValueError, "could not be created"):
+            unit.write()
+        self.assertFalse(unit.output.exists())
+        self.assertEqual(set(self.root.iterdir()), {self.root / "workspace", unit.executable})
 
-            with patch('os.chmod') as by_name, patch('os.fchmod', side_effect=record):
-                write_systemd_service_unit(
-                    Path(initialized["config_file"]), output, service_user="workflow", executable=executable
-                )
+        with patch('os.chmod') as by_name, patch('os.fchmod', side_effect=record):
+            unit.write()
 
-            stat = output.stat()
-            self.assertEqual(stat.st_mode & 0o777, 0o644)
-            self.assertIn((stat.st_ino, 0o644), used)
-            by_name.assert_not_called()
+        stat = unit.output.stat()
+        self.assertEqual(stat.st_mode & 0o777, 0o644)
+        self.assertIn((stat.st_ino, 0o644), used)
+        by_name.assert_not_called()
 
     def test_portable_cli_smoke_emits_redacted_evidence(self):
         check_workspace_smoke(self, "systemd_service_smoke.py", 20, private=("token",))

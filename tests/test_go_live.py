@@ -1,5 +1,4 @@
 import json
-import threading
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -8,9 +7,25 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.cli import main
+from tests.support.cli import invoke_cli
+from tests.support.runtime import serving
 from skill2workflow.go_live import assess_go_live
-from skill2workflow.service import RuntimeService, load_service_config
+from skill2workflow.service import load_service_config
 from skill2workflow.service_bootstrap import initialize_service_workspace
+
+
+TARGET = (Path("service.json"), "https://service.example", Path("token"))
+TARGET_ARGS = ["service-go-live-check", "--config", "service.json", "--service-url", "https://service.example",
+               "--auth-token-file", "token"]
+
+
+def doctor_result(ready):
+    status, check, code = ("ready", "passed", "valid") if ready else ("not_ready", "failed", "invalid")
+    return {"status": status, "checks": [{"id": "config", "status": check, "code": code}]}
+
+
+def probe_result(status):
+    return {"status": status, "health": {"status": "ok"}, "readiness": {"status": status}}
 
 
 class GoLiveTests(TestCase):
@@ -19,26 +34,10 @@ class GoLiveTests(TestCase):
             root = Path(temporary) / "runtime"
             initialized = initialize_service_workspace(root, port=0)
             config_path = Path(initialized["config_file"])
-            service = RuntimeService(load_service_config(config_path))
-            ready = threading.Event()
-            thread = threading.Thread(
-                target=service.serve,
-                kwargs={"ready_callback": lambda _service: ready.set()},
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            try:
-                result = assess_go_live(
-                    config_path,
-                    "http://127.0.0.1:{}".format(service.server_address[1]),
-                    Path(initialized["token_file"]),
-                )
-            finally:
-                service.begin_shutdown()
-                thread.join(timeout=2)
+            with serving(load_service_config(config_path), ready_timeout=2, join_timeout=2) as service:
+                result = assess_go_live(config_path, f"http://127.0.0.1:{service.server_address[1]}",
+                                        Path(initialized["token_file"]))
 
-        self.assertFalse(thread.is_alive())
         self.assertEqual(result["status"], "ready")
         self.assertEqual(result["local_doctor"]["skipped_check_ids"], ["bind"])
         self.assertEqual(result["service_probe"]["status"], "ready")
@@ -55,7 +54,7 @@ class GoLiveTests(TestCase):
         with patch("skill2workflow.go_live.diagnose_service", return_value=doctor) as diagnose, patch(
             "skill2workflow.go_live.fetch_service_probe"
         ) as probe, patch("skill2workflow.go_live.fetch_operational_readiness") as operational:
-            result = assess_go_live(Path("service.json"), "https://service.example", Path("token"))
+            result = assess_go_live(*TARGET)
 
         self.assertEqual(result["status"], "not_ready")
         self.assertEqual(result["local_doctor"]["failed_check_ids"], ["config"])
@@ -67,12 +66,8 @@ class GoLiveTests(TestCase):
         operational.assert_not_called()
 
     def test_ready_path_composes_only_fixed_safe_summaries(self):
-        doctor = {"status": "ready", "checks": [{"id": "config", "status": "passed", "code": "valid"}]}
-        probe = {
-            "status": "ready",
-            "health": {"status": "ok"},
-            "readiness": {"status": "ready"},
-        }
+        doctor = doctor_result(True)
+        probe = probe_result("ready")
         operational = {
             "status": "ready",
             "blocking_reasons": [],
@@ -83,7 +78,7 @@ class GoLiveTests(TestCase):
         ), patch(
             "skill2workflow.go_live.fetch_operational_readiness", return_value=operational
         ) as fetch_operational:
-            result = assess_go_live(Path("service.json"), "https://service.example", Path("token"))
+            result = assess_go_live(*TARGET)
 
         self.assertEqual(result["status"], "ready")
         self.assertEqual(result["service_probe"], {"status": "ready", "health": "ok", "readiness": "ready"})
@@ -91,7 +86,7 @@ class GoLiveTests(TestCase):
         fetch_operational.assert_called_once_with("https://service.example", Path("token"))
 
     def test_explicit_lark_credential_check_runs_after_doctor_and_short_circuits(self):
-        doctor = {"status": "ready", "checks": [{"id": "config", "status": "passed", "code": "valid"}]}
+        doctor = doctor_result(True)
         credential = {
             "schema_version": "skill2workflow-lark-tenant-credential-check-0.1.0",
             "status": "not_ready",
@@ -103,12 +98,7 @@ class GoLiveTests(TestCase):
         ) as check, patch("skill2workflow.go_live.fetch_service_probe") as probe, patch(
             "skill2workflow.go_live.fetch_operational_readiness"
         ) as operational:
-            result = assess_go_live(
-                Path("service.json"),
-                "https://service.example",
-                Path("token"),
-                verify_lark_tenant_credential=True,
-            )
+            result = assess_go_live(*TARGET, verify_lark_tenant_credential=True)
 
         self.assertEqual(result["status"], "not_ready")
         self.assertEqual(
@@ -126,21 +116,16 @@ class GoLiveTests(TestCase):
         operational.assert_not_called()
 
     def test_explicit_ready_lark_credential_check_precedes_service_checks(self):
-        doctor = {"status": "ready", "checks": [{"id": "config", "status": "passed", "code": "valid"}]}
+        doctor = doctor_result(True)
         credential = {"status": "ready", "reason": "validated"}
-        probe = {"status": "ready", "health": {"status": "ok"}, "readiness": {"status": "ready"}}
+        probe = probe_result("ready")
         operational = {"status": "ready", "blocking_reasons": [], "operator_notes": []}
         with patch("skill2workflow.go_live.diagnose_service", return_value=doctor), patch(
             "skill2workflow.go_live.check_lark_tenant_credential", return_value=credential
         ) as check, patch("skill2workflow.go_live.fetch_service_probe", return_value=probe) as fetch_probe, patch(
             "skill2workflow.go_live.fetch_operational_readiness", return_value=operational
         ) as fetch_operational:
-            result = assess_go_live(
-                Path("service.json"),
-                "https://service.example",
-                Path("token"),
-                verify_lark_tenant_credential=True,
-            )
+            result = assess_go_live(*TARGET, verify_lark_tenant_credential=True)
 
         self.assertEqual(result["status"], "ready")
         self.assertEqual(result["lark_tenant_credential"]["reason"], "validated")
@@ -149,7 +134,7 @@ class GoLiveTests(TestCase):
         fetch_operational.assert_called_once_with("https://service.example", Path("token"))
 
     def test_explicit_lark_credential_check_normalizes_unexpected_provider_output(self):
-        doctor = {"status": "ready", "checks": [{"id": "config", "status": "passed", "code": "valid"}]}
+        doctor = doctor_result(True)
         for status, reason in (("ready", "private-provider-message"), ("ready", "not_configured"),
                                ("ready", ["private-provider-message"]), ({"private-provider-message": True}, "validated")):
             with self.subTest(status=status, reason=reason), patch(
@@ -157,54 +142,48 @@ class GoLiveTests(TestCase):
             ), patch("skill2workflow.go_live.check_lark_tenant_credential", return_value={"status": status, "reason": reason}), patch(
                 "skill2workflow.go_live.fetch_service_probe"
             ) as probe:
-                result = assess_go_live(Path("service.json"), "https://service.example", Path("token"),
-                                        verify_lark_tenant_credential=True)
+                result = assess_go_live(*TARGET, verify_lark_tenant_credential=True)
                 self.assertEqual(result["status"], "not_ready")
                 self.assertEqual(result["lark_tenant_credential"]["reason"], "credential_unavailable")
                 self.assertNotIn("private-provider-message", json.dumps(result))
                 probe.assert_not_called()
 
     def test_explicit_lark_credential_check_stays_blocked_by_failed_doctor(self):
-        doctor = {"status": "not_ready", "checks": [{"id": "config", "status": "failed", "code": "invalid"}]}
+        doctor = doctor_result(False)
         with patch("skill2workflow.go_live.diagnose_service", return_value=doctor), patch(
             "skill2workflow.go_live.check_lark_tenant_credential"
         ) as check:
-            result = assess_go_live(
-                Path("service.json"),
-                "https://service.example",
-                Path("token"),
-                verify_lark_tenant_credential=True,
-            )
+            result = assess_go_live(*TARGET, verify_lark_tenant_credential=True)
 
         self.assertEqual(result["lark_tenant_credential"]["reason"], "blocked_by_local_doctor")
         check.assert_not_called()
 
     def test_default_go_live_path_never_checks_lark_credential(self):
-        doctor = {"status": "not_ready", "checks": [{"id": "config", "status": "failed", "code": "invalid"}]}
+        doctor = doctor_result(False)
         with patch("skill2workflow.go_live.diagnose_service", return_value=doctor), patch(
             "skill2workflow.go_live.check_lark_tenant_credential"
         ) as check:
-            result = assess_go_live(Path("service.json"), "https://service.example", Path("token"))
+            result = assess_go_live(*TARGET)
 
         self.assertNotIn("lark_tenant_credential", result)
         check.assert_not_called()
 
     def test_probe_or_operational_failure_stays_redacted_and_non_ready(self):
-        doctor = {"status": "ready", "checks": [{"id": "config", "status": "passed", "code": "valid"}]}
-        unavailable_probe = {"status": "not_ready", "health": {"status": "ok"}, "readiness": {"status": "not_ready"}}
+        doctor = doctor_result(True)
+        unavailable_probe = probe_result("not_ready")
         with patch("skill2workflow.go_live.diagnose_service", return_value=doctor), patch(
             "skill2workflow.go_live.fetch_service_probe", return_value=unavailable_probe
         ), patch("skill2workflow.go_live.fetch_operational_readiness") as operational:
-            not_ready = assess_go_live(Path("service.json"), "https://service.example", Path("token"))
+            not_ready = assess_go_live(*TARGET)
         self.assertEqual(not_ready["status"], "not_ready")
         self.assertEqual(not_ready["operational_readiness"]["status"], "not_checked")
         operational.assert_not_called()
 
-        ready_probe = {"status": "ready", "health": {"status": "ok"}, "readiness": {"status": "ready"}}
+        ready_probe = probe_result("ready")
         with patch("skill2workflow.go_live.diagnose_service", return_value=doctor), patch(
             "skill2workflow.go_live.fetch_service_probe", return_value=ready_probe
         ), patch("skill2workflow.go_live.fetch_operational_readiness", side_effect=ValueError("secret")):
-            unavailable = assess_go_live(Path("service.json"), "https://service.example", Path("token"))
+            unavailable = assess_go_live(*TARGET)
         self.assertEqual(unavailable["status"], "unavailable")
         self.assertEqual(unavailable["operational_readiness"]["status"], "unavailable")
         self.assertNotIn("secret", json.dumps(unavailable))
@@ -217,40 +196,18 @@ class GoLiveTests(TestCase):
             "service_probe": {},
             "operational_readiness": {},
         }
-        stdout = StringIO()
-        with patch("skill2workflow.cli.assess_go_live", return_value=report), redirect_stdout(stdout):
-            exit_code = main(
-                [
-                    "service-go-live-check",
-                    "--config", "service.json",
-                    "--service-url", "https://service.example",
-                    "--auth-token-file", "token",
-                ]
-            )
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(json.loads(stdout.getvalue()), report)
+        with patch("skill2workflow.cli.assess_go_live", return_value=report):
+            reply = invoke_cli(*TARGET_ARGS)
+        self.assertEqual(reply.status, 1)
+        self.assertEqual(json.loads(reply.stdout), report)
 
     def test_cli_forwards_explicit_lark_credential_check_switch(self):
         report = {"schema_version": "skill2workflow-go-live-check-0.1.0", "status": "ready"}
-        stdout = StringIO()
-        with patch("skill2workflow.cli.assess_go_live", return_value=report) as assess, redirect_stdout(stdout):
-            exit_code = main(
-                [
-                    "service-go-live-check",
-                    "--config", "service.json",
-                    "--service-url", "https://service.example",
-                    "--auth-token-file", "token",
-                    "--verify-lark-tenant-credential",
-                ]
-            )
+        with patch("skill2workflow.cli.assess_go_live", return_value=report) as assess:
+            reply = invoke_cli(*TARGET_ARGS, "--verify-lark-tenant-credential")
 
-        self.assertEqual(exit_code, 0)
-        assess.assert_called_once_with(
-            Path("service.json"),
-            "https://service.example",
-            Path("token"),
-            verify_lark_tenant_credential=True,
-        )
+        self.assertEqual(reply.status, 0)
+        assess.assert_called_once_with(*TARGET, verify_lark_tenant_credential=True)
 
 
 class GoLiveTextTests(TestCase):

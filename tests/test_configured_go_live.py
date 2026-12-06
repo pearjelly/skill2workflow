@@ -24,6 +24,7 @@ from skill2workflow.operational_readiness import build_operational_readiness_rep
 from skill2workflow.service import RuntimeService, load_service_config, mark_service_state_initialized
 from skill2workflow.service_bootstrap import initialize_service_workspace
 from skill2workflow.service_client import ServiceActionError, fetch_workspace_operational_readiness
+from tests.support.deployment import bootstrapped_config
 from tests.test_approval_review import _invoke
 from tests.support.runtime import serving_address as _runtime
 from tests.test_service import AUTH_TOKEN, _get_json, _post_json, _service_config, _workflow
@@ -42,8 +43,7 @@ def _configured_runtime(config_path, *client_config_paths):
 
 
 def _audit_gate_fixture(root):
-    initialized = initialize_service_workspace(root / "workspace", port=0)
-    path = Path(initialized["config_file"])
+    path = bootstrapped_config(root / "workspace", port=0)
     config = load_service_config(path)
     control = LocalControlPlane(config.state_dir, storage="sqlite")
     control.publish_workflow(_workflow())
@@ -294,8 +294,7 @@ class ConfiguredGoLiveTests(TestCase):
     def test_go_live_never_passes_an_authenticated_contradictory_report(self):
         with TemporaryDirectory(prefix='private-readiness-') as tmp:
             root = Path(tmp)
-            initialized = initialize_service_workspace(root / 'workspace', port=0)
-            config_path = Path(initialized['config_file'])
+            config_path = bootstrapped_config(root / 'workspace', port=0)
             config = load_service_config(config_path)
             base = ['service-go-live-check', '--config', str(config_path)]
 
@@ -450,8 +449,7 @@ class ConfiguredGoLiveTests(TestCase):
     def test_restored_service_matches_its_state_without_accepting_or_changing_original(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            initialized = initialize_service_workspace(root / 'workspace', port=0)
-            config_path = Path(initialized['config_file'])
+            config_path = bootstrapped_config(root / 'workspace', port=0)
             config = load_service_config(config_path)
             workflow_path = root / 'waiting.workflow.json'
             checksum = _write_waiting_recovery_workflow(workflow_path)
@@ -545,9 +543,9 @@ class ConfiguredGoLiveTests(TestCase):
 
     def test_configured_instance_rejects_ephemeral_port_before_network(self):
         with TemporaryDirectory() as tmp:
-            initialized = initialize_service_workspace(Path(tmp) / 'workspace', port=0)
+            config_path = bootstrapped_config(Path(tmp) / 'workspace', port=0)
             with patch('skill2workflow.go_live.fetch_service_probe') as probe:
-                result = assess_go_live(Path(initialized['config_file']), configured_instance=True)
+                result = assess_go_live(config_path, configured_instance=True)
             self.assertEqual(result['status'], 'not_ready')
             self.assertEqual(result['configured_instance'], {'status': 'port_not_configured'})
             self.assertEqual(result['service_probe']['status'], 'not_checked')

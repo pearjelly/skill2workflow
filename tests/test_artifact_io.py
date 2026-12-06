@@ -1,7 +1,6 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.artifact_io import (
@@ -11,10 +10,13 @@ from skill2workflow.artifact_io import (
     read_workflow_artifact,
     workflow_content_checksum,
 )
-from tests.support.file_races import mutate_on_open
+from tests.support.file_races import BoundedReadChecks
+from tests.support.state import StateWorkspaceTestCase
 
 
-class WorkflowArtifactIoTests(TestCase):
+class WorkflowArtifactIoTests(BoundedReadChecks, StateWorkspaceTestCase):
+    size_error = f"workflow artifact exceeds {MAX_WORKFLOW_ARTIFACT_BYTES} bytes"
+
     def test_identical_artifact_reuses_digest_but_reads_fresh_documents(self):
         document = {"workflow": {"id": "repeated-artifact-check"}, "input_schema": {"required": ["label"]}}
         checksum = workflow_content_checksum(document)
@@ -44,48 +46,12 @@ class WorkflowArtifactIoTests(TestCase):
             encode_workflow_artifact({"description": "x" * MAX_WORKFLOW_ARTIFACT_BYTES})
 
     def test_read_rejects_oversized_artifact_before_opening(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "artifact.json"
-            path.write_bytes(b" " * (MAX_WORKFLOW_ARTIFACT_BYTES + 1))
-
-            with patch("skill2workflow.security.safe_io.os.open") as open_file:
-                with self.assertRaisesRegex(
-                    ValueError,
-                    f"workflow artifact exceeds {MAX_WORKFLOW_ARTIFACT_BYTES} bytes",
-                ):
-                    read_workflow_artifact(path)
-            open_file.assert_not_called()
+        self.assert_oversize_refused(self.root / "artifact.json", read_workflow_artifact,
+                                     b" " * (MAX_WORKFLOW_ARTIFACT_BYTES + 1), self.size_error)
 
     def test_read_rejects_symlink_and_path_replacement(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            path = root / "artifact.json"
-            outside = root / "outside.json"
-            outside.write_text("{}", encoding="utf-8")
-            path.symlink_to(outside)
-
-            with self.assertRaisesRegex(ValueError, "regular non-symlink"):
-                read_workflow_artifact(path)
-
-            path.unlink()
-            path.write_text("{}", encoding="utf-8")
-            replacement = root / "replacement.json"
-            replacement.write_text("{}", encoding="utf-8")
-            with mutate_on_open(path, lambda: replacement.replace(path)):
-                with self.assertRaisesRegex(
-                    ValueError, "workflow artifact changed while being read"
-                ):
-                    read_workflow_artifact(path)
+        contents = ("{}", "{}", "{}")
+        self.assert_substitution_refused(self.root / "artifact.json", read_workflow_artifact, contents, "workflow artifact changed while being read")
     def test_read_rejects_growth_past_bound(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "artifact.json"
-            path.write_text("{}", encoding="utf-8")
-            with patch(
-                "skill2workflow.security.safe_io.os.read",
-                return_value=b"x" * (MAX_WORKFLOW_ARTIFACT_BYTES + 1),
-            ):
-                with self.assertRaisesRegex(
-                    ValueError,
-                    f"workflow artifact exceeds {MAX_WORKFLOW_ARTIFACT_BYTES} bytes",
-                ):
-                    read_workflow_artifact(path)
+        self.assert_growth_refused(self.root / "artifact.json", read_workflow_artifact, '{}',
+                                   MAX_WORKFLOW_ARTIFACT_BYTES, self.size_error)

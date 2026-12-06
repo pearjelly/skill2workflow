@@ -4,14 +4,16 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from textwrap import dedent
-from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.parser import MAX_SKILL_FILE_BYTES, parse_skill_file, parse_skill_text
-from tests.support.file_races import mutate_on_open
+from tests.support.file_races import BoundedReadChecks
+from tests.support.state import StateWorkspaceTestCase
 
 
-class ParserTests(TestCase):
+class ParserTests(BoundedReadChecks, StateWorkspaceTestCase):
+    size_error = f"SKILL.md exceeds {MAX_SKILL_FILE_BYTES} bytes"
+
     def test_adjacent_multiline_comments_keep_their_context_and_latest_source_line(self):
         from skill2workflow.frontmatter import SkillCommentError
 
@@ -358,52 +360,16 @@ if status != 1 or out.getvalue() or err.getvalue() != 'SKILL.md changed while be
             parse_skill_text("x" * (MAX_SKILL_FILE_BYTES + 1))
 
     def test_parse_rejects_oversized_skill_before_opening(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "SKILL.md"
-            path.write_bytes(b"# skill\n" + b"x" * MAX_SKILL_FILE_BYTES)
-
-            with patch("os.open") as open_file:
-                with self.assertRaisesRegex(
-                    ValueError,
-                    f"SKILL.md exceeds {MAX_SKILL_FILE_BYTES} bytes",
-                ):
-                    parse_skill_file(path)
-
-            open_file.assert_not_called()
+        self.assert_oversize_refused(self.root / "SKILL.md", parse_skill_file,
+                                     b"# skill\n" + b"x" * MAX_SKILL_FILE_BYTES, self.size_error)
 
     def test_parse_rejects_symlink_and_path_replacement(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            path = root / "SKILL.md"
-            outside = root / "outside.md"
-            outside.write_text("# outside", encoding="utf-8")
-            path.symlink_to(outside)
-
-            with self.assertRaisesRegex(ValueError, "regular non-symlink"):
-                parse_skill_file(path)
-
-            path.unlink()
-            path.write_text("# first", encoding="utf-8")
-            replacement = root / "replacement.md"
-            replacement.write_text("# replacement", encoding="utf-8")
-            with mutate_on_open(path, lambda: replacement.replace(path)):
-                with self.assertRaisesRegex(ValueError, "changed while being read"):
-                    parse_skill_file(path)
+        contents = ("# outside", "# first", "# replacement")
+        self.assert_substitution_refused(self.root / "SKILL.md", parse_skill_file, contents, "changed while being read")
 
     def test_parse_rejects_read_growth_past_bound(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "SKILL.md"
-            path.write_text("# skill", encoding="utf-8")
-
-            with patch(
-                "os.read",
-                return_value=b"x" * (MAX_SKILL_FILE_BYTES + 1),
-            ):
-                with self.assertRaisesRegex(
-                    ValueError,
-                    f"SKILL.md exceeds {MAX_SKILL_FILE_BYTES} bytes",
-                ):
-                    parse_skill_file(path)
+        self.assert_growth_refused(self.root / "SKILL.md", parse_skill_file, '# skill',
+                                   MAX_SKILL_FILE_BYTES, self.size_error)
 
     def test_parse_standard_skill_into_ir(self):
         with TemporaryDirectory() as tmp:
