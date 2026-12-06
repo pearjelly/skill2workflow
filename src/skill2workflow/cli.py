@@ -231,22 +231,28 @@ def cmd_explain(args: argparse.Namespace) -> int:
                                         fresh_step_annotations=source_lines)
         print(render_explanation_page(report, args.format), end="")
         return 0
-    from .explain import ExplanationGraphLimitExceeded
-    workflow, source_lines = _load_review_workflow(args, locate_steps=args.execution_notes)
+    from .explain import ExplanationGraphLimitExceeded, build_draft_explanation, explain_bundle
+
     try:
-        if args.execution_notes:
-            print(runtime.render_workflow_execution_notes(workflow, fresh_step_annotations=source_lines), end="")
-            return 0
-        if getattr(args, "draft_review", False):
-            from .explain import build_draft_explanation
-            explanation = build_draft_explanation(workflow)
+        if args.command == "bundle-explain":
+            result = explain_bundle(args.bundle, expected_bundle_sha256=args.expected_bundle_sha256,
+                                    draft_review=args.draft_review, execution_notes=args.execution_notes)
         else:
-            explanation = runtime.build_workflow_explanation(workflow)
+            workflow, source_lines = _load_review_workflow(args, locate_steps=args.execution_notes)
+            if args.execution_notes:
+                result = runtime.render_workflow_execution_notes(workflow, fresh_step_annotations=source_lines)
+            elif args.draft_review:
+                result = build_draft_explanation(workflow)
+            else:
+                result = runtime.build_workflow_explanation(workflow)
     except ExplanationGraphLimitExceeded as exc:
         if args.command == "explain":
             raise ValueError(f"{exc}; for a bounded node review, add --node-page 1") from None
         raise
-    return _report(explanation, runtime.render_workflow_explanation_text if args.format == "text" else None)
+    if args.execution_notes:
+        print(result, end="")
+        return 0
+    return _report(result, runtime.render_workflow_explanation_text if args.format == "text" else None)
 
 
 def cmd_preflight(args: argparse.Namespace) -> int:
@@ -885,9 +891,6 @@ def _load_json(path: Path):
 def _workflow_candidate(args):
     """Read one authoritative local artifact before requesting input, credentials or runtime state."""
     if getattr(args, "bundle", None) is not None:
-        if getattr(args, "draft_review", False) and args.command == "bundle-explain":
-            from .bundles import load_bundle_for_draft_review
-            return load_bundle_for_draft_review(args.bundle, expected_bundle_sha256=args.expected_bundle_sha256)
         return runtime.load_verified_workflow_bundle(args.bundle, expected_bundle_sha256=args.expected_bundle_sha256)
     if getattr(args, "output_dir", None) is not None:
         return runtime.load_verified_authoring_workflow(args.output_dir)

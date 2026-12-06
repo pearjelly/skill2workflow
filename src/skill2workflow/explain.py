@@ -8,7 +8,7 @@ not copied into the result.
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
 from ._http_target_review import http_review_document
 from ._operator_text import operator_text as _operator_text
@@ -30,32 +30,17 @@ class ExplanationGraphLimitExceeded(ValueError):
     """A valid graph is too large for the full-plan view."""
 
 
-def _validated_explanation_graph(workflow: Dict[str, object]) -> tuple[List[Dict[str, object]], List[Dict[str, object]]]:
-    """Share DSL and graph-work bounds without constructing an unused report."""
+def draft_review_document(workflow: Dict[str, object]) -> Dict[str, object]:
+    """Represent omitted legacy HTTP requests as empty objects for read-only review."""
+    return http_review_document(workflow, omitted_only=True)
+
+
+def _validate_review(workflow):
     if not isinstance(workflow, dict):
         raise ValueError("workflow document must be a JSON object")
     errors = validate_workflow_structured(workflow)
     if errors:
         raise ValueError(str(errors[0]["message"]))
-
-    raw_nodes = workflow.get("nodes", [])
-    raw_edges = workflow.get("edges", [])
-    if len(raw_nodes) > MAX_WORKFLOW_EXPLANATION_NODES:
-        raise ExplanationGraphLimitExceeded(
-            "workflow explanation supports at most "
-            f"{MAX_WORKFLOW_EXPLANATION_NODES} nodes"
-        )
-    if len(raw_edges) > MAX_WORKFLOW_EXPLANATION_EDGES:
-        raise ExplanationGraphLimitExceeded(
-            "workflow explanation supports at most "
-            f"{MAX_WORKFLOW_EXPLANATION_EDGES} edges"
-        )
-    return raw_nodes, raw_edges
-
-
-def draft_review_document(workflow: Dict[str, object]) -> Dict[str, object]:
-    """Represent omitted legacy HTTP requests as empty objects for read-only review."""
-    return http_review_document(workflow, omitted_only=True)
 
 
 def build_draft_explanation(workflow: Dict[str, object]) -> Dict[str, object]:
@@ -64,12 +49,22 @@ def build_draft_explanation(workflow: Dict[str, object]) -> Dict[str, object]:
 
 def build_workflow_explanation(workflow: Dict[str, object]) -> Dict[str, object]:
     """Build a deterministic redacted plan for a valid Workflow DSL document."""
+    _validate_review(workflow)
+    return _static_plan(workflow)
 
-    raw_nodes, raw_edges = _validated_explanation_graph(workflow)
 
+def _bound_graph(workflow):
+    for key, limit in (("nodes", MAX_WORKFLOW_EXPLANATION_NODES), ("edges", MAX_WORKFLOW_EXPLANATION_EDGES)):
+        if len(workflow.get(key, [])) > limit:
+            raise ExplanationGraphLimitExceeded(f"workflow explanation supports at most {limit} {key}")
+
+
+def _static_plan(workflow):
+    """Project an admitted document, enforcing the graph and result limits independently."""
+    _bound_graph(workflow)
     policies = workflow.get("policies") or {}
-    nodes = [_node_explanation(node, policies) for node in raw_nodes]
-    edges = [_edge_explanation(edge) for edge in raw_edges]
+    nodes = [_node_explanation(node, policies) for node in workflow["nodes"]]
+    edges = [_edge_explanation(edge) for edge in workflow.get("edges", [])]
     input_contract = _input_contract(workflow.get("input_schema"))
     summary = {
         "node_count": len(nodes),
@@ -102,6 +97,17 @@ def build_workflow_explanation(workflow: Dict[str, object]) -> Dict[str, object]
         "safety": review_safety(),
     }
     return bound_report(result, "workflow explanation", MAX_WORKFLOW_EXPLANATION_BYTES)
+
+
+def explain_bundle(path, *, expected_bundle_sha256=None, draft_review=False, execution_notes=False):
+    """Review the same member bytes that passed bundle admission and the optional digest pin."""
+    from .bundles import load_bundle_for_draft_review, load_verified_workflow_bundle
+
+    load = load_bundle_for_draft_review if draft_review else load_verified_workflow_bundle
+    workflow = load(path, expected_bundle_sha256=expected_bundle_sha256)
+    if execution_notes:
+        return _execution_notes(workflow, http_review_document(workflow))
+    return _static_plan(draft_review_document(workflow) if draft_review else workflow)
 
 
 def render_workflow_explanation_text(explanation: Dict[str, object]) -> str:
@@ -151,14 +157,17 @@ def render_workflow_execution_notes(workflow: Dict[str, object], *, include_plan
                                     fresh_step_annotations: Optional[Dict[int, bool]] = None) -> str:
     """Explain built-in dispatch semantics without changing the JSON contract."""
     review = http_review_document(workflow)
-    if include_plan:
-        explanation = build_workflow_explanation(review)
-        nodes = workflow['nodes']
-        lines = [render_workflow_explanation_text(explanation).rstrip('\n'), '']
-    else:
-        _validated_explanation_graph(review)
-        nodes = workflow['nodes']
+    _validate_review(review)
+    return _execution_notes(workflow, review if include_plan else None, fresh_step_annotations)
+
+
+def _execution_notes(workflow, plan_source=None, fresh_step_annotations=None):
+    """The exact input has already passed the compiler, verifier or review-profile validator."""
+    if plan_source is None:
+        _bound_graph(workflow)
         lines = []
+    else:
+        lines = [render_workflow_explanation_text(_static_plan(plan_source)).rstrip('\n'), '']
     lines.append('Execution notes (static; built-in runtime):')
     if fresh_step_annotations is not None:
         if fresh_step_annotations:
@@ -169,7 +178,7 @@ def render_workflow_execution_notes(workflow: Dict[str, object], *, include_plan
             lines.append('No supported ordered steps were found. The generated review step only records progress. '
                          'Add a numbered list under ## Checklist to describe the intended steps.')
     tool_calls = retrying_tool_calls = 0
-    for index, node in enumerate(nodes):
+    for index, node in enumerate(workflow["nodes"]):
         facts = node_execution_facts(node, index, workflow.get('policies'))
         line = recorded_skill_line(node)
         origin = ''

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from tests.support.state import StateWorkspaceTestCase
 from tests.support.bundles import archive_members, pack_archive, pack_digest_matched
-from skill2workflow import bundles
+from skill2workflow import bundles, compiler
 from tests.test_approval_review import _invoke
 
 
@@ -79,9 +79,11 @@ class BundleExplainTests(StateWorkspaceTestCase):
         for options in ([], ["--format", "text"], ["--format", "text", "--execution-notes"]):
             expected = _invoke(["explain", str(source), *options])
             self.assertEqual((expected[0], expected[2]), (0, ""))
-            with patch.object(bundles, "_read_bundle_bytes", wraps=bundles._read_bundle_bytes) as reader:
+            with (patch.object(bundles, "_read_bundle_bytes", wraps=bundles._read_bundle_bytes) as reader,
+                  patch.object(compiler, "_validate_workflow_document", wraps=compiler._validate_workflow_document) as validate):
                 actual = _invoke(["bundle-explain", str(bundle), "--expected-bundle-sha256", pin, *options])
                 reader.assert_called_once_with(bundle)
+                validate.assert_called_once()
             self.assertEqual(actual, expected)
             self.assertNotIn("private-review-path", actual[1])
             if "--execution-notes" in options:

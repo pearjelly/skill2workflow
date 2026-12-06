@@ -7,6 +7,7 @@ import os
 import re
 import stat
 from contextlib import closing, contextmanager, ExitStack
+from itertools import chain, islice
 from pathlib import Path
 
 from . import schema, snapshot_shapes
@@ -22,10 +23,11 @@ from ..schedules import MAX_SCHEDULE_FILE_BYTES, RecurringScheduleStore, normali
 from ..security.safe_io import file_identity, open_directory_fd, read_stable_regular_file, stable_descriptor
 from ..state_layout import CURRENT_STATE_LAYOUT_VERSION, UNIFIED_DATABASE
 from ..storage import (MAX_JSON_CONTROL_INDEX_BYTES, MAX_JSON_RUN_STATE_BYTES, MAX_AUDIT_EVENT_BYTES,
-                       _decode_audit_event, _retention_links, upgrade_run_checkpoints, validate_run_checkpoints)
+                       _append_audit_connection, _decode_audit_event, _retention_links, upgrade_run_checkpoints, validate_run_checkpoints)
 
 FORMAT = "skill2workflow-json-exchange-1"
 MAX_LINE = 32 * 1024 * 1024
+_AUDIT_BATCH = 128
 _DIRECTORY_FDS = (os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd and os.listdir in os.supports_fd
                   and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"))
 FILE = "state.jsonl"
@@ -97,7 +99,7 @@ def _read_row(handle):
 
 def _restore_stream(root, stage, control):
     with stable_descriptor(root/FILE, "state exchange", owner_only=False) as (fd, _), \
-            os.fdopen(os.dup(fd), "rb") as handle, sqlite_connection(control.store.db_path, mode="rw") as db:
+            os.fdopen(fd, "rb", closefd=False) as handle, sqlite_connection(control.store.db_path, mode="rw") as db:
         schema.install(db, schema.JOBS + schema.NOTIFICATIONS)
         _retention_links.initialize(db)
         db.commit()
@@ -125,11 +127,11 @@ def _restore_stream(root, stage, control):
         sequences = {}
         while True:
             raw, row = _read_row(handle)
-            if row == ["end", digest.hexdigest()] and not handle.read(1):
-                break
-            digest.update(raw)
             if not isinstance(row, list) or len(row) != 3:
+                if row == ["end", digest.hexdigest()] and not handle.read(1):
+                    break
                 raise ValueError("invalid state exchange contents or checksum")
+            digest.update(raw)
             kind, key, value = row
             if kind == "row" and isinstance(key, str) and key in header[1] and isinstance(value, list) and len(value) == len(trusted[key]):
                 if key == "sqlite_sequence":
@@ -308,9 +310,14 @@ def _restore_legacy(root, stage, control):
                 control.executor.store.request_cancellation(path.stem)
     copy_workspace_files(root, stage)
     if audit.is_file():
-        with stable_descriptor(audit, "legacy audit", owner_only=False) as (fd, _), os.fdopen(os.dup(fd), encoding="utf-8") as handle:
-            for event in legacy_audit_events(handle):
-                control.store.append_audit(event)
+        with stable_descriptor(audit, "legacy audit", owner_only=False) as (fd, _), os.fdopen(fd, encoding="utf-8", closefd=False) as handle:
+            events = legacy_audit_events(handle)
+            for first in events:
+                # Keep the WAL transaction bounded and validate each record before reading the next.
+                with control.store._writer() as db:
+                    previous = None
+                    for event in chain((first,), islice(events, _AUDIT_BATCH - 1)):
+                        _, previous = _append_audit_connection(db, event, previous)
 
 
 def import_json(source, destination):

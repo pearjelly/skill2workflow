@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from skill2workflow import quickstart
+from skill2workflow import compiler, quickstart
 from skill2workflow.preflight import render_workflow_preflight_text
 from tests.support.review import HTTP_CREDENTIALS, HTTP_SEND, PROVISION_WORKSPACE, no_calls
 from tests.test_quickstart_handoff import _cli
@@ -57,9 +57,11 @@ class QuickstartExecutionNotesTests(TestCase):
     def test_bundled_preview_explains_recording_and_decisions_without_initialization(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / "workspace"
-            with no_calls(PROVISION_WORKSPACE, HTTP_SEND, HTTP_CREDENTIALS):
+            with (no_calls(PROVISION_WORKSPACE, HTTP_SEND, HTTP_CREDENTIALS),
+                  patch.object(compiler, "_validate_workflow_document", wraps=compiler._validate_workflow_document) as validate):
                 status, text, errors = _cli("quickstart", "--root", str(root), "--dry-run",
                                             "--format", "text", "--execution-notes")
+            validate.assert_called_once()
             self.assertEqual((status, errors), (0, ""))
             self.assertTrue(text.startswith("READY\n"))
             self.assertIn("Execution notes (static; built-in runtime):", text)
@@ -150,7 +152,7 @@ class QuickstartExecutionNotesTests(TestCase):
             exact = "n" * (65536 - len(plain.encode("utf-8")) - 1)
             for notes, accepted in (("n" * 65536, False), ("界" * 24000, False), (exact, True)):
                 with self.subTest(bytes=len(notes.encode("utf-8"))), \
-                        patch("skill2workflow.quickstart.render_workflow_execution_notes", return_value=notes), \
+                        patch("skill2workflow.quickstart._execution_notes", return_value=notes), \
                         no_calls(PROVISION_WORKSPACE):
                     status, text, errors = _cli(*args, "--execution-notes")
                     if accepted:

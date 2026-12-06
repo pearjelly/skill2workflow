@@ -23,7 +23,8 @@ from .service_bootstrap import (
     _provision_service_workspace, validate_service_workspace_location,
 )
 from .schedules import RecurringScheduleStore
-from .explain import MAX_WORKFLOW_EXPLANATION_BYTES, render_workflow_execution_notes
+from .explain import MAX_WORKFLOW_EXPLANATION_BYTES, _execution_notes
+from .explain import render_workflow_execution_notes as render_workflow_execution_notes
 from .preflight import (
     HTTP_REQUEST_PREFLIGHT_ISSUES, _bounded_preflight_inputs, _http_mapping_failure, _http_request_status,
     _input_report, _preflight_report,
@@ -224,7 +225,7 @@ def preview_quickstart_text(
         text += ("\nTo initialize, keep the same source, input and workspace settings; replace the preview-only options with:"
                  "\n  --expected-preview-checksum " + checksum + "\n")
     if execution_notes:
-        text += "\n" + render_workflow_execution_notes(workflow, include_plan=False)
+        text += "\n" + _execution_notes(workflow)
         if len(text.encode("utf-8")) > MAX_WORKFLOW_EXPLANATION_BYTES:
             raise ValueError(
                 f"quickstart preview with execution notes exceeds {MAX_WORKFLOW_EXPLANATION_BYTES} bytes"

@@ -103,6 +103,52 @@ class StateExchangeTests(TestCase):
             self.assertTrue(path.is_symlink())
             self.assertEqual(json.loads(target.read_bytes()), schedule)
 
+    def test_legacy_audit_import_streams_bounded_transactions_and_preserves_source(self):
+        from skill2workflow.api.identity import bound_identity
+        from skill2workflow.persistence.json_exchange import import_json
+
+        with TemporaryDirectory() as tmp:
+            source, target = Path(tmp)/"legacy", Path(tmp)/"restored"
+            source.mkdir()
+            audit = source/"audit.log.jsonl"
+            raw = b"".join(json.dumps({"type": "observed", "index": i}).encode() + b"\r\n" for i in range(257))
+            audit.write_bytes(raw)
+            heads = []
+            connect = sqlite3.connect
+
+            def traced(*args, **kwargs):
+                db = connect(*args, **kwargs)
+                db.set_trace_callback(lambda statement: heads.append(1) if statement.startswith(
+                    "select digest from audit_events order by sequence desc limit 1") else None)
+                return db
+
+            with patch.object(sqlite3, "connect", traced), bound_identity(actor_id="import-operator"):
+                import_json(source, target)
+            self.assertGreater(len(heads), 1)
+            self.assertLess(len(heads), 10)
+            with closing(LocalControlPlane(target)) as restored:
+                self.assertEqual(restored.verify_audit_integrity()["event_count"], 257)
+                events = restored.store.list_audit_events(limit=257)
+                self.assertEqual([e["index"] for e in events], list(range(257)))
+                self.assertTrue(all(e["actor_id"] == "import-operator" for e in events))
+            self.assertEqual(audit.read_bytes(), raw)
+            self.assertEqual(list(source.iterdir()), [audit])
+
+    def test_rejected_legacy_audit_after_a_batch_keeps_the_first_error_and_source(self):
+        from skill2workflow.persistence.json_exchange import import_json
+
+        with TemporaryDirectory() as tmp:
+            source, target = Path(tmp)/"legacy", Path(tmp)/"restored"
+            source.mkdir()
+            audit = source/"audit.log.jsonl"
+            raw = b'{"type":"old"}\n' * 128 + b'{"type":"bad","value":"\\udc00"}\n{'
+            audit.write_bytes(raw)
+            with self.assertRaisesRegex(ValueError, "audit event is not JSON serializable"):
+                import_json(source, target)
+            self.assertEqual(audit.read_bytes(), raw)
+            self.assertFalse(target.exists())
+            self.assertEqual(list(Path(tmp).iterdir()), [source])
+
     def test_legacy_document_directory_imports_to_a_new_workspace(self):
         from skill2workflow.persistence.json_exchange import import_json
         with TemporaryDirectory() as tmp:
