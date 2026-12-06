@@ -109,7 +109,7 @@ class ContinuousIntegrationContractTests(TestCase):
                 self.assertIn(f"scripts/{scenario}_smoke.py", commands(jobs[job]))
         self.assertIn("--systemd-analyze-verify", commands(jobs["systemd-verify"]))
         self.assertIn("postgres", jobs["integrations"]["services"])
-        self.assertIn("npm run verify", commands(jobs["workspace-assets"]))
+        self.assertIn("npm run bundle:verify", commands(jobs["workspace-assets"]))
         self.assertNotIn("needs", jobs["workspace-assets"])
         for name in ("artifact-gates", "installed-journeys"):
             self.assertEqual(jobs[name]["needs"], "reproducibility")
@@ -117,14 +117,28 @@ class ContinuousIntegrationContractTests(TestCase):
             self.assertEqual(downloaded, ["skill2workflow-wheelhouse-linux"])
         self.assertIn("tests.e2e.test_installed_quickstart", commands(jobs["artifact-gates"]))
         journeys = commands(jobs["installed-journeys"])
-        for stage in ("--from-release", "tests/compat/installed.py enterprise", "editor_http_browser_smoke.py",
+        for stage in ("--from-release", "npm run check:source", "tests/compat/installed.py enterprise", "editor_http_browser_smoke.py",
                       "tests/compat/installed.py browser", "secret_hygiene.py"):
             self.assertIn(stage, journeys)
         for script in ("draft_input_ui_smoke.py", "skill_compile_recovery_smoke.py"):
             self.assertNotIn(script, journeys)
         self.assertIn("--prepare-wheel", commands(jobs["reproducibility"]))
         self.assertIn("reproducible_build.py", commands(jobs["reproducibility"]))
-        self.assertNotIn("needs", jobs["reproducibility"])
+
+    def test_builds_share_only_the_current_run_workspace_and_check_its_bytes(self):
+        jobs = workflow("ci.yml")["jobs"]
+        artifact = next(step for step in jobs["workspace-assets"]["steps"] if "upload-artifact" in step.get("uses", ""))
+        self.assertEqual(artifact["with"]["name"], "workspace-${{ github.sha }}")
+        self.assertEqual(set(artifact["with"]["path"].split()), {"web/assets/vendor.js", "web/assets/workspace.js"})
+        for name in ("test", "integrations", "docker-service", "user-journey-gates",
+                     "reproducibility", "installed-journeys", "artifact-gates"):
+            self.assertIn("./.github/actions/checkout-workspace", [step.get("uses") for step in jobs[name]["steps"]])
+            dependency = "reproducibility" if name in ("installed-journeys", "artifact-gates") else "workspace-assets"
+            self.assertEqual(jobs[name]["needs"], dependency)
+        action = yaml.safe_load((ROOT / ".github/actions/checkout-workspace/action.yml").read_text())
+        download, check = action["runs"]["steps"]
+        self.assertEqual(download["with"]["name"], artifact["with"]["name"])
+        self.assertEqual(check["run"], "python3 scripts/workspace_assets.py --check")
 
     def test_release_uses_the_supported_floor_and_reports_only_summary_evidence(self):
         config = workflow("release-preflight.yml")

@@ -43,7 +43,9 @@ review. Replayable operations must declare their side effects.
 
 ## Fastest Controlled Journey
 
-Requires Python 3.10+ and a new, unused workspace path. Clone the repository,
+The source build requires Python 3.10+, Node 22.12+ and npm. The released wheel
+and sdist include the built workspace and need only Python. Choose a new, unused
+workspace path. Clone the repository,
 install from the checkout, and start the bundled example:
 
 ```bash
@@ -51,6 +53,8 @@ git clone https://github.com/pearjelly/skill2workflow.git
 cd skill2workflow
 python3 -m venv .venv
 source .venv/bin/activate
+python -m pip install --require-hashes -r requirements-runtime.txt
+python scripts/workspace_assets.py
 python -m pip install .
 skill2workflow quickstart \
   --root /tmp/skill2workflow-quickstart \

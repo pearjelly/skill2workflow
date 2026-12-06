@@ -149,7 +149,7 @@ smoke scripts run from the checkout and are excluded from runtime wheels.
 - Secret hygiene: `python3 scripts/secret_hygiene.py examples/workflows`
 - Reproducible wheel: `python3 scripts/reproducible_build.py --work-dir /tmp/skill2workflow-reproducible-build` (use a separate dedicated directory).
 - Offline package tools (optional): export `SKILL2WORKFLOW_BUILD_WHEELHOUSE` as the absolute path to the trusted pip/setuptools wheel directory, then run `python3 scripts/package_smoke.py --check-build-tools "$SKILL2WORKFLOW_BUILD_WHEELHOUSE"` before discovery, package smoke or reproducible build.
-- Editable install: `python3 -m venv /tmp/skill2workflow-venv && /tmp/skill2workflow-venv/bin/python -m pip install --upgrade pip "setuptools>=77.0.1" && /tmp/skill2workflow-venv/bin/python -m pip install --no-build-isolation -e .`
+- Editable install (after the [one-time source workspace preparation](../CONTRIBUTING.md)): `python3 -m venv /tmp/skill2workflow-venv && /tmp/skill2workflow-venv/bin/python -m pip install --upgrade pip "setuptools>=77.0.1" && /tmp/skill2workflow-venv/bin/python -m pip install --no-build-isolation -e .`
 - Installed CLI smoke: `/tmp/skill2workflow-venv/bin/skill2workflow validate examples/workflows/approval-flow.workflow.json --format json`
 - Release preflight dry-run: `PYTHONPATH=src python3 scripts/release_preflight.py --version 0.1.0 --notes docs/releases/v0.1.0.md --dry-run --skip-git`
 - Production baseline evidence: `python3 scripts/production_baseline_smoke.py --work-dir /tmp/skill2workflow-production-baseline`
@@ -175,13 +175,11 @@ arrays and objects. The token file stays on the local proxy. The Source tab edit
 the full DSL. Open an exported LiteGraph file to recover
 its embedded workflow and compatible graph edits.
 
-Contributors rebuild the checked-in assets with Node 22.12 or newer:
+Prepare a source checkout once with the locked Python runtime and Node 22.12+
+before previewing or packaging it. `--offline` uses a populated npm cache.
 
 ```sh
-python scripts/export_contracts.py
-npm ci --prefix web
-npm run build --prefix web
-npm test --prefix web
+python scripts/workspace_assets.py
 ```
 
 The installed wheel can export its complete OpenAPI 3.1 document without contacting a running service:

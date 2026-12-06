@@ -84,7 +84,8 @@ class ReleaseSbomTests(TestCase):
             items = []
             for name in ("skill2workflow", "pydantic_core"):
                 wheel = root / f"{name}-1-py3-none-any.whl"
-                wheel.write_bytes(name.encode())
+                with zipfile.ZipFile(wheel, "w") as archive:
+                    archive.writestr(f"{name}-1.dist-info/METADATA", f"Name: {name}\nLicense-Expression: MIT\n")
                 items.append({"metadata": {"name": name, "version": "1", "license_expression": "MIT"},
                               "download_info": {"archive_info": {"hashes": {
                                   "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()
@@ -94,6 +95,18 @@ class ReleaseSbomTests(TestCase):
             self.assertEqual(bom["metadata"]["component"]["name"], "skill2workflow")
             self.assertEqual(bom["components"][0]["purl"], "pkg:pypi/pydantic-core@1")
             self.assertEqual(build_runtime_sbom(root, {"install": list(reversed(items))}), bom)
+            archives = [item["download_info"]["archive_info"] for item in items]
+            for item, archive in zip(items, archives, strict=True):
+                archive["hash"] = "sha256=" + archive.pop("hashes")["sha256"]
+                del item["metadata"]["license_expression"]
+            self.assertEqual(build_runtime_sbom(root, {"install": items}), bom)
+            digest = archives[0].pop("hash").partition("=")[2]
+            for invalid in (None, digest, "sha512=" + digest, "sha256=" + "0" * 64):
+                if invalid:
+                    archives[0]["hash"] = invalid
+                with self.assertRaisesRegex(ValueError, "digest"):
+                    build_runtime_sbom(root, {"install": items})
+            archives[0]["hash"] = "sha256=" + digest
             with self.assertRaisesRegex(ValueError, "inventory"):
                 build_runtime_sbom(root, {"install": items[:1]})
             wheel.write_bytes(b"changed after installation")

@@ -18,7 +18,11 @@ as the ordinary Python installation. You do not need to mount a checkout to use 
 
 Run these Bash or Zsh commands as a **dedicated non-root Linux account** with
 access to the local Docker Engine. Docker daemon access is host-privileged;
-protect that account accordingly. Work from the repository root:
+protect that account accordingly. Work from the repository root. The default
+multi-stage build compiles the locked frontend directly from source. If the
+workspace has already been prepared, BuildKit can reuse those checked bundles
+with `--build-arg WORKSPACE=prepared`. The final image includes the same public
+assets in both cases and runs without npm or Node.
 
 ```bash
 umask 077

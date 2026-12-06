@@ -64,6 +64,21 @@ class UiStaticBoundaryTests(TestCase):
         self.assertEqual(int(headers['Content-Length']), len(REFUSAL))
         self.assertEqual(body, b'' if method == 'HEAD' else REFUSAL)
 
+    def test_unprepared_source_checkout_cannot_serve_another_installed_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "source"
+            self.fixture(root)
+            (root / "web/src").mkdir()
+            (root / "web/src/workspace.tsx").touch()
+            installed = Path(tmp) / "installed"
+            self.fixture(installed / "share/skill2workflow")
+            with patch.object(ui, "__file__", str(root / "src/skill2workflow/ui.py")), \
+                    patch.object(ui.sysconfig, "get_path", return_value=str(installed)):
+                self.assertEqual(ui.find_ui_root(), root.resolve())
+                (root / "web/assets/vendor.js").unlink()
+                with self.assertRaisesRegex(ValueError, "scripts/workspace_assets.py"):
+                    ui.find_ui_root()
+
     def test_all_packaged_assets_and_head_are_exact_with_safe_editor_aliases(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

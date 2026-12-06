@@ -9,8 +9,11 @@ import json
 import re
 import sys
 from datetime import datetime, timezone
+from email.parser import BytesHeaderParser
+from io import BytesIO
 from pathlib import Path
 from typing import Dict, List, Optional
+from zipfile import ZipFile
 
 try:
     from release_manifest import build_release_manifest, write_release_manifest
@@ -25,21 +28,31 @@ _PACKAGE_SPDX_ID = "SPDXRef-Package-skill2workflow"
 
 def build_runtime_sbom(wheel_dir: Path, installation: dict) -> dict:
     """Bind the default runtime's CycloneDX 1.6 inventory to the installed wheel bytes."""
-    artifacts = {hashlib.sha256(wheel.read_bytes()).hexdigest() for wheel in wheel_dir.glob("*.whl")}
+    artifacts = {hashlib.sha256(wheel.read_bytes()).hexdigest(): wheel for wheel in wheel_dir.glob("*.whl")}
     components = []
     application = None
     for item in installation["install"]:
         metadata = item["metadata"]
         name = re.sub(r"[-_.]+", "-", metadata["name"]).lower()
         version = metadata["version"]
-        digest = item["download_info"]["archive_info"]["hashes"]["sha256"]
-        if digest not in artifacts:
+        archive = item["download_info"]["archive_info"]
+        hashes = archive.get("hashes")
+        legacy_report = "hashes" not in archive
+        if legacy_report:
+            # pip 23.0 reports a single "algorithm=digest" string.
+            legacy = archive.get("hash")
+            digest = legacy[7:] if isinstance(legacy, str) and legacy.startswith("sha256=") else None
+        else:
+            digest = hashes.get("sha256") if isinstance(hashes, dict) else None
+        if not isinstance(digest, str) or digest not in artifacts:
             raise ValueError("installed distribution does not match a wheelhouse digest")
-        artifacts.remove(digest)
+        wheel = artifacts.pop(digest)
         purl = f"pkg:pypi/{name}@{version}"
         component = {"type": "library", "bom-ref": purl, "name": name, "version": version,
                      "purl": purl, "hashes": [{"alg": "SHA-256", "content": digest}]}
         license_expression = metadata.get("license_expression")
+        if legacy_report and not license_expression:
+            license_expression = _wheel_license(wheel, digest)
         if license_expression:
             component["licenses"] = [{"expression": license_expression}]
         if name == "skill2workflow":
@@ -52,6 +65,18 @@ def build_runtime_sbom(wheel_dir: Path, installation: dict) -> dict:
     return {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
             "metadata": {"component": application},
             "components": sorted(components, key=lambda component: component["name"])}
+
+
+def _wheel_license(wheel: Path, digest: str) -> Optional[str]:
+    raw = wheel.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("installed distribution does not match a wheelhouse digest")
+    with ZipFile(BytesIO(raw)) as archive:
+        metadata, = (
+            entry for entry in archive.namelist()
+            if entry.count("/") == 1 and entry.endswith(".dist-info/METADATA")
+        )
+        return BytesHeaderParser().parsebytes(archive.read(metadata)).get("License-Expression")
 
 
 def build_release_sbom(wheel: Path) -> Dict[str, object]:

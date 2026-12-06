@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   test:
+    needs: workspace-assets
     name: test (Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -35,6 +36,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install --require-hashes -r requirements-runtime.txt
       - run: python -m pip install -r requirements-dev.txt
+      - uses: ./.github/actions/checkout-workspace
       - if: matrix.python-version != '3.14'
         run: PYTHONPATH=src python scripts/test_suite.py --workers 4 --shard ${{ matrix.shard }} 2
       - if: matrix.python-version == '3.14'
@@ -86,7 +88,7 @@ jobs:
           pattern: branch-data-*
           merge-multiple: true
           path: ${{ runner.temp }}/shards
-      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pip install "$(grep '^coverage==' requirements-dev.txt)"
       - name: Verify combined branch coverage against the baseline
         env:
           COVERAGE_FILE: ${{ runner.temp }}/branch-coverage
@@ -128,6 +130,7 @@ jobs:
       - run: PYTHONPATH=src python -m unittest tests.test_schema_conformance -v
 
   integrations:
+    needs: workspace-assets
     name: PostgreSQL failover, OIDC and traced crash recovery
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -151,6 +154,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install --require-hashes -r requirements-runtime.txt
+      - uses: ./.github/actions/checkout-workspace
       - run: python -m pip install '.[postgres,otel,oidc]'
       - run: >-
           python -m unittest -v tests.test_postgres_jobs tests.test_timer_job_recovery
@@ -173,6 +177,7 @@ jobs:
       - run: python scripts/systemd_service_smoke.py --work-dir /tmp/skill2workflow-systemd-service-ci --systemd-analyze-verify
 
   docker-service:
+    needs: workspace-assets
     name: single-service Docker verification
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -180,7 +185,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/checkout-workspace
       - run: python3 scripts/docker_service_smoke.py
+        env:
+          S2W_PREPARED_WORKSPACE: "1"
 
   operational-gates:
     name: recovery and state-safety gates
@@ -205,6 +213,7 @@ jobs:
       - run: python scripts/service_soak_smoke.py --work-dir /tmp/skill2workflow-service-soak-ci --cycles 3 --triggers-per-cycle 6
 
   user-journey-gates:
+    needs: workspace-assets
     name: local user journey gates
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -216,6 +225,7 @@ jobs:
         with:
           python-version: "3.14"
       - run: python -m pip install --require-hashes -r requirements-runtime.txt
+      - uses: ./.github/actions/checkout-workspace
       - run: python scripts/pilot_playbook_smoke.py --work-dir /tmp/skill2workflow-pilot-ci
       - run: python scripts/pilot_scenario_pack_smoke.py --work-dir /tmp/skill2workflow-pilot-pack-ci
       - run: python scripts/external_connector_smoke.py --work-dir /tmp/skill2workflow-external-connector-ci
@@ -233,18 +243,31 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
-      - run: python -m pip install --require-hashes -r requirements-runtime.txt
       - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: npm ci --prefix web
-      - run: npm run verify --prefix web
-      - name: Verify checked-in offline browser assets
+      - name: Install the locked Python and Node build inputs
+        run: |
+          npm ci --prefix web --no-audit --no-fund &
+          npm_pid=$!
+          python -m pip install --require-hashes -r requirements-runtime.txt
+          wait "$npm_pid"
+      - run: npm run bundle:verify --prefix web
+      - name: Verify remaining tracked browser assets
         run: |
           git diff --exit-code -- web/assets
           test -z "$(git ls-files --others --exclude-standard -- web/assets)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: workspace-${{ github.sha }}
+          path: |
+            web/assets/workspace.js
+            web/assets/vendor.js
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
   artifact-gates:
     name: release artifact gates
@@ -262,6 +285,7 @@ jobs:
         with:
           name: skill2workflow-wheelhouse-linux
           path: ${{ runner.temp }}/prepared-release
+      - uses: ./.github/actions/checkout-workspace
       - name: Qualify wheel and run installed quickstart
         run: PYTHONPATH=src python -m unittest tests.e2e.test_installed_quickstart -v
         env:
@@ -288,6 +312,7 @@ jobs:
         with:
           name: skill2workflow-wheelhouse-linux
           path: ${{ runner.temp }}/prepared-release
+      - uses: ./.github/actions/checkout-workspace
       - name: Verify and install the shared release offline
         run: python scripts/package_smoke.py --from-release "${{ runner.temp }}/prepared-release" --install-only --work-dir "${{ runner.temp }}/installed-drills"
       - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
@@ -298,6 +323,9 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - if: matrix.suite == 'browser'
         run: npm ci --prefix web
+      - if: matrix.suite == 'browser'
+        name: Check generated TypeScript contracts, frontend tests and types
+        run: PATH="${{ runner.temp }}/installed-drills/venv/bin:$PATH" npm run check:source --prefix web
       - if: matrix.suite == 'enterprise'
         name: Exercise the installed assisted-workflow and crash-recovery journey
         run: '"${{ runner.temp }}/installed-drills/venv/bin/python" -I tests/compat/installed.py enterprise'
@@ -327,6 +355,7 @@ jobs:
           "$bin/python" scripts/secret_hygiene.py --repository-root .
 
   reproducibility:
+    needs: workspace-assets
     name: independent fixed-epoch wheel builds
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -337,6 +366,7 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
+      - uses: ./.github/actions/checkout-workspace
       - run: python scripts/reproducible_build.py --work-dir /tmp/skill2workflow-reproducible-build-ci
       - name: Assemble the offline release from the reproducible wheel
         run: python scripts/package_smoke.py --prepare-wheel /tmp/skill2workflow-reproducible-build-ci/build-1/skill2workflow-*.whl --work-dir "${{ runner.temp }}/prepared-release"

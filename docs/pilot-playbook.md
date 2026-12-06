@@ -71,9 +71,12 @@ Artifacts are written under `/tmp/skill2workflow-pilot/artifacts/`:
 | `control-plane-snapshot.json` | Read-only operator snapshot for `web/control.html`. |
 | `workflow.overlay.litegraph.json` | LiteGraph graph with read-only run overlay evidence. |
 
-Open the control-plane inspector:
+From a checkout, first prepare the static workspace with Node 22.12+ and the
+Python runtime environment. Use `--offline` with a populated npm cache. Later
+previews need only the Python static server.
 
 ```bash
+python3 scripts/workspace_assets.py
 python3 -m http.server 4173
 ```
 

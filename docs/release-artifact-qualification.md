@@ -82,7 +82,14 @@ installed product checks. Unset the variable to restore normal pip behavior.
 
 ### Share one release across independent runners
 
-CI compares two fixed-epoch builds, then uses the first verified wheel to
+For a Git checkout, prepare the workspace once with
+`python scripts/workspace_assets.py`, or pass `--offline` with a populated npm
+cache. The published sdist carries the prepared bundles and their fingerprints.
+Its wheel can be built with only Python and the local build-tool wheels.
+
+CI builds the locked browser sources once per run and supplies those checked
+bytes to the Python jobs. Each independent wheel build checks the JavaScript
+fingerprints. CI compares two fixed-epoch builds, then uses the first verified wheel to
 prepare the release. The artifact contains `wheelhouse/`, the release manifest
 and the SPDX inventory. The wheelhouse includes the runtime lock and CycloneDX
 inventory. Each consumer checks the project sources and public assets against

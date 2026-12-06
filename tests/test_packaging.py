@@ -8,6 +8,28 @@ from unittest import TestCase
 
 
 class PackagingMetadataTests(TestCase):
+    def test_workspace_fingerprints_reject_partial_or_stale_builds(self):
+        from scripts.workspace_assets import BUNDLES, ROOT, verify
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "web/assets").mkdir(parents=True)
+            shutil.copy(ROOT / "web/workspace.sha256", root / "web")
+            for name in BUNDLES:
+                shutil.copy(ROOT / "web/assets" / name, root / "web/assets")
+            verify(root)
+            for name in BUNDLES:
+                with self.subTest(bundle=name):
+                    target = root / "web/assets" / name
+                    original = target.read_bytes()
+                    target.unlink()
+                    with self.assertRaisesRegex(ValueError, "python scripts/workspace_assets.py"):
+                        verify(root)
+                    target.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+                    with self.assertRaisesRegex(ValueError, "release fingerprint"):
+                        verify(root)
+                    target.write_bytes(original)
+
     def test_demo_and_qualification_tools_are_checkout_only(self):
         root = Path(__file__).resolve().parents[1]
         runtime = root / "src" / "skill2workflow"

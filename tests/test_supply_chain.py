@@ -18,15 +18,25 @@ class SupplyChainContractTests(TestCase):
         return sorted(WORKFLOW_DIR.glob("*.yml"))
 
     def test_third_party_actions_are_pinned_to_reviewable_commits(self):
-        for path in self._workflows():
+        local_action = "./.github/actions/checkout-workspace"
+        manifest = ROOT / local_action / "action.yml"
+        self.assertFalse(manifest.is_symlink() or manifest.parent.is_symlink())
+        for path in [*self._workflows(), manifest]:
             workflow = path.read_text(encoding="utf-8")
-            uses_lines = [
-                line.strip() for line in workflow.splitlines() if "uses:" in line
-            ]
+            document = yaml.safe_load(workflow)
+            if path == manifest:
+                self.assertEqual(document["runs"]["using"], "composite")
+                steps = document["runs"]["steps"]
+            else:
+                jobs = document["jobs"].values()
+                steps = [*jobs, *(step for job in jobs for step in job.get("steps", []))]
+            uses = [step["uses"] for step in steps if "uses" in step]
+            self.assertTrue(uses, path)
             matches = USE_PATTERN.findall(workflow)
-
-            self.assertTrue(uses_lines, path)
-            self.assertEqual(len(uses_lines), len(matches), path)
+            expected = [f"{action}@{revision}" for action, revision, _ in matches]
+            if path != manifest:
+                expected.extend(value for value in uses if value == local_action)
+            self.assertCountEqual(uses, expected, path)
             for action, revision, version in matches:
                 self.assertRegex(action, r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
                 self.assertRegex(revision, r"^[0-9a-f]{40}$")

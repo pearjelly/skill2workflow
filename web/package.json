@@ -13,8 +13,10 @@
     "typecheck": "tsc --noEmit",
     "pretest": "npm run generate:api",
     "test": "node --experimental-strip-types --test src/*.test.ts",
-    "build": "npm run typecheck && vite build",
-    "verify": "npm run generate:api && npm run --ignore-scripts test && npm run --ignore-scripts typecheck && vite build"
+    "build": "npm run typecheck && vite build && python3 ../scripts/workspace_assets.py --record",
+    "verify": "npm run check:source && npm run bundle:verify",
+    "check:source": "npm run generate:api && npm run --ignore-scripts test && npm run --ignore-scripts typecheck",
+    "bundle:verify": "vite build && python3 ../scripts/workspace_assets.py --check"
   },
   "dependencies": {
     "@dagrejs/dagre": "3.1.4",

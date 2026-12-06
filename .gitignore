@@ -27,6 +27,8 @@ venv/
 
 node_modules/
 /web/src/api.generated.ts
+/web/assets/vendor.js
+/web/assets/workspace.js
 
 # Available from the installed API and exported for SDK/CI consumption.
 /schemas/openapi.json

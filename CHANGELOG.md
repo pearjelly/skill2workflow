@@ -6,6 +6,10 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ## [Unreleased]
 
+### Changed
+
+- Source checkouts prepare the browser workspace with `python scripts/workspace_assets.py` before previewing or building a package. Wheel and sdist releases include the verified assets for offline installation.
+
 ### Added
 
 - Workflow DSL 0.3 adds parallel execution, bounded iteration, published sub-workflows,

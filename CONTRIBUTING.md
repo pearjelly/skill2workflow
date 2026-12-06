@@ -111,11 +111,13 @@ optional first-page consistency checks with historical compatibility.
 Requirements:
 
 - Python 3.10 or newer
+- Node 22.12+ and npm for preparing the workspace from source
 - Git
 - A shell that can run the commands below
 
 Install the pinned runtime wheels into a virtual environment with
-`python -m pip install --require-hashes -r requirements-runtime.txt` before running tests.
+`python -m pip install --require-hashes -r requirements-runtime.txt` before running tests. Prepare the source workspace once with
+`python scripts/workspace_assets.py` for the full suite and local package builds.
 
 Development checks run separately from the runtime matrix. Use Python 3.10+
 to install `requirements-dev.txt`, then run `ruff check src scripts tests` and
@@ -386,21 +388,24 @@ of the cause. Keep the unredacted failure log private.
 See [private diagnostics](docs/production-baseline-evidence.md#private-unit-test-failure-diagnostics);
 the option does not reduce the suite or extend its budgets.
 
-For workspace changes, install the locked frontend dependencies using Node 22.12
-or newer. Regenerate the types from the exported service contract, run the
-topology, event-stream and request tests, and rebuild the checked-in wheel assets.
+For a source checkout, prepare the workspace once with Node 22.12+ and the
+active Python runtime environment. The command installs the frontend lockfile,
+generates API types, runs the frontend tests and type checker, builds the Vite
+assets and checks their SHA-256 fingerprints.
 
 ```sh
-python scripts/export_contracts.py
-npm ci --prefix web
-npm run generate:api --prefix web
-npm test --prefix web
-npm run build --prefix web
+python scripts/workspace_assets.py
 ```
 
-The release artifact job checks for generated-file drift and qualifies the
-installed workspace. For the browser and CLI export round trip, see the
-[installed workspace guide](docs/installed-ui.md).
+A populated npm cache supports `python scripts/workspace_assets.py --offline`;
+set `npm_config_cache` to select a specific cache. Start the static preview or
+build wheels and source distributions after preparation. A wheel or published
+sdist already carries the workspace and supports offline Python installation.
+After an intentional frontend change, `npm run build --prefix web` refreshes
+the release fingerprints. Review them with the source change and run
+`npm run verify --prefix web`. CI builds the bundles from the current revision
+and compares every released byte in the installed workspace.
+See the [installed workspace guide](docs/installed-ui.md).
 Use the [standalone contract export](docs/reference.md#standalone-json-schemas)
 to inspect versioned response schemas. Run `python scripts/export_contracts.py`
 to refresh the tracked contract fingerprints after an intentional model change.
@@ -758,7 +763,7 @@ PYTHONPATH=src python3 -m unittest tests.test_interrupted_recovery tests.test_in
 python3 scripts/interrupted_recovery_smoke.py --work-dir /tmp/skill2workflow-interrupted-loop49
 ```
 
-Open the web editor:
+Open the web editor after the one-time workspace preparation above:
 
 ```bash
 python3 -m http.server 4173

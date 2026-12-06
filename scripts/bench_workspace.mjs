@@ -1,5 +1,6 @@
 // Compare the same offline run filter on both workspaces using one Chromium process.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -40,6 +41,21 @@ function editingFixture() {
   return {name: "hundred-nodes.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(workflow))};
 }
 
+// Historical commits hold their bundles in Git. Later baselines can use the
+// prepared assets of a detached checkout, verified against that commit's hashes.
+function baselineFile(path) {
+  const directory = process.env.WORKSPACE_BASELINE_ASSETS;
+  if (directory && /^web\/assets\/(vendor|workspace)\.js$/.test(path)) {
+    const name = path.split("/").at(-1);
+    const fingerprint = execFileSync("git", ["show", baseline + ":web/workspace.sha256"], { cwd: root, encoding: "utf8" });
+    const bytes = readFileSync(directory + "/" + name);
+    assert.ok(fingerprint.split("\n").includes(createHash("sha256").update(bytes).digest("hex") + "  " + name),
+      "prepared baseline asset must match " + baseline + ":" + path);
+    return bytes;
+  }
+  return execFileSync("git", ["show", baseline + ":" + path], { cwd: root });
+}
+
 async function open(version) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   await page.route("**/*", async route => {
@@ -48,7 +64,7 @@ async function open(version) {
       return route.fulfill({ status: 404, body: "{}" });
     }
     const body = version.name === "baseline"
-      ? execFileSync("git", ["show", baseline + ":" + path], { cwd: root })
+      ? baselineFile(path)
       : readFileSync(root + path);
     const mime = { html: "text/html", css: "text/css", js: "text/javascript", json: "application/json" };
     return route.fulfill({ contentType: mime[path.split(".").pop()], body });

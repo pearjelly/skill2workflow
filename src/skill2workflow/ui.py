@@ -49,11 +49,14 @@ def find_ui_root() -> Path:
             web_root.is_dir()
             and (web_root / "index.html").is_file()
             and (web_root / "assets" / "workspace.js").is_file()
+            and (web_root / "assets" / "vendor.js").is_file()
             and (web_root / "assets" / "workspace.css").is_file()
             and (examples_root / "control-plane-snapshot.json").is_file()
             and (examples_root / "workflows").is_dir()
         ):
             return candidate
+        if (candidate / "web" / "src" / "workspace.tsx").is_file():
+            raise ValueError("Workspace assets are missing; run python scripts/workspace_assets.py in the checkout")
     raise ValueError(
         "skill2workflow UI assets are unavailable; install the complete package "
         "or run from a source checkout"

@@ -640,7 +640,9 @@ def main() -> int:
     image = f"skill2workflow:smoke-{suffix}"
     container = f"skill2workflow-smoke-{suffix}"
     try:
-        docker("build", "--tag", image, str(REPO_ROOT))
+        # CI can reuse its same-run Vite output. The wheel build checks both fingerprints.
+        prepared = ["--build-arg", "WORKSPACE=prepared"] if os.environ.get("S2W_PREPARED_WORKSPACE") == "1" else []
+        docker("build", *prepared, "--tag", image, str(REPO_ROOT))
         if docker("image", "inspect", "--format", "{{.Config.User}}", image) != "65532:65532":
             raise RuntimeError("Docker image must default to a non-root user")
         if docker("run", "--rm", "--network", "none", image, "--version") != "skill2workflow 0.1.0":

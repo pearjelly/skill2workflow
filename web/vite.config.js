@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { defineConfig } from "vite";
 export default defineConfig({
   define: {
-    __WORKSPACE_CATALOG__: execFileSync("python3", ["../scripts/export_contracts.py", "--workspace-catalog"], {
+    __WORKSPACE_CATALOG__: process.env.WORKSPACE_CATALOG
+      ? readFileSync(process.env.WORKSPACE_CATALOG, "utf8").trim()
+      : execFileSync("python3", ["../scripts/export_contracts.py", "--workspace-catalog"], {
       cwd: fileURLToPath(new URL(".", import.meta.url)), encoding: "utf8",
     }).trim(),
   },

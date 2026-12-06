@@ -1,16 +1,40 @@
-FROM python:3.14-slim-bookworm AS builder
-
+ARG WORKSPACE=compiled
+FROM python:3.14-slim-bookworm AS build-tools
 WORKDIR /build
-COPY pyproject.toml requirements-runtime.in requirements-runtime.txt README.md LICENSE ./
+COPY requirements-runtime.txt ./
+RUN python -m pip install --no-cache-dir "setuptools>=77.0.1" \
+    && python -m pip download --only-binary=:all: --require-hashes -r requirements-runtime.txt -d /wheelhouse
+
+FROM build-tools AS catalog
+RUN python -m pip install --no-index --find-links=/wheelhouse --require-hashes -r requirements-runtime.txt
 COPY src ./src
-COPY web ./web
+COPY scripts/export_contracts.py scripts/response_schemas.py ./scripts/
+RUN python scripts/export_contracts.py --workspace-catalog > /catalog.json
+
+FROM node:24-bookworm-slim AS compiled
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/src ./src
+COPY web/vite.config.js web/tsconfig.json ./
+COPY --from=catalog /catalog.json /catalog.json
+RUN WORKSPACE_CATALOG=/catalog.json ./node_modules/.bin/vite build
+
+FROM scratch AS prepared
+COPY web/assets /web/assets
+
+FROM ${WORKSPACE} AS workspace
+FROM build-tools AS builder
+COPY pyproject.toml requirements-runtime.in setup.py MANIFEST.in README.md LICENSE ./
+COPY scripts/workspace_assets.py ./scripts/
+COPY src ./src
+COPY web/index.html web/control.html web/editor-json.js web/workspace.sha256 ./web/
+COPY --from=workspace /web/assets ./web/assets
 COPY schemas/service-config-0.2.0.schema.json ./schemas/
 COPY examples/control-plane-snapshot.json ./examples/control-plane-snapshot.json
 COPY examples/workflows ./examples/workflows
 COPY examples/skills ./examples/skills
-RUN python -m pip install --no-cache-dir "setuptools>=77.0.1" \
-    && python -m pip download --only-binary=:all: --require-hashes -r requirements-runtime.txt -d /wheelhouse \
-    && python -m pip wheel --no-deps --no-build-isolation --wheel-dir /wheelhouse .
+RUN python -m pip wheel --no-deps --no-build-isolation --wheel-dir /wheelhouse .
 
 FROM python:3.14-slim-bookworm
 
