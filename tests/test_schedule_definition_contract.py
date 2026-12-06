@@ -10,14 +10,34 @@ from pydantic import TypeAdapter, ValidationError
 from scripts.export_contracts import recurring_schedule_schemas
 from skill2workflow.api.app import create_app
 from skill2workflow.domain.requests import NewSchedule, OPERATIONS
-from skill2workflow.schedules import RecurringScheduleStore, normalize_recurring_schedule_definition
+from skill2workflow.schedules import RecurringScheduleStore, normalize_recurring_schedule_definition, normalize_schedule_definition
 from tests.support.runtime import serving_address
+from tests.test_schedules import _schedule_definition
 from tests.test_service import AUTH_TOKEN, _patch_json, _post_json, _service_config
 from tests.test_cron_schedules import _calendar
 from tests.test_recurring_schedules import _recurring_definition
 
 
 class ScheduleDefinitionContractTests(TestCase):
+    def test_persisted_dispatch_fields_keep_each_schedule_versions_coercion_and_validation_order(self):
+        for normalize, author, previous, error in (
+            (normalize_schedule_definition, _schedule_definition(), "False", "schedule.workflow_id is required"),
+            (normalize_recurring_schedule_definition, _recurring_definition(), "", "recurring schedule trigger input must be an object"),
+        ):
+            with self.subTest(version=author["schema_version"]):
+                stored = normalize(author)
+                stored["schedule"]["last_run_id"] = False
+                stored["schedule"]["last_trigger_id"] = 17
+                decoded = normalize(stored, persisted=True)
+                self.assertEqual(decoded["schedule"]["last_run_id"], previous)
+                self.assertEqual(decoded["schedule"]["last_trigger_id"], "17")
+                self.assertEqual(normalize(decoded, persisted=True), decoded)
+                stored["schedule"]["workflow_id"] = ""
+                stored["trigger"]["input"] = []
+                with self.assertRaises(ValueError) as raised:
+                    normalize(stored, persisted=True)
+                self.assertEqual(str(raised.exception), error)
+
     def test_published_versions_and_create_request_admit_the_same_author_fields(self):
         for version, valid, changes in (
             ("0.2.0", _recurring_definition(), ({"interval_seconds": True}, {"cron": "*/5 * * * *"})),

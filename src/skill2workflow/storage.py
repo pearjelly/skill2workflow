@@ -16,6 +16,8 @@ from weakref import ref
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from pydantic_core import PydanticSerializationError, to_json
+
 from .models import is_local_run_id
 from .persistence import SQLWorkspaceStore, create_store, schema, snapshot_shapes
 from .persistence.windows import read_snapshot as _sqlite_read_snapshot, status_counts, status_page, validate_limit
@@ -2681,11 +2683,22 @@ def _upsert_sqlite_summary(connection, state: RunState) -> None:
     if state.get("status") == "waiting":
         from .engine.signals import approval_projection
         projection["approval"] = approval_projection(state)
-    detail_projection = json.dumps(projection, ensure_ascii=False, separators=(",", ":"))
+    detail_projection = _encode_detail_projection(projection)
     connection.execute(_RUN_SUMMARY_UPSERT, (
         *_run_header(state), len(events), len(node_results), state["run_id"],
         detail_projection, json.dumps(errors) if errors else "{}",
     ))
+
+
+def _encode_detail_projection(projection):
+    if "approval" not in projection:
+        # Normalized node overlays contain only strings, integers and booleans.
+        try:
+            return to_json(projection).decode()
+        except PydanticSerializationError:
+            pass
+    # Keep the historical encoding of user-defined gate fields and invalid Unicode.
+    return json.dumps(projection, ensure_ascii=False, separators=(",", ":"))
 
 
 def _snapshot_overlay(projection, raw_errors):

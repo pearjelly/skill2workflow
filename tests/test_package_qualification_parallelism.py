@@ -71,7 +71,7 @@ class PackageQualificationParallelismTests(TestCase):
         self.assertIsNot(seen[Path('build')], seen[Path('runtime')])
 
     def test_authoring_journeys_keep_each_installed_check_under_three_workers(self):
-        root, cli, isolated = args = tuple(map(Path, ('/repo', '/installed/cli', '/isolated')))
+        root, python, cli, isolated = map(Path, ('/repo', '/installed/python', '/installed/cli', '/isolated'))
         proof = dict.fromkeys(INPUT_CHECKS, True)
         barrier, lock = threading.Barrier(3), threading.Lock()
         active = peak = 0
@@ -96,8 +96,8 @@ class PackageQualificationParallelismTests(TestCase):
             return run
 
         checks = {name: Mock(side_effect=execute(index)) for index, name in enumerate(AUTHORING_JOURNEYS)}
-        with patch.multiple(package_smoke, **checks):
-            self.assertEqual(package_smoke._qualify_installed_authoring_journeys(*args), proof)
+        with patch.multiple(package_smoke, **checks), patch.object(package_smoke, '_installed_runtime_checks', return_value=()):
+            self.assertEqual(package_smoke._qualify_installed_runtime_and_authoring(root, python, cli, isolated), proof)
         self.assertEqual((active, peak), (0, 3))
         for check in checks.values():
             check.assert_called_once()
@@ -105,6 +105,7 @@ class PackageQualificationParallelismTests(TestCase):
     def test_runtime_and_trigger_checks_run_once_under_three_workers(self):
         root, python, cli, isolated = map(Path, ('/repo', '/installed/python', '/installed/cli', '/isolated'))
         barrier, lock = threading.Barrier(3), threading.Lock()
+        authoring_started = threading.Event()
         active = peak = 0
         first = (['runtime', '1'], ['triggers'], ['runtime', '0'])
 
@@ -116,6 +117,8 @@ class PackageQualificationParallelismTests(TestCase):
             try:
                 if command[3:] in first and command[1] == '-I':
                     barrier.wait(timeout=5)
+                    if command[3] == 'runtime':
+                        self.assertTrue(authoring_started.wait(timeout=5))
                 script = Path(command[1]).name
                 if script == 'http_assertion_smoke.py':
                     return '{"ok": true, "installed": true, "cases_verified": 10, "precision_refusals_verified": 3}'
@@ -126,8 +129,17 @@ class PackageQualificationParallelismTests(TestCase):
                 with lock:
                     active -= 1
 
-        with patch.object(package_smoke, '_run', side_effect=run) as invoked:
-            self.assertTrue(package_smoke._qualify_installed_runtime_and_trigger_boundaries(root, python, cli, isolated))
+        checks = {name: Mock(return_value=True) for name in AUTHORING_JOURNEYS}
+
+        def begin_authoring(*args):
+            authoring_started.set()
+            return True
+
+        checks[AUTHORING_JOURNEYS[0]].side_effect = begin_authoring
+        with patch.multiple(package_smoke, **checks), patch.object(package_smoke, '_run', side_effect=run) as invoked:
+            self.assertEqual(package_smoke._qualify_installed_runtime_and_authoring(root, python, cli, isolated), {})
+        for check in checks.values():
+            check.assert_called_once()
         prefix = [str(python), '-I', str(root / 'tests/compat/installed.py')]
         for arguments in (*first, ['release']):
             invoked.assert_any_call(prefix + arguments, cwd=isolated)
@@ -162,7 +174,7 @@ class PackageQualificationParallelismTests(TestCase):
 
         def qualify():
             try:
-                package_smoke._qualify_isolated_checks(((refuse, ()), (sibling, ())), 'batch failed')
+                package_smoke._qualify_isolated_checks(('batch failed', ((refuse, ()), (sibling, ()))))
             except RuntimeError as error:
                 errors.append((str(error), bool(finished)))
             finally:

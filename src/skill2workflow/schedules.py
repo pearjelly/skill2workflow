@@ -17,6 +17,7 @@ import time
 from collections import Counter
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -212,12 +213,12 @@ class LocalScheduleRunner:
         """Return a bounded local schedule inventory without trigger inputs."""
 
         _validate_local_window(max_items, "schedule list limit")
-        inventories = [store.list_compact_bounded(max_items) for store in (self.store, self.recurring_store)]
-        rows = (row for inventory in inventories for row in inventory["items"])
-        selected = heapq.nlargest(max_items, rows, key=_activity_order)[::-1]
-        counts = Counter()
-        for inventory in inventories:
-            counts.update(inventory["status_counts"])
+        local = self.store.list_compact_bounded(max_items)
+        recurring = self.recurring_store.list_compact_bounded(max_items)
+        # Both stores have already selected at most max_items rows in activity order.
+        selected = sorted(local["items"] + recurring["items"], key=_activity_order, reverse=True)[:max_items][::-1]
+        counts = Counter(local["status_counts"])
+        counts.update(recurring["status_counts"])
         return status_inventory(LOCAL_SCHEDULE_LIST_SCHEMA_VERSION, "schedules", selected,
                                 total=sum(counts.values()), counts=dict(counts), limit=max_items)
 
@@ -263,9 +264,7 @@ class LocalScheduleRunner:
         return self.recurring_store.set_enabled(schedule_id, enabled)
 
     def list_due_schedules(self, now: str, max_items: int = None) -> List[Schedule]:
-        now_at = _normalize_timestamp(now, "now")
-        if max_items is not None:
-            _validate_dispatch_limit(max_items)
+        now_at = _due_time(now, max_items)
         due = (item for item in self.store.definitions(ordered=max_items is None) if _is_due(item, now_at))
         if max_items is None:
             return list(due)
@@ -277,9 +276,7 @@ class LocalScheduleRunner:
         lease_now_epoch: float = None,
         max_items: int = None,
     ) -> ScheduleRunResult:
-        now_at = _normalize_timestamp(now, "now")
-        if max_items is not None:
-            _validate_dispatch_limit(max_items)
+        now_at = _due_time(now, max_items)
         dispatcher = RecurringScheduleDispatcher(
             self.state_dir, credential_provider=self.credential_provider, lease_seconds=60, storage=self.storage,
         )
@@ -302,16 +299,14 @@ class LocalScheduleRunner:
                     self.store.save({**schedule, "schedule": meta})
                 one_shot.append({**response, "schedule_id": str(meta["id"])})
 
-            remaining = None if max_items is None else max_items - len(one_shot)
-            result = _dispatch_result(now_at, [])
+            processed = len(one_shot)
+            result = _dispatch_result(now_at, one_shot)
+            remaining = None if max_items is None else max_items - processed
             if remaining != 0:
                 lease_keeper.ensure_owned()
-                result = dispatcher.dispatch_due(now_at, now_epoch=lease_keeper.transaction_epoch(),
-                                                max_items=remaining, admit_trigger=lease_keeper.admit_trigger)
+                processed += dispatcher._dispatch_into(result, lease_keeper.transaction_epoch(), remaining,
+                                                       lease_keeper.admit_trigger, claim_guard=None)
                 lease_keeper.ensure_owned()
-            processed = len(one_shot) + result.pop("processed", len(result["runs"]))
-            result["runs"] = one_shot + result["runs"]
-            result["count"] = len(result["runs"])
             if max_items is not None:
                 result["window"] = {"max_items": max_items, "processed": processed, "budget_exhausted": processed >= max_items}
             return result
@@ -320,8 +315,8 @@ class LocalScheduleRunner:
             dispatcher.release()
 
 
-def _dispatch_result(now, runs, skipped=0, failures=0):
-    return {"now": now, "count": len(runs), "skipped": skipped, "failures": failures, "runs": runs}
+def _dispatch_result(now, runs):
+    return {"now": now, "count": len(runs), "skipped": 0, "failures": 0, "runs": runs}
 
 
 class _ManualSchedulerLease:
@@ -443,34 +438,29 @@ def normalize_schedule_definition(definition: object, *, persisted: bool = False
     if schema_version != SCHEDULE_SCHEMA_VERSION:
         raise ValueError(f"unsupported schedule schema_version: {schema_version}")
 
-    schedule_section = definition.get("schedule")
-    if not isinstance(schedule_section, dict):
+    schedule = definition.get("schedule")
+    if not isinstance(schedule, dict):
         raise ValueError("schedule must be a JSON object")
-
-    schedule_id = _required_text(schedule_section, "id", "schedule.id")
-    _safe_schedule_id(schedule_id)
-    workflow_id = _required_text(schedule_section, "workflow_id", "schedule.workflow_id")
-    version = _required_text(schedule_section, "version", "schedule.version")
-    run_at = _normalize_timestamp(_required_text(schedule_section, "run_at", "schedule.run_at"), "schedule.run_at")
-    enabled = schedule_section.get("enabled", True)
-    if not isinstance(enabled, bool):
-        raise ValueError("schedule.enabled must be a boolean")
-    status = _optional_text(schedule_section, "status") or ("pending" if enabled else "disabled")
+    schedule_id = _safe_schedule_id(_required_text(schedule, "id"))
+    state = {"id": schedule_id, **_workflow_target(schedule)}
+    run_at = _start_timestamp(schedule, "run_at")
+    enabled = _schedule_enabled(schedule)
+    status = _optional_text(schedule, "status") or ("pending" if enabled else "disabled")
     if status not in {"pending", "completed", "disabled"}:
         raise ValueError("schedule.status must be pending, completed, or disabled")
+    state.update(run_at=run_at, enabled=enabled, status=status)
 
-    trigger_section = definition.get("trigger", {})
-    if trigger_section is None:
-        trigger_section = {}
-    if not isinstance(trigger_section, dict):
+    trigger = definition.get("trigger")
+    if trigger is None:
+        trigger = {}
+    if not isinstance(trigger, dict):
         raise ValueError("schedule trigger must be a JSON object")
-    trigger_input = trigger_section.get("input", {})
+    trigger_input = trigger.get("input")
     if trigger_input is None:
         trigger_input = {}
     if not isinstance(trigger_input, dict):
         raise ValueError("schedule trigger input must be a JSON object")
-    key = (_optional_text(trigger_section, "idempotency_key") if persisted
-           else trigger_section.get("idempotency_key"))
+    key = _optional_text(trigger, "idempotency_key") if persisted else trigger.get("idempotency_key")
     if key is None or key == "":
         key = f"{schedule_id}:{run_at}"
     if not persisted and not valid_trigger_idempotency_key(key):
@@ -478,27 +468,11 @@ def normalize_schedule_definition(definition: object, *, persisted: bool = False
             f"trigger.idempotency_key must use 1-{MAX_IDEMPOTENCY_KEY_BYTES} ASCII letters, digits, "
             "_, ., :, +, or -; set an explicit key if the schedule ID cannot be used"
         )
-    normalized_input = normalize_trigger_input(trigger_input, "schedule trigger input")
-
-    return {
-        "schema_version": schema_version,
-        "schedule": {
-            "id": schedule_id,
-            "workflow_id": workflow_id,
-            "version": version,
-            "run_at": run_at,
-            "enabled": enabled,
-            "status": status,
-            "last_run_at": _optional_text(schedule_section, "last_run_at"),
-            "last_run_id": _optional_text(schedule_section, "last_run_id"),
-            "last_trigger_id": _optional_text(schedule_section, "last_trigger_id"),
-        },
-        "trigger": {
-            "source": _schedule_source(schedule_id, _optional_text(trigger_section, "source")),
-            "idempotency_key": key,
-            "input": normalized_input,
-        },
-    }
+    inputs = normalize_trigger_input(trigger_input, "schedule trigger input")
+    for field in ("last_run_at", "last_run_id", "last_trigger_id"):
+        state[field] = _optional_text(schedule, field)
+    source = _schedule_source(schedule_id, _optional_text(trigger, "source"))
+    return _dispatch_definition(schema_version, state, source, key, inputs)
 
 
 def _validate_local_window(value: object, label: str) -> None:
@@ -506,7 +480,14 @@ def _validate_local_window(value: object, label: str) -> None:
 
 
 def _validate_dispatch_limit(value: object) -> None:
-    validate_limit(value, MAX_SCHEDULE_RUN_DUE_ITEMS, "schedule run limit")
+    if value is not None:
+        validate_limit(value, MAX_SCHEDULE_RUN_DUE_ITEMS, "schedule run limit")
+
+
+def _due_time(now, max_items):
+    now_at = _normalize_timestamp(now, "now")
+    _validate_dispatch_limit(max_items)
+    return now_at
 
 
 def _activity_order(row):
@@ -617,8 +598,26 @@ def _schedule_source(schedule_id: str, source: str) -> str:
     return base if not source else f"{base}:{source}"
 
 
-def _required_text(mapping: Dict[str, object], key: str, label: str) -> str:
-    return recurring.checked_field(recurring.Text, mapping.get(key), f"{label} is required")
+def _required_text(schedule, field):
+    return recurring.checked_field(recurring.Text, schedule.get(field), f"schedule.{field} is required")
+
+
+def _workflow_target(schedule):
+    return {key: _required_text(schedule, key) for key in ("workflow_id", "version")}
+
+
+def _start_timestamp(schedule, field):
+    return _normalize_timestamp(_required_text(schedule, field), f"schedule.{field}", require_zone=field == "starts_at")
+
+
+def _schedule_enabled(schedule):
+    return recurring.checked_field(bool, schedule.get("enabled", True), "schedule.enabled must be a boolean")
+
+
+def _dispatch_definition(version, state, source, key, inputs):
+    """Keep the workflow target, cursor and idempotency template together in persisted definitions."""
+    key_field = "idempotency_key" if version == SCHEDULE_SCHEMA_VERSION else "idempotency_key_prefix"
+    return {"schema_version": version, "schedule": state, "trigger": {"source": source, key_field: key, "input": inputs}}
 
 
 def _optional_text(mapping: Dict[str, object], key: str) -> str:
@@ -1419,9 +1418,7 @@ class RecurringScheduleDispatcher(_SchedulerLease):
     def claim_due(
         self, now: str, now_epoch: Optional[float] = None, max_items: int = None,
     ) -> List[Dict[str, object]]:
-        now_at = _normalize_timestamp(now, "now")
-        if max_items is not None:
-            _validate_dispatch_limit(max_items)
+        now_at = _due_time(now, max_items)
         return [record for record, _, _ in self._claim_due_with_bindings(now_at, now_epoch, max_items=max_items)]
 
     def _claim_due_with_bindings(
@@ -1524,19 +1521,20 @@ class RecurringScheduleDispatcher(_SchedulerLease):
         self, now: str, now_epoch: Optional[float] = None, max_items: int = None, admit_trigger=None, *,
         claim_guard: Optional[Callable[[], None]] = None,
     ) -> ScheduleRunResult:
+        _validate_dispatch_limit(max_items)
+        result = _dispatch_result(_normalize_timestamp(now, "now"), [])
+        processed = self._dispatch_into(result, now_epoch, max_items, admit_trigger, claim_guard)
         if max_items is not None:
-            _validate_dispatch_limit(max_items)
-        now_at = _normalize_timestamp(now, "now")
-        claims = self._claim_due_with_bindings(
-            now_at, now_epoch, max_items=max_items, claim_guard=claim_guard,
-        )
-        runs = []
-        skipped = 0
-        failures = 0
+            result["processed"] = processed
+        return result
+
+    def _dispatch_into(self, result, now_epoch, max_items, admit_trigger, claim_guard):
+        """Append each confirmed occurrence to this batch, consuming one slot per durable claim."""
+        claims = self._claim_due_with_bindings(result["now"], now_epoch, max_items=max_items, claim_guard=claim_guard)
         admission_closed = False
         for claim, fingerprint, concurrency in claims:
             if claim["status"] == "skipped":
-                skipped += int(claim["coalesced_occurrences"])
+                result["skipped"] += int(claim["coalesced_occurrences"])
                 continue
             if admission_closed or (admit_trigger is not None and not admit_trigger()):
                 admission_closed = True
@@ -1557,14 +1555,14 @@ class RecurringScheduleDispatcher(_SchedulerLease):
                     claim, concurrency, admit_trigger or (lambda: self.has_lease(now_epoch)),
                 ):
                     self._finish_claim(claim, "skipped", error_type="ScheduleOverlap")
-                    skipped += 1
+                    result["skipped"] += 1
                     continue
                 response = self.control_plane.trigger_workflow(request)
             except SchedulerLeaseError:
                 self._finish_claim(claim, "uncertain", error_type="DispatchNotAdmitted")
                 continue
             except Exception as error:
-                failures += 1
+                result["failures"] += 1
                 self._finish_claim(claim, "failed", error_type=type(error).__name__)
                 continue
             self._finish_claim(
@@ -1574,11 +1572,9 @@ class RecurringScheduleDispatcher(_SchedulerLease):
                 trigger_id=str(response["trigger_id"]),
             )
             identity = ("schedule_id", "scheduled_for", "coalesced_occurrences", "dispatch_id")
-            runs.append({**response, **{key: claim[key] for key in identity}})
-        result = _dispatch_result(now_at, runs, skipped, failures)
-        if max_items is not None:
-            result["processed"] = len(claims)
-        return result
+            result["runs"].append({**response, **{key: claim[key] for key in identity}})
+        result["count"] = len(result["runs"])
+        return len(claims)
 
     def _admit_overlap(self, claim: Dict[str, object], policy: str, admit) -> bool:
         def require_admission():
@@ -1639,8 +1635,7 @@ class RecurringScheduleDispatcher(_SchedulerLease):
     ) -> int:
         """Recover expired claims, or all preexisting claims before activating a newly held lease."""
 
-        if max_items is not None:
-            _validate_dispatch_limit(max_items)
+        _validate_dispatch_limit(max_items)
         with self.store._writer() as connection:
             now_value = _scheduler_epoch(now_epoch)
             if not self._owns_lease(connection, now_value):
@@ -1649,14 +1644,9 @@ class RecurringScheduleDispatcher(_SchedulerLease):
             # The former owner's claim deadline can outlive its global lease.
             rows = _iter_stale_claim_rows(connection, now_value, after_acquire=after_acquire)
             recovered = 0
-            for dispatch_id, raw_record in rows:
-                record = json.loads(str(raw_record))
-                record["status"] = "uncertain"
-                record["completed_at"] = _utc_now()
-                _write_claim_result(connection, dispatch_id, record, owner=None)
+            for dispatch_id, raw_record in islice(rows, max_items):
+                _write_claim_result(connection, dispatch_id, json.loads(str(raw_record)), "uncertain", _utc_now())
                 recovered += 1
-                if max_items is not None and recovered >= max_items:
-                    break
             if recovered and now_epoch is None:
                 self.require_current_lease(connection)
         return recovered
@@ -1669,10 +1659,10 @@ class RecurringScheduleDispatcher(_SchedulerLease):
         trigger_id: str = "",
         error_type: str = "",
     ) -> None:
-        record = dict(claim, status=status, run_id=run_id, trigger_id=trigger_id,
-                      error_type=error_type, completed_at=_utc_now())
+        record = dict(claim, run_id=run_id, trigger_id=trigger_id, error_type=error_type)
+        completed_at = _utc_now()
         with self.store._writer() as connection:
-            if not _write_claim_result(connection, claim["dispatch_id"], record, owner=self.owner_id):
+            if not _write_claim_result(connection, claim["dispatch_id"], record, status, completed_at, owner=self.owner_id):
                 return
             if status in ("uncertain", "skipped"):
                 # Retain the prior last-run fields when no new run was confirmed.
@@ -1684,8 +1674,10 @@ class RecurringScheduleDispatcher(_SchedulerLease):
                 schedule["last_trigger_id"] = trigger_id
                 _update_recurring_definition(connection, definition)
 
-def _write_claim_result(connection, dispatch_id, record, *, owner):
+def _write_claim_result(connection, dispatch_id, record, status, completed_at, *, owner=None):
     """Keep ledger status and JSON in sync. Recovery has already fenced the former owner."""
+    record["status"] = status
+    record["completed_at"] = completed_at
     sql = "update schedule_dispatches set status = ?, record_json = ? where dispatch_id = ?"
     params = (record["status"], _json_text(record), str(dispatch_id))
     if owner is not None:
@@ -1733,8 +1725,7 @@ def normalize_recurring_schedule_definition(definition: object, persisted: bool 
     if set(trigger) - recurring.ScheduleTrigger.__annotations__.keys() - ({"source"} if persisted else set()):
         raise ValueError("recurring schedule.trigger has unknown fields")
 
-    schedule_id = _required_text(schedule, "id", "schedule.id")
-    _safe_schedule_id(schedule_id)
+    schedule_id = _safe_schedule_id(_required_text(schedule, "id"))
     derived_source = f"recurring-schedule:{schedule_id}"
     if persisted and str(trigger.get("source") or "") != derived_source:
         raise ValueError("recurring schedule.trigger source does not match schedule.id")
@@ -1748,11 +1739,8 @@ def normalize_recurring_schedule_definition(definition: object, persisted: bool 
     else:
         recurring.checked_field(recurring.Interval, interval, "schedule.interval_seconds must be an integer from 1 through 31536000")
     policy = recurring.checked_field(recurring.MissedRunPolicy, schedule["missed_run_policy"], "schedule.missed_run_policy must be latest or skip")
-    enabled = recurring.checked_field(bool, schedule.get("enabled", True), "schedule.enabled must be a boolean")
-    starts_at = _normalize_aware_timestamp(
-        _required_text(schedule, "starts_at", "schedule.starts_at"),
-        "schedule.starts_at",
-    )
+    enabled = _schedule_enabled(schedule)
+    starts_at = _start_timestamp(schedule, "starts_at")
     if persisted:
         # Keep historically accepted values readable for inspection, disable,
         # and explicit repair. Never silently choose a replacement key.
@@ -1775,39 +1763,19 @@ def normalize_recurring_schedule_definition(definition: object, persisted: bool 
     cursor = schedule.get("next_run_at")
     if not cursor and calendar:
         cursor = _format_timestamp(first_occurrence(schedule["cron"], schedule["timezone"], _parse_timestamp(starts_at)) + jitter_offset(schedule))
-    next_run_at = _normalize_aware_timestamp(
-        str(cursor or starts_at),
-        "schedule.next_run_at",
-    )
+    next_run_at = _normalize_aware_timestamp(str(cursor or starts_at), "schedule.next_run_at")
     last_scheduled_for = str(schedule.get("last_scheduled_for") or "")
     if last_scheduled_for:
-        last_scheduled_for = _normalize_aware_timestamp(
-            last_scheduled_for,
-            "schedule.last_scheduled_for",
-        )
-
-    return {
-        "schema_version": schema_version,
-        "schedule": {
-            "id": schedule_id,
-            "workflow_id": _required_text(schedule, "workflow_id", "schedule.workflow_id"),
-            "version": _required_text(schedule, "version", "schedule.version"),
-            "starts_at": starts_at,
-            **(options if calendar else {"interval_seconds": interval}),
-            "missed_run_policy": policy,
-            "enabled": enabled,
-            "status": status,
-            "next_run_at": next_run_at,
-            "last_scheduled_for": last_scheduled_for,
-            "last_run_id": str(schedule.get("last_run_id") or ""),
-            "last_trigger_id": str(schedule.get("last_trigger_id") or ""),
-        },
-        "trigger": {
-            "source": derived_source,
-            "idempotency_key_prefix": prefix,
-            "input": normalize_trigger_input(input_value, "recurring schedule trigger input"),
-        },
+        last_scheduled_for = _normalize_aware_timestamp(last_scheduled_for, "schedule.last_scheduled_for")
+    state = {
+        "id": schedule_id, **_workflow_target(schedule), "starts_at": starts_at,
+        **(options if calendar else {"interval_seconds": interval}),
+        "missed_run_policy": policy, "enabled": enabled, "status": status,
+        "next_run_at": next_run_at, "last_scheduled_for": last_scheduled_for,
+        **{field: str(schedule.get(field) or "") for field in ("last_run_id", "last_trigger_id")},
     }
+    inputs = normalize_trigger_input(input_value, "recurring schedule trigger input")
+    return _dispatch_definition(schema_version, state, derived_source, prefix, inputs)
 
 
 def _changed_schedule_definition(existing, candidate):
@@ -1829,17 +1797,10 @@ def _update_cursor_jitter(existing: Schedule, effective: Schedule) -> None:
 def _iter_stale_claim_rows(connection, now_epoch: float, *, after_acquire: bool = False):
     """Return a cursor for stale claims without materializing the result set."""
 
+    query = "select dispatch_id, record_json from schedule_dispatches where status = 'claimed'"
     if after_acquire:
-        return connection.execute(
-            "select dispatch_id, record_json from schedule_dispatches where status = 'claimed'"
-        )
-    return connection.execute(
-        """
-        select dispatch_id, record_json from schedule_dispatches
-        where status = 'claimed' and claim_expires_at <= ?
-        """,
-        (float(now_epoch),),
-    )
+        return connection.execute(query)
+    return connection.execute(query + " and claim_expires_at <= ?", (float(now_epoch),))
 
 
 def _load_recurring_definition(value: object, schedule_id: str) -> Schedule:

@@ -458,10 +458,9 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
     )
     ui_status = _qualify_installed_ui(console_script, isolated_dir)
     ui_cursor_boundary_status = _installed_suite(repo_root, python_bin, isolated_dir, "ui")
-    mark("runtime-and-recovery")
-    _qualify_installed_runtime_and_trigger_boundaries(repo_root, python_bin, console_script, isolated_dir)
-    mark("authoring-and-input")
-    quickstart_input_checks = _qualify_installed_authoring_journeys(repo_root, console_script, isolated_dir)
+    mark("runtime-and-authoring")
+    quickstart_input_checks = _qualify_installed_runtime_and_authoring(repo_root, python_bin, console_script, isolated_dir)
+    # The static exclusion check temporarily writes under the installed asset root.
     mark("static-ui")
     _qualify_installed_ui_static(repo_root, console_script, isolated_dir)
     mark("artifact-round-trip")
@@ -838,23 +837,22 @@ def _installed_suite(repo_root, python_bin, isolated_dir, group, partition=None)
     return True
 
 
-def _qualify_installed_runtime_and_trigger_boundaries(repo_root, python_bin, console_script, isolated_dir):
+def _installed_runtime_checks(repo_root, python_bin, console_script, isolated_dir):
     args = (repo_root, python_bin, isolated_dir)
     console_args = (repo_root, console_script, isolated_dir)
     # Start the longest independent subprocesses first. The runtime partitions
     # read the same installed inventory and execute disjoint cases.
-    jobs = (
+    return (
         (_installed_suite, (*args, "runtime", 1)), (_installed_suite, (*args, "triggers")),
         (_installed_suite, (*args, "runtime", 0)), (_installed_suite, (*args, "release")),
         (_qualify_installed_http_assertions, console_args), (_qualify_installed_skill_http_actions, console_args),
     )
-    return _qualify_isolated_checks(jobs, "installed runtime and trigger qualification failed")
 
 
 def _qualify_installed_reader_boundaries(repo_root, python_bin, isolated_dir):
     jobs = ((_installed_suite, (repo_root, python_bin, isolated_dir, group))
             for group in ("audit", "readers", "comments"))
-    return _qualify_isolated_checks(jobs, "installed reader qualification failed")
+    return _qualify_isolated_checks(("installed reader qualification failed", jobs))
 
 
 def _is_sha256(value: object) -> bool:
@@ -1032,27 +1030,30 @@ _qualify_installed_skill_versions = _installed_drill(
                           "pinned_runs", "quickstart", "ui", "invalid_source"), True))
 
 
-def _qualify_installed_authoring_journeys(repo_root: Path, console_script: Path, isolated_dir: Path) -> dict:
-    """Use one three-job pool; each drill owns its own inputs, outputs and listeners."""
+def _qualify_installed_runtime_and_authoring(repo_root: Path, python_bin: Path, console_script: Path, isolated_dir: Path) -> dict:
     args = (repo_root, console_script, isolated_dir)
     quickstart_input_checks = {}
-    jobs = (
+    authoring = (
         (_qualify_installed_skill_compile_recovery, args), (_qualify_installed_skill_versions, args),
         (_qualify_installed_draft_input_ui, args),
         (_qualify_installed_quickstart_inputs, (console_script, isolated_dir, quickstart_input_checks)),
         (_qualify_installed_preflight_inputs, args), (_qualify_installed_skill_compiles, (console_script, isolated_dir)),
     )
-    # The static exclusion check deliberately creates a file under the installed
-    # asset root; keep it outside this batch.
-    _qualify_isolated_checks(jobs, "installed authoring journey qualification failed")
+    # Each drill owns its workspace and listeners. Start authoring as slots
+    # free up even while the last runtime check is still running.
+    runtime = _installed_runtime_checks(repo_root, python_bin, console_script, isolated_dir)
+    _qualify_isolated_checks(
+        ("installed runtime and trigger qualification failed", runtime),
+        ("installed authoring journey qualification failed", authoring),
+    )
     return quickstart_input_checks
 
 
-def _qualify_isolated_checks(jobs, failure: str) -> bool:
+def _qualify_isolated_checks(*groups) -> bool:
     """Only continue after every admitted job drains, including on failure."""
     with ThreadPoolExecutor(max_workers=3) as workers:
-        futures = [workers.submit(check, *args) for check, args in jobs]
-        for future in futures:
+        futures = [(workers.submit(check, *args), failure) for failure, jobs in groups for check, args in jobs]
+        for future, failure in futures:
             if future.result() is not True:
                 raise RuntimeError(failure)
     return True

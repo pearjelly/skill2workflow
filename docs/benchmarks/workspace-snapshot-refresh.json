@@ -1,0 +1,198 @@
+{
+  "chromium": "158.0.8127.108",
+  "browser": "Playwright Chrome channel, headless",
+  "refresh_and_import": {
+    "baseline": "82847c9",
+    "baseline_js_also_identical_at": "f993af3",
+    "baseline_js_git_blobs": {
+      "workspace": "4ed9fec09eef8158ddb5ad602200289ddf69d95c",
+      "vendor": "d833411469108dfdebd2a4584af5a80bd251deae"
+    },
+    "candidate_patch_sha256": "f646b064a304f49c7c5d885d3d8db22f7560429444e974fd527182c9dbbd5a26",
+    "candidate_js_sha256": {
+      "workspace": "1f2ba3167c57c0b580042a9f75c4b793faa84e73b8c42496b73e03403f8769db",
+      "vendor": "97569cfeff5994f3ebab97a775c3268c631dfe0b105d8f740d7ca606bbafba25"
+    },
+    "fixture": "examples/control-plane-snapshot.json. Cycle its first two runs 400 times, using run_bench_0000..0399. Set summary.run_count=400, run_status_counts={completed:200,failed:200}. Change only the last run_id to run_updated_{live|file}_{round}.",
+    "measured_payload_bytes": 865070,
+    "fixture_runs": 400,
+    "rounds_per_variant_per_mode": 18,
+    "steps": [
+      "Open the actual baseline and candidate /web/index.html?view=control in separate fresh pages of the same local headless Chrome. Route GET /api/v1/workspace-access to {\"role\":\"reader\"} and /api/v1/control-snapshot to the fixture, with an initial final row named run_initial. Serve /web and /examples from the selected checkout. Wait for run_initial.",
+      "Live: change the fixture response marker, click Refresh. File: choose file in Snapshot source, then use Playwright setInputFiles on Open snapshot with the marked JSON. Start performance.now() at the capture-phase Refresh click or file-input change event.",
+      "Use a childList/characterData subtree MutationObserver on .studio-monitor for the first callback where .studio-table tbody tr:last-child button has the exact new marker. Poll the same condition from requestAnimationFrame for the first matching animation callback. Both are DOM observations; neither counts compositor submission or physical display.",
+      "For live events subtract gesture start from the latest control-snapshot PerformanceResourceTiming.startTime and responseEnd. For each operation subtract CDP Performance.getMetrics.TaskDuration before the Playwright action from its value after the matching rAF, in milliseconds. This CPU measure includes automation overhead.",
+      "Run live followed by file. For each mode alternate variant order each round, discarding two warmups. Repeat in a fresh Chrome process with the initial variant order reversed. The arrays give rounds 0..8; first measured pair baseline/candidate in process 1, candidate/baseline in process 2. All values use milliseconds rounded to 0.001. Aggregate medians pool both processes per variant."
+    ],
+    "data": {
+      "live": {
+        "columns_ms": [
+          "matching_dom",
+          "matching_raf",
+          "resource_start",
+          "response_end",
+          "cdp_task"
+        ],
+        "median_ms": {
+          "baseline": [30.8, 34.35, 15.55, 27.35, 13.554],
+          "candidate": [18.05, 33.35, 0.2, 11.45, 13.465]
+        },
+        "processes": [
+          {
+            "baseline": [
+              [33.2, 47.2, 19.2, 29.7, 19.001],
+              [28.3, 31.8, 14.2, 24.9, 13.446],
+              [25.2, 29.3, 10.5, 22, 13.866],
+              [31.6, 32.8, 16.8, 28, 13.973],
+              [28.3, 45.2, 13, 24.8, 14.749],
+              [29.6, 34.4, 14.4, 26.2, 12.768],
+              [33.5, 33.6, 18.4, 30.1, 12.685],
+              [31, 31.2, 16.1, 27.7, 13.052],
+              [29.9, 49.3, 14.3, 26.3, 13.042]
+            ],
+            "candidate": [
+              [19.9, 33.7, 0.2, 11.2, 19.508],
+              [21.1, 32.8, 0.2, 11.1, 14.381],
+              [16.9, 32.3, 0.2, 11, 12.477],
+              [17.1, 30.7, 0.3, 11.9, 13.336],
+              [23.2, 37.8, 0.2, 11.5, 12.988],
+              [17.7, 30.4, 0.3, 11.5, 15.258],
+              [18.4, 35.6, 0.2, 11.2, 13.05],
+              [21.4, 33.7, 0.3, 11.9, 14.059],
+              [16.9, 31.3, 0.2, 12.6, 13.378]
+            ]
+          },
+          {
+            "baseline": [
+              [31.9, 34.3, 16.8, 28.5, 18.992],
+              [27.3, 30.3, 12.4, 23.9, 14.726],
+              [31.4, 37.8, 16.2, 28, 13.594],
+              [28, 28, 12.6, 24.6, 13.513],
+              [35.7, 49.2, 20.5, 32.2, 12.841],
+              [34.4, 52.2, 18.7, 30.8, 16.58],
+              [30.6, 50.3, 15, 27, 13.455],
+              [26.3, 26.6, 11.4, 23, 13.682],
+              [35.9, 47.7, 19.4, 32.3, 12.689]
+            ],
+            "candidate": [
+              [19, 30.9, 0.2, 10.1, 18.852],
+              [21.8, 31.2, 0.1, 10.4, 13.348],
+              [15.4, 35.7, 0.2, 11.2, 12.335],
+              [16.6, 34.2, 0.2, 10.8, 14.016],
+              [15.7, 33, 0.2, 12.3, 13.552],
+              [20.6, 35.7, 0.3, 12.1, 14.665],
+              [15.4, 34, 0.3, 12, 13.317],
+              [15.1, 35.4, 0.3, 11.4, 13.625],
+              [19.4, 31.9, 0.2, 11.8, 13.242]
+            ]
+          }
+        ]
+      },
+      "file": {
+        "columns_ms": [
+          "matching_dom",
+          "matching_raf",
+          "cdp_task"
+        ],
+        "median_ms": {
+          "baseline": [16.15, 30.2, 69.53],
+          "candidate": [9.25, 20.55, 69.03]
+        },
+        "processes": [
+          {
+            "baseline": [
+              [10.7, 25, 71.233],
+              [17.8, 30.1, 66.178],
+              [12.4, 25, 70.058],
+              [17.1, 34.9, 67.008],
+              [22.7, 41.6, 73.461],
+              [19.7, 34.2, 66.607],
+              [10.3, 28.3, 74.726],
+              [22.3, 33.7, 67.425],
+              [11.2, 21.6, 69.966]
+            ],
+            "candidate": [
+              [8.1, 17.6, 66.478],
+              [8, 15.5, 67.574],
+              [10.3, 20.5, 72.165],
+              [8.2, 15, 66.672],
+              [10.2, 21.6, 75.24],
+              [7.8, 14.6, 66.032],
+              [10.6, 23.8, 73.385],
+              [7.7, 21.6, 69.038],
+              [10.2, 17.2, 69.774]
+            ]
+          },
+          {
+            "baseline": [
+              [27.7, 36.6, 68.722],
+              [24.7, 40.8, 68.045],
+              [14.5, 30.3, 70.044],
+              [27.9, 35.4, 67.459],
+              [10.6, 22, 75.879],
+              [12.5, 25.7, 66.934],
+              [15.2, 27.4, 69.817],
+              [8.3, 22.6, 69.242],
+              [28.4, 35.7, 74.464]
+            ],
+            "candidate": [
+              [8, 15.2, 66.686],
+              [10.4, 17.6, 72.204],
+              [7.8, 22.8, 66.479],
+              [10.4, 24.4, 69.021],
+              [8.3, 24.9, 66.875],
+              [10.2, 29, 70.764],
+              [13.4, 20.6, 75.8],
+              [7.9, 22.9, 67.087],
+              [10.3, 17.2, 70.21]
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "original_run_filter": {
+    "baseline": "2a432eb",
+    "fixture_runs": 400,
+    "payload_bytes": 865066,
+    "query": "run_bench_0042",
+    "reproduce": "From the candidate checkout with web/node_modules installed, run node scripts/bench_workspace.mjs --observe-dom. Git must include the baseline revision.",
+    "measure": "14 keys at an injected 8 ms delay. Runs alternate between baseline and candidate in a single Chrome process, after two warmups. The first/last-key result is the first rAF finding exactly one matching row; the per-input frame metric measures the next rAF after input without checking row identity. Matching DOM uses MutationObserver. The first-key interval includes typing. No compositor or physical paint timestamps were captured.",
+    "columns_ms": [
+      "settled_ms",
+      "first_key_to_result_ms",
+      "last_key_to_result_ms",
+      "last_key_to_matching_dom_ms",
+      "input_to_frame_median_ms",
+      "input_to_frame_p95_ms",
+      "main_thread_ms",
+      "script_ms"
+    ],
+    "median_ms": {
+      "baseline": [379.4, 362.3, 8.2, 3.5, 19.3, 20, 285.93, 127.09],
+      "candidate": [168.4, 152.5, 7.7, 0.3, 9.95, 18.2, 17.79, 2.27]
+    },
+    "rounds": {
+      "baseline": [
+        [374.7, 363, 3.8, 3.5, 19.2, 21.6, 288.632, 128.609],
+        [386.7, 371.1, 11.2, 4.1, 19.45, 21.8, 288.905, 132.481],
+        [379.4, 358.7, 3.9, 3.6, 19.35, 19.9, 285.345, 127.09],
+        [376.3, 356.4, 4.1, 3.5, 19.25, 20, 283.295, 126.518],
+        [383.9, 372.4, 15.4, 3.5, 19.4, 21.5, 289.478, 128.178],
+        [381.5, 361.8, 8.2, 3.6, 19.3, 20, 284.587, 126.619],
+        [371.9, 362.3, 8.8, 3.5, 19.2, 20, 285.926, 126.687]
+      ],
+      "candidate": [
+        [168.4, 152.5, 7.7, 0.3, 10.3, 20.6, 17.897, 2.048],
+        [158.2, 158.2, 13.1, 0.3, 10.4, 18.4, 19.258, 2.338],
+        [167.6, 145.4, 0.9, 0.6, 9.95, 14.1, 17.238, 2.424],
+        [173.7, 151, 5.5, 0.3, 7.45, 18.2, 19.375, 2.246],
+        [171.8, 154, 11.1, 0.4, 10.25, 21.1, 17.523, 2.366],
+        [160.6, 144, 1.9, 0.3, 7.2, 14.9, 17.786, 2.273],
+        [177.7, 153.8, 11, 0.4, 9, 17.1, 17.673, 2.274]
+      ]
+    },
+    "per_input_to_next_raf_speedup": 1.94,
+    "target_speedup": 20
+  }
+}

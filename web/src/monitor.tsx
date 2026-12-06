@@ -22,7 +22,7 @@ import { Select } from "./select";
 export function Monitor({ role }: { role: import("./client").WorkspaceRole }) {
   const [topology, setTopology] = useState<PublishedTopology | null>(null);
   const [gate, setGate] = useState<RunApproval["gate"]>(null);
-  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [remote, setRemote] = useState<Snapshot | null>(null);
   const [id, setId] = useState(""),
     [detail, setDetail] = useState<RunDetail | null>(null);
   const [replay, setReplay] = useState<EventRecord[]>([]);
@@ -33,11 +33,12 @@ export function Monitor({ role }: { role: import("./client").WorkspaceRole }) {
   const live = source === "live";
   const [local, setLocal] = useState<Snapshot | null>(null);
   const upload = useRef(0);
-  useReads([refresh, source, local], setError, (signal, receive) => {
+  const snapshot = source === "file" ? local : remote;
+  useReads([refresh, source], setError, (signal, receive) => {
+    if (source === "file") return;
     setError("");
-    if (source === "file") setSnapshot(local);
-    else receive(request<Snapshot>(live ? "/api/v1/control-snapshot" : "../examples/control-plane-snapshot.json", undefined, signal),
-      result => setSnapshot(readSnapshot(result)));
+    receive(request<Snapshot>(live ? "/api/v1/control-snapshot" : "../examples/control-plane-snapshot.json", undefined, signal),
+      result => setRemote(readSnapshot(result)));
   });
   useReads([id, refresh, live], setError, (signal, receive) => {
     setDetail(null);
@@ -103,7 +104,7 @@ export function Monitor({ role }: { role: import("./client").WorkspaceRole }) {
   function changeSource(next: string) {
     upload.current++;
     setSource(next);
-    setSnapshot(null);
+    setRemote(null);
     setId("");
     setOperator(false);
     setError("");
@@ -113,8 +114,8 @@ export function Monitor({ role }: { role: import("./client").WorkspaceRole }) {
     setLocal(null);
     const rev = upload.current;
     try {
-      const value = JSON.parse(await readFile(file, 8, "snapshot"));
-      if (rev === upload.current) setLocal(readSnapshot(value));
+      const text = await readFile(file, 8, "snapshot");
+      if (rev === upload.current) setLocal(readSnapshot(JSON.parse(text)));
     } catch (e) {
       if (rev === upload.current) setError(message(e));
     }

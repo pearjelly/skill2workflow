@@ -64,6 +64,29 @@ class SnapshotShapeTests(TestCase):
             self.db.execute("delete from runs where run_id=?", (second,))
         self.assertEqual(self.db.execute("select count(*) from run_snapshot_shapes").fetchone(), (0,))
 
+    def test_normalized_projection_preserves_original_utf8_and_number_encoding(self):
+        from skill2workflow.storage import _upsert_sqlite_summary
+
+        node = 'step-"\\' + "".join(map(chr, range(32))) + "\u2028\U0001f600"
+        state = self.control.executor.run(self.dsl, assigned_run_id="run_codec")
+        state.update(workflow={"nodes": [{"id": node}]}, current_node=node, events=[], node_results={
+            node: {"status": "completed", "execution": "enforced", "attempts": 2**100, "error": "raw failure"},
+        })
+        expected = {"node_ids": [node], "node_overlays": {node: {
+            "current": True, "status": "completed", "result_status": "completed", "execution": "enforced",
+            "attempts": 2**100, "has_error": True,
+        }}}
+        with self.db:
+            _upsert_sqlite_summary(self.db, state)
+        query = "select detail_projection_json,snapshot_errors_json from run_summaries where run_id='run_codec'"
+        stored = self.db.execute(query).fetchone()
+        self.assertEqual(stored, (json.dumps(expected, ensure_ascii=False, separators=(",", ":")),
+                                  json.dumps({node: "raw failure"})))
+        state["workflow"]["nodes"] = [{"id": chr(0xd800)}]
+        with self.assertRaises(UnicodeEncodeError), self.db:
+            _upsert_sqlite_summary(self.db, state)
+        self.assertEqual(self.db.execute(query).fetchone(), stored)
+
     def test_rolled_back_updates_and_authoritative_run_order(self):
         ids = [self.run_id(key) for key in ("run_a", "run_b")]
         before = self.snapshot()

@@ -7,6 +7,7 @@ import time
 from scripts.skill2workflow_testing.service import linear_workflow
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler
+from tests.test_recurring_schedules import _recurring_definition
 from tests.support.workflows import mapped_customer_workflow
 from tests.support.http import ConnectorPeer
 from tests.http_fixtures import HTTPServer
@@ -32,13 +33,7 @@ class ScheduleTests(TestCase):
         for partial in (False, True):
             with self.subTest(partial=partial), TemporaryDirectory() as tmp:
                 runner = LocalScheduleRunner(Path(tmp), storage='sqlite')
-                recurring = {
-                    'schema_version': 'skill2workflow-schedule-0.2.0',
-                    'schedule': {'id': 'shared', 'workflow_id': 'workflow_control', 'version': '1.0.0',
-                                 'starts_at': '2026-07-06T00:00:00Z', 'interval_seconds': 60,
-                                 'missed_run_policy': 'latest'},
-                    'trigger': {'input': {}},
-                }
+                recurring = _local_interval('shared')
                 def fail_write(path, content, partial=partial):
                     if partial:
                         path.write_bytes(b'{')
@@ -62,13 +57,7 @@ class ScheduleTests(TestCase):
                 root = Path(tmp)
                 one_shot = LocalScheduleRunner(root, storage='sqlite')
                 recurring = LocalScheduleRunner(root, storage='sqlite')
-                definition = {
-                    'schema_version': 'skill2workflow-schedule-0.2.0',
-                    'schedule': {'id': 'shared', 'workflow_id': 'workflow_control', 'version': '1.0.0',
-                                 'starts_at': '2026-07-06T00:00:00Z', 'interval_seconds': 60,
-                                 'missed_run_policy': 'latest'},
-                    'trigger': {'input': {}},
-                }
+                definition = _local_interval('shared')
                 entered, release, second_done = threading.Event(), threading.Event(), threading.Event()
                 outcomes = {}
                 original_write, original_exists = schedules._write_schedule_document, schedules._path_entry_exists
@@ -129,13 +118,7 @@ class ScheduleTests(TestCase):
     def test_cross_kind_checks_do_not_treat_path_access_failure_as_absence(self):
         with TemporaryDirectory() as tmp:
             runner = LocalScheduleRunner(Path(tmp), storage='sqlite')
-            recurring = {
-                'schema_version': 'skill2workflow-schedule-0.2.0',
-                'schedule': {'id': 'shared', 'workflow_id': 'workflow_control', 'version': '1.0.0',
-                             'starts_at': '2026-07-06T00:00:00Z', 'interval_seconds': 60,
-                             'missed_run_policy': 'latest'},
-                'trigger': {'input': {}},
-            }
+            recurring = _local_interval('shared')
             with patch.object(Path, 'lstat', side_effect=PermissionError('synthetic path denial')):
                 with self.assertRaises(PermissionError):
                     runner.get_schedule('shared')
@@ -147,13 +130,7 @@ class ScheduleTests(TestCase):
     def test_cross_kind_checks_keep_valid_lookup_and_one_shot_update_behavior(self):
         with TemporaryDirectory() as tmp:
             runner = LocalScheduleRunner(Path(tmp), storage='sqlite')
-            recurring = {
-                'schema_version': 'skill2workflow-schedule-0.2.0',
-                'schedule': {'id': 'recurring', 'workflow_id': 'workflow_control', 'version': '1.0.0',
-                             'starts_at': '2026-07-06T00:00:00Z', 'interval_seconds': 60,
-                             'missed_run_policy': 'latest'},
-                'trigger': {'input': {}},
-            }
+            recurring = _local_interval('recurring')
             saved = runner.add_schedule(recurring)
             self.assertEqual(runner.get_schedule('recurring'), saved)
             with self.assertRaisesRegex(ValueError, 'schedule already exists'):
@@ -172,13 +149,7 @@ class ScheduleTests(TestCase):
             runner = LocalScheduleRunner(root, storage='sqlite')
             path = runner.store._schedule_path('shared')
             path.symlink_to(root / 'missing-target')
-            recurring = {
-                'schema_version': 'skill2workflow-schedule-0.2.0',
-                'schedule': {'id': 'shared', 'workflow_id': 'workflow_control', 'version': '1.0.0',
-                             'starts_at': '2026-07-06T00:00:00Z', 'interval_seconds': 60,
-                             'missed_run_policy': 'latest'},
-                'trigger': {'input': {}},
-            }
+            recurring = _local_interval('shared')
             with self.assertRaisesRegex(ValueError, 'schedule already exists'):
                 runner.add_schedule(recurring)
             with self.assertRaisesRegex(ValueError, 'schedule not found'):
@@ -197,13 +168,7 @@ class ScheduleTests(TestCase):
             with self.assertRaisesRegex(ValueError, 'schedule file cannot be decoded as JSON') as error:
                 runner.get_schedule('shared')
             self.assertNotIn('private-canary', str(error.exception))
-            recurring = {
-                'schema_version': 'skill2workflow-schedule-0.2.0',
-                'schedule': {'id': 'shared', 'workflow_id': 'workflow_control', 'version': '1.0.0',
-                             'starts_at': '2026-07-06T00:00:00Z', 'interval_seconds': 60,
-                             'missed_run_policy': 'latest'},
-                'trigger': {'input': {}},
-            }
+            recurring = _local_interval('shared')
             with self.assertRaisesRegex(ValueError, 'schedule already exists'):
                 runner.add_schedule(recurring)
             self.assertEqual(path.read_bytes(), corrupt)
@@ -214,13 +179,7 @@ class ScheduleTests(TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             runner = LocalScheduleRunner(root, storage='sqlite')
-            recurring = {
-                'schema_version': 'skill2workflow-schedule-0.2.0',
-                'schedule': {'id': 'shared', 'workflow_id': 'workflow_control', 'version': '1.0.0',
-                             'starts_at': '2026-07-06T00:00:00Z', 'interval_seconds': 60,
-                             'missed_run_policy': 'latest'},
-                'trigger': {'input': {}},
-            }
+            recurring = _local_interval('shared')
             runner.add_schedule(recurring)
             with runner.recurring_store._connection() as connection:
                 connection.execute("update recurring_schedules set definition_json = '{' where schedule_id = 'shared'")
@@ -779,6 +738,25 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
                 with self.assertRaisesRegex(ValueError, "schedule file exceeds"):
                     store.get_schedule("oversized")
 
+    def test_mixed_schedule_inventory_counts_all_kinds_and_limits_only_the_selected_rows(self):
+        with TemporaryDirectory() as tmp:
+            runner = LocalScheduleRunner(Path(tmp))
+            when = "2026-07-06T00:00:00Z"
+            for schedule_id in ("d", "a"):
+                runner.add_schedule(_schedule_definition(schedule_id=schedule_id, run_at=when))
+            for schedule_id in ("c", "b"):
+                runner.add_schedule(_local_interval(schedule_id))
+            report = runner.list_schedules_bounded(2)
+            self.assertEqual([row["schedule_id"] for row in report["schedules"]], ["c", "d"])
+            self.assertEqual(report["summary"], {"total": 4, "status_counts":
+                {"active": 2, "pending": 2, "completed": 0, "disabled": 0, "other": 0}})
+            self.assertEqual(runner.store.list_compact_bounded(1)["items"][0]["schedule_id"], "d")
+            runner.store._schedule_path("a").write_text("{")
+            with patch.object(runner.recurring_store, "list_compact_bounded") as sql_read:
+                with self.assertRaisesRegex(ValueError, "schedule file cannot be decoded"):
+                    runner.list_schedules_bounded(1)
+                sql_read.assert_not_called()
+
     def test_bounded_local_schedule_inventory_is_newest_compact_and_value_free(self):
         with TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
@@ -1014,6 +992,11 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
         self.assertEqual(server.requests[0]["body"], {"source": "schedule", "customer_id": "customer_123"})
         self.assertEqual(completed_events[0]["input_mapping_status"], "applied")
         self.assertEqual(completed_events[0]["input_mapping_keys"], ["customer_id"])
+
+
+def _local_interval(schedule_id):
+    return _recurring_definition(extra_schedule={"id": schedule_id, "workflow_id": "workflow_control",
+                                                "starts_at": "2026-07-06T00:00:00Z"}, input_value={})
 
 
 def _schedule_definition(

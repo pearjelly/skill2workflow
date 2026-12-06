@@ -329,8 +329,8 @@ class PackageSmokeTests(TestCase):
         lines = progress.getvalue().splitlines()
         self.assertEqual([line.rsplit(' ', 1)[-1] for line in lines], [
             'workspace', 'environments', 'build-tools', 'wheel-build', 'wheel-inspection', 'wheel-install',
-            'cli-help', 'sqlite-and-readers', 'service-bootstrap', 'live-ui', 'runtime-and-recovery',
-            'authoring-and-input', 'static-ui', 'artifact-round-trip', 'report-ready',
+            'cli-help', 'sqlite-and-readers', 'service-bootstrap', 'live-ui', 'runtime-and-authoring',
+            'static-ui', 'artifact-round-trip', 'report-ready',
         ])
         for line in lines:
             self.assertRegex(line, r'^package-stage [0-9]+ms [a-z-]+$')

@@ -755,8 +755,8 @@ overwrite bypass. The parent and managed directory must remain stable and
 trusted, as described below.
 
 To locate a slow stage, look locally at lines beginning with `package-stage`
-in `stderr.log`. For example, `package-stage 12000ms runtime-and-recovery`
-means the packager **entered** its runtime/recovery checks 12 seconds after
+in `stderr.log`. The line `package-stage 12000ms runtime-and-authoring`
+means the packager **entered** its runtime and authoring checks 12 seconds after
 it started. The time between markers is the elapsed time in the preceding
 stage. The last marker before a timeout narrows the search; it does not prove
 which individual test failed. No marker is guaranteed if startup fails or

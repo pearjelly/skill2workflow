@@ -199,6 +199,40 @@ try {
   await observer.getByRole("button", { name: "run_42", exact: true }).focus();
   await observer.keyboard.press("Enter");
   await observer.locator("pre").filter({hasText: '"run_id": "run_42"'}).waitFor();
+
+  // A late file read must not replace a newer import or clear its error.
+  await observer.evaluate(() => {
+    const parse = JSON.parse;
+    let attempts = 0;
+    JSON.parse = (text, reviver) => {
+      if (typeof text === "string" && text.includes('"run_id":"superseded_import"')) attempts++;
+      return parse(text, reviver);
+    };
+    window.discardedSnapshotParses = () => { JSON.parse = parse; return attempts; };
+    const read = File.prototype.arrayBuffer;
+    File.prototype.arrayBuffer = async function () {
+      if (this.name !== "slow.json") return read.call(this);
+      File.prototype.arrayBuffer = read;
+      const bytes = await read.call(this);
+      await new Promise(resolve => { window.finishSnapshotRead = resolve; });
+      return bytes;
+    };
+  });
+  const picker = observer.getByLabel("Open snapshot");
+  const superseded = {...snapshot, runs: [{...snapshot.runs[0], run_id: "superseded_import"}, ...snapshot.runs.slice(1)]};
+  await picker.setInputFiles({name: "slow.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(superseded))});
+  await observer.waitForFunction(() => !!window.finishSnapshotRead);
+  await picker.setInputFiles({name: "invalid.json", mimeType: "application/json", buffer: Buffer.from("{}")});
+  const refusal = observer.getByRole("alert");
+  await refusal.filter({hasText: "Unrecognized control-plane snapshot."}).waitFor();
+  await observer.evaluate(async () => {
+    window.finishSnapshotRead();
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  assert.equal(await observer.locator(".studio-table tbody tr").count(), 0);
+  assert.equal(await refusal.textContent(), "Unrecognized control-plane snapshot.");
+  assert.equal(await observer.evaluate(() => window.discardedSnapshotParses()), 0);
+
 } finally {
   await browser.close();
 }

@@ -1,12 +1,12 @@
-import { useEffect } from "preact/hooks";
+import { useLayoutEffect } from "preact/hooks";
 import { message } from "./client";
 
 type Receive = <T>(pending: Promise<T>, apply: (value: T) => void | Promise<void>) => void;
 
-/** Only the active view may display the result or error from one of its reads. */
+/** Switch pending reads at commit, so stale responses cannot land while the next view waits for paint. */
 export function useReads(keys: readonly unknown[], fail: (error: string) => void,
   start: (signal: AbortSignal, receive: Receive) => void | (() => void)) {
-  useEffect(() => {
+  useLayoutEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
     const cleanup = start(signal, (pending, apply) => {

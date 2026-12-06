@@ -850,13 +850,17 @@ class RecurringSchedulePersistenceTests(TestCase):
             second = RecurringScheduleDispatcher(Path(tmp), owner_id="second", lease_seconds=5)
             self.assertTrue(first.try_acquire(now_epoch=1000))
             claim, = first.claim_due("2026-08-11T00:00:00Z", now_epoch=1001)
+            legacy = {**claim, "run_id": "unconfirmed", "legacy_evidence": "retained"}
+            del legacy["dispatch_id"]
             with store._writer() as db:
                 db.execute("update schedule_dispatches set record_json = ? where dispatch_id = ?",
-                           (json.dumps({**claim, "legacy_evidence": "retained"}), claim["dispatch_id"]))
+                           (json.dumps(legacy), claim["dispatch_id"]))
             self.assertTrue(second.try_acquire(now_epoch=1007))
             self.assertEqual(second.recover_stale_claims(now_epoch=1007), 1)
             recovered, = store.list_dispatches()
             self.assertEqual((recovered["status"], recovered["legacy_evidence"]), ("uncertain", "retained"))
+            self.assertEqual(recovered["run_id"], "unconfirmed")
+            self.assertNotIn("dispatch_id", recovered)
             first._finish_claim(claim, "completed", "late-run", "late-trigger")
             self.assertEqual(store.list_dispatches(), [recovered])
 
