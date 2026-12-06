@@ -175,17 +175,12 @@ class AccessRegistry:
         return None, reason
 
 
-# A read-only authoring resource may use POST to carry a draft or an input document.
-_AUTHORING_READS = {"workflow_preflight", "workflow_release_preflight", "workflow_release_target_review",
-                    "graph_export", "graph_import", "workflow_validation", "draft_input_preflight", "skill_compile"}
-_ROLE_OPERATIONS = {
-    "viewer": _AUTHORING_READS,
-    "approver": _AUTHORING_READS | {"run_resume", "submit_resume"},
-    "operator": _AUTHORING_READS | {"workflow_trigger", "submit_trigger", "submit_signal", "submit_checkpoint",
-                                    "run_cancel", "recurring_schedule_enable", "recurring_schedule_disable"},
+# Authoring POSTs carry drafts and inputs without writing state.
+_ROLE_ROUTES = {
+    role: tuple((route.method, route.pattern) for route in ENDPOINTS.values()
+                if route.write_role == role or route.viewer_post)
+    for role in ("viewer", "operator", "approver")
 }
-_ROLE_ROUTES = {role: tuple((ENDPOINTS[name].method, ENDPOINTS[name].pattern) for name in names)
-                for role, names in _ROLE_OPERATIONS.items()}
 
 
 def permitted(grant, method, path):

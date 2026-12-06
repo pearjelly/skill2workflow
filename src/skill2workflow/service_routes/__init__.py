@@ -58,6 +58,8 @@ class Route:
     handler: str = ""
     mode: str = ""
     key: str = ""
+    write_role: str = ""  # Workspace role for a state change. Admins can use every resource.
+    viewer_post: bool = False  # Read-only POSTs available to all workspace roles.
 
     @property
     def operation(self):
@@ -109,49 +111,50 @@ ROUTES = [
     Route("GET", "/api/v1/audit-integrity", "audit_integrity"),
     Route("GET", "/api/v1/runtime-info", "runtime_info"),
     Route("GET", "/api/v1/workflows", "workflow_inventory"),
-    Route("POST", "/api/v1/workflow-release-preflights", "workflow_release_preflight"),
-    Route("POST", "/api/v1/workflow-release-target-reviews", "workflow_release_target_review"),
-    Route("POST", "/api/v1/workflow-releases", "workflow_release"),
-    Route("POST", "/api/v1/workflow-promotions", "workflow_promotion"),
-    Route("POST", "/api/v1/workflow-deprecations", "workflow_deprecation"),
+    Route("POST", "/api/v1/workflow-release-preflights", "workflow_release_preflight", viewer_post=True),
+    Route("POST", "/api/v1/workflow-release-target-reviews", "workflow_release_target_review", viewer_post=True),
+    Route("POST", "/api/v1/workflow-releases", "workflow_release", write_role="admin"),
+    Route("POST", "/api/v1/workflow-promotions", "workflow_promotion", write_role="admin"),
+    Route("POST", "/api/v1/workflow-deprecations", "workflow_deprecation", write_role="admin"),
     Route("GET", "/api/v1/audit-consistency", "audit_consistency", mode="all", key="all_audit_consistency"),
     Route("GET", "/api/v1/support-bundle", "support_bundle"),
     Route("GET", "/runs", "run_list"),
     Route("GET", "/api/v1/runs", "run_page"),
     Route("GET", "/api/v1/audit-events", "audit_event_list", "audit_event_page"),
     Route("GET", "/api/v1/recurring-schedules", "recurring_schedule_list"),
-    Route("POST", "/api/v1/recurring-schedules", "recurring_schedule_create"),
+    Route("POST", "/api/v1/recurring-schedules", "recurring_schedule_create", write_role="admin"),
     Route("GET", "/api/v1/recurring-schedule-dispatches", "recurring_schedule_dispatch_list", mode="all", key="all_dispatches"),
     Route("GET", "/api/v1/recurring-schedule-dispatch-pages", "recurring_schedule_dispatch_page", mode="all", key="all_dispatch_pages"),
     Route("GET", "/api/v1/recurring-schedule-update-receipts/{operation_id}", "recurring_schedule_update_receipt"),
     Route("GET", "/api/v1/recurring-schedules/{schedule_id}", "recurring_schedule_edit_state"),
     Route("GET", "/api/v1/workflow-explanations/{workflow_id}/{version}", "workflow_explanation"),
-    Route("POST", "/api/v1/workflow-preflights/{workflow_id}/{version}", "workflow_preflight"),
+    Route("POST", "/api/v1/workflow-preflights/{workflow_id}/{version}", "workflow_preflight", viewer_post=True),
     Route("GET", "/api/v1/workflow-diffs/{workflow_id}/{from_version}/{to_version}", "workflow_diff"),
-    Route("PATCH", "/api/v1/recurring-schedules/{schedule_id}", "recurring_schedule_patch"),
-    Route("PUT", "/api/v1/recurring-schedules/{schedule_id}", "recurring_schedule_update"),
-    Route("DELETE", "/api/v1/recurring-schedules/{schedule_id}", "recurring_schedule_delete"),
-    *[Route("POST", "/api/v1/recurring-schedules/{schedule_id}/" + action, "recurring_schedule_action", mode="action", key="recurring_schedule_" + action) for action in ("enable", "disable")],
+    Route("PATCH", "/api/v1/recurring-schedules/{schedule_id}", "recurring_schedule_patch", write_role="admin"),
+    Route("PUT", "/api/v1/recurring-schedules/{schedule_id}", "recurring_schedule_update", write_role="admin"),
+    Route("DELETE", "/api/v1/recurring-schedules/{schedule_id}", "recurring_schedule_delete", write_role="admin"),
+    *[Route("POST", "/api/v1/recurring-schedules/{schedule_id}/" + action, "recurring_schedule_action", mode="action", key="recurring_schedule_" + action, write_role="operator") for action in ("enable", "disable")],
     *[Route(method, "/api/v1/recurring-schedule-dispatches/{dispatch_id}/review", "recurring_schedule_dispatch_review", mode="review",
-            key="record_dispatch_review" if method == "POST" else "read_dispatch_review") for method in ("GET", "POST")],
+            key="record_dispatch_review" if method == "POST" else "read_dispatch_review",
+            write_role="admin" if method == "POST" else "") for method in ("GET", "POST")],
     Route("GET", "/api/v1/recurring-schedules/{schedule_id}/dispatches", "recurring_schedule_dispatch_list"),
     Route("GET", "/api/v1/recurring-schedules/{schedule_id}/dispatch-pages", "recurring_schedule_dispatch_page"),
     Route("GET", "/api/v1/recurring-schedule-dispatches/{dispatch_id}/run", "recurring_schedule_dispatch_run_review",
           "recurring_dispatch_run_review", mode="dispatch_run"),
     Route("GET", "/api/v1/audit-consistency/{run_id}", "audit_consistency"),
     Route("GET", "/runs/{run_id}", "run_detail"),
-    Route("POST", "/runs/{run_id}/resume", "run_resume", "resume"),
-    Route("POST", "/runs/{run_id}/cancel", "run_cancel", "cancel"),
-    Route("POST", "/webhooks/{workflow_id}/{version}", "workflow_trigger", "webhook"),
+    Route("POST", "/runs/{run_id}/resume", "run_resume", "resume", write_role="approver"),
+    Route("POST", "/runs/{run_id}/cancel", "run_cancel", "cancel", write_role="operator"),
+    Route("POST", "/webhooks/{workflow_id}/{version}", "workflow_trigger", "webhook", write_role="operator"),
     Route("POST", "/api/v1/trigger-receipts/{workflow_id}/{version}", "trigger_receipt", "trigger_lookup", mode="trigger_lookup"),
     Route("POST", "/api/v1/trigger-run-reviews/{workflow_id}/{version}", "trigger_run_review", "trigger_lookup", mode="trigger_lookup"),
 ]
 _DYNAMIC = [(r, r.pattern) for r in ROUTES if r.fields]
 JOB_ROUTES = {
-    "trigger": Route("POST", "/api/v1/triggers/{workflow_id}/{version}", "workflow_trigger", key="submit_trigger"),
-    "resume": Route("POST", "/api/v1/runs/{run_id}/resume", "run_resume", key="submit_resume"),
-    "signal": Route("POST", "/api/v1/runs/{run_id}/signals", "run_signal", key="submit_signal"),
-    "checkpoint": Route("POST", "/api/v1/runs/{run_id}/resume-from-checkpoint", "run_checkpoint", key="submit_checkpoint"),
+    "trigger": Route("POST", "/api/v1/triggers/{workflow_id}/{version}", "workflow_trigger", key="submit_trigger", write_role="operator"),
+    "resume": Route("POST", "/api/v1/runs/{run_id}/resume", "run_resume", key="submit_resume", write_role="approver"),
+    "signal": Route("POST", "/api/v1/runs/{run_id}/signals", "run_signal", key="submit_signal", write_role="operator"),
+    "checkpoint": Route("POST", "/api/v1/runs/{run_id}/resume-from-checkpoint", "run_checkpoint", key="submit_checkpoint", write_role="operator"),
 }
 NATIVE_READ_PATHS = {
     "workspace_access": "/api/v1/workspace-access",
@@ -162,11 +165,11 @@ NATIVE_READ_PATHS = {
     "job_detail": "/api/v1/jobs/{job_id}",
 }
 _AUTHORING = (
-    Route("POST", "/api/v1/graph-exports", "graph_export", "_export_graph", mode="authoring"),
-    Route("POST", "/api/v1/graph-imports", "graph_import", "_import_graph", mode="authoring"),
-    Route("POST", "/api/v1/skill-compiles", "skill_compile", "_serve_local_skill_compile", mode="authoring"),
-    Route("POST", "/api/v1/draft-input-preflights", "draft_input_preflight", "_serve_draft_input_preflight", mode="authoring"),
-    Route("POST", "/api/v1/workflow-validations", "workflow_validation", "_serve_local_workflow_validation", mode="authoring"),
+    Route("POST", "/api/v1/graph-exports", "graph_export", "_export_graph", mode="authoring", viewer_post=True),
+    Route("POST", "/api/v1/graph-imports", "graph_import", "_import_graph", mode="authoring", viewer_post=True),
+    Route("POST", "/api/v1/skill-compiles", "skill_compile", "_serve_local_skill_compile", mode="authoring", viewer_post=True),
+    Route("POST", "/api/v1/draft-input-preflights", "draft_input_preflight", "_serve_draft_input_preflight", mode="authoring", viewer_post=True),
+    Route("POST", "/api/v1/workflow-validations", "workflow_validation", "_serve_local_workflow_validation", mode="authoring", viewer_post=True),
 )
 DISPATCH_ROUTES = (*ROUTES, *_AUTHORING)
 _EXACT = {(route.method, route.path): route for route in DISPATCH_ROUTES if not route.fields}
@@ -174,6 +177,11 @@ _NATIVE_ROUTES = (*JOB_ROUTES.values(), *(Route("GET", path, name) for name, pat
 ENDPOINTS = {route.operation: route for route in (
     *DISPATCH_ROUTES, *_NATIVE_ROUTES,
 )}
+
+
+MUTATING_ROUTE_LABELS = frozenset(route.name for route in ENDPOINTS.values() if route.write_role)
+# Only historical operator reads and actual state changes have durable ingress audit labels.
+INGRESS_AUDIT_LABELS = MUTATING_ROUTE_LABELS | {"run_list", "run_page", "run_detail"}
 
 
 def url_for(operation, /, **parameters):

@@ -207,7 +207,7 @@ function S({ workflow: t, selected: a, onSelect: l, onWire: u, active: f }) {
 					return /* @__PURE__ */ c("g", {
 						transform: `translate(${t.x - y / 2} ${t.y - b / 2})`,
 						role: "button",
-						tabIndex: 0,
+						tabindex: 0,
 						"aria-label": e.title + " (" + e.type + ")",
 						"aria-pressed": a === e.id,
 						class: "studio-node" + (a === e.id ? " selected" : "") + (f === e.id ? " running" : ""),

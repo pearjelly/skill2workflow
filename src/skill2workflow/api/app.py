@@ -269,13 +269,17 @@ def serve_asgi(runtime, ready_callback):
                     return
             await asyncio.get_running_loop().sock_recv(reader, 1)
 
+    async def run():
+        with service._loop_signal_wakeup(runtime, asyncio.get_running_loop()):
+            await server.serve(sockets=[runtime._server.socket])
+
     try:
         with reader, writer:
             reader.setblocking(False)
             config = uvicorn.Config(create_app(runtime), lifespan="on", access_log=False, log_config=None,
                                     proxy_headers=False, server_header=False, ws="none")
             server = Server(config)
-            asyncio.run(server.serve(sockets=[runtime._server.socket]))
+            asyncio.run(run())
             if server.callback_error is not None:
                 raise server.callback_error
             if not server.started:

@@ -79,11 +79,33 @@ async (page, {origin, directory, url, bundleDsl}) => {
   await button("Delete node").click();
   await page.getByText("Valid DSL",{exact:true}).waitFor();
   const start = draft.nodes.find(node=>node.id===draft.entry);
-  await button(start.title + " (" + start.type + ")").click();
+  const glyph = node => button(node.title + " (" + node.type + ")");
+  const startGlyph = glyph(start);
+  const successor = draft.nodes.find(node => node.id === start.on_success);
+  const target = page.getByRole("combobox", {name: /^next\b/i});
+  const title = page.getByLabel("Title", {exact:true});
+  await startGlyph.click();
+  await title.fill("Revised entry");
+  const revised = button("Revised entry (start)");
+  const revisedEntry = page.getByRole("combobox", {name:"Entry"}).getByRole("option", {name:"Revised entry", exact:true});
+  if (await revisedEntry.getAttribute("value") !== start.id) throw Error("renamed entry option is stale");
+  if (await target.getByRole("option", {name:"Revised entry · " + start.id, exact:true}).getAttribute("value") !== start.id)
+    throw Error("renamed transition target option is stale");
+  await glyph(successor).press("Enter");
+  await page.getByRole("heading", {name:successor.title,exact:true}).waitFor();
+  await revised.press("Space");
+  await page.getByRole("heading", {name:"Revised entry",exact:true}).waitFor();
+  await title.fill(start.title);
+  await button("Fit graph").click();
   await page.getByText("Node configuration", {exact:true}).click();
   const config = page.getByLabel("Node JSON");
   const originalNode = await config.inputValue();
   await config.fill("{");
+  const end = glyph(draft.nodes.find(node => node.type === "end"));
+  await startGlyph.locator(".port").first().dragTo(end.locator("rect"));
+  await end.press("Enter");
+  if (await target.inputValue() !== start.on_success || await startGlyph.getAttribute("aria-pressed") !== "true")
+    throw Error("a graph gesture changed the workflow while its node configuration was pending");
   await button("Apply").click();
   await page.getByRole("alert").waitFor();
   await button("Source").click();
@@ -92,9 +114,11 @@ async (page, {origin, directory, url, bundleDsl}) => {
   if (await config.inputValue() !== originalNode) throw Error("discard changed the selected node");
   // Insert a node between start and its former destination, using visible ports.
   await button("Add node").click();
-  await page.getByRole("combobox",{name:/^next\b/i}).selectOption(start.on_success);
-  await page.getByRole("button",{name:start.title+" ("+start.type+")",exact:true}).click();
-  await page.getByRole("combobox",{name:/^next\b/i}).selectOption("step");
+  await target.selectOption(start.on_success);
+  await button("Fit graph").click();
+  await startGlyph.locator(".port").first().dragTo(button("step (step)").locator("rect"));
+  await startGlyph.click();
+  if (await target.inputValue() !== "step") throw Error("dragging the entry port did not update its destination");
   await page.getByText("Valid DSL",{exact:true}).waitFor();
   await save("Save DSL","topology.dsl.json");
   await save("Save graph","topology.graph.json");

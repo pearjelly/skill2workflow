@@ -117,7 +117,7 @@ export function WorkflowGraph({
                 key={node.id}
                 transform={`translate(${point.x - width / 2} ${point.y - height / 2})`}
                 role="button"
-                tabIndex={0}
+                tabindex={0}
                 aria-label={node.title + " (" + node.type + ")"}
                 aria-pressed={selected === node.id}
                 class={

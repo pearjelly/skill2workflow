@@ -194,6 +194,53 @@ class ASGICompatibilityTests(TestCase):
         self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
         self.assertEqual(result.stdout.splitlines(), ["starting", "ready", "draining", "stopped"])
 
+    def test_sigterm_delivered_to_worker_wakes_idle_main_listener(self):
+        import subprocess
+        import sys
+        from textwrap import dedent
+
+        if not sys.platform.startswith("linux"):
+            self.skipTest("requires Linux thread signals and process wait channels")
+        child = dedent("""
+            import os, signal, socket, sys, threading, time
+            from pathlib import Path
+            from skill2workflow.service import serve_runtime_service
+            from tests.test_service import _service_config
+
+            ready = threading.Event()
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+
+            def terminate_while_main_polls():
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+                if not ready.wait(3):
+                    os._exit(2)
+                wait_channel = Path(f"/proc/{os.getpid()}/wchan")
+                deadline = time.monotonic() + 2
+                while "poll" not in wait_channel.read_text():
+                    if time.monotonic() >= deadline:
+                        os._exit(3)
+                    time.sleep(0.001)
+                # Only this worker admits SIGTERM, while the main thread waits for I/O.
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            sender = threading.Thread(target=terminate_while_main_polls, daemon=True)
+            reader, writer = socket.socketpair()
+            with reader, writer:
+                writer.setblocking(False)
+                signal.set_wakeup_fd(writer.fileno())
+                try:
+                    sender.start()
+                    serve_runtime_service(_service_config(Path(sys.argv[1])), ready_callback=lambda _: ready.set())
+                finally:
+                    previous = signal.set_wakeup_fd(-1)
+                assert previous == writer.fileno()
+            sender.join(1)
+            assert not sender.is_alive()
+        """)
+        with TemporaryDirectory() as directory:
+            result = subprocess.run([sys.executable, "-c", child, directory], capture_output=True, text=True, timeout=7)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+
     def test_paged_discovery_checks_auth_body_and_query_before_reading(self):
         from unittest.mock import patch
         from tests.support.runtime import api_request

@@ -37,6 +37,7 @@ from .executor import (
     RunState,
 )
 from .input_schema import InputSchemaValidationError, validate_trigger_input
+from .service_routes import INGRESS_AUDIT_LABELS
 from .storage import SqliteControlStore, SqliteRunStore, workflow_record_aliases, ExecutionFencedError, MAX_EXPECTED_WAITING_SEQUENCE, MAX_INTERRUPTED_RECOVERY_BATCH, create_control_store, logical_audit_event, observe_run_checkpoints, runtime_audit_event_type
 from .triggers import (
     TRIGGER_RUN_REVIEW_SCHEMA_VERSION,
@@ -1141,26 +1142,7 @@ class LocalControlPlane:
         if normalized_method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
             normalized_method = "OTHER"
         normalized_route = str(route)
-        if normalized_route not in {
-            "workflow_trigger",
-            "run_cancel",
-            "run_resume",
-            "run_signal",
-            "run_checkpoint",
-            "run_list",
-            "run_page",
-            "run_detail",
-            "recurring_schedule_create",
-            "recurring_schedule_action",
-            "recurring_schedule_update",
-            "recurring_schedule_patch",
-            "recurring_schedule_delete",
-            "recurring_schedule_dispatch_review",
-            "workflow_release",
-            "workflow_promotion",
-            "workflow_deprecation",
-            "unknown",
-        }:
+        if normalized_route not in INGRESS_AUDIT_LABELS:
             normalized_route = "unknown"
         normalized_reason = str(reason)
         if normalized_reason not in {"missing_or_malformed", "invalid", "provider_unavailable"}:

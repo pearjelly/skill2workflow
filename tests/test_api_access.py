@@ -46,6 +46,28 @@ class WorkspaceAccessTests(TestCase):
                     self.assertEqual(permitted(grant, route.method, path), route.method == "GET" or operation in writes)
             self.assertFalse(permitted(grant, "POST", "/api/v1/workflow-preflights/workflow/version/unregistered"))
 
+    def test_drain_and_authentication_audit_share_write_labels_and_preserve_read_exceptions(self):
+        from skill2workflow.service_routes import ENDPOINTS
+        writes = {"workflow_trigger", "run_cancel", "run_resume", "run_signal", "run_checkpoint",
+                  "workflow_release", "workflow_promotion", "workflow_deprecation", "recurring_schedule_action",
+                  "recurring_schedule_create", "recurring_schedule_update", "recurring_schedule_patch",
+                  "recurring_schedule_delete", "recurring_schedule_dispatch_review"}
+        audited = writes | {"run_detail", "run_list", "run_page"}
+        with TemporaryDirectory() as tmp:
+            runtime = RuntimeService(_service_config(Path(tmp)))
+            try:
+                runtime.begin_shutdown()
+                for route in ENDPOINTS.values():
+                    with self.subTest(operation=route.operation):
+                        self.assertEqual(runtime.rejects_during_drain(route.method, route.name),
+                                         route.method != "GET" and route.name in writes)
+                        runtime.control_plane.record_ingress_authentication(False, route.method, route.name, "invalid")
+                events = runtime.control_plane.list_audit_events(event_type="ingress_authentication_denied")
+                self.assertEqual([row["route"] for row in events],
+                                 [route.name if route.name in audited else "unknown" for route in ENDPOINTS.values()])
+            finally:
+                runtime._abort_startup()
+
     def test_role_workspace_and_actor_are_bound_to_authorization(self):
         with TemporaryDirectory() as tmp:
             runtime = RuntimeService(self.setup_access(Path(tmp)))

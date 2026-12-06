@@ -120,7 +120,7 @@ from .state_layout import (
 )
 from .telemetry import RuntimeTelemetry
 from .storage import ExecutionFencedError as ExecutionFencedError
-from .service_routes import pagination
+from .service_routes import MUTATING_ROUTE_LABELS, pagination
 from .triggers import TriggerIdempotencyError as TriggerIdempotencyError
 from .webhooks import (
     _content_length as _content_length,
@@ -175,24 +175,6 @@ MAX_RECURRING_SCHEDULE_ACTION_RESPONSE_BYTES = 16 * 1024
 REQUEST_SOCKET_TIMEOUT_SECONDS = 5.0
 WORKFLOW_DEADLINE_SWEEP_INTERVAL_SECONDS = 1.0
 MAX_SERVICE_SCHEDULER_BATCH = 100
-_MUTATING_REQUEST_ROUTES = frozenset(
-    {
-        "workflow_trigger",
-        "workflow_release",
-        "workflow_promotion",
-        "workflow_deprecation",
-        "recurring_schedule_action",
-        "recurring_schedule_create",
-        "recurring_schedule_update",
-        "recurring_schedule_patch",
-        "recurring_schedule_delete",
-        "recurring_schedule_dispatch_review",
-        "run_resume",
-        "run_cancel",
-        "run_signal",
-        "run_checkpoint",
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -432,7 +414,7 @@ class RuntimeService:
         )
 
     def rejects_during_drain(self, method, route):
-        return self.status == "draining" and method != "GET" and route in _MUTATING_REQUEST_ROUTES
+        return self.status == "draining" and method != "GET" and route in MUTATING_ROUTE_LABELS
 
     def readiness(self):
         if self.status != "ready":
@@ -959,6 +941,30 @@ def _restore_signal_handlers(previous) -> None:
         return
     for signum, handler in previous.items():
         signal.signal(signum, handler)
+
+
+@contextmanager
+def _loop_signal_wakeup(service: RuntimeService, loop):
+    if os.name != "posix" or signal.getsignal(signal.SIGTERM) != service.request_shutdown_from_signal:
+        yield
+        return
+    # The OS can deliver a process signal to a worker while the main thread is
+    # blocked in the selector. Wake it at signal receipt, before Python runs
+    # the main-thread handler and schedules the drain.
+    reader, writer = socket.socketpair()
+
+    def drain():
+        with suppress(BlockingIOError):
+            reader.recv(256)
+
+    with reader, writer, ExitStack() as cleanup:
+        reader.setblocking(False)
+        writer.setblocking(False)
+        loop.add_reader(reader, drain)
+        cleanup.callback(loop.remove_reader, reader)
+        previous = signal.set_wakeup_fd(writer.fileno(), warn_on_full_buffer=False)
+        cleanup.callback(signal.set_wakeup_fd, previous)
+        yield
 
 
 class _RuntimeListener:
