@@ -23,6 +23,7 @@ from scripts.skill2workflow_testing.service import (
     wait_until_ready as _wait_ready,
 )
 from scripts.skill2workflow_testing._smoke_workspace import prepare_smoke_workspace, smoke_workspace_session
+from scripts.skill2workflow_testing.diagnostic_output import CaptureBytes, open_private_capture as _private_capture_file
 from scripts.skill2workflow_testing.process import process_groups_available as _package_process_groups_available
 from scripts.skill2workflow_testing.process import pipe_chunks, remaining_budget, stop_owned_group
 from scripts import _wheel_build
@@ -51,36 +52,16 @@ class _PackageTimeoutError(RuntimeError):
         super().__init__('quickstart wheel qualification timed out')
 
 
-def _private_capture_file(path: Path):
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
-    descriptor = os.open(str(path), flags, 0o600)
-    try:
-        os.set_inheritable(descriptor, False)
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor
-
-
-def _write_capture_bytes(descriptor, data):
-    while data:
-        written = os.write(descriptor, data)
-        if written <= 0:
-            raise OSError('diagnostic write made no progress')
-        data = data[written:]
-
-
-class _PackageDiagnostics:
+class _PackageDiagnostics(CaptureBytes):
     """Opt-in raw bytes: private, bounded, never forwarded or called redacted."""
 
     def __init__(self, directory):
         self.directory = Path(directory)
-        self.bytes_written = 0
         self.truncated = False
         self.capture_error = False
         try:
             self.directory.mkdir(mode=0o700)
-            self.descriptor = _private_capture_file(self.directory / 'stderr.log')
+            super().__init__(_private_capture_file(self.directory / 'stderr.log'))
         except OSError:
             raise RuntimeError('quickstart package diagnostics could not be created') from None
 
@@ -88,14 +69,8 @@ class _PackageDiagnostics:
         remaining = max(0, PACKAGE_STDERR_MAX_BYTES - self.bytes_written)
         if len(data) > remaining:
             self.truncated = True
-        retained = data[:remaining]
         try:
-            while retained:
-                written = os.write(self.descriptor, retained)
-                if written <= 0:
-                    raise OSError('diagnostic write made no progress')
-                self.bytes_written += written
-                retained = retained[written:]
+            self.write(data[:remaining])
         except OSError:
             self.capture_error = True
             raise RuntimeError('quickstart package diagnostic capture failed') from None
@@ -116,7 +91,7 @@ class _PackageDiagnostics:
         descriptor = None
         try:
             descriptor = _private_capture_file(self.directory / 'summary.json')
-            _write_capture_bytes(descriptor, (json.dumps(report, sort_keys=True) + '\n').encode('utf-8'))
+            CaptureBytes(descriptor).write((json.dumps(report, sort_keys=True) + '\n').encode('utf-8'))
         except OSError:
             self.capture_error = True
         finally:

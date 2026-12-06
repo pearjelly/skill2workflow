@@ -35,6 +35,38 @@ class UnifiedStorageTests(TestCase):
             for revision, state in enumerate((initial, expanded, initial), 1):
                 self.assertEqual(reopened.replay_run("maps", revision=revision), state)
 
+    def test_small_delta_over_private_input_preserves_exact_size_admission_and_history(self):
+        from skill2workflow import storage
+
+        with TemporaryDirectory() as root:
+            store = storage.SqliteRunStore(Path(root))
+            self.addCleanup(store._runtime.close)
+            state = {"run_id": "bounded", "events": [], "context": {"private": "é" * 2048},
+                     "result": [True, -0.0]}
+            store.save(state)
+            altered = {**state, "result": [1, 0.0]}
+            limit = len(json.dumps(altered, sort_keys=True, ensure_ascii=False).encode())
+            with patch.object(storage, "MAX_SQLITE_RUN_STATE_BYTES", limit - 1):
+                with self.assertRaisesRegex(ValueError, "exceeds .* bytes"):
+                    store.save(altered)
+            with patch.object(storage, "MAX_SQLITE_RUN_STATE_BYTES", limit):
+                store.save(altered)
+            codec = storage._run_checkpoint
+            with patch.object(codec, "_checkpoint_json", wraps=codec._checkpoint_json) as encode:
+                store.save(altered)
+            self.assertFalse(any(isinstance(arg, dict) and "context" in arg
+                                 for (arg,), _ in encode.call_args_list))
+            for invalid in ({("invalid",): 3}, {"nested": object()}):
+                with self.assertRaisesRegex(ValueError, "not JSON serializable"):
+                    store.save({**state, "context": invalid})
+            with store._connection() as db:
+                rows = list(db.execute("select changes_json from run_checkpoint_changes order by revision"))
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[-1][0], '[[["result"],[[1,0.0]]]]')
+            self.assertEqual(json.dumps(store.replay_run("bounded", revision=1), sort_keys=True),
+                             json.dumps(state, sort_keys=True))
+            self.assertEqual(json.dumps(store.load("bounded"), sort_keys=True), json.dumps(altered, sort_keys=True))
+
     def test_failed_event_batch_rolls_back_and_retries_with_the_same_index_and_json(self):
         from skill2workflow.storage import SqliteRunStore
 

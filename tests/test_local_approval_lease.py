@@ -10,9 +10,8 @@ from unittest.mock import patch
 from skill2workflow.cli import main
 from skill2workflow.executor import LocalExecutor
 from skill2workflow.schedules import RecurringScheduleStore
-from tests.test_approval_concurrency import waiting_control, _RecordingRuntime
+from tests.test_approval_concurrency import waiting_control, _RecordingRuntime, waiting_service_workspace
 from tests.test_http_json_admission import _runtime
-from tests.test_service import _service_config
 from tests.support.cli import invoke_cli
 
 
@@ -56,10 +55,7 @@ class LocalApprovalLeaseTests(TestCase):
             self.assertEqual(control.get_run(waiting["run_id"])["current_node"], "gate_two")
 
     def test_guarded_cli_does_not_read_credentials_or_decide_while_service_owns_lease(self):
-        with TemporaryDirectory() as tmp:
-            config = _service_config(Path(tmp))
-            runtime = _RecordingRuntime()
-            control, waiting = waiting_control(config.state_dir, runtime)
+        with waiting_service_workspace() as (config, control, waiting, runtime):
             out, errors = StringIO(), StringIO()
             with _runtime(config), patch("skill2workflow.cli._credential_provider") as credentials, \
                     patch("skill2workflow.executor.ConnectorRuntime", return_value=runtime), \
@@ -71,10 +67,8 @@ class LocalApprovalLeaseTests(TestCase):
             self.assertEqual(control.get_run(waiting["run_id"]), waiting)
 
     def test_lease_loss_after_an_admitted_effect_blocks_successors(self):
-        with TemporaryDirectory() as tmp:
-            config = _service_config(Path(tmp))
-            state_dir, first_runtime = config.state_dir, _RecordingRuntime()
-            control, first = waiting_control(state_dir, first_runtime)
+        with waiting_service_workspace() as (config, control, first, _):
+            state_dir = config.state_dir
             second = control.resume_published_run(first["run_id"], approved=True)
             self.assertEqual(second["current_node"], "gate_two")
             store = RecurringScheduleStore(state_dir)

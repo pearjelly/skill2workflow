@@ -53,6 +53,7 @@ class Checkpoint(NamedTuple):
     fields: dict
     start: int
     event_bytes: int
+    delta: str | None
 
     @property
     def kind(self):
@@ -66,12 +67,13 @@ class Revision(NamedTuple):
     kind: str
     workflow_digest: str
     fields: dict
+    fields_byte_bound: int
 
 
-EMPTY = Revision(0, 0, 0, "", "", {})
+EMPTY = Revision(0, 0, 0, "", "", {}, 0)
 
 
-def pack(state, max_bytes, validate_size, *, start=0, historical_bytes=0):
+def pack(state, max_bytes, validate_size, *, start=0, historical_bytes=0, base=EMPTY):
     """Detach lossless histories while keeping the original document size limit."""
     events = state.get("events")
     workflow = state.get("workflow")
@@ -87,19 +89,30 @@ def pack(state, max_bytes, validate_size, *, start=0, historical_bytes=0):
         del checkpoint["events"]
         if document:
             del checkpoint["workflow"]
-        payload = _checkpoint_json(checkpoint)
+        delta = None
+        if base.number % _ANCHOR_INTERVAL and len(events) >= base.event_sequence and (
+                base.kind != "workflow" or document):
+            delta = _bounded_delta(base.fields, checkpoint)
+        payload = _checkpoint_json(checkpoint) if delta is None else ""
+        # The changes include every inserted key and value plus their paths.
+        # Allow for compact exponent spellings in historical JSON: a float
+        # literal takes at least three characters and repr at most 24.
+        fields_bound = len(payload) if delta is None else 8 * base.fields_byte_bound + len(delta)
         # Keep at most one SQL batch of index values alongside the JSON history.
         indexed = list(map(_event_record, added)) if len(added) <= EVENT_BATCH_SIZE else None
         history = [row[3] for row in indexed] if indexed is not None else list(map(_general_event_json, added))
         event_bytes = historical_bytes + sum(len(row.encode()) for row in history)
         # Even four-byte UTF-8 and the original spaced separators fit within
         # this conservative bound. Near the boundary use the exact old codec.
-        upper = 8 * (len(document) + len(payload) + len(events) + 64) + event_bytes
-        if upper > max_bytes:
-            validate_size(state)
-            if len(document.encode()) + len(payload.encode()) + event_bytes > max_bytes:
-                return None
-        return Checkpoint(payload, digest, document, history, indexed, checkpoint, start, event_bytes)
+        overhead = 8 * (len(document) + len(events) + 64) + event_bytes
+        if overhead + 8 * fields_bound > max_bytes:
+            if delta is not None:
+                payload = _checkpoint_json(checkpoint)
+            if overhead + 8 * len(payload) > max_bytes:
+                validate_size(state)
+                if len(document.encode()) + len(payload.encode()) + event_bytes > max_bytes:
+                    return None
+        return Checkpoint(payload, digest, document, history, indexed, checkpoint, start, event_bytes, delta)
     except (TypeError, UnicodeError, OverflowError, RecursionError) as error:
         raise ValueError("SQLite run state is not JSON serializable") from error
 
@@ -123,17 +136,28 @@ def bind(db, state, prepared, *, expected_digest=""):
                (run_id, digest, f"{state.get('workflow_id')}@{state.get('workflow_version')}", digest))
 
 
-def _diff(previous, current, path=()):
+def _diff(previous, current, path=(), *, bounded=False):
     for key in previous.keys() - current.keys():
         yield [*path, key], []
     for key, value in current.items():
+        if bounded and (type(key) is not str or isinstance(value, dict) and type(value) is not dict):
+            # Custom mapping equality may conceal a differently sized JSON key or value.
+            raise TypeError("use the full checkpoint encoder")
         prior = previous.get(key)
         if (isinstance(value, dict) and value and isinstance(prior, dict) and prior
                 and all(isinstance(k, str) for k in value)):
-            yield from _diff(prior, value, (*path, key))
+            yield from _diff(prior, value, (*path, key), bounded=bounded)
         elif key not in previous or type(value) is not type(prior) or value != prior or (
                 isinstance(value, (list, float)) and _checkpoint_json(value) != _checkpoint_json(prior)):
             yield [*path, key], [value]
+
+
+def _bounded_delta(previous, fields):
+    try:
+        return _checkpoint_json(list(_diff(previous, fields, bounded=True)))
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        # Preserve validation and errors from the original complete document.
+        return None
 
 
 def replay_fields(db, run_id, max_bytes, *, through=2**63-1):
@@ -145,8 +169,7 @@ def replay_fields(db, run_id, max_bytes, *, through=2**63-1):
         from run_checkpoint_changes where run_id=? and revision<=? and revision>=(
             select max(revision)-((max(revision)-1) % ?) from run_checkpoint_changes where run_id=? and revision<=?)
         order by revision""", (max_bytes, run_id, through, _ANCHOR_INTERVAL, run_id, through))
-    first, cursor, event_bytes, kind, workflow_digest, fields = EMPTY
-    accumulated = 0
+    first, cursor, event_bytes, kind, workflow_digest, fields, accumulated = EMPTY
     for revision, sequence, event_bytes, kind, digest, raw in rows:
         if (raw is None or type(sequence) is not int or sequence < 0 or type(revision) is not int or revision < 1
                 or type(event_bytes) is not int or not 0 <= event_bytes <= max_bytes
@@ -186,7 +209,7 @@ def replay_fields(db, run_id, max_bytes, *, through=2**63-1):
             accumulated = len(_checkpoint_json(fields).encode())
             if accumulated > max_bytes:
                 raise ValueError("SQLite run checkpoint exceeds the byte limit")
-    return Revision(first, cursor, event_bytes, kind, workflow_digest, fields)
+    return Revision(first, cursor, event_bytes, kind, workflow_digest, fields, accumulated)
 
 
 def reference(fields, revision):
@@ -205,17 +228,20 @@ def prepare_change(state, prepared, max_bytes, base):
     fields = prepared.fields if prepared else state
     kind = prepared.kind if prepared else "document"
     run_id = fields["run_id"]
-    revision, cursor, _, previous_kind, _, previous = base
+    revision, cursor, _, previous_kind, _, previous, _ = base
     sequence = len(state["events"]) if isinstance(state.get("events"), list) else 0
     if previous_kind == "workflow" and kind != "workflow":
         raise ValueError("checkpoint workflow history is immutable")
     if sequence < cursor:
         raise ValueError("checkpoint event history moved backwards")
-    changes = list(_diff(previous, fields)) if revision else None
-    if revision and not changes and sequence == cursor and kind == previous_kind:
+    delta = prepared.delta if prepared else None
+    changes = list(_diff(previous, fields)) if revision and delta is None else None
+    if revision and not changes and delta in (None, "[]") and sequence == cursor and kind == previous_kind:
         return reference(fields, revision), None
-    anchor = revision % _ANCHOR_INTERVAL == 0
-    payload = prepared.fields_json if anchor and prepared else _checkpoint_json(fields if anchor else changes)
+    if revision % _ANCHOR_INTERVAL == 0:
+        payload = prepared.fields_json if prepared else _checkpoint_json(fields)
+    else:
+        payload = delta if delta is not None else _checkpoint_json(changes)
     if len(payload.encode()) > max_bytes:
         raise ValueError("SQLite run checkpoint change exceeds the byte limit")
     revision += 1
@@ -231,7 +257,7 @@ def append_change(db, change):
 
 def replay(db, run_id, max_bytes, *, revision=None, historical=False):
     through = revision if historical and revision is not None else 2**63-1
-    current, sequence, _, kind, digest, fields = replay_fields(db, run_id, max_bytes, through=through)
+    current, sequence, _, kind, digest, fields, _ = replay_fields(db, run_id, max_bytes, through=through)
     if not current or revision is not None and current != revision:
         raise ValueError("SQLite run checkpoint reference is inconsistent")
     size = len(_checkpoint_json(fields).encode())

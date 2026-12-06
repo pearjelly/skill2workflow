@@ -1,24 +1,21 @@
 import copy
 import json
 import sqlite3
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from skill2workflow import service
 from skill2workflow.backup import create_state_backup, restore_state_backup
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringScheduleStore
 from skill2workflow.storage import ExecutionFencedError
-from tests.test_approval_concurrency import waiting_control, _RecordingRuntime
+from tests.test_approval_concurrency import waiting_control, _RecordingRuntime, waiting_service_workspace
 from tests.support.runtime import serving
 from tests.test_service import AUTH_TOKEN, _post_json, _service_config
-from tests.test_service_approval_lease import _decision, _take_over_behind_writer, _url
+from tests.test_service_approval_lease import _decision, _url
+from tests.support.lease_races import paused_request, recover_generation, request_behind_takeover
 
 
 def _cancel_url(runtime, run_id):
@@ -28,43 +25,22 @@ def _cancel_url(runtime, run_id):
 class CancellationLeaseTests(TestCase):
     def test_delayed_cancel_is_refused_after_takeover_or_same_process_recovery(self):
         for mode in ("takeover", "reacquire", "drain"):
-            with self.subTest(mode=mode), TemporaryDirectory() as tmp:
-                config = _service_config(Path(tmp))
-                control, waiting = waiting_control(config.state_dir, _RecordingRuntime())
+            with self.subTest(mode=mode), waiting_service_workspace() as (config, control, waiting, _):
                 run_id = waiting["run_id"]
                 replacement = RecurringScheduleDispatcher(config.state_dir, owner_id="replacement")
-                entered, resume = threading.Event(), threading.Event()
-                read_body = service.read_request_body
-
-                def pause(handler, entered=entered, read_body=read_body, resume=resume):
-                    entered.set()
-                    if not resume.wait(4):
-                        raise AssertionError("request body barrier was not released")
-                    return read_body(handler)
-
-                with serving(config, join_timeout=4) as runtime, ThreadPoolExecutor(max_workers=1) as pool, \
-                        patch.object(service, "read_request_body", side_effect=pause):
+                with serving(config, join_timeout=4) as runtime:
                     url = _cancel_url(runtime, run_id)
-                    request = pool.submit(_post_json, url, {}, token=AUTH_TOKEN)
-                    try:
-                        self.assertTrue(entered.wait(3))
+                    with paused_request(_post_json, url, {}, AUTH_TOKEN) as (request, _, _):
                         if mode == "takeover":
                             self.assertTrue(replacement.try_acquire(now_epoch=time.time() + 20))
                         elif mode == "reacquire":
-                            dispatcher = runtime.scheduler.dispatcher
-                            dispatcher.release()
-                            now = time.time()
-                            self.assertTrue(dispatcher.try_acquire(now_epoch=now))
-                            runtime.scheduler._recover_after_acquire()
-                            runtime.scheduler._mark_recovery_complete()
+                            recover_generation(self, runtime)
                         else:
                             runtime.begin_shutdown()
-                    finally:
-                        resume.set()
                     if mode == "drain":
-                        self.assertEqual(request.result(timeout=5), (200, {"run_id": run_id, "status": "cancelled"}))
+                        self.assertEqual(request.result(), (200, {"run_id": run_id, "status": "cancelled"}))
                     else:
-                        self.assertEqual(request.result(timeout=5), (503, {"error": "service is not ready"}))
+                        self.assertEqual(request.result(), (503, {"error": "service is not ready"}))
                         self.assertEqual(control.get_run(run_id), waiting)
                         self.assertEqual(control.list_audit_events(run_id=run_id, event_type="run_cancel_requested"), [])
                         with control.executor.store._connection() as connection:
@@ -76,77 +52,31 @@ class CancellationLeaseTests(TestCase):
                     replacement.release()
 
     def test_cancel_rechecks_lease_after_waiting_for_the_run_writer(self):
-        with TemporaryDirectory() as tmp:
-            config = _service_config(Path(tmp))
-            control, waiting = waiting_control(config.state_dir, _RecordingRuntime())
+        with waiting_service_workspace() as (config, control, waiting, _):
             run_id = waiting["run_id"]
             replacement = RecurringScheduleDispatcher(config.state_dir, owner_id="replacement")
-            entered, resume, attempted = threading.Event(), threading.Event(), threading.Event()
-            with serving(config, join_timeout=4) as runtime, ThreadPoolExecutor(max_workers=1) as pool:
-                store = runtime.control_plane.executor.store
-                write, connect = store.request_cancellation, store._connection
-                writer_thread = None
-
-                def pause(*args, **kwargs):
-                    nonlocal writer_thread
-                    writer_thread = threading.get_ident()
-                    entered.set()
-                    if not resume.wait(4):
-                        raise AssertionError("writer barrier was not released")
-                    return write(*args, **kwargs)
-
-                @contextmanager
-                def trace():
-                    with connect() as connection:
-                        if threading.get_ident() == writer_thread:
-                            connection.set_trace_callback(
-                                lambda sql: attempted.set() if sql.lower() == "begin immediate" else None
-                            )
-                        yield connection
-
-                with patch.object(store, "request_cancellation", side_effect=pause), \
-                        patch.object(store, "_connection", side_effect=trace):
-                    request = pool.submit(_post_json, _cancel_url(runtime, run_id), {}, token=AUTH_TOKEN)
-                    try:
-                        self.assertTrue(entered.wait(3))
-                        _take_over_behind_writer(self, replacement, resume, attempted)
-                    finally:
-                        resume.set()
-                    self.assertEqual(request.result(timeout=5), (503, {"error": "service is not ready"}))
+            with serving(config, join_timeout=4) as runtime:
+                response = request_behind_takeover(self, runtime.control_plane.executor.store, "request_cancellation",
+                                                   replacement, _post_json, _cancel_url(runtime, run_id), {}, AUTH_TOKEN)
+                self.assertEqual(response, (503, {"error": "service is not ready"}))
                 self.assertEqual(control.get_run(run_id), waiting)
                 self.assertEqual(control.list_audit_events(run_id=run_id, event_type="run_cancel_requested"), [])
             replacement.release()
 
     def test_cancelling_between_resume_claim_and_save_leaves_no_phantom_decision(self):
-        with TemporaryDirectory() as tmp:
-            config = _service_config(Path(tmp))
-            recorder = _RecordingRuntime()
-            control, waiting = waiting_control(config.state_dir, recorder)
+        with waiting_service_workspace() as (config, control, waiting, recorder):
             run_id = waiting["run_id"]
-            entered, resume = threading.Event(), threading.Event()
-            with serving(config, join_timeout=4) as runtime, ThreadPoolExecutor(max_workers=1) as pool:
+            with serving(config, join_timeout=4) as runtime:
                 runtime.control_plane.executor.connector_runtime = recorder
                 store = runtime.control_plane.executor.store
-                save = store.save_execution
-
-                def pause(*args, **kwargs):
-                    entered.set()
-                    if not resume.wait(4):
-                        raise AssertionError("approval was not released")
-                    return save(*args, **kwargs)
-
-                with patch.object(store, "save_execution", side_effect=pause):
-                    approve = pool.submit(_post_json, _url(runtime, run_id), _decision(waiting), token=AUTH_TOKEN)
-                    try:
-                        self.assertTrue(entered.wait(3))
-                        self.assertEqual(_post_json(_cancel_url(runtime, run_id), {}, token=AUTH_TOKEN),
-                                         (200, {"run_id": run_id, "status": "cancelled"}))
-                        terminal = control.get_run(run_id)
-                        with store._connection() as connection:
-                            ticket = connection.execute("select status from run_executions where run_id = ?", (run_id,)).fetchone()
-                    finally:
-                        resume.set()
-                    self.assertEqual(approve.result(timeout=5), (409, {"error": "run is not waiting"}))
+                with paused_request(_post_json, _url(runtime, run_id), _decision(waiting), AUTH_TOKEN,
+                                    before=(store, "save_execution")) as (approve, _, _):
+                    self.assertEqual(_post_json(_cancel_url(runtime, run_id), {}, token=AUTH_TOKEN),
+                                     (200, {"run_id": run_id, "status": "cancelled"}))
+                    terminal = control.get_run(run_id)
+                    with store._connection() as connection:
+                        ticket = connection.execute("select status from run_executions where run_id = ?", (run_id,)).fetchone()
+                self.assertEqual(approve.result(), (409, {"error": "run is not waiting"}))
                 self.assertEqual(ticket, ("released",))
                 self.assertEqual(recorder.calls, [])
                 self.assertEqual(control.get_run(run_id), terminal)
@@ -154,9 +84,7 @@ class CancellationLeaseTests(TestCase):
                 self.assertEqual(control.list_audit_events(run_id=run_id, event_type="run_resumed"), [])
 
     def test_expiring_claimed_wait_releases_ticket_without_writing_a_decision(self):
-        with TemporaryDirectory() as tmp:
-            config = _service_config(Path(tmp))
-            control, waiting = waiting_control(config.state_dir, _RecordingRuntime())
+        with waiting_service_workspace() as (config, control, waiting, _):
             store, run_id = control.executor.store, waiting["run_id"]
             waiting["execution"].update(workflow_deadline_at="2026-09-01T00:00:00+00:00", workflow_timeout_ms=1)
             store.save(waiting)
@@ -173,9 +101,7 @@ class CancellationLeaseTests(TestCase):
 
     def test_waiting_terminal_write_rolls_back_when_ticket_release_fails(self):
         for mode in ("cancel", "deadline"):
-            with self.subTest(mode=mode), TemporaryDirectory() as tmp:
-                config = _service_config(Path(tmp))
-                control, waiting = waiting_control(config.state_dir, _RecordingRuntime())
+            with self.subTest(mode=mode), waiting_service_workspace() as (config, control, waiting, _):
                 store, run_id = control.executor.store, waiting["run_id"]
                 waiting["execution"].update(workflow_deadline_at="2026-09-01T00:00:00+00:00", workflow_timeout_ms=1)
                 store.save(waiting)
@@ -197,9 +123,7 @@ class CancellationLeaseTests(TestCase):
                     self.assertIsNone(connection.execute("select 1 from run_cancellations").fetchone())
 
     def test_ownerless_stale_save_preserves_the_committed_cancellation_snapshot(self):
-        with TemporaryDirectory() as tmp:
-            config = _service_config(Path(tmp))
-            control, waiting = waiting_control(config.state_dir, _RecordingRuntime())
+        with waiting_service_workspace() as (config, control, waiting, _):
             run_id = waiting["run_id"]
             terminal = control.cancel_published_run(run_id)
             stale = copy.deepcopy(waiting)
@@ -210,10 +134,7 @@ class CancellationLeaseTests(TestCase):
             self.assertEqual(control.get_run(run_id), terminal)
 
     def test_ownerless_resume_that_loses_to_cancel_has_no_decision_audit(self):
-        with TemporaryDirectory() as tmp:
-            config = _service_config(Path(tmp))
-            recorder = _RecordingRuntime()
-            control, waiting = waiting_control(config.state_dir, recorder)
+        with waiting_service_workspace() as (config, control, waiting, recorder):
             run_id = waiting["run_id"]
             resume = control.executor.resume
 

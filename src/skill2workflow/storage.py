@@ -2481,7 +2481,7 @@ def _upsert_sqlite_state(connection, state: RunState, *, append_events: bool = T
             if unified and not initial else _run_checkpoint.EMPTY)
     prepared = (_run_checkpoint.pack(state, MAX_SQLITE_RUN_STATE_BYTES, _encode_sqlite_run_state,
                 start=base.event_sequence if append_events and base.kind != "document" else 0,
-                historical_bytes=base.event_bytes if append_events else 0)
+                historical_bytes=base.event_bytes if append_events else 0, base=base)
                 if unified else None)
     if not prepared:
         payload = _encode_sqlite_run_state(state)

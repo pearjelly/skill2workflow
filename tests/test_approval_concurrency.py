@@ -1,6 +1,7 @@
 import copy
 import inspect
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -59,6 +60,19 @@ def waiting_control(root, runtime=None, *, storage="sqlite", owner=""):
     control = LocalControlPlane(root, storage=storage, connector_runtime=runtime, execution_owner=owner)
     control.publish_workflow(_workflow())
     return control, control.run_published_workflow("workflow_concurrent_approval", "0.1.0")
+
+
+@contextmanager
+def waiting_service_workspace():
+    """Seed a real waiting run for a service or CLI that opens its own control plane."""
+    with TemporaryDirectory() as directory:
+        config = _service_config(Path(directory))
+        recorder = _RecordingRuntime()
+        control, waiting = waiting_control(config.state_dir, recorder)
+        try:
+            yield config, control, waiting, recorder
+        finally:
+            control.close()
 
 
 def _invoke(control, run_id, outcome):

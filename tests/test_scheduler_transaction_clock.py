@@ -11,6 +11,7 @@ from unittest.mock import patch
 from skill2workflow import schedules
 from skill2workflow.schedules import LocalScheduleRunner, RecurringScheduleDispatcher, SchedulerLeaseError
 from skill2workflow.service import ServiceScheduleLoop
+from tests.support.lease_races import trace_writer
 from tests.test_recurring_schedules import _recurring_definition
 
 
@@ -26,18 +27,7 @@ class SchedulerTransactionClockTests(TestCase):
             worker_id = threading.get_ident()
             return operation()
 
-        @contextmanager
-        def observed():
-            with original() as connection:
-                if threading.get_ident() == worker_id:
-                    def trace(sql):
-                        statement = sql.lower().strip()
-                        if statement == "begin immediate" or statement.startswith("update scheduler_leases"):
-                            entered.set()
-                    connection.set_trace_callback(trace)
-                yield connection
-
-        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(store, "_connection", side_effect=observed):
+        with ThreadPoolExecutor(max_workers=1) as pool, trace_writer(store, "_connection", lambda: worker_id, entered, renewal=True):
             with original() as connection:
                 connection.execute("begin immediate")
                 future = pool.submit(run)

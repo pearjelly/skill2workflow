@@ -12,8 +12,9 @@ from skill2workflow._sqlite_access import SQLiteRuntimeConnections
 from skill2workflow.schedules import RecurringScheduleDispatcher, SchedulerLeaseError
 from skill2workflow.service import ServiceScheduleLoop
 from skill2workflow.storage import _upsert_sqlite_state
-from tests.test_approval_concurrency import waiting_control, _RecordingRuntime
+from tests.test_approval_concurrency import waiting_control, _RecordingRuntime, waiting_service_workspace
 from tests.test_service import _service_config
+from tests.support.lease_races import trace_writer
 
 
 def _due_waiting(config):
@@ -27,7 +28,6 @@ class SchedulerRunWriteLeaseTests(TestCase):
     def _queue_behind_takeover(self, replacement, operation, after_wait=None):
         """Start an old worker while a real lease takeover is waiting to commit."""
         attempted = threading.Event()
-        opened = SQLiteRuntimeConnections.connection
         takeover_connection = replacement.store._connection
         worker = None
         result = None
@@ -36,20 +36,6 @@ class SchedulerRunWriteLeaseTests(TestCase):
             nonlocal worker
             worker = threading.get_ident()
             return operation()
-
-        @contextmanager
-        def observe(pool):
-            with opened(pool) as connection:
-                tracing = threading.get_ident() == worker
-                if tracing:
-                    connection.set_trace_callback(
-                        lambda sql: attempted.set() if sql.lower() == "begin immediate" else None
-                    )
-                try:
-                    yield connection
-                finally:
-                    if tracing:
-                        connection.set_trace_callback(None)
 
         @contextmanager
         def before_commit():
@@ -63,8 +49,8 @@ class SchedulerRunWriteLeaseTests(TestCase):
                 if after_wait is not None:
                     after_wait(connection)
 
-        with ThreadPoolExecutor(max_workers=1) as executor, patch.object(
-            SQLiteRuntimeConnections, "connection", observe
+        with ThreadPoolExecutor(max_workers=1) as executor, trace_writer(
+            SQLiteRuntimeConnections, "connection", lambda: worker, attempted,
         ), patch.object(replacement.store, "_connection", before_commit):
             self.assertTrue(replacement.try_acquire(now_epoch=time.time() + 20))
             with self.assertRaises(SchedulerLeaseError):
@@ -140,9 +126,7 @@ class SchedulerRunWriteLeaseTests(TestCase):
                     replacement.release()
 
     def test_old_takeover_worker_cannot_interrupt_a_run_owned_by_replacement(self):
-        with TemporaryDirectory() as tmp:
-            config = _service_config(Path(tmp))
-            control, waiting = waiting_control(config.state_dir, _RecordingRuntime())
+        with waiting_service_workspace() as (config, control, waiting, _):
             scheduler = ServiceScheduleLoop(config.state_dir)
             replacement = RecurringScheduleDispatcher(config.state_dir, owner_id="replacement")
             now = time.time()
@@ -199,9 +183,7 @@ class SchedulerRunWriteLeaseTests(TestCase):
                 replacement.release()
 
     def test_abandoned_waiting_ticket_releases_count_against_recovery_budget(self):
-        with TemporaryDirectory() as tmp:
-            config = _service_config(Path(tmp))
-            control, first = waiting_control(config.state_dir, _RecordingRuntime())
+        with waiting_service_workspace() as (config, control, first, _):
             waiting = [first] + [control.run_published_workflow("workflow_concurrent_approval", "0.1.0")
                                  for _ in range(4)]
             store = control.executor.store

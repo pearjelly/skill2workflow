@@ -1,7 +1,6 @@
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -9,6 +8,7 @@ from unittest.mock import patch
 
 from skill2workflow import service
 from skill2workflow.schedules import RecurringScheduleDispatcher
+from tests.support.lease_races import paused_request, recover_generation
 from tests.support.runtime import serving
 from tests.support.schedules import configured_recurring_store
 from tests.test_recurring_schedules import _recurring_definition
@@ -85,29 +85,15 @@ class RecurringScheduleWriteLeaseTests(TestCase):
                 if name in {"update", "patch", "repair", "delete"}:
                     body.update(expected_next_run_at=before["next_run_at"], expected_revision=before["revision"])
                 replacement = RecurringScheduleDispatcher(config.state_dir, owner_id="replacement")
-                entered, resume = threading.Event(), threading.Event()
-                read_body = service.read_request_body
-
-                def wait_for_takeover(handler, entered=entered, read_body=read_body, resume=resume):
-                    entered.set()
-                    if not resume.wait(4):
-                        raise AssertionError("body barrier was not released")
-                    return read_body(handler)
-
-                with serving(config, join_timeout=4) as runtime, ThreadPoolExecutor(max_workers=1) as executor, \
-                        patch.object(service, "read_request_body", side_effect=wait_for_takeover):
+                with serving(config, join_timeout=4) as runtime:
                     address = "http://{}:{}".format(*runtime.server_address)
                     origin = address + "/api/v1/recurring-schedules"
-                    submitted = executor.submit(request, (address if name == "review" else origin) + suffix,
-                                                body, token=AUTH_TOKEN)
-                    try:
-                        self.assertTrue(entered.wait(3), "old request did not pass its readiness check")
+                    url = (address if name == "review" else origin) + suffix
+                    with paused_request(request, url, body, AUTH_TOKEN) as (submitted, _, _):
                         now = time.time() + runtime.scheduler.dispatcher.lease_seconds + 1
                         self.assertTrue(replacement.try_acquire(now_epoch=now))
                         self.assertTrue(replacement.has_lease(now_epoch=time.time()))
-                    finally:
-                        resume.set()
-                    self.assertEqual(submitted.result(timeout=5), (503, {"error": "service is not ready"}))
+                    self.assertEqual(submitted.result(), (503, {"error": "service is not ready"}))
                     self.assertEqual(_get_json(origin + "/" + SCHEDULE_ID, token=AUTH_TOKEN), (200, before))
                     self.assertIsNone(store.get_edit_state("new-schedule"))
                     if name == "review":
@@ -123,48 +109,20 @@ class RecurringScheduleWriteLeaseTests(TestCase):
             operation_id = "schedop_" + "a" * 32
             body = {"schedule": {"interval_seconds": 120}, "expected_next_run_at": before["next_run_at"],
                     "expected_revision": before["revision"], "operation_id": operation_id}
-            entered, resume, attempted = threading.Event(), threading.Event(), threading.Event()
-            read_body = service.read_request_body
-            request_thread = None
-
-            def pause(handler):
-                nonlocal request_thread
-                request_thread = threading.get_ident()
-                entered.set()
-                if not resume.wait(4):
-                    raise AssertionError("body barrier was not released")
-                return read_body(handler)
-
-            with serving(config, join_timeout=4) as runtime, ThreadPoolExecutor(max_workers=1) as executor:
-                original_connection = runtime.scheduler.dispatcher.store._connection
-
-                @contextmanager
-                def traced_connection():
-                    with original_connection() as connection:
-                        if threading.get_ident() == request_thread:
-                            connection.set_trace_callback(
-                                lambda statement: attempted.set() if statement.lower() == "begin immediate" else None
-                            )
-                        yield connection
-
+            with serving(config, join_timeout=4) as runtime:
                 address = "http://{}:{}/api/v1/recurring-schedules/".format(*runtime.server_address) + SCHEDULE_ID
-                with patch.object(service, "read_request_body", side_effect=pause), \
-                        patch.object(runtime.scheduler.dispatcher.store, "_connection", side_effect=traced_connection):
-                    submitted = executor.submit(_patch_json, address, body, token=AUTH_TOKEN)
-                    try:
-                        self.assertTrue(entered.wait(3))
-                        with store._connection() as connection:
-                            connection.execute("begin immediate")
-                            connection.execute("update scheduler_leases set owner_id = ?, expires_at = ?",
-                                               ("takeover", time.time() + 30))
-                            resume.set()
-                            self.assertTrue(attempted.wait(3), "write did not reach the locked transaction")
-                            self.assertFalse(submitted.done())
-                    finally:
-                        resume.set()
-                    self.assertEqual(submitted.result(timeout=5), (503, {"error": "service is not ready"}))
-                    self.assertEqual(store.get_edit_state(SCHEDULE_ID), before)
-                    self.assertIsNone(store.get_update_receipt(operation_id))
+                with paused_request(_patch_json, address, body, AUTH_TOKEN,
+                                    writer=runtime.scheduler.dispatcher.store) as (submitted, release, attempted):
+                    with store._connection() as connection:
+                        connection.execute("begin immediate")
+                        connection.execute("update scheduler_leases set owner_id = ?, expires_at = ?",
+                                           ("takeover", time.time() + 30))
+                        release.set()
+                        self.assertTrue(attempted.wait(3), "write did not reach the locked transaction")
+                        self.assertFalse(submitted.done())
+                self.assertEqual(submitted.result(), (503, {"error": "service is not ready"}))
+                self.assertEqual(store.get_edit_state(SCHEDULE_ID), before)
+                self.assertIsNone(store.get_update_receipt(operation_id))
 
     def test_write_requires_the_original_recovered_lease_but_can_finish_a_graceful_drain(self):
         for mode in ("expired", "recovered", "drain"):
@@ -172,36 +130,17 @@ class RecurringScheduleWriteLeaseTests(TestCase):
                 before = store.get_edit_state(SCHEDULE_ID)
                 body = {"schedule": {"interval_seconds": 120}, "expected_next_run_at": before["next_run_at"],
                         "expected_revision": before["revision"]}
-                entered, resume = threading.Event(), threading.Event()
-                read_body = service.read_request_body
-
-                def pause(handler, entered=entered, read_body=read_body, resume=resume):
-                    entered.set()
-                    if not resume.wait(4):
-                        raise AssertionError("body barrier was not released")
-                    return read_body(handler)
-
-                with serving(config, join_timeout=4) as runtime, ThreadPoolExecutor(max_workers=1) as executor, \
-                        patch.object(service, "read_request_body", side_effect=pause):
+                with serving(config, join_timeout=4) as runtime:
                     address = "http://{}:{}/api/v1/recurring-schedules/".format(*runtime.server_address) + SCHEDULE_ID
-                    submitted = executor.submit(_patch_json, address, body, token=AUTH_TOKEN)
-                    try:
-                        self.assertTrue(entered.wait(3))
+                    with paused_request(_patch_json, address, body, AUTH_TOKEN) as (submitted, _, _):
                         if mode == "expired":
                             with store._connection() as connection:
                                 connection.execute("update scheduler_leases set expires_at = ?", (time.time() - 1,))
                         elif mode == "recovered":
-                            dispatcher = runtime.scheduler.dispatcher
-                            dispatcher.release()
-                            now = time.time()
-                            self.assertTrue(dispatcher.try_acquire(now_epoch=now))
-                            runtime.scheduler._recover_after_acquire()
-                            runtime.scheduler._mark_recovery_complete()
+                            recover_generation(self, runtime)
                         else:
                             runtime.begin_shutdown()
-                    finally:
-                        resume.set()
-                    status, response = submitted.result(timeout=5)
+                    status, response = submitted.result()
                     if mode == "drain":
                         self.assertEqual((status, response["changed"]), (200, True))
                         self.assertEqual(store.get_edit_state(SCHEDULE_ID)["interval_seconds"], 120)
