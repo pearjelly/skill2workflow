@@ -5,18 +5,16 @@ import json
 import threading
 import urllib.error
 import urllib.request
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from skill2workflow.cli import main
 from skill2workflow.compiler import validate_workflow_notices, validate_workflow_structured
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.preflight import build_workflow_preflight
 from skill2workflow.ui import serve_ui
+from tests.support.cli import invoke_cli
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -147,20 +145,18 @@ class WorkflowStructureTests(TestCase):
                     source = Path(tmp) / "workflow.json"
                     original = json.dumps(workflow).encode("utf-8")
                     source.write_bytes(original)
-                    stdout, stderr = StringIO(), StringIO()
-                    with redirect_stdout(stdout), redirect_stderr(stderr):
-                        status = main(["validate", str(source), "--format", format_name])
+                    status, stdout, stderr = invoke_cli("validate", str(source), "--format", format_name)
                     self.assertEqual(status, 1)
                     if format_name == "json":
-                        self.assertEqual(json.loads(stdout.getvalue()), {
+                        self.assertEqual(json.loads(stdout), {
                             "valid": False, "schema_version": "0.1.0",
                             "errors": [finding(path, code, message)], "notices": validate_workflow_notices(workflow),
                         })
-                        self.assertEqual(stderr.getvalue(), "")
+                        self.assertEqual(stderr, "")
                     else:
-                        self.assertEqual(stdout.getvalue(), "")
-                        self.assertEqual(stderr.getvalue(), message + "\n")
-                    self.assertNotIn("private-graph-canary", stdout.getvalue() + stderr.getvalue())
+                        self.assertEqual(stdout, "")
+                        self.assertEqual(stderr, message + "\n")
+                    self.assertNotIn("private-graph-canary", stdout + stderr)
                     self.assertEqual(source.read_bytes(), original)
                     self.assertEqual(list(Path(tmp).iterdir()), [source])
 

@@ -15,6 +15,7 @@ from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.input_schema import INPUT_SCHEMA_MAX_BYTES
 from skill2workflow.parser import parse_skill_text
 from skill2workflow.visualizer import apply_litegraph_edits_to_workflow, workflow_to_litegraph
+from tests.support.cli import invoke_cli
 
 
 SCHEMA = {
@@ -142,8 +143,7 @@ class SkillInputSchemaTests(TestCase):
         with TemporaryDirectory() as temporary:
             source, output = Path(temporary) / 'SKILL.md', Path(temporary) / 'workflow.json'
             source.write_text(skill(), encoding='utf-8')
-            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-                self.assertEqual(main(['compile', str(source), '-o', str(output)]), 0)
+            self.assertEqual(invoke_cli('compile', str(source), '-o', str(output)).status, 0)
             self.assertEqual(json.loads(output.read_text())['input_schema'], SCHEMA)
             before = output.read_bytes()
             source.write_text(skill({'type': 'object', 'private-source': 'private-config'}), encoding='utf-8')

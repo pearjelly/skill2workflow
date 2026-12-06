@@ -30,6 +30,27 @@ class WorkspaceAccessTests(TestCase):
         access.chmod(0o600)
         return replace(config, access_file=access)
 
+    def test_workspace_http_and_scheduler_share_control_stores_and_one_listener(self):
+        from collections import Counter
+        from unittest.mock import patch
+        from skill2workflow import service
+        from skill2workflow.control_plane import LocalControlPlane
+        from tests.support.runtime import serving
+
+        constructed = []
+        initialize = LocalControlPlane.__init__
+
+        def record(plane, directory, *args, **kwargs):
+            initialize(plane, directory, *args, **kwargs)
+            constructed.append(plane.state_dir)
+
+        with TemporaryDirectory() as tmp, patch.object(LocalControlPlane, "__init__", record):
+            root = Path(tmp)
+            config = self.setup_access(root)
+            with patch.object(service, "_RuntimeListener", wraps=service._RuntimeListener) as listener, serving(config):
+                self.assertEqual(Counter(constructed), Counter([config.state_dir, root / "work-b"]))
+                self.assertEqual(listener.call_count, 1)
+
     def test_each_registered_write_has_the_expected_workspace_roles(self):
         from skill2workflow.api.auth import Grant, permitted
         from skill2workflow.service_routes import ENDPOINTS, url_for

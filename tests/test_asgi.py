@@ -22,6 +22,12 @@ def _startup_failure(operation):
 
 class ASGICompatibilityTests(TestCase):
     def test_listener_bind_failure_releases_sqlite_handles_with_a_live_traceback(self):
+        self._check_initialization_handles("sqlite")
+
+    def test_invalid_embedded_storage_releases_the_scheduler_store(self):
+        self._check_initialization_handles("unsupported")
+
+    def _check_initialization_handles(self, storage):
         import errno
         import socket
         import sqlite3
@@ -36,11 +42,15 @@ class ASGICompatibilityTests(TestCase):
             handles.append(handle.db)
 
         with TemporaryDirectory() as root, socket.create_server(("127.0.0.1", 0)) as occupied:
-            config = replace(_service_config(Path(root)), port=occupied.getsockname()[1])
+            config = replace(_service_config(Path(root)), port=occupied.getsockname()[1], storage=storage)
             with patch.object(_RuntimeHandle, "__init__", observe):
                 error = _startup_failure(lambda: RuntimeService(config))
-            self.assertIsInstance(error, OSError)
-            self.assertEqual(error.errno, errno.EADDRINUSE)
+            if storage == "sqlite":
+                self.assertIsInstance(error, OSError)
+                self.assertEqual(error.errno, errno.EADDRINUSE)
+            else:
+                self.assertIsInstance(error, ValueError)
+                self.assertEqual(str(error), "unsupported run storage: unsupported")
             self.assertIsNotNone(error.__traceback__)
             for db in handles:
                 with self.assertRaises(sqlite3.ProgrammingError):

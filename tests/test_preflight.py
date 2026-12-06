@@ -16,6 +16,7 @@ from skill2workflow.preflight import (
     build_workflow_release_target_review,
 )
 from tests.support.schemas import load_schema
+from tests.support.cli import invoke_cli
 
 
 class WorkflowPreflightTests(unittest.TestCase):
@@ -408,15 +409,15 @@ class WorkflowPreflightTests(unittest.TestCase):
             workflow_path, input_path = root / 'workflow.json', root / 'input.json'
             workflow_path.write_text(json.dumps(workflow))
             input_path.write_text(json.dumps({'v': {'private-value-canary': 1}}))
-            stdout, stderr = StringIO(), StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(['preflight', str(workflow_path), '--input', str(input_path),
-                               '--http-mapping-checks', '--format', 'text'])
+            status, stdout, stderr = invoke_cli(
+                'preflight', str(workflow_path), '--input', str(input_path), '--http-mapping-checks', '--format',
+                'text',
+            )
             self.assertEqual(status, 1)
-            self.assertIn('call_api', stdout.getvalue())
-            self.assertIn('string, number, or boolean', stdout.getvalue())
-            self.assertNotIn('private-value-canary', stdout.getvalue())
-            self.assertEqual(stderr.getvalue(), '')
+            self.assertIn('call_api', stdout)
+            self.assertIn('string, number, or boolean', stdout)
+            self.assertNotIn('private-value-canary', stdout)
+            self.assertEqual(stderr, '')
 
     def test_http_preflight_schema_preserves_legacy_shape_and_codes(self):
         legacy = load_schema('workflow-preflight-0.1.0.schema.json')
@@ -560,15 +561,15 @@ for module in (connectors, preflight):
                 call['connector']['request']['input_mapping'] = [
                     {'from': '/input/items/' + token, 'to': '/body/item', 'required': True}]
                 workflow_file.write_text(json.dumps(workflow), encoding='utf-8')
-                stdout, stderr = StringIO(), StringIO()
-                with self.subTest(token=token[:4]), redirect_stdout(stdout), redirect_stderr(stderr):
-                    self.assertEqual(main(['preflight', str(workflow_file), '--input', str(input_file)]), 1)
-                report = json.loads(stdout.getvalue())
+                with self.subTest(token=token[:4]):
+                    code, stdout, stderr = invoke_cli('preflight', str(workflow_file), '--input', str(input_file))
+                    self.assertEqual(code, 1)
+                report = json.loads(stdout)
                 self.assertFalse(report['ready'])
                 self.assertIn('required_mapping_input_missing', [issue['code'] for issue in report['issues']])
-                self.assertEqual(stderr.getvalue(), '')
-                self.assertNotIn('private-value-canary', stdout.getvalue())
-                self.assertNotIn(temporary, stdout.getvalue())
+                self.assertEqual(stderr, '')
+                self.assertNotIn('private-value-canary', stdout)
+                self.assertNotIn(temporary, stdout)
 
     def setUp(self):
         self.workflow = json.loads(

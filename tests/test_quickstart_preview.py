@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from skill2workflow.cli import main
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.quickstart import initialize_quickstart_workspace
+from tests.support.cli import invoke_cli
 
 
 def write_skill(parent, mappings, schema=None):
@@ -466,14 +467,13 @@ class QuickstartPreviewTests(QuickstartCase):
         from skill2workflow.frontmatter import SkillHttpSchemeError
         error = SkillHttpSchemeError(3)
         error.workspace_cleanup_unconfirmed = True
-        stdout, stderr = StringIO(), StringIO()
-        with patch('skill2workflow.cli.initialize_quickstart_workspace', side_effect=error), \
-                redirect_stdout(stdout), redirect_stderr(stderr):
-            self.assertEqual(main(['quickstart', '--root', '/unused']), 1)
-        self.assertEqual(stdout.getvalue(), '')
-        self.assertIn('line 3', stderr.getvalue())
-        self.assertIn('lowercase', stderr.getvalue())
-        self.assertIn('workspace cleanup could not be confirmed', stderr.getvalue())
+        with patch('skill2workflow.cli.initialize_quickstart_workspace', side_effect=error):
+            code, stdout, stderr = invoke_cli('quickstart', '--root', '/unused')
+            self.assertEqual(code, 1)
+        self.assertEqual(stdout, '')
+        self.assertIn('line 3', stderr)
+        self.assertIn('lowercase', stderr)
+        self.assertIn('workspace cleanup could not be confirmed', stderr)
 
     def test_unexecutable_http_scheme_is_refused_before_workspace_or_token(self):
         with TemporaryDirectory() as temporary:
@@ -567,15 +567,15 @@ class QuickstartPreviewTests(QuickstartCase):
             payload = parent / 'private-input.json'
             for value, expected in (({}, 1), ({'id': 'cli-private-canary'}, 0)):
                 payload.write_text(json.dumps(value), encoding='utf-8')
-                output, errors = StringIO(), StringIO()
-                with redirect_stdout(output), redirect_stderr(errors):
-                    status = main(['quickstart', '--root', str(root), '--skill', str(source),
-                                   '--input', str(payload), '--dry-run'])
-                self.assertEqual(status, expected, errors.getvalue())
-                report = json.loads(output.getvalue())
+                status, output, errors = invoke_cli(
+                    'quickstart', '--root', str(root), '--skill', str(source), '--input', str(payload),
+                    '--dry-run',
+                )
+                self.assertEqual(status, expected, errors)
+                report = json.loads(output)
                 self.assertEqual(report['ready'], expected == 0)
-                self.assertNotIn('cli-private-canary', output.getvalue())
-                self.assertNotIn(str(payload), output.getvalue())
+                self.assertNotIn('cli-private-canary', output)
+                self.assertNotIn(str(payload), output)
                 self.assertFalse(root.exists())
 
     def test_preview_keeps_source_input_and_approval_boundaries(self):

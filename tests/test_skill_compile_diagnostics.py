@@ -10,6 +10,7 @@ from unittest.mock import patch
 from skill2workflow.cli import main
 from skill2workflow.parser import parse_skill_text
 from tests import test_ui as ui_tests
+from tests.support.cli import invoke_cli
 
 
 VERSION = 'skill2workflow-skill-compile-diagnostic-0.1.0'
@@ -172,8 +173,7 @@ class SkillCompileDiagnosticTests(TestCase):
         with TemporaryDirectory(prefix='private-path-canary-') as tmp:
             source, output = Path(tmp) / 'SKILL.md', Path(tmp) / 'workflow.json'
             source.write_text(text, encoding='utf-8')
-            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-                self.assertEqual(main(['compile', str(source), '-o', str(output)]), 0)
+            self.assertEqual(invoke_cli('compile', str(source), '-o', str(output)).status, 0)
             compiled = output.read_text(encoding='utf-8')
             self.assertNotIn('private-hidden', compiled)
             self.assertNotIn('private-canary', compiled)
@@ -200,13 +200,12 @@ class SkillCompileDiagnosticTests(TestCase):
         with TemporaryDirectory(prefix='private-path-canary-') as tmp:
             source, output = Path(tmp) / 'SKILL.md', Path(tmp) / 'workflow.json'
             source.write_text(text, encoding='utf-8')
-            stdout, stderr = StringIO(), StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                self.assertEqual(main(['compile', str(source), '-o', str(output)]), 1)
-            self.assertEqual(stdout.getvalue(), '')
-            self.assertEqual(stderr.getvalue().strip(),
+            code, stdout, stderr = invoke_cli('compile', str(source), '-o', str(output))
+            self.assertEqual(code, 1)
+            self.assertEqual(stdout, '')
+            self.assertEqual(stderr.strip(),
                              'SKILL.md standalone comment must not share a line with visible text or declarations')
-            self.assertNotIn('private-', stderr.getvalue())
+            self.assertNotIn('private-', stderr)
             self.assertFalse(output.exists())
 
     def test_list_comment_compile_boundary_is_value_free_and_compatible(self):
@@ -234,21 +233,19 @@ class SkillCompileDiagnosticTests(TestCase):
         with TemporaryDirectory(prefix='private-path-canary-') as tmp:
             source, output = Path(tmp) / 'SKILL.md', Path(tmp) / 'workflow.json'
             source.write_text(text, encoding='utf-8')
-            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-                self.assertEqual(main(['compile', str(source), '-o', str(output)]), 0)
+            self.assertEqual(invoke_cli('compile', str(source), '-o', str(output)).status, 0)
             compiled = output.read_text(encoding='utf-8')
             self.assertNotIn('private-hidden-canary', compiled)
             self.assertTrue(any(node['title'] == 'Deliver' and node['type'] == 'human_gate'
                                 for node in json.loads(compiled)['nodes']))
             output.unlink()
             source.write_text('## Steps\n1. <!-- private-hidden-canary\n--> private-visible-canary\n', encoding='utf-8')
-            stdout, stderr = StringIO(), StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                self.assertEqual(main(['compile', str(source), '-o', str(output)]), 1)
-            self.assertEqual(stdout.getvalue(), '')
-            self.assertEqual(stderr.getvalue().strip(), 'SKILL.md list comment closing line must not contain visible text')
+            code, stdout, stderr = invoke_cli('compile', str(source), '-o', str(output))
+            self.assertEqual(code, 1)
+            self.assertEqual(stdout, '')
+            self.assertEqual(stderr.strip(), 'SKILL.md list comment closing line must not contain visible text')
             self.assertFalse(output.exists())
-            self.assertNotIn('private-', stderr.getvalue())
+            self.assertNotIn('private-', stderr)
 
     def test_html_comment_compile_boundary_is_value_free_and_compatible(self):
         hidden = ('---\nname: reviewed\n---\n## Steps\n1. Prepare\n'
@@ -273,13 +270,12 @@ class SkillCompileDiagnosticTests(TestCase):
         with TemporaryDirectory(prefix='private-path-canary-') as tmp:
             source, output = Path(tmp) / 'SKILL.md', Path(tmp) / 'workflow.json'
             source.write_text(unclosed, encoding='utf-8')
-            stdout, stderr = StringIO(), StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                self.assertEqual(main(['compile', str(source), '-o', str(output)]), 1)
-            self.assertEqual(stdout.getvalue(), '')
-            self.assertEqual(stderr.getvalue().strip(), 'Unclosed SKILL.md HTML comment')
+            code, stdout, stderr = invoke_cli('compile', str(source), '-o', str(output))
+            self.assertEqual(code, 1)
+            self.assertEqual(stdout, '')
+            self.assertEqual(stderr.strip(), 'Unclosed SKILL.md HTML comment')
             self.assertFalse(output.exists())
-            self.assertNotIn('private-', stderr.getvalue())
+            self.assertNotIn('private-', stderr)
 
     def test_http_target_diagnostic_reports_raw_tabs_even_with_query_mapping(self):
         for kind in ('http', 'http_assert'):
@@ -321,15 +317,15 @@ class SkillCompileDiagnosticTests(TestCase):
                               '{"request":{"url":"https://example.invalid/private-value-canary space"}} -->\n')
             for arguments in (['compile', str(source)],
                               ['quickstart', '--skill', str(source), '--root', str(root / 'workspace'), '--dry-run']):
-                stdout, stderr = StringIO(), StringIO()
-                with self.subTest(command=arguments[0]), redirect_stdout(stdout), redirect_stderr(stderr):
-                    self.assertEqual(main(arguments), 1)
-                self.assertEqual(stdout.getvalue(), '')
-                self.assertIn('line 2', stderr.getvalue())
-                self.assertIn('percent-encode', stderr.getvalue().lower())
-                self.assertIn('remove literal tabs', stderr.getvalue().lower())
-                self.assertNotIn('private-value-canary', stderr.getvalue())
-                self.assertNotIn(temporary, stderr.getvalue())
+                with self.subTest(command=arguments[0]):
+                    code, stdout, stderr = invoke_cli(*arguments)
+                    self.assertEqual(code, 1)
+                self.assertEqual(stdout, '')
+                self.assertIn('line 2', stderr)
+                self.assertIn('percent-encode', stderr.lower())
+                self.assertIn('remove literal tabs', stderr.lower())
+                self.assertNotIn('private-value-canary', stderr)
+                self.assertNotIn(temporary, stderr)
                 self.assertFalse((root / 'workspace').exists())
 
     def test_target_diagnostic_schema_preserves_previous_codes_and_bounds(self):
@@ -468,15 +464,14 @@ class SkillCompileDiagnosticTests(TestCase):
             output = Path(directory) / 'workflow.json'
             source.write_text('## Checklist\n1. Review\n~~~markdown\nprivate-source-canary\n', encoding='utf-8')
             output.write_text('existing artifact', encoding='utf-8')
-            stdout, stderr = StringIO(), StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                self.assertEqual(main(['compile', str(source), '-o', str(output)]), 1)
+            code, stdout, stderr = invoke_cli('compile', str(source), '-o', str(output))
+            self.assertEqual(code, 1)
             self.assertEqual(output.read_text(encoding='utf-8'), 'existing artifact')
-            self.assertEqual(stdout.getvalue(), '')
-            self.assertIn('unclosed', stderr.getvalue().lower())
-            self.assertIn('line 3', stderr.getvalue())
-            self.assertNotIn('private-source-canary', stderr.getvalue())
-            self.assertNotIn(directory, stderr.getvalue())
+            self.assertEqual(stdout, '')
+            self.assertIn('unclosed', stderr.lower())
+            self.assertIn('line 3', stderr)
+            self.assertNotIn('private-source-canary', stderr)
+            self.assertNotIn(directory, stderr)
 
     def test_extended_diagnostic_request_is_strict_and_success_is_unchanged(self):
         source = '## Steps\n1. Review\n'
@@ -557,14 +552,13 @@ class SkillCompileDiagnosticTests(TestCase):
         with TemporaryDirectory() as directory:
             source = Path(directory) / 'SKILL.md'
             source.write_text(DUPLICATE, encoding='utf-8')
-            stdout, stderr = StringIO(), StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                self.assertEqual(main(['compile', str(source)]), 1)
-            self.assertEqual(stdout.getvalue(), '')
-            self.assertIn('line 4', stderr.getvalue())
-            self.assertIn('one declaration', stderr.getvalue())
-            self.assertNotIn('private-value-canary', stderr.getvalue())
-            self.assertNotIn(directory, stderr.getvalue())
+            code, stdout, stderr = invoke_cli('compile', str(source))
+            self.assertEqual(code, 1)
+            self.assertEqual(stdout, '')
+            self.assertIn('line 4', stderr)
+            self.assertIn('one declaration', stderr)
+            self.assertNotIn('private-value-canary', stderr)
+            self.assertNotIn(directory, stderr)
 
     def post(self, text, diagnostics=None, diagnostic_version=None):
         return ui_tests.UiTests._post_local_skill_compile(self, text, diagnostics, diagnostic_version)

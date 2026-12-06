@@ -12,6 +12,7 @@ from skill2workflow.cli import main
 from skill2workflow.service import RuntimeService, _RuntimeListener, load_service_config
 from skill2workflow.service_bootstrap import initialize_service_workspace
 from skill2workflow.service_doctor import diagnose_service
+from tests.support.cli import invoke_cli
 
 
 class ServiceDoctorTests(TestCase):
@@ -246,15 +247,11 @@ class ServiceDoctorTests(TestCase):
         with TemporaryDirectory() as temporary:
             config = Path(temporary) / "service.json"
             config.write_text("{}", encoding="utf-8")
-            stdout = StringIO()
-            stderr = StringIO()
+            exit_code, stdout, stderr = invoke_cli("service-doctor", "--config", str(config))
 
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                exit_code = main(["service-doctor", "--config", str(config)])
-
-        result = json.loads(stdout.getvalue())
+        result = json.loads(stdout)
         self.assertEqual(exit_code, 1)
-        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(stderr, "")
         self.assertEqual(result["status"], "not_ready")
         self.assertEqual(result["checks"][0], {
             "id": "config",
@@ -264,7 +261,7 @@ class ServiceDoctorTests(TestCase):
         self.assertTrue(
             all(check["status"] == "skipped" for check in result["checks"][1:])
         )
-        self.assertNotIn(str(config), stdout.getvalue())
+        self.assertNotIn(str(config), stdout)
 
     def test_corrupt_initialized_state_and_socket_creation_return_fixed_failures(self):
         with TemporaryDirectory() as temporary:

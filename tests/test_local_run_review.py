@@ -19,23 +19,20 @@ from tests.support.sqlite import before_query, durable_files, install_run_fixtur
 from tests.test_approval_preconditions import _approve_in_wal_writer, _control, _sequence, _service
 from tests.test_executor import _AdvancingConnectorRuntime, _TestClock, _approval_workflow, _http_connector_workflow
 from skill2workflow.service_client import ServiceActionError, fetch_run_detail
+from tests.support.cli import invoke_cli
 
 
 PRIVATE = 'private-local-review-canary'
 
 
 def _inspect(root, run_id, *extra):
-    output, errors = StringIO(), StringIO()
-    with redirect_stdout(output), redirect_stderr(errors):
-        status = main(['control-run', run_id, '--state-dir', str(root), '--storage', 'sqlite', *extra])
-    return status, output.getvalue(), errors.getvalue()
+    status, output, errors = invoke_cli('control-run', run_id, '--state-dir', str(root), '--storage', 'sqlite', *extra)
+    return status, output, errors
 
 
 def _page(root, *extra):
-    output, errors = StringIO(), StringIO()
-    with redirect_stdout(output), redirect_stderr(errors):
-        status = main(['control-run-page', '--state-dir', str(root), *extra])
-    return status, output.getvalue(), errors.getvalue()
+    status, output, errors = invoke_cli('control-run-page', '--state-dir', str(root), *extra)
+    return status, output, errors
 
 
 def _page_run(name, *, workflow='workflow_review', status='waiting', node='review'):

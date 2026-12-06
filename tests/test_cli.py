@@ -79,16 +79,15 @@ class CliTests(StateWorkspaceTestCase):
                     '--service-url', 'http://127.0.0.1:8080', '--auth-token-file', '/unused', '--format', 'text']
             if detailed:
                 args.append("--http-mapping-checks")
-            output, error = StringIO(), StringIO()
-            with patch('skill2workflow.cli.fetch_workflow_preflight', return_value=report) as fetch, redirect_stdout(output), redirect_stderr(error):
-                status = main(args)
+            with patch('skill2workflow.cli.fetch_workflow_preflight', return_value=report) as fetch:
+                status, output, error = invoke_cli(*args)
             self.assertEqual(status, 0 if report['ready'] else 1)
-            self.assertEqual(output.getvalue(), render_workflow_preflight_text(report))
-            self.assertEqual(error.getvalue(), '')
+            self.assertEqual(output, render_workflow_preflight_text(report))
+            self.assertEqual(error, '')
             self.assertEqual(fetch.call_args.kwargs.get('http_mapping_checks', False), detailed)
-            self.assertNotIn('private-value-canary', output.getvalue())
+            self.assertNotIn('private-value-canary', output)
             if detailed and not report['ready']:
-                self.assertIn('Use a string, number, or boolean', output.getvalue())
+                self.assertIn('Use a string, number, or boolean', output)
 
     def test_remote_preflight_text_cannot_inject_terminal_control_characters(self):
         from skill2workflow.preflight import build_workflow_preflight
@@ -118,12 +117,12 @@ class CliTests(StateWorkspaceTestCase):
                     '--service-url', 'http://127.0.0.1:8080', '--auth-token-file', '/unused']
             if detailed:
                 args.append("--http-mapping-checks")
-            output, error = StringIO(), StringIO()
-            with patch('skill2workflow.service_client._post_json', return_value=report), redirect_stdout(output), redirect_stderr(error):
-                self.assertEqual(main(args), 1)
-            self.assertEqual(output.getvalue(), '')
-            self.assertEqual(error.getvalue().strip(), 'service action unavailable')
-            self.assertNotIn('private-canary', error.getvalue())
+            with patch('skill2workflow.service_client._post_json', return_value=report):
+                code, output, error = invoke_cli(*args)
+                self.assertEqual(code, 1)
+            self.assertEqual(output, '')
+            self.assertEqual(error.strip(), 'service action unavailable')
+            self.assertNotIn('private-canary', error)
 
     def test_remote_preflight_http_mapping_checks_are_explicit(self):
         for enabled in (False, True):
@@ -143,13 +142,11 @@ class CliTests(StateWorkspaceTestCase):
         schedules.mkdir()
         (schedules / 'broken.json').write_bytes(b'[' * 200000 + b'"private-canary"' + b']' * 200000)
         for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:00Z']):
-            output, error = StringIO(), StringIO()
-            with redirect_stdout(output), redirect_stderr(error):
-                code = main(command + ['--state-dir', str(self.root)])
+            code, output, error = invoke_cli(*command, '--state-dir', self.root)
             self.assertEqual(code, 1)
-            self.assertEqual(error.getvalue().strip(), 'schedule file cannot be decoded as JSON')
-            self.assertNotIn('private-canary', output.getvalue() + error.getvalue())
-            self.assertNotIn('Traceback', error.getvalue())
+            self.assertEqual(error.strip(), 'schedule file cannot be decoded as JSON')
+            self.assertNotIn('private-canary', output + error)
+            self.assertNotIn('Traceback', error)
 
     def test_cli_round_trip_preserves_large_integer_metadata_exactly(self):
         huge = 9007199254740993
@@ -738,12 +735,12 @@ name: authoring-publish
                 workspace = initialize_service_workspace(root, host=host, port=43210)
                 Path(workspace["token_file"]).unlink()
                 Path(workspace["state_dir"]).rename(root / "offline-state")
-                stdout, stderr = StringIO(), StringIO()
-                with patch("skill2workflow.cli.wait_for_service_ready", return_value=report) as wait, \
-                        redirect_stdout(stdout), redirect_stderr(stderr):
-                    status = main(["service-wait", "--config", workspace["config_file"],
-                                   "--timeout-seconds", "2.5", "--poll-interval-seconds", "0.25"])
-                self.assertEqual((status, json.loads(stdout.getvalue()), stderr.getvalue()), (0, report, ""))
+                with patch("skill2workflow.cli.wait_for_service_ready", return_value=report) as wait:
+                    status, stdout, stderr = invoke_cli(
+                        "service-wait", "--config", workspace["config_file"], "--timeout-seconds", "2.5",
+                        "--poll-interval-seconds", "0.25",
+                    )
+                self.assertEqual((status, json.loads(stdout), stderr), (0, report, ""))
                 wait.assert_called_once_with(f"http://{origin}:43210", timeout_seconds=2.5, poll_interval_seconds=0.25)
                 self.assertFalse(Path(workspace["state_dir"]).exists())
                 self.assertFalse(Path(workspace["token_file"]).exists())
@@ -767,12 +764,11 @@ name: authoring-publish
                                 (root / "absent.json", "service configuration is unavailable or invalid"),
                                 (symlink, "service configuration is unavailable or invalid")):
                 with self.subTest(path=path.name):
-                    stdout, stderr = StringIO(), StringIO()
-                    with patch("skill2workflow.cli.wait_for_service_ready") as wait, \
-                            redirect_stdout(stdout), redirect_stderr(stderr):
-                        self.assertEqual(main(["service-wait", "--config", str(path)]), 1)
+                    with patch("skill2workflow.cli.wait_for_service_ready") as wait:
+                        code, stdout, stderr = invoke_cli("service-wait", "--config", str(path))
+                        self.assertEqual(code, 1)
                     wait.assert_not_called()
-                    self.assertEqual((stdout.getvalue(), stderr.getvalue().strip()), ("", error))
+                    self.assertEqual((stdout, stderr.strip()), ("", error))
 
     def test_service_wait_rejects_conflicting_target_options_before_probing(self):
         for targets in ([], ["--config", "config.json", "--service-url", "http://127.0.0.1:8080"]):
@@ -1424,17 +1420,15 @@ name: authoring-publish
                     workflow_path = Path(tmp) / "workflow.json"
                     original = json.dumps(value).encode("utf-8")
                     workflow_path.write_bytes(original)
-                    stdout, stderr = StringIO(), StringIO()
-                    with redirect_stdout(stdout), redirect_stderr(stderr):
-                        status = main(["validate", str(workflow_path), "--format", format_name])
+                    status, stdout, stderr = invoke_cli("validate", str(workflow_path), "--format", format_name)
                     self.assertEqual(status, 1)
                     if format_name == "json":
-                        self.assertEqual(json.loads(stdout.getvalue()), expected)
-                        self.assertEqual(stderr.getvalue(), "")
+                        self.assertEqual(json.loads(stdout), expected)
+                        self.assertEqual(stderr, "")
                     else:
-                        self.assertEqual(stdout.getvalue(), "")
-                        self.assertEqual(stderr.getvalue(), expected["errors"][0]["message"] + "\n")
-                    self.assertNotIn("private-root-canary", stdout.getvalue() + stderr.getvalue())
+                        self.assertEqual(stdout, "")
+                        self.assertEqual(stderr, expected["errors"][0]["message"] + "\n")
+                    self.assertNotIn("private-root-canary", stdout + stderr)
                     self.assertEqual(workflow_path.read_bytes(), original)
                     self.assertEqual(list(Path(tmp).iterdir()), [workflow_path])
 

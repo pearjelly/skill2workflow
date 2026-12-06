@@ -2,7 +2,6 @@
 
 import json
 from http.client import HTTPConnection
-from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,16 +10,15 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from skill2workflow import connectors
-from skill2workflow.cli import main
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.example_skills import read_example_skill
+from tests.support.cli import invoke_cli
 
 
 def invoke(decisions):
-    out, err = StringIO(), StringIO()
-    with patch("sys.stdin", decisions), redirect_stdout(out), redirect_stderr(err):
-        code = main(["rehearse", "two-stage-http"])
-    return code, out.getvalue(), err.getvalue()
+    with patch("sys.stdin", decisions):
+        code, out, err = invoke_cli("rehearse", "two-stage-http")
+    return code, out, err
 
 
 class HttpRehearsalTests(TestCase):

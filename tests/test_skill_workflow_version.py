@@ -1,6 +1,6 @@
 import copy
 import json
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,6 +12,7 @@ from skill2workflow.cli import main
 from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.parser import parse_skill_text
 from tests import test_ui as ui_tests
+from tests.support.cli import invoke_cli
 
 
 ERROR = 'Invalid Skill workflow version declaration'
@@ -163,11 +164,10 @@ class SkillWorkflowVersionTests(TestCase):
             for command in (['compile', str(source), '-o', str(output)],
                             ['authoring-export', str(source), '--output-dir', str(root / 'set')],
                             ['quickstart', '--skill', str(source), '--root', str(root / 'runtime')]):
-                stdout, stderr = StringIO(), StringIO()
-                with redirect_stdout(stdout), redirect_stderr(stderr):
-                    self.assertEqual(main(command), 1)
-                self.assertEqual(stdout.getvalue(), '')
-                self.assertEqual(stderr.getvalue().strip(), ERROR)
+                code, stdout, stderr = invoke_cli(*command)
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout, '')
+                self.assertEqual(stderr.strip(), ERROR)
             self.assertEqual(list(root.iterdir()), [source])
             source.write_text(SOURCE, encoding='utf-8')
             destination, backup = root / 'set', root / 'backup'

@@ -1,7 +1,7 @@
 """Exercise the installed rehearsal through the real connector and durable assertion."""
 
 import json
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr
 from http.client import HTTPConnection
 from io import StringIO
 from pathlib import Path
@@ -14,13 +14,13 @@ from skill2workflow import connectors
 from skill2workflow.cli import main
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.example_skills import read_example_skill
+from tests.support.cli import invoke_cli
 
 
 def invoke(choice, *flags):
-    out, err = StringIO(), StringIO()
-    with patch("sys.stdin", StringIO(choice)), redirect_stdout(out), redirect_stderr(err):
-        code = main(["rehearse", "http-action-flow", *flags])
-    return code, out.getvalue(), err.getvalue()
+    with patch("sys.stdin", StringIO(choice)):
+        code, out, err = invoke_cli("rehearse", "http-action-flow", *flags)
+    return code, out, err
 
 
 class ActionRehearsalTests(TestCase):

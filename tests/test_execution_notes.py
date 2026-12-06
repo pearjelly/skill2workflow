@@ -15,6 +15,7 @@ from skill2workflow.executor import LocalExecutor
 from skill2workflow.parser import parse_skill_text
 from tests.support.schemas import load_schema
 from tests.test_explain import _workflow
+from tests.support.cli import invoke_cli
 
 
 SKILL = '''---
@@ -278,11 +279,10 @@ class ExecutionNotesTests(TestCase):
         with TemporaryDirectory() as temporary:
             path = Path(temporary) / 'workflow.json'
             path.write_text(json.dumps(workflow), encoding='utf-8')
-            output, errors = StringIO(), StringIO()
-            with redirect_stdout(output), redirect_stderr(errors):
-                self.assertEqual(main(['explain', str(path), '--format', 'text', '--execution-notes']), 1)
-            self.assertEqual(output.getvalue(), '')
-            self.assertEqual(errors.getvalue(), 'workflow execution notes exceed 65536 bytes\n')
+            code, output, errors = invoke_cli('explain', str(path), '--format', 'text', '--execution-notes')
+            self.assertEqual(code, 1)
+            self.assertEqual(output, '')
+            self.assertEqual(errors, 'workflow execution notes exceed 65536 bytes\n')
 
     def test_notes_match_real_recording_pause_and_refused_placeholder(self):
         workflow = compile_ir_to_workflow(parse_skill_text(SKILL), legacy_inference=True)

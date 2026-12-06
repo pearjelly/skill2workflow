@@ -15,7 +15,7 @@ import stat
 import threading
 import time
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
@@ -1402,13 +1402,16 @@ class RecurringScheduleDispatcher(_SchedulerLease):
         storage="sqlite",
     ):
         super().__init__(state_dir, owner_id=owner_id, lease_seconds=lease_seconds, storage=storage)
-        self.control_plane = LocalControlPlane(
-            self.state_dir,
-            storage=storage,
-            credential_provider=credential_provider,
-            connector_runtime=connector_runtime,
-            execution_owner=self.owner_id,
-        )
+        try:
+            self.control_plane = LocalControlPlane(
+                self.state_dir, storage=storage, credential_provider=credential_provider,
+                connector_runtime=connector_runtime, execution_owner=self.owner_id,
+            )
+        except BaseException:
+            if not self.store.distributed:
+                with suppress(Exception):
+                    self.store._connections.close()
+            raise
 
     def claim_due(
         self, now: str, now_epoch: Optional[float] = None, max_items: int = None,
@@ -1610,6 +1613,7 @@ class RecurringScheduleDispatcher(_SchedulerLease):
             if policy == "forbid":
                 return db.execute(query + " limit 1", bounds).fetchone() is None
             active = db.execute(query, bounds).fetchall()
+        all_terminal = True
         for (run_id,) in active:
             require_admission()
             try:
@@ -1621,9 +1625,10 @@ class RecurringScheduleDispatcher(_SchedulerLease):
                 # The run can finish between the active snapshot and the CAS.
                 state = self.control_plane.executor.store.get_run_summary(run_id)
             if state["status"] not in ("cancelled", "completed", "failed", "interrupted"):
-                return False
-        require_admission()
-        return True
+                all_terminal = False
+        if all_terminal:
+            require_admission()
+        return all_terminal
 
     def recover_stale_claims(
         self, now_epoch: Optional[float] = None, max_items: int = None, *, after_acquire: bool = False,

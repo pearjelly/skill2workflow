@@ -544,6 +544,10 @@ class PostgresJobsTests(TestCase):
             self.assertEqual(senders[1].status(), "ready")
             self.assertFalse(list(root.rglob("*.sqlite3")))
 
+    def test_cron_replace_after_failover(self):
+        from tests.test_cron_replace_failover import check_replace_after_failover
+        check_replace_after_failover(self, uuid.uuid4().hex)
+
     def test_cron_failover_overlap_and_dead_letters(self):
         import psycopg
         from skill2workflow.schedules import LocalScheduleRunner, RecurringScheduleDispatcher

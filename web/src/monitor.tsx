@@ -8,6 +8,7 @@ import {
   type EventRecord,
   type PublishedTopology,
   type RunApproval,
+  type WorkspaceRole,
 } from "./client";
 import { WorkflowGraph } from "./graph";
 import { followRun } from "./events";
@@ -20,13 +21,9 @@ import { readSnapshot, SnapshotRecords } from "./snapshot";
 import { useReads } from "./use-reads";
 import { Select } from "./select";
 
-export function Monitor({ role }: { role: import("./client").WorkspaceRole }) {
-  const [topology, setTopology] = useState<PublishedTopology | null>(null);
-  const [gate, setGate] = useState<RunApproval["gate"]>(null);
+export function Monitor({ role }: { role: WorkspaceRole }) {
   const [remote, setRemote] = useState<Snapshot | null>(null);
-  const [id, setId] = useState(""),
-    [detail, setDetail] = useState<RunDetail | null>(null);
-  const [replay, setReplay] = useState<EventRecord[]>([]);
+  const [id, setId] = useState("");
   const [refresh, setRefresh] = useState(0),
     [error, setError] = useState("");
   const [source, setSource] = useState("live"),
@@ -40,67 +37,6 @@ export function Monitor({ role }: { role: import("./client").WorkspaceRole }) {
     setError("");
     receive(request<Snapshot>(live ? "/api/v1/control-snapshot" : "../examples/control-plane-snapshot.json", undefined, signal),
       result => setRemote(readSnapshot(result)));
-  });
-  useReads([id, refresh, live], setError, (signal, receive) => {
-    setDetail(null);
-    setTopology(null);
-    setGate(null);
-    setReplay([]);
-    if (!id || !live) return;
-    let approvalRevision = 0;
-    function loadApproval() {
-      const revision = ++approvalRevision;
-      request<RunApproval>("/api/v1/runs/" + encodeURIComponent(id) + "/approval", undefined, signal)
-        .then((reply) => {
-          if (reply.run_id !== id) throw Error("Approval belongs to another run.");
-          if (!signal.aborted && revision === approvalRevision) setGate(reply.gate);
-        })
-        .catch((error) => {
-          if (!signal.aborted && revision === approvalRevision) setError(message(error));
-        });
-    }
-    receive(request<RunDetail>("/runs/" + encodeURIComponent(id), undefined, signal), async result => {
-      setDetail(result);
-      setReplay(result.events);
-      if (result.run.status === "waiting") {
-        loadApproval();
-      }
-      const { workflow_id, workflow_version } = result.run;
-      receive(request<PublishedTopology>(
-        "/api/v1/workflow-definitions/" + encodeURIComponent(workflow_id) + "/" + encodeURIComponent(workflow_version),
-        undefined, signal,
-      ), setTopology);
-      if (
-        ["completed", "failed", "cancelled", "interrupted"].includes(
-          result.run.status,
-        )
-      )
-        return;
-      await followRun(
-        id,
-        result.events.at(-1)?.sequence || 0,
-        signal,
-        (event) => {
-          if (signal.aborted) return false;
-          setReplay((events) => [...events.slice(-99), event]);
-          if (event.type === "gate_vote_recorded") loadApproval();
-          if (
-            [
-              "run_completed",
-              "run_failed",
-              "run_cancelled",
-              "run_interrupted",
-              "human_gate_waiting",
-              "human_gate_resumed",
-            ].includes(event.type)
-          ) {
-            setRefresh((n) => n + 1);
-            return false;
-          }
-          return true;
-        },
-      );
-    });
   });
   function changeSource(next: string) {
     upload.current++;
@@ -121,14 +57,6 @@ export function Monitor({ role }: { role: import("./client").WorkspaceRole }) {
       if (rev === upload.current) setError(message(e));
     }
   }
-  // An SSE replay update changes the timeline, independently of the snapshot and graph.
-  const records = useMemo(() => snapshot && (
-    <SnapshotRecords snapshot={snapshot} openRun={live ? setId : undefined} />
-  ), [snapshot, live]);
-  const activeNode = replay.at(-1)?.node_id;
-  const diagram = useMemo(() => topology && (
-    <WorkflowGraph workflow={topology} selected="" onSelect={() => {}} active={activeNode} />
-  ), [topology, activeNode]);
   return (
     <section class="studio-monitor">
       <header>
@@ -159,45 +87,101 @@ export function Monitor({ role }: { role: import("./client").WorkspaceRole }) {
             setId(target);
           }}
         />
-      ) : records}
-      {live && detail?.run.run_id === id && detail && (
-        <article>
-          <header>
-            <h3>{detail.run.run_id}</h3>
-            <span>{detail.run.status}</span>
-          </header>
-          {detail.run.status === "waiting" && gate && role !== "admin" && role !== "approver" && (
-            <p>{gate.node.title} · Waiting for approval</p>
-          )}
-          {detail.run.status === "waiting" && gate && (role === "admin" || role === "approver") && (
-            <Approval
-              key={id + ":" + gate.node.id + ":" + gate.expected_waiting_sequence}
-              runId={id}
-              node={gate.node}
-              votesRecorded={gate.votes_recorded}
-              sequence={gate.expected_waiting_sequence}
-              onDecided={() => setRefresh((n) => n + 1)}
-            />
-          )}
-          {(role === "admin" || role === "operator") && ["waiting", "running", "created"].includes(detail.run.status) && (
-            <CancelRun
-              key={id + ":" + refresh}
-              id={id}
-              onReview={() => setRefresh((n) => n + 1)}
-            />
-          )}
-          {diagram}
-          <ol>
-            {replay.map((e) => (
-              <li key={e.sequence}>
-                {e.type} · {e.node_id || detail.run.workflow_id}
-              </li>
-            ))}
-          </ol>
-        </article>
-      )}
+      ) : snapshot && <SnapshotRecords snapshot={snapshot} openRun={live ? setId : undefined} />}
+      {live && id && <RunInspector key={id} id={id} role={role} refresh={refresh}
+        reload={() => setRefresh(n => n + 1)} fail={setError} />}
     </section>
   );
+}
+
+type RunWindow = Pick<RunDetail, "run" | "events"> & { refresh: number };
+const boundaries = new Set(["run_completed", "run_failed", "run_cancelled", "run_interrupted", "human_gate_waiting", "human_gate_resumed"]);
+
+function RunInspector({ id, role, refresh, reload, fail }: {
+  id: string; role: WorkspaceRole; refresh: number; reload(): void; fail(error: string): void;
+}) {
+  const [observed, setObserved] = useState<RunWindow | null>(null);
+  const [topology, setTopology] = useState<PublishedTopology | null>(null);
+  const [gate, setGate] = useState<RunApproval["gate"]>(null);
+  const [approvalRevision, refreshApproval] = useState(0);
+  const [position, inspect] = useState<EventRecord | string | null>(null);
+  const run = observed?.run;
+  const fresh = observed?.refresh === refresh;
+  const waiting = fresh && run?.status === "waiting";
+  useReads([refresh], fail, (signal, receive) => {
+    setGate(null);
+    const detail = request<RunDetail>("/runs/" + encodeURIComponent(id), undefined, signal).catch(error => {
+      if (!signal.aborted) setObserved(null);
+      throw error;
+    });
+    receive(detail, async result => {
+      if (result.run.run_id !== id) {
+        setObserved(null);
+        throw Error("Run detail belongs to another run.");
+      }
+      setObserved({run: result.run, events: result.events, refresh});
+      if (result.run.status === "waiting") refreshApproval(n => n + 1);
+      if (["completed", "failed", "cancelled", "interrupted"].includes(result.run.status)) return;
+      await followRun(id, result.events.at(-1)?.sequence || 0, signal, event => {
+        if (signal.aborted) return false;
+        setObserved(current => current && {...current, events: [...current.events.slice(-99), event]});
+        if (event.type === "gate_vote_recorded") refreshApproval(n => n + 1);
+        if (!boundaries.has(event.type)) return true;
+        reload();
+        return false;
+      });
+    });
+  });
+  useReads([waiting, approvalRevision], fail, (signal, receive) => {
+    if (waiting) receive(request<RunApproval>("/api/v1/runs/" + encodeURIComponent(id) + "/approval", undefined, signal), result => {
+      if (result.run_id !== id) throw Error("Approval belongs to another run.");
+      setGate(result.gate);
+    });
+  });
+  useReads([run?.workflow_id, run?.workflow_version, fresh], fail, (signal, receive) => {
+    if (!fresh || !run || (topology?.workflow.id === run.workflow_id && topology.workflow.version === run.workflow_version)) return;
+    receive(request<PublishedTopology>("/api/v1/workflow-definitions/" + encodeURIComponent(run.workflow_id)
+      + "/" + encodeURIComponent(run.workflow_version), undefined, signal), reply => {
+      if (reply.workflow.id !== run.workflow_id || reply.workflow.version !== run.workflow_version)
+        throw Error("Topology belongs to another workflow version.");
+      setTopology(reply);
+    });
+  });
+  const selected = typeof position === "string" ? position : position?.node_id;
+  const events = observed?.events;
+  const latestNode = useMemo(() => {
+    if (events) for (let i = events.length - 1; i >= 0; i--)
+      if (events[i].node_id) return events[i].node_id;
+    return run?.current_node;
+  }, [events, run?.current_node]);
+  const active = position === null ? latestNode : undefined;
+  const diagram = useMemo(() => topology && (
+    <WorkflowGraph workflow={topology} selected={selected ?? ""} onSelect={inspect} active={active} />
+  ), [topology, selected, active]);
+
+  if (!run || !events) return null;
+  const mayApprove = role === "admin" || role === "approver";
+  const label = (event: EventRecord) => event.sequence + " · " + event.type + " · " + (event.node_id || run.workflow_id);
+  const shown = typeof position === "string" ? events.filter(e => e.node_id === position) : events;
+  return <article>
+    <header><h3>{id}</h3><span>{run.status}</span></header>
+    {waiting && gate && (mayApprove
+      ? <Approval key={gate.node.id + ":" + gate.expected_waiting_sequence} runId={id} node={gate.node}
+          votesRecorded={gate.votes_recorded} sequence={gate.expected_waiting_sequence} onDecided={reload} />
+      : <p>{gate.node.title} · Waiting for approval</p>)}
+    {fresh && (role === "admin" || role === "operator") && ["waiting", "running", "created"].includes(run.status) &&
+      <CancelRun key={refresh} id={id} onReview={reload} />}
+    {diagram}
+    {position !== null && <div class="studio-viewbar">
+      <output aria-label="Replay position">{typeof position === "string" ? "Events for " + position : label(position)}</output>
+      <button onClick={() => inspect(null)}>Follow latest event</button>
+    </div>}
+    {!shown.length && typeof position === "string" && <p>No events for this node in the current window.</p>}
+    <ol aria-label="Run event history">{shown.map(event => <li key={event.sequence}>
+      <button aria-pressed={typeof position === "object" && position?.sequence === event.sequence}
+        onClick={() => inspect(event)}>{label(event)}</button>
+    </li>)}</ol>
+  </article>;
 }
 
 function CancelRun({ id, onReview }: { id: string; onReview: () => void }) {

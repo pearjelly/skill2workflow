@@ -194,7 +194,9 @@ class ApprovalOutcomeTests(TestCase):
                     connection.commit()
 
     def test_lost_decision_response_can_be_checked_without_replaying_or_touching_next_gate(self):
-        with TemporaryDirectory(prefix='private-outcome-') as tmp, _service(Path(tmp)) as (service, runtime, first, config):
+        with self.assertLogs("uvicorn.error", level="ERROR") as server_logs, \
+                TemporaryDirectory(prefix='private-outcome-') as tmp, \
+                _service(Path(tmp)) as (service, runtime, first, config):
             run_id = first['run_id']
             sequence = _sequence(first)
             url = f'http://127.0.0.1:{service.server_address[1]}'
@@ -261,6 +263,9 @@ class ApprovalOutcomeTests(TestCase):
             self.assertIs(json.loads(stdout)['recorded_approved'], False)
             self.assertEqual(_invoke(original + ['--outcome-only'])[0], 0)
             self.assertEqual(runtime.calls, ['effect_one'])
+
+        self.assertEqual([record.getMessage() for record in server_logs.records],
+                         ["ASGI callable returned without completing response."])
 
     @skipUnless(os.name == 'posix', 'requires POSIX signal delivery to the CLI process')
     def test_interrupting_remote_cli_does_not_cancel_the_admitted_decision(self):

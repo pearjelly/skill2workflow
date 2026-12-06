@@ -1,15 +1,13 @@
 import json
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from tests.support.quickstart import QuickstartCase
 from unittest.mock import Mock, patch
 
-from skill2workflow.cli import main
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.quickstart import initialize_quickstart_workspace
 from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES
+from tests.support.cli import invoke_cli
 
 
 SCHEMA = {'type': 'object', 'properties': {
@@ -267,16 +265,16 @@ class QuickstartInputTests(QuickstartCase):
             input_file = parent / 'private-input.json'
             input_file.write_text(json.dumps(INPUT), encoding='utf-8')
             root = parent / 'workspace'
-            stdout, stderr = StringIO(), StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(['quickstart', '--root', str(root), '--skill', str(source),
-                               '--input', str(input_file), '--port', '0'])
-            self.assertEqual(status, 0, stderr.getvalue())
-            result = json.loads(stdout.getvalue())
+            status, stdout, stderr = invoke_cli(
+                'quickstart', '--root', str(root), '--skill', str(source), '--input', str(input_file), '--port',
+                '0',
+            )
+            self.assertEqual(status, 0, stderr)
+            result = json.loads(stdout)
             self.assertEqual(result['run_status'], 'waiting')
-            self.assertNotIn('business-input-canary', stdout.getvalue())
-            self.assertNotIn(str(input_file), stdout.getvalue())
-            self.assertNotIn(str(source), stdout.getvalue())
+            self.assertNotIn('business-input-canary', stdout)
+            self.assertNotIn(str(input_file), stdout)
+            self.assertNotIn(str(source), stdout)
             state = LocalControlPlane(root / 'state', storage='sqlite').get_run(result['run_id'])
             self.assertEqual(state['context']['input'], INPUT)
 
@@ -288,12 +286,10 @@ class QuickstartInputTests(QuickstartCase):
                 input_file = parent / 'private-input.json'
                 input_file.write_bytes(raw)
                 root = parent / 'workspace'
-                stdout, stderr = StringIO(), StringIO()
-                with redirect_stdout(stdout), redirect_stderr(stderr):
-                    status = main(['quickstart', '--root', str(root), '--input', str(input_file)])
+                status, stdout, stderr = invoke_cli('quickstart', '--root', str(root), '--input', str(input_file))
                 self.assertEqual(status, 1)
                 self.assertFalse(root.exists())
-                self.assertNotIn('private-input-canary', stdout.getvalue() + stderr.getvalue())
+                self.assertNotIn('private-input-canary', stdout + stderr)
 
     def test_empty_explicit_input_is_supported_but_omission_keeps_legacy_context(self):
         with TemporaryDirectory() as temporary:

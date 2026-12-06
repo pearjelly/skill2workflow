@@ -14,6 +14,7 @@ from skill2workflow.schedules import RecurringScheduleStore
 from tests.test_approval_concurrency import _RecordingRuntime, _workflow
 from tests.test_http_json_admission import _runtime
 from tests.test_service import _service_config
+from tests.support.cli import invoke_cli
 
 
 def _waiting(state_dir, runtime):
@@ -96,14 +97,12 @@ class LocalApprovalLeaseTests(TestCase):
                 return result
 
             runtime.execute_connector = replace_lease
-            out, errors = StringIO(), StringIO()
-            with patch("skill2workflow.executor.ConnectorRuntime", return_value=runtime), \
-                    redirect_stdout(out), redirect_stderr(errors):
-                status = main(_argv(state_dir, second))
+            with patch("skill2workflow.executor.ConnectorRuntime", return_value=runtime):
+                status, out, errors = invoke_cli(*_argv(state_dir, second))
             self.assertEqual(runtime.calls, ["effect_two"])
-            self.assertEqual((status, out.getvalue()), (1, ""))
-            self.assertIn("inspect", errors.getvalue())
-            self.assertIn("--outcome-only", errors.getvalue())
+            self.assertEqual((status, out), (1, ""))
+            self.assertIn("inspect", errors)
+            self.assertIn("--outcome-only", errors)
             self.assertEqual(control.get_run(first["run_id"])["current_node"], "effect_two")
             with store._connection() as connection:
                 self.assertEqual(connection.execute("select owner_id from scheduler_leases").fetchone(), ("replacement",))

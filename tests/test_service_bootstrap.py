@@ -24,6 +24,7 @@ from skill2workflow.service_bootstrap import (
     initialize_service_workspace,
     rotate_service_token,
 )
+from tests.support.cli import invoke_cli
 
 
 class ServiceBootstrapTests(WorkspaceOwnershipChecks, TestCase):
@@ -571,50 +572,31 @@ class ServiceBootstrapTests(WorkspaceOwnershipChecks, TestCase):
     def test_service_init_cli_prints_only_compact_paths(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / "runtime"
-            stdout = StringIO()
-            stderr = StringIO()
+            exit_code, stdout, stderr = invoke_cli("service-init", "--root", str(root), "--port", "0")
 
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                exit_code = main(
-                    ["service-init", "--root", str(root), "--port", "0"]
-                )
-
-            result = json.loads(stdout.getvalue())
+            result = json.loads(stdout)
             token = (root / "secrets" / "ingress-token").read_text(
                 encoding="utf-8"
             ).strip()
 
         self.assertEqual(exit_code, 0)
-        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(stderr, "")
         self.assertGreaterEqual(len(token.encode("utf-8")), 32)
-        self.assertNotIn(token, stdout.getvalue())
+        self.assertNotIn(token, stdout)
         self.assertEqual(result["status"], "initialized")
 
     def test_service_init_cli_accepts_repeated_http_allowed_origin_options(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / "runtime"
-            stdout = StringIO()
-            stderr = StringIO()
-
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                exit_code = main(
-                    [
-                        "service-init",
-                        "--root",
-                        str(root),
-                        "--port",
-                        "0",
-                        "--http-allowed-origin",
-                        "HTTPS://Example.com:443",
-                        "--http-allowed-origin",
-                        "https://api.example.com",
-                    ]
-                )
+            exit_code, stdout, stderr = invoke_cli(
+                "service-init", "--root", str(root), "--port", "0", "--http-allowed-origin",
+                "HTTPS://Example.com:443", "--http-allowed-origin", "https://api.example.com",
+            )
 
             config = load_service_config(root / "config" / "service.json")
 
         self.assertEqual(exit_code, 0)
-        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(stderr, "")
         self.assertEqual(
             config.http_allowed_origins,
             ("https://example.com", "https://api.example.com"),

@@ -13,6 +13,7 @@ from tests.support.workspace_ownership import WorkspaceOwnershipChecks
 from skill2workflow.cli import main
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.quickstart import initialize_quickstart_workspace
+from tests.support.cli import invoke_cli
 
 
 class InstalledQuickstartTests(WorkspaceOwnershipChecks, TestCase):
@@ -38,11 +39,9 @@ class InstalledQuickstartTests(WorkspaceOwnershipChecks, TestCase):
                 lease.assert_not_called()
                 request.assert_not_called()
                 state = Path(result['state_dir'])
-                output, error = StringIO(), StringIO()
-                with redirect_stdout(output), redirect_stderr(error):
-                    status = main(['backup-readiness', '--state-dir', str(state)])
-                self.assertEqual((status, error.getvalue()), (0, ''))
-                report = json.loads(output.getvalue())
+                status, output, error = invoke_cli('backup-readiness', '--state-dir', str(state))
+                self.assertEqual((status, error), (0, ''))
+                report = json.loads(output)
                 self.assertTrue(report['backup_allowed'])
                 self.assertFalse(report['active_scheduler_lease'])
                 self.assertFalse(report['scheduler_database_synthesized'])
@@ -223,11 +222,9 @@ class InstalledQuickstartTests(WorkspaceOwnershipChecks, TestCase):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / 'existing'
             root.mkdir()
-            stdout, stderr = StringIO(), StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(['quickstart', '--root', str(root)])
+            status, stdout, stderr = invoke_cli('quickstart', '--root', str(root))
             self.assertEqual(status, 1)
-            self.assertNotIn('workspace cleanup could not be confirmed', stderr.getvalue())
+            self.assertNotIn('workspace cleanup could not be confirmed', stderr)
 
     def test_quickstart_value_error_keeps_message_and_warns_about_residual_workspace(self):
         with TemporaryDirectory() as temporary:
@@ -444,23 +441,17 @@ Do not execute before a designated reviewer approves.
     def test_quickstart_cli_output_is_compact_and_secret_free(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / "quickstart"
-            stdout = StringIO()
-            stderr = StringIO()
-
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                exit_code = main(
-                    ["quickstart", "--root", str(root), "--port", "0"]
-                )
-            result = json.loads(stdout.getvalue())
+            exit_code, stdout, stderr = invoke_cli("quickstart", "--root", str(root), "--port", "0")
+            result = json.loads(stdout)
             secret = (root / "secrets" / "ingress-token").read_text(
                 encoding="utf-8"
             ).strip()
 
         self.assertEqual(exit_code, 0)
-        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(stderr, "")
         self.assertEqual(result["status"], "ready_for_review")
         self.assertIn("operator_commands", result)
-        self.assertNotIn(secret, stdout.getvalue())
+        self.assertNotIn(secret, stdout)
 
     def test_quickstart_cli_accepts_custom_skill(self):
         with TemporaryDirectory() as temporary:
@@ -475,23 +466,12 @@ Do not execute before a designated reviewer approves.
                 encoding="utf-8",
             )
             root = parent / "quickstart"
-            stdout, stderr = StringIO(), StringIO()
+            exit_code, stdout, stderr = invoke_cli(
+                "quickstart", "--root", str(root), "--port", "0", "--skill", str(source),
+            )
 
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                exit_code = main(
-                    [
-                        "quickstart",
-                        "--root",
-                        str(root),
-                        "--port",
-                        "0",
-                        "--skill",
-                        str(source),
-                    ]
-                )
-
-        result = json.loads(stdout.getvalue())
+        result = json.loads(stdout)
         self.assertEqual(exit_code, 0)
-        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(stderr, "")
         self.assertEqual(result["run_status"], "waiting")
-        self.assertNotIn(str(source), stdout.getvalue())
+        self.assertNotIn(str(source), stdout)

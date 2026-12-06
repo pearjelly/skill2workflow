@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 from scripts.skill2workflow_testing.service import cancellation_workflow, request_json
+from tests.support.runtime import serving
 from tests.support.smoke import check_workspace_smoke
 from tests.http_fixtures import HTTPServer
 
@@ -343,21 +344,24 @@ class CancellationTests(TestCase):
                     credential_dir=credential_dir,
                 )
             )
-            thread = threading.Thread(target=service.serve, daemon=True)
-            thread.start()
-            host, port = service.server_address
-            url = f"http://{host}:{port}/runs/{waiting['run_id']}/cancel"
-            try:
+            run_id = waiting["run_id"]
+            append = service.control_plane.store.append_lifecycle_if_missing
+
+            def fail_cancellation_audit(events, **options):
+                if any(event["type"] == "run_cancel_requested" and event["run_id"] == run_id for event in events):
+                    raise RuntimeError("audit append failed")
+                return append(events, **options)
+
+            with serving(service):
+                host, port = service.server_address
+                url = f"http://{host}:{port}/runs/{run_id}/cancel"
                 with patch.object(
                     service.control_plane.store,
                     "append_lifecycle_if_missing",
-                    side_effect=RuntimeError("audit append failed"),
+                    side_effect=fail_cancellation_audit,
                 ):
                     failed_status, failed = _post(url, token=AUTH_TOKEN)
                 retried_status, retried = _post(url, token=AUTH_TOKEN)
-            finally:
-                service.begin_shutdown()
-                thread.join(timeout=3)
 
             report = LocalControlPlane(state_dir, storage="sqlite").inspect_run_audit(
                 run_id=waiting["run_id"]
@@ -368,7 +372,6 @@ class CancellationTests(TestCase):
         self.assertEqual(retried_status, 200)
         self.assertEqual(retried["status"], "cancelled")
         self.assertEqual(report["status"], "clean")
-        self.assertFalse(thread.is_alive())
 
 
 class _BlockingRuntime:

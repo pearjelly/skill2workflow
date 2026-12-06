@@ -55,6 +55,14 @@ class BrowserApprovalTests(TestCase):
                                         "units": {"type": "integer"}, "meta": {"type": "object"}},
                                         "required": ["units"]}}},
                                     "required": ["ticket", "amount", "items", "accepted", "optional"]})
+            # A pinned early event must survive a terminal detail window that no longer contains it.
+            join = next(n for n in fixture["nodes"] if n["id"] == "join")
+            next_edge = next(e for e in fixture["edges"] if e["from"] == "join")
+            join["on_success"] = next_edge["to"] = "tail0"
+            for i in range(55):
+                node, target = f"tail{i}", f"tail{i+1}" if i < 54 else "end"
+                fixture["nodes"].append(dict(id=node, title=node, type="step", on_success=target))
+                fixture["edges"].append({"id": node + "_next", "from": node, "to": target})
             runtime.control_plane.publish_workflow(fixture)
             run = runtime.control_plane.run_published_workflow("fan", "1")
             self.assertEqual((run["status"], run["current_node"]), ("waiting", "collect"))

@@ -12,19 +12,15 @@ from skill2workflow.preflight import build_workflow_preflight, build_workflow_re
 from skill2workflow.service_client import (
     ServiceActionError, post_workflow_release, post_workflow_release_preflight, post_workflow_release_target_review,
 )
-from skill2workflow.cli import main
-from contextlib import redirect_stdout, redirect_stderr
-from io import StringIO
 from tests.test_http_request_preflight import _call, _example
 from tests.support.runtime import serving_address as _runtime
 from tests.test_service import AUTH_TOKEN, _post_json, _service_config
+from tests.support.cli import invoke_cli
 
 
 def _invoke(arguments):
-    output, errors = StringIO(), StringIO()
-    with redirect_stdout(output), redirect_stderr(errors):
-        status = main(arguments)
-    return status, output.getvalue(), errors.getvalue()
+    status, output, errors = invoke_cli(*arguments)
+    return status, output, errors
 
 
 

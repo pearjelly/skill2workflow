@@ -1,15 +1,12 @@
 import copy
 import json
 import threading
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from skill2workflow.cli import main
 from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.connectors import MAX_HTTP_ORIGIN_BYTES, MAX_HTTP_PAYLOAD_BYTES, MAX_HTTP_URL_BYTES
 from skill2workflow.control_plane import LocalControlPlane
@@ -18,6 +15,7 @@ from skill2workflow.preflight import build_workflow_preflight, build_workflow_re
 from skill2workflow.service import RuntimeService
 from skill2workflow.service_client import ServiceActionError, fetch_workflow_preflight
 from tests.test_service import _service_config
+from tests.support.cli import invoke_cli
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,10 +44,8 @@ class HttpRequestPreflightTests(TestCase):
         def invoke(*args, supplied):
             path = Path(tmp) / "input.json"
             path.write_bytes(supplied)
-            out, err = StringIO(), StringIO()
-            with redirect_stdout(out), redirect_stderr(err):
-                status = main([str(arg) for arg in (*args, "--input", path)])
-            return status, out.getvalue(), err.getvalue()
+            status, out, err = invoke_cli(*args, "--input", path)
+            return status, out, err
 
         workflow = _example()
         node = _call(workflow)
@@ -539,17 +535,15 @@ class HttpRequestPreflightTests(TestCase):
             draft = _unconfigured_http_workflow()
             _call(draft)['metadata']['source']['file'] = 'private-source-location'
             workflow.write_text(json.dumps(draft), encoding='utf-8')
-            stdout, stderr = StringIO(), StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(['preflight', str(workflow), '--http-request-checks', '--format', 'text'])
-        self.assertEqual((status, stderr.getvalue()), (1, ''))
-        self.assertIn('BLOCKED', stdout.getvalue())
-        self.assertIn('Configure an explicit HTTP request', stdout.getvalue())
+            status, stdout, stderr = invoke_cli('preflight', str(workflow), '--http-request-checks', '--format', 'text')
+        self.assertEqual((status, stderr), (1, ''))
+        self.assertIn('BLOCKED', stdout)
+        self.assertIn('Configure an explicit HTTP request', stdout)
         index = draft['nodes'].index(_call(draft))
-        self.assertIn(f'(DSL /nodes/{index}/connector/request)', stdout.getvalue())
-        self.assertIn('Add a request object with a url field', stdout.getvalue())
-        self.assertIn('; http_request=missing_request; recorded Skill line 4', stdout.getvalue())
-        self.assertNotIn('private-source-location', stdout.getvalue())
+        self.assertIn(f'(DSL /nodes/{index}/connector/request)', stdout)
+        self.assertIn('Add a request object with a url field', stdout)
+        self.assertIn('; http_request=missing_request; recorded Skill line 4', stdout)
+        self.assertNotIn('private-source-location', stdout)
 
     def test_request_text_distinguishes_empty_check_from_older_reports(self):
         draft = compile_ir_to_workflow(parse_skill_text('# Example\n## Steps\n1. Review\n'))
@@ -590,13 +584,11 @@ class HttpRequestPreflightTests(TestCase):
             def check():
                 file.write_text(json.dumps(draft), encoding='utf-8')
                 before = file.read_bytes()
-                out, err = StringIO(), StringIO()
-                with redirect_stdout(out), redirect_stderr(err):
-                    status = main(['preflight', str(file), '--http-request-checks', '--format', 'text'])
+                status, out, err = invoke_cli('preflight', str(file), '--http-request-checks', '--format', 'text')
                 self.assertEqual(file.read_bytes(), before)
-                self.assertEqual(err.getvalue(), '')
-                self.assertNotIn('private-canary', out.getvalue())
-                return status, out.getvalue()
+                self.assertEqual(err, '')
+                self.assertNotIn('private-canary', out)
+                return status, out
 
             def field(text):
                 pointer = text.split('(DSL ', 1)[1].split(')', 1)[0]
@@ -737,16 +729,15 @@ class HttpRequestPreflightTests(TestCase):
                 self.assertFalse(report['ready'])
                 self.assertEqual(report['workflow']['status'], 'published')
                 self.assertEqual(report['issues'][0]['code'], 'http_url_missing')
-                stdout, stderr = StringIO(), StringIO()
-                with redirect_stdout(stdout), redirect_stderr(stderr):
-                    status = main(['service-workflow-preflight', meta['id'], '--version', meta['version'],
-                                   '--service-url', url, '--auth-token-file', str(config.auth_token_file),
-                                   '--http-request-checks', '--format', 'text'])
-                self.assertEqual((status, stderr.getvalue()), (1, ''))
-                self.assertIn('Set an explicit HTTP(S) URL', stdout.getvalue())
-                self.assertIn('; http_request=missing_url', stdout.getvalue())
-                self.assertNotIn('recorded Skill line', stdout.getvalue())
-                self.assertNotIn('DSL /nodes/', stdout.getvalue())
+                status, stdout, stderr = invoke_cli(
+                    'service-workflow-preflight', meta['id'], '--version', meta['version'], '--service-url', url,
+                    '--auth-token-file', str(config.auth_token_file), '--http-request-checks', '--format', 'text',
+                )
+                self.assertEqual((status, stderr), (1, ''))
+                self.assertIn('Set an explicit HTTP(S) URL', stdout)
+                self.assertIn('; http_request=missing_url', stdout)
+                self.assertNotIn('recorded Skill line', stdout)
+                self.assertNotIn('DSL /nodes/', stdout)
                 self.assertEqual(runtime.control_plane.list_runs(), [])
                 self.assertEqual(runtime.control_plane.list_audit_events(), before)
             finally:

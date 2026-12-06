@@ -33,7 +33,7 @@ from .backup import (
 from .artifact_io import WorkflowCandidateMismatch as WorkflowCandidateMismatch, validate_expected_candidate_checksum as validate_expected_candidate_checksum
 from .approval_review import _approval_outcome_report as _approval_outcome_report
 from .control_plane import (
-    LocalControlPlane, MAX_RUN_AUDIT_PAGE_ITEMS, MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES as MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES,
+    LocalControlPlane as LocalControlPlane, MAX_RUN_AUDIT_PAGE_ITEMS, MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES as MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES,
     MAX_RUN_AUDIT_SUMMARY_RESPONSE_BYTES as MAX_RUN_AUDIT_SUMMARY_RESPONSE_BYTES, RUN_AUDIT_SUMMARY_SCHEMA_VERSION as RUN_AUDIT_SUMMARY_SCHEMA_VERSION,
     WaitingAuditConflict as WaitingAuditConflict, last_recorded_approval as last_recorded_approval, normalize_expected_waiting_sequence, run_audit_page_position,
 )
@@ -335,11 +335,14 @@ def cleanup_on_exit(cleanup):
 class RuntimeService:
     """Own one local HTTP server and its readiness lifecycle."""
 
-    def __init__(self, config: ServiceConfig, event_logger=None):
+    def __init__(self, config: ServiceConfig, event_logger=None, *, _bind_listener=True):
         self.config = config
         self.backend = self.scheduler = self.control_plane = self._server = None
         try:
             self._initialize(config, event_logger)
+            if _bind_listener:
+                self._server = _RuntimeListener(config.host, config.port)
+            self._log_lifecycle("starting")
         except BaseException:
             self._abort_startup()
             raise
@@ -375,15 +378,11 @@ class RuntimeService:
             connector_runtime=self.connector_runtime,
             telemetry=self.telemetry,
             recurring_dispatch_enabled=config.recurring_dispatch_enabled,
-            **({"storage": self.backend} if self.backend else {}),
-        )
-        self.control_plane = LocalControlPlane(
-            config.state_dir,
             storage=self.backend or config.storage,
-            credential_provider=self.credential_provider,
-            connector_runtime=self.connector_runtime,
-            execution_owner=self.scheduler.dispatcher.owner_id,
         )
+        # HTTP, queued and scheduled work use the same owner. Request-specific
+        # execution guards belong to the calling context, not to the control plane.
+        self.control_plane = self.scheduler.dispatcher.control_plane
         if self.backend is None:
             inspect_state_backup_readiness(config.state_dir, require_stopped=False)
             mark_service_state_initialized(config.state_dir)
@@ -395,8 +394,6 @@ class RuntimeService:
         self._status = "starting"
         self._shutdown_requested = False
         self._shutdown_writer: Optional[socket.socket] = None
-        self._server = _RuntimeListener(config.host, config.port)
-        self._log_lifecycle("starting")
 
     @property
     def status(self) -> str:
@@ -470,14 +467,11 @@ class RuntimeService:
     def close_storage(self):
         if self.backend is not None:
             self.backend.close()
-            return
-        with ExitStack() as cleanup:
-            if self.scheduler is not None:
-                cleanup.callback(self.scheduler.dispatcher.control_plane.close)
-            if self.control_plane is not None:
-                cleanup.callback(self.control_plane.close)
-            if self.scheduler is not None:
+        elif self.scheduler is not None:
+            try:
                 self.scheduler.dispatcher.store._connections.close()
+            finally:
+                self.scheduler.dispatcher.control_plane.close()
 
     def _abort_startup(self):
         # Construction or signal setup failed before serve() took ownership.
@@ -550,7 +544,7 @@ class ServiceScheduleLoop:
             credential_provider=credential_provider,
             connector_runtime=connector_runtime,
             lease_seconds=10,
-            **({"storage": storage} if self.distributed else {}),
+            storage=storage,
         )
         self.telemetry = telemetry
         self._dispatch_stop = threading.Event()

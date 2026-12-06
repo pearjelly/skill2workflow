@@ -2,18 +2,16 @@
 
 import copy
 import json
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from skill2workflow.cli import main
 from skill2workflow.compiler import validate_workflow, validate_workflow_notices, validate_workflow_structured
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.explain import build_workflow_explanation
 from skill2workflow.preflight import build_workflow_preflight
+from tests.support.cli import invoke_cli
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -110,19 +108,18 @@ class WorkflowMetadataTests(TestCase):
                     source = Path(tmp) / "workflow.json"
                     original = json.dumps(workflow).encode("utf-8")
                     source.write_bytes(original)
-                    output, error = StringIO(), StringIO()
-                    with redirect_stdout(output), redirect_stderr(error):
-                        self.assertEqual(main(["validate", str(source), "--format", format_name]), 1)
+                    code, output, error = invoke_cli("validate", str(source), "--format", format_name)
+                    self.assertEqual(code, 1)
                     if format_name == "json":
-                        self.assertEqual(error.getvalue(), "")
-                        self.assertEqual(json.loads(output.getvalue()), {
+                        self.assertEqual(error, "")
+                        self.assertEqual(json.loads(output), {
                             "valid": False, "schema_version": "0.1.0", "errors": [finding(field)],
                             "notices": validate_workflow_notices(workflow),
                         })
                     else:
-                        self.assertEqual(output.getvalue(), "")
-                        self.assertEqual(error.getvalue(), MESSAGES[field] + "\n")
-                    self.assertNotIn("private-metadata-canary", output.getvalue() + error.getvalue())
+                        self.assertEqual(output, "")
+                        self.assertEqual(error, MESSAGES[field] + "\n")
+                    self.assertNotIn("private-metadata-canary", output + error)
                     self.assertEqual(source.read_bytes(), original)
                     self.assertEqual(list(Path(tmp).iterdir()), [source])
 
@@ -134,11 +131,10 @@ class WorkflowMetadataTests(TestCase):
                     workflow["workflow"][field] = {"private-metadata-canary": []}
                     source, state = Path(tmp) / "workflow.json", Path(tmp) / "state"
                     source.write_text(json.dumps(workflow), encoding="utf-8")
-                    output, error = StringIO(), StringIO()
-                    with redirect_stdout(output), redirect_stderr(error):
-                        self.assertEqual(main(["run", str(source), "--state-dir", str(state), "--storage", storage]), 1)
-                    self.assertEqual(output.getvalue(), "")
-                    self.assertEqual(error.getvalue(), MESSAGES[field] + "\n")
+                    code, output, error = invoke_cli("run", str(source), "--state-dir", str(state), "--storage", storage)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(output, "")
+                    self.assertEqual(error, MESSAGES[field] + "\n")
                     self.assertFalse(state.exists())
 
     def test_preflight_and_explanation_refuse_metadata_before_execution_side_effects(self):

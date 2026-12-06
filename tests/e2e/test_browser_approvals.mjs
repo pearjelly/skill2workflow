@@ -35,6 +35,27 @@ try {
   waitingApprover.on("request", req => {
     if (req.url().endsWith("/api/v1/control-snapshot")) refreshedSnapshots++;
   });
+  const history = await browser.newPage();
+  let topologyReads = 0;
+  history.on("request", req => { if (req.url().includes("/api/v1/workflow-definitions/")) topologyReads++; });
+  // Exercise a failed read, then fetch the actual published topology on explicit refresh.
+  await history.route("**/api/v1/workflow-definitions/**", route => route.fulfill({status: 503}), {times: 1});
+  await openRun(history, viewer, runId, "viewer");
+  await history.getByRole("alert").filter({hasText: "HTTP 503"}).waitFor();
+  await history.getByRole("button", {name: "Refresh", exact: true}).click();
+  const unused = history.getByRole("button", {name: "Failure (failure)", exact: true});
+  await unused.click();
+  await history.getByText("No events for this node in the current window.").waitFor();
+  const start = history.getByRole("button", { name: "Start (start)", exact: true });
+  await start.focus();
+  await start.press("Enter");
+  assert.equal(await start.getAttribute("aria-pressed"), "true", "keyboard selection must inspect the graph node");
+  const timeline = history.getByRole("list", {name: "Run event history"});
+  const firstEvent = timeline.getByRole("button").first();
+  const pinned = await firstEvent.textContent();
+  await firstEvent.press("Enter");
+  const showing = history.getByRole("status", {name: "Replay position"});
+  assert.equal(await showing.textContent(), pinned);
   for (const [index, port] of [alice, bob].entries()) {
     const page = index ? waitingApprover : await browser.newPage();
     if (!index) await openRun(page, port, runId, "approver");
@@ -83,6 +104,21 @@ try {
     assert.equal(submissions, 1, "one decision must send one approval request");
     await page.close();
   }
+
+  await history.locator("article header").getByText("completed", {exact: true}).waitFor();
+  assert.equal(await showing.textContent(), pinned, "SSE completion must preserve the historical event");
+  assert.equal(await start.getAttribute("aria-pressed"), "true");
+  assert.equal(await timeline.getByRole("button", {name: pinned, exact: true}).count(), 0,
+    "the pinned event is outside the terminal detail window");
+  await history.getByRole("button", {name: "Follow latest event"}).click();
+  assert.equal(await start.getAttribute("aria-pressed"), "false");
+  assert.equal(await history.locator("g.studio-node.running").count(), 1);
+  assert.equal(topologyReads, 2, "immutable topology should survive run status changes after one retry");
+  await timeline.getByRole("button").first().click();
+  await history.getByRole("button", {name: cancelId, exact: true}).click();
+  await history.getByRole("heading", {name: cancelId, exact: true}).waitFor();
+  assert.equal(await showing.count(), 0, "a different run owns a fresh replay position");
+  await history.close();
 
   const observer = await browser.newPage();
   const streamPath = "/api/v1/runs/" + cancelId + "/events/stream";

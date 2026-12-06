@@ -17,6 +17,10 @@ When every suspended child in a group is waiting on a timer, the parent wakes th
 
 For a recoverable connector operation, declare `side_effect` as `none` or `idempotent`. The declaration is a promise about the operation. An idempotent provider call should derive its idempotency token from the durable run ID and node ID. When a worker loses its lease, another worker can resume a replayable trigger from its saved node and reuse completed children. The default `unknown` keeps an interrupted external operation available for operator review. The CLI command `skill2workflow resume-from-checkpoint RUN_ID --state-dir DIR` accepts a fenced, replayable SQLite run. DSL 0.3 connector retry backoff uses a durable timer and releases the execution slot between attempts.
 
+## Inspect a run in the workspace
+
+Open a run in Monitor and select a topology node to filter the recent event window. Select an event to hold that position while the service continues streaming. Choose **Follow latest event** to return to the current node. The selected event stays visible in the replay position if it rolls out of the recent window.
+
 ## Service requests
 
 Send `POST /api/v1/triggers/{workflow_id}/{version}` with a JSON object. The response carries a reserved `run_id`, a `job_id` and a `Location` header. Poll that location for job status. Add `?wait_ms=3000` to wait up to three seconds for the result. The service accepts a maximum wait of 30 seconds.

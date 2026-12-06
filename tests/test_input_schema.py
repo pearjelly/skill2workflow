@@ -1,12 +1,10 @@
 import json
 import sqlite3
-from contextlib import closing, redirect_stderr, redirect_stdout
-from io import StringIO
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from skill2workflow.cli import main
 from skill2workflow.compiler import validate_workflow, validate_workflow_structured
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.input_schema import (
@@ -15,6 +13,7 @@ from skill2workflow.input_schema import (
     validate_input_schema_contract,
     validate_trigger_input,
 )
+from tests.support.cli import invoke_cli
 
 
 class InputSchemaTests(TestCase):
@@ -106,17 +105,17 @@ class InputSchemaTests(TestCase):
                 payload.write_text(json.dumps({"amount": value}), encoding="utf-8")
                 args = ["preflight", str(path), "--input", str(payload)]
                 for output_format in ("json", "text"):
-                    out, err = StringIO(), StringIO()
-                    with self.subTest(code=expected, output_format=output_format), redirect_stdout(out), redirect_stderr(err):
-                        self.assertEqual(main(args + ["--format", output_format]), expected)
-                    self.assertEqual(err.getvalue(), "")
-                    self.assertNotIn(str(value), out.getvalue())
+                    with self.subTest(code=expected, output_format=output_format):
+                        code, out, err = invoke_cli(*args, "--format", output_format)
+                        self.assertEqual(code, expected)
+                    self.assertEqual(err, "")
+                    self.assertNotIn(str(value), out)
                     if output_format == "json":
-                        report = json.loads(out.getvalue())
+                        report = json.loads(out)
                         self.assertIs(report["ready"], expected == 0)
                         self.assertEqual(report["input"]["error_code"], "input_number_too_large" if expected else None)
                     elif expected:
-                        self.assertIn('Use a number at or below the declared maximum at "/amount".', out.getvalue())
+                        self.assertIn('Use a number at or below the declared maximum at "/amount".', out)
 
     def test_remote_release_preflight_and_trigger_preserve_the_exact_large_integer(self):
         from skill2workflow.service_client import (
