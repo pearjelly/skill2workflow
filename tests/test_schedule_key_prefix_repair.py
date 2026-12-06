@@ -2,13 +2,12 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.control_plane import LocalControlPlane
-from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringScheduleStore
 from skill2workflow.service_client import ServiceActionError, patch_recurring_schedule
+from tests.support.schedules import configured_recurring_store, acquire_dispatcher, published_recurring_store, recurring_store
 from tests.test_approval_review import _invoke
 from tests.test_http_json_admission import _runtime
 from tests.test_recurring_schedules import _recurring_definition, _workflow
@@ -22,14 +21,12 @@ REPAIRED = 'private-repaired-prefix'
 
 class ScheduleKeyPrefixRepairTests(TestCase):
     def test_store_repair_is_prefix_only_idempotent_and_fenced(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            control = LocalControlPlane(root, storage='sqlite')
-            control.publish_workflow(_workflow())
-            store = RecurringScheduleStore(root)
-            store.add(_recurring_definition(input_value=PRIVATE_INPUT))
-            dispatcher = RecurringScheduleDispatcher(root, owner_id='owner', lease_seconds=30)
-            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+        with published_recurring_store(
+            _workflow(),
+            _recurring_definition(input_value=PRIVATE_INPUT),
+        ) as (control, store):
+            root = store.state_dir
+            dispatcher = acquire_dispatcher(self, root, 'owner', lease_seconds=30)
             first = dispatcher.dispatch_due('2026-08-11T00:00:00Z', now_epoch=1001)['runs'][0]
             dispatcher.release()
             history = store.list_dispatches()
@@ -52,9 +49,7 @@ class ScheduleKeyPrefixRepairTests(TestCase):
             self.assertEqual(len(control.list_runs()), 1)
 
     def test_two_concurrent_repairs_cannot_overwrite_each_other(self):
-        with TemporaryDirectory() as tmp:
-            store = RecurringScheduleStore(Path(tmp))
-            store.add(_recurring_definition(extra_schedule={'enabled': False}))
+        with recurring_store(_recurring_definition(extra_schedule={'enabled': False})) as store:
             cursor = _seed_legacy_prefix(store)['schedule']['next_run_at']
             barrier = threading.Barrier(2)
 
@@ -75,12 +70,9 @@ class ScheduleKeyPrefixRepairTests(TestCase):
             self.assertIn('already usable', rejected)
 
     def test_real_remote_patch_repairs_without_sending_input_or_returning_prefix(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            config = _service_config(root)
-            store = RecurringScheduleStore(config.state_dir)
-            store.add(_recurring_definition(extra_schedule={'starts_at': '2099-08-11T00:00:00Z', 'enabled': False},
-                                           input_value=PRIVATE_INPUT))
+        initial_definition = _recurring_definition(extra_schedule={'starts_at': '2099-08-11T00:00:00Z', 'enabled': False}, input_value=PRIVATE_INPUT)
+        with configured_recurring_store(_service_config, initial_definition) as (config, store):
+            root = config.auth_token_file.parent
             original = _seed_legacy_prefix(store)
             cursor = original['schedule']['next_run_at']
             repair_file = root / 'repair.json'
@@ -126,15 +118,13 @@ class ScheduleKeyPrefixRepairTests(TestCase):
             self.assertEqual(store.list_dispatches(), [])
 
     def test_repair_after_claim_only_affects_future_occurrences(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            control = LocalControlPlane(root, storage='sqlite')
-            control.publish_workflow(_workflow())
-            store = RecurringScheduleStore(root)
-            store.add(_recurring_definition(input_value=PRIVATE_INPUT))
+        with published_recurring_store(
+            _workflow(),
+            _recurring_definition(input_value=PRIVATE_INPUT),
+        ) as (control, store):
+            root = store.state_dir
             _seed_legacy_prefix(store)
-            dispatcher = RecurringScheduleDispatcher(root, owner_id='owner', lease_seconds=30)
-            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+            dispatcher = acquire_dispatcher(self, root, 'owner', lease_seconds=30)
 
             def repair_after_claim():
                 cursor = store.get(SCHEDULE)['schedule']['next_run_at']

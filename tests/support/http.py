@@ -47,18 +47,19 @@ def recorded_action_posts(*, status=200):
 
 
 class BlockingConnectorPeer(LoopbackServer):
-    """Hold a real GET until the test releases the in-flight connector request."""
-    def __init__(self, response=b'{"ok":true}', *, threaded=False):
+    """Hold a real GET or POST until the test releases the in-flight connector request."""
+    def __init__(self, response=b'{"ok":true}', *, threaded=False, method="GET"):
         self.entered, self.release = Event(), Event()
-        super().__init__(_BlockedGET, entered=self.entered, release=self.release, response=response, threaded=threaded)
+        handler = {"GET": _BlockedGET, "POST": _BlockedPOST}[method]
+        super().__init__(handler, entered=self.entered, release=self.release, response=response, threaded=threaded)
 
     def close(self):
         self.release.set()
         super().close()
 
 
-class _BlockedGET(BaseHTTPRequestHandler):
-    def do_GET(self):
+class _BlockedRequest(BaseHTTPRequestHandler):
+    def wait_for_release(self):
         self.server.requests.append(self.path)
         self.server.entered.set()
         if self.server.release.wait(timeout=8):
@@ -70,6 +71,16 @@ class _BlockedGET(BaseHTTPRequestHandler):
 
     def log_message(self, *_):
         pass
+
+
+class _BlockedGET(_BlockedRequest):
+    do_GET = _BlockedRequest.wait_for_release
+
+
+class _BlockedPOST(_BlockedRequest):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.wait_for_release()
 
 
 class ConnectorPeer(LoopbackServer):

@@ -211,6 +211,8 @@ The default 0.1.0 backup contains:
 
 Each declared file has a byte length and lowercase SHA-256 digest. Verification rejects unknown fields, an unsupported or mismatched state layout marker, duplicate or unsafe paths, undeclared files, missing files, size or digest mismatches, invalid workflow JSON, workflow/control checksum disagreement, missing or incompatible core table columns, a malformed optional `run_cancellations` table, an invalid current SQLite audit chain, and any SQLite `integrity_check` result other than `ok`.
 
+Creation records the digests of workflow artifacts and workspace files as it copies their source bytes, then independently verifies the staged files before publication. Workflow JSON must have unique object keys, and every registry entry referencing the same workflow file must agree on its checksum.
+
 Keep the backup directory sealed: only the manifest, its declared regular
 files, and their parent directories belong in it. Verification rejects
 unlisted directories, symbolic links, and special files without traversing

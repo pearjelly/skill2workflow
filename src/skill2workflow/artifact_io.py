@@ -45,7 +45,7 @@ def read_workflow_artifact_bytes(path: Path) -> bytes:
 
 
 def read_workflow_artifact(path: Path):
-    return json.loads(read_workflow_artifact_bytes(path).decode("utf-8"))
+    return json.loads(read_workflow_artifact_bytes(path).decode("utf-8"), object_pairs_hook=unique_json_object)
 
 
 def workflow_content_checksum(workflow: object) -> str:

@@ -6,11 +6,10 @@ import threading
 import time
 from scripts.skill2workflow_testing.service import linear_workflow
 from contextlib import nullcontext
-from http.server import BaseHTTPRequestHandler
+from tests.support.schedules import published_schedule_runner, schedule_runner
 from tests.test_recurring_schedules import _recurring_definition
 from tests.support.workflows import mapped_customer_workflow
-from tests.support.http import ConnectorPeer
-from tests.http_fixtures import HTTPServer
+from tests.support.http import BlockingConnectorPeer, ConnectorPeer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -207,10 +206,7 @@ class ScheduleTests(TestCase):
             self.assertFalse((root / 'missing-target').exists())
 
     def test_corrupt_one_shot_lookup_and_cross_kind_add_fail_closed(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            runner = LocalScheduleRunner(root, storage='sqlite')
-            runner.add_schedule(_schedule_definition(schedule_id='shared'))
+        with schedule_runner(_schedule_definition(schedule_id='shared')) as runner:
             path = runner.store._schedule_path('shared')
             corrupt = b'{"private-canary":'
             path.write_bytes(corrupt)
@@ -252,31 +248,15 @@ class ScheduleTests(TestCase):
         self._exercise_manual_lease_during_http(force_takeover=False, renewal_error=True)
 
     def _exercise_manual_lease_during_http(self, force_takeover, recurring=False, renewal_error=False):
-        entered, release, renewal_failed = threading.Event(), threading.Event(), threading.Event()
-        calls, errors, results = [], [], []
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                self.rfile.read(int(self.headers['Content-Length']))
-                calls.append(self.path)
-                entered.set()
-                if not release.wait(timeout=8):
-                    return
-                payload = b'{"ok":true}'
-                self.send_response(200)
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-            def log_message(self, *args):
-                pass
-        server = HTTPServer(('127.0.0.1', 0), Handler)
-        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-        server_thread.start()
+        server = BlockingConnectorPeer(method="POST")
+        renewal_failed = threading.Event()
+        errors, results = [], []
         worker = None
         try:
             with TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 runner = LocalScheduleRunner(root, storage='sqlite')
-                url = 'http://127.0.0.1:' + str(server.server_address[1]) + '/effect'
+                url = server.url("/effect")
                 workflow = _mapped_connector_workflow('1.0.0', url)
                 workflow['nodes'][1]['connector']['request']['timeout_ms'] = 10000
                 runner.control_plane.publish_workflow(workflow)
@@ -310,7 +290,7 @@ class ScheduleTests(TestCase):
                 with patch('skill2workflow.schedules.RecurringScheduleDispatcher', side_effect=short_dispatcher), renewal_patch:
                     worker = threading.Thread(target=run, daemon=True)
                     worker.start()
-                    self.assertTrue(entered.wait(timeout=5))
+                    self.assertTrue(server.entered.wait(timeout=5))
                     if renewal_error:
                         self.assertTrue(renewal_failed.wait(timeout=5))
                         deadline = time.monotonic() + 5
@@ -328,10 +308,10 @@ class ScheduleTests(TestCase):
                     else:
                         time.sleep(2.3)
                         self.assertFalse(competitor.try_acquire(now_epoch=time.time()))
-                    release.set()
+                    server.release.set()
                     worker.join(timeout=5)
                     self.assertFalse(worker.is_alive())
-                self.assertEqual(calls, ['/effect'])
+                self.assertEqual(server.requests, ['/effect'])
                 if force_takeover or renewal_error:
                     self.assertEqual(len(errors), 1)
                     self.assertIsInstance(errors[0], SchedulerLeaseError)
@@ -352,19 +332,17 @@ class ScheduleTests(TestCase):
                         replay = runner.run_due('2026-07-06T00:00:00Z')
                         by_schedule = {item['schedule_id']: item for item in replay['runs']}
                         self.assertEqual(by_schedule['a_first']['run_id'], first_run_id)
-                        self.assertEqual(len(calls), 2)
+                        self.assertEqual(len(server.requests), 2)
                         self.assertEqual(len(runner.control_plane.list_runs()), 2)
                 else:
                     self.assertEqual(errors, [])
                     self.assertEqual(results[0]['count'], 1)
                     self.assertEqual(runner.get_schedule('a_first')['schedule']['status'], 'completed')
         finally:
-            release.set()
+            server.release.set()
             if worker is not None:
                 worker.join(timeout=5)
-            server.shutdown()
-            server.server_close()
-            server_thread.join(timeout=3)
+            server.close()
 
     def test_one_shot_fifo_write_or_swapped_file_fails_without_blocking(self):
         if not hasattr(os, 'mkfifo') or not hasattr(os, 'O_NONBLOCK'):
@@ -459,12 +437,11 @@ assert error.getvalue().strip() == 'schedule file must be a regular file'
             self.skipTest('requires POSIX FIFO and nonblocking open')
         from skill2workflow.schedules import _write_schedule_document
         with ConnectorPeer() as server:
-            with TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                control = LocalControlPlane(root, storage='sqlite')
-                control.publish_workflow(_mapped_connector_workflow(version='1.0.0', url=server.endpoint))
-                runner = LocalScheduleRunner(root, storage='sqlite')
-                runner.add_schedule(_schedule_definition())
+            with published_schedule_runner(
+                _mapped_connector_workflow(version='1.0.0', url=server.endpoint),
+                _schedule_definition(),
+            ) as (control, runner):
+                root = runner.state_dir
                 path = runner.store._schedule_path('schedule_daily_report')
                 original = path.read_bytes()
                 def replace_after_trigger(destination, serialized):
@@ -562,12 +539,11 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
         if limit and limit + 30 < MAX_SCHEDULE_FILE_BYTES:
             corruptions.append(b'{"private-canary":' + b'9' * (limit + 1) + b'}')
         for raw in corruptions:
-            with self.subTest(kind=raw[:20]), TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                control = LocalControlPlane(root, storage='sqlite')
-                control.publish_workflow(_workflow(version='1.0.0'))
-                runner = LocalScheduleRunner(root, storage='sqlite')
-                runner.add_schedule(_schedule_definition())
+            with self.subTest(kind=raw[:20]), published_schedule_runner(
+                _workflow(version='1.0.0'),
+                _schedule_definition(),
+            ) as (control, runner):
+                root = runner.state_dir
                 corrupt = root / 'schedules' / 'broken.json'
                 corrupt.write_bytes(raw)
                 operations = (
@@ -587,12 +563,11 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
 
     def test_unresolved_trigger_claim_blocks_one_shot_retry_without_second_effect(self):
         with ConnectorPeer() as server:
-            with TemporaryDirectory() as tmp:
-                state_dir = Path(tmp)
-                control = LocalControlPlane(state_dir, storage='sqlite')
-                control.publish_workflow(_mapped_connector_workflow(version='1.0.0', url=server.endpoint))
-                runner = LocalScheduleRunner(state_dir, storage='sqlite')
-                runner.add_schedule(_schedule_definition())
+            with published_schedule_runner(
+                _mapped_connector_workflow(version='1.0.0', url=server.endpoint),
+                _schedule_definition(),
+            ) as (control, runner):
+                state_dir = runner.state_dir
                 with patch.object(runner.control_plane.store, 'complete_trigger_idempotency',
                                   side_effect=OSError('synthetic-ledger-failure')):
                     with self.assertRaisesRegex(OSError, 'synthetic-ledger-failure'):
@@ -609,63 +584,39 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
 
     def test_one_shot_retry_after_schedule_save_failure_respects_storage_boundary(self):
         for storage in ('sqlite', 'json'):
-            with self.subTest(storage=storage):
-                server = ConnectorPeer()
-                try:
-                    with TemporaryDirectory() as tmp:
-                        state_dir = Path(tmp)
-                        control = LocalControlPlane(state_dir, storage=storage)
-                        control.publish_workflow(_mapped_connector_workflow(version='1.0.0', url=server.endpoint))
-                        runner = LocalScheduleRunner(state_dir, storage=storage)
-                        runner.add_schedule(_schedule_definition())
-                        with patch.object(runner.store, 'save', side_effect=OSError('synthetic-save-failure')):
-                            with self.assertRaisesRegex(OSError, 'synthetic-save-failure'):
-                                runner.run_due('2026-07-06T00:00:00Z')
-                        before = control.list_runs()
-                        self.assertEqual(len(before), 1)
-                        self.assertEqual(len(server.requests), 1)
-                        restarted = LocalScheduleRunner(state_dir, storage=storage)
-                        self.assertEqual(restarted.get_schedule('schedule_daily_report')['schedule']['status'], 'pending')
-                        replay = restarted.run_due('2026-07-06T00:00:00Z')
-                        after = control.list_runs()
-                        self.assertEqual(replay['count'], 1)
-                        self.assertEqual(restarted.get_schedule('schedule_daily_report')['schedule']['status'], 'completed')
-                        self.assertEqual(len(server.requests), 1)
-                        self.assertEqual(len(after), 1)
-                        self.assertEqual(replay['runs'][0]['run_id'], before[0]['run_id'])
-                finally:
-                    server.close()
+            with self.subTest(storage=storage), ConnectorPeer() as server:
+                workflow = _mapped_connector_workflow(version="1.0.0", url=server.endpoint)
+                with published_schedule_runner(workflow, _schedule_definition(), storage=storage) as (control, runner):
+                    with patch.object(runner.store, 'save', side_effect=OSError('synthetic-save-failure')):
+                        with self.assertRaisesRegex(OSError, 'synthetic-save-failure'):
+                            runner.run_due('2026-07-06T00:00:00Z')
+                    before = control.list_runs()
+                    self.assertEqual(len(before), 1)
+                    self.assertEqual(len(server.requests), 1)
+                    restarted = LocalScheduleRunner(runner.state_dir, storage=storage)
+                    self.assertEqual(restarted.get_schedule('schedule_daily_report')['schedule']['status'], 'pending')
+                    replay = restarted.run_due('2026-07-06T00:00:00Z')
+                    after = control.list_runs()
+                    self.assertEqual(replay['count'], 1)
+                    self.assertEqual(restarted.get_schedule('schedule_daily_report')['schedule']['status'], 'completed')
+                    self.assertEqual(len(server.requests), 1)
+                    self.assertEqual(len(after), 1)
+                    self.assertEqual(replay['runs'][0]['run_id'], before[0]['run_id'])
+
 
     def test_ascii_one_shot_id_at_default_key_byte_limit_runs_with_sqlite(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            control = LocalControlPlane(state_dir, storage='sqlite')
-            control.publish_workflow(_workflow(version='1.0.0'))
-            runner = LocalScheduleRunner(state_dir, storage='sqlite')
-            runner.add_schedule(_schedule_definition(schedule_id='a' * 102))
+        with published_schedule_runner(
+            _workflow(version='1.0.0'),
+            _schedule_definition(schedule_id='a' * 102),
+        ) as (_publisher, runner):
             result = runner.run_due('2026-07-06T00:00:00Z')
             self.assertEqual(result['count'], 1)
             self.assertEqual(len(result['runs'][0]['idempotency_key'].encode('utf-8')), 128)
             self.assertEqual(runner.get_schedule('a' * 102)['schedule']['status'], 'completed')
 
     def test_normalize_schedule_definition_accepts_one_shot_trigger_template(self):
-        schedule = normalize_schedule_definition(
-            {
-                "schema_version": "skill2workflow-schedule-0.1.0",
-                "schedule": {
-                    "id": "schedule_daily_report",
-                    "workflow_id": "workflow_control",
-                    "version": "1.0.0",
-                    "run_at": "2026-07-06T00:00:00Z",
-                },
-                "trigger": {
-                    "input": {
-                        "customer_id": "customer_123",
-                        "priority": "high",
-                    }
-                },
-            }
-        )
+        definition = _schedule_definition(input_value={"customer_id": "customer_123", "priority": "high"})
+        schedule = normalize_schedule_definition(definition)
 
         self.assertEqual(schedule["schema_version"], "skill2workflow-schedule-0.1.0")
         self.assertEqual(
@@ -695,54 +646,20 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
         )
 
     def test_normalize_schedule_definition_rejects_invalid_contracts(self):
-        with self.assertRaisesRegex(ValueError, "schedule definition must be a JSON object"):
-            normalize_schedule_definition([])
-        with self.assertRaisesRegex(ValueError, "schedule.id is required"):
-            normalize_schedule_definition(
-                {
-                    "schema_version": "skill2workflow-schedule-0.1.0",
-                    "schedule": {"workflow_id": "workflow_control", "version": "1.0.0", "run_at": "2026-07-06T00:00:00Z"},
-                }
-            )
-
-        with self.assertRaisesRegex(ValueError, "schedule trigger input exceeds"):
-            normalize_schedule_definition(
-                {
-                    "schema_version": "skill2workflow-schedule-0.1.0",
-                    "schedule": {
-                        "id": "schedule_daily_report",
-                        "workflow_id": "workflow_control",
-                        "version": "1.0.0",
-                        "run_at": "2026-07-06T00:00:00Z",
-                    },
-                    "trigger": {"input": {"payload": "x" * MAX_TRIGGER_INPUT_BYTES}},
-                }
-            )
-        with self.assertRaisesRegex(ValueError, "schedule.run_at must be an ISO-8601 timestamp"):
-            normalize_schedule_definition(
-                {
-                    "schema_version": "skill2workflow-schedule-0.1.0",
-                    "schedule": {
-                        "id": "schedule_daily_report",
-                        "workflow_id": "workflow_control",
-                        "version": "1.0.0",
-                        "run_at": "tomorrow",
-                    },
-                }
-            )
-        with self.assertRaisesRegex(ValueError, "schedule trigger input must be a JSON object"):
-            normalize_schedule_definition(
-                {
-                    "schema_version": "skill2workflow-schedule-0.1.0",
-                    "schedule": {
-                        "id": "schedule_daily_report",
-                        "workflow_id": "workflow_control",
-                        "version": "1.0.0",
-                        "run_at": "2026-07-06T00:00:00Z",
-                    },
-                    "trigger": {"input": []},
-                }
-            )
+        without_trigger = _schedule_definition()
+        del without_trigger["trigger"]
+        without_id = {**without_trigger["schedule"]}
+        del without_id["id"]
+        for value, diagnostic in (
+            ([], "schedule definition must be a JSON object"),
+            ({**without_trigger, "schedule": without_id}, "schedule.id is required"),
+            (_schedule_definition(input_value={"payload": "x" * MAX_TRIGGER_INPUT_BYTES}), "schedule trigger input exceeds"),
+            ({**without_trigger, "schedule": {**without_trigger["schedule"], "run_at": "tomorrow"}},
+             "schedule.run_at must be an ISO-8601 timestamp"),
+            ({**without_trigger, "trigger": {"input": []}}, "schedule trigger input must be a JSON object"),
+        ):
+            with self.subTest(diagnostic=diagnostic), self.assertRaisesRegex(ValueError, diagnostic):
+                normalize_schedule_definition(value)
 
     def test_schedule_store_persists_json_documents_under_state_dir(self):
         with TemporaryDirectory() as tmp:
@@ -891,9 +808,7 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
             self.assertEqual(second["window"], {"max_items": 2, "processed": 1, "budget_exhausted": False})
 
     def test_runner_selects_due_schedules_without_wall_clock_waiting(self):
-        with TemporaryDirectory() as tmp:
-            runner = LocalScheduleRunner(Path(tmp))
-            runner.add_schedule(_schedule_definition())
+        with schedule_runner(_schedule_definition()) as runner:
 
             before = runner.list_due_schedules("2026-07-05T23:59:59Z")
             due = runner.list_due_schedules("2026-07-06T00:00:00Z")
@@ -902,12 +817,7 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
         self.assertEqual([item["schedule"]["id"] for item in due], ["schedule_daily_report"])
 
     def test_runner_executes_due_schedules_through_trigger_boundary(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            control = LocalControlPlane(state_dir, storage="sqlite")
-            control.publish_workflow(_workflow(version="1.0.0"))
-            runner = LocalScheduleRunner(state_dir, storage="sqlite")
-            runner.add_schedule(_schedule_definition())
+        with published_schedule_runner(_workflow(version='1.0.0'), _schedule_definition()) as (control, runner):
 
             result = runner.run_due("2026-07-06T00:00:00Z")
             second_result = runner.run_due("2026-07-06T00:00:01Z")
@@ -929,13 +839,11 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
         self.assertEqual(stored_schedule["schedule"]["last_trigger_id"], result["runs"][0]["trigger_id"])
 
     def test_runner_can_bound_one_shot_due_batch_without_consuming_remaining_schedules(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            control = LocalControlPlane(state_dir, storage="sqlite")
-            control.publish_workflow(_workflow(version="1.0.0"))
-            runner = LocalScheduleRunner(state_dir, storage="sqlite")
-            runner.add_schedule(_schedule_definition(schedule_id="schedule_a"))
-            runner.add_schedule(_schedule_definition(schedule_id="schedule_b"))
+        with published_schedule_runner(
+            _workflow(version='1.0.0'),
+            _schedule_definition(schedule_id='schedule_a'),
+            _schedule_definition(schedule_id='schedule_b'),
+        ) as (_publisher, runner):
 
             result = runner.run_due("2026-07-06T00:00:00Z", max_items=1)
             remaining = runner.list_due_schedules("2026-07-06T00:00:00Z")
@@ -953,21 +861,10 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
                 runner.run_due("2026-07-06T00:00:00Z", max_items=invalid)
 
     def test_bounded_due_selection_is_timestamp_ordered_without_materializing_paths(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            runner = LocalScheduleRunner(state_dir)
-            runner.add_schedule(
-                _schedule_definition(
-                    schedule_id="schedule_later",
-                    run_at="2026-07-06T00:00:02Z",
-                )
-            )
-            runner.add_schedule(
-                _schedule_definition(
-                    schedule_id="schedule_earlier",
-                    run_at="2026-07-06T00:00:01Z",
-                )
-            )
+        with schedule_runner(
+            _schedule_definition(schedule_id='schedule_later', run_at='2026-07-06T00:00:02Z'),
+            _schedule_definition(schedule_id='schedule_earlier', run_at='2026-07-06T00:00:01Z'),
+        ) as runner:
 
             with patch(
                 "builtins.sorted",
@@ -980,11 +877,10 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
         self.assertEqual([item["schedule"]["id"] for item in due], ["schedule_earlier"])
 
     def test_bounded_schedule_inventory_does_not_sort_directory_entries(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            runner = LocalScheduleRunner(state_dir)
-            runner.add_schedule(_schedule_definition(schedule_id="schedule_a"))
-            runner.add_schedule(_schedule_definition(schedule_id="schedule_b"))
+        with schedule_runner(
+            _schedule_definition(schedule_id='schedule_a'),
+            _schedule_definition(schedule_id='schedule_b'),
+        ) as runner:
 
             import builtins
 
@@ -1024,12 +920,10 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
 
     def test_runner_maps_schedule_input_into_connector_body(self):
         with ConnectorPeer() as server:
-            with TemporaryDirectory() as tmp:
-                state_dir = Path(tmp)
-                control = LocalControlPlane(state_dir, storage="sqlite")
-                control.publish_workflow(_mapped_connector_workflow(version="1.0.0", url=server.endpoint))
-                runner = LocalScheduleRunner(state_dir, storage="sqlite")
-                runner.add_schedule(_schedule_definition())
+            with published_schedule_runner(
+                _mapped_connector_workflow(version='1.0.0', url=server.endpoint),
+                _schedule_definition(),
+            ) as (control, runner):
 
                 result = runner.run_due("2026-07-06T00:00:00Z")
                 completed_events = control.list_audit_events(

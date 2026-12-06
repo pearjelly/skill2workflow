@@ -1,10 +1,9 @@
-import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from skill2workflow import service_client
-from skill2workflow.service import RuntimeService
+from tests.support.runtime import serving
 from tests.test_service import _approval_workflow, _service_config
 from skill2workflow.schedules import LocalScheduleRunner, RecurringScheduleDispatcher
 from tests.test_recurring_schedules import _recurring_definition
@@ -77,14 +76,9 @@ class CronScheduleTests(TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             config = _service_config(root)
-            service = RuntimeService(config)
-            url = f"http://127.0.0.1:{service.server_address[1]}"
-            token = root / "ingress.token"
-            ready = threading.Event()
-            worker = threading.Thread(target=service.serve, kwargs={"ready_callback": lambda _: ready.set()})
-            worker.start()
-            try:
-                self.assertTrue(ready.wait(3))
+            with serving(config, ready_timeout=3) as service:
+                url = f"http://127.0.0.1:{service.server_address[1]}"
+                token = root / "ingress.token"
                 definition = _calendar("15 9 * * MON", "Asia/Shanghai", "2099-01-01T00:00:00Z")
                 definition["schedule"]["enabled"] = True
                 key = definition["schedule"]["id"]
@@ -99,9 +93,6 @@ class CronScheduleTests(TestCase):
                 )
                 self.assertTrue(updated["changed"])
                 self.assertEqual(updated["timezone"], "UTC")
-            finally:
-                service.begin_shutdown()
-                worker.join(5)
 
     def test_jitter_is_stable_across_reopen_and_survives_missed_slots(self):
         with TemporaryDirectory() as tmp:

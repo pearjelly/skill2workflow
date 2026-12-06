@@ -10,8 +10,8 @@ from unittest.mock import patch
 from skill2workflow import service
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.schedules import RecurringScheduleDispatcher
+from tests.support.runtime import serving
 from tests.test_approval_concurrency import _RecordingRuntime, _workflow
-from tests.test_recurring_schedule_write_lease import _running
 from tests.test_service import AUTH_TOKEN, _post_json, _service_config
 
 
@@ -61,7 +61,7 @@ class ServiceApprovalLeaseTests(TestCase):
                         raise AssertionError("request body barrier was not released")
                     return read_body(handler)
 
-                with _running(config) as runtime, ThreadPoolExecutor(max_workers=1) as pool, \
+                with serving(config, join_timeout=4) as runtime, ThreadPoolExecutor(max_workers=1) as pool, \
                         patch.object(service, "read_request_body", side_effect=pause):
                     runtime.control_plane.executor.connector_runtime = recorder
                     url = _url(runtime, waiting["run_id"])
@@ -112,7 +112,7 @@ class ServiceApprovalLeaseTests(TestCase):
             control, waiting = _waiting(config, recorder)
             replacement = RecurringScheduleDispatcher(config.state_dir, owner_id="replacement")
             before_write, proceed, attempting = threading.Event(), threading.Event(), threading.Event()
-            with _running(config) as runtime, ThreadPoolExecutor(max_workers=1) as pool:
+            with serving(config, join_timeout=4) as runtime, ThreadPoolExecutor(max_workers=1) as pool:
                 executor = runtime.control_plane.executor
                 executor.connector_runtime = recorder
                 write = getattr(executor.store, method)
@@ -153,7 +153,7 @@ class ServiceApprovalLeaseTests(TestCase):
                                                 (waiting["run_id"],)).fetchone()
                 self.assertEqual(ticket, None if method == "claim_execution" else ("active",))
             replacement.release()
-            with _running(config) as recovered:
+            with serving(config, join_timeout=4) as recovered:
                 recovered.control_plane.executor.connector_runtime = recorder
                 self.assertEqual(_post_json(_url(recovered, waiting["run_id"]), _decision(waiting), token=AUTH_TOKEN)[0], 200)
                 self.assertEqual(recorder.calls, ["effect_one"])
@@ -176,7 +176,7 @@ class ServiceApprovalLeaseTests(TestCase):
                 return result
 
             recorder.execute_connector = lose_lease
-            with _running(config) as runtime:
+            with serving(config, join_timeout=4) as runtime:
                 runtime.control_plane.executor.connector_runtime = recorder
                 response = _post_json(_url(runtime, second["run_id"]), _decision(second), token=AUTH_TOKEN)
                 self.assertEqual(response, (503, {"error": "service is not ready"}))
@@ -184,7 +184,7 @@ class ServiceApprovalLeaseTests(TestCase):
             pending = control.get_run(second["run_id"])
             self.assertEqual((pending["status"], pending["current_node"]), ("running", "effect_two"))
             replacement.release()
-            with _running(config):
+            with serving(config, join_timeout=4):
                 recovered = control.get_run(second["run_id"])
                 self.assertEqual((recovered["status"], recovered["current_node"]), ("interrupted", "effect_two"))
                 self.assertEqual(recorder.calls, ["effect_two"])

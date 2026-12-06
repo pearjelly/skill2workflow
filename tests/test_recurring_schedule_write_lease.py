@@ -8,7 +8,9 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow import service
-from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringScheduleStore
+from skill2workflow.schedules import RecurringScheduleDispatcher
+from tests.support.runtime import serving
+from tests.support.schedules import configured_recurring_store
 from tests.test_recurring_schedules import _recurring_definition
 from tests.test_schedule_trigger_key_admission import _seed_legacy_prefix
 from tests.test_service import AUTH_TOKEN, _delete_json, _get_json, _patch_json, _post_json, _put_json, _service_config
@@ -18,22 +20,8 @@ SCHEDULE_ID = "schedule_hourly_report"
 STARTS_AT = "2099-08-11T00:00:00Z"
 
 
-@contextmanager
-def _running(config):
-    ready = threading.Event()
-    runtime = service.RuntimeService(config)
-    thread = threading.Thread(target=runtime.serve,
-                              kwargs={"ready_callback": lambda _: ready.set()}, daemon=True)
-    thread.start()
-    try:
-        if not ready.wait(4):
-            raise AssertionError("runtime did not start")
-        yield runtime
-    finally:
-        runtime.begin_shutdown()
-        thread.join(4)
-        if thread.is_alive():
-            raise AssertionError("runtime did not stop")
+def _disabled_schedule():
+    return _recurring_definition(extra_schedule={"enabled": False, "starts_at": STARTS_AT})
 
 
 class RecurringScheduleWriteLeaseTests(TestCase):
@@ -77,10 +65,7 @@ class RecurringScheduleWriteLeaseTests(TestCase):
             "review": (_post_json, "", {}),
         }
         for name, (request, suffix, body) in operations.items():
-            with self.subTest(name=name), TemporaryDirectory() as tmp:
-                config = _service_config(Path(tmp))
-                store = RecurringScheduleStore(config.state_dir)
-                store.add(_recurring_definition(extra_schedule={"enabled": False, "starts_at": STARTS_AT}))
+            with self.subTest(name=name), configured_recurring_store(_service_config, _disabled_schedule()) as (config, store):
                 if name == "repair":
                     _seed_legacy_prefix(store)
                 if name == "review":
@@ -109,7 +94,7 @@ class RecurringScheduleWriteLeaseTests(TestCase):
                         raise AssertionError("body barrier was not released")
                     return read_body(handler)
 
-                with _running(config) as runtime, ThreadPoolExecutor(max_workers=1) as executor, \
+                with serving(config, join_timeout=4) as runtime, ThreadPoolExecutor(max_workers=1) as executor, \
                         patch.object(service, "read_request_body", side_effect=wait_for_takeover):
                     address = "http://{}:{}".format(*runtime.server_address)
                     origin = address + "/api/v1/recurring-schedules"
@@ -133,10 +118,7 @@ class RecurringScheduleWriteLeaseTests(TestCase):
                 replacement.release()
 
     def test_write_checks_lease_after_waiting_for_the_sqlite_writer(self):
-        with TemporaryDirectory() as tmp:
-            config = _service_config(Path(tmp))
-            store = RecurringScheduleStore(config.state_dir)
-            store.add(_recurring_definition(extra_schedule={"enabled": False, "starts_at": STARTS_AT}))
+        with configured_recurring_store(_service_config, _disabled_schedule()) as (config, store):
             before = store.get_edit_state(SCHEDULE_ID)
             operation_id = "schedop_" + "a" * 32
             body = {"schedule": {"interval_seconds": 120}, "expected_next_run_at": before["next_run_at"],
@@ -153,7 +135,7 @@ class RecurringScheduleWriteLeaseTests(TestCase):
                     raise AssertionError("body barrier was not released")
                 return read_body(handler)
 
-            with _running(config) as runtime, ThreadPoolExecutor(max_workers=1) as executor:
+            with serving(config, join_timeout=4) as runtime, ThreadPoolExecutor(max_workers=1) as executor:
                 original_connection = runtime.scheduler.dispatcher.store._connection
 
                 @contextmanager
@@ -186,10 +168,7 @@ class RecurringScheduleWriteLeaseTests(TestCase):
 
     def test_write_requires_the_original_recovered_lease_but_can_finish_a_graceful_drain(self):
         for mode in ("expired", "recovered", "drain"):
-            with self.subTest(mode=mode), TemporaryDirectory() as tmp:
-                config = _service_config(Path(tmp))
-                store = RecurringScheduleStore(config.state_dir)
-                store.add(_recurring_definition(extra_schedule={"enabled": False, "starts_at": STARTS_AT}))
+            with self.subTest(mode=mode), configured_recurring_store(_service_config, _disabled_schedule()) as (config, store):
                 before = store.get_edit_state(SCHEDULE_ID)
                 body = {"schedule": {"interval_seconds": 120}, "expected_next_run_at": before["next_run_at"],
                         "expected_revision": before["revision"]}
@@ -202,7 +181,7 @@ class RecurringScheduleWriteLeaseTests(TestCase):
                         raise AssertionError("body barrier was not released")
                     return read_body(handler)
 
-                with _running(config) as runtime, ThreadPoolExecutor(max_workers=1) as executor, \
+                with serving(config, join_timeout=4) as runtime, ThreadPoolExecutor(max_workers=1) as executor, \
                         patch.object(service, "read_request_body", side_effect=pause):
                     address = "http://{}:{}/api/v1/recurring-schedules/".format(*runtime.server_address) + SCHEDULE_ID
                     submitted = executor.submit(_patch_json, address, body, token=AUTH_TOKEN)

@@ -66,9 +66,9 @@ def serving_entry(config, *, ready_timeout=2):
 
 
 @contextmanager
-def serving(config_or_runtime):
+def serving(config_or_runtime, *, ready_timeout=4, join_timeout=5):
     runtime = config_or_runtime if isinstance(config_or_runtime, RuntimeService) else RuntimeService(config_or_runtime)
-    with _service_thread(runtime.serve, 4, 5, runtime):
+    with _service_thread(runtime.serve, ready_timeout, join_timeout, runtime):
         yield runtime
 
 

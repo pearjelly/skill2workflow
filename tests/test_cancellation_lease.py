@@ -16,7 +16,7 @@ from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringScheduleStore
 from skill2workflow.storage import ExecutionFencedError
 from tests.test_approval_concurrency import _RecordingRuntime
-from tests.test_recurring_schedule_write_lease import _running
+from tests.support.runtime import serving
 from tests.test_service import AUTH_TOKEN, _post_json, _service_config
 from tests.test_service_approval_lease import _decision, _take_over_behind_writer, _url, _waiting
 
@@ -42,7 +42,7 @@ class CancellationLeaseTests(TestCase):
                         raise AssertionError("request body barrier was not released")
                     return read_body(handler)
 
-                with _running(config) as runtime, ThreadPoolExecutor(max_workers=1) as pool, \
+                with serving(config, join_timeout=4) as runtime, ThreadPoolExecutor(max_workers=1) as pool, \
                         patch.object(service, "read_request_body", side_effect=pause):
                     url = _cancel_url(runtime, run_id)
                     request = pool.submit(_post_json, url, {}, token=AUTH_TOKEN)
@@ -82,7 +82,7 @@ class CancellationLeaseTests(TestCase):
             run_id = waiting["run_id"]
             replacement = RecurringScheduleDispatcher(config.state_dir, owner_id="replacement")
             entered, resume, attempted = threading.Event(), threading.Event(), threading.Event()
-            with _running(config) as runtime, ThreadPoolExecutor(max_workers=1) as pool:
+            with serving(config, join_timeout=4) as runtime, ThreadPoolExecutor(max_workers=1) as pool:
                 store = runtime.control_plane.executor.store
                 write, connect = store.request_cancellation, store._connection
                 writer_thread = None
@@ -124,7 +124,7 @@ class CancellationLeaseTests(TestCase):
             control, waiting = _waiting(config, recorder)
             run_id = waiting["run_id"]
             entered, resume = threading.Event(), threading.Event()
-            with _running(config) as runtime, ThreadPoolExecutor(max_workers=1) as pool:
+            with serving(config, join_timeout=4) as runtime, ThreadPoolExecutor(max_workers=1) as pool:
                 runtime.control_plane.executor.connector_runtime = recorder
                 store = runtime.control_plane.executor.store
                 save = store.save_execution

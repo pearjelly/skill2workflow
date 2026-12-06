@@ -167,7 +167,7 @@ class StateBackupTests(StateWorkspaceTestCase):
         state, backup = self.root / "state", self.root / "backup"
         _populate_state(state)
         with patch.object(backup_module, "_validate_database", wraps=_validate_database) as checked, patch.object(
-            backup_module, "canonical_json_checksum", wraps=backup_module.canonical_json_checksum,
+            backup_module, "inspect_workflow_document", wraps=backup_module.inspect_workflow_document,
         ) as digested:
             created = create_state_backup(state, backup)
         self.assertEqual(sorted(args.args[1] for args in checked.call_args_list),

@@ -1,5 +1,9 @@
 # 架构重构验收记录
 
+提交 `7311d80` 的 GitHub Actions 首次 20/20 通过，从 19:03:08 至 19:05:24 UTC 共 136 秒，较 297 秒基线缩短 54.2%。托管分支覆盖率为 83.264%（7,627/9,160）。97 份 JSON Schema、OpenAPI 和两份浏览器制品与上一快照逐字节一致。断网本地和托管的 wheel SHA-256 均为 `0855e4edf4a78d4aa508cb95c379884a6940cbc46249c065943f6fd101a69ba6`。两份范围回执、214 项包内摘要、26 份依赖与两种 SBOM 均已核对。[本次 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47688996750)
+
+三个草稿和工作流包比较 Schema 复用已发布的结构差异模型，移除 213 行重复 JSON。版本、标识符、内部引用、约束及导出文件字节均保持一致。干净源码可用 `python scripts/export_contracts.py --output-directory schemas` 生成原相对路径。运行边界、备份恢复与中断恢复烟测共享同一 HTTP 客户端，并保留 HTTP 错误的失败行为。计分目录较上一快照净减 130 行。本地执行 2,900 项，跳过 21 项，其余通过，用时 80.33 秒。Python 3.10 和 Linux 各通过 136 项。断网运行验收、操作员 Quickstart 和 Chromium 编辑器 Bundle 交接通过。
+
 提交 `0870307` 的 GitHub Actions 首次 20/20 通过，从 18:43:17 至 18:45:39 UTC 共 142 秒，较 297 秒基线缩短 52.2%。托管分支覆盖率为 83.253%（7,626/9,160）。97 份 Schema、OpenAPI 和两份浏览器制品逐字节一致。下载核对的 214 项包内摘要、26 份依赖及两份 SBOM 均匹配，托管与断网本地 wheel 的 SHA-256 均为 `0bf74f5957a6d496bf348d6779f3520616d6d82b4d39f07631c6da4dae1eafe0`。运行时和操作员回执均指向该 wheel。[本次 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47686986728)
 
 执行认领和取消在各自写事务中通过一次索引读取核对运行与票据，原路径各需两次。SQLite 和 PostgreSQL 共用作业事务准入及回执解码，PostgreSQL 继续使用行级 `SKIP LOCKED`。统一库与历史分库中，26 份操作回执和 23 张持久表逐字节一致。Python 源码净减 43 行。冻结版本地执行 2,899 项，跳过 21 项，其余通过，用时 80.10 秒。Python 3.10 与 Linux 各通过 245 项存储专项，真实 PostgreSQL 通过 32 项。离线快速启动、运行时资格和 Chromium 编辑器 Bundle 交接通过。

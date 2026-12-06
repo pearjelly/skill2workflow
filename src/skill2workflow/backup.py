@@ -31,11 +31,12 @@ from .persistence.windows import read_snapshot, validate_limit
 from .persistence import schema, snapshot_shapes
 from .security.safe_io import (existing_directory, file_identity, new_output_path, open_directory_fd, path_has_symlink_component,
                                read_stable_regular_file, regular_file_info, require_private_directory, stable_descriptor)
-from ._directory_publish import publish_directory, staged_directory
+from ._directory_publish import publish_directory, staged_directory, staged_member_path, write_staged_member
 from ._cursors import decode_cursor, encode_cursor
 from ._json_values import canonical_json_checksum, is_sha256, unique_json_object
 from ._sqlite_access import native_existing_file, sqlite_connection
-from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES as MAX_WORKFLOW_ARTIFACT_BYTES, read_workflow_artifact_bytes
+from .artifact_io import (MAX_WORKFLOW_ARTIFACT_BYTES as MAX_WORKFLOW_ARTIFACT_BYTES, inspect_workflow_document,
+                          read_workflow_artifact_bytes)
 from .state_layout import (
     CURRENT_STATE_LAYOUT_VERSION,
     LEGACY_STATE_LAYOUT_VERSION,
@@ -214,8 +215,13 @@ def _create_state_backup(state_dir, output_dir, now_epoch=None, *, online=False,
     if output.is_relative_to(source):
         raise ValueError("backup output directory must be outside the state directory")
     scheduler_synthesized = source_databases.get("scheduler.sqlite3", False) is None
-    members = dict.fromkeys(source_databases, "sqlite")
     with _publish_backup_directory(output, "backup output directory", "tmp") as staging:
+        entries = []
+
+        def capture(relative, kind, raw):
+            write_staged_member(staging, relative, raw)
+            entries.append({"path": relative, "kind": kind, "size_bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()})
+
         with ExitStack() as stack:
             # A unified WAL snapshot covers all three domains atomically.
             # Legacy split backups still require a stopped, fenced source.
@@ -241,19 +247,17 @@ def _create_state_backup(state_dir, output_dir, now_epoch=None, *, online=False,
             try:
                 with sqlite_connection(staging / catalog, mode="ro") as registry:
                     for relative, _ in _iter_workflow_artifact_records(registry):
-                        _write_private_member(staging, relative, _workflow_artifact_bytes(source, relative))
-                        members[relative] = "workflow_artifact"
+                        capture(relative, "workflow_artifact", _workflow_artifact_bytes(source, relative))
             except sqlite3.Error:
                 # Preserve the integrity diagnosis when the catalog cannot even be enumerated.
                 _validate_database(staging / catalog, catalog)
                 raise
             if source_layout in VERSIONED_LAYOUTS:
-                _write_private_member(staging, STATE_LAYOUT_MARKER, read_state_layout_marker_bytes(source / STATE_LAYOUT_MARKER))
-                members[STATE_LAYOUT_MARKER] = "state_layout"
+                capture(STATE_LAYOUT_MARKER, "state_layout", read_state_layout_marker_bytes(source / STATE_LAYOUT_MARKER))
             if include_workspace_files:
-                from .persistence.json_exchange import copy_workspace_files
-                members.update(copy_workspace_files(source, staging, preserve_bytes=True,
-                                                    follow_schedule_links=follow_schedule_links))
+                from .persistence.json_exchange import workspace_members
+                for member in workspace_members(source, preserve_bytes=True, follow_schedule_links=follow_schedule_links):
+                    capture(*member)
             if capture_locked is not None:
                 capture_locked()
             for database, identity in source_databases.items():
@@ -261,22 +265,23 @@ def _create_state_backup(state_dir, output_dir, now_epoch=None, *, online=False,
             if inspect_state_layout(source) != source_layout:
                 raise ValueError("source state layout changed during backup")
 
-        entries = [_manifest_entry(staging, path, kind) for path, kind in sorted(members.items())]
+        entries.extend(_manifest_entry(staging, path, "sqlite") for path in source_databases)
+        entries.sort(key=lambda item: item["path"])
         manifest = {
             "schema_version": BACKUP_SCHEMA_VERSION,
             "state_layout_version": source_layout,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "storage": "sqlite",
             "database_count": len(source_databases),
-            "workflow_artifact_count": sum(kind == "workflow_artifact" for kind in members.values()),
+            "workflow_artifact_count": sum(entry["kind"] == "workflow_artifact" for entry in entries),
             "scheduler_leases_cleared": True,
             "scheduler_database_synthesized": scheduler_synthesized,
             "files": entries,
         }
         if include_workspace_files:
             manifest.update(schema_version=WORKSPACE_BACKUP_SCHEMA_VERSION,
-                            local_schedule_count=sum(kind == "schedule" for kind in members.values()),
-                            connector_inventory="connectors.json" in members)
+                            local_schedule_count=sum(entry["kind"] == "schedule" for entry in entries),
+                            connector_inventory=any(entry["kind"] == "connectors" for entry in entries))
         _write_backup_manifest(staging / "manifest.json", manifest)
         verified = _verify_backup_directory(staging)
     return verified
@@ -610,20 +615,17 @@ def _initialize_empty_scheduler_database(path):
 def _iter_workflow_artifact_records(connection):
     """Stream validated artifact references in stable path order."""
 
-    rows = connection.execute(
-        "select artifact, checksum from workflow_versions order by artifact"
-    )
-    previous_path = None
-    for raw_path, raw_checksum in rows:
-        path = str(raw_path)
-        checksum = str(raw_checksum)
-        workflow_artifact_path(path)
-        if path == previous_path:
+    previous = None
+    for path, checksum in connection.execute("select artifact, checksum from workflow_versions order by artifact"):
+        if previous == (path, checksum):
             continue
+        workflow_artifact_path(path)
         if not is_sha256(checksum):
             raise ValueError("workflow record has an invalid checksum")
-        previous_path = path
-        yield path, checksum
+        if previous is not None and previous[0] == path:
+            raise ValueError("workflow artifact checksum does not match control state")
+        previous = path, checksum
+        yield previous
 
 
 def _workflow_artifact_bytes(root, relative):
@@ -642,23 +644,17 @@ def _verify_registered_workflows(root, connection, expected=None):
                 raise ValueError("backup workflow artifacts do not match control state")
             remaining.remove(relative)
         try:
-            document = json.loads(_workflow_artifact_bytes(root, relative).decode("utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            _, issue = inspect_workflow_document(_workflow_artifact_bytes(root, relative).decode("utf-8"), checksum)
+        except (OSError, UnicodeDecodeError) as error:
             raise ValueError("workflow artifact is not valid UTF-8 JSON") from error
-        if canonical_json_checksum(document) != checksum:
+        if issue == "invalid_json":
+            raise ValueError("workflow artifact is not valid UTF-8 JSON")
+        if issue:
             raise ValueError("workflow artifact checksum does not match control state")
         count += 1
     if remaining:
         raise ValueError("backup workflow artifacts do not match control state")
     return count
-
-
-def _write_private_member(root, relative, data):
-    _make_owner_only_parents(root, PurePosixPath(relative))
-    path = root / relative
-    with path.open("xb") as output:
-        output.write(data)
-    path.chmod(0o600)
 
 
 def _manifest_entry(root, relative, kind):
@@ -703,8 +699,7 @@ def _verify_backup_members(root, manifest, copy_from=None):
         relative = PurePosixPath(entry["path"])
         try:
             if copy_from is not None:
-                _make_owner_only_parents(root, relative)
-                _copy_backup_member(copy_from, relative, entry["size_bytes"], root / relative)
+                _copy_backup_member(copy_from, relative, entry["size_bytes"], staged_member_path(root, relative))
             _verify_backup_member(root, relative, entry)
         except ValueError as error:
             if copy_from is not None:
@@ -1086,14 +1081,6 @@ def _require_owner_only_parent_directories(
 ) -> None:
     for parent in relative.parents:
         require_private_directory(root / parent, "backup directory")
-
-
-def _make_owner_only_parents(root: Path, relative: PurePosixPath) -> None:
-    current = root
-    for part in relative.parts[:-1]:
-        current = current / part
-        current.mkdir(exist_ok=True)
-        current.chmod(0o700)
 
 
 def _require_regular_no_symlink(path: Path, label: str) -> None:

@@ -32,6 +32,24 @@ def staged_directory(destination: Path, suffix: str):
                 shutil.rmtree(path)
 
 
+def staged_member_path(root: Path, relative) -> Path:
+    """Create owner-only parents for a prevalidated relative path inside a private staging tree."""
+    path = root / relative
+    parent = root
+    for part in path.relative_to(root).parts[:-1]:
+        parent = parent / part
+        parent.mkdir(exist_ok=True)
+        parent.chmod(0o700)
+    return path
+
+
+def write_staged_member(root, relative, raw):
+    path = staged_member_path(root, relative)
+    with path.open("xb") as member:
+        member.write(raw)
+    path.chmod(0o600)
+
+
 def publish_directory(staged: Path, destination: Path, label: str) -> None:
     """Commit a staged directory on the same filesystem, or leave both names alone."""
     try:

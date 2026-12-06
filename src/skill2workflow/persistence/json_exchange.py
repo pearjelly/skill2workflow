@@ -10,7 +10,7 @@ from contextlib import closing, contextmanager, ExitStack
 from pathlib import Path
 
 from . import schema, snapshot_shapes
-from .._directory_publish import publish_directory, staged_directory
+from .._directory_publish import publish_directory, staged_directory, write_staged_member
 from ..models import is_local_run_id
 from .._sqlite_access import sqlite_connection
 from .._json_values import reject_constant, unique_json_object
@@ -74,7 +74,7 @@ def export_json(source, destination):
             for table in tables:
                 for row in db.execute(f'select * from "{table}"'):
                     write(["row", table, row])
-            for (relative,) in db.execute("select artifact from workflow_versions order by record_key"):
+            for (relative,) in db.execute("select artifact from workflow_versions group by artifact order by min(record_key)"):
                 if not _safe_artifact_reference(relative):
                     raise ValueError("invalid workflow artifact reference")
                 write(["artifact", relative, read_workflow_artifact(sealed/relative)])
@@ -142,13 +142,10 @@ def _restore_stream(root, stage, control):
                 db.execute(inserts[key], value)
             elif kind == "artifact" and _safe_artifact_reference(key):
                 relative = workflow_artifact_path(key)
-                path = stage/relative
-                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                with path.open("xb") as output:
-                    output.write(encode_workflow_artifact(value))
-                path.chmod(0o600)
+                write_staged_member(stage, relative, encode_workflow_artifact(value))
             elif kind in ("schedule", "connectors"):
-                _restore_file(stage, kind, key, value)
+                relative, _, raw = _workspace_member(kind, key, value)
+                write_staged_member(stage, relative, raw)
             else:
                 raise ValueError("invalid state exchange record")
         if "sqlite_sequence" in header[1]:
@@ -247,20 +244,17 @@ def validate_workspace_file(kind, key, raw):
     _workspace_value(kind, key, _decode_workspace_file(kind, raw))
 
 
-def copy_workspace_files(root, stage, *, preserve_bytes=False, follow_schedule_links=True):
-    """Restore local schedules and connector inventory into a private staging directory.
-
-    Byte-preserving SQLite copies materialize supported one-shot links. JSON
-    interchange reads plain files and writes their normalized representations.
-    """
-    members = {}
-    follow_links = preserve_bytes and follow_schedule_links
-    for kind, key, raw in _file_records(root, follow_schedule_links=follow_links):
+def workspace_members(root, *, preserve_bytes=False, follow_schedule_links=True):
+    """Yield each validated local member in its byte-preserving or JSON interchange form."""
+    for kind, key, raw in _file_records(root, follow_schedule_links=preserve_bytes and follow_schedule_links):
         document = (_decode_workspace_file(kind, raw) if preserve_bytes else
                     json.loads(raw, object_pairs_hook=unique_json_object))
-        path = _restore_file(stage, kind, key, document, raw=raw if preserve_bytes else None)
-        members[path.relative_to(stage).as_posix()] = kind
-    return members
+        yield _workspace_member(kind, key, document, raw if preserve_bytes else None)
+
+
+def copy_workspace_files(root, stage, *, preserve_bytes=False, follow_schedule_links=True):
+    for relative, _, raw in workspace_members(root, preserve_bytes=preserve_bytes, follow_schedule_links=follow_schedule_links):
+        write_staged_member(stage, relative, raw)
 
 
 def _workspace_value(kind, key, document):
@@ -273,18 +267,10 @@ def _workspace_value(kind, key, document):
     return document
 
 
-def _restore_file(stage, kind, key, document, *, raw=None):
-    document = _workspace_value(kind, key, document)
-    if kind == "schedule":
-        directory = stage / "schedules"
-        directory.mkdir(mode=0o700, exist_ok=True)
-        path = directory / (key + ".json")
-    else:
-        path = stage / key
-    with path.open("xb") as output:
-        output.write(raw if raw is not None else json.dumps(document, ensure_ascii=False, allow_nan=False).encode())
-    path.chmod(0o600)
-    return path
+def _workspace_member(kind, key, document, raw=None):
+    value = _workspace_value(kind, key, document)
+    relative = f"schedules/{key}.json" if kind == "schedule" else key
+    return relative, kind, raw if raw is not None else json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
 
 
 def _restore_legacy(root, stage, control):
