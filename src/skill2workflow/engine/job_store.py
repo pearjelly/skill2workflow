@@ -40,6 +40,17 @@ def _job(row):
 
 class JobQueue:
     """Shared idempotency, lease transitions, and public result encoding."""
+    @contextmanager
+    def _write(self):
+        with self._connections.connection() as db:
+            db.execute("begin immediate")
+            yield db
+
+    def claim(self, owner, count, lease, *, now=None):
+        rows = self._claim_rows(owner, count, lease, now=now)
+        return [{"job_id": key, "run_id": run, "operation": op, "request": json.loads(raw)}
+                for key, run, op, raw in rows]
+
     def get(self, job_id):
         with self._connections.connection() as db:
             return _job(db.execute(f"select {_PUBLIC} from worker_jobs where job_id=?", (job_id,)).fetchone())
@@ -162,20 +173,13 @@ class SQLiteJobQueue(JobQueue):
 
     def __init__(self, path):
         self._connections = SQLiteRuntimeConnections(path)
-        with self._connections.connection() as db:
-            db.execute("begin immediate")
+        with self._write() as db:
             schema.install(db, schema.JOBS)
-
-    @contextmanager
-    def _write(self):
-        with self._connections.connection() as db:
-            db.execute("begin immediate")
-            yield db
 
     def close(self):
         self._connections.close()
 
-    def claim(self, owner, count, lease, *, now=None):
+    def _claim_rows(self, owner, count, lease, *, now):
         with self._write() as db:
             epoch = time.time() if now is None else now
             rows = db.execute(
@@ -186,6 +190,4 @@ class SQLiteJobQueue(JobQueue):
                 "update worker_jobs set status='leased', owner=?, lease_until=? where job_id=?",
                 [(owner, epoch + lease, row[0]) for row in rows],
             )
-        return [{"job_id": key, "run_id": run, "operation": op, "request": json.loads(raw)}
-                for key, run, op, raw in rows]
-
+        return rows

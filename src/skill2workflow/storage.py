@@ -199,18 +199,13 @@ class SqliteRunStore(_SQLiteStore):
     def start_execution(
         self, state: RunState, owner_id: str, execution_id: str, *, trigger_fingerprint: str = "", execution_guard=None,
     ) -> None:
-        owner = _required_execution_value(owner_id, "owner")
-        execution = _required_execution_value(execution_id, "id")
+        ticket = _ticket_identity(owner_id, execution_id)
         with self._writer(execution_guard) as connection:
             _insert_sqlite_initial_run(connection, state, trigger_fingerprint)
             now = _utc_now()
             connection.execute(
-                """
-                insert into run_executions (
-                    run_id, owner_id, execution_id, status, claimed_at, updated_at
-                ) values (?, ?, ?, 'active', ?, ?)
-                """,
-                (state["run_id"], owner, execution, now, now),
+                "insert into run_executions(run_id,owner_id,execution_id,status,claimed_at,updated_at) values(?,?,?,'active',?,?)",
+                (state["run_id"], *ticket, now, now),
             )
 
     def start_trigger_run(self, state: RunState, trigger_fingerprint: str) -> None:
@@ -224,59 +219,43 @@ class SqliteRunStore(_SQLiteStore):
         self, run_id: str, owner_id: str, execution_id: str, *, expected_state: RunState,
         execution_guard: Optional[Callable[[], None]] = None, checkpoint: bool = False,
     ) -> None:
-        owner = _required_execution_value(owner_id, "owner")
-        execution = _required_execution_value(execution_id, "id")
+        ticket = _ticket_identity(owner_id, execution_id)
         expected_status = "interrupted" if checkpoint else "waiting"
         if (not isinstance(expected_state, dict) or expected_state.get("run_id") != run_id
                 or expected_state.get("status") != expected_status):
             raise ExecutionFencedError("execution ownership was fenced")
         expected_document = _encode_sqlite_run_state(expected_state)
         with self._writer(execution_guard) as connection:
-            run = connection.execute(
-                "select status, state_json from runs where run_id = ?", (run_id,)
-            ).fetchone()
-            if run is None:
-                raise FileNotFoundError(f"run not found: {run_id}")
-            if str(run[0]) != expected_status:
+            status, raw, previous = _run_ledger(connection, run_id, "run_executions")
+            if status != expected_status:
                 raise ExecutionFencedError("execution ownership was fenced")
             # A different request may have advanced to another waiting gate
             # since the caller loaded its decision. Never reclaim that newer
             # ticket with the old snapshot, even under the same service owner.
-            current_document = _encode_sqlite_run_state(_decode_sqlite_run_state(run[1], connection))
+            current_document = _encode_sqlite_run_state(_decode_sqlite_run_state(raw, connection))
             if current_document != expected_document:
                 raise ExecutionFencedError("execution ownership was fenced")
-            ticket = connection.execute(
-                "select status from run_executions where run_id = ?", (run_id,)
-            ).fetchone()
-            if ticket and str(ticket[0]) != ("interrupted" if checkpoint else "released"):
+            if previous is not None and previous != ("interrupted" if checkpoint else "released"):
                 raise ExecutionFencedError("execution ownership was fenced")
             now = _utc_now()
-            connection.execute(_TICKET_UPSERT, (run_id, owner, execution, "active", now, now))
+            connection.execute(_TICKET_UPSERT, (run_id, *ticket, "active", now, now))
 
     def save_execution(
         self, state: RunState, owner_id: str, execution_id: str, *,
         execution_guard: Optional[Callable[[], None]] = None,
     ) -> None:
-        owner = _required_execution_value(owner_id, "owner")
-        execution = _required_execution_value(execution_id, "id")
+        ticket = _ticket_identity(owner_id, execution_id)
         with self._writer(execution_guard) as connection:
-            cancellation = _active_ticket(connection, state["run_id"], owner, execution, read_cancellation=True)
+            cancellation = _active_ticket(connection, state["run_id"], *ticket, read_cancellation=True)
             _save_cancellable_checkpoint(connection, state, cancellation)
             status = str(state.get("status", ""))
             ticket_status = "active" if status in {"created", "running"} else "released"
-            connection.execute(
-                """
-                update run_executions set status = ?, updated_at = ?
-                where run_id = ? and owner_id = ? and execution_id = ? and status = 'active'
-                """,
-                (ticket_status, _utc_now(), state["run_id"], owner, execution),
-            )
+            _update_active_ticket(connection, state["run_id"], ticket_status, ticket)
 
     def ensure_execution_active(self, run_id: str, owner_id: str, execution_id: str) -> None:
-        owner = _required_execution_value(owner_id, "owner")
-        execution = _required_execution_value(execution_id, "id")
+        ticket = _ticket_identity(owner_id, execution_id)
         with self._connection() as connection:
-            _active_ticket(connection, run_id, owner, execution)
+            _active_ticket(connection, run_id, *ticket)
 
     def recover_interrupted(self, current_owner: str, max_items: int = None) -> List[RunState]:
         recovered, _processed = self.recover_interrupted_batch(
@@ -305,11 +284,8 @@ class SqliteRunStore(_SQLiteStore):
                 return "unconfirmed"  # Never release a ticket on ambiguous evidence.
             if outcome == "interrupted":
                 _upsert_sqlite_state(db, _interrupt_state(saved))
-                db.execute("update run_cancellations set status = 'applied', applied_at = ? "
-                           "where run_id = ? and status = 'requested'", (_utc_now(), run_id))
-            db.execute("update run_executions set status = ?, updated_at = ? "
-                       "where run_id = ? and owner_id = ? and execution_id = ? and status = 'active'",
-                       ("released" if outcome == "waiting" else "interrupted", _utc_now(), run_id, owner, row[0]))
+                _apply_cancellation(db, run_id)
+            _update_active_ticket(db, run_id, "released" if outcome == "waiting" else "interrupted", (owner, row[0]))
             return outcome
 
     def recover_interrupted_batch(
@@ -326,20 +302,11 @@ class SqliteRunStore(_SQLiteStore):
                 processed += 1
                 state = _decode_sqlite_run_state(raw_state, connection)
                 if str(state.get("status", "")) not in {"created", "running"}:
-                    connection.execute(
-                        "update run_executions set status = 'released', updated_at = ? where run_id = ?",
-                        (_utc_now(), str(run_id)),
-                    )
+                    _update_active_ticket(connection, run_id, "released")
                     continue
                 interrupted = _interrupt_state(state)
                 _upsert_sqlite_state(connection, interrupted)
-                connection.execute(
-                    """
-                    update run_executions set status = 'interrupted', updated_at = ?
-                    where run_id = ? and status = 'active'
-                    """,
-                    (_utc_now(), str(run_id)),
-                )
+                _update_active_ticket(connection, run_id, "interrupted")
                 _apply_cancellation(connection, run_id)
                 recovered.append(interrupted)
         return recovered, processed
@@ -932,28 +899,12 @@ class SqliteRunStore(_SQLiteStore):
 
     def request_cancellation(self, run_id: str, *, execution_guard: Optional[Callable[[], None]] = None, on_request=None):
         with self._writer(execution_guard) as connection:
-            row = connection.execute(
-                "select state_json from runs where run_id = ?", (run_id,)
-            ).fetchone()
-            if row is None:
-                raise FileNotFoundError(f"run not found: {run_id}")
-            state = _decode_sqlite_run_state(row[0], connection)
+            _, raw, existing = _run_ledger(connection, run_id, "run_cancellations")
+            state = _decode_sqlite_run_state(raw, connection)
             status = str(state.get("status", ""))
-            existing = connection.execute(
-                "select status from run_cancellations where run_id = ?", (run_id,)
-            ).fetchone()
-            if status == "cancelled":
-                if existing and str(existing[0]) != "applied":
-                    connection.execute(
-                        "update run_cancellations set status = 'applied', applied_at = ? where run_id = ?",
-                        (_utc_now(), run_id),
-                    )
-                if on_request:
-                    on_request(connection, state)
-                return state, False
             if status in {"completed", "failed", "interrupted"}:
                 raise ValueError(f"run {run_id} is already {status}")
-            newly_requested = existing is None
+            newly_requested = status != "cancelled" and existing is None
             if newly_requested:
                 connection.execute(
                     """
@@ -965,13 +916,11 @@ class SqliteRunStore(_SQLiteStore):
             if status == "waiting":
                 state = _cancel_state(state)
                 _save_waiting_terminal_state(connection, state)
-                connection.execute(
-                    "update run_cancellations set status = 'applied', applied_at = ? where run_id = ?",
-                    (_utc_now(), run_id),
-                )
-            else:
-                state = dict(state)
-                state["status"] = "cancel_requested"
+            elif status != "cancelled":
+                state = dict(state, status="cancel_requested")
+            if status == "waiting" or (status == "cancelled" and existing not in (None, "applied")):
+                connection.execute("update run_cancellations set status='applied', applied_at=? where run_id=?",
+                                   (_utc_now(), run_id))
             if on_request:
                 on_request(connection, state)
             return state, newly_requested
@@ -2043,6 +1992,26 @@ def _audit_digest(sequence: int, previous_digest: str, payload: Dict[str, object
     return hashlib.sha256(material).hexdigest()
 
 
+def _run_ledger(db, run_id, ledger):
+    """Read the named run and its optional ticket in the admitting writer transaction."""
+    row = db.execute(f"""select r.status, r.state_json,
+                            case when t.run_id is not null then coalesce(t.status,'') end
+                         from runs r left join {ledger} t using(run_id) where r.run_id=?""", (run_id,)).fetchone()
+    if row is None:
+        raise FileNotFoundError(f"run not found: {run_id}")
+    return row
+
+
+def _ticket_identity(owner, execution):
+    return _required_execution_value(owner, "owner"), _required_execution_value(execution, "id")
+
+
+def _update_active_ticket(db, run_id, status, ticket=()):
+    owner = " and owner_id=? and execution_id=?" if ticket else ""
+    db.execute("update run_executions set status=?, updated_at=? where run_id=? and status='active'" + owner,
+               (status, _utc_now(), run_id, *ticket))
+
+
 def _active_ticket(db, run_id, owner, execution, *, read_cancellation=False):
     projection = ("c.status from run_executions e left join run_cancellations c using(run_id)"
                   if read_cancellation else "1 from run_executions e")
@@ -2635,10 +2604,7 @@ def validate_run_checkpoints(db):
 def _save_waiting_terminal_state(connection, state: RunState) -> None:
     """Save the authoritative terminal state and fence an unsaved resume."""
     _upsert_sqlite_state(connection, state)
-    connection.execute(
-        "update run_executions set status = 'released', updated_at = ? where run_id = ? and status = 'active'",
-        (_utc_now(), state["run_id"]),
-    )
+    _update_active_ticket(connection, state["run_id"], "released")
 
 
 _OVERLAY_DEFAULTS = {key: value for key, value in OVERLAY_DEFAULTS.items() if key != "error"}

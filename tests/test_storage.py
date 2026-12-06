@@ -49,6 +49,29 @@ def _run_state(run_id, status, *, workflow="workflow_storage", node="end", event
 
 
 class StorageTests(StateWorkspaceTestCase):
+    def test_ticket_claim_and_cancellation_admit_the_run_and_its_ledger_in_one_read(self):
+        store = SqliteRunStore(self.root)
+        run_id = "run_ledger"
+        state = _run_state(run_id, "waiting")
+        store.save(state)
+        for ledger, action in (
+            ("run_executions", lambda: store.claim_execution(run_id, "owner", "ticket", expected_state=state)),
+            ("run_cancellations", lambda: store.request_cancellation(run_id)),
+        ):
+            with self.subTest(ledger=ledger):
+                statements = []
+                with store._connection() as connection:
+                    connection.set_trace_callback(statements.append)
+                try:
+                    action()
+                finally:
+                    connection.set_trace_callback(None)
+                admission = [sql.lower() for sql in statements if sql.strip().lower().startswith("select")
+                             and ("from runs " in sql.lower() or "from " + ledger + " " in sql.lower())]
+                self.assertEqual(len(admission), 1, admission)
+                self.assertIn("join " + ledger, admission[0])
+        self.assertEqual(store.load(run_id)["status"], "cancelled")
+
     def test_complete_run_listing_keeps_only_current_checkpoint_and_rejects_corruption(self):
         import weakref
         from skill2workflow import storage
