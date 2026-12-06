@@ -1,11 +1,42 @@
 import threading
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import TestCase
+from unittest.mock import patch
+
+import anyio
+from anyio.from_thread import start_blocking_portal
 
 from skill2workflow.adapters.http import request_bytes
+from skill2workflow.engine import io_window
 
 
 class PooledHTTPTests(TestCase):
+    def test_interrupt_cancels_an_admitted_request_before_leaving_the_io_window(self):
+        admitted, stopped = threading.Event(), threading.Event()
+
+        async def hold_request(*args):
+            admitted.set()
+            try:
+                await anyio.sleep_forever()
+            finally:
+                stopped.set()
+
+        with start_blocking_portal() as portal, ExitStack() as patches:
+            start_task = portal.start_task_soon
+
+            def interrupt_wait_after_admission(*args):
+                future = start_task(*args)
+                self.assertTrue(admitted.wait(2))
+                patches.enter_context(patch.object(future, "result", side_effect=KeyboardInterrupt))
+                return future
+
+            with patch.object(portal, "start_task_soon", interrupt_wait_after_admission):
+                with io_window.bind(("waiting-run",), None, lambda: False), self.assertRaises(KeyboardInterrupt):
+                    io_window.request(portal, hold_request, "POST", "http://127.0.0.1/", {}, None, 30, 32, None)
+            self.assertTrue(stopped.wait(2))
+            self.assertNotIn("waiting-run", io_window._waiters)
+
     def test_keepalive_without_cookie_replay(self):
         calls = []
 

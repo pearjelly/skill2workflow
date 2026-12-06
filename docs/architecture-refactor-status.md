@@ -1,5 +1,13 @@
 # 架构重构验收记录
 
+提交 `85964c9` 在注册外部连接器时生成一次脱敏策略，读取保留独立可变副本。128 次读取由扫描 128 次降至零。445 组清单和完整库存，以及统一与历史分库 SQLite、真实 PostgreSQL 17 的运行与审计结果逐字节一致。生产源码净减 67 行。核心代码为 45,971 行，五目录共 133,436 行，较计划基线净减 5,759 行 Python 源码，三项规模门槛均有差距。
+
+该版本地全量执行 2,945 项，29 项条件跳过，其余通过，用时 89.57 秒，分支覆盖率 83.551%（7,670/9,180）。Python 3.10 及 Linux 各通过 147 项专项，真实 PostgreSQL 17 通过 41 项。首次托管运行用时 121 秒，19 项通过，Python 3.12 的 Bundle 中断演练在发送 SIGINT 后等待 8 秒超时，覆盖汇总跳过。发行包、安装态浏览器、真实 PostgreSQL 和 Docker 作业通过。托管与两种本地 Python 的离线 wheel、215 项包内摘要、26 份依赖、两种 SBOM、两份资格回执及 97 份 Schema 核对一致。wheel SHA-256 为 `c80ee65a1f9ef63818a74643d6bf27493997082935f3b54589ffcd9a2e291324`。[首次托管运行](https://github.com/pearjelly/skill2workflow/actions/runs/47707462316/attempts/1) · [失败作业](https://github.com/pearjelly/skill2workflow/actions/runs/47707462316/job/146265276209)
+
+相同提交重跑失败分片和覆盖汇总，两项通过，用时 95 秒。从首次创建至重跑完成共 427 秒。单独的真实 HTTP 对照将传输超时设为 30 秒并保持响应未发送，两版在收到 SIGINT 后均于 0.1 秒内退出。另一个可控制的测试复现了调用方中断后已启动的 AnyIO 工作仍继续运行，修正后会取消该请求。托管首次超时的原始根因仍待定位。[重跑记录](https://github.com/pearjelly/skill2workflow/actions/runs/47707462316/attempts/2)
+
+同机交替五对运行时基准在两版均通过。候选中位数为 1,360.9 runs/s，持续提交后的 100 行快照为 0.46954 ms，空载调度检测为 0.00879 ms。两轮真实 HTTP 接入为 1,328.3–1,448.2 次/秒，读取和取消 P99 分别至多 4.12 和 14.26 ms，零次 429。
+
 提交 `9c8dfba` 的 GitHub Actions 首次 21/21 通过，从 21:50:39 至 21:53:05 UTC 共 146 秒，较 297 秒基线缩短 50.8%。托管分支覆盖率为 83.431%（7,674/9,198）。核对了托管与两种本地 Python 离线构建的 wheel、215 项包内摘要、26 份依赖、两种 SBOM 和两份资格回执。wheel SHA-256 为 `3d222643a193b16981daccadab452c8facae67b24f10e482cebea2fb6d79262e`。97 份 Schema、OpenAPI 和两份浏览器制品与前一提交逐字节一致。[本次 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47706379620) · [分支覆盖率](https://github.com/pearjelly/skill2workflow/actions/runs/47706379620/job/146262412136)
 
 提交 `9c8dfba` 对已完成触发请求的回执只解码一次。64 KiB 的实际回执由解码 128 KiB 降为 64 KiB。统一与历史分库 SQLite 以及真实 PostgreSQL 的 15 类历史记录回执逐字节一致，含重复键、指纹不符、损坏记录及历史状态。

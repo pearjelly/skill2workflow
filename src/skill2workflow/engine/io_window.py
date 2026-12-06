@@ -56,6 +56,9 @@ def request(portal, action, method, url, headers, body, timeout, limit, sse_id):
     except CancelledError:
         raise ConnectorCancelled("workflow cancelled") from None
     finally:
+        # An interrupted caller can leave the provider response outstanding.
+        if not future.done():
+            future.cancel()
         with _lock:
             for key in keys:
                 _waiters[key].discard(future)

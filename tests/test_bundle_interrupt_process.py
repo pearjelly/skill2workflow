@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 
+from scripts.skill2workflow_testing.service import _timeout_state
 from skill2workflow import storage as run_storage
 from skill2workflow.bundles import create_workflow_bundle
 from skill2workflow.compiler import compile_ir_to_workflow
@@ -78,7 +79,13 @@ class BundleInterruptProcessTests(TestCase):
                         before = command(*decide, "--outcome-only")
                         self.assertEqual(json.loads(before)["status"], "recorded")
                         child.send_signal(stop)
-                        out, err = child.communicate(timeout=8)
+                        try:
+                            out, err = child.communicate(timeout=8)
+                        except subprocess.TimeoutExpired as error:
+                            hint = b"--outcome-only" in (error.stderr or b"")
+                            print(f"bundle decision stop timeout: {_timeout_state(child)} outcome_hint_written={hint}",
+                                  file=sys.stderr, flush=True)
+                            raise
                         cooperative = stop == signal.SIGINT
                         self.assertEqual((child.returncode, out), (130 if cooperative else -stop, ""))
                         if cooperative:
