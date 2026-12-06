@@ -151,6 +151,22 @@ def check_parent_approval(test, control, first, second):
     test.assertEqual(sorted(result.get('votes_recorded', 0) for result in results), [1, 2], results)
     test.assertEqual(control.get_run(retry['run_id'])['status'], 'completed')
 
+    # A vote receipt must identify the same gate visit in the SQL index and the event.
+    for ordinal, field in ((sequence, "timestamp"), (sequence + 1, "node_id")):
+        with test.subTest(ordinal=ordinal, field=field):
+            with control.executor.store._connection() as db:
+                key = (run_id, ordinal)
+                old = db.execute(f"select {field} from run_events where run_id=? and sequence=?", key).fetchone()[0]
+                db.execute(f"update run_events set {field}=? where run_id=? and sequence=?", ("private-alternate", *key))
+            try:
+                test.assertEqual(second.get(vote_path).status_code, 401)
+                damaged = second.get(vote_path, headers=admin)
+                test.assertEqual((damaged.status_code, damaged.json()), (503, {"error": "approval unavailable"}))
+            finally:
+                with control.executor.store._connection() as db:
+                    db.execute(f"update run_events set {field}=? where run_id=? and sequence=?", (old, *key))
+    test.assertIs(second.get(vote_path, headers=admin).json()["recorded_approved"], True)
+
 
 class ActiveGateAPITests(TestCase):
     def test_grouped_form_quorum_through_parent_api(self):

@@ -433,16 +433,7 @@ class SqliteRunStore(_SQLiteStore):
                 raise FileNotFoundError(f"run not found: {run_id}")
             if tuple(row[:5]) != tuple(row[8:13]):
                 raise ValueError("SQLite run detail projection is inconsistent")
-            event_rows = connection.execute(
-                """
-                select sequence, event_type, node_id, timestamp, payload_json
-                from run_events
-                where run_id = ?
-                order by sequence desc
-                limit ?
-                """,
-                (str(run_id), max_events),
-            ).fetchall()
+            event_rows = _event_tail(connection, str(run_id), max_events)
             if waiting_workflow and row[3] == "waiting":
                 state = _read_checkpoint(connection, run_id, reject_duplicates=include_input,
                                          unavailable="saved gate state unavailable")
@@ -460,25 +451,16 @@ class SqliteRunStore(_SQLiteStore):
         total = row[5]
         if not isinstance(total, int) or total < 0:
             raise ValueError("SQLite run event projection is inconsistent")
-        expected_count = min(total, max_events)
-        if len(event_rows) != expected_count:
-            raise ValueError("SQLite run event projection is inconsistent")
+        invalid = "SQLite run event projection is inconsistent"
         events = []
-        for index, (sequence, event_type, node_id, timestamp, payload_json) in enumerate(reversed(event_rows)):
-            if sequence != total - expected_count + index + 1:
-                raise ValueError("SQLite run event projection is inconsistent")
+        for _, kind, node, stamp, payload in _chronological_rows(event_rows, total, max_events, invalid):
             try:
-                event = json.loads(str(payload_json))
-            except (TypeError, ValueError, json.JSONDecodeError) as error:
+                event = json.loads(str(payload))
+            except (TypeError, ValueError) as error:
                 raise ValueError("SQLite run event is not valid JSON") from error
-            if not isinstance(event, dict):
-                raise ValueError("SQLite run event projection is inconsistent")
-            if (event_type, node_id, timestamp) != (
-                _event_value(event, 'type', 'event'),
-                _event_value(event, 'node_id', ''),
-                _event_value(event, 'timestamp', ''),
-            ):
-                raise ValueError("SQLite run event projection is inconsistent")
+            if not isinstance(event, dict) or (kind, node, stamp) != (
+                    _event_value(event, "type", "event"), _event_value(event, "node_id", ""), _event_value(event, "timestamp", "")):
+                raise ValueError(invalid)
             events.append(event)
         snapshot = {
             **_run_summary_from_row(row),
@@ -524,25 +506,13 @@ class SqliteRunStore(_SQLiteStore):
                 raise ValueError(inconsistent)
             if waiting_sequence >= total:
                 return None
-            rows = connection.execute(
-                """
-                select sequence,
-                       case when event_type in ('human_gate_waiting', 'human_gate_resumed') then event_type end,
-                       case when length(cast(node_id as blob)) <= ? then node_id end,
-                       case when length(cast(timestamp as blob)) <= ? then timestamp end,
-                       case when event_type in ('human_gate_waiting', 'human_gate_resumed')
-                             and length(cast(payload_json as blob)) <= ? then payload_json end
-                from run_events where run_id = ? and sequence in (?, ?) order by sequence
-                """,
-                (_MAX_APPROVAL_EVENT_BYTES, _MAX_APPROVAL_EVENT_BYTES, _MAX_APPROVAL_EVENT_BYTES,
-                 run_id, waiting_sequence, waiting_sequence + 1),
-            ).fetchall()
+            rows = gate_event_rows(connection, run_id, waiting_sequence, waiting_sequence + 1, "human_gate_resumed").fetchall()
         if [row[0] for row in rows] != [waiting_sequence, waiting_sequence + 1]:
             raise ValueError(inconsistent)
         if [row[1] for row in rows] != ["human_gate_waiting", "human_gate_resumed"]:
             return None
 
-        waiting, resumed = (_checked_indexed_event(row, inconsistent, default=None) for row in rows)
+        waiting, resumed = (checked_indexed_event(row, inconsistent, default=None) for row in rows)
         if not waiting["node_id"] or waiting["node_id"] != resumed["node_id"]:
             return None
         approved = resumed.get("approved")
@@ -579,25 +549,9 @@ class SqliteRunStore(_SQLiteStore):
             if before_sequence is not None and before_sequence > total + 1:
                 raise EventCursorError("event cursor outside current run; inspect the latest page")
             upper = total if before_sequence is None else before_sequence - 1
-            # Keep both queries index seeks (no OFFSET or scan for matching types).
-            # Apply size guards in the select list, never skip a bad row in WHERE.
-            bound = "" if before_sequence is None else " and sequence < ?"
-            params = (run_id, limit) if before_sequence is None else (run_id, before_sequence, limit)
-            rows = db.execute("""
-                select sequence,
-                       case when length(cast(event_type as blob)) <= 65536 then event_type end,
-                       case when length(cast(node_id as blob)) <= 65536 then node_id end,
-                       case when length(cast(timestamp as blob)) <= 65536 then timestamp end,
-                       case when length(cast(payload_json as blob)) <= 65536 then payload_json end
-                from run_events where run_id = ?
-                """ + bound + " order by sequence desc limit ?", params).fetchall()
-        if len(rows) != min(upper, limit):
-            raise ValueError(invalid)
-        events = []
-        for sequence, row in enumerate(reversed(rows), start=upper - len(rows) + 1):
-            if sequence != row[0]:
-                raise ValueError(invalid)
-            events.append((sequence, _checked_indexed_event(row, invalid, default="")))
+            rows = _event_tail(db, run_id, limit, before=before_sequence, columns=_PAGE_EVENT_COLUMNS)
+        events = [(row[0], checked_indexed_event(row, invalid, default=""))
+                  for row in _chronological_rows(rows, upper, limit, invalid)]
         if (check_terminal_node and status == "failed" and events and events[-1][0] == total
                 and events[-1][1].get("type") == "run_failed"
                 and (not isinstance(current_node, str) or not current_node or events[-1][1].get("node_id") != current_node)):
@@ -1707,7 +1661,43 @@ def _audit_page_from_connection(
 _AUDIT_INDEX_FIELDS = (("type", "event"), ("workflow_id", ""), ("workflow_version", ""), ("run_id", ""), ("timestamp", ""))
 
 
-def _checked_indexed_event(row, error, *, default):
+_EVENT_COLUMNS = ("event_type", "node_id", "timestamp", "payload_json")
+
+
+def _bounded_event_columns(limit, predicate=""):
+    return ", ".join(f"case when {predicate}length(cast({column} as blob)) <= {limit} then {column} end"
+                     for column in _EVENT_COLUMNS)
+
+
+_DETAIL_EVENT_COLUMNS = ", ".join(_EVENT_COLUMNS)
+_PAGE_EVENT_COLUMNS = _bounded_event_columns(65536)
+_GATE_EVENT_COLUMNS = _bounded_event_columns(_MAX_APPROVAL_EVENT_BYTES, "event_type in ('human_gate_waiting', ?) and ")
+
+
+def gate_event_rows(db, run_id, first, last, decision_kind):
+    """Seek one visit without transferring documents or metadata from unrelated events."""
+    return db.execute(f"select sequence, {_GATE_EVENT_COLUMNS} from run_events "
+                      "where run_id = ? and sequence between ? and ? order by sequence",
+                      (decision_kind,) * len(_EVENT_COLUMNS) + (run_id, first, last))
+
+
+def _event_tail(db, run_id, limit, *, before=None, columns=_DETAIL_EVENT_COLUMNS):
+    # The latest tail is intentionally unconstrained by the summary count: excess durable rows must be detected.
+    bound, args = ("", ()) if before is None else (" and sequence < ?", (before,))
+    return db.execute(f"select sequence, {columns} from run_events where run_id = ?{bound} order by sequence desc limit ?",
+                      (run_id, *args, limit)).fetchall()
+
+
+def _chronological_rows(rows, upper, limit, error):
+    if len(rows) != min(upper, limit):
+        raise ValueError(error)
+    for sequence, row in enumerate(reversed(rows), upper - len(rows) + 1):
+        if sequence != row[0]:
+            raise ValueError(error)
+        yield row
+
+
+def checked_indexed_event(row, error, *, default):
     """Prove a bounded event document agrees with its separately indexed fields."""
     _, kind, node, stamp, payload = row
     if not isinstance(kind, str) or not kind or not all(isinstance(v, str) for v in (node, stamp, payload)):

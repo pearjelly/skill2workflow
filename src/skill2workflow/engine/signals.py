@@ -1,11 +1,10 @@
 """Transactionally record one authenticated vote against a particular gate visit."""
 import json
 
-from .._json_values import unique_json_object
 from ..domain.api import GateVote, RunApproval, TopologyNode
 from .._json_values import json_equal
 from ..input_schema import validate_trigger_input
-from ..storage import ExecutionFencedError, _decode_sqlite_run_state, _upsert_sqlite_state
+from ..storage import ExecutionFencedError, _decode_sqlite_run_state, _upsert_sqlite_state, checked_indexed_event, gate_event_rows
 from ..triggers import normalize_trigger_input
 
 
@@ -73,20 +72,16 @@ def recorded_vote(store, run_id, sequence, actor):
             raise FileNotFoundError("run not found")
         # A gate admits at most 128 distinct voters. Each event is compact,
         # and the next non-vote event ends this visit.
-        rows = db.execute("""
-            select sequence, event_type,
-                case when event_type in ('human_gate_waiting','gate_vote_recorded')
-                          and length(cast(payload_json as blob)) <= 16384 then payload_json end
-            from run_events where run_id=? and sequence between ? and ? order by sequence
-        """, (run_id, sequence, sequence + 128))
+        rows = gate_event_rows(db, run_id, sequence, sequence + 128, "gate_vote_recorded")
         node_id = None
-        for expected, (ordinal, kind, raw) in enumerate(rows, sequence):
+        for expected, row in enumerate(rows, sequence):
+            ordinal, kind = row[:2]
             if ordinal != expected:
                 raise ValueError("inconsistent approval event sequence")
             if kind != ("human_gate_waiting" if ordinal == sequence else "gate_vote_recorded"):
                 break
-            event = json.loads(raw, object_pairs_hook=unique_json_object)
-            if event["type"] != kind or not isinstance(event["node_id"], str) or not event["node_id"]:
+            event = checked_indexed_event(row, "invalid approval event", default="")
+            if not event["node_id"]:
                 raise ValueError("invalid approval event")
             if ordinal == sequence:
                 node_id = event["node_id"]

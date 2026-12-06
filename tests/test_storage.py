@@ -49,6 +49,19 @@ def _run_state(run_id, status, *, workflow="workflow_storage", node="end", event
 
 
 class StorageTests(StateWorkspaceTestCase):
+    def test_legacy_detail_tail_preserves_index_coercion_while_cursor_pages_require_typed_events(self):
+        from tests.support.storage_layout import split_layout
+        split_layout(self.root)
+        store = SqliteRunStore(self.root)
+        self.addCleanup(store._runtime.close)
+        rid = "run_legacy"
+        events = [{"node_id": 7, "timestamp": None}, {"type": "step", "node_id": "end"}]
+        store.save(_run_state(rid, "completed", events=events))
+        self.assertEqual(store.get_run_detail_projection(rid, 2)["events"], events)
+        self.assertEqual(store.read_event_window(rid, limit=1)[-1], [(2, events[1])])
+        with self.assertRaisesRegex(ValueError, "^run event page unavailable$"):
+            store.read_event_window(rid, limit=2)
+
     def test_registry_snapshot_keeps_counts_workflows_and_audit_at_one_commit(self):
         root = self.root / "state"
         writer = SqliteControlStore(root)
