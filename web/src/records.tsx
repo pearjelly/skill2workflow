@@ -2,6 +2,21 @@ import { useMemo, useRef, useState } from "preact/hooks";
 import { indexRows, type DisplayRow, type Row } from "./record-index";
 export { text, type Row } from "./record-index";
 
+export const runColumns = ["run_id", "workflow_id", "status", "current_node"] as const;
+export const workflowColumns = ["workflow_id", "version", "status"] as const;
+export const auditColumns = ["type", "workflow_id", "run_id", "timestamp"] as const;
+
+export function RecordTabs<K extends string>({ views, value, change }: {
+  views: Record<K, { title?: string; columns: readonly string[] }>; value: K; change: (key: K) => void;
+}) {
+  return <>{(Object.keys(views) as K[]).map(key => (
+    <button key={key} aria-pressed={key === value} onClick={() => change(key)}>{views[key].title ?? key}</button>
+  ))}</>;
+}
+export function Json({ data }: { data: unknown }) {
+  return <pre class="studio-json">{JSON.stringify(data, null, 2)}</pre>;
+}
+
 export function RecordFilter({ label, change }: { label: string; change: (value: string) => void }) {
   const publish = (value: string) => change(value.trim().toLowerCase());
   return <input type="search" aria-label={label} placeholder={label}

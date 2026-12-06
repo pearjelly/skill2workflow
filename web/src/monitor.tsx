@@ -16,6 +16,9 @@ import { Operator } from "./operator";
 
 import { readSnapshot, SnapshotRecords } from "./snapshot";
 
+import { useReads } from "./use-reads";
+import { Select } from "./select";
+
 export function Monitor({ role }: { role: import("./client").WorkspaceRole }) {
   const [topology, setTopology] = useState<PublishedTopology | null>(null);
   const [gate, setGate] = useState<RunApproval["gate"]>(null);
@@ -30,112 +33,73 @@ export function Monitor({ role }: { role: import("./client").WorkspaceRole }) {
   const live = source === "live";
   const [local, setLocal] = useState<Snapshot | null>(null);
   const upload = useRef(0);
-  useEffect(() => {
-    const abort = new AbortController();
+  useReads([refresh, source, local], setError, (signal, receive) => {
     setError("");
-    if (source === "file") {
-      setSnapshot(local);
-      return;
-    }
-    request<Snapshot>(
-      live
-        ? "/api/v1/control-snapshot"
-        : "../examples/control-plane-snapshot.json",
-      undefined,
-      abort.signal,
-    )
-      .then((result) => {
-        if (!abort.signal.aborted) setSnapshot(readSnapshot(result));
-      })
-      .catch((e) => {
-        if (!abort.signal.aborted) setError(message(e));
-      });
-    return () => abort.abort();
-  }, [refresh, source, local]);
-  useEffect(() => {
+    if (source === "file") setSnapshot(local);
+    else receive(request<Snapshot>(live ? "/api/v1/control-snapshot" : "../examples/control-plane-snapshot.json", undefined, signal),
+      result => setSnapshot(readSnapshot(result)));
+  });
+  useReads([id, refresh, live], setError, (signal, receive) => {
     setDetail(null);
     setTopology(null);
     setGate(null);
     setReplay([]);
     if (!id || !live) return;
-    const abort = new AbortController();
     let approvalRevision = 0;
     function loadApproval() {
       const revision = ++approvalRevision;
-      request<RunApproval>("/api/v1/runs/" + encodeURIComponent(id) + "/approval", undefined, abort.signal)
+      request<RunApproval>("/api/v1/runs/" + encodeURIComponent(id) + "/approval", undefined, signal)
         .then((reply) => {
           if (reply.run_id !== id) throw Error("Approval belongs to another run.");
-          if (!abort.signal.aborted && revision === approvalRevision) setGate(reply.gate);
+          if (!signal.aborted && revision === approvalRevision) setGate(reply.gate);
         })
         .catch((error) => {
-          if (!abort.signal.aborted && revision === approvalRevision) setError(message(error));
+          if (!signal.aborted && revision === approvalRevision) setError(message(error));
         });
     }
-    request<RunDetail>(
-      "/runs/" + encodeURIComponent(id),
-      undefined,
-      abort.signal,
-    )
-      .then(async (result) => {
-        if (abort.signal.aborted) return;
-        setDetail(result);
-        setReplay(result.events);
-        if (result.run.status === "waiting") {
-          loadApproval();
-        }
-        const { workflow_id, workflow_version } = result.run;
-        request<PublishedTopology>(
-          "/api/v1/workflow-definitions/" +
-            encodeURIComponent(workflow_id) +
-            "/" +
-            encodeURIComponent(workflow_version),
-          undefined,
-          abort.signal,
+    receive(request<RunDetail>("/runs/" + encodeURIComponent(id), undefined, signal), async result => {
+      setDetail(result);
+      setReplay(result.events);
+      if (result.run.status === "waiting") {
+        loadApproval();
+      }
+      const { workflow_id, workflow_version } = result.run;
+      receive(request<PublishedTopology>(
+        "/api/v1/workflow-definitions/" + encodeURIComponent(workflow_id) + "/" + encodeURIComponent(workflow_version),
+        undefined, signal,
+      ), setTopology);
+      if (
+        ["completed", "failed", "cancelled", "interrupted"].includes(
+          result.run.status,
         )
-          .then((definition) => {
-            if (!abort.signal.aborted) setTopology(definition);
-          })
-          .catch((e) => {
-            if (!abort.signal.aborted) setError(message(e));
-          });
-        if (
-          ["completed", "failed", "cancelled", "interrupted"].includes(
-            result.run.status,
-          )
-        )
-          return;
-        await followRun(
-          id,
-          result.events.at(-1)?.sequence || 0,
-          abort.signal,
-          (event) => {
-            if (abort.signal.aborted) return false;
-            setReplay((events) => [...events.slice(-99), event]);
-            if (event.type === "gate_vote_recorded") loadApproval();
-            if (
-              [
-                "run_completed",
-                "run_failed",
-                "run_cancelled",
-                "run_interrupted",
-                "human_gate_waiting",
-                "human_gate_resumed",
-              ].includes(event.type)
-            ) {
-              setRefresh((n) => n + 1);
-              return false;
-            }
-            return true;
-          },
-        );
-      })
-      .catch((e) => {
-        if (!abort.signal.aborted) setError(message(e));
-      });
-    return () => {
-      abort.abort();
-    };
-  }, [id, refresh, live]);
+      )
+        return;
+      await followRun(
+        id,
+        result.events.at(-1)?.sequence || 0,
+        signal,
+        (event) => {
+          if (signal.aborted) return false;
+          setReplay((events) => [...events.slice(-99), event]);
+          if (event.type === "gate_vote_recorded") loadApproval();
+          if (
+            [
+              "run_completed",
+              "run_failed",
+              "run_cancelled",
+              "run_interrupted",
+              "human_gate_waiting",
+              "human_gate_resumed",
+            ].includes(event.type)
+          ) {
+            setRefresh((n) => n + 1);
+            return false;
+          }
+          return true;
+        },
+      );
+    });
+  });
   function changeSource(next: string) {
     upload.current++;
     setSource(next);
@@ -167,15 +131,8 @@ export function Monitor({ role }: { role: import("./client").WorkspaceRole }) {
     <section class="studio-monitor">
       <header>
         <h2>Control plane</h2>
-        <select
-          aria-label="Snapshot source"
-          value={source}
-          onChange={(e) => changeSource(e.currentTarget.value)}
-        >
-          <option value="live">Live service</option>
-          <option value="sample">Example snapshot</option>
-          <option value="file">Local file</option>
-        </select>
+        <Select aria-label="Snapshot source" value={source} change={changeSource}
+          options={[["live", "Live service"], ["sample", "Example snapshot"], ["file", "Local file"]]} />
         {source === "file" ? (
           <FilePicker label="Open snapshot" open={loadFile} />
         ) : (

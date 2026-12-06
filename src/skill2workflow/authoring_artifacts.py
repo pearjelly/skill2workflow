@@ -16,7 +16,7 @@ from .security.safe_io import read_stable_regular_file
 from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from .compiler import (
     compile_review,
-    compile_ir_to_workflow,
+    compile_checked_ir,
     summarize_skill_compile,
     validate_workflow_structured,
 )
@@ -59,10 +59,7 @@ def create_authoring_artifacts(skill: Path, output_dir: Path) -> Dict[str, objec
     # The artifact can become a portable Bundle. Keep compiler source line
     # mapping, but never carry the caller's local filesystem path into it.
     ir["source_path"] = "SKILL.md"
-    workflow = compile_ir_to_workflow(ir)
-    errors = validate_workflow_structured(workflow)
-    if errors:
-        raise ValueError("compiled workflow is invalid")
+    workflow = compile_checked_ir(ir)
     try:
         secret_findings = scan_json_value(workflow, source="workflow.json")
     except RecursionError as error:

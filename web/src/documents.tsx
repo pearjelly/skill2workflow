@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { downloadJson, message, request, ServiceReplyError } from "./client";
 import type { Workflow } from "./topology";
 
+import { Select } from "./select";
+
 declare const __WORKSPACE_CATALOG__: {examples: string[]; nodeTypes: Record<string, string[]>};
 export const {examples, nodeTypes} = __WORKSPACE_CATALOG__;
 export function FilePicker({ label, accept = ".json", disabled, open }: {
@@ -194,16 +196,8 @@ export function Documents({
   return (
     <section class="studio-docs">
       <div class="studio-viewbar">
-        <select
-          aria-label="Workflow example"
-          value={sample}
-          disabled={busy || disabled}
-          onChange={(e) => setSample(e.currentTarget.value)}
-        >
-          {examples.map((ex) => (
-            <option key={ex}>{ex}</option>
-          ))}
-        </select>
+        <Select aria-label="Workflow example" value={sample} disabled={busy || disabled}
+          options={examples} change={setSample} />
         <button disabled={busy || disabled} onClick={() => open()}>
           Load example
         </button>

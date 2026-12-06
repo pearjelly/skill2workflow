@@ -1,5 +1,5 @@
 import { render } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   addNode,
   ports,
@@ -24,6 +24,9 @@ import {
 } from "./client";
 import "./workspace.css";
 
+import { useReads } from "./use-reads";
+import { Select } from "./select";
+
 function Workspace() {
   const [tab, setTab] = useState(() => {
     const view = new URLSearchParams(window.location.search).get("view");
@@ -47,34 +50,25 @@ function Workspace() {
     [preview, setPreview] = useState<unknown>(null);
   const [role, setRole] = useState<WorkspaceRole>(null);
   const needsAccess = tab === "Control plane" || review !== null;
-  useEffect(() => {
-    if (!needsAccess) return;
-    const abort = new AbortController();
-    request<WorkspaceAccess>("/api/v1/workspace-access", undefined, abort.signal)
-      .then(access => { if (!abort.signal.aborted) setRole(access.role); })
-      .catch(() => { if (!abort.signal.aborted) setRole(null); });
-    return () => abort.abort();
-  }, [needsAccess]);
+  useReads([needsAccess], () => setRole(null), (signal, receive) => {
+    if (needsAccess)
+      receive(request<WorkspaceAccess>("/api/v1/workspace-access", undefined, signal), access => setRole(access.role));
+  });
   const generation = useRef(0);
   const [checkMode, setCheckMode] = useState("0.1.0");
   const node = workflow?.nodes.find((n) => n.id === selected);
+  const targets = useMemo(() => workflow?.nodes.map(n => [n.id, n.title + " · " + n.id] as const) ?? [], [workflow?.nodes]);
   const authoring = tab !== "Control plane";
-  useEffect(() => {
+  useReads([authoring, workflow], setError, (signal, receive) => {
     if (!authoring || workflow) return;
-    const abort = new AbortController();
     const rev = generation.current;
-    loadExample("approval-flow", abort.signal)
-      .then((draft) => {
-        if (!abort.signal.aborted && generation.current === rev) {
-          setWorkflow(draft);
-          setSelected(draft.entry);
-        }
-      })
-      .catch((e) => {
-        if (!abort.signal.aborted) setError(message(e));
-      });
-    return () => abort.abort();
-  }, [authoring, workflow]);
+    receive(loadExample("approval-flow", signal), draft => {
+      if (generation.current === rev) {
+        setWorkflow(draft);
+        setSelected(draft.entry);
+      }
+    });
+  });
   function load(draft: Workflow) {
     edit(draft);
     setEdited(false);
@@ -112,27 +106,13 @@ function Workspace() {
     window.addEventListener("beforeunload", guard);
     return () => window.removeEventListener("beforeunload", guard);
   }, [edited, draft]);
-  useEffect(() => {
+  useReads([tab, workflow], setError, (signal, receive) => {
     if (tab !== "Topology" || !workflow) return;
-    const abort = new AbortController();
     const timer = setTimeout(() => {
-      request<Validation>(
-        "/api/v1/workflow-validations",
-        { workflow },
-        abort.signal,
-      )
-        .then((result) => {
-          if (!abort.signal.aborted) setValidation(result);
-        })
-        .catch((e) => {
-          if (!abort.signal.aborted) setError(message(e));
-        });
+      receive(request<Validation>("/api/v1/workflow-validations", { workflow }, signal), setValidation);
     }, 240);
-    return () => {
-      clearTimeout(timer);
-      abort.abort();
-    };
-  }, [tab, workflow]);
+    return () => clearTimeout(timer);
+  });
   async function operate(mode: "preview" | "review" | "publish") {
     if (!workflow || busy || draft !== null) return;
     const rev = generation.current;
@@ -272,31 +252,14 @@ function Workspace() {
               <div class="studio-viewbar">
                 <label>
                   DSL version
-                  <select
-                    value={workflow.schema_version}
-                    disabled={busy || draft !== null}
-                    onChange={(e) => {
-                      edit({
-                        ...workflow,
-                        schema_version: e.currentTarget.value,
-                      });
-                      setKind("step");
-                    }}
-                  >
-                    {Object.keys(nodeTypes).map((v) => (
-                      <option key={v}>{v}</option>
-                    ))}
-                  </select>
+                  <Select value={workflow.schema_version} disabled={busy || draft !== null}
+                      options={Object.keys(nodeTypes)} change={schema_version => {
+                        edit({ ...workflow, schema_version });
+                        setKind("step");
+                      }} />
                 </label>
-                <select
-                  aria-label="New node type"
-                  value={kind}
-                  onChange={(e) => setKind(e.currentTarget.value)}
-                >
-                  {(nodeTypes[workflow.schema_version] ?? []).map((type) => (
-                    <option>{type}</option>
-                  ))}
-                </select>
+                <Select aria-label="New node type" value={kind} change={setKind}
+                    options={nodeTypes[workflow.schema_version] ?? []} />
                 <button
                   disabled={busy || draft !== null}
                   onClick={() => {
@@ -313,18 +276,9 @@ function Workspace() {
                 </button>
                 <label>
                   Entry{" "}
-                  <select
-                    disabled={busy || draft !== null}
-                    value={workflow.entry}
-                    onChange={(e) =>
-                      edit({ ...workflow, entry: e.currentTarget.value })
-                    }
-                  >
-                    <option value="">Select entry</option>
-                    {workflow.nodes.map((n) => (
-                      <option value={n.id}>{n.title}</option>
-                    ))}
-                  </select>
+                  <Select value={workflow.entry} disabled={busy || draft !== null} placeholder="Select entry"
+                      options={workflow.nodes.map(n => [n.id, n.title])}
+                      change={entry => edit({ ...workflow, entry })} />
                 </label>
               </div>
               <WorkflowGraph
@@ -370,21 +324,8 @@ function Workspace() {
                   {ports(node).map(([port, to]) => (
                     <label key={port}>
                       {port}
-                      <select
-                        aria-label={port+" target"}
-                        value={to}
-                        disabled={busy || draft !== null}
-                        onChange={(e) =>
-                          connect(node.id, port, e.currentTarget.value)
-                        }
-                      >
-                        <option value="">Disconnected</option>
-                        {workflow.nodes.map((n) => (
-                          <option value={n.id}>
-                            {n.title} · {n.id}
-                          </option>
-                        ))}
-                      </select>
+                      <Select aria-label={port + " target"} value={to} disabled={busy || draft !== null}
+                          placeholder="Disconnected" options={targets} change={target => connect(node.id, port, target)} />
                     </label>
                   ))}
                   <details>
@@ -412,17 +353,9 @@ function Workspace() {
                 </details>
                 <label>
                   Check scope
-                  <select
-                    value={checkMode}
-                    onChange={(e) => {
-                      setCheckMode(e.currentTarget.value);
-                      setPreview(null);
-                    }}
-                  >
-                    <option value="0.1.0">Input contract</option>
-                    <option value="0.2.0">HTTP mappings</option>
-                    <option value="0.3.0">HTTP requests</option>
-                  </select>
+                  <Select value={checkMode}
+                      options={[["0.1.0", "Input contract"], ["0.2.0", "HTTP mappings"], ["0.3.0", "HTTP requests"]]}
+                      change={value => { setCheckMode(value); setPreview(null); }} />
                 </label>
                 <label>
                   Test input

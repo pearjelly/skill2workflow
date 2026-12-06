@@ -4,13 +4,12 @@ import re
 
 from .._json_values import reject_constant, request_json_object
 from ..artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
-from ..compiler import compile_ir_to_workflow, summarize_skill_compile, validate_workflow_structured
+from ..compiler import compile_checked_ir, summarize_skill_compile, validate_workflow_structured
 from ..domain.requests import MAX_GRAPH_DOCUMENT_BYTES, REQUESTS
 from ..frontmatter import skill_compile_diagnostic
 from ..parser import parse_skill_text
 from ..service_routes import AUTHORING_ROUTES as AUTHORING_ROUTES
 from ..preflight import MAX_WORKFLOW_PREFLIGHT_BYTES, build_workflow_preflight
-from ..triggers import normalize_trigger_input
 from .transport import bounded_json
 
 _SKILL_COMPILE_MAX_RESPONSE_BYTES = MAX_WORKFLOW_ARTIFACT_BYTES
@@ -113,9 +112,7 @@ class AuthoringRoutes:
             return
         try:
             ir = parse_skill_text(payload["skill_markdown"], source_path="SKILL.md")
-            workflow = compile_ir_to_workflow(ir)
-            if validate_workflow_structured(workflow):
-                raise ValueError("compiled workflow is invalid")
+            workflow = compile_checked_ir(ir)
             response_body = bounded_json({"workflow": workflow, "review": summarize_skill_compile(ir, workflow)},
                                          _SKILL_COMPILE_MAX_RESPONSE_BYTES, "compiled workflow is too large", compact=True)
         except (TypeError, ValueError, UnicodeEncodeError) as error:
@@ -138,11 +135,9 @@ class AuthoringRoutes:
             encoded = json.dumps(workflow, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
             if len(encoded) > MAX_WORKFLOW_ARTIFACT_BYTES:
                 raise ValueError("workflow too large")
-            supplied = normalize_trigger_input(payload.get('input', {}))
-            json.dumps(supplied, ensure_ascii=False, allow_nan=False)
             accepts = (part.strip().lower() for value in self.headers.get_all('Accept', []) for part in value.split(','))
             indices = [] if 'report_version' in payload and _DRAFT_MAPPING_MEDIA in accepts else None
-            report = build_workflow_preflight(workflow, supplied, input_present='input' in payload,
+            report = build_workflow_preflight(workflow, payload.get('input'), input_present='input' in payload,
                                               http_mapping_checks=payload.get('report_version') == '0.2.0',
                                               http_request_checks=payload.get('report_version') == '0.3.0',
                                               mapping_indices=indices)

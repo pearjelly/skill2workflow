@@ -19,6 +19,23 @@ DUPLICATE = '---\nname: reviewed\ndescription: Synthetic example.\nname: private
 
 
 class SkillCompileDiagnosticTests(TestCase):
+    def test_local_compile_checks_the_emitted_dsl_once_for_each_schema_version(self):
+        from skill2workflow.compiler import validate_workflow_structured
+
+        sources = (
+            ('## Steps\n1. Review the report\n', '0.1.0'),
+            ('## Steps\n1. Wait <!-- skill2workflow: timer {"delay_ms":1} -->\n', '0.3.0'),
+        )
+        for source, version in sources:
+            with self.subTest(version=version), patch('skill2workflow.compiler.validate_workflow_structured',
+                                                      wraps=validate_workflow_structured) as checked, \
+                    patch('skill2workflow.api.authoring.validate_workflow_structured', checked):
+                status, raw = self.post(source)
+                self.assertEqual(status, 200)
+                result = json.loads(raw)
+                self.assertEqual(result['workflow']['schema_version'], version)
+                checked.assert_called_once_with(result['workflow'])
+
     def test_wire_and_legacy_python_profiles_select_the_same_diagnostic(self):
         from skill2workflow.frontmatter import (
             FrontmatterError, SkillCommentError, SkillFenceError, SkillHttpSchemeError,

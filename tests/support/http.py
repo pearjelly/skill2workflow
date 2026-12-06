@@ -75,9 +75,10 @@ class _ConnectorHandler(BaseHTTPRequestHandler):
 
 
 class JSONPeer(BaseHTTPRequestHandler):
-    def __init__(self, *args, method, payload, status, observed, raw_body, fields):
+    def __init__(self, *args, method, payload, status, observed, raw_body, fields, headers):
         self.method, self.payload, self.status = method, payload, status
         self.observed, self.raw_body, self.fields = observed, raw_body, fields
+        self.extra_headers = headers
         super().__init__(*args)
 
     def dispatch(self):
@@ -97,7 +98,7 @@ class JSONPeer(BaseHTTPRequestHandler):
         if value is None:
             self.send_error(404)
         else:
-            send_json(self, self.status, value)
+            send_json(self, self.status, value, headers=self.extra_headers)
 
     do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = dispatch
 
@@ -105,16 +106,19 @@ class JSONPeer(BaseHTTPRequestHandler):
         pass
 
 
-def json_peer(method, payload, *, status=200, observed=None, raw_body=False, fields=("path", "authorization")):
-    return partial(JSONPeer, method=method, payload=payload, status=status, observed=observed, raw_body=raw_body, fields=fields)
+def json_peer(method, payload, *, status=200, observed=None, raw_body=False, fields=("path", "authorization"), headers=None):
+    return partial(JSONPeer, method=method, payload=payload, status=status, observed=observed,
+                   raw_body=raw_body, fields=fields, headers=headers)
 
 
-def send_json(handler, status, value):
+def send_json(handler, status, value, *, headers=None):
     data = value if isinstance(value, bytes) else json.dumps(value).encode()
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json")
     handler.send_header("Cache-Control", "no-store")
     handler.send_header("Content-Length", str(len(data)))
+    for name, header in (headers or {}).items():
+        handler.send_header(name, header)
     handler.end_headers()
     try:
         handler.wfile.write(data)
@@ -135,13 +139,20 @@ def bearer_file(token):
 @contextmanager
 def authenticated_peer(handler, token, *next_handlers):
     """Serve each expected request on the same loopback port in protocol order."""
+    with bearer_file(token) as path, request_peer(handler, *next_handlers) as url:
+        yield url, path
+
+
+@contextmanager
+def request_peer(handler, *next_handlers):
+    """Serve a fixed sequence of real HTTP requests on one loopback port."""
     handlers = (handler, *next_handlers)
     following = iter(handlers)
 
     def dispatch(*args):
         next(following)(*args)
 
-    with bearer_file(token) as path, HTTPServer(("127.0.0.1", 0), dispatch) as server:
+    with HTTPServer(("127.0.0.1", 0), dispatch) as server:
         server.timeout = 2
 
         def serve():
@@ -151,7 +162,7 @@ def authenticated_peer(handler, token, *next_handlers):
         thread = Thread(target=serve, daemon=True)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}", path
+            yield f"http://127.0.0.1:{server.server_port}"
         finally:
             thread.join(2 * len(handlers) + 1)
             if thread.is_alive():

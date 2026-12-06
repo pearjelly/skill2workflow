@@ -3,7 +3,7 @@ import hashlib
 import math
 
 from ..artifact_io import workflow_content_checksum
-from ..compiler import compile_ir_to_workflow, validate_workflow_structured
+from ..compiler import compile_checked_ir, validate_workflow_structured
 from ..parser import parse_skill_text
 
 
@@ -44,13 +44,15 @@ def make_draft(text, profile, credentials):
     encoded = suggestion["workflow_json"]
     if not isinstance(encoded, str) or bool(encoded) == bool(suggestion["skill_markdown"]):
         raise ValueError("model must produce exactly one candidate")
+    invalid_workflow = "model draft failed deterministic workflow validation"
     if encoded:
         from ..http_assertions import load_skill_json
         workflow = load_skill_json(encoded)
+        if validate_workflow_structured(workflow):
+            raise ValueError(invalid_workflow)
     else:
-        workflow = compile_ir_to_workflow(parse_skill_text(suggestion["skill_markdown"], require_ordered_steps=True))
-    if validate_workflow_structured(workflow):
-        raise ValueError("model draft failed deterministic workflow validation")
+        ir = parse_skill_text(suggestion["skill_markdown"], require_ordered_steps=True)
+        workflow = compile_checked_ir(ir, invalid=invalid_workflow)
     return {"schema_version": _REVIEW, "source_sha256": hashlib.sha256(text.encode()).hexdigest(),
             "confidence": score, "evidence": evidence, "usage": usage, "workflow": workflow,
             "candidate_checksum": workflow_content_checksum(workflow)}

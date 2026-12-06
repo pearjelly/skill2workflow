@@ -24,6 +24,22 @@ def post(payload, path=PATH, headers=None, raw=None):
 
 
 class DraftInputPreflightTests(TestCase):
+    def test_mapping_preflight_uses_the_input_admission_encoding_for_its_work_budget(self):
+        draft = workflow()
+        draft['input_schema']['properties']['title'].pop('maxLength')
+        supplied = {'record_id': 'one', 'title': '审阅' * 16000}
+        payload = {'workflow': draft, 'input': supplied, 'report_version': '0.3.0'}
+        raw = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        with patch('json.dumps', wraps=json.dumps) as dumps:
+            status, _, response = post(None, raw=raw)
+        self.assertEqual(status, 200)
+        report = json.loads(response)
+        self.assertTrue(report['ready'])
+        self.assertEqual(report, build_workflow_preflight(
+            draft, supplied, input_present=True, http_request_checks=True,
+        ))
+        self.assertEqual(sum(call.args and call.args[0] == supplied for call in dumps.call_args_list), 1)
+
     def test_editor_can_request_the_checked_mapping_index_without_changing_the_wire_report(self):
         from skill2workflow.connectors import _mapped_http_request
 

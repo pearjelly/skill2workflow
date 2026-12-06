@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { downloadJson, inputRequest, message, request, type WorkspaceRole } from "./client";
 
-import { RecordFilter, Rows, text, useRecordFilter, type Row } from "./records";
+import { auditColumns, Json, RecordFilter, RecordTabs, Rows, runColumns, text, useRecordFilter, workflowColumns, type Row } from "./records";
 import { indexRows } from "./record-index";
+import { useReads } from "./use-reads";
+import { Select } from "./select";
+
 type Page = {
   window?: {
     returned: number;
@@ -17,7 +20,7 @@ const views = {
   versions: {
     path: "/api/v1/workflows",
     field: "versions",
-    columns: ["workflow_id", "version", "status", "aliases"],
+    columns: [...workflowColumns, "aliases"],
   },
   schedules: {
     path: "/api/v1/recurring-schedules",
@@ -35,33 +38,22 @@ const views = {
   runs: {
     path: "/api/v1/runs?max_items=100",
     field: "runs",
-    columns: ["run_id", "workflow_id", "status", "current_node"],
+    columns: runColumns,
   },
   audit: {
     path: "/api/v1/audit-events?max_items=100",
     field: "events",
-    columns: ["type", "workflow_id", "run_id", "timestamp"],
+    columns: auditColumns,
   },
   readiness: { path: "/api/v1/operational-readiness", field: "", columns: [] },
 } as const;
 type View = keyof typeof views;
 const dispatchColumns = ["dispatch_id", "status", "completed_at", "run_id"] as const;
-function Json({ data }: { data: unknown }) {
-  return <pre class="studio-json">{JSON.stringify(data, null, 2)}</pre>;
-}
 function ServiceProbe({ path, title }: { path: string; title: string }) {
   const [status, setStatus] = useState("Checking…");
-  useEffect(() => {
-    const abort = new AbortController();
-    request<{ status: string }>(path, undefined, abort.signal)
-      .then((reply) => {
-        if (!abort.signal.aborted) setStatus(reply.status);
-      })
-      .catch((error) => {
-        if (!abort.signal.aborted) setStatus(message(error));
-      });
-    return () => abort.abort();
-  }, [path]);
+  useReads([path], setStatus, (signal, receive) => {
+    receive(request<{ status: string }>(path, undefined, signal), reply => setStatus(reply.status));
+  });
   return (
     <p>
       {title} · {status}
@@ -125,11 +117,7 @@ export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id:
   return (
     <section class="studio-table">
       <div class="studio-viewbar">
-        {(Object.keys(views) as View[]).map((k) => (
-          <button aria-pressed={k === view} onClick={() => setView(k)}>
-            {k}
-          </button>
-        ))}
+        <RecordTabs views={views} value={view} change={setView} />
         <button disabled={busy} onClick={() => setRefresh((v) => v + 1)}>
           Reload
         </button>
@@ -316,17 +304,8 @@ function Version({
         <button onClick={() => act("explain")}>Review workflow plan</button>
         <label>
           Compare to
-          <select
-            value={target}
-            onChange={(e) => setTarget(e.currentTarget.value)}
-          >
-            <option value="">Select version</option>
-            {versions
-              .filter((v) => v.workflow_id === id && v.version !== version)
-              .map((v) => (
-                <option>{text(v, "version")}</option>
-              ))}
-          </select>
+          <Select value={target} change={setTarget} placeholder="Select version"
+            options={versions.filter(v => v.workflow_id === id && v.version !== version).map(v => text(v, "version"))} />
         </label>
         <button disabled={!target} onClick={() => act("compare")}>
           Compare versions
@@ -425,21 +404,8 @@ function Dispatches({ schedule, mayReview }: { schedule: string; mayReview: bool
             <fieldset disabled={busy}>
               <label>
                 Review outcome
-                <select
-                  value={outcome}
-                  onChange={(e) => {
-                    setOutcome(e.currentTarget.value);
-                    setConfirm(false);
-                  }}
-                >
-                  {[
-                    "no_conclusion",
-                    "effect_confirmed",
-                    "effect_not_observed",
-                  ].map((o) => (
-                    <option>{o}</option>
-                  ))}
-                </select>
+                <Select value={outcome} options={["no_conclusion", "effect_confirmed", "effect_not_observed"]}
+                   change={value => { setOutcome(value); setConfirm(false); }} />
               </label>
               <button onClick={() => setConfirm(true)}>Record review</button>
               {confirm && (

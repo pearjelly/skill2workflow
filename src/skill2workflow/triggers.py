@@ -76,10 +76,24 @@ def normalize_trigger_request(request: object) -> Trigger:
 
 def normalize_trigger_input(value: object, label: str = "trigger input") -> Dict[str, object]:
     """Copy one JSON object under the shared bounded trigger-input contract."""
+    return normalize_trigger_input_with_size(value, label)[0]
 
+
+def normalize_trigger_input_with_size(value: object, label: str = "trigger input") -> tuple[Dict[str, object], int]:
+    """Return the checked copy and its canonical UTF-8 size from the same encoding."""
     if not isinstance(value, dict):
         raise ValueError(f"{label} must be a JSON object")
-    return _json_object_copy(value, label)
+    encoded = encode_finite_json(value, label=label)
+    size = len(encoded)
+    if size > MAX_TRIGGER_INPUT_BYTES:
+        raise ValueError(f"{label} exceeds {MAX_TRIGGER_INPUT_BYTES} bytes")
+    try:
+        copied = json.loads(encoded)
+    except (TypeError, ValueError, json.JSONDecodeError) as error:
+        raise ValueError(f"{label} must be JSON serializable: {error}") from error
+    if not isinstance(copied, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    return copied, size
 
 
 def trigger_request_fingerprint(trigger: Trigger) -> str:
@@ -219,18 +233,3 @@ def _utf8_text(value: object, key: str) -> str:
     except UnicodeEncodeError:
         raise ValueError(f"{key} must be valid UTF-8") from None
     return text
-
-
-def _json_object_copy(value: Dict[str, object], label: str) -> Dict[str, object]:
-    encoded = encode_finite_json(value, label=label)
-    if len(encoded) > MAX_TRIGGER_INPUT_BYTES:
-        raise ValueError(
-            f"{label} exceeds {MAX_TRIGGER_INPUT_BYTES} bytes"
-        )
-    try:
-        copied = json.loads(encoded)
-    except (TypeError, ValueError, json.JSONDecodeError) as error:
-        raise ValueError(f"{label} must be JSON serializable: {error}") from error
-    if not isinstance(copied, dict):
-        raise ValueError(f"{label} must be a JSON object")
-    return copied

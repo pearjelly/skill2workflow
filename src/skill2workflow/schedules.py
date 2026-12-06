@@ -81,6 +81,7 @@ _SCHEDULE_UPSERT = schema.projection_upsert("recurring_schedule_summaries", "sch
 _CALENDAR_UPSERT = schema.projection_upsert("schedule_calendars", "schedule_id", _CALENDAR_FIELDS)
 _LEASE_UPSERT = schema.projection_upsert("scheduler_leases", "lease_name", ("owner_id", "expires_at"))
 _REVISION_UPSERT = schema.projection_upsert("recurring_schedule_revisions", "schedule_id", ("revision",))
+_DISPATCH_RECORD = "select record_json from schedule_dispatches where dispatch_id = ?"
 _DUE_SCHEDULE_IDS = "select schedule_id from recurring_schedule_summaries where enabled = 1 and next_run_at <= ?"
 _DUE_PROBE = f"select owner_id, expires_at, exists({_DUE_SCHEDULE_IDS}) from scheduler_leases where lease_name = ?"
 _DUE_DEFINITIONS = ("select schedule_id, definition_json from recurring_schedules "
@@ -663,6 +664,15 @@ def _validate_dispatch_review_timestamp(value: str, field: str) -> str:
     return value
 
 
+def _decode_dispatch_record(row, dispatch_id):
+    if row is None:
+        raise ValueError(f"recurring dispatch not found: {dispatch_id}")
+    record = json.loads(str(row[0]))
+    if not isinstance(record, dict):
+        raise ValueError("recurring dispatch record is invalid")
+    return record
+
+
 def _dispatch_review_projection(
     record: Dict[str, object],
     *,
@@ -1190,42 +1200,26 @@ class RecurringScheduleStore(SQLWorkspaceStore):
         """
 
         normalized_id = _safe_dispatch_id(dispatch_id)
-        normalized_expected = _validate_dispatch_review_timestamp(
-            expected_completed_at, "expected_completed_at"
-        )
-        normalized_outcome = _validate_dispatch_review_outcome(outcome)
+        conclusion = {
+            "expected_completed_at": _validate_dispatch_review_timestamp(expected_completed_at, "expected_completed_at"),
+            "outcome": _validate_dispatch_review_outcome(outcome),
+        }
         with self._operator_write(lease_guard) as connection:
-            row = connection.execute(
-                "select record_json from schedule_dispatches where dispatch_id = ?",
-                (normalized_id,),
-            ).fetchone()
-            if row is None:
-                raise ValueError(f"recurring dispatch not found: {normalized_id}")
-            record = json.loads(str(row[0]))
-            if not isinstance(record, dict):
-                raise ValueError("recurring dispatch record is invalid")
+            row = connection.execute(_DISPATCH_RECORD, (normalized_id,)).fetchone()
+            record = _decode_dispatch_record(row, normalized_id)
             if str(record.get("status", "")) != "uncertain":
                 raise ValueError("recurring dispatch is not uncertain")
-            current_completed_at = str(record.get("completed_at", ""))
-            if current_completed_at != normalized_expected:
+            if str(record.get("completed_at", "")) != conclusion["expected_completed_at"]:
                 raise ValueError("recurring dispatch review precondition failed")
             existing = record.get("review")
             if existing is not None:
-                if (
-                    isinstance(existing, dict)
-                    and str(existing.get("expected_completed_at", ""))
-                    == normalized_expected
-                    and str(existing.get("outcome", "")) == normalized_outcome
-                    and isinstance(existing.get("reviewed_at"), str)
-                    and existing.get("reviewed_at")
-                ):
+                same = isinstance(existing, dict) and all(
+                    str(existing.get(field, "")) == value for field, value in conclusion.items()
+                )
+                if same and isinstance(existing.get("reviewed_at"), str) and existing["reviewed_at"]:
                     return _dispatch_review_projection(record, changed=False), False
                 raise ValueError("recurring dispatch review already exists")
-            record["review"] = {
-                "expected_completed_at": normalized_expected,
-                "outcome": normalized_outcome,
-                "reviewed_at": _utc_now(),
-            }
+            record["review"] = {**conclusion, "reviewed_at": _utc_now()}
             connection.execute(
                 "update schedule_dispatches set record_json = ? where dispatch_id = ?",
                 (_json_text(record), normalized_id),
@@ -1234,18 +1228,10 @@ class RecurringScheduleStore(SQLWorkspaceStore):
 
     def get_dispatch_review(self, dispatch_id: str) -> Dict[str, object]:
         """Read one persisted operator review without exposing raw record data."""
-
         normalized_id = _safe_dispatch_id(dispatch_id)
         with self._connection() as connection:
-            row = connection.execute(
-                "select record_json from schedule_dispatches where dispatch_id = ?",
-                (normalized_id,),
-            ).fetchone()
-        if row is None:
-            raise ValueError(f"recurring dispatch not found: {normalized_id}")
-        record = json.loads(str(row[0]))
-        if not isinstance(record, dict):
-            raise ValueError("recurring dispatch record is invalid")
+            row = connection.execute(_DISPATCH_RECORD, (normalized_id,)).fetchone()
+        record = _decode_dispatch_record(row, normalized_id)
         if not isinstance(record.get("review"), dict):
             raise ValueError("recurring dispatch review not found")
         return _dispatch_review_projection(record, changed=False)
@@ -1667,10 +1653,7 @@ class RecurringScheduleDispatcher(_SchedulerLease):
                 record = json.loads(str(raw_record))
                 record["status"] = "uncertain"
                 record["completed_at"] = _utc_now()
-                connection.execute(
-                    "update schedule_dispatches set status = 'uncertain', record_json = ? where dispatch_id = ?",
-                    (_json_text(record), str(dispatch_id)),
-                )
+                _write_claim_result(connection, dispatch_id, record, owner=None)
                 recovered += 1
                 if max_items is not None and recovered >= max_items:
                     break
@@ -1686,26 +1669,10 @@ class RecurringScheduleDispatcher(_SchedulerLease):
         trigger_id: str = "",
         error_type: str = "",
     ) -> None:
-        record = dict(claim)
-        record.update(
-            {
-                "status": status,
-                "run_id": run_id,
-                "trigger_id": trigger_id,
-                "error_type": error_type,
-                "completed_at": _utc_now(),
-            }
-        )
+        record = dict(claim, status=status, run_id=run_id, trigger_id=trigger_id,
+                      error_type=error_type, completed_at=_utc_now())
         with self.store._writer() as connection:
-            cursor = connection.execute(
-                """
-                update schedule_dispatches
-                set status = ?, record_json = ?
-                where dispatch_id = ? and status = 'claimed' and owner_id = ?
-                """,
-                (status, _json_text(record), str(claim["dispatch_id"]), self.owner_id),
-            )
-            if cursor.rowcount != 1:
+            if not _write_claim_result(connection, claim["dispatch_id"], record, owner=self.owner_id):
                 return
             if status in ("uncertain", "skipped"):
                 # Retain the prior last-run fields when no new run was confirmed.
@@ -1716,6 +1683,16 @@ class RecurringScheduleDispatcher(_SchedulerLease):
                 schedule["last_run_id"] = run_id
                 schedule["last_trigger_id"] = trigger_id
                 _update_recurring_definition(connection, definition)
+
+def _write_claim_result(connection, dispatch_id, record, *, owner):
+    """Keep ledger status and JSON in sync. Recovery has already fenced the former owner."""
+    sql = "update schedule_dispatches set status = ?, record_json = ? where dispatch_id = ?"
+    params = (record["status"], _json_text(record), str(dispatch_id))
+    if owner is not None:
+        sql += " and status = 'claimed' and owner_id = ?"
+        params += (owner,)
+    return connection.execute(sql, params).rowcount == 1
+
 
 def _valid_recurring_key_prefix(prefix: object) -> bool:
     return recurring.valid_field(recurring.KeyPrefix, prefix)

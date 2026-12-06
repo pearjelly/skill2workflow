@@ -29,7 +29,7 @@ from .connectors import (
 )
 from .domain.pointers import from_tokens
 from .input_schema import InputSchemaValidationError, validate_trigger_input
-from .triggers import MAX_TRIGGER_INPUT_BYTES, normalize_trigger_input
+from .triggers import MAX_TRIGGER_INPUT_BYTES, normalize_trigger_input_with_size
 
 
 WORKFLOW_PREFLIGHT_SCHEMA_VERSION = "skill2workflow-workflow-preflight-0.1.0"
@@ -83,9 +83,12 @@ class HttpMappingPreflightBudgetError(ValueError):
 
 def normalize_preflight_input(value: object) -> Dict[str, object]:
     """Use trigger admission's canonical copy/bound, with finite JSON only."""
+    return _copy_preflight_input(value)[0]
+
+
+def _copy_preflight_input(value):
     try:
-        json.dumps(value, ensure_ascii=False, allow_nan=False)
-        return normalize_trigger_input(value)
+        return normalize_trigger_input_with_size(value)
     except (TypeError, ValueError, OverflowError, RecursionError):
         raise ValueError(
             "preflight input must be a finite JSON object of at most "
@@ -193,7 +196,7 @@ def _preflight_for_input(
             "preflight input must contain at most "
             f"{MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS} top-level properties"
         )
-    effective_input = normalize_preflight_input(effective_input)
+    effective_input, input_bytes = _copy_preflight_input(effective_input)
 
     input_report = _input_report(workflow.get("input_schema"), effective_input, input_present,
                                  redact_unknown_property=detailed_checks)
@@ -238,7 +241,7 @@ def _preflight_for_input(
     if detailed_checks and not issues:
         candidates = [(i, node) for i, node in enumerate(nodes)
                       if _has_http_mapping(node) and request_statuses.get(node["id"], "configured") == "configured"]
-        _check_mapping_budget(effective_input, sum(node['input_mapping']['mapping_count'] for _, node in candidates))
+        _check_mapping_budget(input_bytes, sum(node['input_mapping']['mapping_count'] for _, node in candidates))
         for node_index, node in candidates:
             issue, mapping_index = _http_mapping_failure(raw_nodes[node_index]["connector"]["request"], effective_input)
             if issue is not None:
@@ -356,12 +359,9 @@ def _http_request_status(
     return "configured"
 
 
-def _check_mapping_budget(input_value, mapping_count):
-    if mapping_count:
-        size = len(json.dumps(input_value, ensure_ascii=False, sort_keys=True,
-                              separators=(',', ':'), allow_nan=False).encode('utf-8'))
-        if size * mapping_count > MAX_HTTP_MAPPING_PREFLIGHT_WORK_BYTES:
-            raise HttpMappingPreflightBudgetError('HTTP mapping preflight exceeds work budget')
+def _check_mapping_budget(input_bytes, mapping_count):
+    if input_bytes * mapping_count > MAX_HTTP_MAPPING_PREFLIGHT_WORK_BYTES:
+        raise HttpMappingPreflightBudgetError('HTTP mapping preflight exceeds work budget')
 
 
 def _http_mapping_failure(request, input_value):
@@ -426,7 +426,7 @@ def check_scoped_http_requests(bindings, input_value, *, issue_fields=None):
     """Check validated HTTP bindings once; optional field tokens stay out of the wire report."""
     if not bindings:
         return []
-    input_value = normalize_preflight_input(input_value)
+    input_value, input_bytes = _copy_preflight_input(input_value)
     issues, mapped = {}, {}
     count = 0
     for node_id, binding in bindings.items():
@@ -443,7 +443,7 @@ def check_scoped_http_requests(bindings, input_value, *, issue_fields=None):
             if mappings:
                 mapped[node_id] = request
                 count += len(mappings)
-    _check_mapping_budget(input_value, count)
+    _check_mapping_budget(input_bytes, count)
     for node_id, request in mapped.items():
         issue, index = _http_mapping_failure(request, input_value)
         issues[node_id] = issue

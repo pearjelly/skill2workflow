@@ -40,6 +40,15 @@ _SKILL_COMPILE_REVIEW_NOTICE_CODES = (
 
 def compile_ir_to_workflow(ir: SkillIR, *, legacy_inference: bool = False) -> Workflow:
     """Compile Skill IR into the initial skill2workflow DSL."""
+    return _compile_workflow(ir, legacy_inference=legacy_inference)
+
+
+def compile_checked_ir(ir: SkillIR, *, invalid: str = "compiled workflow is invalid") -> Workflow:
+    """Compile a candidate for an authoring boundary that requires a valid DSL."""
+    return _compile_workflow(ir, invalid=invalid)
+
+
+def _compile_workflow(ir, *, legacy_inference=False, invalid=None):
     workflow_version = skill_workflow_version(ir['workflow_version']) if 'workflow_version' in ir else '0.1.0'
     input_schema = skill_input_schema_contract(ir['input_schema']) if 'input_schema' in ir else None
     metadata = ir.get("metadata", {})
@@ -179,6 +188,9 @@ def compile_ir_to_workflow(ir: SkillIR, *, legacy_inference: bool = False) -> Wo
         workflow['input_schema'] = input_schema
     if advanced:
         _compile_extended_graph(workflow, steps)
+        invalid = "Invalid Skill step annotation"
+    if invalid is not None and validate_workflow_structured(workflow):
+        raise ValueError(invalid)
     return workflow
 
 
@@ -825,8 +837,6 @@ def _compile_extended_graph(workflow, steps):
         # Only the compiler's implicit terminal is optional. All authored steps
         # still undergo the ordinary graph reachability check below.
         del workflow["nodes"][-2]
-    if validate_workflow_structured(workflow):
-        raise ValueError("Invalid Skill step annotation")
 
 
 def inference_notices(workflow: Workflow) -> List[str]:

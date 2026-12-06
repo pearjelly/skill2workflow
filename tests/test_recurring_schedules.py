@@ -842,6 +842,24 @@ class RecurringSchedulePersistenceTests(TestCase):
                     outcome="effect_not_observed",
                 )
 
+    def test_late_owner_completion_cannot_replace_recovered_dispatch_evidence(self):
+        with TemporaryDirectory() as tmp:
+            store = RecurringScheduleStore(Path(tmp))
+            store.add(_recurring_definition())
+            first = RecurringScheduleDispatcher(Path(tmp), owner_id="first", lease_seconds=5)
+            second = RecurringScheduleDispatcher(Path(tmp), owner_id="second", lease_seconds=5)
+            self.assertTrue(first.try_acquire(now_epoch=1000))
+            claim, = first.claim_due("2026-08-11T00:00:00Z", now_epoch=1001)
+            with store._writer() as db:
+                db.execute("update schedule_dispatches set record_json = ? where dispatch_id = ?",
+                           (json.dumps({**claim, "legacy_evidence": "retained"}), claim["dispatch_id"]))
+            self.assertTrue(second.try_acquire(now_epoch=1007))
+            self.assertEqual(second.recover_stale_claims(now_epoch=1007), 1)
+            recovered, = store.list_dispatches()
+            self.assertEqual((recovered["status"], recovered["legacy_evidence"]), ("uncertain", "retained"))
+            first._finish_claim(claim, "completed", "late-run", "late-trigger")
+            self.assertEqual(store.list_dispatches(), [recovered])
+
     def test_stale_claim_rows_stream_without_fetchall(self):
         with TemporaryDirectory() as tmp:
             state_dir = Path(tmp)

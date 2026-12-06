@@ -1,5 +1,8 @@
-import { useEffect, useState } from "preact/hooks";
+import { useState } from "preact/hooks";
 import { message, objectRequest, request, ServiceReplyError, type GateVote, type Job, type PublishedTopology } from "./client";
+import { useReads } from "./use-reads";
+import { Select } from "./select";
+
 type Schema = {
   type?: string;
   title?: string;
@@ -29,17 +32,13 @@ export function Approval({
   const [raw, setRaw] = useState<string | null>(null);
   const [ballot, setBallot] = useState<GateVote | null>(null);
   const quorum = node.quorum;
-  useEffect(() => {
+  useReads([runId, sequence, votesRecorded, !!quorum], setError, (signal, receive) => {
     if (!quorum) return;
-    const abort = new AbortController();
-    request<GateVote>(`/api/v1/runs/${encodeURIComponent(runId)}/approval-votes/${sequence}`, undefined, abort.signal)
-      .then((vote) => {
-        if (vote.run_id !== runId || vote.waiting_event_sequence !== sequence) throw Error("Unexpected vote receipt.");
-        if (!abort.signal.aborted) setBallot(vote);
-      })
-      .catch((e) => { if (!abort.signal.aborted) setError(message(e)); });
-    return () => abort.abort();
-  }, [runId, sequence, votesRecorded, !!quorum]);
+    receive(request<GateVote>(`/api/v1/runs/${encodeURIComponent(runId)}/approval-votes/${sequence}`, undefined, signal), vote => {
+      if (vote.run_id !== runId || vote.waiting_event_sequence !== sequence) throw Error("Unexpected vote receipt.");
+      setBallot(vote);
+    });
+  });
   function formText(requireFields: boolean) {
     const pairs: string[] = [];
     for (const [key, field] of Object.entries(schema?.properties || {})) {
@@ -143,15 +142,7 @@ export function Approval({
           <label key={key}>
             {field.title || key}
             {options ? (
-              <select
-                {...common}
-                onChange={(e) => change(e.currentTarget.value)}
-              >
-                <option value="">Choose</option>
-                {options.map((value) => (
-                  <option key={value}>{value}</option>
-                ))}
-              </select>
+              <Select {...common} placeholder="Choose" options={options} change={change} />
             ) : ["object", "array"].includes(field.type || "") ? (
               <textarea
                 {...common}

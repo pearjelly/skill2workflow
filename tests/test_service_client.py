@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from scripts.skill2workflow_testing.service import linear_workflow
 from tests.http_fixtures import HTTPServer
-from tests.support.http import authenticated_peer, bearer_file, json_peer, send_json as _send_json
+from tests.support.http import LoopbackServer, authenticated_peer, bearer_file, json_peer, request_peer, send_json as _send_json
 from tests.support.service_reports import (
     artifact_report, audit_consistency, backup_inventory, backup_page, backup_plan, backup_readiness, dispatch_review,
     audit_integrity, audit_page, disabled_schedule, dispatch_list, dispatch_page,
@@ -87,9 +87,22 @@ from skill2workflow.service_client import (
 
 AUTH_TOKEN = "service-client-test-token-0123456789abcdef"
 RUN_ID = "run_service_client_001"
+PROBE_HEALTH = {"service": "skill2workflow", "status": "ok"}
+PROBE_READY = {"service": "skill2workflow", "status": "ready", "storage": "sqlite"}
+PROBE_NOT_READY = {"service": "skill2workflow", "status": "not_ready"}
 
 
 class ServiceClientTests(TestCase):
+    def probe_service(self, ready=PROBE_READY, *, status=200, health=PROBE_HEALTH, health_status=200, headers=None):
+        observed = []
+        with request_peer(
+            json_peer("GET", health, status=health_status, observed=observed, headers=headers),
+            json_peer("GET", ready, status=status, observed=observed, headers=headers),
+        ) as url:
+            report = fetch_service_probe(url)
+        self.assertEqual(observed, [{"path": path, "authorization": None} for path in ("/healthz", "/readyz")])
+        return report
+
     @contextmanager
     def assert_peer(self, *exchanges):
         observed, expected, handlers = [], [], []
@@ -466,37 +479,8 @@ class ServiceClientTests(TestCase):
         self.assertIn("cursor=cursor-token", observed[0]["path"])
 
     def test_service_probe_returns_fixed_ready_contract_without_credentials(self):
-        observed = []
-        responses = {
-            "/healthz": (200, {"service": "skill2workflow", "status": "ok"}),
-            "/readyz": (
-                200,
-                {"service": "skill2workflow", "status": "ready", "storage": "sqlite"},
-            ),
-        }
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed.append(
-                    {"path": self.path, "authorization": self.headers.get("Authorization")}
-                )
-                status_code, payload = responses[self.path]
-                _send_json(self, status_code, payload)
-
-            def log_message(self, *_args):
-                return
-
-        server = HTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(
-            target=lambda: [server.handle_request() for _ in range(2)], daemon=True
-        )
-        thread.start()
-        report = fetch_service_probe(f"http://127.0.0.1:{server.server_port}")
-        thread.join(timeout=2)
-        server.server_close()
-
         self.assertEqual(
-            report,
+            self.probe_service(),
             {
                 "schema_version": SERVICE_PROBE_SCHEMA_VERSION,
                 "status": "ready",
@@ -504,33 +488,9 @@ class ServiceClientTests(TestCase):
                 "readiness": {"status": "ready", "http_status": 200},
             },
         )
-        self.assertEqual([item["path"] for item in observed], ["/healthz", "/readyz"])
-        self.assertTrue(all(item["authorization"] is None for item in observed))
-        self.assertFalse(thread.is_alive())
 
     def test_service_probe_distinguishes_not_ready_from_unavailable(self):
-        responses = {
-            "/healthz": (200, {"service": "skill2workflow", "status": "ok"}),
-            "/readyz": (503, {"service": "skill2workflow", "status": "not_ready"}),
-        }
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                status_code, payload = responses[self.path]
-                _send_json(self, status_code, payload)
-
-            def log_message(self, *_args):
-                return
-
-        server = HTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(
-            target=lambda: [server.handle_request() for _ in range(2)], daemon=True
-        )
-        thread.start()
-        report = fetch_service_probe(f"http://127.0.0.1:{server.server_port}")
-        thread.join(timeout=2)
-        server.server_close()
-
+        report = self.probe_service(PROBE_NOT_READY, status=503)
         self.assertEqual(report["status"], "not_ready")
         self.assertEqual(report["health"], {"status": "ok", "http_status": 200})
         self.assertEqual(
@@ -538,25 +498,8 @@ class ServiceClientTests(TestCase):
         )
 
     def test_service_probe_rejects_redirects_and_does_not_disclose_body(self):
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(302)
-                self.send_header("Location", "https://example.invalid/secret")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-            def log_message(self, *_args):
-                return
-
-        server = HTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(
-            target=lambda: [server.handle_request() for _ in range(2)], daemon=True
-        )
-        thread.start()
-        report = fetch_service_probe(f"http://127.0.0.1:{server.server_port}")
-        thread.join(timeout=2)
-        server.server_close()
-
+        report = self.probe_service(b"", status=302, health=b"", health_status=302,
+                                    headers={"Location": "https://example.invalid/secret"})
         self.assertEqual(report["status"], "unavailable")
         self.assertEqual(report["health"], {"status": "unavailable", "http_status": 302})
         self.assertEqual(
@@ -665,8 +608,8 @@ class ServiceClientTests(TestCase):
 
     def test_service_wait_shares_real_transport_budget_and_does_not_contact_after_expiry(self):
         replies = {
-            "/healthz": {"service": "skill2workflow", "status": "ok"},
-            "/readyz": {"service": "skill2workflow", "status": "ready", "storage": "sqlite"},
+            "/healthz": PROBE_HEALTH,
+            "/readyz": PROBE_READY,
         }
         for blocked in ("/healthz", "/readyz"):
             with self.subTest(blocked=blocked):
@@ -677,29 +620,22 @@ class ServiceClientTests(TestCase):
                         seen.append(self.path)
                         if self.path == blocked:
                             release.wait(2.5)
-                        try:
-                            _send_json(self, 200, replies[self.path])
-                        except (BrokenPipeError, ConnectionResetError):
-                            pass
+                        _send_json(self, 200, replies[self.path])
 
                     def log_message(self, *_args):
                         pass
 
-                with HTTPServer(("127.0.0.1", 0), Handler) as server:
-                    thread = threading.Thread(target=server.serve_forever, daemon=True)
-                    thread.start()
+                with LoopbackServer(Handler) as server:
                     try:
                         start = time.monotonic()
-                        report = wait_for_service_ready(f"http://127.0.0.1:{server.server_port}", timeout_seconds=0.3)
+                        report = wait_for_service_ready(server.url(), timeout_seconds=0.3)
                         elapsed = time.monotonic() - start
                     finally:
                         release.set()
-                        server.shutdown()
-                        thread.join(timeout=2)
                 self.assertLess(elapsed, 1.5)
                 self.assertEqual(report["status"], "unavailable")
                 self.assertEqual(seen, ["/healthz"] if blocked == "/healthz" else ["/healthz", "/readyz"])
-                self.assertFalse(thread.is_alive())
+                self.assertFalse(server.thread.is_alive())
 
     def test_service_wait_zero_budget_is_one_ordinary_probe(self):
         ready = {"status": "ready"}
@@ -709,54 +645,13 @@ class ServiceClientTests(TestCase):
 
     def test_service_probe_refuses_duplicate_fields_in_an_otherwise_ready_reply(self):
         raw = b'{"service":"skill2workflow","status":"not_ready","status":"ready","storage":"sqlite"}'
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                if self.path == "/healthz":
-                    return _send_json(self, 200, {"service": "skill2workflow", "status": "ok"})
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-
-            def log_message(self, *_args):
-                pass
-
-        with HTTPServer(("127.0.0.1", 0), Handler) as server:
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                report = fetch_service_probe(f"http://127.0.0.1:{server.server_port}")
-            finally:
-                server.shutdown()
-                thread.join(timeout=2)
+        report = self.probe_service(raw)
         self.assertEqual(report["status"], "unavailable")
         self.assertEqual(report["readiness"], {"status": "unavailable", "http_status": 200})
 
     def test_service_probe_contains_unreadable_not_ready_body(self):
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                if self.path == "/healthz":
-                    return _send_json(self, 200, {"service": "skill2workflow", "status": "ok"})
-                _send_json(self, 503, {"service": "skill2workflow", "status": "not_ready"})
-
-            def log_message(self, *_args):
-                pass
-
-        with HTTPServer(("127.0.0.1", 0), Handler) as server:
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                with patch("skill2workflow.service_client._decode_response", side_effect=[
-                    {"service": "skill2workflow", "status": "ok"},
-                    IncompleteRead(b"partial", 1),
-                ]):
-                    report = fetch_service_probe(f"http://127.0.0.1:{server.server_port}")
-            finally:
-                server.shutdown()
-                thread.join(timeout=2)
+        with patch("skill2workflow.service_client._decode_response", side_effect=[PROBE_HEALTH, IncompleteRead(b"partial", 1)]):
+            report = self.probe_service(PROBE_NOT_READY, status=503)
 
         self.assertEqual(report["status"], "unavailable")
         self.assertEqual(report["readiness"], {"status": "unavailable", "http_status": 503})
@@ -1395,27 +1290,12 @@ class ServiceClientTests(TestCase):
             def log_message(self, *_args):
                 return
 
-        with HTTPServer(("127.0.0.1", 0), TargetHandler) as target:
-            class RedirectHandler(BaseHTTPRequestHandler):
-                def do_POST(self):
-                    self.send_response(302)
-                    self.send_header("Location", f"http://127.0.0.1:{target.server_port}/target")
-                    self.end_headers()
-
-                def log_message(self, *_args):
-                    pass
-
-            target_thread = threading.Thread(target=target.serve_forever, daemon=True)
-            target_thread.start()
-            try:
-                with authenticated_peer(RedirectHandler, AUTH_TOKEN) as (url, token):
-                    with self.assertRaises(ServiceActionError):
-                        post_run_cancel(url, token, RUN_ID)
-                self.assertFalse(contacted.is_set())
-            finally:
-                target.shutdown()
-                target_thread.join(timeout=2)
-            self.assertFalse(target_thread.is_alive())
+        with LoopbackServer(TargetHandler) as target:
+            redirect = json_peer("POST", b"", status=302, headers={"Location": target.url("/target")})
+            with authenticated_peer(redirect, AUTH_TOKEN) as (url, token):
+                with self.assertRaises(ServiceActionError):
+                    post_run_cancel(url, token, RUN_ID)
+            self.assertFalse(contacted.is_set())
 
         self.assert_oversize_refused(post_run_cancel, MAX_SERVICE_ACTION_RESPONSE_BYTES, RUN_ID, method="POST")
 
