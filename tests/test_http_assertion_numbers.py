@@ -12,7 +12,7 @@ from skill2workflow.connectors import execute_connector
 from skill2workflow.executor import LocalExecutor
 from skill2workflow.http_assertions import load_assertion_json
 from skill2workflow.parser import parse_skill_text
-from tests.test_http_assertions import Response, node
+from tests.test_http_assertions import node
 
 
 class HttpAssertionNumberTests(TestCase):
@@ -20,7 +20,7 @@ class HttpAssertionNumberTests(TestCase):
         candidate = node()
         candidate['connector']['assertions'] = [{'path': '/number', 'equals': expected}]
         payload = ('{"number":' + literal + ',"private":"response-number-canary"}').encode()
-        with patch('skill2workflow.connectors._open_http_request', return_value=Response(payload)):
+        with patch('skill2workflow.connectors._open_http_request', return_value=(200, {}, payload)):
             return execute_connector(candidate)
 
     def test_distinct_decimal_values_cannot_pass_after_rounding_or_underflow(self):
@@ -106,7 +106,7 @@ class HttpAssertionNumberTests(TestCase):
             with self.subTest(storage=storage), TemporaryDirectory() as temporary:
                 executor = LocalExecutor(Path(temporary), storage=storage)
                 with patch('skill2workflow.connectors._open_http_request',
-                           return_value=Response(b'{"number":1e-9999,"private":"number-response-canary"}')):
+                           return_value=(200, {}, b'{"number":1e-9999,"private":"number-response-canary"}')):
                     state = executor.run(workflow)
                 persisted = executor.get_run(state['run_id'])
                 for result in (state, persisted):

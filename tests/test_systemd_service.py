@@ -282,6 +282,14 @@ class SystemdServiceUnitTests(TestCase):
                 used.append((os.fstat(descriptor).st_ino, mode))
                 original(descriptor, mode)
 
+            with patch("os.fsync", side_effect=OSError("could not flush unit")), \
+                    self.assertRaisesRegex(ValueError, "could not be created"):
+                write_systemd_service_unit(
+                    Path(initialized["config_file"]), output, service_user="workflow", executable=executable
+                )
+            self.assertFalse(output.exists())
+            self.assertEqual(set(root.iterdir()), {root / "workspace", executable})
+
             with patch('os.chmod') as by_name, patch('os.fchmod', side_effect=record):
                 write_systemd_service_unit(
                     Path(initialized["config_file"]), output, service_user="workflow", executable=executable

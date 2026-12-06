@@ -12,7 +12,6 @@ from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.executor import LocalExecutor
 from skill2workflow.external_connectors import load_external_connector
 from skill2workflow.parser import parse_skill_text
-from tests.test_http_assertions import Response
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,7 +81,7 @@ class AgentConnectorTests(TestCase):
             calls.append(payload)
             return fixture.executor(payload, **kwargs)
         runtime = ConnectorRuntime([ExternalConnector(fixture.manifest, execute)])
-        with TemporaryDirectory() as temporary, patch('skill2workflow.connectors._open_http_request', side_effect=[Response(b'{"record":1}'), Response(b'{"private":"unrelated-canary"}')]):
+        with TemporaryDirectory() as temporary, patch('skill2workflow.connectors._open_http_request', side_effect=[(200, {}, b'{"record":1}'), (200, {}, b'{"private":"unrelated-canary"}')]):
             state = LocalExecutor(Path(temporary), connector_runtime=runtime).run(workflow, context={'input': {'risk': 'low'}})
         self.assertEqual(state['status'], 'completed')
         self.assertEqual(set(calls[0]['context']['nodes']), {workflow['nodes'][1]['id']})

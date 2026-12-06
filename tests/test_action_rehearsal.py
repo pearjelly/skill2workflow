@@ -38,12 +38,12 @@ class ActionRehearsalTests(TestCase):
                     admitted.append(run_id)
                     return resume(control, run_id, approved=approved, expected_waiting_sequence=expected_waiting_sequence)
 
-                def transport(request, timeout, admitted=admitted, calls=calls, real_open=real_open):
+                def transport(*, admitted=admitted, calls=calls, real_open=real_open, **request):
                     self.assertEqual(len(admitted), 1)
-                    url = urlsplit(request.full_url)
+                    url = urlsplit(request["url"])
                     self.assertEqual((url.scheme, url.hostname), ("http", "127.0.0.1"))
-                    response = real_open(request, timeout)
-                    calls.append((request.method, url, request.data, request.get_header("Authorization"), response.status))
+                    response = real_open(**request)
+                    calls.append((request["method"], url, request["body"], request["headers"].get("Authorization"), response[0]))
                     return response
 
                 with patch.object(connectors, "_open_http_request", transport), patch("tempfile.tempdir", parent), \

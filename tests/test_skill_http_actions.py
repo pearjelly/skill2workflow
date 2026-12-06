@@ -1,8 +1,7 @@
 import copy
 import json
-import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
-from io import BytesIO, StringIO
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -153,16 +152,13 @@ class SkillHttpActionTests(TestCase):
                               'body': [], 'timeout_ms': 0,
                               'input_mapping': [{'from': '/input/record', 'to': '/query/id', 'required': False}]}}
         workflow = compile_ir_to_workflow(parse_skill_text('## Steps\n1. 调用 ' + declaration(config) + '\n'))
-        class Response(BytesIO):
-            status = 200
-            headers = {}
-        with TemporaryDirectory() as temporary, patch('skill2workflow.connectors._open_http_request', return_value=Response(b'{}')) as transport:
+        with TemporaryDirectory() as temporary, patch('skill2workflow.connectors._open_http_request', return_value=(200, {}, b'{}')) as transport:
             state = LocalExecutor(Path(temporary)).run(workflow, context={'input': {'record': 'record 1'}})
         self.assertEqual(state['status'], 'completed')
-        request = transport.call_args[0][0]
-        self.assertEqual(request.method, 'PATCH')
-        self.assertEqual(request.full_url, 'https://example.invalid/read?id=record+1')
-        self.assertEqual(json.loads(request.data), [])
+        request = transport.call_args.kwargs
+        self.assertEqual(request['method'], 'PATCH')
+        self.assertEqual(request['url'], 'https://example.invalid/read?id=record+1')
+        self.assertEqual(json.loads(request['body']), [])
         self.assertEqual(transport.call_args.kwargs['timeout'], 5.0)
 
     def test_invalid_declarations_use_fixed_errors(self):
@@ -210,20 +206,17 @@ class SkillHttpActionTests(TestCase):
             self.assertEqual(output.read_bytes(), b'reviewed-artifact')
 
     def test_approval_action_assertion_and_failure_suppression(self):
-        class Response(BytesIO):
-            status = 200
-            headers = {'X-Private': 'private-response-header'}
         workflow = compile_ir_to_workflow(parse_skill_text(journey()))
         for storage in ('json', 'sqlite'):
             for outcome in ('match', 'mismatch', 'http_failure', 'reject', 'missing_input', 'origin_denied'):
                 with self.subTest(storage=storage, outcome=outcome), TemporaryDirectory() as temporary:
                     requests = []
                     provider = StaticCredentialProvider({'task_token': 'private-credential-value'})
-                    def transport(request, timeout):
+                    def transport(**request):
                         requests.append(request)  # noqa: B023 - fixture lifetime ends in this iteration.
-                        if request.method == 'POST' and outcome == 'http_failure':  # noqa: B023 - fixture lifetime ends in this iteration.
-                            raise urllib.error.HTTPError(request.full_url, 500, 'failure', {}, BytesIO(b'private-response-body'))
-                        return Response(json.dumps({'ready': outcome == 'match', 'private': 'private-response-body'}).encode())  # noqa: B023 - fixture lifetime ends in this iteration.
+                        if request['method'] == 'POST' and outcome == 'http_failure':  # noqa: B023 - fixture lifetime ends in this iteration.
+                            return 500, {}, b'private-response-body'
+                        return (200, {'X-Private': 'private-response-header'}, json.dumps({'ready': outcome == 'match', 'private': 'private-response-body'}).encode())  # noqa: B023 - fixture lifetime ends in this iteration.
                     runtime = ConnectorRuntime(http_allowed_origins=['https://other.invalid']) if outcome == 'origin_denied' else None
                     executor = LocalExecutor(Path(temporary), storage=storage, credential_provider=provider, connector_runtime=runtime)
                     with patch('skill2workflow.connectors._open_http_request', side_effect=transport), patch.object(provider, 'resolve', wraps=provider.resolve) as resolve:
@@ -237,8 +230,8 @@ class SkillHttpActionTests(TestCase):
                         self.assertEqual(len(requests), 2 if outcome in ('match', 'mismatch') else 1 if outcome == 'http_failure' else 0)
                         self.assertEqual(resolve.call_count, 1 if requests else 0)
                     if requests:
-                        self.assertEqual(requests[0].method, 'POST')
-                        self.assertEqual(json.loads(requests[0].data), {'source': 'workflow', 'title': 'Example task'})
-                        self.assertEqual(requests[0].get_header('Authorization'), 'private-credential-value')
+                        self.assertEqual(requests[0]['method'], 'POST')
+                        self.assertEqual(json.loads(requests[0]['body']), {'source': 'workflow', 'title': 'Example task'})
+                        self.assertEqual(requests[0]['headers']['Authorization'], 'private-credential-value')
                     for marker in ('private-credential-value', 'private-response-header', 'private-response-body'):
                         self.assertNotIn(marker, json.dumps(state))

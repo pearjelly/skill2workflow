@@ -30,7 +30,10 @@ def staged_file(destination: Path, payload: bytes, *, mode=None, best_effort_cle
                 raise OSError(errno.EIO, "incomplete staging write")
             handle.flush()
             if mode is not None:
-                os.chmod(staged, mode)
+                if hasattr(os, "fchmod"):
+                    os.fchmod(handle.fileno(), mode)
+                else:
+                    os.chmod(staged, mode)
             os.fsync(handle.fileno())
         yield staged
     finally:

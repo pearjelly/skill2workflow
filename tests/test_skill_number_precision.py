@@ -13,7 +13,6 @@ from skill2workflow.connectors import execute_connector
 from skill2workflow.frontmatter import skill_compile_diagnostic
 from skill2workflow.http_assertions import load_skill_json
 from skill2workflow.parser import parse_skill_text
-from tests.test_http_assertions import Response
 from tests import test_skill_compile_diagnostics as diagnostics_tests
 
 
@@ -142,5 +141,5 @@ class SkillNumberPrecisionTests(TestCase):
         workflow = compile_ir_to_workflow(parse_skill_text(source('http_assert', '9007199254740993.0')))
         for literal, status in (('9007199254740993.0', 'completed'), ('9007199254740992.0', 'failed')):
             with patch('skill2workflow.connectors._open_http_request',
-                       return_value=Response(('{"amount":' + literal + '}').encode())):
+                       return_value=(200, {}, ('{"amount":' + literal + '}').encode())):
                 self.assertEqual(execute_connector(workflow['nodes'][1])['status'], status)

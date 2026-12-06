@@ -1,7 +1,6 @@
 import copy
-import http.client
+import httpx
 import json
-from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -21,11 +20,6 @@ def node():
     }}
 
 
-class Response(BytesIO):
-    status = 200
-    headers = {}
-
-
 class HttpAssertionTests(TestCase):
     def test_protocol_failure_is_value_free_and_follows_failure_transition(self):
         workflow = compile_ir_to_workflow(parse_skill_text('## Steps\n1. Run status probe\n2. Deliver output\n'), legacy_inference=True)
@@ -33,8 +27,8 @@ class HttpAssertionTests(TestCase):
         self.assertEqual(validate_workflow(workflow), [])
         with TemporaryDirectory() as temporary:
             executor = LocalExecutor(Path(temporary), storage='sqlite')
-            with patch('skill2workflow.connectors._open_http_request',
-                       side_effect=http.client.BadStatusLine('private-provider-canary')):
+            with patch('skill2workflow.adapters.http.request_bytes',
+                       side_effect=httpx.RemoteProtocolError('private-provider-canary')):
                 state = executor.run(workflow)
             persisted = executor.get_run(state['run_id'])
         for result in (state, persisted):
@@ -53,9 +47,8 @@ class HttpAssertionTests(TestCase):
             transport.assert_not_called()
 
     def test_http_failures_discard_response_values(self):
-        import urllib.error
-        failure = urllib.error.HTTPError('https://example.invalid', 500, 'private-message', {'X-Private': 'header-secret'}, BytesIO(b'response-secret'))
-        with patch('skill2workflow.connectors._open_http_request', side_effect=failure):
+        failure = (500, {'X-Private': 'header-secret'}, b'response-secret')
+        with patch('skill2workflow.connectors._open_http_request', return_value=failure):
             result = execute_connector(node())
         self.assertEqual(result['status'], 'failed')
         self.assertEqual(result['output']['status_code'], 500)
@@ -72,7 +65,7 @@ class HttpAssertionTests(TestCase):
         for body, status in ((b'{"ready":true,"private":"response-secret"}', 'completed'),
                              (b'{"ready":false,"private":"response-secret"}', 'failed'),
                              (b'{"ready":1}', 'failed'), (b'{}', 'failed')):
-            with self.subTest(body=body), patch('skill2workflow.connectors._open_http_request', return_value=Response(body)):
+            with self.subTest(body=body), patch('skill2workflow.connectors._open_http_request', return_value=(200, {}, body)):
                 result = execute_connector(node())
                 self.assertEqual(result['status'], status)
                 self.assertEqual(result['connector']['id'], 'http_assert')
@@ -105,7 +98,7 @@ class HttpAssertionTests(TestCase):
 
     def test_invalid_json_duplicate_keys_and_nonfinite_numbers_fail_without_values(self):
         for payload in (b'not-json-secret', b'{"ready":true,"ready":false}', b'{"ready":NaN}', b'{"x":1e9999}'):
-            with self.subTest(payload=payload), patch('skill2workflow.connectors._open_http_request', return_value=Response(payload)):
+            with self.subTest(payload=payload), patch('skill2workflow.connectors._open_http_request', return_value=(200, {}, payload)):
                 result = execute_connector(node())
                 self.assertEqual(result['status'], 'failed')
                 self.assertEqual(result['error'], 'http assertion response is invalid')
@@ -115,7 +108,7 @@ class HttpAssertionTests(TestCase):
         candidate['connector']['assertions'] = [
             {'path': '/a~1b/~0key/0', 'equals': None}, {'path': '/n', 'equals': 1.0},
         ]
-        with patch('skill2workflow.connectors._open_http_request', return_value=Response(b'{"a/b":{"~key":[null]},"n":1}')):
+        with patch('skill2workflow.connectors._open_http_request', return_value=(200, {}, b'{"a/b":{"~key":[null]},"n":1}')):
             self.assertEqual(execute_connector(candidate)['status'], 'completed')
 
     def test_validator_rejects_bad_binding_and_runtime_obeys_failure_transition(self):
@@ -129,7 +122,7 @@ class HttpAssertionTests(TestCase):
         for storage in ('json', 'sqlite'):
             for ready in (True, False):
                 with self.subTest(storage=storage, ready=ready), TemporaryDirectory() as temporary:
-                    with patch('skill2workflow.connectors._open_http_request', return_value=Response(json.dumps({'ready': ready}).encode())):
+                    with patch('skill2workflow.connectors._open_http_request', return_value=(200, {}, json.dumps({'ready': ready}).encode())):
                         state = LocalExecutor(Path(temporary), storage=storage).run(workflow)
                     self.assertEqual(state['status'], 'completed' if ready else 'failed')
                     self.assertEqual(workflow['nodes'][2]['id'] in state['node_results'], ready)

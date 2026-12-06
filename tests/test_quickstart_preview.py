@@ -1,6 +1,6 @@
 import json
 from contextlib import redirect_stderr, redirect_stdout
-from io import BytesIO, StringIO
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from tests.support.quickstart import QuickstartCase
@@ -293,13 +293,11 @@ class QuickstartPreviewTests(QuickstartCase):
             self.assert_cli_refused(source, 'body mapping target parent must be an object', input_path=input_path, private=('private-static-canary', 'private-input-canary'))
 
     def test_valid_nested_body_mapping_executes_only_after_approval(self):
-        class Response(BytesIO):
-            status, headers = 200, {}
         mappings = [{'from': '/input/container', 'to': '/body/record'},
                     {'from': '/input/id', 'to': '/body/record/id'}]
         supplied = {'container': {'original': 'value'}, 'id': 42}
         with TemporaryDirectory() as temporary, patch(
-                'skill2workflow.connectors._open_http_request', return_value=Response(b'{}')) as transport:
+                'skill2workflow.connectors._open_http_request', return_value=(200, {}, b'{}')) as transport:
             parent = Path(temporary)
             source = write_skill(parent, mappings)
             result = initialize_quickstart_workspace(parent / 'workspace', port=0, skill_path=source,
@@ -308,7 +306,7 @@ class QuickstartPreviewTests(QuickstartCase):
             transport.assert_not_called()
             state = LocalControlPlane(parent / 'workspace' / 'state', storage='sqlite').resume_published_run(result['run_id'])
             self.assertEqual(state['status'], 'completed')
-            self.assertEqual(json.loads(transport.call_args.args[0].data),
+            self.assertEqual(json.loads(transport.call_args.kwargs['body']),
                              {'record': {'original': 'value', 'id': 42}})
             self.assertEqual(supplied, {'container': {'original': 'value'}, 'id': 42})
 
@@ -382,10 +380,8 @@ class QuickstartPreviewTests(QuickstartCase):
             self.assertEqual(report['input']['status'], 'invalid')
 
     def test_valid_query_input_reaches_http_only_after_approval(self):
-        class Response(BytesIO):
-            status, headers = 200, {}
         with TemporaryDirectory() as temporary, patch(
-                'skill2workflow.connectors._open_http_request', return_value=Response(b'{}')) as transport:
+                'skill2workflow.connectors._open_http_request', return_value=(200, {}, b'{}')) as transport:
             parent = Path(temporary)
             source = write_skill(parent, [{'from': '/input/value', 'to': '/query/value'}])
             result = initialize_quickstart_workspace(parent / 'workspace', port=0, skill_path=source,
@@ -395,7 +391,7 @@ class QuickstartPreviewTests(QuickstartCase):
             control = LocalControlPlane(parent / 'workspace' / 'state', storage='sqlite')
             resumed = control.resume_published_run(result['run_id'])
             self.assertEqual(resumed['status'], 'completed')
-            self.assertIn('value=a+b', transport.call_args.args[0].full_url)
+            self.assertIn('value=a+b', transport.call_args.kwargs['url'])
 
     def test_cli_and_http_assertion_refuse_invalid_query_values_without_disclosure(self):
         with TemporaryDirectory(prefix='private-path-canary-') as temporary:

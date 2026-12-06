@@ -2,7 +2,7 @@ import copy
 import json
 import sqlite3
 from contextlib import closing, redirect_stderr, redirect_stdout
-from io import BytesIO, StringIO
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -181,11 +181,9 @@ class SkillInputSchemaTests(TestCase):
                       {'record_id': 'r', 'extra': 'private-invalid-value'},
                       {'record_id': 'r', 'priority': 'private-invalid-value'},
                       {'record_id': 'r', 'flags': [1]}, {'record_id': 'r', 'note': ''}]
-        class Response(BytesIO):
-            status, headers = 201, {}
         for storage in ('json', 'sqlite'):
             with self.subTest(storage=storage), TemporaryDirectory() as temporary, patch(
-                    'skill2workflow.connectors._open_http_request', return_value=Response(b'{}')) as transport:
+                    'skill2workflow.connectors._open_http_request', return_value=(201, {}, b'{}')) as transport:
                 root = Path(temporary)
                 control = LocalControlPlane(root, storage=storage)
                 control.publish_workflow(workflow)
@@ -207,4 +205,4 @@ class SkillInputSchemaTests(TestCase):
                 transport.assert_not_called()
                 state = control.resume_published_run(admitted['run_id'])
                 self.assertEqual(state['status'], 'completed')
-                self.assertEqual(json.loads(transport.call_args.args[0].data), {'id': 'r'})
+                self.assertEqual(json.loads(transport.call_args.kwargs['body']), {'id': 'r'})

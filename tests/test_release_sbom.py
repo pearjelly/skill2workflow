@@ -1,10 +1,11 @@
 import hashlib
-import json
 import zipfile
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+from tests.wheel_source_fixtures import assert_public_receipt, write_release_test_wheel
 from scripts.release_sbom import (
     SBOM_SCHEMA_VERSION,
     SPDX_VERSION,
@@ -14,12 +15,15 @@ from scripts.release_sbom import (
 )
 
 
+write_sbom_wheel = partial(write_release_test_wheel, wheel_record=False, extra={"skill2workflow/cli.py": "def main(): pass\n"})
+
+
 class ReleaseSbomTests(TestCase):
     def test_sbom_is_spdx_23_and_matches_the_qualified_wheel(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             wheel = root / "skill2workflow-0.1.0-py3-none-any.whl"
-            _write_wheel(wheel)
+            write_sbom_wheel(wheel)
 
             sbom = build_release_sbom(wheel)
             self.assertEqual(sbom["spdxVersion"], SPDX_VERSION)
@@ -69,14 +73,10 @@ class ReleaseSbomTests(TestCase):
             root = Path(temporary)
             wheel = root / "skill2workflow-0.1.0-py3-none-any.whl"
             output = root / "nested" / "release-artifact-sbom.json"
-            _write_wheel(wheel)
+            write_sbom_wheel(wheel)
 
             sbom = build_release_sbom(wheel)
-            write_release_sbom(output, sbom)
-
-            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), sbom)
-            self.assertEqual(output.stat().st_mode & 0o777, 0o644)
-            self.assertEqual(list(output.parent.glob("*.tmp")), [])
+            assert_public_receipt(self, output, sbom, write_release_sbom)
 
     def test_runtime_cyclonedx_covers_exact_installed_default_wheels(self):
         with TemporaryDirectory() as directory:
@@ -104,32 +104,12 @@ class ReleaseSbomTests(TestCase):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             wheel = root / "dependency.whl"
-            _write_wheel(wheel, metadata_extra="Requires-Dist: unexpected\n")
+            write_sbom_wheel(wheel, metadata_extra="Requires-Dist: unexpected\n")
 
             with self.assertRaisesRegex(RuntimeError, "runtime dependencies"):
                 build_release_sbom(wheel)
 
             proprietary = root / "proprietary.whl"
-            _write_wheel(proprietary, license_expression="Proprietary")
+            write_sbom_wheel(proprietary, license_expression="Proprietary")
             with self.assertRaisesRegex(RuntimeError, "license expression"):
                 build_release_sbom(proprietary)
-
-
-def _write_wheel(
-    path: Path,
-    *,
-    metadata_extra: str = "",
-    license_expression: str = "Apache-2.0",
-) -> None:
-    metadata = (
-        "Metadata-Version: 2.4\n"
-        "Name: skill2workflow\n"
-        "Version: 0.1.0\n"
-        "Requires-Python: >=3.9\n"
-        f"License-Expression: {license_expression}\n"
-        + metadata_extra
-    )
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("skill2workflow/__init__.py", "__version__ = '0.1.0'\n")
-        archive.writestr("skill2workflow/cli.py", "def main(): pass\n")
-        archive.writestr("skill2workflow-0.1.0.dist-info/METADATA", metadata)

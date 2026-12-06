@@ -215,7 +215,7 @@ def _check_build_tools(source: Path) -> Dict[str, str]:
         root = Path(tmp)
         env = root / "venv"
         venv.EnvBuilder(with_pip=True, symlinks=os.name != "nt").create(env)
-        python = _venv_executable(env, "python")
+        python = wheel_build.venv_executable(env, "python")
         _install_build_tools(python, root, links)
         _run_offline_pip([str(python), "-m", "pip", "check"], cwd=root)
         return json.loads(_run([str(python), "-I", "-c",
@@ -258,9 +258,9 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
         isolated_skill,
     )
 
-    build_python = _venv_executable(build_venv_dir, "python")
-    python_bin = _venv_executable(venv_dir, "python")
-    console_script = _venv_executable(venv_dir, "skill2workflow")
+    build_python = wheel_build.venv_executable(build_venv_dir, "python")
+    python_bin = wheel_build.venv_executable(venv_dir, "python")
+    console_script = wheel_build.venv_executable(venv_dir, "skill2workflow")
 
     def run_console(*arguments):
         return _run([str(console_script), *(str(value) for value in arguments)], cwd=isolated_dir)
@@ -1307,12 +1307,6 @@ def _qualify_installed_ui(console_script: Path, isolated_dir: Path) -> bool:
     }:
         raise RuntimeError("installed UI did not preserve the Workflow DSL validation contract")
     return True
-
-
-def _venv_executable(venv_dir: Path, name: str) -> Path:
-    scripts_dir = "Scripts" if os.name == "nt" else "bin"
-    suffix = ".exe" if os.name == "nt" else ""
-    return venv_dir / scripts_dir / f"{name}{suffix}"
 
 
 def _inspect_wheel(wheel: Path) -> Dict[str, object]:

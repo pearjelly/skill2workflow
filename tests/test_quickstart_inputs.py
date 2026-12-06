@@ -1,6 +1,6 @@
 import json
 from contextlib import redirect_stderr, redirect_stdout
-from io import BytesIO, StringIO
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from tests.support.quickstart import QuickstartCase
@@ -172,10 +172,8 @@ class QuickstartInputTests(QuickstartCase):
             transport.assert_not_called()
 
     def test_valid_input_reaches_approval_without_http_and_survives_resume(self):
-        class Response(BytesIO):
-            status, headers = 201, {}
         with TemporaryDirectory() as temporary, patch('skill2workflow.connectors._open_http_request',
-                                                     return_value=Response(b'{}')) as transport:
+                                                     return_value=(201, {}, b'{}')) as transport:
             parent = Path(temporary)
             source = write_skill(parent)
             root = parent / 'workspace'
@@ -194,7 +192,7 @@ class QuickstartInputTests(QuickstartCase):
             self.assertFalse((root / 'example' / 'input.json').exists())
             completed = control.resume_published_run(result['run_id'])
             self.assertEqual(completed['status'], 'completed')
-            self.assertEqual(json.loads(transport.call_args.args[0].data), {'id': INPUT['customer_id'], 'count': 2})
+            self.assertEqual(json.loads(transport.call_args.kwargs['body']), {'id': INPUT['customer_id'], 'count': 2})
             self.assertNotIn('business-input-canary', json.dumps(control.list_audit_events()))
 
     def test_invalid_contract_values_leave_no_workspace_token_or_network(self):
@@ -230,11 +228,9 @@ class QuickstartInputTests(QuickstartCase):
                 self.assertFalse(root.exists())
 
     def test_network_before_the_first_gate_is_refused_without_bootstrap(self):
-        class Response(BytesIO):
-            status, headers = 200, {}
         for assertion in (False, True):
             with self.subTest(assertion=assertion), TemporaryDirectory() as temporary, patch(
-                    'skill2workflow.connectors._open_http_request', return_value=Response(b'{"ready":true}')) as transport:
+                    'skill2workflow.connectors._open_http_request', return_value=(200, {}, b'{"ready":true}')) as transport:
                 parent = Path(temporary)
                 source = write_skill(parent, network_first=True, assertion=assertion)
                 root = parent / 'workspace'

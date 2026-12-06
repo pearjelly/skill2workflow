@@ -1,6 +1,5 @@
 import copy
 import json
-from io import BytesIO
 from io import StringIO
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
@@ -99,9 +98,6 @@ class SkillHttpAssertionTests(TestCase):
         self.assertEqual(workflow['nodes'][1]['connector']['request'], config['request'])
 
     def test_human_approval_then_assertion_controls_delivery_and_review_counts(self):
-        class Response(BytesIO):
-            status = 200
-            headers = {}
         text = ('## Steps\n1. 负责人审批 <!-- skill2workflow: human_gate -->\n'
                 f'2. 校验结果 {declaration()}\n3. Deliver\n')
         ir = parse_skill_text(text)
@@ -114,7 +110,7 @@ class SkillHttpAssertionTests(TestCase):
             for ready in (True, False):
                 with self.subTest(storage=storage, ready=ready), TemporaryDirectory() as temporary:
                     root = Path(temporary)
-                    with patch('skill2workflow.connectors._open_http_request', return_value=Response(json.dumps({'ready': ready}).encode())) as transport:
+                    with patch('skill2workflow.connectors._open_http_request', return_value=(200, {}, json.dumps({'ready': ready}).encode())) as transport:
                         waiting = LocalExecutor(root, storage=storage).run(workflow)
                         self.assertEqual(waiting['status'], 'waiting')
                         transport.assert_not_called()

@@ -5,12 +5,9 @@ from __future__ import annotations
 import copy
 import http.client
 import json
-import socket
-import urllib.error
 import urllib.request
-from contextlib import closing
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple, Protocol, Iterable, cast
+from typing import Any, Callable, Dict, List, Optional, Tuple, Iterable, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .domain.pointers import MISSING as _MISSING, mapping_value as _json_pointer_get, tokens as _json_pointer_tokens
@@ -25,16 +22,6 @@ ConnectorResult = Dict[str, Any]
 ExternalConnectorExecutor = Callable[..., ConnectorResult]
 ExternalConnectorPreflight = Callable[..., ConnectorResult]
 
-
-class HTTPHeaders(Protocol):
-    def items(self) -> Iterable[Tuple[str, str]]: ...
-
-
-class HTTPResponse(Protocol):
-    @property
-    def headers(self) -> HTTPHeaders: ...
-
-    def read(self, amount: int = -1) -> bytes: ...
 
 CONNECTOR_MANIFEST_VERSION = "skill2workflow-connector-0.1.0"
 CONNECTOR_EXECUTION_CONTRACT_VERSION = "skill2workflow-connector-execution-0.1.0"
@@ -288,14 +275,6 @@ class ConnectorExecutionError(Exception):
 
 class ConnectorCancelled(ConnectorExecutionError):
     """The local transport abandoned an attempt before it observed an outcome."""
-
-
-class _HTTPRedirectRejected(Exception):
-    """Internal signal raised when an HTTP response attempts a redirect."""
-
-    def __init__(self, code: int):
-        self.code = code
-        super().__init__(f"HTTP redirect {code}")
 
 
 @dataclass(frozen=True)
@@ -700,7 +679,7 @@ def _execute_http_connector(
         raise ConnectorExecutionError("http connector request metadata is invalid")
     request_host = _validated_http_request_host(url)
     url, body, mapping_summary = _mapped_http_request(request_spec, context)
-    _validate_http_request_metadata(url, method, headers)
+    # Mapping preserves the admitted origin. Its query encoder enforces the final URL byte limit.
     if not _request_target_is_wire_safe(url):
         raise ConnectorExecutionError("http connector request metadata is invalid")
     _validate_http_destination(
@@ -714,55 +693,31 @@ def _execute_http_connector(
     _apply_http_credentials(binding.get("credentials", []), headers, credential_provider, request_host=request_host)
     if data is not None and not any(key.lower() == "content-type" for key in headers):
         headers["Content-Type"] = "application/json"
-    _validate_http_request_metadata(url, method, headers)
+    _validate_http_headers(headers)
     if _http_wire_header_error(headers, request_host) is not None:
         raise ConnectorExecutionError("http connector request metadata is invalid")
 
-    timeout_ms = request_spec.get("timeout_ms", 5000)
-    timeout = _timeout_seconds(timeout_ms)
+    status, response_headers, raw = _open_http_request(
+        method=method, url=url.partition("#")[0], headers=_http_wire_headers(headers), body=data,
+        timeout=_timeout_seconds(request_spec.get("timeout_ms", 5000)),
+    )
+    if status in (301, 302, 303, 307, 308) and any(name.lower() == "location" for name in response_headers):
+        raise ConnectorExecutionError("http connector redirects are disabled")
     try:
-        request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    except (TypeError, ValueError, UnicodeError) as error:
-        raise ConnectorExecutionError("http connector request metadata is invalid") from error
-
-    try:
-        with _open_http_request(request, timeout=timeout) as response:
-            payload = _read_http_payload(response, "response")
-            return {
-                "status": "completed",
-                "connector": {"id": "http", "kind": "http"},
-                "output": _http_response_output(response, int(response.status), payload, response_mode),
-                "input_mapping": mapping_summary,
-            }
-    except _HTTPRedirectRejected as error:
-        raise ConnectorExecutionError("http connector redirects are disabled") from error
-    except urllib.error.HTTPError as error:
-        with closing(error):
-            payload = _read_http_payload(error, "response")
-            return {
-                "status": "failed",
-                "connector": {"id": "http", "kind": "http"},
-                "output": _http_response_output(error, int(error.code), payload, response_mode),
-                "error": f"HTTP {error.code}",
-                "input_mapping": mapping_summary,
-            }
-    except (TimeoutError, socket.timeout) as error:
-        # Do not persist provider/network exception text: it may contain the
-        # configured URL, proxy details, or other request-specific values.
-        raise ConnectorExecutionError("http connector timed out") from error
-    except urllib.error.URLError as error:
-        if isinstance(error.reason, (TimeoutError, socket.timeout)):
-            raise ConnectorExecutionError("http connector timed out") from error
-        raise ConnectorExecutionError("http connector request failed") from error
-    except (http.client.InvalidURL, UnicodeError):
-        # Transport and hostname encoding errors can contain request values.
-        raise ConnectorExecutionError("http connector request metadata is invalid") from None
-    except http.client.HTTPException:
-        # Protocol errors can contain provider-controlled response text.
-        raise ConnectorExecutionError("http connector request failed") from None
-    except OSError as error:
-        # Some transports surface a raw socket/SSL error instead of URLError.
-        raise ConnectorExecutionError("http connector request failed") from error
+        payload = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ConnectorExecutionError("http connector response body must be valid UTF-8") from None
+    if response_mode == "metadata":
+        output = {"status_code": status, "header_count": len(response_headers),
+                  "body_bytes": len(raw), "body_discarded": True}
+    else:
+        output = {"status_code": status, "headers": response_headers, "body": payload}
+    result = {"status": "failed" if status >= 300 else "completed",
+              "connector": {"id": "http", "kind": "http"}, "output": output}
+    if status >= 300:
+        result["error"] = f"HTTP {status}"
+    result["input_mapping"] = mapping_summary
+    return result
 
 
 def _encode_http_request_body(body: object) -> Optional[bytes]:
@@ -779,38 +734,21 @@ def _encode_http_request_body(body: object) -> Optional[bytes]:
     return data
 
 
-def _open_http_request(request: urllib.request.Request, timeout: float):
-    """Bridge synchronous callers to the pooled ASGI-compatible transport."""
-    from io import BytesIO
+def _open_http_request(*, method, url, headers, body, timeout):
+    """Send through the bounded pool and expose only value-free transport diagnostics."""
     import httpx
     from .adapters.http import request_bytes, ResponseTooLarge
 
     try:
-        wire_headers = {name.title(): value for name, value in request.header_items()}
-        if "Connection" in wire_headers:
-            wire_headers["Connection"] = "close"
-        status, headers, data = request_bytes(request.get_method(), request.full_url.partition("#")[0],
-                                              wire_headers, request.data,
-                                              timeout, MAX_HTTP_PAYLOAD_BYTES)
+        return request_bytes(method, url, headers, body, timeout, MAX_HTTP_PAYLOAD_BYTES)
     except ResponseTooLarge:
         raise ConnectorExecutionError(f"http connector response body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes") from None
-    except httpx.TimeoutException:
-        raise TimeoutError from None
-    except (httpx.InvalidURL, httpx.LocalProtocolError):
+    except (TimeoutError, httpx.TimeoutException):
+        raise ConnectorExecutionError("http connector timed out") from None
+    except (httpx.InvalidURL, httpx.LocalProtocolError, UnicodeError):
         raise ConnectorExecutionError("http connector request metadata is invalid") from None
-    except httpx.HTTPError:
+    except (httpx.HTTPError, OSError):
         raise ConnectorExecutionError("http connector request failed") from None
-    if status in (301, 302, 303, 307, 308) and any(key.lower() == "location" for key in headers):
-        raise _HTTPRedirectRejected(status)
-    if status >= 300:
-        raise urllib.error.HTTPError(request.full_url, status, "", headers, BytesIO(data))
-    class BufferedReply(BytesIO):
-        def __init__(self, body, status_code, response_headers):
-            super().__init__(body)
-            self.status = status_code
-            self.headers = response_headers
-
-    return BufferedReply(data, status, headers)
 
 
 def _http_response_mode(value: object) -> str:
@@ -856,6 +794,10 @@ def _validate_http_request_metadata(url: str, method: str, headers: Dict[str, st
     if not method_bytes or len(method_bytes) > MAX_HTTP_METHOD_BYTES or not _is_http_token(method):
         raise ConnectorExecutionError("http connector request.method is invalid")
 
+    _validate_http_headers(headers)
+
+
+def _validate_http_headers(headers):
     if len(headers) > MAX_HTTP_HEADER_COUNT:
         raise ConnectorExecutionError(
             f"http connector request headers exceed {MAX_HTTP_HEADER_COUNT} entries"
@@ -879,82 +821,47 @@ def _is_http_token(value: str) -> bool:
     return all(33 <= ord(character) <= 126 and character not in separators for character in value)
 
 
+def _origin_entries(value, label):
+    if not isinstance(value, (list, tuple)) or not value:
+        raise ConnectorExecutionError(f"{label} must be a non-empty list")
+    if len(value) > MAX_HTTP_ALLOWED_ORIGINS:
+        raise ConnectorExecutionError(f"{label} exceeds {MAX_HTTP_ALLOWED_ORIGINS} entries")
+    return (_normalize_http_origin(origin, f"{label}[{index}]", require_origin=True)
+            for index, origin in enumerate(value))
+
+
 def normalize_http_allowed_origins(
-    value: object,
-    *,
-    label: str = "http allowed_origins",
+    value: object, *, label: str = "http allowed_origins",
 ) -> Optional[Tuple[str, ...]]:
-    """Validate and normalize a service-level exact-origin HTTP allowlist.
-
-    Service configuration is parsed before a connector executes, so malformed
-    policy values use ``ValueError`` at that boundary.  The returned tuple is
-    immutable and canonicalizes default ports, host casing, and IPv6 spelling.
-    """
-
+    """Read service configuration as unique, canonical origins."""
     if value is None:
         return None
-    if not isinstance(value, (list, tuple)) or not value:
-        raise ValueError(f"{label} must be a non-empty list")
-    if len(value) > MAX_HTTP_ALLOWED_ORIGINS:
-        raise ValueError(
-            f"{label} exceeds {MAX_HTTP_ALLOWED_ORIGINS} entries"
-        )
     normalized = []
-    for index, origin in enumerate(value):
-        if not isinstance(origin, str):
-            raise ValueError(f"{label}[{index}] must be an origin string")
-        try:
-            canonical = _normalize_http_origin(
-                origin,
-                f"{label}[{index}]",
-                require_origin=True,
-            )
-        except ConnectorExecutionError as error:
-            raise ValueError(str(error)) from error
-        if canonical in normalized:
-            raise ValueError(f"{label} must not contain duplicate origins")
-        normalized.append(canonical)
+    try:
+        for origin in _origin_entries(value, label):
+            if origin in normalized:
+                raise ValueError(f"{label} must not contain duplicate origins")
+            normalized.append(origin)
+    except ConnectorExecutionError as error:
+        raise ValueError(str(error)) from error
     return tuple(normalized)
 
 
 def _validate_http_destination(
-    url: str,
-    allowed_origins: object,
-    *,
-    label: str = "http connector request.allowed_origins",
+    url: str, allowed_origins: object, *, label: str = "http connector request.allowed_origins",
     mismatch_error: str = "http connector request URL is not in allowed_origins",
 ) -> None:
-    """Enforce an optional exact-origin egress allowlist before credentials/network."""
-
-    if allowed_origins is None:
-        return
-    if not isinstance(allowed_origins, (list, tuple)) or not allowed_origins:
-        raise ConnectorExecutionError(
-            f"{label} must be a non-empty list"
-        )
-    if len(allowed_origins) > MAX_HTTP_ALLOWED_ORIGINS:
-        raise ConnectorExecutionError(
-            f"{label} exceeds {MAX_HTTP_ALLOWED_ORIGINS} entries"
-        )
-    request_origin = _normalize_http_origin(url, "http connector request.url")
-    normalized = []
-    for index, origin in enumerate(allowed_origins):
-        if not isinstance(origin, str):
-            raise ConnectorExecutionError(
-                f"{label}[{index}] must be an origin string"
-            )
-        normalized.append(
-            _normalize_http_origin(
-                origin,
-                f"{label}[{index}]",
-                require_origin=True,
-            )
-        )
-    if request_origin not in normalized:
-        raise ConnectorExecutionError(mismatch_error)
+    """Check every configured entry before permitting the destination."""
+    if allowed_origins is not None:
+        entries = _origin_entries(allowed_origins, label)
+        origin = _normalize_http_origin(url, "http connector request.url")
+        if origin not in tuple(entries):
+            raise ConnectorExecutionError(mismatch_error)
 
 
 def _normalize_http_origin(value: str, label: str, require_origin: bool = False) -> str:
+    if require_origin and not isinstance(value, str):
+        raise ConnectorExecutionError(f"{label} must be an origin string")
     try:
         if require_origin and len(value.encode("utf-8")) > MAX_HTTP_ORIGIN_BYTES:
             raise ConnectorExecutionError(f"{label} exceeds {MAX_HTTP_ORIGIN_BYTES} bytes")
@@ -979,55 +886,6 @@ def _normalize_http_origin(value: str, label: str, require_origin: bool = False)
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     return f"{parsed.scheme}://{host}{port_suffix}"
-
-
-def _http_response_output(response: HTTPResponse, status_code: int, payload: str, mode: str) -> Dict[str, Any]:
-    """Return a full or metadata-only response projection."""
-
-    if mode == "metadata":
-        return {
-            "status_code": status_code,
-            "header_count": len(dict(response.headers.items())),
-            "body_bytes": len(payload.encode("utf-8")),
-            "body_discarded": True,
-        }
-    return {
-        "status_code": status_code,
-        "headers": dict(response.headers.items()),
-        "body": payload,
-    }
-
-
-def _read_http_payload(response: HTTPResponse, kind: str) -> str:
-    """Read one bounded UTF-8 HTTP payload without retaining an oversized body."""
-
-    try:
-        raw = bytearray()
-        while len(raw) < MAX_HTTP_PAYLOAD_BYTES + 1:
-            chunk = response.read(MAX_HTTP_PAYLOAD_BYTES + 1 - len(raw))
-            if not chunk:
-                break
-            if not isinstance(chunk, (bytes, bytearray)):
-                raise ConnectorExecutionError(
-                    f"http connector {kind} body could not be read"
-                )
-            raw.extend(chunk)
-    except ConnectorExecutionError:
-        raise
-    except Exception as error:
-        raise ConnectorExecutionError(
-            f"http connector {kind} body could not be read"
-        ) from error
-    if len(raw) > MAX_HTTP_PAYLOAD_BYTES:
-        raise ConnectorExecutionError(
-            f"http connector {kind} body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes"
-        )
-    try:
-        return bytes(raw).decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise ConnectorExecutionError(
-            f"http connector {kind} body must be valid UTF-8"
-        ) from error
 
 
 def _string_map(value: object) -> Dict[str, str]:
@@ -1242,23 +1100,26 @@ def _validated_http_request_host(url: str) -> str:
     return authority
 
 
+def _http_wire_headers(headers):
+    # A later spelling of the same header wins. Preserve explicit close semantics.
+    effective = {name.title(): value for name, value in headers.items()}
+    if "Connection" in effective:
+        effective["Connection"] = "close"
+    return effective
+
+
 def _http_wire_header_error(
     headers: Dict[str, str], request_host: str, pending_names: Iterable[str] = (),
 ) -> Optional[str]:
     """Return the failing field, deferring values supplied by unresolved handles."""
     pending = dict.fromkeys(pending_names)
     projected = {**headers, **pending} if pending else headers
-    # Credential writes replace exact keys first. urllib.Request then folds
-    # each name in order; a later differently cased key can still win.
-    effective = {name.capitalize(): value for name, value in projected.items()}
-    # The direct urllib handler inserts Host if absent, and always replaces
-    # Connection with a fixed ASCII value.
+    effective = _http_wire_headers(projected)
     if "Host" not in effective:
         try:
             request_host.encode("latin-1")
         except UnicodeEncodeError:
             return "url"
-    effective.pop("Connection", None)
     try:
         for value in effective.values():
             if value is not None:

@@ -125,6 +125,24 @@ def build_release_manifest(wheel: Path, *, expected_artifact=None) -> Dict[str, 
 
 def inspect_release_wheel(wheel: Path, *, expected_artifact=None):
     """Read one wheel snapshot and return its provenance and distribution metadata."""
+    manifest, metadata, _ = _wheel_snapshot(wheel, expected_artifact)
+    return manifest, metadata
+
+
+def reproducible_manifest(first: Path, second: Path):
+    """Bind both fixed-epoch builds to the same bytes and published filename."""
+    manifest, _, first_bytes = _wheel_snapshot(first)
+    try:
+        matches = (manifest["artifact"]["filename"] == second.name and
+                   first_bytes == _read_regular_bytes(second, limit=len(first_bytes)))
+    except (OSError, ValueError):
+        matches = False
+    if not matches:
+        raise RuntimeError("fixed-epoch wheel builds are not reproducible")
+    return manifest
+
+
+def _wheel_snapshot(wheel: Path, expected_artifact=None):
     wheel = Path(wheel).resolve()
     try:
         expected_size = None
@@ -213,7 +231,7 @@ def inspect_release_wheel(wheel: Path, *, expected_artifact=None):
             "wheel_tags": wheel_tags,
         },
         "files": entries,
-    }, metadata
+    }, metadata, raw_wheel
 
 
 def verify_current_wheel_sources(manifest: Dict[str, object], repo: Path) -> None:

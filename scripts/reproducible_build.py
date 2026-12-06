@@ -4,11 +4,9 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import sys
-import tempfile
 import venv
 import zipfile
 from datetime import datetime, timezone
@@ -21,9 +19,9 @@ else:
     import _wheel_build as wheel_build
 
 try:
-    from release_manifest import build_release_manifest, verify_current_wheel_sources
+    from release_manifest import reproducible_manifest, verify_current_wheel_sources, write_release_manifest
 except ImportError:  # pragma: no cover - exercised when imported as scripts.reproducible_build
-    from scripts.release_manifest import build_release_manifest, verify_current_wheel_sources
+    from scripts.release_manifest import reproducible_manifest, verify_current_wheel_sources, write_release_manifest
 
 
 REPRODUCIBLE_BUILD_SCHEMA_VERSION = "skill2workflow-reproducible-build-0.1.0"
@@ -66,7 +64,7 @@ def _build_in_workspace(repo_root: Path, work_dir: Path, source_date_epoch: int,
 
     # Use the platform CLI default, preserving standalone Python library paths.
     venv.EnvBuilder(with_pip=True, clear=True, symlinks=os.name != "nt").create(build_venv_dir)
-    build_python = _venv_executable(build_venv_dir, "python")
+    build_python = wheel_build.venv_executable(build_venv_dir, "python")
     run_pip = wheel_build.run_command if links is None else wheel_build.run_offline_pip
     run_pip(wheel_build.install_command(build_python, links), cwd=isolated_dir)
     build_environment = {
@@ -80,16 +78,9 @@ def _build_in_workspace(repo_root: Path, work_dir: Path, source_date_epoch: int,
         build_python, repo_root, first_wheel_dir, cwd=isolated_dir, run_pip=run_pip, extra_environment=build_environment)
     second_wheel, _ = wheel_build.build_checkout_wheel(
         build_python, repo_root, second_wheel_dir, cwd=isolated_dir, run_pip=run_pip, extra_environment=build_environment)
-    first_bytes = first_wheel.read_bytes()
-    second_bytes = second_wheel.read_bytes()
-    first_manifest = build_release_manifest(first_wheel)
-    second_manifest = build_release_manifest(second_wheel)
-    if first_bytes != second_bytes or first_manifest != second_manifest:
-        raise RuntimeError("fixed-epoch wheel builds are not reproducible")
-    # Equal manifests have the same complete inventory and member hashes.
+    first_manifest = reproducible_manifest(first_wheel, second_wheel)
     verify_current_wheel_sources(first_manifest, repo_root)
-
-    artifact_sha256 = hashlib.sha256(first_bytes).hexdigest()
+    artifact = first_manifest["artifact"]
     created = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     evidence = {
         "schema_version": REPRODUCIBLE_BUILD_SCHEMA_VERSION,
@@ -98,11 +89,7 @@ def _build_in_workspace(repo_root: Path, work_dir: Path, source_date_epoch: int,
         "source_date": datetime.fromtimestamp(
             source_date_epoch, timezone.utc
         ).isoformat().replace("+00:00", "Z"),
-        "artifact": {
-            "filename": first_wheel.name,
-            "size_bytes": len(first_bytes),
-            "sha256": artifact_sha256,
-        },
+        "artifact": artifact,
         "file_count": len(first_manifest["files"]),
         "builds_compared": 2,
         "builds_equal": True,
@@ -120,7 +107,7 @@ def _build_in_workspace(repo_root: Path, work_dir: Path, source_date_epoch: int,
         "evidence_file": str(evidence_path),
         "schema_version": REPRODUCIBLE_BUILD_SCHEMA_VERSION,
         "source_date_epoch": source_date_epoch,
-        "artifact_sha256": artifact_sha256,
+        "artifact_sha256": artifact["sha256"],
         "file_count": len(first_manifest["files"]),
         "builds_compared": 2,
         "builds_equal": True,
@@ -130,28 +117,7 @@ def _build_in_workspace(repo_root: Path, work_dir: Path, source_date_epoch: int,
 def write_reproducible_evidence(output: Path, evidence: Dict[str, object]) -> None:
     """Atomically write public reproducibility evidence with mode 0644."""
 
-    output = Path(output).resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(evidence, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    temporary = None
-    try:
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{output.name}.", suffix=".tmp", dir=str(output.parent)
-        )
-        temporary = Path(temporary_name)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.chmod(0o644)
-        os.replace(temporary, output)
-        temporary = None
-    finally:
-        if temporary is not None:
-            try:
-                temporary.unlink()
-            except FileNotFoundError:
-                pass
+    write_release_manifest(output, evidence)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -183,12 +149,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     except (OSError, OverflowError, RuntimeError, ValueError, zipfile.BadZipFile) as error:
         print(str(error), file=sys.stderr)
         return 1
-
-
-def _venv_executable(venv_dir: Path, name: str) -> Path:
-    scripts_dir = "Scripts" if os.name == "nt" else "bin"
-    suffix = ".exe" if os.name == "nt" else ""
-    return Path(venv_dir) / scripts_dir / f"{name}{suffix}"
 
 
 def _validate_epoch(value: int) -> None:

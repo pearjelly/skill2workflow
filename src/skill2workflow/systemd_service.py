@@ -7,7 +7,8 @@ import stat
 from pathlib import Path
 from typing import Dict, Optional
 
-from .ops.bootstrap import write_new_file
+from ._atomic_publish import publish_new_file, staged_file
+from .security.safe_io import regular_file_info
 from .service import ServiceConfig, _read_service_config_payload, parse_service_config
 
 
@@ -63,8 +64,11 @@ def write_systemd_service_unit(
 
 
 def _private_regular_file(path: Path, label: str) -> Path:
-    candidate, _ = _private_regular_file_details(path, label)
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        raise ValueError(f"{label} must be an absolute path")
     try:
+        regular_file_info(candidate, label, owner_only=True)
         return candidate.resolve(strict=True)
     except OSError as error:
         raise ValueError(f"{label} is unavailable") from error
@@ -82,21 +86,6 @@ def _read_private_service_config(path: Path):
     except (OSError, RuntimeError) as error:
         raise ValueError("service config is unavailable") from error
     return candidate, _read_service_config_payload(candidate, owner_only=True)
-
-
-def _private_regular_file_details(path: Path, label: str):
-    candidate = Path(path)
-    if not candidate.is_absolute():
-        raise ValueError(f"{label} must be an absolute path")
-    try:
-        details = candidate.lstat()
-    except OSError as error:
-        raise ValueError(f"{label} is unavailable") from error
-    if stat.S_ISLNK(details.st_mode) or not stat.S_ISREG(details.st_mode):
-        raise ValueError(f"{label} must be a regular non-symlink file")
-    if stat.S_IMODE(details.st_mode) & 0o077:
-        raise ValueError(f"{label} must not be accessible by group or others")
-    return candidate, details
 
 
 def _new_unit_file(path: Path) -> Path:
@@ -280,7 +269,8 @@ def _render_unit(
 
 def _write_new_unit(path: Path, content: str) -> None:
     try:
-        write_new_file(path, content, mode=0o644)
+        with staged_file(path, content.encode("utf-8"), mode=0o644) as staged:
+            publish_new_file(staged, path)
     except FileExistsError as error:
         raise ValueError("systemd unit output must not already exist") from error
     except OSError as error:

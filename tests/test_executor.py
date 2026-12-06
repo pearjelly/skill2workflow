@@ -1,8 +1,7 @@
 import json
-import http.client
+import httpx
 import sqlite3
 import threading
-import urllib.error
 from datetime import datetime, timedelta, timezone
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler
@@ -614,8 +613,8 @@ class ExecutorTests(TestCase):
 
         with TemporaryDirectory() as tmp:
             with patch(
-                "skill2workflow.connectors._open_http_request",
-                side_effect=urllib.error.URLError(private_marker),
+                "skill2workflow.adapters.http.request_bytes",
+                side_effect=httpx.ConnectError(private_marker),
             ):
                 state = LocalExecutor(Path(tmp), storage="sqlite").run(workflow)
             persisted = LocalExecutor(Path(tmp), storage="sqlite").get_run(
@@ -635,8 +634,8 @@ class ExecutorTests(TestCase):
         workflow = _http_connector_workflow('http://127.0.0.1:9/')
         with TemporaryDirectory() as tmp:
             executor = LocalExecutor(Path(tmp), storage='sqlite')
-            with patch('skill2workflow.connectors._open_http_request',
-                       side_effect=http.client.BadStatusLine(private_marker)):
+            with patch('skill2workflow.adapters.http.request_bytes',
+                       side_effect=httpx.RemoteProtocolError(private_marker)):
                 state = executor.run(workflow)
             persisted = executor.get_run(state['run_id'])
         for result in (state, persisted):

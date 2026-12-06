@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from scripts import reproducible_build as reproducible
 from tests.wheel_source_fixtures import seed_wheel_sources
+from tests.wheel_source_fixtures import assert_public_receipt
 from scripts.reproducible_build import (
     DEFAULT_SOURCE_DATE_EPOCH,
     REPRODUCIBLE_BUILD_SCHEMA_VERSION,
@@ -20,6 +21,29 @@ from scripts.reproducible_build import (
 
 
 class ReproducibleBuildTests(TestCase):
+    def test_equal_members_still_require_identical_wheel_bytes_and_filenames(self):
+        from scripts import release_manifest
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "package.whl"
+            second = root / "repeat" / first.name
+            second.parent.mkdir()
+            _write_wheel(first, {"skill2workflow/__init__.py": b""})
+            second.write_bytes(first.read_bytes())
+            with patch.object(release_manifest, "_read_regular_bytes", wraps=release_manifest._read_regular_bytes) as reads:
+                manifest = release_manifest.reproducible_manifest(first, second)
+            self.assertEqual([read.args[0] for read in reads.call_args_list], [first.resolve(), second])
+            self.assertEqual(manifest["artifact"]["filename"], first.name)
+            different = second.rename(second.with_name("different.whl"))
+            with self.assertRaisesRegex(RuntimeError, "not reproducible"):
+                release_manifest.reproducible_manifest(first, different)
+            different.rename(second)
+            with zipfile.ZipFile(second, "a") as archive:
+                archive.comment = b"changed archive metadata"
+            with self.assertRaisesRegex(RuntimeError, "not reproducible"):
+                release_manifest.reproducible_manifest(first, second)
+
     def test_refuses_unowned_paths_before_building_in_both_reset_modes(self):
         with TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
@@ -192,11 +216,7 @@ class ReproducibleBuildTests(TestCase):
             output = Path(temporary) / "nested" / "reproducible-build.json"
             evidence = {"schema_version": REPRODUCIBLE_BUILD_SCHEMA_VERSION, "builds_equal": True}
 
-            write_reproducible_evidence(output, evidence)
-
-            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), evidence)
-            self.assertEqual(output.stat().st_mode & 0o777, 0o644)
-            self.assertEqual(list(output.parent.glob("*.tmp")), [])
+            assert_public_receipt(self, output, evidence, write_reproducible_evidence)
 
     def test_epoch_validation_is_fail_closed(self):
         for value in (-1, True, "946684800"):

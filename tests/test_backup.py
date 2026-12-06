@@ -77,6 +77,30 @@ class StateBackupTests(StateWorkspaceTestCase):
         self.assertEqual(replacement[0].read_text(), "separate workspace")
         self.assertEqual(verify_state_backup(output)["status"], "valid")
 
+    def test_creation_checks_each_staged_database_and_registered_workflow_once(self):
+        state, backup = self.root / "state", self.root / "backup"
+        _populate_state(state)
+        with patch.object(backup_module, "_validate_database", wraps=_validate_database) as checked, patch.object(
+            backup_module, "canonical_json_checksum", wraps=backup_module.canonical_json_checksum,
+        ) as digested:
+            created = create_state_backup(state, backup)
+        self.assertEqual(sorted(args.args[1] for args in checked.call_args_list),
+                         sorted(("runs.sqlite3", "control.sqlite3", "scheduler.sqlite3")))
+        self.assertEqual(digested.call_count, created["workflow_artifact_count"])
+        self.assertEqual(verify_state_backup(backup), {**created, "status": "valid"})
+
+    def test_online_backup_reports_database_integrity_when_the_artifact_catalog_is_unreadable(self):
+        from skill2workflow.state_layout import UNIFIED_DATABASE
+        state, backup = self.root / "state", self.root / "backup"
+        with closing(LocalControlPlane(state)) as control:
+            control.publish_workflow(_workflow())
+        RecurringScheduleStore(state)._connections.close()
+        with closing(sqlite3.connect(state / UNIFIED_DATABASE)) as db, db:
+            db.execute("drop table workflow_versions")
+        with self.assertRaisesRegex(ValueError, "SQLite foreign key check failed"):
+            create_state_backup(state, backup, online=True)
+        self.assertEqual(set(self.root.iterdir()), {state})
+
     def test_inventory_reuses_verified_members_and_detects_same_size_content_changes(self):
         state, parent = self.root / "state", self.root / "backups"
         parent.mkdir(mode=0o700)
@@ -97,6 +121,32 @@ class StateBackupTests(StateWorkspaceTestCase):
             os.utime(artifact, ns=(old.st_atime_ns, old.st_mtime_ns))
             self.assertEqual(build_remote_backup_inventory(parent)["backups"][0]["status"], "invalid")
             self.assertGreater(verify.call_count, count)
+
+    def test_cold_inventory_parses_only_the_selected_manifest_and_refuses_a_changed_manifest(self):
+        state, parent = self.root / "state", self.root / "backups"
+        parent.mkdir(mode=0o700)
+        _populate_state(state)
+        backup = parent / "copy"
+        create_state_backup(state, backup)
+        manifest = backup / "manifest.json"
+        read = backup_module._read_backup_manifest
+        with patch.object(backup_module, "_read_backup_manifest", wraps=read) as opened:
+            self.assertEqual(list_state_backups(parent)["backups"][0]["status"], "valid")
+            self.assertLessEqual(opened.call_count, 2)
+        document = json.loads(manifest.read_bytes())
+        document["created_at"] = "2026-01-01T00:00:00Z"
+        manifest.write_text(json.dumps(document))
+        verify = backup_module._verify_backup_member
+
+        def change_manifest(*args):
+            verify(*args)
+            if document["workflow_artifact_count"]:
+                document["workflow_artifact_count"] = 0
+                manifest.write_text(json.dumps(document))
+
+        with patch.object(backup_module, "_verify_backup_member", side_effect=change_manifest):
+            self.assertEqual(list_state_backups(parent)["backups"][0]["status"], "invalid")
+        self.assertEqual(list_state_backups(parent)["backups"][0]["status"], "invalid")
 
     def test_offline_fence_preserves_uncheckpointed_wal_on_older_python(self):
         from contextlib import ExitStack

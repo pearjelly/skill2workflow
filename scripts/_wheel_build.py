@@ -21,6 +21,12 @@ BUILD_WHEELHOUSE_ENV = "SKILL2WORKFLOW_BUILD_WHEELHOUSE"
 BUILD_TOOL_REQUIREMENTS = ("pip>=23.1", "setuptools>=77.0.1")
 
 
+def venv_executable(venv_dir: Path, name: str) -> Path:
+    scripts_dir = "Scripts" if os.name == "nt" else "bin"
+    suffix = ".exe" if os.name == "nt" else ""
+    return venv_dir / scripts_dir / f"{name}{suffix}"
+
+
 def configured_wheelhouse() -> Optional[Path]:
     source = os.environ.get(BUILD_WHEELHOUSE_ENV)
     if source is None:

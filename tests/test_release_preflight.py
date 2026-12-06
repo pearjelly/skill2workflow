@@ -2,7 +2,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import contextmanager, redirect_stdout, redirect_stderr
 from io import StringIO
 import json
 import os
@@ -22,6 +22,23 @@ from scripts.release_preflight import (
     run_release_preflight,
     main,
 )
+
+
+GIT_STATUS = ("git", "status", "--porcelain")
+LOCAL_TAG = ("git", "rev-parse", "--verify", "--quiet", "refs/tags/v0.1.1")
+REMOTE_TAG = ("git", "ls-remote", "--exit-code", "--tags", "origin", "refs/tags/v0.1.1")
+ABSENT_TAG = {GIT_STATUS: CommandResult(0, "", ""), LOCAL_TAG: CommandResult(1, "", ""),
+              REMOTE_TAG: CommandResult(2, "", "")}
+
+
+def check_release(root, *, version="0.1.1", notes=Path("docs/releases/v0.1.1.md"), **options):
+    return run_release_preflight(root, version=version, notes=notes, **options)
+
+
+@contextmanager
+def release_checkout(version="0.1.1"):
+    with TemporaryDirectory() as temporary:
+        yield _write_release_repo(Path(temporary), version=version)
 
 
 class ReleasePreflightTests(TestCase):
@@ -48,8 +65,7 @@ class ReleasePreflightTests(TestCase):
                     '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture')
                 git('remote', 'add', 'origin', str(remote))
                 def check():
-                    return run_release_preflight(root, version='0.1.1', notes=Path('docs/releases/v0.1.1.md'),
-                                                 skip_commands=True)
+                    return check_release(root, skip_commands=True)
                 def state(result, name): return next(item for item in result.checks if item.name == name)
                 result = check()
                 self.assertTrue(result.ok)
@@ -160,8 +176,7 @@ class ReleasePreflightTests(TestCase):
 
     def test_unconfirmed_git_cleanup_stops_release_before_verification(self):
         from scripts.release_preflight import _GitCleanupError
-        with TemporaryDirectory() as tmp:
-            root = _write_release_repo(Path(tmp), version='0.1.1')
+        with release_checkout() as root:
             output, error = StringIO(), StringIO()
             with patch('scripts.release_preflight._run_command', side_effect=_GitCleanupError('private-canary')), \
                  patch('scripts.release_preflight._run_verification_command') as verification, \
@@ -233,15 +248,10 @@ class ReleasePreflightTests(TestCase):
             self.assertEqual(result, CommandResult(125, '', ''))
         with TemporaryDirectory() as tmp:
             root = _write_release_repo(Path(tmp), version='0.1.1')
-            status = ('git', 'status', '--porcelain')
-            local = ('git', 'rev-parse', '--verify', '--quiet', 'refs/tags/v0.1.1')
-            remote = ('git', 'ls-remote', '--exit-code', '--tags', 'origin', 'refs/tags/v0.1.1')
-            for failed in (status, local, remote):
-                responses = {status: CommandResult(0, '', ''), local: CommandResult(1, '', ''),
-                             remote: CommandResult(2, '', '')}
+            for failed in (GIT_STATUS, LOCAL_TAG, REMOTE_TAG):
+                responses = ABSENT_TAG.copy()
                 responses[failed] = CommandResult(125, '', '')
-                result = run_release_preflight(root, version='0.1.1', notes=Path('docs/releases/v0.1.1.md'),
-                                               command_runner=FakeRunner(responses), skip_commands=True)
+                result = check_release(root, command_runner=FakeRunner(responses), skip_commands=True)
                 self.assertFalse(result.ok, failed)
 
     @unittest.skipUnless(os.name == 'posix' and hasattr(os, 'killpg'), 'POSIX process groups required')
@@ -283,22 +293,17 @@ class ReleasePreflightTests(TestCase):
         from scripts.release_preflight import _print_text_result
         with TemporaryDirectory() as tmp:
             root = _write_release_repo(Path(tmp), version='0.1.1')
-            status = ('git', 'status', '--porcelain')
-            local = ('git', 'rev-parse', '--verify', '--quiet', 'refs/tags/v0.1.1')
-            remote = ('git', 'ls-remote', '--exit-code', '--tags', 'origin', 'refs/tags/v0.1.1')
-            for failed in (status, remote):
-                responses = {status: CommandResult(0, '', ''), local: CommandResult(1, '', ''),
-                             remote: CommandResult(2, '', '')}
+            for failed in (GIT_STATUS, REMOTE_TAG):
+                responses = ABSENT_TAG.copy()
                 responses[failed] = CommandResult(128, 'private-stdout-canary', 'https://private-token-canary@example.invalid')
-                result = run_release_preflight(root, version='0.1.1', notes=Path('docs/releases/v0.1.1.md'),
-                                               command_runner=FakeRunner(responses), skip_commands=True)
+                result = check_release(root, command_runner=FakeRunner(responses), skip_commands=True)
                 output = StringIO()
                 with redirect_stdout(output):
                     _print_text_result(result)
                 with self.subTest(failed=failed):
                     self.assertFalse(result.ok)
                     self.assertNotIn('private-', json.dumps(result.to_dict()) + output.getvalue())
-                    check = next(item for item in result.checks if item.name == ('git_status' if failed == status else 'tag_available'))
+                    check = next(item for item in result.checks if item.name == ('git_status' if failed == GIT_STATUS else 'tag_available'))
                     self.assertIn('exit 128', check.message)
                     self.assertIn('run', check.message)
 
@@ -313,12 +318,10 @@ class ReleasePreflightTests(TestCase):
 
     def test_verification_failures_do_not_echo_child_output(self):
         from scripts.release_preflight import _print_text_result
-        with TemporaryDirectory() as tmp:
-            repo_root = _write_release_repo(Path(tmp), version='0.1.1')
+        with release_checkout() as repo_root:
             runner = FakeRunner({('python', '-m', 'unittest'): CommandResult(
                 7, 'private-stdout-canary', 'private-stderr-canary')})
-            result = run_release_preflight(repo_root, version='0.1.1', notes=Path('docs/releases/v0.1.1.md'),
-                skip_git=True, command_runner=runner,
+            result = check_release(repo_root, skip_git=True, command_runner=runner,
                 verification_commands=[CommandSpec('unit_tests', ['python', '-m', 'unittest'])])
             report = json.dumps(result.to_dict())
             output = StringIO()
@@ -348,8 +351,7 @@ class ReleasePreflightTests(TestCase):
         with TemporaryDirectory() as tmp:
             root = _write_release_repo(Path(tmp), version='0.1.1')
             with patch('scripts.release_preflight.subprocess.run', wraps=original_run) as run:
-                result = run_release_preflight(root, version='0.1.1', notes=Path('docs/releases/v0.1.1.md'),
-                    skip_git=True, verification_commands=[CommandSpec('noisy', [sys.executable, '-c', code])])
+                result = check_release(root, skip_git=True, verification_commands=[CommandSpec('noisy', [sys.executable, '-c', code])])
         self.assertFalse(result.ok)
         self.assertIn('exit 7', next(check.message for check in result.checks if check.name == 'command:noisy'))
         self.assertEqual(run.call_count, 1)
@@ -389,175 +391,55 @@ class ReleasePreflightTests(TestCase):
                 self.assertEqual(main(args), expected)
             self.assertTrue(output.getvalue().startswith(prefix + ' release preflight'))
 
-    def test_preflight_passes_when_versions_notes_git_and_commands_agree(self):
-        with TemporaryDirectory() as tmp:
-            repo_root = _write_release_repo(Path(tmp), version="0.1.1")
-            runner = FakeRunner(
-                {
-                    ("git", "status", "--porcelain"): CommandResult(0, "", ""),
-                    ("git", "rev-parse", "--verify", "--quiet", "refs/tags/v0.1.1"): CommandResult(1, "", ""),
-                    ("git", "ls-remote", "--exit-code", "--tags", "origin", "refs/tags/v0.1.1"): CommandResult(
-                        2, "", ""
-                    ),
-                    ("python", "-m", "unittest"): CommandResult(0, "tests ok", ""),
-                }
-            )
+    def test_complete_release_and_failed_remote_checks(self):
+        verify = CommandSpec("unit_tests", ["python", "-m", "unittest"])
+        cases = (
+            ("ready", {}, None),
+            ("dirty checkout", {GIT_STATUS: CommandResult(0, " M ROADMAP.md\n", "")}, "git_status"),
+            ("existing local tag", {LOCAL_TAG: CommandResult(0, "v0.1.1", "")}, "tag_available"),
+            ("verification failed", {tuple(verify.command): CommandResult(1, "", "failed")}, "command:unit_tests"),
+        )
+        for scenario, changed, expected in cases:
+            with self.subTest(scenario=scenario), release_checkout() as root:
+                responses = {**ABSENT_TAG, tuple(verify.command): CommandResult(0, "tests ok", ""), **changed}
+                runner = FakeRunner(responses)
+                result = check_release(root, command_runner=runner, verification_commands=[verify],
+                                       skip_commands=expected in ("git_status", "tag_available"),
+                                       skip_git=expected == "command:unit_tests")
+                if expected is None:
+                    self.assertTrue(result.ok)
+                    self.assertEqual(result.tag, "v0.1.1")
+                    self.assertEqual(runner.commands[-1], tuple(verify.command))
+                else:
+                    self.assertFalse(result.ok)
+                    self.assertIn(expected, _failed_check_names(result))
 
-            result = run_release_preflight(
-                repo_root,
-                version="0.1.1",
-                notes=Path("docs/releases/v0.1.1.md"),
-                command_runner=runner,
-                verification_commands=[CommandSpec("unit_tests", ["python", "-m", "unittest"])],
-            )
-
-        self.assertTrue(result.ok)
-        self.assertEqual(result.tag, "v0.1.1")
-        self.assertEqual(runner.commands[-1], ("python", "-m", "unittest"))
-
-    def test_preflight_rejects_package_version_mismatch(self):
-        with TemporaryDirectory() as tmp:
-            repo_root = _write_release_repo(Path(tmp), version="0.1.0", init_version="0.1.1")
-
-            result = run_release_preflight(
-                repo_root,
-                version="0.1.0",
-                notes=Path("docs/releases/v0.1.0.md"),
-                skip_git=True,
-                skip_commands=True,
-            )
-
-        self.assertFalse(result.ok)
-        self.assertIn("module_version", _failed_check_names(result))
-
-    def test_preflight_rejects_release_notes_that_do_not_match_requested_version(self):
-        with TemporaryDirectory() as tmp:
-            repo_root = _write_release_repo(Path(tmp), version="0.1.1")
-            (repo_root / "docs" / "releases" / "v0.1.0.md").write_text(
-                "# skill2workflow v0.1.0 Release Notes\n\n- Package version: `0.1.0`\n",
-                encoding="utf-8",
-            )
-
-            result = run_release_preflight(
-                repo_root,
-                version="0.1.1",
-                notes=Path("docs/releases/v0.1.0.md"),
-                skip_git=True,
-                skip_commands=True,
-            )
-
-        self.assertFalse(result.ok)
-        self.assertIn("release_notes", _failed_check_names(result))
-
-    def test_preflight_rejects_missing_release_notes(self):
-        with TemporaryDirectory() as tmp:
-            repo_root = _write_release_repo(Path(tmp), version="0.1.1")
-
-            result = run_release_preflight(
-                repo_root,
-                version="0.1.1",
-                notes=Path("docs/releases/v0.1.1-missing.md"),
-                skip_git=True,
-                skip_commands=True,
-            )
-
-        self.assertFalse(result.ok)
-        self.assertIn("release_notes", _failed_check_names(result))
-
-    def test_preflight_rejects_missing_changelog(self):
-        with TemporaryDirectory() as tmp:
-            repo_root = _write_release_repo(Path(tmp), version="0.1.1")
-            (repo_root / "CHANGELOG.md").unlink()
-
-            result = run_release_preflight(
-                repo_root,
-                version="0.1.1",
-                notes=Path("docs/releases/v0.1.1.md"),
-                skip_git=True,
-                skip_commands=True,
-            )
-
-        self.assertFalse(result.ok)
-        self.assertIn("changelog", _failed_check_names(result))
-
-    def test_preflight_rejects_changelog_without_target_release(self):
-        with TemporaryDirectory() as tmp:
-            repo_root = _write_release_repo(Path(tmp), version="0.1.1")
-            (repo_root / "CHANGELOG.md").write_text(
-                "# Changelog\n\n## [Unreleased]\n\n- Pending work.\n\n"
-                "## [0.1.0] - 2026-07-03\n\n- Initial release.\n",
-                encoding="utf-8",
-            )
-
-            result = run_release_preflight(
-                repo_root,
-                version="0.1.1",
-                notes=Path("docs/releases/v0.1.1.md"),
-                skip_git=True,
-                skip_commands=True,
-            )
-
-        self.assertFalse(result.ok)
-        self.assertIn("changelog", _failed_check_names(result))
-
-    def test_preflight_rejects_invalid_changelog_release_date(self):
-        with TemporaryDirectory() as tmp:
-            repo_root = _write_release_repo(Path(tmp), version="0.1.1")
-            changelog = repo_root / "CHANGELOG.md"
-            changelog.write_text(
-                changelog.read_text(encoding="utf-8").replace(
-                    "2026-07-03", "2026-02-30"
-                ),
-                encoding="utf-8",
-            )
-
-            result = run_release_preflight(
-                repo_root,
-                version="0.1.1",
-                notes=Path("docs/releases/v0.1.1.md"),
-                skip_git=True,
-                skip_commands=True,
-            )
-
-        self.assertFalse(result.ok)
-        self.assertIn("changelog", _failed_check_names(result))
-
-    def test_preflight_rejects_dirty_working_tree(self):
-        with TemporaryDirectory() as tmp:
-            repo_root = _write_release_repo(Path(tmp), version="0.1.1")
-            runner = FakeRunner({("git", "status", "--porcelain"): CommandResult(0, " M ROADMAP.md\n", "")})
-
-            result = run_release_preflight(
-                repo_root,
-                version="0.1.1",
-                notes=Path("docs/releases/v0.1.1.md"),
-                command_runner=runner,
-                skip_commands=True,
-            )
-
-        self.assertFalse(result.ok)
-        self.assertIn("git_status", _failed_check_names(result))
-
-    def test_preflight_rejects_existing_local_tag(self):
-        with TemporaryDirectory() as tmp:
-            repo_root = _write_release_repo(Path(tmp), version="0.1.1")
-            runner = FakeRunner(
-                {
-                    ("git", "status", "--porcelain"): CommandResult(0, "", ""),
-                    ("git", "rev-parse", "--verify", "--quiet", "refs/tags/v0.1.1"): CommandResult(0, "v0.1.1", ""),
-                }
-            )
-
-            result = run_release_preflight(
-                repo_root,
-                version="0.1.1",
-                notes=Path("docs/releases/v0.1.1.md"),
-                command_runner=runner,
-                skip_commands=True,
-            )
-
-        self.assertFalse(result.ok)
-        self.assertIn("tag_available", _failed_check_names(result))
+    def test_release_metadata_and_documents_are_checked_independently(self):
+        notes = "docs/releases/v0.1.1.md"
+        wrong_notes = "docs/releases/v0.1.0.md"
+        changelog = "# Changelog\n\n## [Unreleased]\n\n- Pending work.\n\n"
+        cases = (
+            ("module version", "0.1.0", wrong_notes, "src/skill2workflow/__init__.py",
+             '__version__ = "0.1.1"\n', "module_version"),
+            ("mismatched notes", "0.1.1", wrong_notes, wrong_notes,
+             "# skill2workflow v0.1.0 Release Notes\n\n- Package version: `0.1.0`\n", "release_notes"),
+            ("missing notes", "0.1.1", "docs/releases/v0.1.1-missing.md", None, None, "release_notes"),
+            ("missing changelog", "0.1.1", notes, "CHANGELOG.md", None, "changelog"),
+            ("wrong release", "0.1.1", notes, "CHANGELOG.md",
+             changelog + "## [0.1.0] - 2026-07-03\n\n- Initial release.\n", "changelog"),
+            ("invalid date", "0.1.1", notes, "CHANGELOG.md",
+             changelog + "## [0.1.1] - 2026-02-30\n\n- Release 0.1.1.\n", "changelog"),
+        )
+        for scenario, version, notes_file, path, contents, check in cases:
+            with self.subTest(scenario=scenario), release_checkout(version) as root:
+                if path is not None:
+                    if contents is None:
+                        (root / path).unlink()
+                    else:
+                        (root / path).write_text(contents, encoding="utf-8")
+                result = check_release(root, version=version, notes=Path(notes_file), skip_git=True, skip_commands=True)
+                self.assertFalse(result.ok)
+                self.assertIn(check, _failed_check_names(result))
 
     def test_tag_check_fails_closed_on_local_git_errors_before_remote_query(self):
         with TemporaryDirectory() as tmp:
@@ -567,8 +449,7 @@ class ReleasePreflightTests(TestCase):
             for code in (2, 124, 128, 129, -9):
                 runner = FakeRunner({local: CommandResult(code, 'private-stdout-canary', 'private-stderr-canary'),
                                      remote: CommandResult(2, '', '')})
-                result = run_release_preflight(repo_root, version='0.1.1', notes=Path('docs/releases/v0.1.1.md'),
-                                               command_runner=runner, skip_commands=True)
+                result = check_release(repo_root, command_runner=runner, skip_commands=True)
                 with self.subTest(code=code):
                     self.assertFalse(result.ok)
                     check = next(item for item in result.checks if item.name == 'tag_available')
@@ -577,32 +458,10 @@ class ReleasePreflightTests(TestCase):
                     self.assertNotIn(remote, runner.commands)
                     self.assertNotIn('private-', str(result.to_dict()))
             runner = FakeRunner({local: CommandResult(1, '', ''), remote: CommandResult(2, '', '')})
-            result = run_release_preflight(repo_root, version='0.1.1', notes=Path('docs/releases/v0.1.1.md'),
-                                           command_runner=runner, skip_commands=True)
+            result = check_release(repo_root, command_runner=runner, skip_commands=True)
             self.assertTrue(result.ok)
             self.assertEqual(next(item for item in result.checks if item.name == 'tag_available').status, 'passed')
             self.assertIn(remote, runner.commands)
-
-    def test_preflight_rejects_failed_verification_command(self):
-        with TemporaryDirectory() as tmp:
-            repo_root = _write_release_repo(Path(tmp), version="0.1.1")
-            runner = FakeRunner(
-                {
-                    ("python", "-m", "unittest"): CommandResult(1, "", "failed"),
-                }
-            )
-
-            result = run_release_preflight(
-                repo_root,
-                version="0.1.1",
-                notes=Path("docs/releases/v0.1.1.md"),
-                command_runner=runner,
-                skip_git=True,
-                verification_commands=[CommandSpec("unit_tests", ["python", "-m", "unittest"])],
-            )
-
-        self.assertFalse(result.ok)
-        self.assertIn("command:unit_tests", _failed_check_names(result))
 
     def test_default_preflight_qualifies_the_built_wheel(self):
         repo_root = Path("/tmp/release-source")
@@ -631,8 +490,7 @@ class ReleasePreflightTests(TestCase):
         self.assertEqual(command.command[1:3], ["scripts/production_baseline_smoke.py", "--work-dir"])
         self.assertTrue(command.command[3].endswith("skill2workflow-production-baseline"))
 
-        with TemporaryDirectory() as tmp:
-            release_root = _write_release_repo(Path(tmp), version="0.1.1")
+        with release_checkout() as release_root:
             runner = FakeRunner({("python", "-m", "unittest"): CommandResult(0, "", "")})
             result = run_release_preflight(
                 release_root,
@@ -711,7 +569,7 @@ class FakeRunner:
         return self.responses.get(key, CommandResult(0, "", ""))
 
 
-def _write_release_repo(root: Path, version: str, init_version: str = "") -> Path:
+def _write_release_repo(root: Path, version: str) -> Path:
     package_dir = root / "src" / "skill2workflow"
     release_dir = root / "docs" / "releases"
     package_dir.mkdir(parents=True)
@@ -721,7 +579,7 @@ def _write_release_repo(root: Path, version: str, init_version: str = "") -> Pat
         encoding="utf-8",
     )
     (package_dir / "__init__.py").write_text(
-        f'"""test package."""\n\n__version__ = "{init_version or version}"\n',
+        f'"""test package."""\n\n__version__ = "{version}"\n',
         encoding="utf-8",
     )
     (release_dir / f"v{version}.md").write_text(
