@@ -15,6 +15,43 @@ from tests.test_backup import _populate_state
 
 
 class UnifiedStorageTests(TestCase):
+    def test_failed_event_batch_rolls_back_and_retries_with_the_same_index_and_json(self):
+        from skill2workflow.storage import SqliteRunStore
+
+        ordinary = {"type": "node_started", "node_id": 'ü"\\\n', "execution": "descriptive", "timestamp": "2026"}
+        unusual = [{**ordinary, "execution": None}, {**ordinary, "attempt": 2}, {"type": "paused"},
+                   {**ordinary, "type": {"nested": ["é", False]}}, {**ordinary, "node_id": None}]
+        initial = {"run_id": "run_json", "status": "running", "events": [ordinary, *unusual]}
+        completed = {**initial, "status": "completed", "events": initial["events"] + [ordinary] * 132}
+        with TemporaryDirectory() as root:
+            store = SqliteRunStore(Path(root))
+            store.save(initial)
+            with store._connection() as db:
+                db.execute("create table test_owner(id references runs(run_id) deferrable initially deferred)")
+                db.execute("""create trigger fail_commit after insert on run_events when new.sequence = 130
+                              begin insert into test_owner values ('missing'); end""")
+            with self.assertRaises(sqlite3.IntegrityError):
+                store.save(completed, append_events=True)
+            self.assertEqual(store.replay_run("run_json"), initial)
+            with store._connection() as db:
+                self.assertEqual(db.execute("select count(*) from run_events").fetchone(), (len(initial["events"]),))
+                db.execute("drop trigger fail_commit")
+            store.save(completed, append_events=True)
+            store.save(completed)  # Verify the complete immutable prefix on an unfenced retry.
+            with store._connection() as db:
+                rows = db.execute("""select sequence,event_type,node_id,timestamp,payload_json from run_events
+                                     order by sequence""").fetchall()
+            def column(event, key, default):
+                value = event.get(key)
+                return default if value is None else str(value)
+            self.assertEqual(rows, [(i, column(e, "type", "event"), column(e, "node_id", ""),
+                                     column(e, "timestamp", ""), json.dumps(e, ensure_ascii=False, sort_keys=True))
+                                    for i, e in enumerate(completed["events"], 1)])
+            store._runtime.close()
+            reopened = SqliteRunStore(Path(root), read_only=True)
+            self.assertEqual(reopened.replay_run("run_json", revision=1), initial)
+            self.assertEqual(reopened.load("run_json"), completed)
+
     def test_approval_execution_replays_after_dropping_all_materialized_run_projections(self):
         from tests.test_service import _approval_workflow
         with TemporaryDirectory() as tmp:

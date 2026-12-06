@@ -157,6 +157,7 @@ class _RuntimeHandle:
     def __init__(self, path, *, wal=True):
         # Thread-local storage controls access. The store itself may be
         # disposed by a different thread after workers have exited.
+        self._closing = os.getpid(), threading.RLock()
         self.db = sqlite3.connect(path, timeout=0 if wal else 5, check_same_thread=False, factory=_RuntimeConnection)
         try:
             if wal:
@@ -167,14 +168,22 @@ class _RuntimeHandle:
             info = path.stat()
             self.identity = info.st_dev, info.st_ino
         except BaseException:
-            self.db.close()
+            self.close()
             raise
         self.in_use = False
 
-    def __del__(self):
-        db = getattr(self, "db", None)
-        if db is not None:
-            db.close()
+    def close(self):
+        # A weak reference can still resolve this handle while its finalizer
+        # is inside sqlite3_close. Wait for that close before returning.
+        pid = os.getpid()
+        if self._closing[0] != pid:
+            self._closing = pid, threading.RLock()
+        with self._closing[1]:
+            db = self.__dict__.pop("db", None)
+            if db is not None:
+                db.close()
+
+    __del__ = close
 
 
 class _ThreadHandles:
@@ -233,7 +242,7 @@ class SQLiteRuntimeConnections:
             threads.handles.clear()
             threads.local = threading.local()
         for handle in idle:
-            handle.db.close()
+            handle.close()
 
     @contextmanager
     def connection(self):
@@ -242,7 +251,7 @@ class SQLiteRuntimeConnections:
             # of the handle and cannot cold-open a WAL database read-only.
             with sqlite_mode_guard(self.path, read_only=False):
                 handle = _RuntimeHandle(self.path, wal=False)
-                with closing(handle.db), handle.db:
+                with closing(handle), handle.db:
                     yield handle.db
             return
         threads = self._thread_handles()
@@ -258,7 +267,7 @@ class SQLiteRuntimeConnections:
                 if not current:
                     threads.handles.discard(handle)
                     if not handle.in_use:
-                        handle.db.close()
+                        handle.close()
                     local.handle = handle = None
             nested = handle is not None and handle.in_use
             if handle is not None and not nested:
@@ -281,4 +290,4 @@ class SQLiteRuntimeConnections:
                 handle.in_use = False
                 retired = handle not in threads.handles
             if retired:
-                handle.db.close()
+                handle.close()

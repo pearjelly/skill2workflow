@@ -10,11 +10,29 @@ from .persistence import schema
 FORMAT = "s2w-checkpoint-1"
 REFERENCE = "s2w-run-stream-2"
 _ANCHOR_INTERVAL = 32
+EVENT_BATCH_SIZE = 128
 # Encoder options are invariant. encode() creates a fresh traversal for each
 # document and can be reused across threads without sharing per-run data.
 _workflow_json = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode
 _checkpoint_json = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
-_event_json = json.JSONEncoder(ensure_ascii=False, sort_keys=True).encode
+_general_event_json = json.JSONEncoder(ensure_ascii=False, sort_keys=True).encode
+
+
+def _event_record(event):
+    """Build the indexed values and original JSON together while the event is in hand."""
+    kind, node = event.get("type"), event.get("node_id")
+    stamp = event.get("timestamp")
+    if type(event) is dict and len(event) == 4:
+        execution = event.get("execution")
+        if type(kind) is str and type(node) is str and type(execution) is str and type(stamp) is str:
+            quote = json.encoder.encode_basestring
+            payload = (f'{{"execution": {quote(execution)}, "node_id": {quote(node)}, '
+                       f'"timestamp": {quote(stamp)}, "type": {quote(kind)}}}')
+            return kind, node, stamp, payload
+    payload = _general_event_json(event)
+    return (str(kind) if kind is not None else "event",
+            str(node) if node is not None else "",
+            str(stamp) if stamp is not None else "", payload)
 
 
 def initialize_documents(db):
@@ -31,6 +49,7 @@ class Checkpoint(NamedTuple):
     digest: str
     document: str
     history: list[str]
+    indexed_events: list[tuple[str, str, str, str]] | None
     fields: dict
     start: int
     event_bytes: int
@@ -56,7 +75,10 @@ def pack(state, max_bytes, validate_size, *, start=0, historical_bytes=0):
     """Detach lossless histories while keeping the original document size limit."""
     events = state.get("events")
     workflow = state.get("workflow")
-    if not isinstance(events, list) or not all(isinstance(e, dict) for e in events[start:]):
+    if not isinstance(events, list):
+        return None
+    added = events[start:] if start else events
+    if not all(isinstance(event, dict) for event in added):
         return None
     try:
         document = _workflow_json(workflow) if isinstance(workflow, dict) else ""
@@ -66,7 +88,9 @@ def pack(state, max_bytes, validate_size, *, start=0, historical_bytes=0):
         if document:
             del checkpoint["workflow"]
         payload = _checkpoint_json(checkpoint)
-        history = list(map(_event_json, events[start:]))
+        # Keep at most one SQL batch of index values alongside the JSON history.
+        indexed = list(map(_event_record, added)) if len(added) <= EVENT_BATCH_SIZE else None
+        history = [row[3] for row in indexed] if indexed is not None else list(map(_general_event_json, added))
         event_bytes = historical_bytes + sum(len(row.encode()) for row in history)
         # Even four-byte UTF-8 and the original spaced separators fit within
         # this conservative bound. Near the boundary use the exact old codec.
@@ -75,7 +99,7 @@ def pack(state, max_bytes, validate_size, *, start=0, historical_bytes=0):
             validate_size(state)
             if len(document.encode()) + len(payload.encode()) + event_bytes > max_bytes:
                 return None
-        return Checkpoint(payload, digest, document, history, checkpoint, start, event_bytes)
+        return Checkpoint(payload, digest, document, history, indexed, checkpoint, start, event_bytes)
     except (TypeError, UnicodeError, OverflowError, RecursionError) as error:
         raise ValueError("SQLite run state is not JSON serializable") from error
 

@@ -219,6 +219,51 @@ class SQLiteRuntimeTests(TestCase):
                 active.execute("select 1")
             self.assertEqual(worker.submit(opened).result().execute("select 1").fetchone(), (1,))
 
+    def test_thread_exit_and_pool_shutdown_close_the_same_native_connection_once(self):
+        from skill2workflow._sqlite_access import SQLiteRuntimeConnections, _RuntimeConnection
+
+        with TemporaryDirectory() as directory:
+            pool = SQLiteRuntimeConnections(Path(directory) / "state.sqlite3")
+            entering, scanned, finish = threading.Event(), threading.Event(), threading.Event()
+            connections, attempts = [], []
+            close = _RuntimeConnection.close
+            handles = pool._threads.handles
+            clear = handles.clear
+
+            def pause_native_close(db):
+                attempts.append(threading.get_ident())
+                if len(attempts) == 1:
+                    entering.set()
+                    if finish.wait(5):
+                        close(db)
+
+            def clear_after_claiming_idle_handles():
+                clear()
+                scanned.set()
+
+            def open_on_worker():
+                with pool.connection() as db:
+                    db.execute("select 1").fetchone()
+                    connections.append(db)
+
+            with patch("skill2workflow._sqlite_access._needs_mode_isolation", return_value=False), patch.object(
+                _RuntimeConnection, "close", pause_native_close
+            ), patch.object(handles, "clear", clear_after_claiming_idle_handles), ThreadPoolExecutor(1) as closer:
+                worker = threading.Thread(target=open_on_worker)
+                worker.start()
+                try:
+                    self.assertTrue(entering.wait(3))
+                    shutdown = closer.submit(pool.close)
+                    self.assertTrue(scanned.wait(3))
+                finally:
+                    finish.set()
+                    worker.join(3)
+                shutdown.result(timeout=3)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(len(attempts), 1, "thread exit and explicit shutdown both entered native close")
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connections[0].execute("select 1")
+
     def test_checkpoints_only_insert_the_new_events_and_keep_repeated_saves_idempotent(self):
         with TemporaryDirectory() as directory:
             store = SqliteRunStore(Path(directory))

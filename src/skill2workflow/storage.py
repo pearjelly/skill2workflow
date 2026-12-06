@@ -2471,13 +2471,14 @@ def _upsert_sqlite_state(connection, state: RunState, *, append_events: bool = T
                                                                ensure_ascii=False, sort_keys=True):
                 raise ExecutionFencedError("checkpoint event history is immutable")
             last = sequence
-    rows = (
-        (run_id, index, _event_value(event, "type", "event"),
-         _event_value(event, "node_id", ""), _event_value(event, "timestamp", ""),
-         prepared.history[index-prepared.start-1] if prepared else json.dumps(event, ensure_ascii=False, sort_keys=True))
-        for index, event in enumerate(events[last:], start=last + 1) if isinstance(event, dict)
-    )
-    while batch := tuple(islice(rows, 128)):
+    if prepared and prepared.indexed_events is not None:
+        rows = ((run_id, index + 1, *prepared.indexed_events[index - prepared.start]) for index in range(last, len(events)))
+    else:
+        rows = ((run_id, index, _event_value(event, "type", "event"), _event_value(event, "node_id", ""),
+                 _event_value(event, "timestamp", ""), prepared.history[index-prepared.start-1] if prepared else
+                 json.dumps(event, ensure_ascii=False, sort_keys=True))
+                for index, event in enumerate(events[last:], start=last + 1) if isinstance(event, dict))
+    while batch := tuple(islice(rows, _run_checkpoint.EVENT_BATCH_SIZE)):
         values = ",".join(["(?,?,?,?,?,?)"] * len(batch))
         connection.execute("insert into run_events(run_id,sequence,event_type,node_id,timestamp,payload_json) values " + values,
                            tuple(chain.from_iterable(batch)))
