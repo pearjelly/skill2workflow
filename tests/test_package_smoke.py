@@ -8,6 +8,7 @@ from contextlib import ExitStack, closing, redirect_stderr
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -266,6 +267,8 @@ class PackageSmokeTests(TestCase):
                     console = binary_dir / ("skill2workflow.exe" if os.name == "nt" else "skill2workflow")
                     console.touch(mode=0o755)
 
+            console_capture = Lock()
+
             def fake_run(command, cwd):
                 command = [str(value) for value in command]
                 commands.append((command, Path(cwd)))
@@ -299,7 +302,8 @@ class PackageSmokeTests(TestCase):
                     return json.dumps(dict.fromkeys(INPUT_CHECKS, True))
                 if Path(command[0]).stem == "skill2workflow":
                     # The fixture isolates build and installation. Exercise the real CLI for each artifact journey.
-                    reply = invoke_cli(*command[1:])
+                    with console_capture:  # In-process CLI capture redirects the interpreter stdout.
+                        reply = invoke_cli(*command[1:])
                     self.assertEqual(reply.status, 0, f"{command[1]}: {reply.stderr}")
                     return reply.stdout
                 return "ok\n"

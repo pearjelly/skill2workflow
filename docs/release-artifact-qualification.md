@@ -470,33 +470,25 @@ despite nested metadata with colliding names. It verifies original step source
 lines, gates and resulting DSL validation as well; module imports or source
 markers alone do not qualify frontmatter compatibility.
 
-The installed compile-recovery drill requires 30 actual CLI/API cases:
+The installed compile-recovery drill runs 30 CLI and API cases. These include
 12 bounded diagnostic refusals, two exact legacy refusals, invalid opt-in
-rejection, four API success/correction cases and 11 CLI checks.
-It checks no-store, source-free bounded evidence and absence of API filesystem
-effects. Incomplete evidence fails the package gate. The artifact CI separately
-runs `scripts/skill_compile_recovery_smoke.py --executable … --browser-module-tests`
-to render the existing recovery reports through the served editor and pinned
-vendor modules. Numeric 0.6.0 evidence is currently backend-only: those module
-checks do not claim the unfinished browser message is integrated. No
-source-backend substitution or silent skip qualifies that installed path;
-Node remains development tooling only.
+rejection, four API success/correction cases and 11 CLI checks. It checks
+no-store, source-free diagnostics and the absence of API filesystem effects.
 
-The same mandatory installed `--browser-module-tests` flag also executes
-`tests/test_draft_load_ownership.cjs` against those actual served app/vendor
-bytes. It requires latest JSON/example/Skill intent, late body/error/fallback
-suppression, immediate cross-source invalidation, uncommitted-form and layout
-edit fencing, current JSON recovery and the no-fetch-cancellation fallback.
-An older installed module that lacks the ownership behavior must fail this gate
-even when the source module passes; source markers are not qualification.
+In Chromium, `scripts/editor_http_browser_smoke.py` opens the wheel's workspace
+and selects a Skill containing an unrepresentable numeric assertion. The file
+control requests diagnostic version 0.6.0. The editor must show exactly
+`number precision loss on line 2.` and retain the current DSL. Selecting the
+corrected Skill must clear the error and produce the same complete Workflow
+DSL as compiling `SKILL.md` with the installed CLI.
 
-Those ownership and HTTP-inspector suites also require duplicate-key refusal
-for raw file imports, example/compile payloads and headers/body edits, with
-unchanged draft/field state, stale failure suppression and blocked downloads
-until explicit correction. Per-object scopes, escaped-name equivalence, Unicode,
-deep containers, literal string content and original precision checks must hold
-against the actual served app module. No test filter or source substitution
-qualifies this path; ordinary Python-only installation gains no Node dependency.
+The same browser journey covers source and node edits, pending-edit navigation,
+visible-port wiring, graph round trips and a damaged graph's explicit recovery
+choice. In the source editor, an integer above JavaScript's safe-integer range
+and a negative floating-point zero must remain intact in the edit buffer
+after a refused apply. Chromium checks an invalid edge expression's diagnostic
+and the disabled preflight action. Correcting the expression must produce a
+download with the reviewed predicate that the installed CLI accepts.
 
 The mandatory installed `scripts/preflight_input_boundary_smoke.py` journey
 compiles and publishes through the selected CLI, accepts exact-limit ASCII and
@@ -523,19 +515,22 @@ redirects, and removes the neighbor afterward. The selected installed CLI runs
 outside the checkout with source imports disabled. Incomplete refusal evidence
 fails the package gate.
 
-The installed draft-input drill requires all eight schema-reason codes and
-paths, its original input/module and array-source cases, plus seven detailed
-mapping checks and two HTTP request checks (26 total). The latter exercise a
-missing and a configured request through the installed 0.3.0 draft endpoint;
-the served-module drill presents both results in the editor. Mapping evidence covers invalid query values, body
-parents, mapped URL/body size, corrected success, unknown-key redaction and
-unsupported-version refusal. In the release-artifact
-CI job, `--browser-module-tests` additionally requires Node regressions against
-the installed helper's served `input-review.js`, checkbox HTML and real basic/
-detailed reports. Version matching, option-change invalidation, no automatic
-downgrade, exact raw-number submission and value-free correction text must pass. A source
-module marker alone cannot qualify the error explanations. Node is development
-qualification tooling; ordinary Python-only installation remains unchanged.
+The 26 installed draft-input cases cover all eight schema-reason codes and
+paths, the original input and array-source cases, seven detailed mapping
+checks and two HTTP request checks. Mapping evidence covers invalid query
+values, body parents, mapped URL/body size, corrected success, unknown-key
+redaction and unsupported-version refusal.
+
+Chromium selects HTTP mappings and HTTP requests in the workspace's **Check
+scope** control. The browser checks the submitted numeric tokens
+`9007199254740993`, `-0.0` and `1.0`, and verifies that the displayed report
+matches the selected version and omits the private input value. It holds
+completed responses from the installed service to test both arrival orders.
+A late success must preserve the newer report. A late HTTP 400 must leave the
+corrected request in progress, with its button disabled until its own reply.
+A current HTTP 400 remains visible until the input changes. The installed
+browser journey also displays missing and configured HTTP request results for
+the reviewed Sales Follow-Up draft.
 
 The installed HTTP boundary suite also requires the opt-in 0.3.0
 [request preflight](workflow-preflight.md#http-request-check) cases. They

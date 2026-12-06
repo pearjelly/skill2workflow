@@ -548,6 +548,53 @@ class PostgresJobsTests(TestCase):
         from tests.test_cron_replace_failover import check_replace_after_failover
         check_replace_after_failover(self, uuid.uuid4().hex)
 
+    def test_worker_recovers_after_its_postgres_claim_session_is_terminated(self):
+        import asyncio
+        import psycopg
+        from contextlib import ExitStack, closing
+        from psycopg_pool import PoolClosed
+        from skill2workflow.engine.postgres import PostgresJobQueue
+        from skill2workflow.engine.worker_pool import WorkerPool
+        from tests.test_service import _approval_workflow
+        from tests.test_worker_pool import check_worker_continuity
+
+        self.assertFalse(PostgresJobQueue.transient_dispatch_error(PoolClosed("pool is closed")))
+        dsn = os.environ["HALFBEAK_TEST_POSTGRES_DSN"]
+        with TemporaryDirectory() as tmp, ExitStack() as stack:
+            backend = PostgresBackend(dsn, workspace=uuid.uuid4().hex)
+
+            def drop_schema():
+                with psycopg.connect(dsn) as db:
+                    db.execute(psycopg.sql.SQL("drop schema {} cascade").format(psycopg.sql.Identifier(backend.namespace)))
+            stack.callback(drop_schema)
+            stack.callback(backend.close)
+            control = stack.enter_context(closing(LocalControlPlane(Path(tmp), storage=backend, execution_owner="service")))
+            workflow = _approval_workflow()
+            control.publish_workflow(workflow)
+            request = {"workflow_id": workflow["workflow"]["id"], "version": "0.1.0", "idempotency_key": "before-lock"}
+
+            async def exercise():
+                pool = WorkerPool(control, workers=1)
+                try:
+                    job = await pool.submit_trigger(request)
+                    await pool.start()
+                    with psycopg.connect(dsn) as lock:
+                        table = psycopg.sql.Identifier(backend.namespace, "worker_jobs")
+                        lock.execute(psycopg.sql.SQL("lock table {} in exclusive mode").format(table))
+                        async def kill_blocked_connection():
+                            while True:
+                                row = lock.execute("select pid from pg_locks where relation=to_regclass(%s) and not granted",
+                                                   (backend.namespace + ".worker_jobs",)).fetchone()
+                                if row:
+                                    self.assertTrue(lock.execute("select pg_terminate_backend(%s)", row).fetchone()[0])
+                                    break
+                                await asyncio.sleep(0.01)
+                        await asyncio.wait_for(kill_blocked_connection(), 5)
+                    await check_worker_continuity(self, pool, request, job)
+                finally:
+                    await pool.close()
+            asyncio.run(exercise())
+
     def test_cron_failover_overlap_and_dead_letters(self):
         import psycopg
         from skill2workflow.schedules import LocalScheduleRunner, RecurringScheduleDispatcher

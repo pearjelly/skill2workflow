@@ -1,6 +1,7 @@
 """Durable job storage backed by the runtime SQLite database."""
 
 import json
+import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
@@ -92,11 +93,13 @@ class JobQueue:
         if not row or row[0] <= time.time():
             raise ExecutionFencedError("job execution lease expired")
 
-    def maintain(self, owner, lease):
-        with self._write() as db:
-            now = time.time()
-            db.execute("update worker_jobs set lease_until=? where owner=? and lease_until>?", (now + lease, owner, now))
-        self.recover(now=now)
+    def maintain(self, owner, lease, active_jobs):
+        if active_jobs:
+            with self._write() as db:
+                now = time.time()
+                db.executemany("update worker_jobs set lease_until=? where job_id=? and owner=? and lease_until>?",
+                               [(now + lease, job_id, owner, now) for job_id in active_jobs])
+        self.recover()
 
     def recover(self, *, now=None):
         with self._write() as db:
@@ -147,6 +150,15 @@ class JobQueue:
 
 
 class SQLiteJobQueue(JobQueue):
+    @staticmethod
+    def transient_dispatch_error(error):
+        if not isinstance(error, sqlite3.OperationalError):
+            return False
+        code = getattr(error, "sqlite_errorcode", None)
+        if code is not None:
+            return code & 0xff in (5, 6)  # SQLITE_BUSY / SQLITE_LOCKED, including extended result codes
+        return str(error) in ("database is locked", "database table is locked", "SQLite connection mode wait timed out")
+
     def __init__(self, path):
         self._connections = SQLiteRuntimeConnections(path)
         with self._connections.connection() as db:

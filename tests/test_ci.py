@@ -120,6 +120,8 @@ class ContinuousIntegrationContractTests(TestCase):
         for stage in ("--from-release", "tests/compat/installed.py enterprise", "editor_http_browser_smoke.py",
                       "tests/compat/installed.py browser", "secret_hygiene.py"):
             self.assertIn(stage, journeys)
+        for script in ("draft_input_ui_smoke.py", "skill_compile_recovery_smoke.py"):
+            self.assertNotIn(script, journeys)
         self.assertIn("--prepare-wheel", commands(jobs["reproducibility"]))
         self.assertIn("reproducible_build.py", commands(jobs["reproducibility"]))
         self.assertNotIn("needs", jobs["reproducibility"])

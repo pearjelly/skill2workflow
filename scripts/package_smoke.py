@@ -238,11 +238,6 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
     isolated_dir = work_dir / "isolated"
     isolated_fixture = isolated_dir / "approval-flow.workflow.json"
     isolated_skill = isolated_dir / "approval-flow.SKILL.md"
-    compiled_skill_workflow = isolated_dir / "compiled-approval-flow.workflow.json"
-    authoring_artifact_dir = isolated_dir / "authoring-artifacts"
-    authoring_repair_backup_dir = isolated_dir / "authoring-artifacts-before-repair"
-    authoring_bundle_path = isolated_dir / "authoring-artifacts.s2w"
-    authoring_publish_state_dir = isolated_dir / "authoring-publish-control"
     # Match python -m venv: POSIX links preserve standalone Python library paths;
     # Windows keeps its default copy behavior. Neither enables system packages.
     mark("environments")
@@ -386,11 +381,7 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
             "installed service-go-live-check is missing the Feishu credential preflight option"
         )
     mark("sqlite-and-readers")
-    sqlite_lock_probe_status = _qualify_installed_sqlite_probe(console_script, isolated_dir)
-    sqlite_literal_path_status = _qualify_installed_backup_uri_paths(
-        python_bin, console_script, isolated_fixture, isolated_dir
-    )
-    audit_snapshot_status = _qualify_installed_reader_boundaries(repo_root, python_bin, isolated_dir)
+    _qualify_installed_sqlite_and_readers(repo_root, python_bin, console_script, isolated_fixture, isolated_dir)
     mark("service-bootstrap")
     bootstrap_root = isolated_dir / "service-bootstrap"
     bootstrap_output = run_console("service-init", "--root", bootstrap_root, "--port", "0")
@@ -451,13 +442,7 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
         console_script,
     )
     mark("live-ui")
-    live_snapshot_status = _qualify_live_snapshot(
-        console_script,
-        isolated_dir,
-        bootstrap_secret_path,
-    )
-    ui_status = _qualify_installed_ui(console_script, isolated_dir)
-    ui_cursor_boundary_status = _installed_suite(repo_root, python_bin, isolated_dir, "ui")
+    _qualify_installed_live_ui(repo_root, python_bin, console_script, isolated_dir, bootstrap_secret_path)
     mark("runtime-and-authoring")
     quickstart_input_checks = _qualify_installed_runtime_and_authoring(repo_root, python_bin, console_script, isolated_dir)
     # The static exclusion check temporarily writes under the installed asset root.
@@ -468,107 +453,7 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
     validate_result = json.loads(validate_output)
     if not validate_result.get("valid"):
         raise RuntimeError(f"installed skill2workflow validate returned invalid result: {validate_output}")
-    compile_review = read_console_json(
-        "compile", isolated_skill,
-        "--output", compiled_skill_workflow,
-        "--review",
-    )
-    compiled_skill_validation = read_console_json("validate", compiled_skill_workflow, "--format", "json")
-    if not isinstance(compile_review, dict) or not isinstance(
-        compiled_skill_validation, dict
-    ):
-        raise RuntimeError("installed skill2workflow compile review did not return objects")
-    if (
-        compile_review.get("schema_version")
-        != "skill2workflow-skill-compile-review-0.1.0"
-        or set(compile_review)
-        != {
-            "schema_version",
-            "ordered_step_count",
-            "executable_node_count",
-            "human_gate_count",
-            "verification_node_count",
-            "hard_gate_count",
-            "notices",
-        }
-        or not all(
-            isinstance(compile_review.get(field), int)
-            and not isinstance(compile_review.get(field), bool)
-            and 0 <= compile_review[field] <= 10000
-            for field in (
-                "ordered_step_count",
-                "executable_node_count",
-                "human_gate_count",
-                "verification_node_count",
-                "hard_gate_count",
-            )
-        )
-        or not isinstance(compile_review.get("notices"), list)
-        or len(compile_review["notices"]) > compile_review["executable_node_count"] + 3
-        or not all(isinstance(notice, str) for notice in compile_review["notices"])
-        or any(
-            notice
-            not in {
-                "checklist_not_found",
-                "human_gate_not_inferred",
-                "verification_not_inferred",
-            } and not re.fullmatch(r"inferred_node:[1-9][0-9]*:(step|human_gate|verification):[^:\r\n]*", notice)
-            for notice in compile_review["notices"]
-        )
-        or len(set(compile_review["notices"])) != len(compile_review["notices"])
-        or not compiled_skill_workflow.is_file()
-        or not compiled_skill_validation.get("valid")
-    ):
-        raise RuntimeError("installed skill2workflow compile review did not preserve its contract")
-    files = ["workflow.json", "workflow.litegraph.json", "compile-review.json", "manifest.json"]
-    read_console_json("authoring-export", isolated_skill, "--output-dir", authoring_artifact_dir, expected={
-        "schema_version": "skill2workflow-authoring-artifacts-result-0.1.0", "status": "created", "valid": True, "files": files,
-    })
-    if (authoring_artifact_dir / "SKILL.md").exists() or not all((authoring_artifact_dir / name).is_file() for name in files):
-        raise RuntimeError("installed authoring export did not create the required artifact set")
-    read_console_json("validate", authoring_artifact_dir / "workflow.json", "--format", "json", expected={"valid": True})
-    verified = {"schema_version": "skill2workflow-authoring-artifacts-verification-0.1.0",
-                "valid": True, "files": len(files), "errors": []}
-    read_console_json("authoring-verify", authoring_artifact_dir, expected=verified)
-    repair = ("authoring-repair", isolated_skill, authoring_artifact_dir, "--backup-dir", authoring_repair_backup_dir)
-    read_console_json(*repair, "--dry-run", expected={
-        "schema_version": "skill2workflow-authoring-artifacts-repair-preflight-0.1.0",
-        "status": "ready", "valid": True, "previous_valid": True,
-    })
-    if authoring_repair_backup_dir.exists():
-        raise RuntimeError("installed authoring repair dry run created a backup")
-    (authoring_artifact_dir / "workflow.json").write_text("{}", encoding="utf-8")
-    read_console_json(*repair, expected={
-        "schema_version": "skill2workflow-authoring-artifacts-repair-result-0.1.0",
-        "status": "repaired", "valid": True, "previous_valid": False,
-    })
-    read_console_json("authoring-verify", authoring_artifact_dir, expected=verified)
-    published = read_console_json("authoring-publish", authoring_artifact_dir,
-                                  "--state-dir", authoring_publish_state_dir, "--storage", "sqlite",
-                                  expected={"status": "published"})
-    if not (isinstance(published.get("workflow_id"), str) and published["workflow_id"]
-            and authoring_repair_backup_dir.is_dir() and authoring_publish_state_dir.is_dir()):
-        raise RuntimeError("installed authoring repair or publication did not preserve the workspace")
-    created = {"status": "created", "valid": True}
-    read_console_json("authoring-bundle", authoring_artifact_dir, "--output", authoring_bundle_path, expected=created)
-    read_console_json("bundle-verify", authoring_bundle_path, expected={"valid": True, "errors": []})
-    bundle_path = isolated_dir / "approval-flow.s2w"
-    read_console_json("bundle-create", isolated_fixture, "--output", bundle_path, expected=created)
-    read_console_json("bundle-verify", bundle_path, expected={"valid": True})
-    bundle_control_state_dir = isolated_dir / "bundle-control"
-    read_console_json("bundle-publish", bundle_path, "--state-dir", bundle_control_state_dir,
-                      "--storage", "sqlite", expected={"status": "published"})
-    read_console_json("bundle-diff", bundle_path, bundle_path, expected={"changed": False})
-    read_console_json("bundle-preflight", bundle_path, expected={"ready": True})
-    read_console_json("bundle-run", bundle_path, "--state-dir", isolated_dir / "bundle-run-control",
-                      "--storage", "sqlite", expected={"status": "waiting"})
-    summary = read_console_json("bundle-run", bundle_path, "--summary", "--state-dir", isolated_dir / "bundle-summary-control",
-                                "--storage", "sqlite", expected={
-                                    "schema_version": "skill2workflow-workflow-bundle-summary-0.1.0", "status": "waiting",
-                                    "bundle_run": {"bundle_verified": True, "side_effects_authorized": False},
-                                })
-    if not authoring_bundle_path.is_file() or not bundle_path.is_file() or not _is_sha256(summary["bundle_run"].get("bundle_sha256")):
-        raise RuntimeError("installed bundle commands did not preserve the archive evidence")
+    bundle_control_state_dir = _qualify_artifact_archives(read_console_json, isolated_skill, isolated_fixture)
     audit_evidence_path = isolated_dir / "audit-evidence" / "window.json"
     evidence = read_console_json("audit-evidence", "--state-dir", bundle_control_state_dir, "--output", audit_evidence_path,
                                  "--max-items", "10", expected={"output": str(audit_evidence_path)})
@@ -620,14 +505,14 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
         "service_bootstrap_status": True,
         "service_token_rotation_status": True,
         "service_doctor_status": True,
-        "sqlite_lock_probe_status": sqlite_lock_probe_status,
-        "sqlite_literal_path_status": sqlite_literal_path_status,
-        "audit_snapshot_status": audit_snapshot_status,
+        "sqlite_lock_probe_status": True,
+        "sqlite_literal_path_status": True,
+        "audit_snapshot_status": True,
         "go_live_preflight_option_status": True,
         "systemd_unit_status": systemd_unit_status,
-        "live_snapshot_status": live_snapshot_status,
-        "ui_status": ui_status,
-        "ui_cursor_boundary_status": ui_cursor_boundary_status,
+        "live_snapshot_status": True,
+        "ui_status": True,
+        "ui_cursor_boundary_status": True,
         "release_manifest_status": True,
         "release_manifest_file_count": len(release_manifest["files"]),
         "release_artifact_sha256": release_manifest["artifact"]["sha256"],
@@ -826,6 +711,132 @@ def _qualify_installed_backup_uri_paths(
     return True
 
 
+def _qualify_artifact_archives(read_console_json, isolated_skill, isolated_fixture):
+    # The authored Skill and the already-compiled fixture own separate artifacts
+    # and state. Observe errors in their original order and drain both on failure.
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        bundle = worker.submit(_qualify_fixture_bundle, read_console_json, isolated_fixture)
+        authoring_bundle_path = _qualify_authoring_artifacts(read_console_json, isolated_skill)
+        bundle_path, bundle_control_state_dir, summary = bundle.result()
+    if not authoring_bundle_path.is_file() or not bundle_path.is_file() or not _is_sha256(summary["bundle_run"].get("bundle_sha256")):
+        raise RuntimeError("installed bundle commands did not preserve the archive evidence")
+    return bundle_control_state_dir
+
+
+def _qualify_authoring_artifacts(read_console_json, isolated_skill):
+    isolated_dir = isolated_skill.parent
+    compiled_skill_workflow = isolated_dir / "compiled-approval-flow.workflow.json"
+    authoring_artifact_dir = isolated_dir / "authoring-artifacts"
+    authoring_repair_backup_dir = isolated_dir / "authoring-artifacts-before-repair"
+    authoring_bundle_path = isolated_dir / "authoring-artifacts.s2w"
+    authoring_publish_state_dir = isolated_dir / "authoring-publish-control"
+    compile_review = read_console_json(
+        "compile", isolated_skill,
+        "--output", compiled_skill_workflow,
+        "--review",
+    )
+    compiled_skill_validation = read_console_json("validate", compiled_skill_workflow, "--format", "json")
+    if not isinstance(compile_review, dict) or not isinstance(
+        compiled_skill_validation, dict
+    ):
+        raise RuntimeError("installed skill2workflow compile review did not return objects")
+    if (
+        compile_review.get("schema_version")
+        != "skill2workflow-skill-compile-review-0.1.0"
+        or set(compile_review)
+        != {
+            "schema_version",
+            "ordered_step_count",
+            "executable_node_count",
+            "human_gate_count",
+            "verification_node_count",
+            "hard_gate_count",
+            "notices",
+        }
+        or not all(
+            isinstance(compile_review.get(field), int)
+            and not isinstance(compile_review.get(field), bool)
+            and 0 <= compile_review[field] <= 10000
+            for field in (
+                "ordered_step_count",
+                "executable_node_count",
+                "human_gate_count",
+                "verification_node_count",
+                "hard_gate_count",
+            )
+        )
+        or not isinstance(compile_review.get("notices"), list)
+        or len(compile_review["notices"]) > compile_review["executable_node_count"] + 3
+        or not all(isinstance(notice, str) for notice in compile_review["notices"])
+        or any(
+            notice
+            not in {
+                "checklist_not_found",
+                "human_gate_not_inferred",
+                "verification_not_inferred",
+            } and not re.fullmatch(r"inferred_node:[1-9][0-9]*:(step|human_gate|verification):[^:\r\n]*", notice)
+            for notice in compile_review["notices"]
+        )
+        or len(set(compile_review["notices"])) != len(compile_review["notices"])
+        or not compiled_skill_workflow.is_file()
+        or not compiled_skill_validation.get("valid")
+    ):
+        raise RuntimeError("installed skill2workflow compile review did not preserve its contract")
+    files = ["workflow.json", "workflow.litegraph.json", "compile-review.json", "manifest.json"]
+    read_console_json("authoring-export", isolated_skill, "--output-dir", authoring_artifact_dir, expected={
+        "schema_version": "skill2workflow-authoring-artifacts-result-0.1.0", "status": "created", "valid": True, "files": files,
+    })
+    if (authoring_artifact_dir / "SKILL.md").exists() or not all((authoring_artifact_dir / name).is_file() for name in files):
+        raise RuntimeError("installed authoring export did not create the required artifact set")
+    read_console_json("validate", authoring_artifact_dir / "workflow.json", "--format", "json", expected={"valid": True})
+    verified = {"schema_version": "skill2workflow-authoring-artifacts-verification-0.1.0",
+                "valid": True, "files": len(files), "errors": []}
+    read_console_json("authoring-verify", authoring_artifact_dir, expected=verified)
+    repair = ("authoring-repair", isolated_skill, authoring_artifact_dir, "--backup-dir", authoring_repair_backup_dir)
+    read_console_json(*repair, "--dry-run", expected={
+        "schema_version": "skill2workflow-authoring-artifacts-repair-preflight-0.1.0",
+        "status": "ready", "valid": True, "previous_valid": True,
+    })
+    if authoring_repair_backup_dir.exists():
+        raise RuntimeError("installed authoring repair dry run created a backup")
+    (authoring_artifact_dir / "workflow.json").write_text("{}", encoding="utf-8")
+    read_console_json(*repair, expected={
+        "schema_version": "skill2workflow-authoring-artifacts-repair-result-0.1.0",
+        "status": "repaired", "valid": True, "previous_valid": False,
+    })
+    read_console_json("authoring-verify", authoring_artifact_dir, expected=verified)
+    published = read_console_json("authoring-publish", authoring_artifact_dir,
+                                  "--state-dir", authoring_publish_state_dir, "--storage", "sqlite",
+                                  expected={"status": "published"})
+    if not (isinstance(published.get("workflow_id"), str) and published["workflow_id"]
+            and authoring_repair_backup_dir.is_dir() and authoring_publish_state_dir.is_dir()):
+        raise RuntimeError("installed authoring repair or publication did not preserve the workspace")
+    created = {"status": "created", "valid": True}
+    read_console_json("authoring-bundle", authoring_artifact_dir, "--output", authoring_bundle_path, expected=created)
+    read_console_json("bundle-verify", authoring_bundle_path, expected={"valid": True, "errors": []})
+    return authoring_bundle_path
+
+
+def _qualify_fixture_bundle(read_console_json, isolated_fixture):
+    isolated_dir = isolated_fixture.parent
+    bundle_path = isolated_dir / "approval-flow.s2w"
+    read_console_json("bundle-create", isolated_fixture, "--output", bundle_path, expected={"status": "created", "valid": True})
+    read_console_json("bundle-verify", bundle_path, expected={"valid": True})
+    bundle_control_state_dir = isolated_dir / "bundle-control"
+    read_console_json("bundle-publish", bundle_path, "--state-dir", bundle_control_state_dir,
+                      "--storage", "sqlite", expected={"status": "published"})
+    read_console_json("bundle-diff", bundle_path, bundle_path, expected={"changed": False})
+    read_console_json("bundle-preflight", bundle_path, expected={"ready": True})
+    read_console_json("bundle-run", bundle_path, "--state-dir", isolated_dir / "bundle-run-control",
+                      "--storage", "sqlite", expected={"status": "waiting"})
+    summary = read_console_json("bundle-run", bundle_path, "--summary", "--state-dir", isolated_dir / "bundle-summary-control",
+                                "--storage", "sqlite", expected={
+                                    "schema_version": "skill2workflow-workflow-bundle-summary-0.1.0", "status": "waiting",
+                                    "bundle_run": {"bundle_verified": True, "side_effects_authorized": False},
+                                })
+    return bundle_path, bundle_control_state_dir, summary
+
+
 def _installed_suite(repo_root, python_bin, isolated_dir, group, partition=None):
     script = repo_root / "tests" / "compat" / "installed.py"
     command = [str(python_bin), "-I", str(script), group]
@@ -849,10 +860,24 @@ def _installed_runtime_checks(repo_root, python_bin, console_script, isolated_di
     )
 
 
-def _qualify_installed_reader_boundaries(repo_root, python_bin, isolated_dir):
-    jobs = ((_installed_suite, (repo_root, python_bin, isolated_dir, group))
-            for group in ("audit", "readers", "comments"))
-    return _qualify_isolated_checks(("installed reader qualification failed", jobs))
+def _qualify_installed_sqlite_and_readers(repo_root, python_bin, console_script, fixture, isolated_dir):
+    probes = (
+        (_qualify_installed_sqlite_probe, (console_script, isolated_dir)),
+        (_qualify_installed_backup_uri_paths, (python_bin, console_script, fixture, isolated_dir)),
+    )
+    readers = ((_installed_suite, (repo_root, python_bin, isolated_dir, group))
+               for group in ("audit", "readers", "comments"))
+    return _qualify_isolated_checks(("installed SQLite qualification failed", probes),
+                                    ("installed reader qualification failed", readers))
+
+
+def _qualify_installed_live_ui(repo_root, python_bin, console_script, isolated_dir, token_file):
+    checks = (
+        (_qualify_live_snapshot, (console_script, isolated_dir, token_file)),
+        (_qualify_installed_ui, (console_script, isolated_dir)),
+        (_installed_suite, (repo_root, python_bin, isolated_dir, "ui")),
+    )
+    _qualify_isolated_checks(("installed live UI qualification failed", checks))
 
 
 def _is_sha256(value: object) -> bool:

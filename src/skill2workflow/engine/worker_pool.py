@@ -79,7 +79,7 @@ class WorkerPool:
         self._wake = asyncio.Event()
         self._waiters = {}
         self._pump = None
-        self._active = set()
+        self._active = {}
         self._closing = False
         self._trigger_batch = _AdmissionBatch(self._db, self._enqueue_many)
         self._audit_batch = _AdmissionBatch(self._db, self._write_ingress)
@@ -273,16 +273,24 @@ class WorkerPool:
         heartbeat = loop.time() + self.lease_seconds / 3
         while not self._closing or self._active:
             self._wake.clear()
-            if loop.time() >= heartbeat:
-                await self._db(self.queue.maintain, self.owner, self.lease_seconds)
-                heartbeat = loop.time() + self.lease_seconds / 3
-            due = await self._db(self.queue.admit_timers) if not self._closing else None
-            capacity = self.workers - len(self._active)
-            if capacity and not self._closing:
-                for job in await self._db(self.queue.claim, self.owner, capacity, self.lease_seconds):
-                    task = asyncio.create_task(self._work(job))
-                    self._active.add(task)
-                    task.add_done_callback(self._finished)
+            try:
+                if loop.time() >= heartbeat:
+                    await self._db(self.queue.maintain, self.owner, self.lease_seconds, tuple(self._active.values()))
+                    heartbeat = loop.time() + self.lease_seconds / 3
+                due = await self._db(self.queue.admit_timers) if not self._closing else None
+                capacity = self.workers - len(self._active)
+                if capacity and not self._closing:
+                    for job in await self._db(self.queue.claim, self.owner, capacity, self.lease_seconds):
+                        task = asyncio.create_task(self._work(job))
+                        self._active[task] = job["job_id"]
+                        task.add_done_callback(self._finished)
+            except Exception as error:
+                if not self.queue.transient_dispatch_error(error):
+                    raise
+                # No job body is replayed here. Rolled-back claims remain queued, while
+                # unconfirmed committed claims are recovered by the usual lease checks.
+                await asyncio.sleep(min(1, self.lease_seconds / 3))
+                continue
             if self._closing and not self._active:
                 break
             delay = heartbeat - loop.time()
@@ -294,7 +302,7 @@ class WorkerPool:
                 pass
 
     def _finished(self, task):
-        self._active.discard(task)
+        del self._active[task]
         self._wake.set()
 
     async def _work(self, job):

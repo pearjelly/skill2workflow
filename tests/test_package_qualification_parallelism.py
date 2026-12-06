@@ -15,19 +15,65 @@ AUTHORING_JOURNEYS = (
 
 
 class PackageQualificationParallelismTests(TestCase):
-    def test_installed_readers_run_once_in_separate_isolated_processes(self):
-        root, python, isolated = map(Path, ('/repo', '/installed/python', '/isolated'))
+    def test_artifact_chains_overlap_and_preserve_the_first_failure(self):
+        together = threading.Barrier(2)
+        finished = threading.Event()
+
+        def authoring(*args):
+            together.wait(timeout=5)
+            raise RuntimeError("authoring evidence failed")
+
+        def bundle(*args):
+            try:
+                together.wait(timeout=5)
+                raise RuntimeError("bundle evidence failed")
+            finally:
+                finished.set()
+
+        with (patch.object(package_smoke, "_qualify_authoring_artifacts", authoring),
+              patch.object(package_smoke, "_qualify_fixture_bundle", bundle)):
+            with self.assertRaisesRegex(RuntimeError, "authoring evidence failed"):
+                package_smoke._qualify_artifact_archives(None, Path("SKILL.md"), Path("workflow.json"))
+        self.assertTrue(finished.is_set())
+
+    def test_sqlite_probes_and_installed_readers_share_three_qualification_slots(self):
+        root, python, isolated, cli, fixture = map(Path, ('/repo', '/installed/python', '/isolated', '/installed/cli', '/workflow'))
         barrier = threading.Barrier(3)
 
         def run(command, *, cwd):
-            barrier.wait(timeout=5)
+            if command[-1] == 'audit':
+                barrier.wait(timeout=5)
             return ''
 
-        with patch.object(package_smoke, '_run', side_effect=run) as invoked:
-            self.assertTrue(package_smoke._qualify_installed_reader_boundaries(root, python, isolated))
+        def probe(*args):
+            barrier.wait(timeout=5)
+            return True
+
+        with (patch.object(package_smoke, '_run', side_effect=run) as invoked,
+              patch.object(package_smoke, '_qualify_installed_sqlite_probe', side_effect=probe) as lock,
+              patch.object(package_smoke, '_qualify_installed_backup_uri_paths', side_effect=probe) as uri):
+            self.assertTrue(package_smoke._qualify_installed_sqlite_and_readers(root, python, cli, fixture, isolated))
+        lock.assert_called_once_with(cli, isolated)
+        uri.assert_called_once_with(python, cli, fixture, isolated)
         prefix = [str(python), '-I', str(root / 'tests/compat/installed.py')]
         self.assertCountEqual([(call.args[0], call.kwargs['cwd']) for call in invoked.call_args_list],
                               [(prefix + [group], isolated) for group in ('audit', 'readers', 'comments')])
+
+    def test_live_snapshot_and_ui_checks_run_together_after_bootstrap(self):
+        root, python, cli, isolated, token = map(Path, ('/repo', '/installed/python', '/installed/cli', '/isolated', '/token'))
+        barrier = threading.Barrier(3)
+
+        def check(*args):
+            barrier.wait(timeout=5)
+            return True
+
+        with (patch.object(package_smoke, '_qualify_live_snapshot', side_effect=check) as snapshot,
+              patch.object(package_smoke, '_qualify_installed_ui', side_effect=check) as ui,
+              patch.object(package_smoke, '_installed_suite', side_effect=check) as cursor):
+            package_smoke._qualify_installed_live_ui(root, python, cli, isolated, token)
+        snapshot.assert_called_once_with(cli, isolated, token)
+        ui.assert_called_once_with(cli, isolated)
+        cursor.assert_called_once_with(root, python, isolated, 'ui')
 
     def test_venv_setup_overlaps_separate_builders_and_drains_a_sibling_on_failure(self):
         barrier = threading.Barrier(2)

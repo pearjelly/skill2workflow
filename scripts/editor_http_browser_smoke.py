@@ -15,10 +15,12 @@ import uuid
 
 
 if __package__:
+    from .skill_compile_recovery_smoke import NUMERIC_CASES
     from .workspace_smoke import command_environment, running_workspace
 else:
     # Qualification is also invoked as an isolated Python script (-I).
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from skill_compile_recovery_smoke import NUMERIC_CASES
     from workspace_smoke import command_environment, running_workspace
 
 
@@ -101,6 +103,9 @@ def qualify(cli, headed=False, bundle_handoff=False):
         directory = Path(tmp)
         sample = directory / 'unfinished.workflow.json'
         sample.write_text(json.dumps(original), encoding='utf-8')
+        numeric_skill, _line = NUMERIC_CASES[0]
+        for name, source in [('numeric-bad', numeric_skill), ('SKILL', numeric_skill.replace('1e-9999', '0.1'))]:
+            (directory / (name + '.md')).write_text(source, encoding='utf-8')
         damaged = workflow_to_litegraph(original)
         origin_node = next(node for node in damaged["nodes"] if node["id"] == damaged["links"][0][1])
         origin_node["outputs"][damaged["links"][0][2]]["links"].clear()
@@ -141,9 +146,22 @@ def qualify(cli, headed=False, bundle_handoff=False):
         try:
             run('open', 'about:blank', '--idle-timeout=60000', *(['--headed'] if headed else []))
             observed = journey()
-            if observed != {"export_pairs": 4, "preflights": 2, "roundtrip": True, "topology": True, "recovered": True}:
+            expected = {"export_pairs": 4, "preflights": 2, "roundtrip": True, "topology": True, "recovered": True,
+                        "expression_export": True, "raw_input": True, "stale_preflights": 2, "skill_correction": True}
+            if json.dumps(observed, sort_keys=True) != json.dumps(expected, sort_keys=True):
                 raise RuntimeError("the workspace journey returned incomplete evidence")
             verify_downloads(directory, original)
+            expression = json.loads((directory / "expression.dsl.json").read_bytes())["edges"][0]["condition"]
+            expected_expression = {"and": [{"path": "/input/amount", "gt": 0},
+                                           {"not": {"path": "/input/blocked", "equals": True}}]}
+            if json.dumps(expression, sort_keys=True) != json.dumps(expected_expression, sort_keys=True):
+                raise RuntimeError("export changed the reviewed edge expression")
+            installed_command(directory, "validate", "expression.dsl.json", "--format", "json")
+            installed_command(directory, "compile", "SKILL.md", "-o", "numeric-cli.json")
+            def canonical_download(name):
+                return json.dumps(json.loads((directory / name).read_bytes()), sort_keys=True)
+            if canonical_download("numeric.dsl.json") != canonical_download("numeric-cli.json"):
+                raise RuntimeError("corrected Skill download differs from installed CLI compilation")
             if json.loads((directory / "recovered.dsl.json").read_bytes()) != original:
                 raise RuntimeError("recovery did not preserve the original embedded DSL")
             for phase in ("original", "corrected", "recovered"):

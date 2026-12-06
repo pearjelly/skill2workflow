@@ -43,11 +43,15 @@ function Workspace() {
   const [edited, setEdited] = useState(false),
     [draft, setDraft] = useState<string | null>(null);
   const [feedback, setFeedback] = useState("");
-  const { busy, error, setError, perform } = useAction();
+  const { busy: acting, error, setError, perform } = useAction();
+  const currentCheck = useRef<AbortController | null>(null);
+  const [checking, setChecking] = useState(false);
+  const busy = acting || checking;
+  useEffect(() => () => currentCheck.current?.abort(), []);
   const [validation, setValidation] = useState<Validation | null>(null);
   const [review, setReview] = useState<ReleaseReview | null>(null);
   const [input, setInput] = useState("{}"),
-    [preview, setPreview] = useState<unknown>(null);
+    [preview, setPreview] = useState<{report: unknown} | {error: string} | null>(null);
   const [role, setRole] = useState<WorkspaceRole>(null);
   const needsAccess = tab === "Control plane" || review !== null;
   useReads([needsAccess], () => setRole(null), (signal, receive) => {
@@ -55,6 +59,12 @@ function Workspace() {
       receive(request<WorkspaceAccess>("/api/v1/workspace-access", undefined, signal), access => setRole(access.role));
   });
   const generation = useRef(0);
+  function invalidatePreflight() {
+    currentCheck.current?.abort();
+    currentCheck.current = null;
+    setChecking(false);
+    setPreview(null);
+  }
   const [checkMode, setCheckMode] = useState("0.1.0");
   const node = workflow?.nodes.find((n) => n.id === selected);
   const targets = useMemo(() => workflow?.nodes.map(n => [n.id, n.title + " · " + n.id] as const) ?? [], [workflow?.nodes]);
@@ -83,7 +93,7 @@ function Workspace() {
     setReview(null);
     setValidation(null);
     setFeedback("");
-    setPreview(null);
+    invalidatePreflight();
     setError("");
   }
   function navigate(next: string) {
@@ -113,23 +123,33 @@ function Workspace() {
     }, 240);
     return () => clearTimeout(timer);
   });
-  function operate(mode: "preview" | "review" | "publish") {
+  async function checkInput() {
+    if (!workflow || draft !== null || acting || currentCheck.current) return;
+    const owner = new AbortController();
+    currentCheck.current = owner;
+    setChecking(true);
+    setFeedback("");
+    setError("");
+    try {
+      const result = await inputRequest("/api/v1/draft-input-preflights",
+        { workflow, ...(checkMode === "0.1.0" ? {} : { report_version: checkMode }) }, input, owner.signal);
+      if (!owner.signal.aborted) setPreview({report: result});
+    } catch (e) {
+      if (!owner.signal.aborted) setPreview({error: message(e)});
+    } finally {
+      if (!owner.signal.aborted) {
+        currentCheck.current = null;
+        setChecking(false);
+      }
+    }
+  }
+  function operate(mode: "review" | "publish") {
     if (!workflow || draft !== null) return;
     const rev = generation.current;
     return perform(async () => {
       setError("");
       setFeedback("");
-      if (mode === "preview") {
-        const result = await inputRequest(
-          "/api/v1/draft-input-preflights",
-          {
-            workflow,
-            ...(checkMode === "0.1.0" ? {} : { report_version: checkMode }),
-          },
-          input,
-        );
-        if (rev === generation.current) setPreview(result);
-      } else if (mode === "review") {
+      if (mode === "review") {
         const result = await request<{ document_valid: boolean }>(
           "/api/v1/workflow-release-preflights",
           { workflow },
@@ -350,7 +370,7 @@ function Workspace() {
                   Check scope
                   <Select value={checkMode}
                       options={[["0.1.0", "Input contract"], ["0.2.0", "HTTP mappings"], ["0.3.0", "HTTP requests"]]}
-                      change={value => { setCheckMode(value); setPreview(null); }} />
+                      change={value => { setCheckMode(value); invalidatePreflight(); }} />
                 </label>
                 <label>
                   Test input
@@ -358,7 +378,7 @@ function Workspace() {
                     value={input}
                     onInput={(e) => {
                       setInput(e.currentTarget.value);
-                      setPreview(null);
+                      invalidatePreflight();
                     }}
                   />
                 </label>
@@ -368,7 +388,7 @@ function Workspace() {
                     const source = await readFile(file, 1, "JSON input");
                     if (rev === generation.current) {
                       setInput(source);
-                      setPreview(null);
+                      invalidatePreflight();
                     }
                   } catch (e) {
                     if (rev === generation.current) setError(message(e));
@@ -376,13 +396,13 @@ function Workspace() {
                 }} />
                 <button
                   disabled={busy || !validation?.valid || draft !== null}
-                  onClick={() => operate("preview")}
+                  onClick={checkInput}
                 >
                   Check input
                 </button>
-                {preview != null && (
-                  <pre>{JSON.stringify(preview, null, 2)}</pre>
-                )}
+                {preview && ("error" in preview
+                  ? <p class="studio-alert" role="alert">{preview.error}</p>
+                  : <pre>{JSON.stringify(preview.report, null, 2)}</pre>)}
               </section>
               <section>
                 <h2>Publication</h2>

@@ -9,6 +9,18 @@ from .job_store import CLAIMABLE, JobQueue
 
 
 class PostgresJobQueue(JobQueue):
+    @staticmethod
+    def transient_dispatch_error(error):
+        from psycopg import OperationalError
+        from psycopg_pool import PoolClosed
+
+        # Shared transactional methods redact the driver error and preserve its cause.
+        cause = error.__cause__ if isinstance(error, OSError) else error
+        if not isinstance(cause, OperationalError) or isinstance(cause, PoolClosed):
+            return False
+        state = cause.sqlstate
+        return state is None or state.startswith(("08", "40")) or state in ("55P03", "57P01", "57P02", "57P03")
+
     def __init__(self, backend):
         self._connections = backend
         self._pool = backend.pool

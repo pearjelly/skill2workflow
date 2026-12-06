@@ -321,12 +321,6 @@ jobs:
           bin="${{ runner.temp }}/installed-drills/venv/bin"
           "$bin/python" scripts/agent_connector_smoke.py --executable "$bin/skill2workflow"
           "$bin/python" scripts/secret_hygiene.py --repository-root .
-      - if: matrix.suite == 'browser'
-        name: Exercise installed draft input and recovery contracts
-        run: |
-          bin="${{ runner.temp }}/installed-drills/venv/bin"
-          "$bin/python" scripts/draft_input_ui_smoke.py --executable "$bin/skill2workflow" --browser-module-tests
-          "$bin/python" scripts/skill_compile_recovery_smoke.py --executable "$bin/skill2workflow" --browser-module-tests
 
   reproducibility:
     name: independent fixed-epoch wheel builds

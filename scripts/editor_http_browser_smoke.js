@@ -143,8 +143,135 @@ async (page, {origin, directory, url, bundleDsl}) => {
     if (values.includes("decision") !== decision || values.includes("parallel") !== groups)
       throw Error("node palette does not match the selected DSL version");
   }
+  // Exercise the served source editor, then validate its corrected expression through the service.
+  await button("Source").click();
+  const condition = {and: [{path:"/input/amount", gt:0}, {not:{path:"/input/blocked", equals:true}}]};
+  const expression = JSON.stringify({schema_version:"0.3.0", workflow:draft.workflow, entry:"start",
+    nodes:[{id:"start",type:"start",title:"Start",on_success:"end"}, {id:"end",type:"end",title:"End"}],
+    edges:[{id:"route",from:"start",to:"end",label:"next",condition}]});
+  for (const token of ["9007199254740993", "-0.0"]) {
+    const unsafe = expression.replace('"gt":0', '"gt":' + token);
+    await source.fill(unsafe);
+    await button("Apply source").click();
+    await page.getByRole("alert").getByText("A JSON number cannot be represented without changing its value or type.").waitFor();
+    if (await source.inputValue() !== unsafe) throw Error("source editor rounded the refused number");
+  }
+  async function applyExpression(text) {
+    await source.fill(text);
+    await button("Apply source").click();
+    await button("Topology").click();
+  }
+  await applyExpression(expression.replace('"gt":0', '"gt":"invalid"'));
+  await page.locator(".studio-issues li").getByText("guard_condition_invalid", {exact:true}).waitFor();
+  if (await button("Check input").isEnabled()) throw Error("invalid expression allowed preflight");
+  await button("Source").click();
+  await applyExpression(expression);
+  await page.getByText("Valid DSL", {exact:true}).waitFor();
+  await save("Save DSL", "expression.dsl.json");
+
+  const scope = page.getByLabel("Check scope"), testInput = page.getByLabel("Test input");
+  const report = page.locator("section").filter({has:page.getByRole("heading", {name:"Preflight",exact:true})})
+    .locator(":scope > pre");
+  const endpoint = "**/api/v1/draft-input-preflights";
+  const raw = '{"amount":9007199254740993,"offset":-0.0,"typed":1.0,"private":"private-input-canary"}';
+  await scope.selectOption("0.2.0");
+  await testInput.fill(raw);
+  async function checkCurrent(expectedVersion) {
+    const reply = page.waitForResponse(endpoint);
+    await button("Check input").click();
+    const response = await reply;
+    const data = await response.json();
+    if (!response.ok() || data.ready !== true || !response.request().postData().endsWith('"input":' + raw + '}') ||
+        data.schema_version !== "skill2workflow-workflow-preflight-" + expectedVersion)
+      throw Error("preflight altered raw numeric input or report version");
+    await report.waitFor();
+    const rendered = await report.textContent();
+    if (rendered.includes("private-input-canary") || JSON.stringify(JSON.parse(rendered)) !== JSON.stringify(data))
+      throw Error("rendered report lost evidence or exposed an input value");
+  }
+  await checkCurrent("0.2.0");
+  const excessFields = JSON.stringify(Object.fromEntries(Array.from({length:129}, (_, i) => ["field" + i, 0])));
+  await testInput.fill(excessFields);
+  await button("Check input").click();
+  const preflightError = page.getByRole("alert").filter({hasText:"Request failed (HTTP 400)."});
+  await preflightError.waitFor();
+  await testInput.fill(raw);
+  await preflightError.waitFor({state:"detached"});
+
+  // Hold the delivered service bytes after the response body has finished reading. Transport
+  // cancellation can no longer recall these replies, and either completion order is possible.
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.heldPreflights = [];
+    window.restorePreflightFetch = () => { window.fetch = original; };
+    window.fetch = async (...args) => {
+      const result = await original(...args);
+      if (!result.url.endsWith("/api/v1/draft-input-preflights")) return result;
+      const buffered = new Response(await result.arrayBuffer(), {status:result.status, headers:result.headers});
+      await new Promise(release => window.heldPreflights.push({status:result.status, release}));
+      return buffered;
+    };
+  });
+  async function heldCheck(status) {
+    const i = await page.evaluate(() => window.heldPreflights.length);
+    if (!(await button("Check input").isEnabled())) throw Error("current draft cannot start a new preflight");
+    await button("Check input").click();
+    await page.waitForFunction(i => window.heldPreflights.length > i, i);
+    if (await page.evaluate(i => window.heldPreflights[i].status, i) !== status)
+      throw Error("unexpected installed preflight status");
+    return async () => page.evaluate(async i => {
+      window.heldPreflights[i].release();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }, i);
+  }
+  const oldScope = await heldCheck(200);
+  await scope.selectOption("0.3.0");
+  const newerScope = await heldCheck(200);
+  await newerScope();
+  await report.filter({hasText:"skill2workflow-workflow-preflight-0.3.0"}).waitFor();
+  const newerReport = await report.textContent();
+  await oldScope();
+  if (await report.textContent() !== newerReport || await page.locator(".studio-alert").count())
+    throw Error("stale preflight success replaced the newer report");
+
+  // More than 128 top-level input fields produce a real 400. Correct the input while it is pending.
+  await testInput.fill(excessFields);
+  const refusedInput = await heldCheck(400);
+  await testInput.fill(raw);
+  const correctedInput = await heldCheck(200);
+  await refusedInput();
+  if (await button("Check input").isEnabled() || await report.count() || await page.locator(".studio-alert").count())
+    throw Error("stale preflight failure cleared the in-flight correction or displayed an error");
+  await correctedInput();
+  await report.filter({hasText:"skill2workflow-workflow-preflight-0.3.0"}).waitFor();
+  await page.getByRole("button", {name:"Check input", disabled:false}).waitFor();
+  await page.evaluate(() => window.restorePreflightFetch());
+  await checkCurrent("0.3.0");
+
+  // The compiler owns numeric diagnostics. Render a real refusal and recover through the same file control.
+  const compile = "**/api/v1/skill-compiles";
+  const refusal = page.waitForResponse(compile);
+  await input.setInputFiles(directory + "/numeric-bad.md");
+  const refused = await refusal;
+  if (refused.status() !== 400 || refused.headers()["cache-control"] !== "no-store" ||
+      refused.request().postDataJSON().diagnostic_version !== "0.6.0") throw Error("wrong Skill refusal");
+  const alert = page.locator(".studio-docs").getByRole("alert");
+  await alert.waitFor();
+  if (await alert.textContent() !== "number precision loss on line 2.") throw Error("unexpected Skill feedback");
+  await button("Source").click();
+  if (JSON.stringify(JSON.parse(await source.inputValue())) !== expression)
+    throw Error("refused Skill changed the current workflow");
+  await button("Topology").click();
+  const correction = page.waitForResponse(compile);
+  await input.setInputFiles(directory + "/SKILL.md");
+  if (!(await correction).ok()) throw Error("corrected Skill import failed");
+  await page.getByRole("heading", {name:"skill-workflow",exact:true}).waitFor();
+  await page.getByText("Valid DSL", {exact:true}).waitFor();
+  if (await alert.count()) throw Error("correction retained the old error");
+  await save("Save DSL", "numeric.dsl.json");
   await button("Control plane").click();
   await page.getByLabel("Snapshot source").selectOption("sample");
   await page.locator("tbody tr").first().waitFor();
-  return {export_pairs:4,preflights:2,roundtrip:true,topology:true,recovered:true};
+  return {export_pairs:4,preflights:2,roundtrip:true,topology:true,recovered:true,
+    expression_export:true,raw_input:true,stale_preflights:2,skill_correction:true};
 }

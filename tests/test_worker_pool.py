@@ -11,6 +11,65 @@ from tests.test_service import _approval_workflow
 
 
 class WorkerPoolTests(IsolatedAsyncioTestCase):
+    async def test_worker_retries_a_claim_after_an_external_sqlite_writer_releases(self):
+        import sqlite3
+        from contextlib import closing
+
+        queue = self.pool.queue
+
+        def short_wait():
+            with queue._connections.connection() as db:
+                db.execute("pragma busy_timeout=50")
+
+        await self.pool._db(short_wait)
+        claim = queue.claim
+        hit = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def observe_busy(*args):
+            try:
+                return claim(*args)
+            except sqlite3.OperationalError:
+                loop.call_soon_threadsafe(hit.set)
+                raise
+
+        with patch.object(queue, "claim", observe_busy):
+            job = await self.pool.submit_trigger(self.request)
+            await self.pool.start()
+            with closing(sqlite3.connect(self.control.executor.store.db_path)) as writer:
+                writer.execute("begin immediate")
+                await asyncio.wait_for(hit.wait(), 10)
+            await check_worker_continuity(self, self.pool, self.request, job)
+
+    async def test_worker_renews_only_claims_bound_to_live_tasks(self):
+        from threading import Event
+
+        self.pool.lease_seconds = 1
+        job = await self.pool.submit_trigger(self.request)
+        # A committed claim can lose its response before the pump has an execution task.
+        claimed, = self.pool.queue.claim(self.pool.owner, 1, self.pool.lease_seconds)
+        self.assertEqual(claimed["job_id"], job["job_id"])
+        active = await self.pool.submit_trigger({**self.request, "idempotency_key": "live-task"})
+        release = Event()
+        execute = self.pool._execute
+        attempts = []
+
+        def hold_active(work):
+            if work["job_id"] == active["job_id"]:
+                attempts.append(work["job_id"])
+                if not release.wait(10):
+                    raise RuntimeError("live task was never released")
+            return execute(work)
+
+        with patch.object(self.pool, "_execute", hold_active):
+            await self.pool.start()
+            try:
+                await check_worker_continuity(self, self.pool, self.request, job)
+            finally:
+                release.set()
+            self.assertEqual((await self.pool.wait(active["job_id"], 3000))["status"], "succeeded")
+            self.assertEqual(attempts, [active["job_id"]])
+
     async def test_successive_parallel_jobs_reuse_branch_workers_and_bind_each_jobs_actor(self):
         from threading import current_thread
         from skill2workflow.api.identity import bound_identity, current_identity
@@ -215,3 +274,14 @@ def check_concurrent_votes(test, first, replica):
     test.assertEqual(replica.claim("second", 3, 60), [])
     test.assertTrue(first.finish(one["job_id"], "first", result={}))
     test.assertEqual([j["job_id"] for j in replica.claim("second", 3, 60)], [two["job_id"]])
+
+
+async def check_worker_continuity(case, pool, request, admitted):
+    report = await pool.wait(admitted["job_id"], 3000)
+    case.assertEqual(report["status"], "succeeded", report)
+    case.assertEqual(pool.control.get_run(admitted["run_id"])["status"], "waiting")
+    replay = await pool.submit_trigger(request)
+    case.assertEqual(replay["job_id"], admitted["job_id"])
+    next_job = await pool.submit_trigger({**request, "idempotency_key": "after-lock"})
+    case.assertEqual((await pool.wait(next_job["job_id"], 3000))["status"], "succeeded")
+    case.assertEqual(pool.control.verify_audit_integrity()["status"], "valid")
