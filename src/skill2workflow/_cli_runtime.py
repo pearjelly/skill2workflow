@@ -86,8 +86,8 @@ _EXTRA_EXPORTS = {
         'ApprovalOutcomeUnconfirmed', 'TriggerOutcomeUnconfirmed', 'TriggerPreparationInterrupted',
         'TriggerPreflightError', 'fetch_audit_consistency', 'fetch_run_audit_page', 'scan_run_audit',
         'fetch_service_probe', 'wait_for_service_ready', 'fetch_workflow_preflight', 'fetch_support_bundle',
-        'post_run_resume', 'post_workflow_release', 'post_workflow_release_preflight',
-        'post_workflow_release_target_review', 'post_workflow_deprecation', 'post_workflow_trigger',
+        'post_run_resume', 'post_workflow_release_preflight',
+        'post_workflow_deprecation', 'post_workflow_trigger',
     ),
     'service_doctor': ('render_service_doctor_text',),
     'sqlite_lock_probe': ('probe_sqlite_locks', 'probe_wal_read',),
@@ -106,9 +106,9 @@ def _export_owners():
     from .command_spec import COMMANDS
     owners = {name: owner for owner, names in _EXTRA_EXPORTS.items() for name in names}
     for command in COMMANDS.values():
-        op = command.operation
-        if op and op.target not in {"control", "schedules", "executor", "sdk", "persistence.json_exchange"}:
-            owners[op.name] = "service_client" if op.target == "service" else op.target
+        for op in command.operations:
+            if op.target not in {"control", "schedules", "executor", "sdk", "persistence.json_exchange"}:
+                owners[op.name] = "service_client" if op.target == "service" else op.target
     return owners
 
 

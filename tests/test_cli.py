@@ -13,6 +13,7 @@ from skill2workflow.compiler import validate_workflow
 from skill2workflow.schedules import RecurringScheduleStore
 from skill2workflow.state_layout import STATE_LAYOUT_MARKER
 from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES
+from tests.support.workflows import bearer_header, mapped_customer_workflow, tool_workflow
 from tests.support.http import ConnectorPeer
 from tests.support.cli import invoke_cli
 from tests.support.service_reports import (
@@ -1919,7 +1920,7 @@ name: authoring-publish
                 workflow_path = tmp_path / "mapped-workflow.json"
                 input_path = tmp_path / "trigger-input.json"
                 state_dir = tmp_path / "state"
-                workflow_path.write_text(json.dumps(_mapped_connector_workflow(server.url)), encoding="utf-8")
+                workflow_path.write_text(json.dumps(_mapped_connector_workflow(server.endpoint)), encoding="utf-8")
                 input_path.write_text(json.dumps({"customer_id": "customer_123"}), encoding="utf-8")
 
                 self.assert_cli("publish", workflow_path, "--state-dir", state_dir)
@@ -2732,7 +2733,7 @@ name: authoring-publish
                 workflow_path = tmp_path / "credential-workflow.json"
                 credentials_path = tmp_path / "credentials.json"
                 state_dir = tmp_path / "state"
-                workflow_path.write_text(json.dumps(_credential_workflow(server.url)), encoding="utf-8")
+                workflow_path.write_text(json.dumps(_credential_workflow(server.endpoint)), encoding="utf-8")
                 credentials_path.write_text(
                     json.dumps({"credentials": {"demo_api_token": "secret-token"}}),
                     encoding="utf-8",
@@ -3001,7 +3002,7 @@ name: authoring-publish
                 input_path = root / "input.json"
                 state_dir = root / "state"
                 input_path.write_text(json.dumps({"customer_id": "customer_123"}), encoding="utf-8")
-                bundle_path = self.make_bundle(root, _mapped_connector_workflow(server.url))
+                bundle_path = self.make_bundle(root, _mapped_connector_workflow(server.endpoint))
                 reply = self.assert_cli(
                     "bundle-run", bundle_path, "--input", input_path, "--allow-side-effects",
                     "--state-dir", state_dir,
@@ -3048,68 +3049,14 @@ def _approval_workflow():
 
 
 def _credential_workflow(url: str):
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {"id": "workflow_credential", "name": "credential", "version": "0.1.0", "status": "draft"},
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "call_api"},
-            {
-                "id": "call_api",
-                "type": "tool_call",
-                "title": "Call API",
-                "connector": {
-                    "id": "http",
-                    "kind": "http",
-                    "request": {
-                        "method": "GET",
-                        "url": url,
-                        "timeout_ms": 2000,
-                    },
-                    "credentials": [
-                        {
-                            "target": "header",
-                            "name": "Authorization",
-                            "handle": "demo_api_token",
-                            "prefix": "Bearer ",
-                        }
-                    ],
-                },
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_call", "from": "start", "to": "call_api", "label": "next"},
-            {"id": "edge_call_end", "from": "call_api", "to": "end", "label": "next"},
-            {"id": "edge_call_failure", "from": "call_api", "to": "failure", "label": "failure"},
-        ],
-    }
+    return tool_workflow("0.1.0", "workflow_credential", "credential", "call_api", "Call API", {
+        "id": "http", "kind": "http", "credentials": [bearer_header()],
+        "request": {"method": "GET", "url": url, "timeout_ms": 2000},
+    })
 
 
 def _mapped_connector_workflow(url: str):
-    workflow = _credential_workflow(url)
-    workflow["workflow"] = {
-        "id": "workflow_mapped_connector",
-        "name": "mapped-connector",
-        "version": "0.1.0",
-        "status": "draft",
-    }
-    connector = workflow["nodes"][1]["connector"]
-    connector.pop("credentials")
-    connector["request"] = {
-        "method": "POST",
-        "url": url,
-        "headers": {"Content-Type": "application/json"},
-        "body": {"source": "skill2workflow"},
-        "input_mapping": [
-            {"from": "/input/customer_id", "to": "/body/customer_id", "required": True},
-        ],
-        "timeout_ms": 2000,
-    }
-    return workflow
+    return mapped_customer_workflow("0.1.0", "workflow_mapped_connector", "mapped-connector", url, "skill2workflow")
 
 
 def _audit_event_page_fixture():

@@ -15,6 +15,8 @@ from unittest import TestCase
 from unittest.mock import Mock
 from unittest.mock import patch
 
+from tests.support.smoke import check_workspace_smoke
+from tests.support.workspace_ownership import WorkspaceOwnershipChecks
 from skill2workflow.cli import main
 from skill2workflow.service import FileBearerTokenAuthenticator, MAX_AUTH_TOKEN_BYTES, load_service_config
 from skill2workflow.service_bootstrap import (
@@ -24,7 +26,14 @@ from skill2workflow.service_bootstrap import (
 )
 
 
-class ServiceBootstrapTests(TestCase):
+class ServiceBootstrapTests(WorkspaceOwnershipChecks, TestCase):
+    publication_target = "skill2workflow.service_bootstrap.os.replace"
+    publication_error = OSError
+
+    @staticmethod
+    def initialize_workspace(root):
+        return initialize_service_workspace(root, token_factory=lambda: "t" * 48)
+
     def test_workspace_replaced_before_descriptor_open_is_not_adopted_for_cleanup(self):
         from skill2workflow.service_bootstrap import _pin_workspace
         with TemporaryDirectory() as temporary:
@@ -154,80 +163,6 @@ class ServiceBootstrapTests(TestCase):
             self.assertFalse(getattr(failure.exception, 'workspace_cleanup_unconfirmed', False))
             self.assertFalse(root.exists())
 
-
-    def test_workspace_identity_descriptor_is_closed_on_success_and_failure(self):
-        from skill2workflow.service_bootstrap import _pin_workspace
-        for fail in (False, True):
-            with self.subTest(fail=fail), TemporaryDirectory() as temporary:
-                root = Path(temporary) / 'runtime'
-                descriptors = []
-
-                def pin(path):
-                    descriptor = _pin_workspace(path)
-                    descriptors.append(descriptor)  # noqa: B023 - fixture lifetime ends in this iteration.
-                    return descriptor
-
-                with patch('skill2workflow.service_bootstrap._pin_workspace', side_effect=pin):
-                    if fail:
-                        with patch('skill2workflow.service_bootstrap.os.replace', side_effect=OSError('failure')):
-                            with self.assertRaises(OSError):
-                                initialize_service_workspace(root, token_factory=lambda: 't' * 48)
-                    else:
-                        initialize_service_workspace(root, token_factory=lambda: 't' * 48)
-                self.assertEqual(len(descriptors), 1)
-                if descriptors[0] is not None:
-                    with self.assertRaises(OSError):
-                        os.fstat(descriptors[0])
-
-    def test_failed_initialization_does_not_delete_a_replacement_workspace(self):
-        with TemporaryDirectory() as temporary:
-            parent = Path(temporary)
-            root = parent / 'runtime'
-            moved = parent / 'original-runtime'
-
-            def replace_during_publication(*args):
-                root.rename(moved)
-                root.mkdir()
-                (root / 'keep.txt').write_text('keep', encoding='utf-8')
-                raise ValueError('simulated publication failure')
-
-            with patch('skill2workflow.service_bootstrap.os.replace',
-                       side_effect=replace_during_publication):
-                with self.assertRaisesRegex(ValueError, 'simulated publication failure'):
-                    initialize_service_workspace(root, token_factory=lambda: 't' * 48)
-            self.assertEqual((root / 'keep.txt').read_text(encoding='utf-8'), 'keep')
-            self.assertTrue(moved.is_dir())
-
-    def test_failed_initialization_leaves_a_replacement_symlink_untouched(self):
-        with TemporaryDirectory() as temporary:
-            parent = Path(temporary)
-            root = parent / 'runtime'
-            moved = parent / 'original-runtime'
-            other = parent / 'other'
-            other.mkdir()
-            (other / 'keep.txt').write_text('keep', encoding='utf-8')
-
-            def replace_during_publication(*args):
-                root.rename(moved)
-                root.symlink_to(other, target_is_directory=True)
-                raise ValueError('simulated publication failure')
-
-            with patch('skill2workflow.service_bootstrap.os.replace',
-                       side_effect=replace_during_publication):
-                with self.assertRaisesRegex(ValueError, 'simulated publication failure'):
-                    initialize_service_workspace(root, token_factory=lambda: 't' * 48)
-            self.assertTrue(root.is_symlink())
-            self.assertEqual((other / 'keep.txt').read_text(encoding='utf-8'), 'keep')
-
-    def test_failed_initialization_preserves_workspace_if_identity_is_unavailable(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary) / 'runtime'
-            with patch('skill2workflow.service_bootstrap._pin_workspace', return_value=None), \
-                 patch('skill2workflow.service_bootstrap.os.replace', side_effect=OSError('failure')):
-                with self.assertRaises(OSError):
-                    initialize_service_workspace(root, token_factory=lambda: 't' * 48)
-            self.assertTrue(root.is_dir())
-            self.assertTrue((root / 'secrets' / 'ingress-token').is_file())
 
 
     def test_initialize_creates_a_complete_owner_only_workspace_without_exposing_token(self):
@@ -686,25 +621,7 @@ class ServiceBootstrapTests(TestCase):
         )
 
     def test_real_process_bootstrap_smoke_starts_an_authenticated_service(self):
-        with TemporaryDirectory() as temporary:
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    "scripts/service_bootstrap_smoke.py",
-                    "--work-dir",
-                    str(Path(temporary) / "smoke"),
-                ],
-                cwd=Path(__file__).resolve().parents[1],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        evidence = json.loads(completed.stdout)
-        self.assertEqual(evidence["status"], "passed")
-        self.assertTrue(all(evidence["checks"].values()))
-        self.assertNotIn("token", json.dumps(evidence).lower())
+        check_workspace_smoke(self, "service_bootstrap_smoke.py", 30, private=("token",))
 
 
 def _mode(path: Path) -> int:

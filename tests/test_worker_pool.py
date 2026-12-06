@@ -2,6 +2,7 @@ import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.engine.worker_pool import WorkerPool
@@ -31,7 +32,7 @@ class WorkerPoolTests(IsolatedAsyncioTestCase):
             self.assertEqual(result["result"]["run_status"], "completed")
         self.assertEqual(len(observed["alice"]), 2)
         self.assertEqual(observed["alice"], observed["bob"])
-        # A group nested under a waiting parent must be able to make progress independently.
+        # Both workers now run parents. Their nested groups must complete on the same bounded pool.
         parent = dag()
         parent["workflow"]["id"] = "nested"
         for node in parent["nodes"]:
@@ -43,16 +44,18 @@ class WorkerPoolTests(IsolatedAsyncioTestCase):
             job = await self.pool.submit_trigger({"workflow_id": "nested", "version": "1"})
         result = await self.pool.wait(job["job_id"], 3000)
         self.assertEqual(result["result"]["run_status"], "completed")
-        self.assertTrue(observed["carol"].isdisjoint(observed["alice"]))
+        self.assertEqual(observed["carol"], observed["alice"])
+        self.assertEqual(len(self.control.executor.connector_runtime.items), 8)
         await self.pool.close()
-        self.assertFalse(any(worker.is_alive() for worker in observed["alice"]))
+        self.assertFalse(any(worker.is_alive() for threads in observed.values() for worker in threads))
 
     async def asyncSetUp(self):
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.control = LocalControlPlane(Path(self.tmp.name), storage="sqlite", execution_owner="test-service")
         self.control.publish_workflow(_approval_workflow())
-        self.pool = WorkerPool(self.control, workers=2)
+        with patch("skill2workflow.engine.worker_pool.MAX_DAG_CONCURRENCY", 2):
+            self.pool = WorkerPool(self.control, workers=2)
         self.addAsyncCleanup(self.pool.close)
         self.request = {"workflow_id": "workflow_service_approval", "version": "0.1.0",
                         "idempotency_key": "ticket.101", "input": {"team": "A"}}

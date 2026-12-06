@@ -59,6 +59,24 @@ def _backup_readiness(state, *options):
 
 
 class StateBackupTests(StateWorkspaceTestCase):
+    def test_published_backup_does_not_remove_a_new_user_of_its_old_staging_name(self):
+        source, output = self.root / "state", self.root / "backup"
+        _populate_state(source)
+        publish = backup_module.publish_directory
+        replacement = []
+
+        def reuse_staging_name(stage, destination, label):
+            publish(stage, destination, label)
+            stage.mkdir(mode=0o700)
+            marker = stage / "keep"
+            marker.write_text("separate workspace")
+            replacement.append(marker)
+
+        with patch.object(backup_module, "publish_directory", side_effect=reuse_staging_name):
+            self.assertEqual(create_state_backup(source, output)["status"], "created")
+        self.assertEqual(replacement[0].read_text(), "separate workspace")
+        self.assertEqual(verify_state_backup(output)["status"], "valid")
+
     def test_inventory_reuses_verified_members_and_detects_same_size_content_changes(self):
         state, parent = self.root / "state", self.root / "backups"
         parent.mkdir(mode=0o700)

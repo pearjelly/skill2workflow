@@ -245,6 +245,16 @@ class PostgresJobsTests(TestCase):
                     db.execute("update run_checkpoint_workflows set digest='replacement' where run_id=?", (run_id,))
                     self.assertIsNone(db.execute("select 1 from run_workflow_documents where digest=?", (previous,)).fetchone())
                     db.rollback()
+                from unittest.mock import patch
+                from skill2workflow.storage import SqliteRunStore
+                grouped = SqliteRunStore._run_event_counts
+                def concurrent_evidence(*args):
+                    counts = grouped(*args)
+                    control.store.append_audit({"type": "concurrent_evidence", "run_id": run_id})
+                    return counts
+                with patch.object(SqliteRunStore, "_run_event_counts", side_effect=concurrent_evidence):
+                    self.assertEqual(replica.inspect_run_audit(run_id)["status"], "clean")
+                self.assertEqual(replica.inspect_run_audit(run_id)["status"], "attention")
                 self.assertFalse(list(Path(tmp).rglob("*.sqlite3")))
             finally:
                 first.close()

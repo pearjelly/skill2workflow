@@ -158,6 +158,13 @@ def path_has_symlink_component(root: Path, path: Path) -> bool:
     return False
 
 
+def existing_directory(path: Path, label: str, *, expand_user=False) -> Path:
+    value = Path(path).expanduser() if expand_user else Path(path)
+    if value.is_symlink() or not value.is_dir():
+        raise ValueError(f"{label} must be an existing non-symlink directory")
+    return value.resolve()
+
+
 def new_output_path(path: Path, label: str) -> Path:
     value = Path(path).expanduser()
     absolute = value if value.is_absolute() else Path.cwd() / value

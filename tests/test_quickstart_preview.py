@@ -3,7 +3,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
+from tests.support.quickstart import QuickstartCase
 from unittest.mock import Mock, patch
 
 from skill2workflow.cli import main
@@ -22,7 +22,7 @@ def write_skill(parent, mappings, schema=None):
     return source
 
 
-class QuickstartPreviewTests(TestCase):
+class QuickstartPreviewTests(QuickstartCase):
     def test_preview_locates_a_required_mapping_even_when_the_schema_field_is_optional(self):
         from skill2workflow.quickstart import preview_quickstart_text
 
@@ -88,24 +88,10 @@ class QuickstartPreviewTests(TestCase):
                 source.write_text('## Steps\n1. Review <!-- skill2workflow: human_gate -->\n'
                                   '2. Check <!-- skill2workflow: ' + annotation + ' ' + json.dumps(config) + ' -->\n',
                                   encoding='utf-8')
-                root = parent / 'workspace'
-                token = Mock()
-                with patch('skill2workflow.connectors._open_http_request') as transport, \
-                        patch('skill2workflow.connectors._apply_http_credentials') as credentials:
-                    for dry_run in (False, True):
-                        with self.subTest(dry_run=dry_run):
-                            with self.assertRaisesRegex(ValueError, reason + r'.*\(workflow node 3\)') as refused:
-                                initialize_quickstart_workspace(root, skill_path=source, dry_run=dry_run,
-                                                                token_factory=token)
-                            field = '/allowed_origins' if 'allowed_origins' in config['request'] else ''
-                            self.assertIn(f'Source field: /nodes/2/connector/request{field} (recorded Skill line 3).',
-                                          str(refused.exception))
-                            self.assertNotIn('private-', str(refused.exception))
-                            self.assertNotIn(tmp, str(refused.exception))
-                            self.assertFalse(root.exists())
-                    token.assert_not_called()
-                    transport.assert_not_called()
-                    credentials.assert_not_called()
+                field = '/allowed_origins' if 'allowed_origins' in config['request'] else ''
+                self.assert_refused(source, reason + r'.*\(workflow node 3\)',
+                                    includes=(f'Source field: /nodes/2/connector/request{field} (recorded Skill line 3).',),
+                                    private=('private-',))
 
     def test_cli_refuses_origin_conflict_and_corrected_skill_keeps_legacy_preview(self):
         with TemporaryDirectory() as tmp:
@@ -146,22 +132,9 @@ class QuickstartPreviewTests(TestCase):
 
     def test_oversized_mapped_query_is_refused_before_workspace(self):
         from skill2workflow.connectors import MAX_HTTP_URL_BYTES
-        with TemporaryDirectory(prefix='private-path-canary-') as temporary:
-            parent = Path(temporary)
-            source = write_skill(parent, [{'from': '/input/v', 'to': '/query/value'}])
-            token = Mock(return_value='q' * 48)
-            with patch('skill2workflow.connectors._open_http_request') as transport:
-                for dry_run in (False, True):
-                    with self.subTest(dry_run=dry_run):
-                        with self.assertRaisesRegex(ValueError, 'quickstart HTTP request URL exceeds 16384 bytes') as error:
-                            initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
-                                                            trigger_input={'v': 'private-canary' + 'x' * MAX_HTTP_URL_BYTES},
-                                                            dry_run=dry_run, token_factory=token)
-                        self.assertNotIn('private-canary', str(error.exception))
-                        self.assertNotIn(temporary, str(error.exception))
-                        self.assertFalse((parent / 'workspace').exists())
-                token.assert_not_called()
-                transport.assert_not_called()
+        source = write_skill(self.root, [{"from": "/input/v", "to": "/query/value"}])
+        self.assert_refused(source, "quickstart HTTP request URL exceeds 16384 bytes", private=("private-canary",),
+                            trigger_input={"v": "private-canary" + "x" * MAX_HTTP_URL_BYTES})
 
     def test_quickstart_query_size_uses_final_overwrite(self):
         mappings = [{'from': '/input/large', 'to': '/query/value'},
@@ -184,12 +157,7 @@ class QuickstartPreviewTests(TestCase):
                       'assertions': [{'path': '/ok', 'equals': True}]}
             source.write_text('## Steps\n1. Review <!-- skill2workflow: human_gate -->\n'
                               '2. Check <!-- skill2workflow: http_assert ' + json.dumps(config) + ' -->\n')
-            for dry_run in (False, True):
-                with self.subTest(dry_run=dry_run):
-                    with self.assertRaisesRegex(ValueError, 'quickstart HTTP request URL exceeds'):
-                        initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
-                                                        trigger_input={'v': '界' * MAX_HTTP_URL_BYTES}, dry_run=dry_run)
-                    self.assertFalse((parent / 'workspace').exists())
+            self.assert_refused(source, 'quickstart HTTP request URL exceeds', trigger_input={'v': '界' * MAX_HTTP_URL_BYTES})
 
     def test_unescaped_http_path_is_refused_before_preview_or_workspace(self):
         with TemporaryDirectory(prefix='private-path-canary-') as temporary:
@@ -198,39 +166,12 @@ class QuickstartPreviewTests(TestCase):
             config = {'request': {'url': 'https://example.invalid/private-url-canary path'}}
             source.write_text('## Steps\n1. Review <!-- skill2workflow: human_gate -->\n'
                               '2. Submit <!-- skill2workflow: http ' + json.dumps(config) + ' -->\n')
-            token = Mock(return_value='q' * 48)
-            with patch('skill2workflow.connectors._open_http_request') as transport:
-                for dry_run in (False, True):
-                    with self.subTest(dry_run=dry_run):
-                        with self.assertRaisesRegex(ValueError, '^Invalid Skill step annotation$') as error:
-                            initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
-                                                            dry_run=dry_run, token_factory=token)
-                        self.assertNotIn('private-url-canary', str(error.exception))
-                        self.assertFalse((parent / 'workspace').exists())
-                token.assert_not_called()
-                transport.assert_not_called()
+            self.assert_refused(source, '^Invalid Skill step annotation$', private=('private-url-canary',))
 
     def test_oversized_mapped_body_is_refused_before_workspace_or_credentials(self):
-        mappings = [{'from': '/input/v', 'to': '/body/first'},
-                    {'from': '/input/v', 'to': '/body/second'}]
-        with TemporaryDirectory(prefix='private-path-canary-') as temporary:
-            parent = Path(temporary)
-            source = write_skill(parent, mappings)
-            token = Mock(return_value='q' * 48)
-            supplied = {'v': 'private-value-canary' + '界' * 180000}
-            with patch('skill2workflow.connectors._open_http_request') as transport, \
-                    patch('skill2workflow.connectors._apply_http_credentials') as credentials:
-                for dry_run in (False, True):
-                    with self.subTest(dry_run=dry_run):
-                        with self.assertRaisesRegex(ValueError, 'quickstart HTTP request body exceeds 1048576 bytes') as error:
-                            initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
-                                                            trigger_input=supplied, dry_run=dry_run, token_factory=token)
-                        self.assertNotIn('private-value-canary', str(error.exception))
-                        self.assertNotIn(temporary, str(error.exception))
-                        self.assertFalse((parent / 'workspace').exists())
-                token.assert_not_called()
-                transport.assert_not_called()
-                credentials.assert_not_called()
+        source = write_skill(self.root, [{"from": "/input/v", "to": endpoint} for endpoint in ("/body/first", "/body/second")])
+        self.assert_refused(source, "quickstart HTTP request body exceeds 1048576 bytes", private=("private-value-canary",),
+                            trigger_input={"v": "private-value-canary" + "界" * 180000})
 
     def test_body_mapping_size_limit_matches_runtime_json_bytes(self):
         from skill2workflow.connectors import MAX_HTTP_PAYLOAD_BYTES
@@ -259,17 +200,7 @@ class QuickstartPreviewTests(TestCase):
                                           {'from': '/input/v', 'to': '/body/second'}])
             input_path = parent / 'input.json'
             input_path.write_text(json.dumps({'v': 'private-value-canary' + 'x' * 550000}))
-            for dry_run in (False, True):
-                stdout, stderr = StringIO(), StringIO()
-                args = ['quickstart', '--root', str(parent / 'workspace'), '--skill', str(source),
-                        '--input', str(input_path)] + (['--dry-run'] if dry_run else [])
-                with self.subTest(dry_run=dry_run), redirect_stdout(stdout), redirect_stderr(stderr):
-                    self.assertEqual(main(args), 1)
-                self.assertEqual(stdout.getvalue(), '')
-                self.assertIn('quickstart HTTP request body exceeds 1048576 bytes', stderr.getvalue())
-                self.assertNotIn('private-value-canary', stderr.getvalue())
-                self.assertNotIn(temporary, stderr.getvalue())
-                self.assertFalse((parent / 'workspace').exists())
+            self.assert_cli_refused(source, 'quickstart HTTP request body exceeds 1048576 bytes', input_path=input_path, private=('private-value-canary',))
 
     def test_body_size_check_uses_final_overwrites_not_intermediate_values(self):
         mappings = [{'from': '/input/large', 'to': '/body/value'},
@@ -326,35 +257,13 @@ class QuickstartPreviewTests(TestCase):
         self.assertLessEqual(copies, 4)
 
     def test_body_mapping_parent_conflicts_are_refused_before_workspace(self):
-        cases = [
-            ([{'from': '/input/first', 'to': '/body/order'},
-              {'from': '/input/second', 'to': '/body/order/id'}],
-             {'first': 'private-value-canary', 'second': 7}),
-            ([{'from': '/input/first', 'to': '/body/a~1b'},
-              {'from': '/input/second', 'to': '/body/a~1b/~0key'}],
-             {'first': [1], 'second': 7}),
-        ]
-        with TemporaryDirectory(prefix='private-path-canary-') as temporary:
-            parent = Path(temporary)
-            token = Mock(return_value='q' * 48)
-            with patch('skill2workflow.connectors._open_http_request') as transport:
-                for mappings, value in cases:
-                    source = write_skill(parent, mappings)
-                    for dry_run in (False, True):
-                        with self.subTest(dry_run=dry_run, parent_type=type(value['first']).__name__):
-                            with self.assertRaisesRegex(ValueError, 'body mapping target parent must be an object') as error:
-                                initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
-                                                                trigger_input=value, dry_run=dry_run,
-                                                                token_factory=token)
-                            self.assertIn('mapping 2). Source field: /nodes/2/connector/request/input_mapping/1 '
-                                          '(recorded Skill line 6).', str(error.exception))
-                            self.assertNotIn('/input/second', str(error.exception))
-                            self.assertNotIn(mappings[1]['to'], str(error.exception))
-                            self.assertNotIn('private-value-canary', str(error.exception))
-                            self.assertNotIn(temporary, str(error.exception))
-                            self.assertFalse((parent / 'workspace').exists())
-                token.assert_not_called()
-                transport.assert_not_called()
+        for parent, child, value in (("/body/order", "/body/order/id", "private-value-canary"),
+                                     ("/body/a~1b", "/body/a~1b/~0key", [1])):
+            with self.subTest(parent=parent):
+                source = write_skill(self.root, [{"from": "/input/first", "to": parent}, {"from": "/input/second", "to": child}])
+                self.assert_refused(source, "body mapping target parent must be an object",
+                                    includes=("mapping 2). Source field: /nodes/2/connector/request/input_mapping/1 (recorded Skill line 6).",),
+                                    private=("/input/second", child, "private-value-canary"), trigger_input={"first": value, "second": 7})
 
     def test_body_mapping_preview_matches_runtime_overwrites_without_mutating_input(self):
         mappings = [{'from': '/input/first', 'to': '/body/record'},
@@ -381,17 +290,7 @@ class QuickstartPreviewTests(TestCase):
             source.write_text('## Steps\n1. Review <!-- skill2workflow: human_gate -->\n'
                               '2. Submit <!-- skill2workflow: http ' + json.dumps(config) + ' -->\n')
             input_path.write_text(json.dumps({'id': 'private-input-canary'}))
-            for dry_run in (False, True):
-                stdout, stderr = StringIO(), StringIO()
-                args = ['quickstart', '--root', str(parent / 'workspace'), '--skill', str(source),
-                        '--input', str(input_path)] + (['--dry-run'] if dry_run else [])
-                with self.subTest(dry_run=dry_run), redirect_stdout(stdout), redirect_stderr(stderr):
-                    self.assertEqual(main(args), 1)
-                self.assertEqual(stdout.getvalue(), '')
-                self.assertIn('body mapping target parent must be an object', stderr.getvalue())
-                for private in ('private-static-canary', 'private-input-canary', temporary):
-                    self.assertNotIn(private, stderr.getvalue())
-                self.assertFalse((parent / 'workspace').exists())
+            self.assert_cli_refused(source, 'body mapping target parent must be an object', input_path=input_path, private=('private-static-canary', 'private-input-canary'))
 
     def test_valid_nested_body_mapping_executes_only_after_approval(self):
         class Response(BytesIO):
@@ -448,25 +347,12 @@ class QuickstartPreviewTests(TestCase):
                 self.assertEqual(json.dumps({'body': body, 'values': values}, sort_keys=True), before)
 
     def test_invalid_query_mapping_is_refused_before_preview_or_bootstrap(self):
-        with TemporaryDirectory(prefix='private-path-canary-') as temporary:
-            parent = Path(temporary)
-            source = write_skill(parent, [{'from': '/input/customer/id', 'to': '/query/id', 'required': False}])
-            token = Mock(return_value='q' * 48)
-            with patch('skill2workflow.connectors._open_http_request') as transport:
-                for value in (None, ['private-value-canary'], {'private-value-canary': 1}):
-                    for dry_run in (False, True):
-                        with self.subTest(value=type(value).__name__, dry_run=dry_run):
-                            with self.assertRaisesRegex(ValueError, 'query input mapping must be a string, number, or boolean') as error:
-                                initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
-                                                                trigger_input={'customer': {'id': value}},
-                                                                dry_run=dry_run, token_factory=token)
-                            self.assertIn('Source field: /nodes/2/connector/request/input_mapping/0 (recorded Skill line 6).',
-                                          str(error.exception))
-                            self.assertNotIn('private-value-canary', str(error.exception))
-                            self.assertNotIn(temporary, str(error.exception))
-                            self.assertFalse((parent / 'workspace').exists())
-                token.assert_not_called()
-                transport.assert_not_called()
+        source = write_skill(self.root, [{"from": "/input/customer/id", "to": "/query/id", "required": False}])
+        for value in (None, ["private-value-canary"], {"private-value-canary": 1}):
+            with self.subTest(value_type=type(value).__name__):
+                self.assert_refused(source, "query input mapping must be a string, number, or boolean",
+                                    includes=("Source field: /nodes/2/connector/request/input_mapping/0 (recorded Skill line 6).",),
+                                    private=("private-value-canary",), trigger_input={"customer": {"id": value}})
 
     def test_query_mapping_accepts_scalars_and_absent_optional_input(self):
         with TemporaryDirectory() as temporary:
@@ -521,17 +407,7 @@ class QuickstartPreviewTests(TestCase):
             source.write_text('## Steps\n1. Review <!-- skill2workflow: human_gate -->\n'
                               '2. Check <!-- skill2workflow: http_assert ' + json.dumps(config) + ' -->\n')
             input_path.write_text(json.dumps({'value': {'private-value-canary': 1}}))
-            for dry_run in (False, True):
-                stdout, stderr = StringIO(), StringIO()
-                args = ['quickstart', '--root', str(parent / 'workspace'), '--skill', str(source),
-                        '--input', str(input_path)] + (['--dry-run'] if dry_run else [])
-                with self.subTest(dry_run=dry_run), redirect_stdout(stdout), redirect_stderr(stderr):
-                    self.assertEqual(main(args), 1)
-                self.assertEqual(stdout.getvalue(), '')
-                self.assertIn('query input mapping must be a string, number, or boolean', stderr.getvalue())
-                self.assertNotIn('private-value-canary', stderr.getvalue())
-                self.assertNotIn(temporary, stderr.getvalue())
-                self.assertFalse((parent / 'workspace').exists())
+            self.assert_cli_refused(source, 'query input mapping must be a string, number, or boolean', input_path=input_path, private=('private-value-canary',))
 
     def test_array_mapping_indices_are_preflighted_before_workspace_creation(self):
         with TemporaryDirectory() as temporary:
@@ -605,7 +481,6 @@ class QuickstartPreviewTests(TestCase):
         with TemporaryDirectory() as temporary:
             parent = Path(temporary)
             source = parent / 'SKILL.md'
-            token = Mock(return_value='q' * 48)
             for connector in ('http', 'http_assert'):
                 config = {'request': {'url': 'HTTPS://example.invalid/path'}}
                 if connector == 'http_assert':
@@ -613,38 +488,20 @@ class QuickstartPreviewTests(TestCase):
                 source.write_text('## Steps\n1. Approve <!-- skill2workflow: human_gate -->\n'
                                   '2. Check <!-- skill2workflow: ' + connector + ' '
                                   + json.dumps(config) + ' -->\n', encoding='utf-8')
-                for dry_run in (False, True):
-                    with self.subTest(connector=connector, dry_run=dry_run):
-                        with self.assertRaisesRegex(ValueError, '^Invalid Skill step annotation$'):
-                            initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
-                                                            dry_run=dry_run, token_factory=token)
-                        self.assertFalse((parent / 'workspace').exists())
-            token.assert_not_called()
+                with self.subTest(connector=connector):
+                    self.assert_refused(source, '^Invalid Skill step annotation$')
 
     def test_missing_required_mapping_refuses_before_bootstrap_without_schema(self):
-        with TemporaryDirectory() as temporary:
-            parent = Path(temporary)
-            source = write_skill(parent, [{'from': '/input/customer/id', 'to': '/body/id'}])
-            token = Mock(return_value='q' * 48)
-            with patch('skill2workflow.connectors._open_http_request') as transport:
-                for value in (None, {'customer': {}}):
-                    with self.subTest(value=value), self.assertRaisesRegex(
-                            ValueError, 'quickstart input does not satisfy required connector mappings'):
-                        initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
-                                                        trigger_input=value, token_factory=token)
-            self.assertFalse((parent / 'workspace').exists())
-            token.assert_not_called()
-            transport.assert_not_called()
+        source = write_skill(self.root, [{"from": "/input/customer/id", "to": "/body/id"}])
+        for value in (None, {"customer": {}}):
+            with self.subTest(value=value):
+                self.assert_refused(source, "quickstart input does not satisfy required connector mappings",
+                                    trigger_input=value, modes=(False,))
 
     def test_typed_input_can_still_be_missing_a_required_mapping(self):
-        with TemporaryDirectory() as temporary:
-            parent = Path(temporary)
-            schema = {'type': 'object', 'properties': {'customer': {'type': 'object'}}, 'required': ['customer']}
-            source = write_skill(parent, [{'from': '/input/customer/id', 'to': '/body/id'}], schema)
-            with self.assertRaisesRegex(ValueError, 'required connector mappings'):
-                initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
-                                                trigger_input={'customer': {}})
-            self.assertFalse((parent / 'workspace').exists())
+        schema = {"type": "object", "properties": {"customer": {"type": "object"}}, "required": ["customer"]}
+        source = write_skill(self.root, [{"from": "/input/customer/id", "to": "/body/id"}], schema)
+        self.assert_refused(source, "required connector mappings", trigger_input={"customer": {}}, modes=(False,))
 
     def test_preview_reports_missing_contract_and_mapping_without_side_effects(self):
         with TemporaryDirectory() as temporary:

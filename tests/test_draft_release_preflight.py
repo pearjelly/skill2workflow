@@ -166,6 +166,25 @@ class DraftReleasePreflightTests(TestCase):
                 transport.assert_not_called()
                 credentials.assert_not_called()
 
+    def test_target_review_validates_once_and_reads_only_the_exact_revision(self):
+        from skill2workflow.storage import SqliteControlStore
+        from tests.support.runtime import service_sdk
+
+        with TemporaryDirectory() as tmp:
+            config = _service_config(Path(tmp))
+            control = LocalControlPlane(config.state_dir, storage="sqlite")
+            workflow = _example()
+            with service_sdk(config) as (_, call), patch(
+                "skill2workflow.preflight.build_workflow_preflight", wraps=build_workflow_preflight
+            ) as validate, patch.object(
+                SqliteControlStore, "iter_workflow_records", autospec=True, side_effect=SqliteControlStore.iter_workflow_records
+            ) as scan:
+                new = call(post_workflow_release_target_review, workflow)
+                control.publish_workflow(workflow)
+                same = call(post_workflow_release_target_review, workflow)
+            self.assertEqual((new["target"]["state"], same["target"]["state"]), ("new", "idempotent"))
+            self.assertEqual((validate.call_count, scan.call_count), (2, 0))
+
     def test_real_service_reviews_the_unpublished_candidate_against_its_active_policy(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

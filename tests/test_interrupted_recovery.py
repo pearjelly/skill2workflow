@@ -227,7 +227,9 @@ class InterruptedRunRecoveryTests(TestCase):
                 )
             control = LocalControlPlane(state_dir, storage="sqlite")
 
-            first = control.reconcile_interrupted_run_audits_batch(1)
+            from unittest.mock import patch
+            with patch("skill2workflow.storage._decode_sqlite_run_state", side_effect=AssertionError("opened full run state")):
+                first = control.reconcile_interrupted_run_audits_batch(1)
             second = control.reconcile_interrupted_run_audits_batch(
                 1, after_run_id=first[2]
             )

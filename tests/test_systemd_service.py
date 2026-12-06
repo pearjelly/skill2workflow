@@ -1,12 +1,11 @@
 import json
 import os
 from pathlib import Path
-import subprocess
-import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from tests.support.smoke import check_workspace_smoke
 from skill2workflow.service_bootstrap import initialize_service_workspace
 from skill2workflow.systemd_service import write_systemd_service_unit
 from scripts.systemd_service_smoke import _verify_systemd_unit
@@ -294,30 +293,11 @@ class SystemdServiceUnitTests(TestCase):
             by_name.assert_not_called()
 
     def test_portable_cli_smoke_emits_redacted_evidence(self):
-        with TemporaryDirectory() as tmp:
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    "scripts/systemd_service_smoke.py",
-                    "--work-dir",
-                    str(Path(tmp) / "smoke"),
-                ],
-                cwd=Path(__file__).resolve().parents[1],
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        evidence = json.loads(completed.stdout)
-        self.assertEqual(evidence["status"], "passed")
-        self.assertTrue(all(evidence["checks"].values()))
-        self.assertNotIn("token", json.dumps(evidence).lower())
+        check_workspace_smoke(self, "systemd_service_smoke.py", 20, private=("token",))
 
 
 class WorkspaceSystemdTests(TestCase):
     def test_each_tenant_state_is_writable_and_each_token_remains_read_only(self):
-        import json
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             setup = initialize_service_workspace(root / "workspace")

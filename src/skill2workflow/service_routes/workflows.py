@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from functools import wraps
+from functools import partial, wraps
 
 from .. import service as service_module
 from ..domain import requests, resources
@@ -133,11 +133,10 @@ class WorkflowRoutes:
 
     @release_operation("workflow_release_target_review")
     def _handle_workflow_release_target_review(self, payload):
-        workflow = payload["workflow"]
-        identity = service_module.build_workflow_release_preflight(workflow)["workflow"]
-        existing = next((item for item in self.runtime_service.control_plane.list_workflows()
-                         if item.get("workflow_id") == identity["id"] and item.get("version") == identity["version"]), None)
-        report = service_module.build_workflow_release_target_review(workflow, existing)
+        registry = self.runtime_service.control_plane.store
+        report = service_module.build_workflow_release_target_review(
+            payload["workflow"], lookup_record=partial(registry.get_workflow_record, required=False),
+        )
         if report.get("schema_version") != service_module.WORKFLOW_RELEASE_TARGET_REVIEW_SCHEMA_VERSION:
             raise ValueError("invalid workflow release target review version")
         return report

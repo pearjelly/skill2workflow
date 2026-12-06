@@ -137,6 +137,27 @@ class UnifiedStorageTests(TestCase):
             self.assertEqual(store.list_audit_events(), [first, second])
             self.assertEqual(store.verify_audit_integrity()["status"], "valid")
 
+    def test_concurrent_lifecycle_repair_retains_one_historical_timestamp(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from skill2workflow.storage import SqliteControlStore
+
+        with TemporaryDirectory() as tmp:
+            stores = [SqliteControlStore(Path(tmp)) for _ in range(2)]
+            admitted = Barrier(2)
+            write = SqliteControlStore._write_audit_batch
+
+            def race(store, events, **options):
+                admitted.wait(timeout=5)  # Both readers have observed the missing interruption.
+                return write(store, events, **options)
+
+            with patch.object(SqliteControlStore, "_write_audit_batch", race), ThreadPoolExecutor(2) as workers:
+                repairs = [workers.submit(store.append_lifecycle_if_missing, [{"run_id": "run_repair", "type": "run_interrupted",
+                           "timestamp": f"2026-08-14T00:00:0{index}Z"}]) for index, store in enumerate(stores)]
+                self.assertEqual(sorted(reply.result() for reply in repairs), [0, 1])
+            self.assertEqual(len(stores[0].list_audit_events(run_id="run_repair")), 1)
+            self.assertEqual(stores[0].verify_audit_integrity()["status"], "valid")
+
     def test_audit_attribution_is_sealed_and_repair_is_independent_of_caller(self):
         with TemporaryDirectory() as tmp:
             store = LocalControlPlane(Path(tmp), storage="sqlite").store

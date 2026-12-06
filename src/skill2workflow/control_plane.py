@@ -9,14 +9,15 @@ import os
 import re
 import uuid
 from collections import Counter
+from contextlib import ExitStack, contextmanager
+from functools import partial
 from datetime import datetime, timezone
 from pathlib import Path
 from pathlib import PurePosixPath
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .persistence.windows import validate_limit
-from .security.safe_io import path_has_symlink_component
-from ._json_values import canonical_json_checksum, unique_json_object
+from ._json_values import unique_json_object
 from ._deadlines import DEADLINES
 from ._visit_limit import VISIT_LIMIT_CODE
 from .connectors import default_connectors
@@ -25,7 +26,7 @@ from .artifact_io import (
     workflow_artifact_issue,
     WorkflowCandidateMismatch,
     encode_workflow_artifact,
-    read_workflow_artifact,
+    inspect_workflow_artifact,
     validate_expected_candidate_checksum,
     workflow_content_checksum,
 )
@@ -35,7 +36,7 @@ from .executor import (
     RunState,
 )
 from .input_schema import InputSchemaValidationError, validate_trigger_input
-from .storage import ExecutionFencedError, MAX_EXPECTED_WAITING_SEQUENCE, MAX_INTERRUPTED_RECOVERY_BATCH, create_control_store, logical_audit_event, observe_run_checkpoints, runtime_audit_event_type
+from .storage import SqliteControlStore, SqliteRunStore, workflow_record_aliases, ExecutionFencedError, MAX_EXPECTED_WAITING_SEQUENCE, MAX_INTERRUPTED_RECOVERY_BATCH, create_control_store, logical_audit_event, observe_run_checkpoints, runtime_audit_event_type
 from .triggers import (
     TRIGGER_RUN_REVIEW_SCHEMA_VERSION,
     TriggerIdempotencyError,
@@ -317,7 +318,7 @@ class LocalControlPlane:
             raise ValueError(f"workflow version is not published: {workflow_id}@{version}")
         # Verify before changing alias metadata so a corrupted release cannot
         # become reachable through a stable production target.
-        self.get_workflow(workflow_id, version)
+        self._read_recorded_workflow(target, workflow_id, version)
         return self.store.promote_workflow_alias(
             workflow_id,
             version,
@@ -425,36 +426,23 @@ class LocalControlPlane:
         operator to identify a cross-database interruption safely.
         """
 
-        if summary_only:
+        if summary_only and run_id:
+            raise ValueError("run audit summary requires a global SQLite window")
+        with self._audit_snapshots() as (runs, control):
             if run_id:
-                raise ValueError("run audit summary requires a global SQLite window")
-            total_runs, summaries = self.executor.store.list_bounded_with_count(MAX_RUN_AUDIT_REPORT_RUNS)
-            if len(summaries) != min(total_runs, MAX_RUN_AUDIT_REPORT_RUNS):
-                raise ValueError("run audit summary window is incomplete")
-            truncated = len(summaries) < total_runs
-        elif run_id:
-            try:
-                summaries = [self.executor.get_run_summary(run_id)]
-            except FileNotFoundError as error:
-                raise ValueError(f"run not found: {run_id}") from error
-            total_runs = 1
-            truncated = False
-        else:
-            total_runs = self.executor.count_runs()
-            truncated = total_runs > MAX_RUN_AUDIT_REPORT_RUNS
-            summaries = self.executor.list_runs(limit=MAX_RUN_AUDIT_REPORT_RUNS)
-        event_counts_by_run = None
-        try:
-            event_counts_by_run = self.executor.run_event_type_counts([str(row.get("run_id", "")) for row in summaries])
-        except (AttributeError, ValueError):
-            if summary_only:
-                raise ValueError("run audit event counts unavailable") from None
-            event_counts_by_run = None
-
-        counts, reports = self._compare_run_audit(
-            summaries, event_counts_by_run, read_audit_counts=self.store.audit_event_type_counts,
-            include_details=not summary_only, load_run=self.executor.get_run,
-        )
+                try:
+                    summaries = [SqliteRunStore._read_run_summary(runs, run_id)]
+                except FileNotFoundError as error:
+                    raise ValueError(f"run not found: {run_id}") from error
+                total_runs = 1
+            else:
+                total_runs, summaries = SqliteRunStore._read_audit_window(runs, MAX_RUN_AUDIT_REPORT_RUNS)
+            event_counts = SqliteRunStore._run_event_counts(runs, [row["run_id"] for row in summaries])
+            counts, reports = self._compare_run_audit(
+                summaries, event_counts, read_audit_counts=partial(SqliteControlStore._audit_event_type_counts, control),
+                include_details=not summary_only,
+            )
+        truncated = total_runs > MAX_RUN_AUDIT_REPORT_RUNS
         result = {
             "schema_version": RUN_AUDIT_SUMMARY_SCHEMA_VERSION if summary_only else RUN_AUDIT_REPORT_SCHEMA_VERSION,
             "status": "attention" if counts["attention_runs"] or truncated else "clean",
@@ -466,29 +454,29 @@ class LocalControlPlane:
 
     def inspect_run_audit_page(self, max_items: int = MAX_RUN_AUDIT_PAGE_ITEMS, *, cursor: str = "") -> Dict[str, object]:
         """Walk immutable run IDs without scanning or materializing the whole history."""
-        return build_run_audit_page(self.executor.store.read_run_audit_page, self.store.audit_event_type_counts,
-                                    max_items=max_items, cursor=cursor)
+        with self._audit_snapshots() as (runs, control):
+            return build_run_audit_page(runs, control, max_items=max_items, cursor=cursor)
+
+    @contextmanager
+    def _audit_snapshots(self):
+        with ExitStack() as snapshots:
+            runs = snapshots.enter_context(self.executor.store._snapshot(read_only=True))
+            control = runs if self._unified else snapshots.enter_context(self.store._snapshot(read_only=True))
+            yield runs, control
 
     @staticmethod
     def _compare_run_audit(summaries, event_counts_by_run, *, read_audit_counts, include_details,
-                           load_run=None, detail_budget=None):
+                           detail_budget=None):
         run_ids = [str(summary.get("run_id", "")) for summary in summaries]
         audit_by_run = read_audit_counts(run_ids)
         reports = []
         counts = dict.fromkeys(("checked_runs", "attention_runs", "missing_events", "duplicate_events", "unexpected_events"), 0)
         for summary in summaries:
             current_run_id = str(summary.get("run_id", ""))
-            if event_counts_by_run is None:
-                state = load_run(current_run_id)
-                expected = _expected_run_audit_counts(state)
-            else:
-                expected = _expected_run_audit_counts_from_summary(
-                    summary,
-                    event_counts_by_run.get(current_run_id, {}),
-                )
+            expected = _expected_run_audit_counts_from_summary(summary, event_counts_by_run.get(current_run_id, {}))
             observed = Counter(audit_by_run.get(current_run_id, {}))
-            missing = _counter_differences(expected, observed)
-            excess = _counter_differences(observed, expected)
+            missing = expected - observed
+            excess = observed - expected
             missing_total = sum(missing.values())
             duplicate_total = sum(
                 count for event_type, count in excess.items() if event_type in expected
@@ -529,8 +517,8 @@ class LocalControlPlane:
 
         from_record = self._workflow_record(workflow_id, from_version)
         to_record = self._workflow_record(workflow_id, to_version)
-        from_workflow = self.get_workflow(workflow_id, from_version)
-        to_workflow = self.get_workflow(workflow_id, to_version)
+        from_workflow = self._read_recorded_workflow(from_record, workflow_id, from_version)
+        to_workflow = self._read_recorded_workflow(to_record, workflow_id, to_version)
         changes = workflow_diff_changes(from_workflow, to_workflow)
         return {
             "schema_version": WORKFLOW_DIFF_SCHEMA_VERSION,
@@ -561,24 +549,13 @@ class LocalControlPlane:
         if hasattr(self.store, "read_workflow"):
             return self.store.read_workflow(record)
         artifact_path = self.state_dir / str(record.get("artifact", ""))
-        try:
-            if path_has_symlink_component(self.state_dir, artifact_path):
-                raise ValueError("published workflow artifact path is unsafe")
-            workflow = read_workflow_artifact(artifact_path)
-        except (OSError, TypeError, ValueError, json.JSONDecodeError) as error:
-            raise ValueError(
-                f"published workflow artifact unavailable: {workflow_id}@{version}"
-            ) from error
-
-        expected_checksum = str(record.get("checksum", ""))
-        if not expected_checksum:
-            raise ValueError(
-                f"published workflow artifact checksum unavailable: {workflow_id}@{version}"
-            )
-        if canonical_json_checksum(workflow) != expected_checksum:
-            raise ValueError(
-                f"published workflow artifact checksum mismatch: {workflow_id}@{version}"
-            )
+        checksum = str(record.get("checksum", ""))
+        workflow, issue = inspect_workflow_artifact(self.state_dir, artifact_path, checksum)
+        if issue:
+            reason = "unavailable"
+            if issue == "checksum_mismatch":
+                reason = "checksum mismatch" if checksum else "checksum unavailable"
+            raise ValueError(f"published workflow artifact {reason}: {workflow_id}@{version}")
         return workflow
 
     def run_published_workflow(self, workflow_id: str, version: str, trigger: Dict[str, object] = None, *,
@@ -785,17 +762,15 @@ class LocalControlPlane:
 
     def audit_continuation(self, state):
         """Backfill durable execution evidence after a signal, timer, or checkpoint continuation."""
-        run_id, workflow, version = state["run_id"], state["workflow_id"], state["workflow_version"]
+        workflow, version = state["workflow_id"], state["workflow_version"]
         batch = self._runtime_audit_events(state, workflow, version)
-        lifecycle = {"signal_waiting": "run_waiting", "timer_waiting": "run_waiting", "child_waiting": "run_waiting",
-                     "run_interrupted": "run_interrupted"}
+        scope = _run_audit_scope(state, workflow, version)
         for event in state["events"]:
-            if event["type"] in lifecycle:
-                batch.append({"type": lifecycle[event["type"]], "run_id": run_id, "workflow_id": workflow,
-                              "workflow_version": version, "timestamp": event["timestamp"]})
+            kind = event["type"]
+            if kind in _ASYNC_WAITS or kind == "run_interrupted":
+                batch.append({**scope, "type": _LIFECYCLE_AUDIT[kind], "timestamp": event["timestamp"]})
         if state["status"] != "waiting":
-            batch.append({"type": "run_" + state["status"], "run_id": run_id, "workflow_id": workflow,
-                          "workflow_version": version, "timestamp": state["events"][-1]["timestamp"]})
+            batch.append({**scope, "type": "run_" + state["status"], "timestamp": state["events"][-1]["timestamp"]})
         self._append_missing_audit_events(batch)
 
     def resume_published_run(
@@ -986,7 +961,7 @@ class LocalControlPlane:
         kinds = ["run_cancel_requested"]
         if state["status"] == "cancelled":
             kinds.append("run_cancelled")
-        self._append_missing_audit_event_types(run_id, [
+        self.store.append_lifecycle_if_missing([
             {**scope, "type": kind, "timestamp": _last_run_event_timestamp(state, kind) or _now()} for kind in kinds
         ])
 
@@ -1041,49 +1016,19 @@ class LocalControlPlane:
         """Repair one bounded cursor page of interrupted-run audit evidence."""
 
         validate_limit(max_items, MAX_INTERRUPTED_RECOVERY_BATCH, "interrupted reconciliation limit")
-        repaired_events = []
-        processed = 0
-        next_run_id = str(after_run_id or "")
-        for state in self.executor.iter_interrupted_runs(after_run_id=next_run_id):
-            processed += 1
-            run_id = str(state.get("run_id", ""))
-            if run_id:
-                next_run_id = run_id
-            interruption = next(
-                (
-                    event
-                    for event in state.get("events", [])
-                    if isinstance(event, dict)
-                    and event.get("type") == "run_interrupted"
-                ),
-                None,
-            )
-            if (
-                run_id
-                and interruption
-                and not self.store.audit_event_type_exists_for_run(
-                    run_id, "run_interrupted"
-                )
-            ):
-                repaired_events.append(
-                    {
-                        "type": "run_interrupted",
-                        "run_id": run_id,
-                        "workflow_id": str(
-                            state.get("workflow_id", "workflow")
-                        ),
-                        "workflow_version": str(
-                            state.get("workflow_version", "0.1.0")
-                        ),
-                        "timestamp": str(interruption.get("timestamp", ""))
-                        or _now(),
-                    }
-                )
-            if processed >= max_items:
-                break
-        guard_options = {"write_guard": write_guard} if write_guard is not None else {}
-        self._append_missing_audit_events(repaired_events, **guard_options)
-        return len(repaired_events), processed, next_run_id
+        cursor = str(after_run_id or "")
+        rows = self.executor.store.interrupted_audit_page(cursor, max_items)
+        events = []
+        for run_id, workflow, version, raw in rows:
+            if raw is None:
+                continue
+            marker = json.loads(raw)
+            if not isinstance(marker, dict) or marker.get("type") != "run_interrupted":
+                raise ValueError("interrupted run audit marker is inconsistent")
+            events.append({"type": "run_interrupted", "run_id": run_id, "workflow_id": workflow,
+                           "workflow_version": version, "timestamp": str(marker.get("timestamp", "")) or _now()})
+        count = self.store.append_lifecycle_if_missing(events, write_guard=write_guard)
+        return count, len(rows), rows[-1][0] if rows else cursor
 
     def expire_workflow_deadlines(
         self, now: str = None, limit: int = MAX_WORKFLOW_DEADLINE_SWEEP_RUNS, *,
@@ -1321,21 +1266,6 @@ class LocalControlPlane:
             return
         self.store.append_audit_batch_if_missing(missing, write_guard=write_guard)
 
-    def _append_missing_audit_event_types(
-        self, run_id: str, events: List[AuditEvent]
-    ) -> None:
-        """Repair one-run lifecycle evidence without duplicating old timestamps."""
-
-        observed = Counter(self.store.audit_event_type_counts([str(run_id)]).get(str(run_id), {}))
-        missing = []
-        for event in events:
-            event_type = str(event.get("type", "event"))
-            if observed.get(event_type, 0):
-                observed[event_type] -= 1
-            else:
-                missing.append(event)
-        self._append_missing_audit_events(missing)
-
     def _runtime_audit_events(
         self,
         state: RunState,
@@ -1459,19 +1389,12 @@ def _normalize_workflow_alias(alias: str) -> str:
     return value
 
 
-def _record_aliases(record: WorkflowRecord) -> List[str]:
-    value = record.get("aliases", [])
-    if not isinstance(value, list):
-        return []
-    return list(dict.fromkeys(text for text in map(str, value) if text))
-
-
 def _workflow_diff_record(record: WorkflowRecord) -> Dict[str, object]:
     return {
         "version": str(record.get("version", "")),
         "status": str(record.get("status", "")),
         "checksum": str(record.get("checksum", "")),
-        "aliases": sorted(_record_aliases(record)),
+        "aliases": sorted(set(workflow_record_aliases(record))),
     }
 
 
@@ -1637,14 +1560,14 @@ def _promote_runtime_event(event_type: str) -> bool:
     }
 
 
-def build_run_audit_page(read_run_page, read_audit_counts, *, max_items: int, cursor: str = "") -> Dict[str, object]:
+def build_run_audit_page(runs, control, *, max_items: int, cursor: str = "") -> Dict[str, object]:
     """Build the same bounded page from service reads or pinned offline snapshots."""
     after_run_id = run_audit_page_position(max_items, cursor)
-    summaries, event_counts, has_more = read_run_page(max_items, after_run_id=after_run_id)
+    summaries, event_counts, has_more = SqliteRunStore._read_run_audit_page(runs, max_items, after_run_id=after_run_id)
     if any(not _RUN_AUDIT_ID.fullmatch(row["run_id"]) for row in summaries):
         raise ValueError("run audit page projection is invalid")
     counts, reports = LocalControlPlane._compare_run_audit(
-        summaries, event_counts, read_audit_counts=read_audit_counts, include_details=True,
+        summaries, event_counts, read_audit_counts=partial(SqliteControlStore._audit_event_type_counts, control), include_details=True,
         # The remaining fixed envelope (counts and one bounded cursor) fits in 2 KiB.
         detail_budget=MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES - 2048,
     )
@@ -1663,65 +1586,36 @@ def _run_audit_differences(items):
     return [{"type": kind, "count": count} for kind, count in sorted(items)[:MAX_RUN_AUDIT_REPORT_TYPES]]
 
 
-def _expected_run_audit_counts(state: RunState) -> Counter:
-    """Derive the bounded audit projection expected from one durable run state."""
-
-    event_counts = Counter()
-    events = state.get("events", [])
-    if isinstance(events, list):
-        for event in events:
-            if not isinstance(event, dict):
-                continue
-            event_counts[runtime_audit_event_type(event)] += 1
-    return _expected_run_audit_counts_from_summary(state, event_counts)
-
-
 def _expected_run_audit_counts_from_summary(
     summary: RunState, event_counts: Dict[str, int]
 ) -> Counter:
     """Derive expected audit counts from compact run metadata and event counts."""
 
     expected = Counter({"run_started": 1})
-    for event_type, count in event_counts.items():
-        normalized_type = str(event_type)
-        count = max(0, int(count))
-        if normalized_type in ("timer_waiting", "signal_waiting", "child_waiting"):
-            expected["run_waiting"] += count
-        if _promote_runtime_event(normalized_type):
-            expected[normalized_type] += count
-        elif normalized_type == "human_gate_resumed":
-            expected["run_resumed"] += count
-        elif normalized_type == "human_gate_waiting":
-            expected["run_waiting"] += count
-        elif normalized_type in {
-            "run_cancel_requested",
-            "run_cancelled",
-            "run_interrupted",
-        }:
-            expected[normalized_type] += count
+    for raw_type, raw_count in event_counts.items():
+        kind, count = str(raw_type), max(0, int(raw_count))
+        if kind in _LIFECYCLE_AUDIT:
+            expected[_LIFECYCLE_AUDIT[kind]] += count
+        if _promote_runtime_event(kind):
+            expected[kind] += count
 
     status = str(summary.get("status", ""))
-    if status == "cancel_requested":
-        expected["run_cancel_requested"] = max(
-            1, expected.get("run_cancel_requested", 0)
-        )
-    elif status in {"completed", "failed"}:
-        expected[f"run_{status}"] += 1
-    elif status == "waiting" and expected.get("run_waiting", 0) == 0:
-        # A human_gate_waiting event already projects the terminal waiting
-        # evidence. Do not count the current status a second time.
-        expected["run_waiting"] = 1
-    elif status == "interrupted" and expected.get("run_interrupted", 0) == 0:
-        # Recovery persists run_interrupted in the run event stream; the
-        # event itself is the terminal projection.
-        expected["run_interrupted"] = 1
-    elif status == "cancelled" and expected.get("run_cancelled", 0) == 0:
-        expected["run_cancelled"] = 1
+    terminal = "run_" + status
+    if status in {"completed", "failed"}:
+        expected[terminal] += 1
+    elif status in {"cancel_requested", "waiting", "interrupted", "cancelled"}:
+        # A persisted marker already accounts for this state. Older writers may have omitted the marker.
+        expected[terminal] = max(1, expected[terminal])
     return expected
 
 
-_SETTLED_GATE_EVENTS = {"human_gate_waiting", "run_completed", "run_failed", "run_cancelled", "run_interrupted",
-                        "timer_waiting", "signal_waiting", "child_waiting"}
+_ASYNC_WAITS = {"timer_waiting", "signal_waiting", "child_waiting"}
+_LIFECYCLE_AUDIT = {
+    **dict.fromkeys(_ASYNC_WAITS | {"human_gate_waiting"}, "run_waiting"),
+    "human_gate_resumed": "run_resumed", "run_cancel_requested": "run_cancel_requested",
+    "run_cancelled": "run_cancelled", "run_interrupted": "run_interrupted",
+}
+_SETTLED_GATE_EVENTS = _ASYNC_WAITS | {"human_gate_waiting", "run_completed", "run_failed", "run_cancelled", "run_interrupted"}
 
 
 def _run_audit_scope(state, workflow_id, version):
@@ -1794,13 +1688,3 @@ def _last_run_event_index(state: RunState, event_type: str) -> Optional[int]:
             if isinstance(event, dict) and event.get("type") == event_type:
                 return index
     return None
-
-
-def _counter_differences(left: Counter, right: Counter) -> Dict[str, int]:
-    """Return positive count differences without exposing event payloads."""
-
-    return {
-        event_type: count
-        for event_type, count in (left - right).items()
-        if count > 0
-    }

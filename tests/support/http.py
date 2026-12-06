@@ -46,12 +46,8 @@ class LoopbackServer:
 class ConnectorPeer(LoopbackServer):
     """Record real connector requests and optionally fail the first attempt."""
     def __init__(self, path="/connector", *, methods=("POST",), fail_first=False):
-        self.path = path
         super().__init__(_ConnectorHandler, methods=methods, fail_first=fail_first)
-
-    @property
-    def url(self):
-        return super().url(self.path)
+        self.endpoint = self.url(path)
 
 
 class _ConnectorHandler(BaseHTTPRequestHandler):

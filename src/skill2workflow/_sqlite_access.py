@@ -115,6 +115,14 @@ def sqlite_connection(path: Path, *, mode: str = "rwc", timeout: float = 5):
 
 
 class _RuntimeConnection(sqlite3.Connection):
+    def __del__(self):
+        # Cyclic GC may finalize the native connection before its pool handle.
+        # The handle still closes idle connections immediately when released.
+        try:
+            self.close()
+        except sqlite3.ProgrammingError:
+            pass  # A failed sqlite3.connect may leave the base uninitialized.
+
     @cached_property
     def checkpoint_documents(self):
         # The copy-on-write layout is fixed for this file. Pool recycling

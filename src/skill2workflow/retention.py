@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import shutil
 import sqlite3
-import tempfile
 import time
 from contextlib import ExitStack, closing
 from pathlib import Path
@@ -19,17 +18,16 @@ from .domain.retention import (
     TERMINAL_RUN_STATUSES as TERMINAL_RUN_STATUSES, TERMINAL_DISPATCH_STATUSES as TERMINAL_DISPATCH_STATUSES,
     RUN_POLICY, normalize,
 )
-from .security.safe_io import new_output_path
+from .security.safe_io import existing_directory, new_output_path
 from . import _retention_links
 from .persistence import schema
 from ._json_values import canonical_json_checksum
-from ._directory_publish import publish_directory
+from ._directory_publish import publish_directory, staged_directory
 from ._sqlite_access import SQLiteRuntimeConnections, sqlite_connection, sqlite_mode_guard
 from .backup import (
     create_state_backup,
     inspect_state_backup_readiness,
     restore_state_backup,
-    verify_state_backup,
 )
 from .state_layout import CURRENT_STATE_LAYOUT_VERSION, UNIFIED_DATABASE, VERSIONED_LAYOUTS, inspect_state_layout, runtime_database
 from .storage import _append_audit_connection, _audit_digest, _decode_audit_event, rebuild_audit_integrity, verify_audit_integrity
@@ -52,11 +50,19 @@ def inspect_state_retention(
 ) -> Dict[str, object]:
     """Return a read-only aggregate deletion plan for stopped current state."""
 
-    source = _existing_directory(state_dir, "state directory")
+    source = existing_directory(state_dir, "state directory", expand_user=True)
     normalized = normalize_retention_policy(policy)
-    if inspect_state_layout(source) not in VERSIONED_LAYOUTS:
-        raise ValueError("state retention requires the current SQLite state layout")
+    _require_retention_layout(inspect_state_layout(source))
     inspect_state_backup_readiness(source, now_epoch=now_epoch, require_stopped=True)
+    return _retention_plan(source, normalized, now_epoch)
+
+
+def _require_retention_layout(layout):
+    if layout not in VERSIONED_LAYOUTS:
+        raise ValueError("state retention requires the current SQLite state layout")
+
+
+def _retention_plan(source, normalized, now_epoch):
     active, eligible, preserved = _copy_retention_counts(source, normalized["retention"], now_epoch)
     if active:
         raise ValueError("state backup requires the service to be stopped; active scheduler lease found")
@@ -85,11 +91,10 @@ def build_state_retention_readiness_report(state_dir: Path, policy: object, now_
             active = bool(db.execute("select 1 from scheduler_leases where expires_at>extract(epoch from now()) limit 1").fetchone())
             eligible, preserved = _retention_counts(db, settings, live=True, timestamp="retention_timestamp")
     else:
-        source = _existing_directory(state_dir, "state directory")
+        source = existing_directory(state_dir, "state directory", expand_user=True)
         readiness = inspect_state_backup_readiness(source, now_epoch=now_epoch, require_stopped=False)
         layout = readiness["state_layout_version"]
-        if layout not in VERSIONED_LAYOUTS:
-            raise ValueError("state retention requires the current SQLite state layout")
+        _require_retention_layout(layout)
         active = readiness["active_scheduler_lease"]
         if active:
             eligible, preserved = dict.fromkeys(_ELIGIBLE), dict.fromkeys(_PRESERVED)
@@ -169,74 +174,34 @@ def apply_state_retention(
 ) -> Dict[str, object]:
     """Atomically publish a verified retained copy while preserving the source."""
 
-    source = _existing_directory(state_dir, "state directory")
+    source = existing_directory(state_dir, "state directory", expand_user=True)
     normalized = normalize_retention_policy(policy)
-    inspect_state_retention(source, normalized, now_epoch=now_epoch)
+    _require_retention_layout(inspect_state_layout(source))
     output = new_output_path(output_dir, "retention output directory")
     if output.is_relative_to(source):
         raise ValueError("retention output directory must be outside the source state")
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    staging_root = Path(
-        tempfile.mkdtemp(prefix=f".{output.name}.retention-", dir=str(output.parent))
-    )
-    staging_root.chmod(0o700)
-    source_backup = staging_root / "source-backup"
-    retained = staging_root / "retained-state"
-    verification_backup = staging_root / "verification-backup"
-    published = False
-    counts = None
-    snapshot_plan = None
-    try:
-        create_state_backup(source, source_backup, now_epoch=now_epoch)
-        verify_state_backup(source_backup)
+    with staged_directory(output, "retention-") as staging_root:
+        source_backup = staging_root / "source-backup"
+        retained = staging_root / "retained-state"
+        verification_backup = staging_root / "verification-backup"
+        snapshot = create_state_backup(source, source_backup, now_epoch=now_epoch)
+        _require_retention_layout(snapshot["state_layout_version"])
         restore_state_backup(source_backup, retained)
-        snapshot_plan = inspect_state_retention(
-            retained,
-            normalized,
-            now_epoch=now_epoch,
-        )
+        snapshot_plan = _retention_plan(retained, normalized, now_epoch)
         counts = _purge_retained_copy(
             retained,
             str(normalized["retention"]["delete_before"]),
             tuple(normalized["retention"]["terminal_run_statuses"]),
             tuple(normalized["retention"]["terminal_dispatch_statuses"]),
         )
-        expected = {
-            "deleted_terminal_runs": snapshot_plan["eligible_terminal_runs"],
-            "deleted_run_events": snapshot_plan["eligible_run_events"],
-            "deleted_run_cancellations": snapshot_plan[
-                "eligible_run_cancellations"
-            ],
-            "deleted_run_executions": snapshot_plan[
-                "eligible_run_executions"
-            ],
-            "deleted_run_audit_events": snapshot_plan["eligible_run_audit_events"],
-            "deleted_terminal_dispatches": snapshot_plan[
-                "eligible_terminal_dispatches"
-            ],
-        }
+        expected = {"deleted_" + kind: snapshot_plan["eligible_" + kind] for kind in _ELIGIBLE}
         if counts != expected:
             raise ValueError("retention result did not match the verified deletion plan")
-        inspect_state_backup_readiness(retained, require_stopped=True)
         create_state_backup(retained, verification_backup)
-        verify_state_backup(verification_backup)
         shutil.rmtree(source_backup)
         shutil.rmtree(verification_backup)
         publish_directory(retained, output, "retention output directory")
-        published = True
-    finally:
-        if staging_root.exists():
-            try:
-                shutil.rmtree(staging_root)
-            except OSError:
-                # The requested output rename is the commit point. Cleanup failure
-                # must not turn a published copy into an ambiguous result, and an
-                # earlier operation error remains the authoritative failure.
-                pass
-
-    if not published or counts is None or snapshot_plan is None:
-        raise ValueError("state retention did not publish an output directory")
     return {
         "schema_version": RETENTION_EVIDENCE_SCHEMA_VERSION,
         "status": "retained_copy_created",
@@ -254,7 +219,7 @@ def apply_state_retention(
 
 def apply_online_retention(state_dir: Path, policy: object) -> Dict[str, object]:
     """Commit batches of up to 500 terminal runs/dispatches on the live unified store."""
-    source = _existing_directory(state_dir, "state directory")
+    source = existing_directory(state_dir, "state directory", expand_user=True)
     if inspect_state_layout(source) != CURRENT_STATE_LAYOUT_VERSION:
         raise ValueError("online retention requires the unified SQLite state layout")
     database = source / UNIFIED_DATABASE
@@ -431,10 +396,3 @@ def _purge_retained_copy(
         "deleted_run_executions": deleted.get("run_executions", 0),
         "deleted_run_audit_events": deleted_audit, "deleted_terminal_dispatches": deleted_dispatches,
     }
-
-
-def _existing_directory(path: Path, label: str) -> Path:
-    value = Path(path).expanduser()
-    if value.is_symlink() or not value.exists() or not value.is_dir():
-        raise ValueError(f"{label} must be an existing non-symlink directory")
-    return value.resolve()

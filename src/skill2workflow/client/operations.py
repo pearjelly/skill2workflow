@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import time
@@ -379,14 +380,8 @@ def post_run_resume(
     normalized_run_id = run_identifier(run_id)
     guarded = expected_waiting_sequence is not None
     with approval_confirmation(guarded):
-        payload = _post_json(
-            service_url,
-            token_file,
-            url_for("run_resume", run_id=normalized_run_id),
-            request,
-            conflict_message="run is not waiting",
-            **({"reject_duplicate_keys": True} if guarded else {}),
-        )
+        payload = _exchange(service_url, token_file, "run_resume", request,
+                            run_id=normalized_run_id, reject_duplicate_keys=guarded)
         return approval_receipt(payload, normalized_run_id, approved, guarded=guarded, legacy=True).model_dump(exclude_unset=True)
 
 
@@ -394,13 +389,7 @@ def cancel_run(service_url: str, token_file: Path, run_id: str) -> ContinuationR
     """Request cooperative cancellation for one published run."""
 
     normalized_run_id = run_identifier(run_id)
-    payload = _post_json(
-        service_url,
-        token_file,
-        url_for("run_cancel", run_id=normalized_run_id),
-        {},
-        conflict_message="run cannot be cancelled",
-    )
+    payload = _exchange(service_url, token_file, "run_cancel", {}, run_id=normalized_run_id)
     return validated_response(payload, ContinuationReceipt, run_id=normalized_run_id)
 
 
@@ -554,10 +543,32 @@ def _exchange(service_url, token_file, operation, body=None, *, query=None, resp
     if contract.request is None:
         return _get_json(service_url, token_file, path, **options)
     method = ENDPOINTS[operation].method
+    if isinstance(body, bytes):
+        # Guarded trigger requests are frozen and bounded before the read-only readiness call.
+        return _request_json(service_url, token_file, path, method=method, body=body, **options)
     if method == "POST":
         return _post_json(service_url, token_file, path, body, max_request_bytes=contract.request_limit, **options)
     return _request_json(service_url, token_file, path, method=method,
                          body=_encode_request_body(body, contract.request_limit), **options)
+
+
+def _exclusive_options(message, **options):
+    for key, value in options.items():
+        if not isinstance(value, bool):
+            raise ValueError(f"{key} must be a boolean")
+    if sum(options.values()) > 1:
+        raise ValueError(message)
+
+
+def _workflow_target(workflow_id, version):
+    return {"workflow_id": workflow_identifier(workflow_id, "workflow_id"), "version": workflow_identifier(version, "version")}
+
+
+def _candidate_copy(workflow, label):
+    """Keep the same submitted document for its identity, checksum and response checks."""
+    if not isinstance(workflow, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    return copy.deepcopy(workflow)
 
 
 def explain_workflow(
@@ -568,11 +579,10 @@ def explain_workflow(
 ) -> reviews.WorkflowExplanation:
     """Fetch a bounded, value-free execution explanation for one version."""
 
-    normalized_workflow_id = workflow_identifier(workflow_id, "workflow_id")
-    normalized_version = workflow_identifier(version, "version")
+    target = _workflow_target(workflow_id, version)
     payload = _exchange(service_url, token_file, "workflow_explanation",
-                                 workflow_id=normalized_workflow_id, version=normalized_version)
-    return _review_response(payload, reviews.WorkflowExplanation, normalized_workflow_id, normalized_version)
+                                 **target)
+    return _review_response(payload, reviews.WorkflowExplanation, **target)
 
 
 fetch_workflow_explanation = _as_document(explain_workflow)
@@ -591,14 +601,9 @@ def preflight_workflow(
 ) -> reviews.Preflight:
     """Run the authenticated, side-effect-free trigger preflight endpoint."""
 
-    if not isinstance(http_mapping_checks, bool):
-        raise ValueError("http_mapping_checks must be a boolean")
-    if not isinstance(http_request_checks, bool):
-        raise ValueError("http_request_checks must be a boolean")
-    if http_mapping_checks and http_request_checks:
-        raise ValueError("select only one HTTP preflight profile")
-    normalized_workflow_id = workflow_identifier(workflow_id, "workflow_id")
-    normalized_version = workflow_identifier(version, "version")
+    _exclusive_options("select only one HTTP preflight profile", http_mapping_checks=http_mapping_checks,
+                       http_request_checks=http_request_checks)
+    target = _workflow_target(workflow_id, version)
     if input_present and not isinstance(input_value, dict):
         raise ValueError("preflight input must be a JSON object")
     if input_present and len(input_value) > MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS:
@@ -609,9 +614,9 @@ def preflight_workflow(
     elif http_mapping_checks:
         body["report_version"] = "0.2.0"
     payload = _exchange(service_url, token_file, "workflow_preflight", body,
-                                 workflow_id=normalized_workflow_id, version=normalized_version)
+                                 **target)
     model = reviews.RequestPreflight if http_request_checks else reviews.MappingPreflight if http_mapping_checks else reviews.Preflight
-    return _review_response(payload, model, normalized_workflow_id, normalized_version)
+    return _review_response(payload, model, **target)
 
 
 fetch_workflow_preflight = _as_document(preflight_workflow)
@@ -768,19 +773,11 @@ def post_workflow_trigger(
 ) -> Dict[str, object]:
     """Trigger one workflow, or look up its saved receipt or run without executing."""
 
-    if not isinstance(require_ready_input, bool):
-        raise ValueError("require_ready_input must be a boolean")
-    if not isinstance(require_ready_http_request, bool):
-        raise ValueError("require_ready_http_request must be a boolean")
-    if not isinstance(receipt_only, bool):
-        raise ValueError("receipt_only must be a boolean")
-    if not isinstance(find_run, bool):
-        raise ValueError("find_run must be a boolean")
-    if sum((require_ready_input, require_ready_http_request, receipt_only, find_run)) > 1:
-        raise ValueError("trigger preflight, receipt lookup and run lookup cannot be combined")
+    _exclusive_options("trigger preflight, receipt lookup and run lookup cannot be combined",
+                       require_ready_input=require_ready_input, require_ready_http_request=require_ready_http_request,
+                       receipt_only=receipt_only, find_run=find_run)
     guarded = require_ready_input or require_ready_http_request
-    normalized_workflow_id = workflow_identifier(workflow_id, "workflow_id")
-    normalized_version = workflow_identifier(version, "version")
+    target = _workflow_target(workflow_id, version)
     if not isinstance(idempotency_key, str) or not idempotency_key:
         raise ValueError("idempotency_key is required for remote triggers")
     if (
@@ -792,8 +789,7 @@ def post_workflow_trigger(
         raise ValueError("source must be a non-empty string of at most 128 characters")
     request = normalize_trigger_request(
         {
-            "workflow_id": normalized_workflow_id,
-            "version": normalized_version,
+            **target,
             "source": source,
             "idempotency_key": idempotency_key,
             "input": {} if trigger_input is None else trigger_input,
@@ -810,7 +806,7 @@ def post_workflow_trigger(
         check_name = "HTTP request preflight" if require_ready_http_request else "input preflight"
         try:
             preflight = fetch_workflow_preflight(
-                service_url, token_file, normalized_workflow_id, normalized_version,
+                service_url, token_file, target["workflow_id"], target["version"],
                 input_value=request["input"], input_present=trigger_input is not None,
                 **profile,
             )
@@ -830,38 +826,21 @@ def post_workflow_trigger(
         if preflight["ready"] is not True:
             raise TriggerPreflightError(f"{check_name} is blocked", report=preflight)
 
-    route, conflict, options = "workflow_trigger", "trigger idempotency conflict", {}
-    if receipt_only:
-        route, conflict = "trigger_receipt", "trigger receipt cannot be confirmed"
-        options["not_found_message"] = "trigger receipt not found or lookup unsupported; outcome is not confirmed"
-    elif find_run:
-        route = "trigger_run_review"
-        contract = OPERATIONS[route]
-        conflict = contract.conflict
-        options = {"not_found_message": contract.not_found, "max_response_bytes": contract.byte_limit}
+    route = "trigger_receipt" if receipt_only else "trigger_run_review" if find_run else "workflow_trigger"
     try:
-        payload = _request_json(
-            service_url,
-            token_file,
-            url_for(route, workflow_id=normalized_workflow_id, version=normalized_version),
-            method="POST",
-            body=body,
-            conflict_message=conflict,
-            reject_duplicate_keys=True,
-            **options,
-        )
+        payload = _exchange(service_url, token_file, route, body, **target)
         if find_run:
-            if not valid_trigger_run_review(payload, normalized_workflow_id):
+            if not valid_trigger_run_review(payload, target["workflow_id"]):
                 raise ServiceActionError()
             return payload
         trigger_receipt(
             payload,
-            workflow_id=normalized_workflow_id,
+            workflow_id=target["workflow_id"],
             source=str(request["source"]),
             idempotency_key=str(request["idempotency_key"]),
             input_keys=sorted(request["input"].keys()),
         )
-        if guarded and payload["workflow_version"] != normalized_version:
+        if guarded and payload["workflow_version"] != target["version"]:
             raise ServiceActionError()
     except ServiceActionError as error:
         # These fixed protocol refusals precede triggering. Other failures
@@ -883,8 +862,7 @@ def publish_workflow(
 ) -> mutations.PublishedRevision:
     """Publish one immutable Workflow DSL document through the service."""
 
-    if not isinstance(workflow, dict):
-        raise ValueError("workflow release must be a JSON object")
+    workflow = _candidate_copy(workflow, "workflow release")
     body = {"workflow": workflow}
     if expected_candidate_checksum is not None:
         expected_candidate_checksum = validate_expected_candidate_checksum(expected_candidate_checksum)
@@ -926,8 +904,7 @@ def post_workflow_release_preflight(
 
     if mapping_hints is not None:
         mapping_hints.clear()
-    if not isinstance(workflow, dict):
-        raise ValueError("workflow release preflight must be a JSON object")
+    workflow = _candidate_copy(workflow, "workflow release preflight")
     if not isinstance(http_request_checks, bool) or not isinstance(input_present, bool):
         raise ValueError("workflow release preflight options must be boolean")
     if (input_present or input_value is not None) and not http_request_checks:
@@ -974,8 +951,7 @@ def review_publication(
     immutable publication remains the authoritative write boundary.
     """
 
-    if not isinstance(workflow, dict):
-        raise ValueError("workflow release target review must be a JSON object")
+    workflow = _candidate_copy(workflow, "workflow release target review")
     workflow_id, version = _workflow_document_identity(workflow)
     try:
         checksum = publication_candidate_checksum(workflow)
@@ -999,8 +975,7 @@ def promote_workflow(
 ) -> mutations.WorkflowPromotion:
     """Promote one immutable workflow version through the service boundary."""
 
-    normalized_workflow_id = workflow_identifier(workflow_id, "workflow_id")
-    normalized_version = workflow_identifier(version, "version")
+    target = _workflow_target(workflow_id, version)
     normalized_alias = _validate_workflow_alias(alias)
     if not isinstance(expected_current_version, str):
         raise ValueError("expected_current_version must be a string")
@@ -1009,11 +984,10 @@ def promote_workflow(
         if not expected_current_version
         else workflow_identifier(expected_current_version, "expected_current_version")
     )
-    body = {"workflow_id": normalized_workflow_id, "version": normalized_version,
+    body = {**target,
             "alias": normalized_alias, "expected_current_version": normalized_expected}
     payload = _exchange(service_url, token_file, "workflow_promotion", body)
-    return validated_response(payload, mutations.WorkflowPromotion, workflow_id=normalized_workflow_id,
-                              version=normalized_version, alias=normalized_alias)
+    return validated_response(payload, mutations.WorkflowPromotion, **target, alias=normalized_alias)
 
 
 post_workflow_promotion = _as_document(promote_workflow)
@@ -1030,16 +1004,14 @@ def deprecate_workflow(
 ) -> mutations.WorkflowDeprecation:
     """Deprecate one published version, optionally guarded by inventory CAS."""
 
-    normalized_workflow_id = workflow_identifier(workflow_id, "workflow_id")
-    normalized_version = workflow_identifier(version, "version")
+    target = _workflow_target(workflow_id, version)
     checksum, aliases = _normalize_deprecation_precondition(expected_checksum, expected_aliases)
-    body_payload = {"workflow_id": normalized_workflow_id, "version": normalized_version}
+    body_payload = dict(target)
     if aliases is not None:
         body_payload.update(expected_checksum=checksum, expected_aliases=aliases)
     payload = _exchange(service_url, token_file, "workflow_deprecation", body_payload)
     matches = {"checksum": checksum} if checksum else {}
-    return validated_response(payload, mutations.WorkflowDeprecation, workflow_id=normalized_workflow_id,
-                              version=normalized_version, **matches)
+    return validated_response(payload, mutations.WorkflowDeprecation, **target, **matches)
 
 
 post_workflow_deprecation = _as_document(deprecate_workflow)
@@ -1445,10 +1417,8 @@ def _workflow_document_identity(workflow: Dict[str, object]) -> tuple[str, str]:
     version = metadata.get("version")
     if not isinstance(workflow_id, str) or not isinstance(version, str):
         raise ValueError("workflow identity must be present")
-    return (
-        workflow_identifier(workflow_id, "workflow_id"),
-        workflow_identifier(version, "version"),
-    )
+    target = _workflow_target(workflow_id, version)
+    return target["workflow_id"], target["version"]
 
 
 def trigger_receipt(

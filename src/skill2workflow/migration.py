@@ -4,18 +4,16 @@ from __future__ import annotations
 
 import sqlite3
 import shutil
-import tempfile
 from contextlib import closing
 from pathlib import Path
 from typing import Dict
 
-from .security.safe_io import new_output_path
-from ._directory_publish import publish_directory
+from .security.safe_io import existing_directory, new_output_path
+from ._directory_publish import publish_directory, staged_directory
 from .backup import (
     create_state_backup,
     inspect_state_backup_readiness,
     restore_state_backup,
-    verify_state_backup,
 )
 from .persistence import schema
 from .state_layout import (
@@ -38,7 +36,7 @@ def inspect_state_upgrade(
 ) -> Dict[str, object]:
     """Return a compact, read-only upgrade decision for one state directory."""
 
-    source = _existing_directory(state_dir, "state directory")
+    source = existing_directory(state_dir, "state directory", expand_user=True)
     layout = inspect_state_layout(source)
     if layout == CURRENT_STATE_LAYOUT_VERSION:
         status = "current"
@@ -71,7 +69,7 @@ def upgrade_state(
 ) -> Dict[str, object]:
     """Back up legacy state and atomically publish an upgraded copy."""
 
-    source = _existing_directory(state_dir, "state directory")
+    source = existing_directory(state_dir, "state directory", expand_user=True)
     plan = inspect_state_upgrade(source, now_epoch=now_epoch)
     if plan["status"] == "current":
         raise ValueError("state layout is already current; no upgrade is required")
@@ -85,37 +83,17 @@ def upgrade_state(
     backup_summary = create_state_backup(source, backup, now_epoch=now_epoch)
     if backup_summary["state_layout_version"] != plan["source_layout_version"]:
         raise ValueError("source layout changed during state upgrade")
-    verify_state_backup(backup)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    staging_root = Path(
-        tempfile.mkdtemp(prefix=f".{output.name}.upgrade-", dir=str(output.parent))
-    )
-    staging_root.chmod(0o700)
-    upgraded = staging_root / "state"
-    verification_backup = staging_root / "verification-backup"
-    completed = False
-    try:
+    with staged_directory(output, "upgrade-") as staging_root:
+        upgraded = staging_root / "state"
+        verification_backup = staging_root / "verification-backup"
         split = staging_root / "split"
         restore_state_backup(backup, split)
         _merge_split_state(split, upgraded)
         current_backup = create_state_backup(upgraded, verification_backup)
         if current_backup["state_layout_version"] != CURRENT_STATE_LAYOUT_VERSION:
             raise ValueError("upgraded state did not reach the current layout")
-        verify_state_backup(verification_backup)
         shutil.rmtree(verification_backup)
         publish_directory(upgraded, output, "upgrade output directory")
-        completed = True
-    finally:
-        if staging_root.exists():
-            try:
-                shutil.rmtree(staging_root)
-            except OSError:
-                # The output rename is the commit point. A private staging cleanup
-                # failure must not turn a published upgrade into ambiguous failure.
-                pass
-
-    if not completed:
-        raise ValueError("state upgrade did not publish an output directory")
     return {
         "schema_version": UPGRADE_EVIDENCE_SCHEMA_VERSION,
         "status": "upgraded",
@@ -182,10 +160,3 @@ def _merge_split_state(split: Path, unified: Path) -> None:
         upgrade_run_checkpoints(db)
         if db.execute("pragma main.foreign_key_check").fetchone() is not None:
             raise ValueError("state upgrade found a broken foreign key")
-
-
-def _existing_directory(path: Path, label: str) -> Path:
-    value = Path(path).expanduser()
-    if value.is_symlink() or not value.exists() or not value.is_dir():
-        raise ValueError(f"{label} must be an existing non-symlink directory")
-    return value.resolve()

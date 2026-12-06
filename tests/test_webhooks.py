@@ -8,6 +8,7 @@ import urllib.request
 from scripts.skill2workflow_testing.service import linear_workflow
 from email.message import Message
 from contextlib import closing
+from tests.support.workflows import mapped_customer_workflow
 from tests.support.http import ConnectorPeer
 from tests.support.http import recv_http_response as _recv_http_response
 from pathlib import Path
@@ -336,7 +337,7 @@ class WebhookTests(TestCase):
         with ConnectorPeer() as server:
             with TemporaryDirectory() as tmp:
                 control = LocalControlPlane(Path(tmp))
-                control.publish_workflow(_mapped_connector_workflow("4.0.0", server.url))
+                control.publish_workflow(_mapped_connector_workflow("4.0.0", server.endpoint))
 
                 result = handle_webhook_request(
                     control,
@@ -453,44 +454,4 @@ def _workflow(version: str):
 
 
 def _mapped_connector_workflow(version: str, url: str):
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_webhook",
-            "name": "webhook",
-            "version": version,
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "call_api"},
-            {
-                "id": "call_api",
-                "type": "tool_call",
-                "title": "Call API",
-                "connector": {
-                    "id": "http",
-                    "kind": "http",
-                    "request": {
-                        "method": "POST",
-                        "url": url,
-                        "headers": {"Content-Type": "application/json"},
-                        "body": {"source": "webhook"},
-                        "input_mapping": [
-                            {"from": "/input/customer_id", "to": "/body/customer_id", "required": True},
-                        ],
-                        "timeout_ms": 2000,
-                    },
-                },
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_call", "from": "start", "to": "call_api", "label": "next"},
-            {"id": "edge_call_end", "from": "call_api", "to": "end", "label": "next"},
-            {"id": "edge_call_failure", "from": "call_api", "to": "failure", "label": "failure"},
-        ],
-    }
+    return mapped_customer_workflow(version, "workflow_webhook", "webhook", url, "webhook")

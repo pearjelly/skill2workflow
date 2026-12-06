@@ -3,7 +3,9 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
+from skill2workflow._directory_publish import publish_directory
 from skill2workflow.authoring_artifacts import (
     create_authoring_artifacts,
     load_verified_authoring_workflow,
@@ -15,6 +17,53 @@ from skill2workflow.visualizer import workflow_to_litegraph
 
 
 class AuthoringArtifactTests(TestCase):
+    def test_interrupt_before_publication_removes_only_the_temporary_candidate(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            skill = root / "SKILL.md"
+            skill.write_text("# Example\n\n## Steps\n1. Review the report.\n")
+            output = root / "authoring"
+            with patch("skill2workflow.authoring_artifacts._write_private_file", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    create_authoring_artifacts(skill, output)
+            self.assertEqual(list(root.iterdir()), [skill])
+            create_authoring_artifacts(skill, output)
+            with patch("skill2workflow.authoring_artifacts._write_private_file", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    repair_authoring_artifacts(skill, output, root / "backup")
+            self.assertEqual(set(root.iterdir()), {output, skill})
+            self.assertTrue(verify_authoring_artifacts(output)["valid"])
+
+    def test_repair_interrupt_at_either_rename_preserves_the_last_committed_directory(self):
+        for stage in ("backup", "replacement"):
+            for completed in (False, True):
+                with self.subTest(stage=stage, completed=completed), TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    skill, output, backup = root / "SKILL.md", root / "authoring", root / "backup"
+                    skill.write_text("## Checklist\n\n1. Review the first draft\n")
+                    create_authoring_artifacts(skill, output)
+                    original = (output / "workflow.json").read_bytes()
+                    skill.write_text("## Checklist\n\n1. Review the updated draft\n")
+
+                    def interrupt(source, target, label, *, stage=stage, completed=completed, output=output):
+                        fault = (source == output if stage == "backup" else source.name == "replacement" and target == output)
+                        if not fault or completed:
+                            publish_directory(source, target, label)
+                        if fault:
+                            raise KeyboardInterrupt
+
+                    with patch("skill2workflow.authoring_artifacts.publish_directory", interrupt):
+                        with self.assertRaises(KeyboardInterrupt):
+                            repair_authoring_artifacts(skill, output, backup)
+                    self.assertTrue(verify_authoring_artifacts(output)["valid"])
+                    if stage == "replacement" and completed:
+                        self.assertEqual((backup / "workflow.json").read_bytes(), original)
+                        self.assertNotEqual((output / "workflow.json").read_bytes(), original)
+                    else:
+                        self.assertEqual((output / "workflow.json").read_bytes(), original)
+                        self.assertFalse(backup.exists())
+                        self.assertTrue(repair_authoring_artifacts(skill, output, backup)["valid"])
+
     def test_creates_private_reviewable_artifacts_without_copying_skill_source(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)

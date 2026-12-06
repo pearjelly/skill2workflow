@@ -3,7 +3,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
+from tests.support.quickstart import QuickstartCase
 from unittest.mock import Mock, patch
 
 from skill2workflow.cli import main
@@ -42,7 +42,7 @@ def write_skill(parent, network_first=False, assertion=False):
     return source
 
 
-class QuickstartInputTests(TestCase):
+class QuickstartInputTests(QuickstartCase):
     def test_initial_dag_paths_must_reach_approval_before_an_external_action(self):
         branch = 'Inspect <!-- skill2workflow: http {"request":{"url":"https://example.invalid"}} -->'
         flows = [
@@ -93,34 +93,13 @@ class QuickstartInputTests(TestCase):
                             Path('/test/python'), Path('/test/skill2workflow'), Path('/test'))
 
     def test_required_input_is_validated_before_bootstrap_even_when_omitted(self):
-        with TemporaryDirectory() as temporary:
-            parent = Path(temporary)
-            source = write_skill(parent)
-            root = parent / 'workspace'
-            token = Mock(return_value='q' * 48)
-            with self.assertRaisesRegex(ValueError, 'required trigger input property is missing'):
-                initialize_quickstart_workspace(root, skill_path=source, token_factory=token)
-            token.assert_not_called()
-            self.assertFalse(root.exists())
+        self.assert_refused(write_skill(self.root), "required trigger input property is missing", modes=(False,))
 
     def test_unconfigured_explicit_action_is_refused_before_initialization_or_preview(self):
-        for dry_run in (False, True):
-            with self.subTest(dry_run=dry_run), TemporaryDirectory() as temporary, patch(
-                    'skill2workflow.connectors._open_http_request') as transport:
-                parent = Path(temporary)
-                source = parent / 'private-source-canary.md'
-                source.write_text('## Steps\n1. Review <!-- skill2workflow: human_gate -->\n'
-                                  '2. Run private-command-canary <!-- skill2workflow: http {} -->\n', encoding='utf-8')
-                root = parent / 'workspace'
-                token = Mock(return_value='q' * 48)
-                with self.assertRaisesRegex(ValueError, 'Invalid Skill step annotation') as failure:
-                    initialize_quickstart_workspace(root, skill_path=source, token_factory=token, dry_run=dry_run)
-                self.assertEqual(str(failure.exception), 'Invalid Skill step annotation')
-                self.assertNotIn('private-command-canary', str(failure.exception))
-                self.assertNotIn(str(source), str(failure.exception))
-                self.assertFalse(root.exists())
-                token.assert_not_called()
-                transport.assert_not_called()
+        source = self.root / "private-source-canary.md"
+        source.write_text("## Steps\n1. Review <!-- skill2workflow: human_gate -->\n"
+                          "2. Run private-command-canary <!-- skill2workflow: http {} -->\n", encoding="utf-8")
+        self.assert_refused(source, r"^Invalid Skill step annotation\Z", private=("private-command-canary", str(source)))
 
     def test_first_refusal_follows_execution_order_and_can_be_corrected_in_the_same_skill(self):
         from tests.test_quickstart_handoff import _cli
@@ -169,22 +148,11 @@ class QuickstartInputTests(TestCase):
         self.assertNotIn('private-', message)
 
     def test_cli_refuses_unconfigured_action_without_source_or_workspace(self):
-        for dry_run in (False, True):
-            with self.subTest(dry_run=dry_run), TemporaryDirectory() as temporary:
-                parent = Path(temporary)
-                source = parent / 'private-source-canary.md'
-                source.write_text('## Steps\n1. Review <!-- skill2workflow: human_gate -->\n'
-                                  '2. Run private-command-canary <!-- skill2workflow: http {} -->\n', encoding='utf-8')
-                root = parent / 'private-workspace-canary'
-                stdout, stderr = StringIO(), StringIO()
-                with redirect_stdout(stdout), redirect_stderr(stderr):
-                    status = main(['quickstart', '--root', str(root), '--skill', str(source)]
-                                  + (['--dry-run'] if dry_run else []))
-                self.assertEqual(status, 1)
-                self.assertEqual(stdout.getvalue(), '')
-                self.assertIn('Invalid Skill step annotation', stderr.getvalue())
-                self.assertNotIn('private-', stderr.getvalue())
-                self.assertFalse(root.exists())
+        source = self.root / "private-source-canary.md"
+        source.write_text("## Steps\n1. Review <!-- skill2workflow: human_gate -->\n"
+                          "2. Run private-command-canary <!-- skill2workflow: http {} -->\n", encoding="utf-8")
+        self.assert_cli_refused(source, "Invalid Skill step annotation", workspace=self.root / "private-workspace-canary",
+                                private=("private-",))
 
     def test_ordinary_command_prose_is_descriptive_without_an_http_binding(self):
         from skill2workflow.compiler import compile_ir_to_workflow, validate_workflow
@@ -230,21 +198,11 @@ class QuickstartInputTests(TestCase):
             self.assertNotIn('business-input-canary', json.dumps(control.list_audit_events()))
 
     def test_invalid_contract_values_leave_no_workspace_token_or_network(self):
-        for value in ({}, {'customer_id': 123, 'count': 2},
-                      {'customer_id': 'private-value', 'count': 0},
-                      dict(INPUT, extra='private-value')):
-            with self.subTest(value_type=type(value).__name__), TemporaryDirectory() as temporary, patch(
-                    'skill2workflow.connectors._open_http_request') as transport:
-                parent = Path(temporary)
-                source = write_skill(parent)
-                root = parent / 'workspace'
-                token = Mock(return_value='q' * 48)
-                with self.assertRaises(ValueError) as rejected:
-                    initialize_quickstart_workspace(root, skill_path=source, trigger_input=value, token_factory=token)
-                self.assertNotIn('private-value', str(rejected.exception))
-                self.assertFalse(root.exists())
-                token.assert_not_called()
-                transport.assert_not_called()
+        source = write_skill(self.root)
+        for value in ({}, {"customer_id": 123, "count": 2}, {"customer_id": "private-value", "count": 0},
+                      dict(INPUT, extra="private-value")):
+            with self.subTest(keys=tuple(value)):
+                self.assert_refused(source, "", modes=(False,), trigger_input=value, private=("private-value",))
 
     def test_rejecting_the_input_aware_initial_gate_suppresses_http(self):
         with TemporaryDirectory() as temporary, patch('skill2workflow.connectors._open_http_request') as transport:

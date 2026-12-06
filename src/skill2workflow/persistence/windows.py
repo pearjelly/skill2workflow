@@ -35,6 +35,13 @@ def _where(predicates):
     return " where " + " and ".join(predicates) if predicates else ""
 
 
+def status_inventory(version, collection, items, *, total, counts, limit, **scope):
+    """Build a bounded inventory after its caller applies the appropriate field disclosure rules."""
+    return {"schema_version": version, **scope, collection: items,
+            "summary": {"total": total, "status_counts": counts},
+            "window": {"max_items": limit, "total": total, "returned": len(items), "truncated": len(items) < total}}
+
+
 def status_page(connection, *, table, columns, order, limit, before, label, decode,
                 filters=(), join="", buckets=()):
     """Seek on a timestamp and unique ID. SQL identifiers come from the calling store."""

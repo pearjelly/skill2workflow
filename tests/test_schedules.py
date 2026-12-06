@@ -7,6 +7,7 @@ import time
 from scripts.skill2workflow_testing.service import linear_workflow
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler
+from tests.support.workflows import mapped_customer_workflow
 from tests.support.http import ConnectorPeer
 from tests.http_fixtures import HTTPServer
 from pathlib import Path
@@ -453,7 +454,7 @@ assert error.getvalue().strip() == 'schedule file must be a regular file'
             with TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 control = LocalControlPlane(root, storage='sqlite')
-                control.publish_workflow(_mapped_connector_workflow(version='1.0.0', url=server.url))
+                control.publish_workflow(_mapped_connector_workflow(version='1.0.0', url=server.endpoint))
                 runner = LocalScheduleRunner(root, storage='sqlite')
                 runner.add_schedule(_schedule_definition())
                 path = runner.store._schedule_path('schedule_daily_report')
@@ -581,7 +582,7 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
             with TemporaryDirectory() as tmp:
                 state_dir = Path(tmp)
                 control = LocalControlPlane(state_dir, storage='sqlite')
-                control.publish_workflow(_mapped_connector_workflow(version='1.0.0', url=server.url))
+                control.publish_workflow(_mapped_connector_workflow(version='1.0.0', url=server.endpoint))
                 runner = LocalScheduleRunner(state_dir, storage='sqlite')
                 runner.add_schedule(_schedule_definition())
                 with patch.object(runner.control_plane.store, 'complete_trigger_idempotency',
@@ -606,7 +607,7 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
                     with TemporaryDirectory() as tmp:
                         state_dir = Path(tmp)
                         control = LocalControlPlane(state_dir, storage=storage)
-                        control.publish_workflow(_mapped_connector_workflow(version='1.0.0', url=server.url))
+                        control.publish_workflow(_mapped_connector_workflow(version='1.0.0', url=server.endpoint))
                         runner = LocalScheduleRunner(state_dir, storage=storage)
                         runner.add_schedule(_schedule_definition())
                         with patch.object(runner.store, 'save', side_effect=OSError('synthetic-save-failure')):
@@ -940,7 +941,7 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
             with TemporaryDirectory() as tmp:
                 state_dir = Path(tmp)
                 control = LocalControlPlane(state_dir, storage="sqlite")
-                control.publish_workflow(_mapped_connector_workflow(version="1.0.0", url=server.url))
+                control.publish_workflow(_mapped_connector_workflow(version="1.0.0", url=server.endpoint))
                 runner = LocalScheduleRunner(state_dir, storage="sqlite")
                 runner.add_schedule(_schedule_definition())
 
@@ -984,44 +985,4 @@ def _workflow(version: str):
 
 
 def _mapped_connector_workflow(version: str, url: str):
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_control",
-            "name": "control",
-            "version": version,
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "call_api"},
-            {
-                "id": "call_api",
-                "type": "tool_call",
-                "title": "Call API",
-                "connector": {
-                    "id": "http",
-                    "kind": "http",
-                    "request": {
-                        "method": "POST",
-                        "url": url,
-                        "headers": {"Content-Type": "application/json"},
-                        "body": {"source": "schedule"},
-                        "input_mapping": [
-                            {"from": "/input/customer_id", "to": "/body/customer_id", "required": True},
-                        ],
-                        "timeout_ms": 2000,
-                    },
-                },
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_call", "from": "start", "to": "call_api", "label": "next"},
-            {"id": "edge_call_end", "from": "call_api", "to": "end", "label": "next"},
-            {"id": "edge_call_failure", "from": "call_api", "to": "failure", "label": "failure"},
-        ],
-    }
+    return mapped_customer_workflow(version, "workflow_control", "control", url, "schedule")

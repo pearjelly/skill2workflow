@@ -5,14 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import stat
-import tempfile
 from pathlib import Path
 from typing import Dict, Optional
 
 from .ops.bootstrap import write_new_file as _write_private_file
-from ._directory_publish import publish_directory
+from ._directory_publish import publish_directory, staged_directory
 from ._json_values import json_equal
 from .ops.bundle import file_manifest, parse_member, workflow_manifest
 from .security.safe_io import read_stable_regular_file
@@ -78,16 +76,13 @@ def create_authoring_artifacts(skill: Path, output_dir: Path) -> Dict[str, objec
     destination = Path(output_dir)
     if destination.exists() or destination.is_symlink():
         raise ValueError("authoring artifact output directory must not already exist")
-    destination.parent.mkdir(parents=True, exist_ok=True)
 
     artifacts = {
         "workflow.json": workflow,
         "workflow.litegraph.json": graph,
         "compile-review.json": review,
     }
-    staged = Path(tempfile.mkdtemp(prefix=f".{destination.name}.", dir=destination.parent))
-    try:
-        os.chmod(staged, 0o700)
+    with staged_directory(destination, "") as staged:
         files = []
         for name in _DATA_FILENAMES:
             payload = _json_bytes(artifacts[name])
@@ -102,9 +97,6 @@ def create_authoring_artifacts(skill: Path, output_dir: Path) -> Dict[str, objec
         }
         _write_private_file(staged / "manifest.json", _json_bytes(manifest))
         publish_directory(staged, destination, "authoring artifact output directory")
-    except Exception:
-        shutil.rmtree(staged, ignore_errors=True)
-        raise
 
     return {
         "schema_version": AUTHORING_ARTIFACT_RESULT_SCHEMA_VERSION,
@@ -155,21 +147,28 @@ def _repair(skill, output_dir, backup_dir, *, apply):
     _validate_repair_locations(destination, backup)
     previous = verify_authoring_artifacts(destination)
     before = destination.lstat()
-    staging_parent, candidate, rebuilt = _stage_verified_repair_candidate(skill, destination)
-    try:
+    with staged_directory(destination, "repair.") as staging_parent:
+        candidate = staging_parent / "replacement"
+        rebuilt = create_authoring_artifacts(skill, candidate)
+        if not verify_authoring_artifacts(candidate)["valid"]:
+            raise RuntimeError("rebuilt authoring artifacts are invalid")
         _assert_repair_target_unchanged(destination, backup, before)
         if apply:
-            publish_directory(destination, backup, "authoring artifact backup directory")
             try:
+                publish_directory(destination, backup, "authoring artifact backup directory")
                 publish_directory(candidate, destination, "authoring artifact output directory")
-            except (OSError, ValueError) as error:
+            except BaseException as error:
+                # A signal can arrive immediately after either rename commits.
+                # Roll back only while the old set is backed up and the candidate is still staged.
+                if not candidate.exists() or not backup.exists() or not os.path.samestat(backup.lstat(), before):
+                    raise
                 try:
                     publish_directory(backup, destination, "authoring artifact rollback destination")
                 except (OSError, ValueError) as rollback_error:
                     raise RuntimeError("authoring artifact repair rollback failed") from rollback_error
-                raise RuntimeError("authoring artifact repair replacement failed") from error
-    finally:
-        shutil.rmtree(staging_parent, ignore_errors=True)
+                if isinstance(error, (OSError, ValueError)):
+                    raise RuntimeError("authoring artifact repair replacement failed") from error
+                raise
 
     return {
         "schema_version": AUTHORING_ARTIFACT_REPAIR_RESULT_SCHEMA_VERSION if apply else AUTHORING_ARTIFACT_REPAIR_PREFLIGHT_SCHEMA_VERSION,
@@ -291,25 +290,6 @@ def _validate_repair_locations(destination: Path, backup: Path) -> None:
         raise ValueError("authoring artifact output directory must be a regular directory")
     if backup.exists() or backup.is_symlink():
         raise ValueError("authoring artifact backup directory must not already exist")
-
-
-def _stage_verified_repair_candidate(
-    skill: Path,
-    destination: Path,
-):
-    staging_parent = Path(
-        tempfile.mkdtemp(prefix=f".{destination.name}.repair.", dir=destination.parent)
-    )
-    candidate = staging_parent / "replacement"
-    try:
-        rebuilt = create_authoring_artifacts(skill, candidate)
-        verification = verify_authoring_artifacts(candidate)
-        if not verification.get("valid"):
-            raise RuntimeError("rebuilt authoring artifacts are invalid")
-        return staging_parent, candidate, rebuilt
-    except Exception:
-        shutil.rmtree(staging_parent, ignore_errors=True)
-        raise
 
 
 def _assert_repair_target_unchanged(

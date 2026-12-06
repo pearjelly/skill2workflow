@@ -8,7 +8,8 @@ from tests.support.sqlite import state_database
 from tests.support.state import StateWorkspaceTestCase, cancellation_workflow
 from unittest.mock import patch
 
-from skill2workflow.backup import inspect_state_backup_readiness, verify_state_backup
+from skill2workflow.backup import _verify_backup_directory, inspect_state_backup_readiness
+from skill2workflow._directory_publish import publish_directory
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.retention import (
     RETENTION_READINESS_SCHEMA_VERSION,
@@ -33,17 +34,17 @@ class StateRetentionTests(StateWorkspaceTestCase):
         before = _populate_retention_state(source)
         inodes = []
 
-        def verify_then_create(backup):
-            result = verify_state_backup(backup)
-            if backup.name == "verification-backup":
-                output.mkdir()
-                inodes.append(output.stat().st_ino)
-            return result
+        def concurrent_publish(stage, destination, label):
+            output.mkdir()
+            inodes.append(output.stat().st_ino)
+            publish_directory(stage, destination, label)
 
-        with patch("skill2workflow.retention.verify_state_backup", side_effect=verify_then_create):
+        with patch("skill2workflow.backup._verify_backup_directory", wraps=_verify_backup_directory) as scans, \
+                patch("skill2workflow.retention.publish_directory", concurrent_publish):
             with self.assertRaisesRegex(ValueError, "retention output directory must not already exist"):
                 apply_state_retention(source, output, _policy())
 
+        self.assertEqual(scans.call_count, 3)  # Seal each backup and verify the source again on restore.
         self.assertEqual(inodes, [output.stat().st_ino])
         self.assertEqual(list(output.iterdir()), [])
         self.assertEqual(set(root.iterdir()), {source, output})

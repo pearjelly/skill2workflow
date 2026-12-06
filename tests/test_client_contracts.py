@@ -8,6 +8,38 @@ from skill2workflow.service_client import ServiceActionError
 
 
 class ClientContractTests(TestCase):
+    def test_interrupt_while_http_response_initializes_preserves_clean_stderr(self):
+        import gc
+        import http.client
+        import socket
+        import sys
+        from skill2workflow.client.transport import open_response
+
+        client, peer = socket.socketpair()
+        with client, peer, patch.object(http.client.HTTPConnection, "connect", lambda connection: setattr(connection, "sock", client)):
+            with patch.object(sys, "unraisablehook") as unraisable:
+                with patch.object(http.client.HTTPResponse, "__init__", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                    with open_response("http://127.0.0.1/test", method="GET", timeout=1):
+                        self.fail("interrupted response reached caller")
+                gc.collect()
+                unraisable.assert_not_called()
+
+    def test_release_preflight_remains_bound_to_the_draft_sent_before_the_response(self):
+        from skill2workflow.client.operations import post_workflow_release_preflight
+        from skill2workflow.preflight import build_workflow_release_request_preflight
+        from tests.test_http_request_preflight import _example
+
+        draft = _example()
+
+        def respond(_url, _token, _route, body, **options):
+            reply = build_workflow_release_request_preflight(body["workflow"], None, input_present=False)
+            draft["nodes"].clear()
+            return reply
+
+        with patch("skill2workflow.client.operations._post_json", side_effect=respond):
+            report = post_workflow_release_preflight("http://127.0.0.1", Path("unused"), draft, http_request_checks=True)
+        self.assertGreater(report["preflight"]["summary"]["node_count"], 0)
+
     def test_route_urls_encode_segments_and_preserve_legacy_and_durable_targets(self):
         from skill2workflow.service_routes import ENDPOINTS, ROUTES, resolve, url_for
 

@@ -12,6 +12,8 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.backup import create_state_backup, restore_state_backup, verify_state_backup
+from skill2workflow.backup import _verify_backup_directory
+from skill2workflow._directory_publish import publish_directory
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.migration import inspect_state_upgrade, upgrade_state
 from skill2workflow.state_layout import (
@@ -38,17 +40,17 @@ class StateMigrationTests(TestCase):
             before = _database_bytes(source)
             inodes = []
 
-            def verify_then_create(candidate):
-                result = verify_state_backup(candidate)
-                if candidate.name == "verification-backup":
-                    output.mkdir()
-                    inodes.append(output.stat().st_ino)
-                return result
+            def concurrent_publish(stage, destination, label):
+                output.mkdir()
+                inodes.append(output.stat().st_ino)
+                publish_directory(stage, destination, label)
 
-            with patch("skill2workflow.migration.verify_state_backup", side_effect=verify_then_create):
+            with patch("skill2workflow.backup._verify_backup_directory", wraps=_verify_backup_directory) as scans, \
+                    patch("skill2workflow.migration.publish_directory", concurrent_publish):
                 with self.assertRaisesRegex(ValueError, "upgrade output directory must not already exist"):
                     upgrade_state(source, output, backup)
 
+            self.assertEqual(scans.call_count, 3)  # Both verified snapshots plus restore admission.
             self.assertEqual(inodes, [output.stat().st_ino])
             self.assertEqual(list(output.iterdir()), [])
             self.assertEqual(set(root.iterdir()), {source, output, backup})

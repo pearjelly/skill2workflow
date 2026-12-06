@@ -1,8 +1,6 @@
 import io
 import json
 import sqlite3
-import subprocess
-import sys
 from scripts.skill2workflow_testing.service import linear_workflow
 from contextlib import closing
 from datetime import datetime, timezone
@@ -11,6 +9,8 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from tests.support.smoke import check_workspace_smoke
+from tests.support.state import cancellation_workflow
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.schedules import RecurringScheduleStore
 from skill2workflow.telemetry import (
@@ -458,31 +458,15 @@ class RuntimeTelemetryTests(TestCase):
         self.assertNotIn("private-run-status-49382", rendered)
 
     def test_real_process_observability_smoke_proves_auth_metrics_and_logs(self):
-        with TemporaryDirectory() as tmp:
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "scripts/observability_smoke.py",
-                    "--work-dir",
-                    str(Path(tmp) / "smoke"),
-                ],
-                cwd=str(Path(__file__).resolve().parents[1]),
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        evidence = json.loads(result.stdout)
-        self.assertEqual(evidence["status"], "passed")
-        self.assertTrue(evidence["checks"]["unauthenticated_metrics_denied"])
-        self.assertTrue(evidence["checks"]["authenticated_metrics_exported"])
-        self.assertTrue(evidence["checks"]["aggregate_state_visible"])
-        self.assertTrue(evidence["checks"]["inflight_request_gauge_visible"])
-        self.assertTrue(evidence["checks"]["low_cardinality_labels"])
-        self.assertTrue(evidence["checks"]["private_values_absent"])
-        self.assertTrue(evidence["checks"]["structured_lifecycle_logs"])
+        check_workspace_smoke(self, "observability_smoke.py", 20, required=(
+            "unauthenticated_metrics_denied",
+            "authenticated_metrics_exported",
+            "aggregate_state_visible",
+            "inflight_request_gauge_visible",
+            "low_cardinality_labels",
+            "private_values_absent",
+            "structured_lifecycle_logs",
+        ))
 
 
 def _workflow():
@@ -505,30 +489,4 @@ def _schedule():
 
 
 def _waiting_workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_waiting",
-            "name": "Waiting telemetry fixture",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "title": "start", "type": "start", "on_success": "review"},
-            {
-                "id": "review", "title": "review",
-                "type": "human_gate",
-                "connector": {"id": "manual", "kind": "manual"},
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "title": "failure", "type": "failure"},
-            {"id": "end", "title": "end", "type": "end"},
-        ],
-        "edges": [
-            {"id": "edge_start_review", "from": "start", "to": "review", "label": "next"},
-            {"id": "edge_review_end", "from": "review", "to": "end", "label": "approved"},
-            {"id": "edge_review_failure", "from": "review", "to": "failure", "label": "rejected"},
-        ],
-    }
+    return cancellation_workflow("workflow_waiting", "Waiting telemetry fixture")

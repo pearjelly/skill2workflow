@@ -58,29 +58,46 @@ class CommandOperation:
     constants: dict
     rename: dict = field(default_factory=dict)
     success: tuple | None = None
-    renderer: tuple | None = None
+    renderer: tuple | type[str] | None = None
+    workflow_source: str = ""
+    errors: str = ""
 
-    def arguments(self, values, load_json):
+    def arguments(self, values, load_json, load_workflow=None):
         """Bind parser destinations to the operation. Optional guards retain omission semantics."""
         consumed = {"command", "func", "help", *self.positional}
         if self.target in {"control", "schedules", "executor"}:
-            consumed.update(("state_dir", "storage"))
+            consumed.update(("state_dir", "storage", "credential_file"))
+        if self.workflow_source:
+            consumed.update(("expected_bundle_sha256", "release_action", "release_source"))
         if self.target in {"service", "sdk"}:
             consumed.update(("service_url", "auth_token_file"))
         if self.renderer:
             consumed.add("format")
-        args = [load_json(values[name]) if name in self.json_files else values[name] for name in self.positional]
+        args = []
+        for name in self.positional:
+            if name == self.workflow_source:
+                args.append(load_workflow())
+            else:
+                args.append(load_json(values[name]) if name in self.json_files else values[name])
         kwargs = {self.rename.get(name, name): value for name, value in values.items()
                   if name not in consumed and not (name in self.optional and value is None)}
         return args, kwargs | self.constants
 
 
-def local(target, name, *positional, optional=(), json_files=(), rename=None, success=None, renderer=None, **constants):
-    return CommandOperation(target, name, positional, json_files, optional, constants, rename or {}, success, renderer)
+def local(target, name, *positional, optional=(), json_files=(), rename=None, success=None, renderer=None,
+          workflow_source="", errors="", **constants):
+    return CommandOperation(target, name, positional, json_files, optional, constants, rename or {}, success, renderer,
+                            workflow_source, errors)
 
 
 def remote(name, *positional, **options):
     return local("service", name, *positional, **options)
+
+
+@dataclass(frozen=True)
+class CommandModes:
+    option: str
+    choices: dict[object, CommandOperation]
 
 
 @dataclass(frozen=True)
@@ -90,7 +107,13 @@ class Command:
     arguments: tuple
     description: str | None
     defaults: dict
-    operation: CommandOperation | None
+    operation: CommandOperation | CommandModes | None
+
+    @property
+    def operations(self):
+        if isinstance(self.operation, CommandModes):
+            return self.operation.choices.values()
+        return (self.operation,) if self.operation else ()
 
     def install(self, subparsers, handler):
         child = subparsers.add_parser(self.name, help=self.help, description=self.description)
@@ -276,8 +299,13 @@ def release_commands():
     )
     for prefix, source, subject, pins in sources:
         for action, verb, options in operations:
+            operand = source.names[0]
+            operation = None
+            if action != "release-preflight":
+                method = "post_workflow_release" if action == "publish" else "post_workflow_release_target_review"
+                operation = remote(method, operand, workflow_source=operand, optional=("expected_candidate_checksum",))
             yield command(f"{prefix}-{action}", f"{verb} {subject} through the authenticated service",
-                          source, *REMOTE, *pins, *options, release_source=source.names[0], release_action=action)
+                          source, *REMOTE, *pins, *options, release_source=operand, release_action=action, operation=operation)
 
 
 DECLARATIONS = (
@@ -342,10 +370,16 @@ DECLARATIONS = (
         'authoring-repair', 'Rebuild a local authoring set from SKILL.md after making an explicit sibling backup',
         SKILL, OUTPUT_DIR, BACKUP_DIR,
         flag('--dry-run', 'Compile and verify a replacement without changing either directory'),
+        operation=CommandModes("dry_run", {
+            True: local("authoring_artifacts", "preflight_authoring_repair", "skill", "output_dir", "backup_dir"),
+            False: local("authoring_artifacts", "repair_authoring_artifacts", "skill", "output_dir", "backup_dir"),
+        }),
     ),
     command('authoring-bundle', 'Verify a private local authoring set, then create a portable Workflow Bundle',
         OUTPUT_DIR, OUTPUT_FILE,
         flag('--force', 'Atomically replace an existing regular output bundle'),
+        operation=local("bundles", "create_workflow_bundle", "output_dir", "output", workflow_source="output_dir",
+                        rename={"force": "overwrite"}),
     ),
     command(
         'authoring-publish', 'Verify a private local authoring set, then publish it to a local control plane',
@@ -415,6 +449,10 @@ DECLARATIONS = (
         arg('--expected-from-bundle-sha256', metavar='HEX', help='Require this reviewed baseline archive digest'),
         arg('--expected-to-bundle-sha256', metavar='HEX', help='Require this reviewed candidate archive digest'),
         flag('--include-archive-digests', "Also report each archive's SHA-256 and whether its bytes changed"),
+        operation=CommandModes("format", {
+            "json": local("bundles", "diff_workflow_bundles", "from_bundle", "to_bundle"),
+            "text": local("bundles", "diff_workflow_bundles_text", "from_bundle", "to_bundle", renderer=str),
+        }),
     ),
     command('bundle-preflight', 'Verify a Workflow DSL bundle and check trigger input without side effects',
         BUNDLE,
@@ -514,7 +552,8 @@ DECLARATIONS = (
     command('workflow-diff', 'Compare two published workflow versions without printing values',
         WORKFLOW_ID, FROM_VERSION, TO_VERSION, *LOCAL,
         operation=local('control', 'diff_workflow_versions', 'workflow_id', 'from_version', 'to_version')),
-    command('run-published', 'Run a published workflow version', WORKFLOW_ID, VERSION, *LOCAL, CREDENTIAL_FILE),
+    command('run-published', 'Run a published workflow version', WORKFLOW_ID, VERSION, *LOCAL, CREDENTIAL_FILE,
+        operation=local('control', 'run_published_workflow', 'workflow_id', 'version')),
     command('trigger', 'Trigger a published workflow through the local API',
         WORKFLOW_ID, VERSION, *LOCAL,
         arg('--source', default='local-cli'),
@@ -547,6 +586,7 @@ DECLARATIONS = (
         arg('--now', required=True, help='ISO-8601 timestamp used for deterministic due checks'),
         arg('--max-items', type=int, help='Process at most this many due schedules (1-100)'),
         CREDENTIAL_FILE,
+        operation=local('schedules', 'run_due', 'now'),
     ),
     command('webhook-server', 'Serve local webhook requests for published workflow triggers',
         HOST, PORT, *LOCAL, CREDENTIAL_FILE, ONCE),
@@ -962,11 +1002,16 @@ DECLARATIONS = (
         arg('--workflow-id', default='', help='Filter by an exact workflow ID'),
         arg('--cursor', default='', help='Continue a page with the same filters'),
         arg('--max-items', type=int, default=100, help='Maximum page size (1-100)'),
+        operation=local("dashboard", "build_local_run_page", "state_dir", errors="control"),
     ),
     command('control-run', 'Show a control-plane run detail',
         RUN_ID, *LOCAL,
         flag('--redacted',
              'Read bounded status and numbered events from existing SQLite state without business payloads'),
+        operation=CommandModes("redacted", {
+            True: local("dashboard", "build_local_run_review", "state_dir", "run_id", errors="control"),
+            False: local("control", "get_run", "run_id"),
+        }),
     ),
     command('approval-review', 'Show guarded decision commands for a reviewed local SQLite gate',
         RUN_ID, STATE_DIR, TEXT_FORMAT,
@@ -991,7 +1036,8 @@ DECLARATIONS = (
         arg('--cursor', help='Continue a scan with its returned next_cursor'),
         MAX_PAGES,
     ),
-    command('audit-verify', 'Verify the SQLite audit evidence chain without printing events', *LOCAL),
+    command('audit-verify', 'Verify the SQLite audit evidence chain without printing events', *LOCAL,
+        operation=local("control", "verify_audit_integrity", success=("status", "valid"), errors="plain")),
     command('audit-evidence', 'Export one bounded redacted audit page after SQLite chain verification',
         STATE_DIR, OUTPUT_PATH, MAX_ITEMS, FILTER_WORKFLOW_ID, WORKFLOW_VERSION, FILTER_RUN_ID, EVENT_TYPE,
         operation=local('audit_evidence', 'export_audit_evidence', 'state_dir', 'output')),

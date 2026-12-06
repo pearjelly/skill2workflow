@@ -3,6 +3,7 @@ import json
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
+from http.client import HTTPResponse
 from typing import Dict
 from urllib.parse import urlsplit, urlunsplit
 
@@ -23,6 +24,21 @@ class ServiceActionError(ValueError):
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, msg, headers, newurl):
         return None
+
+
+class _ServiceResponse(HTTPResponse):
+    # IOBase.close can run after SIGINT interrupts HTTPResponse.__init__.
+    fp = None
+
+
+class _ServiceHTTPHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    def do_open(self, connection_type, request, **options):
+        def connect(host, **kwargs):
+            connection = connection_type(host, **kwargs)
+            connection.response_class = _ServiceResponse
+            return connection
+
+        return super().do_open(connect, request, **options)
 
 
 def service_endpoint(service_url: str, path: str) -> str:
@@ -68,7 +84,7 @@ def open_response(endpoint, *, method, timeout, body=None, token=None):
     if body is not None:
         headers.update({"Content-Type": "application/json", "Content-Length": str(len(body))})
     request = urllib.request.Request(endpoint, data=body, headers=headers, method=method)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _ServiceHTTPHandler)
     try:
         response = opener.open(request, timeout=timeout)
     except urllib.error.HTTPError as error:

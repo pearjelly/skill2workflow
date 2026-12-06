@@ -49,12 +49,11 @@ can leave `run_started` and connector audit events missing even after takeover
 records `run_interrupted`. The scan reports `attention` in that case; it
 remains read-only and does not infer provider outcomes.
 
-Loop 75 also emits each run lifecycle/runtime audit batch in one control-store
-transaction. SQLite therefore cannot commit `run_started` while losing the
-terminal event because a later append failed. The cross-database boundary
-still exists: the diagnostic must be run after restart or before incident
-closure when a process may have stopped after run-state persistence. It never
-repairs, deletes, or rewrites audit history.
+In current SQLite workspaces and on PostgreSQL, a published run checkpoint and
+its audit events commit together. Each diagnostic request compares run and audit
+rows in one transaction snapshot. Separate page requests can observe later commits.
+Historical split SQLite workspaces retain independent run and control databases.
+After an interruption, inspect the evidence in both files before closing the incident.
 
 ## Scan a stopped restored copy
 

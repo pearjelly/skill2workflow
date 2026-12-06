@@ -42,7 +42,9 @@ skill2workflow remote resume-from-checkpoint "$RUN_ID" --service-url "$SERVICE_U
 skill2workflow remote job "$JOB_ID" --service-url "$SERVICE_URL" --auth-token-file "$TOKEN_FILE"
 ```
 
-Service configuration `runtime.worker_concurrency` limits active jobs per workspace. Its default is 128, with a supported range of 1 through 256. Run `python scripts/bench_service.py --check` to exercise independent HTTP trigger admissions, reads and cancellations against 100 active slow provider calls, plus four concurrent 100 ms HTTP branches. The command prints measured timings and returns a failing exit code when a gate is missed.
+Service configuration `runtime.worker_concurrency` limits active jobs per workspace. Its default is 128, with a supported range of 1 through 256. Jobs in one service process share a branch pool with room for the larger of 64 threads and the configured job concurrency. Each group's `max_concurrency` also applies. A nested group can use its parent's branch thread and borrow available threads from the same pool.
+
+Run `python scripts/bench_service.py --check` to exercise independent HTTP trigger admissions, reads and cancellations against 100 active slow provider calls, plus four concurrent 100 ms HTTP branches. The command prints measured timings and returns a failing exit code when a gate is missed.
 
 
 The approval preview follows decision routes, parallel branches and bounded iteration bodies.

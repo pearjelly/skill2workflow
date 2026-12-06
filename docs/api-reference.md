@@ -99,10 +99,10 @@ within 2 KiB: total and checked runs, runs with differences, and the missing,
 duplicate, and unexpected event counts. It includes no run or workflow IDs.
 `truncated: true` means runs outside the newest 256 were not checked; it makes
 the status `attention` even when the checked runs have no differences. An
-unreadable projection in the selected window makes the summary unavailable,
-not clean. The count and run selection share one SQLite snapshot; the audit
-comparison still reads separate databases, so active writes can produce
-temporary differences. Recheck after activity settles. Neither status proves
+unreadable projection in the selected window makes the summary unavailable.
+On PostgreSQL and current SQLite workspaces, run selection, event counts and
+audit counts share one transaction snapshot. Historical split SQLite workspaces
+pin a snapshot per database. Recheck those after activity settles. Neither status proves
 provider outcomes or authorizes replay or repair.
 
 `--summary` and `--run-id` are mutually exclusive. Use `--run-id` for a known
@@ -135,8 +135,8 @@ The authenticated request is `GET /api/v1/audit-consistency?page=1`, with
 optional `max_items` (1–32) and `cursor`, and an empty body. It returns the
 [run-audit page](../schemas/run-audit-page-0.1.0.schema.json) contract. This mode
 cannot be combined with `--summary` or `--run-id`, and the client does not fall
-back to an older report. Each page takes one run-store snapshot; the audit
-database and subsequent pages are read separately. For complete coverage,
+back to an older report. Each request opens a fresh snapshot for its page.
+On historical split SQLite workspaces, the two files have independent snapshots. For complete coverage,
 walk the pages with run creation and retention paused, and review any
 differences after writes settle. New run IDs that sort before the cursor will
 not appear later in that traversal. No page grants permission to replay work.

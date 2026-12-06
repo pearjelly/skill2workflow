@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .persistence import SQLWorkspaceStore, schema
-from .persistence.windows import read_snapshot, status_counts as count_statuses, status_page, validate_limit
+from .persistence.windows import read_snapshot, status_counts as count_statuses, status_inventory, status_page, validate_limit
 from .security.safe_io import read_stable_regular_file
 from .state_layout import runtime_database
 from ._sqlite_access import SQLiteRuntimeConnections, sqlite_connection, sqlite_mode_guard
@@ -221,17 +221,8 @@ class LocalScheduleRunner:
         for inventory in inventories:
             for status, count in inventory["status_counts"].items():
                 status_counts[status] += int(count)
-        return {
-            "schema_version": LOCAL_SCHEDULE_LIST_SCHEMA_VERSION,
-            "summary": {"total": total, "status_counts": status_counts},
-            "schedules": selected,
-            "window": {
-                "max_items": max_items,
-                "total": total,
-                "returned": len(selected),
-                "truncated": len(selected) < total,
-            },
-        }
+        return status_inventory(LOCAL_SCHEDULE_LIST_SCHEMA_VERSION, "schedules", selected,
+                                total=total, counts=status_counts, limit=max_items)
 
     def list_dispatches(self, schedule_id: str = "") -> List[Dict[str, object]]:
         return self.recurring_store.list_dispatches(schedule_id=schedule_id)
@@ -246,21 +237,9 @@ class LocalScheduleRunner:
             max_items, schedule_id=schedule_id
         )
         dispatches = [_compact_dispatch(record) for record in bounded["items"]]
-        return {
-            "schema_version": LOCAL_SCHEDULE_DISPATCH_LIST_SCHEMA_VERSION,
-            "schedule_id": str(schedule_id),
-            "summary": {
-                "total": int(bounded["total"]),
-                "status_counts": dict(bounded["status_counts"]),
-            },
-            "dispatches": dispatches,
-            "window": {
-                "max_items": max_items,
-                "total": int(bounded["total"]),
-                "returned": len(dispatches),
-                "truncated": len(dispatches) < int(bounded["total"]),
-            },
-        }
+        return status_inventory(LOCAL_SCHEDULE_DISPATCH_LIST_SCHEMA_VERSION, "dispatches", dispatches,
+                                total=int(bounded["total"]), counts=dict(bounded["status_counts"]),
+                                limit=max_items, schedule_id=str(schedule_id))
 
     def review_uncertain_dispatch(
         self,
@@ -646,14 +625,15 @@ def _compact_dispatch(record: object) -> Dict[str, object]:
     }
 
 
-def _trigger_request(schedule: Schedule) -> Dict[str, object]:
+def _trigger_request(schedule: Schedule, scheduled_for: Optional[str] = None) -> Dict[str, object]:
     schedule_meta = schedule["schedule"]
     trigger = schedule["trigger"]
+    key = str(trigger["idempotency_key"]) if scheduled_for is None else f"{trigger['idempotency_key_prefix']}:{scheduled_for}"
     return {
         "workflow_id": str(schedule_meta["workflow_id"]),
         "version": str(schedule_meta["version"]),
         "source": str(trigger["source"]),
-        "idempotency_key": str(trigger["idempotency_key"]),
+        "idempotency_key": key,
         "input": copy.deepcopy(trigger["input"]),
     }
 
@@ -1621,7 +1601,7 @@ class RecurringScheduleDispatcher(_SchedulerLease):
                     continue
                 fingerprint = ""
                 if status == "claimed":
-                    request = _recurring_trigger_request(definition, scheduled_for)
+                    request = _trigger_request(definition, scheduled_for)
                     fingerprint = trigger_request_fingerprint(request)
                     connection.execute(
                         """
@@ -1666,7 +1646,7 @@ class RecurringScheduleDispatcher(_SchedulerLease):
                 continue
             try:
                 schedule = self.store.get(str(claim["schedule_id"]))
-                request = _recurring_trigger_request(schedule, str(claim["scheduled_for"]))
+                request = _trigger_request(schedule, str(claim["scheduled_for"]))
                 matches = trigger_request_fingerprint(request) == fingerprint
             except (OSError, sqlite3.Error, TypeError, ValueError, RecursionError):
                 self._finish_claim(claim, "uncertain", error_type="DispatchRequestUnavailable")
@@ -1969,18 +1949,6 @@ def _update_cursor_jitter(existing: Schedule, effective: Schedule) -> None:
         new["next_run_at"] = _format_timestamp(
             _parse_timestamp(old["next_run_at"]) - jitter_offset(old) + jitter_offset(new)
         )
-
-
-def _recurring_trigger_request(schedule: Schedule, scheduled_for: str) -> Dict[str, object]:
-    meta = schedule["schedule"]
-    trigger = schedule["trigger"]
-    return {
-        "workflow_id": str(meta["workflow_id"]),
-        "version": str(meta["version"]),
-        "source": str(trigger["source"]),
-        "idempotency_key": f"{trigger['idempotency_key_prefix']}:{scheduled_for}",
-        "input": copy.deepcopy(trigger["input"]),
-    }
 
 
 def _iter_stale_claim_rows(connection, now_epoch: float, *, after_acquire: bool = False):

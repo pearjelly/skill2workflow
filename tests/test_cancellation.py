@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
+from tests.support.state import cancellation_workflow
 from tests.http_fixtures import HTTPServer
 
 from skill2workflow.control_plane import LocalControlPlane
@@ -333,8 +334,8 @@ class CancellationTests(TestCase):
             url = f"http://{host}:{port}/runs/{waiting['run_id']}/cancel"
             try:
                 with patch.object(
-                    service.control_plane,
-                    "_append_missing_audit_events",
+                    service.control_plane.store,
+                    "append_lifecycle_if_missing",
                     side_effect=RuntimeError("audit append failed"),
                 ):
                     failed_status, failed = _post(url, token=AUTH_TOKEN)
@@ -403,33 +404,9 @@ def _post(url, token="", payload=None):
 
 
 def _waiting_workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_cancel",
-            "name": "Cancellation",
-            "version": "0.1.0",
-            "status": "published",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "title": "start", "type": "start", "on_success": "review"},
-            {
-                "id": "review", "title": "review",
-                "type": "human_gate",
-                "connector": {"id": "manual", "kind": "manual"},
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "title": "failure", "type": "failure"},
-            {"id": "end", "title": "end", "type": "end"},
-        ],
-        "edges": [
-            {"id": "edge_start_review", "from": "start", "to": "review", "label": "next"},
-            {"id": "edge_review_end", "from": "review", "to": "end", "label": "approved"},
-            {"id": "edge_review_failure", "from": "review", "to": "failure", "label": "rejected"},
-        ],
-    }
+    workflow = cancellation_workflow("workflow_cancel", "Cancellation")
+    workflow["workflow"]["status"] = "published"
+    return workflow
 
 
 def _completed_workflow():

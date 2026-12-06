@@ -6,6 +6,7 @@ import urllib.error
 from datetime import datetime, timedelta, timezone
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler
+from tests.support.workflows import bearer_header, tool_workflow
 from tests.support.http import ConnectorPeer
 from tests.http_fixtures import HTTPServer
 from pathlib import Path
@@ -545,7 +546,7 @@ class ExecutorTests(TestCase):
 
     def test_http_connector_executes_request_and_records_events(self):
         server = ConnectorPeer()
-        workflow = _http_connector_workflow(server.url)
+        workflow = _http_connector_workflow(server.endpoint)
 
         try:
             with TemporaryDirectory() as tmp:
@@ -573,7 +574,7 @@ class ExecutorTests(TestCase):
 
     def test_required_input_mapping_failure_uses_connector_failure_path(self):
         server = ConnectorPeer()
-        workflow = _mapped_http_connector_workflow(server.url)
+        workflow = _mapped_http_connector_workflow(server.endpoint)
 
         try:
             with TemporaryDirectory() as tmp:
@@ -590,7 +591,7 @@ class ExecutorTests(TestCase):
 
     def test_http_connector_credentials_do_not_persist_resolved_values(self):
         server = ConnectorPeer()
-        workflow = _credential_connector_workflow(server.url)
+        workflow = _credential_connector_workflow(server.endpoint)
 
         try:
             with TemporaryDirectory() as tmp:
@@ -1067,7 +1068,7 @@ class ExecutorTests(TestCase):
 
     def test_retry_policy_retries_failed_connector_and_records_recovery(self):
         server = ConnectorPeer(fail_first=True)
-        workflow = _http_connector_workflow(server.url)
+        workflow = _http_connector_workflow(server.endpoint)
         workflow["nodes"][1]["retry"] = {"max_attempts": 1}
 
         try:
@@ -1258,56 +1259,18 @@ def _approval_workflow():
 
 
 def _http_connector_workflow(url: str):
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_connector",
-            "name": "connector",
-            "version": "0.1.0",
-            "status": "published",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "call_api"},
-            {
-                "id": "call_api",
-                "type": "tool_call",
-                "title": "Call API",
-                "connector": {
-                    "id": "http",
-                    "kind": "http",
-                    "request": {
-                        "method": "POST",
-                        "url": url,
-                        "headers": {"Content-Type": "application/json"},
-                        "body": {"account_id": "acct_123"},
-                        "timeout_ms": 2000,
-                    },
-                },
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_call", "from": "start", "to": "call_api", "label": "next"},
-            {"id": "edge_call_end", "from": "call_api", "to": "end", "label": "next"},
-            {"id": "edge_call_failure", "from": "call_api", "to": "failure", "label": "failure"},
-        ],
-    }
+    flow = tool_workflow("0.1.0", "workflow_connector", "connector", "call_api", "Call API", {
+        "id": "http", "kind": "http",
+        "request": {"method": "POST", "url": url, "headers": {"Content-Type": "application/json"},
+                    "body": {"account_id": "acct_123"}, "timeout_ms": 2000},
+    })
+    flow["workflow"]["status"] = "published"
+    return flow
 
 
 def _credential_connector_workflow(url: str):
     workflow = _http_connector_workflow(url)
-    workflow["nodes"][1]["connector"]["credentials"] = [
-        {
-            "target": "header",
-            "name": "Authorization",
-            "handle": "demo_api_token",
-            "prefix": "Bearer ",
-        }
-    ]
+    workflow["nodes"][1]["connector"]["credentials"] = [bearer_header()]
     return workflow
 
 

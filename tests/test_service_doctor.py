@@ -1,7 +1,5 @@
 import json
 import socket
-import subprocess
-import sys
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler
 from io import StringIO
@@ -10,6 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from tests.support.smoke import check_workspace_smoke
 from skill2workflow.cli import main
 from skill2workflow.service import RuntimeService, _http_server, load_service_config
 from skill2workflow.service_bootstrap import initialize_service_workspace
@@ -300,25 +299,7 @@ class ServiceDoctorTests(TestCase):
         })
 
     def test_real_process_smoke_proves_read_only_failure_diagnostics(self):
-        with TemporaryDirectory() as temporary:
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    "scripts/service_doctor_smoke.py",
-                    "--work-dir",
-                    str(Path(temporary) / "smoke"),
-                ],
-                cwd=Path(__file__).resolve().parents[1],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        evidence = json.loads(completed.stdout)
-        self.assertEqual(evidence["status"], "passed")
-        self.assertTrue(all(evidence["checks"].values()))
-        self.assertNotIn("secret", json.dumps(evidence).lower())
+        check_workspace_smoke(self, "service_doctor_smoke.py", 30, private=("secret",))
 
 
 def _workspace_snapshot(root: Path):

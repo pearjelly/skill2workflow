@@ -90,10 +90,10 @@ def _command_handler(command):
     if command.name in _INLINE_COMMANDS:
         return None
     if command.operation:
-        return partial(_invoke_operation, command.operation)
+        return _invoke_operation
     name = _HANDLER_ALIASES.get(command.name, command.name)
     if "release_action" in command.defaults:
-        name = "service-workflow-" + command.defaults["release_action"]
+        name = "service-release"
     return globals()["cmd_" + name.replace("-", "_")]
 
 
@@ -263,33 +263,6 @@ def cmd_accept_draft(args):
     return 0
 
 
-def cmd_authoring_repair(args: argparse.Namespace) -> int:
-    operation = (
-        runtime.authoring_artifacts.preflight_authoring_repair
-        if args.dry_run
-        else runtime.authoring_artifacts.repair_authoring_artifacts
-    )
-    _print_json(
-        operation(
-            args.skill,
-            args.output_dir,
-            args.backup_dir,
-        )
-    )
-    return 0
-
-
-def cmd_authoring_bundle(args: argparse.Namespace) -> int:
-    _print_json(
-        runtime.bundles.create_workflow_bundle(
-            runtime.authoring_artifacts.load_verified_authoring_workflow(args.output_dir),
-            args.output,
-            overwrite=args.force,
-        )
-    )
-    return 0
-
-
 def cmd_validate(args: argparse.Namespace) -> int:
     workflow = _load_json(args.workflow)
     structured_errors = runtime.compiler.validate_workflow_structured(workflow, legacy_diagnostics=args.legacy_diagnostics)
@@ -366,83 +339,35 @@ def cmd_explain(args: argparse.Namespace) -> int:
 
 
 def cmd_preflight(args: argparse.Namespace) -> int:
-    bundled = args.command == "bundle-preflight"
-    workflow, generated_skill_step = _load_preflight_workflow(args)
-    if args.input_stdin:
-        try:
-            input_value = _read_local_input_stdin(args.command)
-        except KeyboardInterrupt:
-            print("Preflight input interrupted; no check was run.", file=sys.stderr)
-            return 130
-    else:
-        input_value = _load_json(args.input) if args.input is not None else None
-    input_present = args.input_stdin or args.input is not None
-    if bundled and input_present:
-        input_value = runtime.triggers.normalize_trigger_input(input_value, label="bundle input")
-    hints = {} if args.format == "text" and (args.http_request_checks or args.http_mapping_checks) else None
-    report = runtime.preflight.build_workflow_preflight(
-        workflow,
-        input_value=input_value,
-        input_present=input_present,
-        http_mapping_checks=args.http_mapping_checks,
-        http_request_checks=args.http_request_checks,
-        mapping_hints=hints,
-    )
+    workflow, origins = _load_review_workflow(args, locate_steps=True)
+    try:
+        check = _PreflightOperands(args)
+    except KeyboardInterrupt:
+        if not args.input_stdin:
+            raise
+        print("Preflight input interrupted; no check was run.", file=sys.stderr)
+        return 130
+    report = check.build(workflow)
+    status = check.output(report, workflow, generated_skill_step=origins == {})
     if args.format == "text":
-        print(runtime.preflight.render_workflow_preflight_text(
-            report, input_schema=workflow.get("input_schema"), local_nodes=workflow["nodes"],
-            local_input=input_value if input_present else {}, mapping_hints=hints,
-            generated_skill_step=generated_skill_step,
-        ), end="")
-        if (not bundled and args.workflow is None and any(
+        if (origins is not None and any(
                 item["status"] in {"missing_request", "missing_url"} for item in report.get("http_requests", ())
         )):
             print("Skill correction: declare the intended HTTP request on the indicated ordered step. "
                   "For annotation syntax, run: skill2workflow example-skill http-action-flow")
             if args.example is not None:
                 print("To edit a local copy, print the bundled source with: skill2workflow example-skill " + args.example)
-    else:
-        _print_json(report)
-    return 0 if report["ready"] else 1
-
-
-def cmd_bundle_diff(args: argparse.Namespace) -> int:
-    compare = runtime.bundles.diff_workflow_bundles_text if args.format == "text" else runtime.bundles.diff_workflow_bundles
-    result = compare(
-        args.from_bundle, args.to_bundle,
-        expected_from_bundle_sha256=args.expected_from_bundle_sha256,
-        expected_to_bundle_sha256=args.expected_to_bundle_sha256,
-        include_archive_digests=args.include_archive_digests,
-    )
-    if args.format == "text":
-        print(result, end="")
-    else:
-        _print_json(result)
-    return 0
+    return status
 
 
 def cmd_bundle_run(args: argparse.Namespace) -> int:
     workflow, bundle_report = runtime.bundles.load_verified_workflow_bundle_with_report(
         args.bundle, expected_bundle_sha256=args.expected_bundle_sha256,
     )
-    input_value = _load_bundle_input(args.input)
-    hints = {} if args.format == "text" and args.require_ready_http_request else None
-    preflight = runtime.preflight.build_workflow_preflight(
-        workflow,
-        input_value=input_value,
-        input_present=args.input is not None,
-        http_request_checks=args.require_ready_http_request,
-        mapping_hints=hints,
-    )
+    check = _PreflightOperands(args)
+    preflight = check.build(workflow)
     if not preflight["ready"]:
-        if args.format == "text":
-            print(runtime.preflight.render_workflow_preflight_text(
-                preflight, input_schema=workflow.get("input_schema"), local_nodes=workflow["nodes"],
-                local_input=input_value if args.input is not None else {}, mapping_hints=hints,
-            ), end="")
-        else:
-            _print_json(preflight)
-        return 1
+        return check.output(preflight, workflow)
     if (
         preflight["summary"]["side_effecting_node_count"] > 0
         and not args.allow_side_effects
@@ -462,14 +387,9 @@ def cmd_bundle_run(args: argparse.Namespace) -> int:
             "bundle_sha256": str(bundle_report["bundle_sha256"]),
         }
     }
-    if args.input is not None:
-        context["input"] = input_value
-    result = runtime.executor.LocalExecutor(
-        args.state_dir,
-        storage=args.storage,
-        credential_provider=_credential_provider(args),
-        connector_runtime=_connector_runtime(args),
-    ).run(workflow, context=context)
+    if check.present:
+        context["input"] = check.value
+    result = _execution_runtime(args).run(workflow, context=context)
     _print_json(runtime.bundle_runs.bundle_run_summary(result) if args.summary else result)
     return 0
 
@@ -533,12 +453,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(error, file=sys.stderr)
         return 1
     _print_json(
-        runtime.executor.LocalExecutor(
-            args.state_dir,
-            storage=args.storage,
-            credential_provider=_credential_provider(args),
-            connector_runtime=_connector_runtime(args),
-        ).run(workflow)
+        _execution_runtime(args).run(workflow)
     )
     return 0
 
@@ -583,12 +498,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             credential_provider=lambda: _credential_provider(args), connector_runtime=lambda: _connector_runtime(args),
             require_ready_http_request=args.require_ready_http_request,
         ), guarded=True, bundle=True)
-    state = runtime.executor.LocalExecutor(
-        args.state_dir,
-        storage=args.storage,
-        credential_provider=_credential_provider(args),
-        connector_runtime=_connector_runtime(args),
-    ).resume(args.run_id, approved=not args.reject)
+    state = _execution_runtime(args).resume(args.run_id, approved=not args.reject)
     _print_json(state)
     return 0
 
@@ -621,12 +531,7 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 
 def cmd_publish(args: argparse.Namespace) -> int:
-    if args.command == "authoring-publish":
-        workflow = runtime.authoring_artifacts.load_verified_authoring_workflow(args.output_dir)
-    elif args.command == "bundle-publish":
-        workflow = runtime.bundles.load_verified_workflow_bundle(args.bundle, expected_bundle_sha256=args.expected_bundle_sha256)
-    else:
-        workflow = _load_json(args.workflow)
+    workflow = _workflow_candidate(args)
     return _control_action(lambda: _publish_workflow(
         workflow, args.state_dir, args.storage, expected_candidate_checksum=args.expected_candidate_checksum,
     ))
@@ -640,18 +545,6 @@ def cmd_workflows(args: argparse.Namespace) -> int:
     return _control_action(
         lambda: runtime.dashboard.build_workflow_inventory_from_control(
             control, max_items=args.limit
-        )
-    )
-
-
-def cmd_run_published(args: argparse.Namespace) -> int:
-    return _control_action(
-        lambda: runtime.control_plane.LocalControlPlane(
-            args.state_dir,
-            storage=args.storage,
-            credential_provider=_credential_provider(args),
-        ).run_published_workflow(
-            args.workflow_id, args.version
         )
     )
 
@@ -688,16 +581,6 @@ def cmd_schedule_dispatches(args: argparse.Namespace) -> int:
         lambda: runner.list_dispatches_bounded(
             args.limit, schedule_id=args.schedule_id
         )
-    )
-
-
-def cmd_schedule_run_due(args: argparse.Namespace) -> int:
-    return _control_action(
-        lambda: runtime.schedules.LocalScheduleRunner(
-            args.state_dir,
-            storage=args.storage,
-            credential_provider=_credential_provider(args),
-        ).run_due(args.now, max_items=args.max_items)
     )
 
 
@@ -980,49 +863,35 @@ def cmd_service_wait(args: argparse.Namespace) -> int:
         service_url, timeout_seconds=args.timeout_seconds, poll_interval_seconds=args.poll_interval_seconds))
 
 
-def cmd_service_workflow_preflight(args: argparse.Namespace) -> int:
-    return _service_preflight_action(
-        lambda: runtime.service_client.fetch_workflow_preflight(
-            args.service_url,
-            args.auth_token_file,
-            args.workflow_id,
-            args.version,
-            input_value=_load_json(args.input) if args.input else None,
-            input_present=args.input is not None,
-            **_enabled(args, "http_request_checks", "http_mapping_checks"),
-        ),
-        output_format=args.format,
-    )
+def cmd_service_workflow_preflight(args):
+    return _remote_workflow_preflight(args)
 
 
-def _release_action(args, operation, **options):
-    return _service_action(lambda: operation(args.service_url, args.auth_token_file, _load_service_release_candidate(args), **options))
+def _remote_workflow_preflight(args, *, candidate=False):
+    try:
+        workflow = _workflow_candidate(args) if candidate else None
+        check = _PreflightOperands(args)
+        service = (args.service_url, args.auth_token_file)
+        if candidate:
+            result = runtime.service_client.post_workflow_release_preflight(
+                *service, workflow, **check.arguments(), mapping_hints=check.hints,
+            )
+        else:
+            result = runtime.service_client.fetch_workflow_preflight(*service, args.workflow_id, args.version, **check.arguments())
+        return check.output(result, workflow)
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    except OSError:
+        print("service action failed", file=sys.stderr)
+        return 1
 
 
-def cmd_service_workflow_publish(args: argparse.Namespace) -> int:
-    return _release_action(args, runtime.service_client.post_workflow_release, **_supplied(args, "expected_candidate_checksum"))
-
-
-def cmd_service_workflow_release_preflight(args: argparse.Namespace) -> int:
-    if not args.http_request_checks:
-        return _release_action(args, runtime.service_client.post_workflow_release_preflight)
-
-    hints = {} if args.format == "text" else None
-
-    def review_candidate():
-        workflow = _load_service_release_candidate(args)
-        input_value = _load_json(args.input) if args.input is not None else None
-        result = runtime.service_client.post_workflow_release_preflight(
-            args.service_url, args.auth_token_file, workflow, http_request_checks=True,
-            input_value=input_value, input_present=args.input is not None, mapping_hints=hints,
-        )
-        return result, workflow, input_value if args.input is not None else {}
-
-    return _service_preflight_action(review_candidate, output_format=args.format, candidate=True, mapping_hints=hints)
-
-
-def cmd_service_workflow_release_target_review(args: argparse.Namespace) -> int:
-    return _release_action(args, runtime.service_client.post_workflow_release_target_review)
+def cmd_service_release(args):
+    if args.http_request_checks:
+        return _remote_workflow_preflight(args, candidate=True)
+    return _service_action(lambda: runtime.service_client.post_workflow_release_preflight(
+        args.service_url, args.auth_token_file, _workflow_candidate(args)))
 
 
 def cmd_service_workflow_deprecate(args: argparse.Namespace) -> int:
@@ -1099,25 +968,6 @@ def cmd_service_audit_consistency(args: argparse.Namespace) -> int:
     return _service_action(lambda: runtime.service_client.fetch_audit_consistency(*service, *run, **options))
 
 
-def cmd_control_run_page(args: argparse.Namespace) -> int:
-    return _control_action(
-        lambda: runtime.dashboard.build_local_run_page(
-            args.state_dir, max_items=args.max_items, cursor=args.cursor,
-            status=args.status, workflow_id=args.workflow_id,
-        )
-    )
-
-
-def cmd_control_run(args: argparse.Namespace) -> int:
-    if args.redacted:
-        return _control_action(
-            lambda: runtime.dashboard.build_local_run_review(args.state_dir, args.run_id, storage=args.storage)
-        )
-    return _control_action(
-        lambda: runtime.control_plane.LocalControlPlane(args.state_dir, storage=args.storage).get_run(args.run_id)
-    )
-
-
 def cmd_approval_review(args: argparse.Namespace) -> int:
     from .approval_review import build_approval_review
 
@@ -1139,12 +989,6 @@ def cmd_audit_consistency(args: argparse.Namespace) -> int:
             args.state_dir, storage=args.storage
         ).inspect_run_audit(run_id=args.run_id)
     )
-
-
-def cmd_audit_verify(args: argparse.Namespace) -> int:
-    result = runtime.control_plane.LocalControlPlane(args.state_dir, storage=args.storage).verify_audit_integrity()
-    _print_json(result)
-    return 0 if result.get("status") == "valid" else 1
 
 
 def cmd_connectors(args: argparse.Namespace) -> int:
@@ -1198,27 +1042,25 @@ def _load_json(path: Path):
     return _decode_cli_json(raw)
 
 
-def _load_service_release_candidate(args):
-    """Verify the selected local artifact before input, token or transport access."""
-    if args.release_source == "bundle":
+def _workflow_candidate(args):
+    """Read one authoritative local artifact before requesting input, credentials or runtime state."""
+    if getattr(args, "bundle", None) is not None:
+        if getattr(args, "draft_review", False) and args.command == "bundle-explain":
+            from .bundles import load_bundle_for_draft_review
+            return load_bundle_for_draft_review(args.bundle, expected_bundle_sha256=args.expected_bundle_sha256)
         return runtime.bundles.load_verified_workflow_bundle(args.bundle, expected_bundle_sha256=args.expected_bundle_sha256)
-    if args.release_source == "output_dir":
+    if getattr(args, "output_dir", None) is not None:
         return runtime.authoring_artifacts.load_verified_authoring_workflow(args.output_dir)
     return _load_json(args.workflow)
 
 
 def _load_review_workflow(args, *, locate_steps=False):
-    """Return authoritative DSL and optional line origins from the very same Skill read."""
-    if args.command == "bundle-explain" and args.draft_review:
-        from .bundles import load_bundle_for_draft_review
-        return load_bundle_for_draft_review(args.bundle, expected_bundle_sha256=args.expected_bundle_sha256), None
-    if args.command in {"bundle-explain", "bundle-preflight"}:
-        return runtime.bundles.load_verified_workflow_bundle(args.bundle, expected_bundle_sha256=args.expected_bundle_sha256), None
-    if args.workflow is None:
-        return _compile_review_skill(args.skill, example=args.example, locate_steps=locate_steps,
-                                     legacy_inference=args.legacy_inference,
-                                     paged=getattr(args, "node_page", None) is not None)
-    return _load_json(args.workflow), None
+    """Preserve source annotations from the same parse as the compiled review."""
+    if getattr(args, "bundle", None) is not None or args.workflow is not None:
+        return _workflow_candidate(args), None
+    return _compile_review_skill(args.skill, example=args.example, locate_steps=locate_steps,
+                                 legacy_inference=args.legacy_inference, paged=getattr(args, "node_page", None) is not None,
+                                 require_ordered_steps=getattr(args, "require_ordered_steps", False))
 
 
 def _read_review_skill(path, example, *, require_ordered_steps=False):
@@ -1235,20 +1077,10 @@ def _read_review_skill(path, example, *, require_ordered_steps=False):
     return parse_skill_text(source, source_path=source_path, require_ordered_steps=require_ordered_steps)
 
 
-def _load_preflight_workflow(args):
-    # Only a fresh parse distinguishes a fallback from an authored step with
-    # the exact same title and ID. Do not infer it from DSL or Bundle metadata.
-    if args.command == "preflight" and args.workflow is None:
-        ir = _read_review_skill(args.skill, args.example, require_ordered_steps=args.require_ordered_steps)
-        from .compiler import compile_ir_to_workflow
-        return compile_ir_to_workflow(ir, legacy_inference=args.legacy_inference), not ir["ordered_step_details"]
-    workflow, _ = _load_review_workflow(args)
-    return workflow, False
-
-
-def _compile_review_skill(path, *, example=None, locate_steps=False, paged=False, legacy_inference=False):
+def _compile_review_skill(path, *, example=None, locate_steps=False, paged=False,
+                         legacy_inference=False, require_ordered_steps=False):
     from .compiler import compile_ir_to_workflow
-    ir = _read_review_skill(path, example)
+    ir = _read_review_skill(path, example, require_ordered_steps=require_ordered_steps)
     if paged:
         from .explanation_page import MAX_PAGE_GRAPH_NODES
         if len(ir["ordered_step_details"]) > MAX_PAGE_GRAPH_NODES:
@@ -1344,7 +1176,7 @@ def _supplied(args, *names):
 
 
 def _enabled(args, *names):
-    return {name: True for name in names if getattr(args, name)}
+    return {name: True for name in names if getattr(args, name, False)}
 
 
 def _write_authoring_json(args, value, *protected_inputs) -> bool:
@@ -1416,8 +1248,13 @@ def _audit_scan_action(args, callback) -> int:
     return {"clean": 0, "attention": 1, "incomplete": 3}[report["status"]]
 
 
-def _invoke_operation(operation, args):
+def _invoke_operation(args):
     from importlib import import_module
+    from .command_spec import COMMANDS, CommandModes
+    operation = COMMANDS[args.command].operation
+    values = vars(args).copy()
+    if isinstance(operation, CommandModes):
+        operation = operation.choices[values.pop(operation.option)]
     target = operation.target
     state_actions = {"backup": "backup", "migration": "upgrade", "persistence.json_exchange": "upgrade", "retention": "retention"}
     factories = {"control": ("control_plane", "LocalControlPlane"), "schedules": ("schedules", "LocalScheduleRunner"),
@@ -1428,7 +1265,8 @@ def _invoke_operation(operation, args):
         if target in factories:
             module, name = factories[target]
             factory = getattr(getattr(runtime, module), name)
-            owner = factory(args.state_dir, storage=args.storage)
+            credentials = {"credential_provider": _credential_provider(args)} if "credential_file" in values else {}
+            owner = factory(args.state_dir, storage=args.storage, **credentials)
         elif target == "service":
             owner = runtime.service_client
             prefix = (args.service_url, args.auth_token_file)
@@ -1436,12 +1274,14 @@ def _invoke_operation(operation, args):
             owner = _workflow_client(args)
         else:
             owner = getattr(runtime, target, None) or import_module("." + target, __package__)
-        arguments, options = operation.arguments(vars(args), _load_json)
+        arguments, options = operation.arguments(values, _load_json, lambda: _workflow_candidate(args))
         result = getattr(owner, operation.name)(*prefix, *arguments, **options)
         return result.model_dump(exclude_unset=True) if target == "sdk" else result
 
     renderer = None
-    if operation.renderer and args.format == "text":
+    if operation.renderer is str:
+        renderer = str
+    elif operation.renderer and args.format == "text":
         module, name = operation.renderer
         renderer = getattr(getattr(runtime, module, None), name, None)
         if renderer is None:
@@ -1450,7 +1290,7 @@ def _invoke_operation(operation, args):
         return _state_action(state_actions[target], invoke)
     if target in {"service", "sdk"}:
         return _service_action(invoke, text_renderer=renderer)
-    if target in factories:
+    if operation.errors == "control" or (target in factories and operation.errors != "plain"):
         return _control_action(invoke)
     if target == "service_bootstrap":
         return _service_bootstrap_action(invoke, interrupt_message="service bootstrap interrupted")
@@ -1553,29 +1393,41 @@ def _approval_review_action(callback, output_format: str, *, source_hints=None) 
     return 1
 
 
-def _service_preflight_action(callback, *, output_format="json", candidate=False, mapping_hints=None) -> int:
-    try:
-        result = callback()
-        workflow, local_input = {}, None
-        if candidate:
-            result, workflow, local_input = result  # Retain submitted operands; do not reopen either file.
-        report = result["preflight"] if candidate else result
-        if output_format == "text":
+class _PreflightOperands:
+    """Keep the exact input and mapping hints that produced a preflight report for its renderer."""
+
+    def __init__(self, args):
+        stdin = getattr(args, "input_stdin", False)
+        self.present = stdin or args.input is not None
+        self.value = _read_local_input_stdin(args.command) if stdin else (_load_json(args.input) if self.present else None)
+        if self.present and args.command in ("bundle-preflight", "bundle-run"):
+            self.value = runtime.triggers.normalize_trigger_input(self.value, label="bundle input")
+        self.options = _enabled(args, "http_mapping_checks", "http_request_checks")
+        if getattr(args, "require_ready_http_request", False):
+            self.options["http_request_checks"] = True
+        self.text = args.format == "text"
+        self.hints = {} if self.text and self.options else None
+
+    def arguments(self):
+        return {"input_value": self.value, "input_present": self.present, **self.options}
+
+    def build(self, workflow):
+        return runtime.preflight.build_workflow_preflight(workflow, **self.arguments(), mapping_hints=self.hints)
+
+    def output(self, result, workflow=None, *, generated_skill_step=False):
+        report = result.get("preflight", result)
+        if self.text:
+            workflow = workflow or {}
             print(runtime.preflight.render_workflow_preflight_text(
                 report, input_schema=workflow.get("input_schema"), local_nodes=workflow.get("nodes", ()),
-                local_input=local_input, mapping_hints=mapping_hints,
+                local_input=(self.value if self.present else {}) if workflow else None, mapping_hints=self.hints,
+                generated_skill_step=generated_skill_step,
             ), end="")
-            if candidate:
+            if "preflight" in result:
                 print("Candidate SHA-256: " + result["candidate_checksum"])
         else:
             _print_json(result)
         return 0 if report.get("ready") is True else 1
-    except ValueError as error:
-        print(str(error), file=sys.stderr)
-        return 1
-    except OSError:
-        print("service action failed", file=sys.stderr)
-        return 1
 
 
 def _probe_result(probe) -> int:
@@ -1711,6 +1563,11 @@ def _serve(start_server) -> int:
         return 130
 
 
+def _execution_runtime(args):
+    return runtime.executor.LocalExecutor(args.state_dir, storage=args.storage,
+                                          credential_provider=_credential_provider(args), connector_runtime=_connector_runtime(args))
+
+
 def _credential_provider(args):
     path = getattr(args, "credential_file", None)
     if path is None:
@@ -1740,12 +1597,6 @@ def _require_trigger_input_object(value):
     if not isinstance(value, dict):
         raise ValueError("trigger input must be a JSON object")
     return value
-
-
-def _load_bundle_input(path: Path):
-    if path is None:
-        return None
-    return runtime.triggers.normalize_trigger_input(_load_json(path), label="bundle input")
 
 
 def _bundle_run_consent_report(

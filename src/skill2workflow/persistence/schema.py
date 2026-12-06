@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS run_events (
     primary key (run_id, sequence),
     foreign key (run_id) references runs(run_id) on delete cascade
 );
+CREATE INDEX IF NOT EXISTS run_interruption_marker on run_events(run_id, sequence) where event_type='run_interrupted';
 CREATE TABLE IF NOT EXISTS run_summaries (
     run_id text primary key,
     workflow_id text not null,

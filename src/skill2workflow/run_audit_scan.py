@@ -1,6 +1,7 @@
 """Bounded run/audit scans over authenticated pages or local SQLite snapshots."""
 
 from contextlib import ExitStack
+from functools import partial
 from itertools import islice
 from pathlib import Path
 import sqlite3
@@ -77,14 +78,8 @@ def scan_offline_run_audit(state_dir: Path, *, max_items=MAX_RUN_AUDIT_PAGE_ITEM
     _validate_scan_options(max_items, max_pages, cursor)
 
     def evaluate(runs, control):
-        def read_page(**options):
-            return build_run_audit_page(
-                lambda limit, **position: SqliteRunStore._read_run_audit_page(runs, limit, **position),
-                lambda run_ids: SqliteControlStore._audit_event_type_counts(control, run_ids),
-                **options,
-            )
-
-        return scan_run_audit_pages(read_page, max_items=max_items, max_pages=max_pages, cursor=cursor)
+        return scan_run_audit_pages(partial(build_run_audit_page, runs, control),
+                                    max_items=max_items, max_pages=max_pages, cursor=cursor)
 
     return _with_offline_audit_snapshots(state_dir, evaluate)
 

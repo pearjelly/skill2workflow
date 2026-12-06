@@ -1,17 +1,92 @@
 """Structured fan-out with durable child identifiers and a single join decision."""
 
 import asyncio
+import threading
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import copy_context
 
 from ..decisions import data_context, predicate_context
+from ..domain.dsl import MAX_DAG_CONCURRENCY
 from ..domain.graph import child_routes
 from ..domain.expr import condition_matches
 from ..domain.pointers import lookup, tokens
 from ..storage import ExecutionFencedError
 
 GROUPS = {"parallel", "for_each", "sub_workflow"}
+
+
+class BranchWorkers(ThreadPoolExecutor):
+    """A worker joining its children can execute them without waiting for another slot."""
+
+    def __init__(self, capacity):
+        self.slots = threading.BoundedSemaphore(capacity)
+        self.local = threading.local()
+        super().__init__(max_workers=capacity, thread_name_prefix="workflow-branch",
+                         initializer=self._enter_worker)
+
+    def _enter_worker(self):
+        self.local.active = True
+
+    def submit(self, fn, /, *args, **kwargs):
+        self.slots.acquire()
+        return self._submit_reserved(fn, *args, **kwargs)
+
+    def _submit_reserved(self, fn, *args, **kwargs):
+        try:
+            future = super().submit(fn, *args, **kwargs)
+        except BaseException:
+            self.slots.release()
+            raise
+        future.add_done_callback(lambda _: self.slots.release())
+        return future
+
+    def group(self, count, limit, invoke):
+        indices = iter(range(count))
+        lock = threading.Lock()
+        results = [None] * count
+
+        def consume():
+            while True:
+                with lock:
+                    index = next(indices, None)
+                if index is None:
+                    return
+                results[index] = copy_context().run(invoke, index)
+
+        worker_count = min(limit, count)
+        if not getattr(self.local, "active", False):
+            _blocking(_drain(worker_count, consume, self))
+            return results
+
+        # This branch already owns a slot. Claim only immediately available
+        # peers so saturated nested joins always have a worker to run children.
+        peers = []
+        try:
+            for _ in range(1, worker_count):
+                if not self.slots.acquire(blocking=False):
+                    break
+                peers.append(self._submit_reserved(copy_context().run, consume))
+            consume()
+        finally:
+            wait(peers)
+        for peer in peers:
+            peer.result()
+        return results
+
+
+def run_branches(starts, limit, invoke):
+    from .checkpoints import branch_workers
+
+    pool = branch_workers.get()
+    if pool is not None:
+        return pool.group(len(starts), limit, invoke)
+    with BranchWorkers(MAX_DAG_CONCURRENCY) as pool:
+        token = branch_workers.set(pool)
+        try:
+            return pool.group(len(starts), limit, invoke)
+        finally:
+            branch_workers.reset(token)
 
 
 def _blocking(coro):
@@ -24,25 +99,13 @@ def _blocking(coro):
         return pool.submit(copy_context().run, asyncio.run, coro).result()
 
 
-async def _drain(count, limit, invoke, pool):
-    ready = asyncio.Queue()
-    for index in range(count):
-        ready.put_nowait(index)
-    outcomes = [None] * count
+async def _drain(worker_count, consume, pool):
     loop = asyncio.get_running_loop()
-
-    async def worker():
-        while not ready.empty():
-            index = ready.get_nowait()
-            outcomes[index] = await loop.run_in_executor(pool, copy_context().run, invoke, index)
-
-    tasks = [asyncio.create_task(worker()) for _ in range(min(limit, count))]
-    # Every admitted branch must settle before the join can admit successors.
-    errors = await asyncio.gather(*tasks, return_exceptions=True)
-    for error in errors:
-        if isinstance(error, BaseException):
-            raise error
-    return outcomes
+    workers = [loop.run_in_executor(pool, copy_context().run, consume) for _ in range(worker_count)]
+    # A failure must not release the join while an admitted sibling still runs.
+    for outcome in await asyncio.gather(*workers, return_exceptions=True):
+        if isinstance(outcome, BaseException):
+            raise outcome
 
 
 def fail(executor, state, code):
@@ -55,7 +118,6 @@ def fail(executor, state, code):
 
 
 def execute_group(executor, state, node):
-    from .checkpoints import branch_workers
     key, kind = node["id"], node["type"]
     cursor = state["execution"]
     if cursor.get("depth", 0) >= 16:
@@ -129,9 +191,7 @@ def execute_group(executor, state, node):
                             entry=starts[index] or workflow["entry"])
 
     try:
-        # Nested groups need independent workers while their parent branches wait at the join.
-        pool = None if cursor.get("depth", 0) else branch_workers.get()
-        children = _blocking(_drain(len(starts), node.get("max_concurrency", 16), invoke, pool))
+        children = run_branches(starts, node.get("max_concurrency", 16), invoke)
     except ExecutionFencedError:
         raise
     except (FileNotFoundError, ValueError):

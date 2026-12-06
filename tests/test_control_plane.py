@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from scripts.skill2workflow_testing.service import approval_workflow, linear_workflow
 from datetime import datetime, timedelta, timezone
 from contextlib import closing
+from tests.support.workflows import bearer_header, tool_workflow
 from tests.support.http import ConnectorPeer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -80,8 +81,8 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         with ConnectorPeer() as server:
             root = self.root
             control = LocalControlPlane(root, storage='sqlite')
-            first_workflow = _connector_workflow('1.0.0', server.url)
-            second_workflow = _connector_workflow('2.0.0', server.url)
+            first_workflow = _connector_workflow('1.0.0', server.endpoint)
+            second_workflow = _connector_workflow('2.0.0', server.endpoint)
             for workflow, field in ((first_workflow, 'old'), (second_workflow, 'new')):
                 workflow['input_schema'] = {'type': 'object', 'properties': {field: {'type': 'string'}},
                                             'required': [field], 'additionalProperties': False}
@@ -148,7 +149,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
     def test_sqlite_trigger_rejects_structurally_corrupt_receipts_without_second_http_effect(self):
         with ConnectorPeer() as server:
             root = self.root
-            control = published_control(root, _connector_workflow('14.0.0', server.url))
+            control = published_control(root, _connector_workflow('14.0.0', server.endpoint))
             request = {'workflow_id': 'workflow_connector', 'version': '14.0.0',
                        'source': 'partner', 'idempotency_key': 'receipt-001',
                        'input': {'customer_id': 'synthetic'}}
@@ -681,17 +682,12 @@ class ControlPlaneTests(StateWorkspaceTestCase):
     def test_run_audit_consistency_global_report_uses_bounded_run_window(self):
         control = published_control(self.root, _workflow("1.3.0"))
         control.run_published_workflow("workflow_control", "1.3.0")
-        original_list_runs = control.executor.list_runs
-
-        def bounded_only(*, limit=None):
-            if limit is None:
-                raise AssertionError("unbounded run read")
-            return original_list_runs(limit=limit)
-
-        with patch.object(control.executor, "list_runs", side_effect=bounded_only) as listed:
+        from skill2workflow.storage import SqliteRunStore
+        read_window = SqliteRunStore._bounded_run_summary_rows
+        with patch.object(SqliteRunStore, "_bounded_run_summary_rows", wraps=read_window) as listed:
             report = control.inspect_run_audit()
-
-        listed.assert_called_once_with(limit=256)
+        self.assertEqual(listed.call_count, 1)
+        self.assertEqual(listed.call_args.args[1], 256)
         self.assertEqual(report["summary"]["checked_runs"], 1)
 
     def test_run_audit_global_projection_does_not_load_full_sqlite_run_state(self):
@@ -1563,7 +1559,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_published_connector_run_records_connector_audit_events(self):
         with ConnectorPeer() as server:
-            control = published_control(self.root, _connector_workflow("8.0.0", server.url))
+            control = published_control(self.root, _connector_workflow("8.0.0", server.endpoint))
 
             run_state = control.run_published_workflow("workflow_connector", "8.0.0")
             started_events = control.list_audit_events(
@@ -1590,7 +1586,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
                 storage="sqlite",
                 credential_provider=StaticCredentialProvider({"demo_api_token": "secret-token"}),
             )
-            control.publish_workflow(_credential_connector_workflow("11.0.0", server.url))
+            control.publish_workflow(_credential_connector_workflow("11.0.0", server.endpoint))
 
             run_state = control.run_published_workflow("workflow_connector", "11.0.0")
             audit_events = control.list_audit_events(run_id=run_state["run_id"])
@@ -1602,7 +1598,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_triggered_connector_mapping_promotes_compact_audit_metadata(self):
         with ConnectorPeer() as server:
-            control = published_control(self.root, _mapped_connector_workflow("12.0.0", server.url))
+            control = published_control(self.root, _mapped_connector_workflow("12.0.0", server.endpoint))
 
             result = control.trigger_workflow(
                 {
@@ -1669,7 +1665,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
     def test_published_retry_policy_promotes_policy_events_to_audit(self):
         with ConnectorPeer(fail_first=True) as server:
             control = LocalControlPlane(self.root, storage="sqlite")
-            workflow = _connector_workflow("9.0.0", server.url)
+            workflow = _connector_workflow("9.0.0", server.endpoint)
             workflow["nodes"][1]["retry"] = {"max_attempts": 1, "backoff_ms": 1}
             control.publish_workflow(workflow)
 
@@ -1767,24 +1763,8 @@ def _approval_workflow(version: str):
     return approval_workflow('workflow_control', 'control', version)
 
 
-def _tool_workflow(version, workflow_id, name, node_id, title, connector):
-    flow = linear_workflow(workflow_id, name, version)
-    flow["nodes"][0]["on_success"] = node_id
-    flow["nodes"][1:1] = [
-        {"id": node_id, "type": "tool_call", "title": title, "connector": connector,
-         "on_success": "end", "on_failure": "failure"},
-        {"id": "failure", "type": "failure", "title": "Failure"},
-    ]
-    flow["edges"] = [
-        {"id": "edge_start_call", "from": "start", "to": node_id, "label": "next"},
-        {"id": "edge_call_end", "from": node_id, "to": "end", "label": "next"},
-        {"id": "edge_call_failure", "from": node_id, "to": "failure", "label": "failure"},
-    ]
-    return flow
-
-
 def _connector_workflow(version: str, url: str):
-    return _tool_workflow(version, "workflow_connector", "connector", "call_api", "Call API", {
+    return tool_workflow(version, "workflow_connector", "connector", "call_api", "Call API", {
         "id": "http", "kind": "http",
         "request": {"method": "POST", "url": url, "headers": {"Content-Type": "application/json"},
                     "body": {"approved": True}, "timeout_ms": 2000},
@@ -1793,14 +1773,7 @@ def _connector_workflow(version: str, url: str):
 
 def _credential_connector_workflow(version: str, url: str):
     workflow = _connector_workflow(version, url)
-    workflow["nodes"][1]["connector"]["credentials"] = [
-        {
-            "target": "header",
-            "name": "Authorization",
-            "handle": "demo_api_token",
-            "prefix": "Bearer ",
-        }
-    ]
+    workflow["nodes"][1]["connector"]["credentials"] = [bearer_header()]
     return workflow
 
 
@@ -1813,7 +1786,7 @@ def _mapped_connector_workflow(version: str, url: str):
 
 
 def _external_connector_workflow(version: str):
-    return _tool_workflow(version, 'workflow_external_connector', 'external-connector', "call_echo", "Call external echo", {
+    return tool_workflow(version, 'workflow_external_connector', 'external-connector', "call_echo", "Call external echo", {
         "id": "local_echo", "kind": "local_echo",
         "request": {"body": {"source": "control-plane-test"}, "input_mapping": [
             {"from": "/input/customer_id", "to": "/body/customer_id", "required": True},

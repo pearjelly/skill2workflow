@@ -68,14 +68,13 @@ at a time. Recovery therefore avoids materializing the full execution ledger or
 holding one unbounded lease-held write transaction before fencing runs; the
 returned recovered-state list and takeover semantics remain compatible.
 
-After takeover, control-plane audit reconciliation streams the durable
-`interrupted` run states and checks each `(run_id, run_interrupted)` projection
-with a bounded existence query. The long-running service scans and repairs
-those projections in the same fixed 100-row cursor batches, renewing the
-scheduler lease between full pages and checking it again after acquiring the
-audit writer lock. It does not reload the complete run table
-or audit history during service startup, so an old interrupted-run backlog
-cannot turn recovery into an unbounded diagnostic read or lease-held repair.
+After takeover, the service reads up to 100 interrupted run IDs and their first
+durable interruption markers in one indexed query. It checks the page against
+the control audit ledger and appends any missing entries under the writer lock.
+The service checks ownership again after acquiring that lock and renews the
+scheduler lease between full pages. Completed reconciliation needs only the
+event markers and audit keys, so even a long backlog leaves full run documents
+and historical event payloads outside the startup read path.
 
 This is not a reconstruction of all control-audit history. A decision or
 connector event can be durable in run state even when the corresponding control

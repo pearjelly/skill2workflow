@@ -6,7 +6,7 @@ from pydantic import AfterValidator, Field, TypeAdapter, ValidationError, WithJs
 from typing_extensions import NotRequired
 
 from . import audit, explanation_page, mutations, operations, reviews, run_detail
-from .api import GraphDocument, RequestFields, Resume, Signal, Trigger
+from .api import GraphDocument, HTTP_RESPONSES, RequestFields, Resume, Signal, Trigger
 from .inventory import Digest, Nonempty
 from .reviews import Yes
 from .recurring import ScheduleDefinition, SchedulePatch
@@ -242,6 +242,14 @@ APPROVAL_OUTCOME = OperationContract("approval outcome", None, (run_detail.Appro
 
 
 OPERATIONS = {
+    "workflow_trigger": OperationContract("workflow trigger", TRIGGER, (HTTP_RESPONSES["workflow_trigger"][200],),
+                                          64 * 1024, "trigger idempotency conflict", reject_duplicate_keys=True),
+    "trigger_receipt": OperationContract("trigger receipt", LOOKUP, (HTTP_RESPONSES["trigger_receipt"][200],),
+                                         64 * 1024, "trigger receipt cannot be confirmed",
+                                         "trigger receipt not found or lookup unsupported; outcome is not confirmed",
+                                         reject_duplicate_keys=True),
+    "run_resume": OperationContract("run resume", LEGACY_RESUME, (HTTP_RESPONSES["run_resume"][200],), 64 * 1024, "run is not waiting"),
+    "run_cancel": OperationContract("run cancellation", EMPTY_OBJECT, (HTTP_RESPONSES["run_cancel"][200],), 64 * 1024, "run cannot be cancelled"),
     "run_detail": OperationContract("run detail", None, RUN_DETAIL.responses + RUN_EVENTS.responses + APPROVAL_OUTCOME.responses,
                                    RUN_DETAIL.byte_limit, reject_duplicate_keys=True),
     "workspace_readiness": OperationContract("operational readiness", WORKSPACE_PROOF, (operations.WorkspaceReadiness, operations.WorkspaceDispatchReadiness, operations.WorkspaceAuditReadiness),
@@ -283,7 +291,6 @@ OPERATIONS = {
 
 REQUESTS = {
     **{op: contract.request for op, contract in OPERATIONS.items() if contract.request is not None},
-    "workflow_trigger": TRIGGER,
     "submit_trigger": TRIGGER,
     "submit_resume": RequestContract(Resume),
     "submit_signal": RequestContract(Signal),
@@ -291,8 +298,5 @@ REQUESTS = {
     "graph_import": RequestContract(GraphDocument, byte_limit=MAX_GRAPH_DOCUMENT_BYTES),
     "graph_export": RequestContract(Publication, byte_limit=MAX_GRAPH_DOCUMENT_BYTES),
     "workflow_validation": VALIDATE,
-    "run_resume": LEGACY_RESUME,
-    "trigger_receipt": LOOKUP,
-    "run_cancel": EMPTY_OBJECT,
     "submit_checkpoint": EMPTY_OBJECT,
 }

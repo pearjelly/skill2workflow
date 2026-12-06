@@ -82,12 +82,34 @@ class BaselineDeadlineTests(TestCase):
         self.assertEqual(output.getvalue(), '')
 
     def test_timed_out_parent_cannot_leave_its_same_group_listener_running(self):
-        child_code = '''import pathlib,socket,sys
-s=socket.socket();s.bind(('127.0.0.1',0));s.listen()
-pathlib.Path(sys.argv[1]).write_text(str(s.getsockname()[1]))
-c,_=s.accept();c.recv(16);c.sendall(b'owned-child-canary');c.recv(64);c.close();s.close()
-'''
-        parent_code = 'import subprocess,sys; subprocess.Popen([sys.executable,"-c",sys.argv[1],sys.argv[2]]).wait()'
+        child_code = """
+import socket
+import sys
+from pathlib import Path
+
+with socket.socket() as listener:
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    listener.settimeout(8)
+    ready = Path(sys.argv[1])
+    pending = ready.with_suffix(".pending")
+    pending.write_text(str(listener.getsockname()[1]))
+    pending.replace(ready)
+    for expected in (b"ready", b"probe"):
+        connection, _ = listener.accept()
+        with connection:
+            connection.settimeout(3)
+            with connection.makefile("rb") as stream:
+                if stream.read(len(expected)) != expected:
+                    raise RuntimeError("unexpected probe")
+            connection.sendall(b"owned-child-canary")
+            if expected == b"probe":
+                connection.recv(64)
+"""
+        parent_code = (
+            'import subprocess,sys; '
+            'raise SystemExit(subprocess.run([sys.executable,"-c",sys.argv[1],sys.argv[2]]).returncode)'
+        )
         with tempfile.TemporaryDirectory() as temporary:
             ready = Path(temporary) / 'port'
             real_popen = subprocess.Popen
@@ -101,13 +123,19 @@ c,_=s.accept();c.recv(16);c.sendall(b'owned-child-canary');c.recv(64);c.close();
                     if first:
                         first = False
                         deadline = time.monotonic() + 3
-                        while not ready.exists() and time.monotonic() < deadline:
+                        while not ready.exists():
+                            status = process.poll()
+                            if status is not None:
+                                self.fail(f"listener exited before readiness with status {status}")
+                            if time.monotonic() >= deadline:
+                                self.fail("listener did not become ready")
                             time.sleep(.01)
-                        if not ready.exists():
-                            process.kill()
-                            wait(timeout=3)
-                            raise AssertionError('owned child did not start')
-                        observed['ready'] = True
+                        port = int(ready.read_text())
+                        with socket.create_connection(("127.0.0.1", port), timeout=1) as connection:
+                            connection.sendall(b"ready")
+                            with connection.makefile("rb") as stream:
+                                self.assertEqual(stream.read(), b"owned-child-canary")
+                        observed["port"] = port
                         raise subprocess.TimeoutExpired(args[0], timeout)
                     return wait(timeout=timeout)
                 process.wait = controlled_timeout
@@ -117,11 +145,12 @@ c,_=s.accept();c.recv(16);c.sendall(b'owned-child-canary');c.recv(64);c.close();
                 with patch.object(baseline.subprocess, 'Popen', side_effect=spawn):
                     result = baseline._run_command([sys.executable, '-c', parent_code, child_code, str(ready)], ROOT)
                 self.assertEqual(result, (124, True))
-                self.assertTrue(observed.get('ready'))
+                self.assertIn('port', observed)
                 try:
-                    connection = socket.create_connection(('127.0.0.1', int(ready.read_text())), timeout=1)
+                    connection = socket.create_connection(('127.0.0.1', observed['port']), timeout=1)
                     connection.sendall(b'probe')
-                    still_alive = connection.recv(64) == b'owned-child-canary'
+                    with connection.makefile('rb') as stream:
+                        still_alive = stream.read(len(b'owned-child-canary')) == b'owned-child-canary'
                 except OSError:
                     still_alive = False
                 self.assertFalse(still_alive, 'timed-out check left its owned listener alive')

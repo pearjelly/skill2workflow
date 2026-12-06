@@ -34,7 +34,7 @@ class BundleHttpPreflightTests(TestCase):
         with ConnectorPeer("/credential", methods=("GET", "POST")) as server, TemporaryDirectory() as tmp:
             root = Path(tmp)
             bundle, source = root / "flow.s2w", root / "input.json"
-            create_workflow_bundle(_mapped_connector_workflow(server.url), bundle)
+            create_workflow_bundle(_mapped_connector_workflow(server.endpoint), bundle)
             digest = sha256(bundle.read_bytes()).hexdigest()
             source.write_text('{"customer_id":"admitted-value"}', encoding="utf-8")
 
@@ -119,7 +119,7 @@ class BundleHttpPreflightTests(TestCase):
             digest = sha256(bundle.read_bytes()).hexdigest()
             args = ["bundle-run", str(bundle), guard, "--input", str(source), "--storage", "sqlite",
                     "--state-dir", str(state), "--format", "json"]
-            with patch.object(cli, "_load_bundle_input", side_effect=AssertionError("input opened before digest check")):
+            with patch.object(cli, "_load_json", side_effect=AssertionError("input opened before digest check")):
                 status, out, err = invoke([*args, "--expected-bundle-sha256", "0" * 64])
             self.assertEqual((status, out), (1, ""))
             self.assertIn("does not match the reviewed archive SHA-256", err)

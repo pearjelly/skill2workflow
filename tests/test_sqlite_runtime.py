@@ -40,6 +40,38 @@ class SQLiteRuntimeTests(TestCase):
                 with store._connection() as nested:
                     self.assertIsNot(db, nested)
 
+    def test_cyclic_owner_and_connection_finalization_can_run_in_either_order(self):
+        import gc
+        import warnings
+        import weakref
+        from skill2workflow._sqlite_access import SQLiteRuntimeConnections, _RuntimeConnection
+
+        def release_pool(path):
+            # Allocate the real SQLite handle first to exercise DB-first cyclic
+            # finalization deterministically, regardless of GC timing in other tests.
+            db = sqlite3.connect(path, factory=_RuntimeConnection, check_same_thread=False)
+            pool = SQLiteRuntimeConnections(path)
+            with patch("skill2workflow._sqlite_access.sqlite3.connect", return_value=db), patch(
+                    "skill2workflow._sqlite_access._needs_mode_isolation", return_value=False
+            ), pool.connection() as opened:
+                opened.execute("create table durable (value integer)")
+                opened.execute("insert into durable values (7)")
+            pool.cycle = pool
+            return weakref.ref(db)
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "state.sqlite3"
+            with warnings.catch_warnings(record=True) as captured:
+                warnings.simplefilter("always", ResourceWarning)
+                ref = release_pool(path)
+                gc.collect()
+            self.assertIsNone(ref())
+            self.assertFalse(any("unclosed database" in str(warning.message) for warning in captured))
+            self.assertFalse(path.with_name(path.name + "-wal").exists())
+            from contextlib import closing
+            with closing(sqlite3.connect(path)) as reopened:
+                self.assertEqual(reopened.execute("select value from durable").fetchall(), [(7,)])
+
     def test_competing_wal_initializers_can_finish_without_retrying_other_io_errors(self):
         from skill2workflow._sqlite_access import SQLiteRuntimeConnections, _RuntimeConnection
         execute = _RuntimeConnection.execute

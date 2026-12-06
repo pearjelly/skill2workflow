@@ -8,7 +8,6 @@ import json
 import os
 import sqlite3
 import stat
-import tempfile
 import time
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
@@ -24,8 +23,8 @@ from .domain.backup import (
 )
 from .domain.operations import BackupPlanCounts, BackupRetentionPlan
 from .persistence import schema
-from .security.safe_io import file_identity, new_output_path, read_stable_regular_file, stable_descriptor
-from ._directory_publish import publish_directory
+from .security.safe_io import file_identity, existing_directory, new_output_path, read_stable_regular_file, stable_descriptor
+from ._directory_publish import publish_directory, staged_directory
 from ._cursors import decode_cursor, encode_cursor
 from ._json_values import canonical_json_checksum, is_sha256, unique_json_object
 from ._sqlite_access import sqlite_connection
@@ -87,7 +86,7 @@ _BACKUP_TABLES = {
 
 
 def _backup_source(state_dir):
-    source = _existing_directory(state_dir, "state directory")
+    source = existing_directory(state_dir, "state directory")
     layout = inspect_state_layout(source)
     if layout not in VERSIONED_LAYOUTS and layout != LEGACY_STATE_LAYOUT_VERSION:
         raise ValueError("state backup requires initialized SQLite state")
@@ -105,9 +104,7 @@ def _active_backup_lease(scheduler, now_epoch, *, require_stopped):
 
 @contextmanager
 def _publish_backup_directory(destination, label, prefix):
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=f".{destination.name}.{prefix}-", dir=destination.parent) as temp:
-        staging = Path(temp)
+    with staged_directory(destination, prefix + "-") as staging:
         yield staging
         publish_directory(staging, destination, label)
 
@@ -270,7 +267,7 @@ def create_state_backup(
 def verify_state_backup(backup_dir: Path) -> Dict[str, object]:
     """Verify the manifest, every checksum, SQLite integrity, and artifact references."""
 
-    backup = _existing_directory(backup_dir, "backup directory")
+    backup = existing_directory(backup_dir, "backup directory")
     return _state_summary("valid", _verify_backup_directory(backup))
 
 
@@ -331,7 +328,7 @@ def _remote_limit(limit, maximum, label):
 
 
 def _select_backups(parent_dir, limit, *, scan_limit=None, paged=False, before=None):
-    parent = _existing_directory(parent_dir, "backup parent directory")
+    parent = existing_directory(parent_dir, "backup parent directory")
     _require_owner_only_directory(parent, "backup parent directory")
     total = 0
 
@@ -553,7 +550,7 @@ def restore_state_backup(backup_dir: Path, state_dir: Path, *, require_clean_run
 
     if not isinstance(require_clean_run_audit, bool):
         raise ValueError("require_clean_run_audit must be a boolean")
-    backup = _existing_directory(backup_dir, "backup directory")
+    backup = existing_directory(backup_dir, "backup directory")
     manifest = _verify_backup_directory(backup)
     if require_clean_run_audit and manifest["state_layout_version"] not in VERSIONED_LAYOUTS:
         raise ValueError("restore run audit check requires current SQLite layout; destination not published")
@@ -1127,13 +1124,6 @@ def _make_owner_only_parents(root: Path, relative: PurePosixPath) -> None:
         current = current / part
         current.mkdir(exist_ok=True)
         current.chmod(0o700)
-
-
-def _existing_directory(path: Path, label: str) -> Path:
-    value = Path(path)
-    if value.is_symlink() or not value.exists() or not value.is_dir():
-        raise ValueError(f"{label} must be an existing non-symlink directory")
-    return value.resolve()
 
 
 def _require_regular_no_symlink(path: Path, label: str) -> None:

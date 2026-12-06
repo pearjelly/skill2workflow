@@ -14,6 +14,7 @@ from typing import Dict, List, Optional
 
 from ._cursors import decode_cursor, encode_cursor
 from .scheduler import calendar_fields
+from .persistence.windows import status_inventory
 from ._visit_limit import recorded_visit_limit
 from .control_plane import (
     LocalControlPlane,
@@ -420,15 +421,8 @@ def build_recurring_schedule_list_from_store(
             "interval_seconds": _safe_non_negative_int(schedule.get("interval_seconds")),
             **calendar_fields(schedule),
         })
-    return {
-        "schema_version": RECURRING_SCHEDULE_LIST_SCHEMA_VERSION,
-        "summary": {
-            "total": total,
-            "status_counts": status_counts,
-        },
-        "schedules": projected,
-        "window": {"max_items": max_items, **_window(total, len(projected))},
-    }
+    return status_inventory(RECURRING_SCHEDULE_LIST_SCHEMA_VERSION, "schedules", projected,
+                            total=total, counts=status_counts, limit=max_items)
 
 
 def build_recurring_schedule_dispatch_list_from_store(
@@ -444,16 +438,8 @@ def build_recurring_schedule_dispatch_list_from_store(
     total = int(bounded["total"])
     status_counts = _fixed_dispatch_status_counts(bounded["status_counts"])
     projected = [_safe_dispatch_summary(row) for row in bounded["items"] if isinstance(row, dict)]
-    return {
-        "schema_version": RECURRING_SCHEDULE_DISPATCH_LIST_SCHEMA_VERSION,
-        "schedule_id": normalized_schedule_id,
-        "summary": {
-            "total": total,
-            "status_counts": status_counts,
-        },
-        "dispatches": projected,
-        "window": {"max_items": max_items, **_window(total, len(projected))},
-    }
+    return status_inventory(RECURRING_SCHEDULE_DISPATCH_LIST_SCHEMA_VERSION, "dispatches", projected,
+                            total=total, counts=status_counts, limit=max_items, schedule_id=normalized_schedule_id)
 
 
 def build_recurring_schedule_dispatch_page_from_store(

@@ -506,6 +506,7 @@ def build_workflow_release_request_preflight(
 def build_workflow_release_target_review(
     workflow: Dict[str, object],
     published_record: Optional[Dict[str, object]] = None,
+    *, lookup_record=None,
 ) -> Dict[str, object]:
     """Review one candidate against an optional immutable target record.
 
@@ -518,6 +519,8 @@ def build_workflow_release_target_review(
     metadata = release_preflight["workflow"]
     candidate_checksum = publication_candidate_checksum(workflow)
 
+    if lookup_record is not None:
+        published_record = lookup_record(metadata["id"], metadata["version"])
     target_state = "new"
     published_checksum = None
     if published_record is not None:

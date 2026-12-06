@@ -62,22 +62,27 @@ def publication_candidate_checksum(workflow: dict) -> str:
 
 
 def workflow_artifact_issue(state_dir: Path, path: Path, checksum: str):
+    return inspect_workflow_artifact(state_dir, path, checksum)[1]
+
+
+def inspect_workflow_artifact(state_dir: Path, path: Path, checksum: str):
+    """Return the decoded artifact and the same integrity diagnosis used by inventory and publication."""
     if path_has_symlink_component(state_dir, path):
-        return "unsafe_artifact"
+        return None, "unsafe_artifact"
     try:
         details = path.lstat()
     except FileNotFoundError:
-        return "missing"
+        return None, "missing"
     except (OSError, ValueError):
-        return "unsafe_artifact"
+        return None, "unsafe_artifact"
     if not stat.S_ISREG(details.st_mode):
-        return "unsafe_artifact"
+        return None, "unsafe_artifact"
     if details.st_size > MAX_WORKFLOW_ARTIFACT_BYTES:
-        return "oversized"
+        return None, "oversized"
     try:
         workflow = read_workflow_artifact(path)
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
-        return "invalid_json"
+        return None, "invalid_json"
     if not checksum or canonical_json_checksum(workflow) != checksum:
-        return "checksum_mismatch"
-    return None
+        return None, "checksum_mismatch"
+    return workflow, None

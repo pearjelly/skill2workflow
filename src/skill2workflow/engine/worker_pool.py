@@ -74,7 +74,8 @@ class WorkerPool:
         self.guard_factory = guard_factory
         self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="job-admission")
         self._execution = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="workflow-execution")
-        self._branches = ThreadPoolExecutor(max_workers=max(MAX_DAG_CONCURRENCY, workers), thread_name_prefix="workflow-branch")
+        from .dag_runner import BranchWorkers
+        self._branches = BranchWorkers(max(MAX_DAG_CONCURRENCY, workers))
         self._wake = asyncio.Event()
         self._waiters = {}
         self._pump = None

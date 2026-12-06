@@ -3,6 +3,7 @@ import re
 from typing import get_args
 
 from ..domain import audit, explanation_page, inventory, mutations, operations, resources, reviews, run_detail, snapshot
+from ..domain.api import HTTP_RESPONSES
 from ..service_routes import ENDPOINTS, MAX_WAIT_MS
 from ..service_routes.pagination import PAGED_ROUTES
 from ..domain.requests import REQUESTS, OPERATIONS
@@ -19,7 +20,7 @@ PUBLISHED_MODELS = (*audit.MODELS, *explanation_page.MODELS, *inventory.MODELS, 
 # A request profile may select one of several published representations.
 _RESPONSES = {
     **{resource.operation: resource.responses for resource in resources.DISCOVERY},
-    **{op: resource.responses for op, resource in OPERATIONS.items()},
+    **{op: resource.responses for op, resource in OPERATIONS.items() if op not in HTTP_RESPONSES},
 }
 
 

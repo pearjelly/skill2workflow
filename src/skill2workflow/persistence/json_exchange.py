@@ -6,10 +6,9 @@ import os
 import re
 from contextlib import closing, contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from . import schema
-from .._directory_publish import publish_directory
+from .._directory_publish import publish_directory, staged_directory
 from ..models import is_local_run_id
 from .._sqlite_access import sqlite_connection
 from .._json_values import unique_json_object
@@ -35,9 +34,8 @@ def _output(source, destination):
         raise ValueError("state exchange requires an existing source directory")
     if destination.exists() or destination.is_symlink() or destination.resolve().is_relative_to(source.resolve()):
         raise ValueError("state exchange requires a new output outside the source directory")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".state-exchange-", dir=destination.parent) as tmp:
-        stage = Path(tmp)/"workspace"
+    with staged_directory(destination, "exchange-") as tmp:
+        stage = tmp / "workspace"
         stage.mkdir(mode=0o700)
         yield source, stage
         publish_directory(stage, destination, "state exchange output")
