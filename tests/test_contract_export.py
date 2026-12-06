@@ -47,6 +47,7 @@ class ExportedContractTests(TestCase):
                 "state-backup-manifest-0.1.0", "state-backup-manifest-0.2.0", "state-layout-marker-0.1.0",
                 "recurring-schedule-0.2.0", "recurring-schedule-0.3.0", "backup-retention-policy-0.1.0",
                 "retention-policy-0.1.0", "retention-policy-0.2.0", "retention-policy-0.3.0",
+                "draft-diff-0.1.0", "workflow-bundle-diff-0.1.0", "workflow-bundle-diff-0.2.0",
             ):
                 filename = name + ".schema.json"
                 self.assertTrue((destination / filename).is_file())
@@ -56,6 +57,18 @@ class ExportedContractTests(TestCase):
             expected = sha256(inventory.encode("utf-8")).hexdigest() + "\n"
             self.assertEqual((destination / "standalone.sha256").read_text(), expected)
             self.assertEqual((root / "schemas/standalone.sha256").read_text(), expected)
+
+    def test_local_diff_contracts_use_the_same_structural_change_model_as_the_api(self):
+        from scripts.diff_schemas import workflow_diff_files
+        from skill2workflow.domain.mutations import StructuralChanges
+
+        change_model = StructuralChanges.model_json_schema()["properties"]
+        for name, payload in workflow_diff_files():
+            with self.subTest(name=name):
+                definitions = json.loads(payload)["$defs"]
+                changes = definitions["changes"]["properties"]
+                self.assertEqual(changes.keys(), change_model.keys())
+                self.assertEqual(changes["sections"]["items"], change_model["sections"]["items"])
 
     def test_retention_policy_versions_publish_and_enforce_the_same_terminal_sets(self):
         from skill2workflow.domain.requests import RETENTION_POLICY

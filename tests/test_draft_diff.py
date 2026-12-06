@@ -10,6 +10,7 @@ from unittest.mock import patch
 from skill2workflow import cli
 from skill2workflow.artifact_io import publication_candidate_checksum
 from skill2workflow.workflow_diff import workflow_diff_changes
+from tests.support.schemas import load_schema
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -296,8 +297,8 @@ class DraftDiffTests(TestCase):
                         self.assertEqual((code, out, err), (1, "", "draft diff exceeds 65536 bytes\n"))
 
     def test_schema_keeps_the_existing_structural_vocabulary(self):
-        draft = json.loads((ROOT / "schemas/draft-diff-0.1.0.schema.json").read_bytes())
-        bundle = json.loads((ROOT / "schemas/workflow-bundle-diff-0.1.0.schema.json").read_bytes())
+        draft = load_schema("draft-diff-0.1.0.schema.json")
+        bundle = load_schema("workflow-bundle-diff-0.1.0.schema.json")
         for name in ("changes", "named_changes"):
             self.assertEqual(draft["$defs"][name], bundle["$defs"][name])
         code, out, err = invoke(FIXTURE, FIXTURE)

@@ -4827,7 +4827,7 @@ IDs. It is read-only and never extracts, publishes, executes, resolves
 credentials, or calls connectors.
 
 **Evidence:** [`docs/workflow-bundles.md`](../workflow-bundles.md) and
-[`schemas/workflow-bundle-diff-0.1.0.schema.json`](../../schemas/workflow-bundle-diff-0.1.0.schema.json)
+[`workflow-bundle-diff-0.1.0.schema.json`](../reference.md#standalone-json-schemas "workflow-bundle-diff-0.1.0.schema.json")
 define the contract. Shared-helper coverage, bundle/CLI tests, mismatch and
 redaction regressions, installed command help, package smoke, full-suite
 validation, and release preflight prove the boundary.

@@ -144,8 +144,8 @@ If a colleague supplied an expected candidate digest, pass
 `--expected-to-bundle-sha256 "$CANDIDATE_SHA"` too. Either pin can be used
 independently. A mismatched pin identifies the side, exits non-zero, and
 prints no comparison. Pins alone keep the default 0.1.0 report;
-only `--include-archive-digests` selects the
-[0.2.0 report](../schemas/workflow-bundle-diff-0.2.0.schema.json). A digest
+only `--include-archive-digests` selects the 0.2.0 report documented by
+`workflow-bundle-diff-0.2.0.schema.json` in the [standalone schema export](reference.md#standalone-json-schemas). A digest
 identifies bytes, not the sender or permission to execute.
 
 Check a received bundle and optional trigger input without creating state or
@@ -636,7 +636,7 @@ artifact.
 The manifest contract is versioned at
 [`schemas/workflow-bundle-0.1.0.schema.json`](reference.md#standalone-json-schemas "workflow-bundle-0.1.0.schema.json").
 The value-free diff contract is versioned at
-[`schemas/workflow-bundle-diff-0.1.0.schema.json`](../schemas/workflow-bundle-diff-0.1.0.schema.json).
+[`workflow-bundle-diff-0.1.0.schema.json`](reference.md#standalone-json-schemas "workflow-bundle-diff-0.1.0.schema.json").
 The structured side-effect refusal contract is versioned at
 [`schemas/workflow-bundle-run-0.1.0.schema.json`](../schemas/workflow-bundle-run-0.1.0.schema.json).
 The value-free successful-run summary contract is versioned at

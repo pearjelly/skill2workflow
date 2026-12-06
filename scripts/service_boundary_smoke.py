@@ -3,10 +3,7 @@
 
 from __future__ import annotations
 
-import json
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 
@@ -20,7 +17,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.skill2workflow_testing.service import (
     service_credentials, write_config,
-    linear_workflow, start_service, stop_service,
+    linear_workflow, request_json, start_service, stop_service,
     available_port as _available_port,
     wait_until_ready as _wait_until_ready,
 )
@@ -88,17 +85,7 @@ def _service_cycle(config_path: Path, port: int, idempotency_key: str):
 
 
 def _request_json(url: str, method: str = "GET", payload=None):
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json"} if data is not None else {},
-        method=method,
-    )
-    if data is not None:
-        request.add_header("Authorization", f"Bearer {AUTH_TOKEN}")
-    with urllib.request.urlopen(request, timeout=2) as response:
-        return json.loads(response.read().decode("utf-8"))
+    return request_json(url, method, payload, AUTH_TOKEN if payload is not None else None, require_success=True)[1]
 
 
 def _workflow():

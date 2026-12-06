@@ -8,6 +8,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 from skill2workflow.api.__main__ import openapi_bytes
+from scripts.diff_schemas import workflow_diff_files
 from scripts.response_schemas import responses
 from skill2workflow.domain.schema import workflow_schema
 from skill2workflow.domain.config import ServiceDocument
@@ -131,6 +132,7 @@ def standalone_files():
     files = {path.name: path.read_bytes() for path in SCHEMA_DIRECTORY.glob("*.schema.json")}
     files.update({name: schema_bytes(schema) for name, schema in response_schemas.items()})
     files.update(diagnostic_files())
+    files.update(workflow_diff_files())
     files.update({name: schema_bytes(schema) for name, schema in contract_projections(response_schemas).items()})
     return files
 

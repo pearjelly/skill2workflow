@@ -244,19 +244,21 @@ def write_config(path, state_dir, token_file, credential_dir, port, *, hold_disp
     return path
 
 
-def request_bytes(url, method="GET", payload=None, token=None, *, timeout=2):
+def request_bytes(url, method="GET", payload=None, token=None, *, timeout=2, require_success=False):
     import urllib.error
     import urllib.request
     try:
         response = urllib.request.urlopen(_request(url, method, payload, token), timeout=timeout)
     except urllib.error.HTTPError as error:
+        if require_success:
+            raise
         response = error
     with response:
         return response.status, response.read()
 
 
-def request_text(url, token=None, *, timeout=2):
-    status, data = request_bytes(url, token=token, timeout=timeout)
+def request_text(url, token=None, *, timeout=2, require_success=False):
+    status, data = request_bytes(url, token=token, timeout=timeout, require_success=require_success)
     return status, data.decode("utf-8")
 
 
@@ -283,6 +285,6 @@ def _request(url, method, payload, token):
     return urllib.request.Request(url, data=data, headers=headers, method=method)
 
 
-def request_json(url, method="GET", payload=None, token=None, *, timeout=2):
-    status, data = request_bytes(url, method, payload, token, timeout=timeout)
+def request_json(url, method="GET", payload=None, token=None, *, timeout=2, require_success=False):
+    status, data = request_bytes(url, method, payload, token, timeout=timeout, require_success=require_success)
     return status, json.loads(data.decode("utf-8"))

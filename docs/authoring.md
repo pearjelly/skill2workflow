@@ -277,7 +277,8 @@ ID. Unknown fields are grouped as `other` or `connector.other` rather than
 printing their names. IDs and versions are visible, so review them before
 sharing the report.
 
-Omit `--format text` for the [JSON report](../schemas/draft-diff-0.1.0.schema.json).
+Omit `--format text` for the JSON report. The [standalone schema export](reference.md#standalone-json-schemas)
+includes `draft-diff-0.1.0.schema.json`.
 `changes` uses the same structural comparison as verified Bundles and
 published versions: objects ignore key order, nodes and edges match by ID,
 and a change from JSON `true` to `1` counts. A version, status or node/edge

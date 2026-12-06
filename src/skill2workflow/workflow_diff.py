@@ -19,6 +19,8 @@ MAX_DRAFT_DIFF_BYTES = 64 * 1024
 _NODE_FIELDS = ("type", "title", "description", "on_success", "on_failure", "on_fallback",
                 "guard", "requires", "produces", "action", "retry", "timeout_ms", "metadata")
 _CONNECTOR_FIELDS = ("id", "kind", "request", "credentials", "assertions")
+DRAFT_NODE_DIFF_FIELDS = (*_NODE_FIELDS, "connector",
+                          *(f"connector.{key}" for key in (*_CONNECTOR_FIELDS, "other")), "other")
 _HTTP_REQUEST_FIELDS = ("method", "url", "headers", "body", "input_mapping", "allowed_origins",
                         "timeout_ms", "response_mode")
 

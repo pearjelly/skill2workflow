@@ -9,6 +9,7 @@ from unittest import TestCase
 from unittest.mock import call, patch
 
 from skill2workflow import bundles
+from tests.support.schemas import load_schema
 from tests.test_approval_review import _invoke
 
 
@@ -68,7 +69,7 @@ class ReviewedBundleDiffTests(TestCase):
 
     def test_archive_report_schema_requires_both_digests_without_changing_the_diff_vocabulary(self):
         def schema(version):
-            return json.loads((ROOT / 'schemas' / f'workflow-bundle-diff-{version}.schema.json').read_bytes())
+            return load_schema(f'workflow-bundle-diff-{version}.schema.json')
         old, new = schema('0.1.0'), schema('0.2.0')
         result = json.loads(self.invoke(ARCHIVES)[1])
         self.assertEqual(new['properties']['schema_version']['const'], result['schema_version'])

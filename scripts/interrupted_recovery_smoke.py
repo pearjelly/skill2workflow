@@ -4,14 +4,13 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import hashlib
 import json
 import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler
@@ -40,6 +39,7 @@ if __package__ in (None, ""):
 from scripts.skill2workflow_testing.service import (
     service_credentials, write_config,
     recovery_gate, recovery_workflow,
+    request_text, run_source_cli,
     available_port as _available_port,
     source_environment as _cli_environment,
     start_service,
@@ -50,6 +50,7 @@ from scripts.skill2workflow_testing._smoke_workspace import smoke_workspace_sess
 
 
 AUTH_TOKEN = "interrupted-recovery-smoke-token-0123456789"
+_run_cli = partial(run_source_cli, timeout=5)
 CRASH_WORKFLOW = "workflow_crash_recovery"
 CRASH_VERSION = "0.1.0"
 CRASH_SOURCE = "interrupted-recovery-smoke"
@@ -170,8 +171,8 @@ def _run_recovery_smoke(work_dir: Path) -> dict:
         audits = recovered.list_audit_events(
             run_id=run_id, event_type="run_interrupted"
         )
-        metrics = _request_text(
-            f"http://127.0.0.1:{service_port}/metrics", token=AUTH_TOKEN
+        _, metrics = request_text(
+            f"http://127.0.0.1:{service_port}/metrics", token=AUTH_TOKEN, require_success=True,
         )
         with closing(_run_database(state_dir)) as database:
             tickets = dict(database.execute(
@@ -563,11 +564,6 @@ def _cli_command(*args):
     return [sys.executable, "-m", "skill2workflow.cli", *args]
 
 
-def _run_cli(*args):
-    return subprocess.run(_cli_command(*args), cwd=str(ROOT), env=_cli_environment(),
-                          capture_output=True, text=True, timeout=5)
-
-
 def _cli_json(result):
     if result.returncode == 0 and not result.stderr:
         try:
@@ -586,19 +582,6 @@ def _active_run_id(state_dir: Path, workflow_id: str) -> str:
             return str(active[0]["run_id"])
         time.sleep(0.02)
     raise RuntimeError("active run was not persisted")
-
-
-def _request_json(url: str, timeout=2):
-    with urllib.request.urlopen(url, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
-
-
-def _request_text(url: str, token: str) -> str:
-    request = urllib.request.Request(
-        url, headers={"Authorization": f"Bearer {token}"}
-    )
-    with urllib.request.urlopen(request, timeout=2) as response:
-        return response.read().decode("utf-8")
 
 
 def _run_database(state_dir: Path):

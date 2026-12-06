@@ -7,7 +7,6 @@ import json
 import shutil
 import sys
 import time
-import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -26,7 +25,7 @@ from skill2workflow.control_plane import LocalControlPlane
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.skill2workflow_testing.service import (
-    available_port, linear_workflow, post_webhook, ready_service,
+    available_port, linear_workflow, post_webhook, ready_service, request_text,
     run_source_cli, seed_trigger, service_credentials, write_config,
 )
 from scripts.skill2workflow_testing._smoke_workspace import run_evidence_drill
@@ -202,11 +201,8 @@ def _check_go_live(config_path, *, held):
 
 
 def _reports_dispatch_mode(port: int, *, enabled: bool) -> bool:
-    request = urllib.request.Request(f"http://127.0.0.1:{port}/metrics",
-                                     headers={"Authorization": f"Bearer {AUTH_TOKEN}"})
-    with urllib.request.urlopen(request, timeout=2) as response:
-        lines = response.read().decode("utf-8").splitlines()
-    return f"skill2workflow_recurring_dispatch_enabled {int(enabled)}" in lines
+    _, metrics = request_text(f"http://127.0.0.1:{port}/metrics", AUTH_TOKEN, require_success=True)
+    return f"skill2workflow_recurring_dispatch_enabled {int(enabled)}" in metrics.splitlines()
 
 
 def _wait_for_due_dispatch(schedules: RecurringScheduleStore) -> None:
