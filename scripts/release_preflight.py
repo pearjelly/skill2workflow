@@ -10,7 +10,6 @@ import os
 import re
 import selectors
 import shlex
-import signal
 import subprocess
 import sys
 import time
@@ -18,6 +17,11 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Callable, Iterable, List, Optional, Sequence
+
+if __package__:
+    from .skill2workflow_testing.process import pipe_chunks, process_groups_available, remaining_budget, stop_owned_group
+else:
+    from skill2workflow_testing.process import pipe_chunks, process_groups_available, remaining_budget, stop_owned_group
 
 MAX_GIT_OUTPUT_BYTES = 64 * 1024
 _GIT_READ_CHUNK_BYTES = 8 * 1024
@@ -378,14 +382,12 @@ def _check_verification_commands(
 
 def _run_command(command: Sequence[str], cwd: Path, *, timeout_seconds=_GIT_TIMEOUT_SECONDS) -> CommandResult:
     """Drain Git stdout without retaining more than the fixed byte limit."""
-    if os.name != "posix" or not callable(getattr(os, "killpg", None)):
+    if not process_groups_available():
         return _run_git_without_posix_deadline(command, cwd)
     if not isinstance(timeout_seconds, (int, float)) or isinstance(timeout_seconds, bool) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         return CommandResult(124, "", "")
     limit = min(_GIT_TIMEOUT_SECONDS, timeout_seconds)
     deadline = time.monotonic() + limit
-    captured = bytearray()
-    overflow = False
     environment = _command_environment(cwd)
     environment["GIT_TERMINAL_PROMPT"] = "0"
     process = subprocess.Popen(command, cwd=str(cwd), env=environment,
@@ -393,28 +395,17 @@ def _run_command(command: Sequence[str], cwd: Path, *, timeout_seconds=_GIT_TIME
     selector = None
     try:
         selector = selectors.DefaultSelector()
-        selector.register(process.stdout, selectors.EVENT_READ)
-        while True:
-            remaining_time = deadline - time.monotonic()
-            if remaining_time <= 0 or not selector.select(remaining_time):
-                raise subprocess.TimeoutExpired(command, limit)
-            chunk = os.read(process.stdout.fileno(), _GIT_READ_CHUNK_BYTES)
-            if not chunk:
-                break
-            if not overflow:
-                remaining = MAX_GIT_OUTPUT_BYTES - len(captured)
-                captured.extend(chunk[:remaining])
-                overflow = len(chunk) > remaining
-        remaining_time = deadline - time.monotonic()
-        if remaining_time <= 0:
-            raise subprocess.TimeoutExpired(command, limit)
-        returncode = process.wait(timeout=remaining_time)
+        chunks = pipe_chunks(selector, {"stdout": process.stdout}, command, deadline, limit,
+                             chunk_size=_GIT_READ_CHUNK_BYTES)
+        captured = _collect_git_stdout(data for _, data in chunks)
+        returncode = process.wait(timeout=remaining_budget(deadline, command, limit))
     except subprocess.TimeoutExpired:
-        _stop_git_process(process)
+        if process.returncode is None:
+            stop_owned_group(process, _GIT_REAP_SECONDS, _GitCleanupError)
         return CommandResult(124, "", "")
     except BaseException:
         if process.returncode is None:
-            _stop_git_process(process)
+            stop_owned_group(process, _GIT_REAP_SECONDS, _GitCleanupError)
         raise
     finally:
         if selector is not None:
@@ -422,44 +413,31 @@ def _run_command(command: Sequence[str], cwd: Path, *, timeout_seconds=_GIT_TIME
         process.stdout.close()
     if time.monotonic() >= deadline:
         return CommandResult(124, "", "")
-    if overflow:
-        return CommandResult(_GIT_OUTPUT_REJECTED, "", "")
-    try:
-        stdout = captured.decode("utf-8")
-    except UnicodeDecodeError:
-        return CommandResult(_GIT_OUTPUT_REJECTED, "", "")
-    return CommandResult(returncode, stdout, "")
-
-
-def _stop_git_process(process) -> None:
-    try:
-        if process.pid <= 1:
-            raise _GitCleanupError()
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait(timeout=_GIT_REAP_SECONDS)
-    except BaseException:
-        raise _GitCleanupError() from None
+    return _git_output_result(returncode, captured)
 
 
 def _run_git_without_posix_deadline(command: Sequence[str], cwd: Path) -> CommandResult:
     """Preserve legacy behavior where safe POSIX process groups are unavailable."""
-    captured = bytearray()
-    overflow = False
     with subprocess.Popen(command, cwd=str(cwd), env=_command_environment(cwd),
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
-        while True:
-            chunk = process.stdout.read(_GIT_READ_CHUNK_BYTES)
-            if not chunk:
-                break
-            if not overflow:
-                remaining = MAX_GIT_OUTPUT_BYTES - len(captured)
-                captured.extend(chunk[:remaining])
-                overflow = len(chunk) > remaining
-        returncode = process.wait()
-    if overflow:
+        captured = _collect_git_stdout(iter(lambda: process.stdout.read(_GIT_READ_CHUNK_BYTES), b""))
+        return _git_output_result(process.wait(), captured)
+
+
+def _collect_git_stdout(chunks):
+    """Keep at most the fixed bound, but continue draining a refused output."""
+    captured = bytearray()
+    for chunk in chunks:
+        if captured is not None:
+            if len(captured) + len(chunk) > MAX_GIT_OUTPUT_BYTES:
+                captured = None
+            else:
+                captured.extend(chunk)
+    return captured
+
+
+def _git_output_result(returncode, captured):
+    if captured is None:
         return CommandResult(_GIT_OUTPUT_REJECTED, "", "")
     try:
         return CommandResult(returncode, captured.decode("utf-8"), "")

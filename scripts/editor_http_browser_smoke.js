@@ -59,6 +59,34 @@ async (page, {origin, directory, url, bundleDsl}) => {
   await preflight("missing_url");
   await save("Save DSL","original.dsl.json");
   await save("Save graph","original.graph.json");
+  {
+    // Deliver a real graph-import reply after the user starts editing a clean node.
+    const held = Promise.withResolvers(), release = Promise.withResolvers();
+    await page.route("**/api/v1/graph-imports", async route => {
+      const reply = await route.fetch();
+      held.resolve(reply.ok());
+      await release.promise;
+      await route.fulfill({response: reply});
+    }, {times: 1});
+    await input.setInputFiles(directory + "/original.graph.json");
+    if (!await held.promise) throw Error("installed graph import failed");
+    const nodeDetails = page.getByText("Node configuration", {exact: true});
+    await nodeDetails.click();
+    const pendingNode = page.getByLabel("Node JSON");
+    const beforeImport = await pendingNode.inputValue();
+    await pendingNode.fill("{");
+    const imported = page.waitForResponse("**/api/v1/graph-imports");
+    release.resolve();
+    await (await imported).finished();
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    if (await pendingNode.inputValue() !== "{") throw Error("late graph import discarded unapplied node JSON");
+    if (!await button("Replace draft").isDisabled()) throw Error("replacement was enabled over an unapplied edit");
+    await button("Keep current draft").click();
+    if (await pendingNode.inputValue() !== "{") throw Error("keeping the draft changed the pending node JSON");
+    await button("Discard").click();
+    if (await pendingNode.inputValue() !== beforeImport) throw Error("late import changed the committed node");
+    await nodeDetails.click();
+  }
   const geometry = () => page.locator(".studio-graph svg").evaluate(svg => ({
     nodes: [...svg.querySelectorAll("g.studio-node")].map(n => [n.getAttribute("aria-label"), n.getAttribute("transform")]),
     edges: [...svg.querySelectorAll("polyline")].map(e => e.getAttribute("points")),

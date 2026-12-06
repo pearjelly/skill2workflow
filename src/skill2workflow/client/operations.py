@@ -21,7 +21,7 @@ from ..service_routes import (
 )
 from .transport import MAX_SERVICE_ACTION_RESPONSE_BYTES, ServiceActionError, _decode_response, open_response, service_endpoint
 from ..domain import audit, mutations, operations, resources, reviews, run_detail
-from ..domain.requests import OPERATIONS, progress_timestamp, schedule_guards
+from ..domain.requests import OPERATIONS, REQUESTS, progress_timestamp, schedule_guards
 from ..domain.api import ContinuationReceipt, HTTP_RESPONSES, ResumeReceipt, TriggerReceipt
 from ..backup import (
     MAX_REMOTE_BACKUP_INVENTORY_ITEMS,
@@ -121,10 +121,17 @@ MAX_REMOTE_WORKFLOW_PREFLIGHT_RESPONSE_BYTES = OPERATIONS["workflow_preflight"].
 
 def validated_response(payload, model, **identity):
     """Validate the projection and its request identity with redacted protocol errors."""
+    return _bind_response(_admit_response(payload, model), identity)
+
+
+def _admit_response(payload, model, error_status=0):
     try:
-        result = model.model_validate(payload)
+        return model.model_validate(payload)
     except ValidationError:
-        raise ServiceActionError() from None
+        raise ServiceActionError(status_code=error_status) from None
+
+
+def _bind_response(result, identity):
     if any(getattr(result, field) != expected for field, expected in identity.items()):
         raise ServiceActionError()
     return result
@@ -160,8 +167,7 @@ def read_resource(resource, service_url, token_file, options=None):
             if not isinstance(kind, str) or len(kind) > 64 or any(ord(ch) < 32 or ord(ch) == 127 for ch in kind):
                 raise ValueError("event_type must be at most 64 characters")
         options = paging.client_parameters(options)
-        path += "?" + urlencode(options)
-    payload = _get_json(service_url, token_file, path, **_projection_limits(resource))
+    payload = _send_operation(service_url, token_file, resource.operation, path, options, None, **_projection_limits(resource))
     if resource in (resources.DISPATCHES, resources.DISPATCH_PAGE):
         path_fields["schedule_id"] = ""
     result = validated_response(payload, resource.model, **path_fields)
@@ -350,14 +356,15 @@ def approval_confirmation(guarded):
 
 
 def approval_receipt(payload, run_id, approved, *, guarded, legacy=False):
-    try:
-        result = validated_response(payload, ResumeReceipt, run_id=run_id, approved=approved)
-        if legacy and result.model_fields_set - {"run_id", "status", "approved"}:
-            raise ServiceActionError()
-        if guarded and result.status not in ("waiting", "completed", "failed", "cancelled", "interrupted"):
-            raise ServiceActionError()
-    except ServiceActionError:
-        raise ServiceActionError(status_code=200 if guarded else 0) from None
+    result = _admit_response(payload, ResumeReceipt, 200 if guarded else 0)
+    return _confirm_approval(result, run_id, approved, guarded=guarded, legacy=legacy)
+
+
+def _confirm_approval(result, run_id, approved, *, guarded, legacy=False):
+    if (result.run_id != run_id or result.approved != approved
+            or legacy and result.model_fields_set - {"run_id", "status", "approved"}
+            or guarded and result.status not in ("waiting", "completed", "failed", "cancelled", "interrupted")):
+        raise ServiceActionError(status_code=200 if guarded else 0)
     return result
 
 
@@ -540,20 +547,23 @@ def _projection_limits(contract, conflict=None, response_limit=None, reject_dupl
 def _exchange(service_url, token_file, operation, body=None, *, query=None, response_limit=None,
               reject_duplicate_keys=False, conflict=None, **path_fields):
     contract = OPERATIONS[operation]
+    options = _projection_limits(contract, conflict or contract.conflict, response_limit, reject_duplicate_keys)
     path = url_for(operation, **path_fields)
+    return _send_operation(service_url, token_file, operation, path, query, body, **options)
+
+
+def _send_operation(service_url, token_file, operation, path, query, body, **policy):
     if query:
         path += "?" + urlencode(query)
-    options = _projection_limits(contract, conflict or contract.conflict, response_limit, reject_duplicate_keys)
-    if contract.request is None:
-        return _get_json(service_url, token_file, path, **options)
     method = ENDPOINTS[operation].method
-    if isinstance(body, bytes):
-        # Guarded trigger requests are frozen and bounded before the read-only readiness call.
-        return _request_json(service_url, token_file, path, method=method, body=body, **options)
-    if method == "POST":
-        return _post_json(service_url, token_file, path, body, max_request_bytes=contract.request_limit, **options)
-    return _request_json(service_url, token_file, path, method=method,
-                         body=_encode_request_body(body, contract.request_limit), **options)
+    if method == "GET":
+        return _get_json(service_url, token_file, path, **policy)
+    request_limit = REQUESTS[operation].byte_limit
+    if method == "POST" and not isinstance(body, bytes):
+        return _post_json(service_url, token_file, path, body, max_request_bytes=request_limit, **policy)
+    # Guarded trigger requests have already been frozen and bounded before the readiness call.
+    encoded = body if isinstance(body, bytes) else _encode_request_body(body, request_limit)
+    return _request_json(service_url, token_file, path, method=method, body=encoded, **policy)
 
 
 def _exclusive_options(message, **options):
@@ -800,7 +810,7 @@ def post_workflow_trigger(
         profile = {"http_request_checks": True} if require_ready_http_request else {"http_mapping_checks": True}
         check_name = "HTTP request preflight" if require_ready_http_request else "input preflight"
         try:
-            preflight = fetch_workflow_preflight(
+            preflight = preflight_workflow(
                 service_url, token_file, target["workflow_id"], target["version"],
                 input_value=request["input"], input_present=trigger_input is not None,
                 **profile,
@@ -812,14 +822,14 @@ def post_workflow_trigger(
         except (ValueError, OSError):
             raise TriggerPreflightError(f"{check_name} unavailable") from None
         if (
-            preflight["input"]["provided"] != (trigger_input is not None)
-            or preflight["input"]["provided_property_count"] != len(request["input"])
+            preflight.input.provided != (trigger_input is not None)
+            or preflight.input.provided_property_count != len(request["input"])
         ):
             raise TriggerPreflightError("service action unavailable")
-        if preflight["workflow"]["status"] != "published":
+        if preflight.workflow.status != "published":
             raise TriggerPreflightError("workflow version is not published")
-        if preflight["ready"] is not True:
-            raise TriggerPreflightError(f"{check_name} is blocked", report=preflight)
+        if not preflight.ready:
+            raise TriggerPreflightError(f"{check_name} is blocked", report=preflight.model_dump(by_alias=True, exclude_unset=True))
 
     route = "trigger_receipt" if receipt_only else "trigger_run_review" if find_run else "workflow_trigger"
     try:
@@ -833,7 +843,7 @@ def post_workflow_trigger(
             workflow_id=target["workflow_id"],
             source=str(request["source"]),
             idempotency_key=str(request["idempotency_key"]),
-            input_keys=sorted(request["input"].keys()),
+            input_keys=request["input_keys"],
         )
         if guarded and payload["workflow_version"] != target["version"]:
             raise ServiceActionError()
@@ -1290,18 +1300,11 @@ def _post_json(
     max_request_bytes: int = 0,
     max_response_bytes: int = MAX_SERVICE_ACTION_RESPONSE_BYTES,
     reject_duplicate_keys: bool = False,
+    **response_policy,
 ) -> Dict[str, object]:
-    return _request_json(
-        service_url,
-        token_file,
-        path,
-        method="POST",
-        body=_encode_request_body(payload, max_request_bytes),
-        conflict_message=conflict_message,
-        not_found_message=not_found_message,
-        max_response_bytes=max_response_bytes,
-        reject_duplicate_keys=reject_duplicate_keys,
-    )
+    return _request_json(service_url, token_file, path, conflict_message, max_response_bytes, not_found_message,
+                         method="POST", body=_encode_request_body(payload, max_request_bytes),
+                         reject_duplicate_keys=reject_duplicate_keys, **response_policy)
 
 
 def _encode_request_body(payload: Dict[str, object], max_bytes: int) -> bytes:
@@ -1326,8 +1329,7 @@ def _request_json(
     method: str,
     body: Optional[bytes],
     reject_duplicate_keys: bool = False,
-    accepted_statuses=(200,),
-    include_status=False,
+    response_models=None,
     timeout: float = 5,
 ):
     endpoint = service_endpoint(service_url, path)
@@ -1335,10 +1337,13 @@ def _request_json(
     try:
         with open_response(endpoint, method=method, timeout=timeout, body=body, token=token) as response:
             status = int(response.status)
-            if status not in accepted_statuses:
+            if status not in (response_models or (200,)):
                 raise ServiceActionError(_error_message(status, conflict_message, not_found_message), status_code=status)
             payload = _decode_response(response, max_response_bytes=max_response_bytes, reject_duplicate_keys=reject_duplicate_keys)
-            return (status, payload) if include_status else payload
+            if response_models is None:
+                return payload
+            # Durable submissions retain the HTTP status of a malformed receipt.
+            return _admit_response(payload, response_models[status], status if 202 in response_models else 0)
     except ServiceActionError:
         raise
     except (OSError, urllib.error.URLError, TimeoutError, HTTPException):
@@ -1394,8 +1399,12 @@ def trigger_receipt(
     input_keys,
 ) -> TriggerReceipt:
     """Validate a trigger receipt against its request before returning the run identifier."""
-    result = validated_response(payload, TriggerReceipt, workflow_id=workflow_id, source=source,
-                                idempotency_key=idempotency_key, input_keys=list(input_keys))
+    return _confirm_trigger(validated_response(payload, TriggerReceipt), workflow_id=workflow_id,
+                            source=source, idempotency_key=idempotency_key, input_keys=list(input_keys))
+
+
+def _confirm_trigger(result, **identity):
+    _bind_response(result, identity)
     if not result.workflow_version:
         raise ServiceActionError()
     try:

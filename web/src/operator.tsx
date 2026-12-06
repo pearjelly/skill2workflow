@@ -1,4 +1,4 @@
-import { ErrorNotice } from "./feedback";
+import { ActionButtons, ErrorNotice } from "./feedback";
 import { useAction } from "./use-action";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { downloadJson, inputRequest, message, request, reviewedJob, type WorkspaceRole } from "./client";
@@ -92,27 +92,16 @@ export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id:
   const { page: data, rows, busy, error, setError, older, reset } = usePages(spec.path, spec.field);
   const bounds = data?.window, bounded = bounds?.truncated || bounds?.has_more;
   useEffect(reset, [view, refresh]);
+  function reload() { setRefresh(n => n + 1); }
+  async function downloadSupport() {
+    try { downloadJson("skill2workflow-support-bundle.json", await request("/api/v1/support-bundle")); }
+    catch (error) { setError(message(error)); }
+  }
   return (
     <section class="studio-table">
       <div class="studio-viewbar">
         {tabs}
-        <button disabled={busy} onClick={() => setRefresh((v) => v + 1)}>
-          Reload
-        </button>
-        <button
-          onClick={async () => {
-            try {
-              downloadJson(
-                "skill2workflow-support-bundle.json",
-                await request("/api/v1/support-bundle"),
-              );
-            } catch (error) {
-              setError(message(error));
-            }
-          }}
-        >
-          Download support bundle
-        </button>
+        <ActionButtons actions={[["Reload", reload, busy], ["Download support bundle", downloadSupport]]} />
       </div>
       <Records rows={rows} columns={spec.columns} choose={choose} filter="Filter service records">
         <ErrorNotice error={error} />
@@ -131,7 +120,7 @@ export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id:
           complete={!bounded}
           versions={rows}
           openRun={openRun}
-          refresh={() => setRefresh((v) => v + 1)}
+          refresh={reload}
         />
       )}
       {data && selected && view === "schedules" && (
@@ -212,6 +201,7 @@ function Version({
         alias: "production", expected_current_version: production?.version || ""}, signal);
     }, () => { setData(null); refresh(); });
   }
+  const canPublish = role === "admin" && row.status === "published";
   return (
     <article class="studio-operator">
       <h3>
@@ -233,31 +223,22 @@ function Version({
           setData(null);
           key.current = crypto.randomUUID();
         }} />
-        <button onClick={preflight}>Check trigger input</button>
-        {(role === "admin" || role === "operator") && <button disabled={!ready} onClick={() => setPending("trigger")}>
-          Start run
-        </button>}
-        {job && <button onClick={checkJob}>Check trigger job</button>}
-        {run && (
-          <button onClick={() => openRun(run)}>Review started run</button>
-        )}
-        {role === "admin" && row.status === "published" && (
-          <>
-            <button onClick={() => setPending("promote")}>
-              Promote to production
-            </button>
-            <button onClick={() => setPending("deprecate")}>
-              Deprecate version
-            </button>
-          </>
-        )}
+        <ActionButtons actions={[
+          ["Check trigger input", preflight],
+          (role === "admin" || role === "operator") && ["Start run", () => setPending("trigger"), !ready],
+          !!job && ["Check trigger job", checkJob],
+          !!run && ["Review started run", () => openRun(run)],
+          canPublish && ["Promote to production", () => setPending("promote")],
+          canPublish && ["Deprecate version", () => setPending("deprecate")],
+        ]} />
         {pending && (
           <div role="group">
             <p>
               {pending} · {id}@{version}
             </p>
-            <button onClick={() => confirm(pending)}>Confirm {pending}</button>
-            <button onClick={() => setPending("")}>Keep existing state</button>
+            <ActionButtons actions={[
+              ["Confirm " + pending, () => confirm(pending)], ["Keep existing state", () => setPending("")],
+            ]} />
           </div>
         )}
       </fieldset>

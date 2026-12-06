@@ -8,7 +8,6 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
-import signal
 import shutil
 import subprocess
 import sys
@@ -25,6 +24,8 @@ if str(SRC) not in sys.path:
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.skill2workflow_testing._smoke_workspace import WORKSPACE_MARKERS, smoke_workspace_session
+from scripts.skill2workflow_testing.process import process_groups_available as _process_group_available
+from scripts.skill2workflow_testing.process import remaining_budget, stop_owned_group
 
 EVIDENCE_SCHEMA_VERSION = "skill2workflow-production-baseline-evidence-0.1.0"
 _WORKSPACE_KIND = 'production-baseline'
@@ -228,25 +229,6 @@ def _suite(work_dir: Path, *, unit_test_diagnostics=False):
     ]
 
 
-def _process_group_available() -> bool:
-    return os.name == "posix" and callable(getattr(os, "killpg", None))
-
-
-def _stop_owned_group(process) -> None:
-    """Signal only the new session's group while its direct child is unreaped."""
-
-    try:
-        if process.pid <= 1:
-            raise _ProcessCleanupError()
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait(timeout=PROCESS_REAP_TIMEOUT_SECONDS)
-    except BaseException:
-        raise _ProcessCleanupError() from None
-
-
 def _run_command(
     command: Sequence[str], cwd: Path, *, timeout_seconds=None, suite_deadline=None
 ) -> Tuple[int, bool]:
@@ -277,16 +259,14 @@ def _run_command(
         start_new_session=True,
     )
     try:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise subprocess.TimeoutExpired(command, limit)
-        returncode = process.wait(timeout=remaining)
+        returncode = process.wait(timeout=remaining_budget(deadline, command, limit))
     except subprocess.TimeoutExpired:
-        _stop_owned_group(process)
+        if process.returncode is None:
+            stop_owned_group(process, PROCESS_REAP_TIMEOUT_SECONDS, _ProcessCleanupError)
         return 124, True
     except BaseException:
         if process.returncode is None:
-            _stop_owned_group(process)
+            stop_owned_group(process, PROCESS_REAP_TIMEOUT_SECONDS, _ProcessCleanupError)
         raise
     if time.monotonic() >= deadline:
         return 124, True

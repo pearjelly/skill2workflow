@@ -1,4 +1,4 @@
-import { ErrorNotice } from "./feedback";
+import { ActionButtons, ErrorNotice } from "./feedback";
 import { useAction } from "./use-action";
 import { useState, useMemo } from "preact/hooks";
 import {
@@ -23,26 +23,22 @@ import { Select } from "./select";
 
 export function Monitor({ role }: { role: WorkspaceRole }) {
   const [remote, setRemote] = useState<Snapshot | null>(null);
-  const [id, setId] = useState("");
+  const [panel, setPanel] = useState<"snapshot" | "operator" | {run: string}>("snapshot");
+  const openRun = (run: string) => setPanel({run});
   const [refresh, setRefresh] = useState(0);
   const {error, setError, clear, read} = useAction();
-  const [source, setSource] = useState("live"),
-    [operator, setOperator] = useState(false);
+  const [source, setSource] = useState("live");
   const live = source === "live";
   const [local, setLocal] = useState<Snapshot | null>(null);
   const snapshot = source === "file" ? local : remote;
-  useReads([refresh, source], setError, (signal, receive) => {
-    if (source === "file") return;
-    setError("");
-    receive(request<Snapshot>(live ? "/api/v1/control-snapshot" : "../examples/control-plane-snapshot.json", undefined, signal),
-      result => setRemote(readSnapshot(result)));
-  });
+  const snapshotPath = source === "file" ? null : live ? "/api/v1/control-snapshot" : "../examples/control-plane-snapshot.json";
+  useResource<Snapshot>(snapshotPath, result => setRemote(readSnapshot(result)), setError, refresh);
+  function reload() { setError(""); setRefresh(n => n + 1); }
   function changeSource(next: string) {
     clear();
     setSource(next);
     setRemote(null);
-    setId("");
-    setOperator(false);
+    setPanel("snapshot");
   }
   function loadFile(file: File) {
     changeSource("file");
@@ -58,30 +54,17 @@ export function Monitor({ role }: { role: WorkspaceRole }) {
         {source === "file" ? (
           <FilePicker label="Open snapshot" open={loadFile} />
         ) : (
-          <button onClick={() => setRefresh((n) => n + 1)}>Refresh</button>
+          <button onClick={reload}>Refresh</button>
         )}
-        {live && (
-          <button
-            onClick={() => {
-              setId("");
-              setOperator(!operator);
-            }}
-          >
-            {operator ? "View snapshot" : "Operator tools"}
-          </button>
-        )}
+        {live && <button onClick={() => setPanel(panel === "operator" ? "snapshot" : "operator")}>
+          {panel === "operator" ? "View snapshot" : "Operator tools"}
+        </button>}
       </header>
       <ErrorNotice error={error} />
-      {live && operator ? (
-        <Operator role={role}
-          openRun={(target) => {
-            setOperator(false);
-            setId(target);
-          }}
-        />
-      ) : snapshot && <SnapshotRecords snapshot={snapshot} openRun={live ? setId : undefined} />}
-      {live && id && <RunInspector key={id} id={id} role={role} refresh={refresh}
-        reload={() => setRefresh(n => n + 1)} fail={setError} />}
+      {live && panel === "operator" ? <Operator role={role} openRun={openRun} />
+        : snapshot && <SnapshotRecords snapshot={snapshot} openRun={live ? openRun : undefined} />}
+      {live && typeof panel === "object" && panel.run && <RunInspector key={panel.run} id={panel.run} role={role} refresh={refresh}
+        reload={reload} fail={setError} />}
     </section>
   );
 }
@@ -175,19 +158,15 @@ function RunInspector({ id, role, refresh, reload, fail }: {
 function CancelRun({ id, onReview }: { id: string; onReview: () => void }) {
   const [confirm, setConfirm] = useState(false),
     [attempted, setAttempted] = useState(false);
-  const { error, perform } = useAction();
+  const { error, read } = useAction();
   function cancel() {
     if (attempted) return;
-    return perform(async signal => {
+    return read(signal => {
       setAttempted(true);
-      const result = await request<{ run_id: string; status: string }>(
-        "/runs/" + encodeURIComponent(id) + "/cancel",
-        {},
-        signal,
-      );
-      if (result.run_id !== id || !result.status)
-        throw Error("Cancellation unconfirmed.");
-      if (!signal.aborted) onReview();
+      return request<{run_id: string; status: string}>("/runs/" + encodeURIComponent(id) + "/cancel", {}, signal);
+    }, result => {
+      if (result.run_id !== id || !result.status) throw Error("Cancellation unconfirmed.");
+      onReview();
     });
   }
   return (
@@ -197,12 +176,9 @@ function CancelRun({ id, onReview }: { id: string; onReview: () => void }) {
       ) : (
         <>
           <p>Request cancellation of {id}?</p>
-          <button disabled={attempted} onClick={cancel}>
-            Confirm cancellation
-          </button>
-          <button disabled={attempted} onClick={() => setConfirm(false)}>
-            Keep running
-          </button>
+          <ActionButtons disabled={attempted} actions={[
+            ["Confirm cancellation", cancel], ["Keep running", () => setConfirm(false)],
+          ]} />
         </>
       )}
       <ErrorNotice error={error} review={onReview} />

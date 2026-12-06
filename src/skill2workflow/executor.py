@@ -384,7 +384,10 @@ class LocalExecutor:
         return outcome
 
     def list_runs(self, limit: Optional[int] = None) -> List[RunState]:
-        states = self.store.list() if limit is None else self.store.list_bounded(limit)
+        if limit is not None:
+            states = self.store.list_bounded(limit)
+        else:
+            states = getattr(self.store, "iter_states", self.store.list)()
         return [_summarize_run(state) for state in states]
 
     def snapshot_window(self, limit: int) -> Dict[str, Any]:

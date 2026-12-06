@@ -33,6 +33,18 @@ def _commit_snapshot_node(db, run_id, node):
     return db.execute("update run_summaries set current_node=? where run_id=?", (node, run_id)).rowcount
 
 
+def check_registry_inventory(test, control):
+    """Workflow discovery must not depend on parsing an unrelated audit payload."""
+    control.publish_workflow(_workflow(version="1.0.0", node_title="private title"))
+    with control.store._writer() as db:
+        db.execute("update audit_events set payload_json='invalid private audit'")
+    inventory = build_workflow_inventory_from_control(control, max_items=1)
+    test.assertEqual((inventory["summary"]["total"], inventory["versions"][0]["version"]), (1, "1.0.0"))
+    test.assertNotIn("private", json.dumps(inventory))
+    with test.assertRaises(ValueError):
+        build_control_snapshot_from_control(control, max_items=1)
+
+
 class DashboardTests(TestCase):
     def test_dispatch_review_builder_emits_the_shared_public_contract(self):
         from skill2workflow.dashboard import build_recurring_schedule_dispatch_review_response
@@ -48,6 +60,10 @@ class DashboardTests(TestCase):
                 with self.assertRaises(ValueError) as caught:
                     build_recurring_schedule_dispatch_review_response({**review, **fields})
                 self.assertNotIn("private-value", str(caught.exception))
+
+    def test_workflow_inventory_reads_only_the_registry(self):
+        with TemporaryDirectory() as tmp, closing(LocalControlPlane(Path(tmp))) as control:
+            check_registry_inventory(self, control)
 
     def test_workflow_inventory_is_bounded_redacted_and_storage_compatible(self):
         for storage in ("json", "sqlite"):

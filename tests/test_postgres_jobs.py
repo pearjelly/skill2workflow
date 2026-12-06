@@ -14,6 +14,13 @@ from skill2workflow.triggers import TriggerIdempotencyError
 
 @skipUnless(os.environ.get("HALFBEAK_TEST_POSTGRES_DSN"), "requires a disposable PostgreSQL database")
 class PostgresJobsTests(TestCase):
+    def test_workflow_inventory_reads_only_the_registry(self):
+        from tests.test_cron_replace_failover import _dispatcher
+        from tests.test_dashboard import check_registry_inventory
+
+        with TemporaryDirectory() as tmp, _dispatcher(Path(tmp), uuid.uuid4().hex, cleanup=True) as owner:
+            check_registry_inventory(self, owner.control_plane)
+
     def test_artifact_report_pins_catalog_and_postgres_body(self):
         import psycopg
         from tests.test_control_plane import check_artifact_report_snapshot

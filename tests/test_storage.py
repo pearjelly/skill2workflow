@@ -49,6 +49,35 @@ def _run_state(run_id, status, *, workflow="workflow_storage", node="end", event
 
 
 class StorageTests(StateWorkspaceTestCase):
+    def test_complete_run_listing_keeps_only_current_checkpoint_and_rejects_corruption(self):
+        import weakref
+        from skill2workflow import storage
+        from skill2workflow.executor import LocalExecutor
+
+        class TrackedState(dict):
+            pass
+
+        executor = LocalExecutor(self.root)
+        ids = [f"run_{i}" for i in range(8)]
+        for run_id in reversed(ids):
+            executor.store.save(_run_state(run_id, "completed"))
+        live, peak = weakref.WeakValueDictionary(), []
+        decode = storage._checkpoint_from_row
+        def observed(*args, **kwargs):
+            state = TrackedState(decode(*args, **kwargs))
+            live[state["run_id"]] = state
+            peak.append(len(live))
+            return state
+
+        with patch.object(storage, "_checkpoint_from_row", side_effect=observed):
+            summaries = executor.list_runs()
+        self.assertEqual([row["run_id"] for row in summaries], ids)
+        self.assertLessEqual(max(peak), 2)
+        with executor.store._writer() as db:
+            db.execute("update runs set state_json='broken' where run_id=?", (ids[-1],))
+        with self.assertRaisesRegex(ValueError, "run state is not valid JSON"):
+            executor.list_runs()
+
     def test_legacy_detail_tail_preserves_index_coercion_while_cursor_pages_require_typed_events(self):
         from tests.support.storage_layout import split_layout
         split_layout(self.root)

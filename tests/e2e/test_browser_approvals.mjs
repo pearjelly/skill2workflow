@@ -170,10 +170,15 @@ try {
   await openRun(controller, operator, cancelId, "operator");
   await controller.getByText("Review nested request · Waiting for approval").waitFor();
   assert.equal(await controller.getByRole("button", { name: /^(Approve|Reject)$/ }).count(), 0);
-  await controller.getByRole("button", { name: "Cancel run", exact: true }).click();
   let cancellations = 0;
   controller.on("request", req => { if (req.url().endsWith("/cancel")) cancellations++; });
+  const cancel = controller.getByRole("button", { name: "Cancel run", exact: true });
   const confirm = controller.getByRole("button", { name: "Confirm cancellation", exact: true });
+  await cancel.click();
+  await controller.getByRole("button", {name: "Keep running", exact: true}).press("Enter");
+  assert.equal(await confirm.count(), 0);
+  assert.equal(cancellations, 0);
+  await cancel.click();
   await confirm.evaluate(button => { button.click(); button.click(); });
   await observer.locator("article header").getByText("cancelled", { exact: true }).waitFor();
   await observer.locator("article li").filter({ hasText: "run_cancelled" }).waitFor();
@@ -220,6 +225,32 @@ try {
       assert.equal(await publication.count(), 0);
     }
   }
+
+  await administrator.getByRole("button", {name: "Control plane", exact: true}).click();
+  const registry = administrator.waitForResponse(response => response.url().endsWith("/api/v1/workflows"));
+  await administrator.getByRole("button", {name: "Operator tools", exact: true}).click();
+  const {versions} = await (await registry).json();
+  const id = "workflow_approval_flow", item = versions.find(row => row.workflow_id === id && row.version === "0.1.0");
+  const versionButton = administrator.getByRole("button", {name: id, exact: true});
+  await versionButton.click();
+  const changes = [];
+  administrator.on("request", req => {
+    if (/\/api\/v1\/workflow-(promotions|deprecations)$/.test(req.url())) changes.push(req.postDataJSON());
+  });
+  for (const [action, label] of [["promote", "Promote to production"], ["deprecate", "Deprecate version"]]) {
+    await administrator.getByRole("button", {name: label, exact: true}).press("Enter");
+    const prompt = administrator.locator("[role=group]").filter({hasText: action + " · " + id});
+    assert.deepEqual(await prompt.getByRole("button").allTextContents(), ["Confirm " + action, "Keep existing state"]);
+    await prompt.getByRole("button", {name: "Keep existing state"}).press("Enter");
+    await prompt.waitFor({state: "detached"});
+  }
+  assert.deepEqual(changes, [], "preparing and dismissing registry changes must not write");
+  await administrator.getByRole("button", {name: "Promote to production", exact: true}).click();
+  const promoted = administrator.waitForResponse(response => response.url().endsWith("/api/v1/workflow-promotions"));
+  await administrator.getByRole("button", {name: "Confirm promote", exact: true}).click();
+  assert.equal((await promoted).ok(), true);
+  const previous = versions.find(row => row.workflow_id === id && row.aliases.includes("production"));
+  assert.deepEqual(changes, [{workflow_id: id, version: item.version, alias: "production", expected_current_version: previous?.version || ""}]);
 
   await controller.getByRole("button", { name: "Operator tools" }).click();
   // Request one row per page from the real service to exercise cursors on this small fixture.

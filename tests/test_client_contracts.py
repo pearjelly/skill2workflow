@@ -162,22 +162,28 @@ class ClientContractTests(TestCase):
     def test_guarded_approval_network_and_invalid_receipts_remain_unconfirmed(self):
         from skill2workflow.client.operations import ApprovalOutcomeUnconfirmed
         from skill2workflow.domain.api import Resume
-        sdk = WorkflowClient("http://127.0.0.1", Path("unused"))
+        from tests.support.http import authenticated_peer, json_peer
         vote = Resume(approved=True, form={"memo": "private"}, expected_waiting_sequence=4)
-        for reply in (ServiceActionError(status_code=503),
-                      {"run_id": "run_x", "status": "running", "approved": True},
-                      {"run_id": "run_x", "status": "waiting", "approved": True, "votes_recorded": -1}):
-            with self.subTest(reply=reply), patch.object(sdk, "_call", side_effect=[reply]) as post:
-                with self.assertRaises(ApprovalOutcomeUnconfirmed):
-                    sdk.resume("run_x", vote, wait_ms=1000)
-                post.assert_called_once()
+        for status, reply in ((503, {}), (200, {"run_id": "run_x", "status": "running", "approved": True}),
+                              (200, {"run_id": "run_x", "status": "waiting", "approved": True, "votes_recorded": -1})):
+            observed = []
+            with self.subTest(reply=reply), authenticated_peer(json_peer("POST", reply, status=status, observed=observed), "t" * 32) as (url, token):
+                with self.assertRaises(ApprovalOutcomeUnconfirmed) as error:
+                    WorkflowClient(url, token).resume("run_x", vote, wait_ms=1000)
+                self.assertEqual(error.exception.status_code, status)
+                self.assertEqual(len(observed), 1)
+
+    def test_sdk_encodes_target_before_checking_wait_budget(self):
+        sdk = WorkflowClient("http://127.0.0.1", Path("unused"))
+        with self.assertRaises(UnicodeEncodeError):
+            sdk.trigger("draft" + chr(0xD800), "1", Trigger(), wait_ms=-1)
 
     def test_sdk_rejects_requests_that_exceed_each_http_resources_byte_limit_before_sending(self):
         from skill2workflow._skill_source import MAX_SKILL_FILE_BYTES
         from skill2workflow.domain.api import SkillCompile, Trigger
         from skill2workflow.webhooks import MAX_REQUEST_BODY_BYTES
         sdk = WorkflowClient("http://127.0.0.1", Path("unused"))
-        with patch("skill2workflow.client.sdk._request_json") as send:
+        with patch("skill2workflow.client.operations._request_json") as send:
             for submit in (lambda: sdk.trigger("demo", "1", Trigger(input={"text": "x" * MAX_REQUEST_BODY_BYTES})),
                            lambda: sdk.compile(SkillCompile(skill_markdown="x" * (MAX_SKILL_FILE_BYTES + 1024)))):
                 with self.subTest(submit=submit):
@@ -269,11 +275,30 @@ class ClientContractTests(TestCase):
                 sdk.cancel("run_test")
 
     def test_sdk_validation_errors_do_not_expose_unreviewed_response_values(self):
-        sdk = WorkflowClient("http://127.0.0.1", Path("unused"))
+        from tests.support.http import authenticated_peer, json_peer
         malformed = {"job_id": "job_" + "a" * 32, "operation": {"private": "response-canary"}}
-        with patch.object(sdk, "_call", return_value=malformed), self.assertRaises(ServiceActionError) as caught:
-            sdk.job(malformed["job_id"])
+        with authenticated_peer(json_peer("GET", malformed), "t" * 32) as (url, token), self.assertRaises(ServiceActionError) as caught:
+            WorkflowClient(url, token).job(malformed["job_id"])
+        self.assertEqual(caught.exception.status_code, 0)
         self.assertNotIn("response-canary", str(caught.exception))
+
+    def test_job_admission_checks_one_wire_representation_then_binds_its_operation(self):
+        from skill2workflow.domain.api import Job, Signal
+        from tests.support.http import authenticated_peer, json_peer
+
+        job = {"job_id": "job_" + "a" * 32, "operation": "signal", "run_id": "run_test", "status": "queued"}
+        for operation, status in (("signal", None), ("resume", 0)):
+            body = {**job, "operation": operation}
+            with self.subTest(operation=operation), authenticated_peer(json_peer("POST", body, status=202), "t" * 32) as (url, token):
+                sdk = WorkflowClient(url, token)
+                with patch.object(Job, "model_validate", wraps=Job.model_validate) as admit:
+                    if status is None:
+                        self.assertEqual(sdk.signal("run_test", Signal(signal="ready", payload={}, expected_waiting_sequence=1)).operation, "signal")
+                    else:
+                        with self.assertRaises(ServiceActionError) as error:
+                            sdk.signal("run_test", Signal(signal="ready", payload={}, expected_waiting_sequence=1))
+                        self.assertEqual(error.exception.status_code, status)
+                    admit.assert_called_once_with(body)
 
     def test_durable_sdk_validates_the_representation_for_the_actual_http_status(self):
         from tests.support.http import authenticated_peer, json_peer
@@ -284,18 +309,22 @@ class ClientContractTests(TestCase):
                    "idempotency_key": "", "input_keys": []}
         for status, payload in ((200, job), (202, receipt)):
             with self.subTest(status=status), authenticated_peer(json_peer("POST", payload, status=status), AUTH_TOKEN) as (url, token):
-                with self.assertRaises(ServiceActionError):
+                with self.assertRaises(ServiceActionError) as error:
                     WorkflowClient(url, token).trigger("example", "2", Trigger(), wait_ms=100)
+                self.assertEqual(error.exception.status_code, status)
 
     def test_trigger_receipt_binds_requested_version_and_allows_workflow_aliases(self):
-        sdk = WorkflowClient("http://127.0.0.1", Path("unused"))
+        from tests.support.http import authenticated_peer, json_peer
         receipt = {"trigger_id": "trigger_example", "workflow_id": "example", "workflow_version": "2.0",
                    "run_id": "run_test", "run_status": "waiting", "source": "local-webhook",
                    "idempotency_key": "", "input_keys": []}
-        with patch.object(sdk, "_call", return_value={**receipt, "run_id": "another/resource"}):
+        with authenticated_peer(json_peer("POST", {**receipt, "run_id": "another/resource"}), "t" * 32) as (url, token):
+            sdk = WorkflowClient(url, token)
             with self.assertRaises(ServiceActionError):
                 sdk.trigger("example", "2.0", Trigger(), wait_ms=100)
-        with patch.object(sdk, "_call", return_value=receipt):
+        handler = json_peer("POST", receipt)
+        with authenticated_peer(handler, "t" * 32, handler) as (url, token):
+            sdk = WorkflowClient(url, token)
             with self.assertRaises(ServiceActionError):
                 sdk.trigger("example", "1.0", Trigger(), wait_ms=100)
             self.assertEqual(sdk.trigger("example", "stable", Trigger(), wait_ms=100).workflow_version, "2.0")

@@ -2,13 +2,12 @@
 import re
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlencode
 
-from ..service_routes import MAX_WAIT_MS, run_identifier, url_for, workflow_identifier
+from ..service_routes import MAX_WAIT_MS, run_identifier, url_for
 from ..service_routes.pagination import ExplanationQuery
 
 from ..domain.resources import Discovery, Result, SNAPSHOT
-from ..domain.requests import MAX_GRAPH_DOCUMENT_BYTES, REQUESTS
+from ..domain.requests import MAX_GRAPH_DOCUMENT_BYTES
 from ..domain import mutations, reviews, run_detail
 from ..domain.snapshot import LiveSnapshot
 from ..domain.explanation_page import WorkflowExplanationPage
@@ -19,12 +18,11 @@ from ..domain.api import (
     RunApproval, Signal, SkillCompile, Trigger, TriggerReceipt, WorkflowValidation, WorkspaceAccess,
 )
 from ..control_plane import _WORKFLOW_ALIAS_PATTERN, normalize_expected_waiting_sequence
-from ..webhooks import MAX_REQUEST_BODY_BYTES
 from .operations import (
-    ServiceActionError, _encode_request_body, _request_json, trigger_receipt,
-    approval_confirmation, approval_receipt, cancel_run, compare_workflows, deprecate_workflow, explain_workflow, read_run_detail, preflight_workflow, promote_workflow,
+    ServiceActionError, _bind_response, _confirm_approval, _confirm_trigger, _send_operation, _workflow_target,
+    approval_confirmation, cancel_run, compare_workflows, deprecate_workflow, explain_workflow, read_run_detail, preflight_workflow, promote_workflow,
     create_schedule, delete_schedule, patch_schedule, publish_workflow, read_schedule, read_schedule_receipt,
-    review_publication, service_endpoint, set_schedule_enabled, update_schedule, validated_response,
+    review_publication, service_endpoint, set_schedule_enabled, update_schedule,
 )
 
 
@@ -36,44 +34,32 @@ class WorkflowClient:
         self.service_url = service_url
         self.token_file = Path(token_file)
 
-    def _call(self, path, *, body=None, wait_ms=0, limit=MAX_WORKFLOW_ARTIFACT_BYTES, request_limit=MAX_REQUEST_BODY_BYTES, responses=None):
+    def _resource(self, operation, *, body=None, wait_ms=0, limit=MAX_WORKFLOW_ARTIFACT_BYTES,
+                  query=None, model=None, identity=None, **path_fields):
+        path = url_for(operation, **path_fields)
         if type(wait_ms) is not int or not 0 <= wait_ms <= MAX_WAIT_MS:
             raise ValueError(f"wait_ms must be an integer between 0 and {MAX_WAIT_MS}")
-        if wait_ms:
-            path += f"?wait_ms={wait_ms}"
-        reply = _request_json(
-            self.service_url, self.token_file, path, method="GET" if body is None else "POST",
-            body=_encode_request_body(body, request_limit) if body is not None else None,
+        result = _send_operation(
+            self.service_url, self.token_file, operation, path, {"wait_ms": wait_ms} if wait_ms else query,
+            body,
             conflict_message="service resource conflict", not_found_message="service resource not found",
-            max_response_bytes=limit, reject_duplicate_keys=True,
-            accepted_statuses=tuple(responses) if responses else (200,), include_status=responses is not None,
-            timeout=5 + wait_ms / 1000,
+            max_response_bytes=limit, reject_duplicate_keys=True, timeout=5 + wait_ms / 1000,
+            response_models={200: model} if model is not None else HTTP_RESPONSES[operation],
         )
-        if responses is None:
-            return reply
-        status, payload = reply
-        try:
-            return validated_response(payload, responses[status])
-        except ServiceActionError:
-            raise ServiceActionError(status_code=status) from None
+        return _bind_response(result, identity) if identity else result
 
     def _submit(self, operation, body, wait_ms, **path_fields):
-        return self._call(url_for(operation, **path_fields), body=body, wait_ms=wait_ms,
-                          request_limit=REQUESTS[operation].byte_limit, responses=HTTP_RESPONSES[operation])
-
-    def _resource(self, operation, *, body=None, limit=MAX_WORKFLOW_ARTIFACT_BYTES, identity=None, **path_fields):
-        request_limit = REQUESTS[operation].byte_limit if body is not None else 0
-        payload = self._call(url_for(operation, **path_fields), body=body, limit=limit, request_limit=request_limit)
-        return validated_response(payload, HTTP_RESPONSES[operation][200], **(identity or {}))
+        result = self._resource("submit_" + operation, body=body, wait_ms=wait_ms, **path_fields)
+        if isinstance(result, Job):
+            _bind_response(result, {"operation": operation})
+        return result
 
     def trigger(self, workflow_id: str, version: str, request: Trigger, *, wait_ms: int = 0) -> Job | TriggerReceipt:
-        workflow_id = workflow_identifier(workflow_id, "workflow_id")
-        version = workflow_identifier(version, "version")
-        reply = self._submit("submit_trigger", request.model_dump(exclude_none=True), wait_ms,
-                             workflow_id=workflow_id, version=version)
+        target = _workflow_target(workflow_id, version)
+        reply = self._submit("trigger", request.model_dump(exclude_none=True), wait_ms, **target)
         if isinstance(reply, Job):
-            return validated_response(reply, Job, operation="trigger")
-        receipt = trigger_receipt(reply, workflow_id=workflow_id, source=request.source or "local-webhook",
+            return reply
+        receipt = _confirm_trigger(reply, workflow_id=workflow_id, source=request.source or "local-webhook",
                                   idempotency_key=request.idempotency_key or "", input_keys=sorted(request.input or {}))
         if receipt.workflow_version != version and not _WORKFLOW_ALIAS_PATTERN.fullmatch(version):
             raise ServiceActionError("unexpected trigger receipt")
@@ -82,10 +68,10 @@ class WorkflowClient:
     def resume(self, run_id: str, request: Resume, *, wait_ms: int = 0) -> Job | ResumeReceipt:
         guarded = request.expected_waiting_sequence is not None
         with approval_confirmation(guarded):
-            reply = self._submit("submit_resume", request.model_dump(exclude_none=True), wait_ms, run_id=run_identifier(run_id))
+            reply = self._submit("resume", request.model_dump(exclude_none=True), wait_ms, run_id=run_identifier(run_id))
             if isinstance(reply, Job):
-                return validated_response(reply, Job, run_id=run_id, operation="resume")
-            return approval_receipt(reply, run_id, request.approved, guarded=guarded)
+                return _bind_response(reply, {"run_id": run_id})
+            return _confirm_approval(reply, run_id, request.approved, guarded=guarded)
 
     def signal(self, run_id: str, request: Signal, *, wait_ms: int = 0) -> Job | ContinuationReceipt:
         return self._continue(run_id, "signal", request.model_dump(), wait_ms)
@@ -107,10 +93,8 @@ class WorkflowClient:
         return self._continue(run_id, "checkpoint", {}, wait_ms)
 
     def _continue(self, run_id, operation, body, wait_ms):
-        reply = self._submit("submit_" + operation, body, wait_ms, run_id=run_identifier(run_id))
-        if isinstance(reply, Job):
-            return validated_response(reply, Job, run_id=run_id, operation=operation)
-        return validated_response(reply, ContinuationReceipt, run_id=run_id)
+        reply = self._submit(operation, body, wait_ms, run_id=run_identifier(run_id))
+        return _bind_response(reply, {"run_id": run_id})
 
     def compile(self, request: SkillCompile) -> CompiledSkill:
         return self._resource("skill_compile", body=request.model_dump(exclude_none=True))
@@ -127,9 +111,8 @@ class WorkflowClient:
         return self._resource("job_detail", job_id=job_id, identity={"job_id": job_id})
 
     def topology(self, workflow_id: str, version: str) -> PublishedTopology:
-        workflow_id = workflow_identifier(workflow_id, "workflow_id")
-        version = workflow_identifier(version, "version")
-        document = self._resource("workflow_definition", workflow_id=workflow_id, version=version)
+        target = _workflow_target(workflow_id, version)
+        document = self._resource("workflow_definition", **target)
         if document.workflow.get("id") != workflow_id or document.workflow.get("version") != version:
             raise ServiceActionError("unexpected workflow identity")
         return document
@@ -146,15 +129,13 @@ class WorkflowClient:
 
     def explanation_page(self, workflow_id: str, version: str, *, node_page: int,
                          expected_checksum: str | None = None) -> WorkflowExplanationPage:
-        workflow_id = workflow_identifier(workflow_id, "workflow_id")
-        version = workflow_identifier(version, "version")
+        target = _workflow_target(workflow_id, version)
         query = ExplanationQuery.client_parameters(node_page, expected_checksum)
         identity = {"page": node_page}
         if expected_checksum is not None:
             identity["workflow_checksum"] = expected_checksum
-        path = url_for("workflow_explanation", workflow_id=workflow_id, version=version)
-        return validated_response(self._call(path + "?" + urlencode(query), limit=MAX_WORKFLOW_EXPLANATION_BYTES),
-                                  WorkflowExplanationPage, **identity)
+        return self._resource("workflow_explanation", **target,
+                              query=query, limit=MAX_WORKFLOW_EXPLANATION_BYTES, model=WorkflowExplanationPage, identity=identity)
 
     def preflight(self, workflow_id: str, version: str, *, input: dict | None = None,
                   report_version: Literal["0.1.0", "0.2.0", "0.3.0"] = "0.1.0") -> reviews.Preflight:

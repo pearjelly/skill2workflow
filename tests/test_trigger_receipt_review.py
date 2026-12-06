@@ -156,7 +156,7 @@ class TriggerReceiptReviewTests(TestCase):
             self.assertEqual(control.list_runs(), [])
 
     def test_lookup_is_single_strict_read_request_and_never_falls_back(self):
-        with patch('skill2workflow.service_client.fetch_workflow_preflight') as preflight, \
+        with patch('skill2workflow.service_client.preflight_workflow') as preflight, \
                 patch('skill2workflow.service_client._request_json', side_effect=ServiceActionError(status_code=404)) as request:
             with self.assertRaises(ServiceActionError):
                 post_workflow_trigger('http://127.0.0.1', Path('/unused/token'), WORKFLOW, 'production',

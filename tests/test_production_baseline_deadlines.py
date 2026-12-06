@@ -1,7 +1,7 @@
 import contextlib
 import io
 from pathlib import Path
-import socket
+import signal
 import subprocess
 import sys
 import tempfile
@@ -10,6 +10,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from scripts import production_baseline_smoke as baseline
+from tests.support.processes import LOOPBACK_CHILD, probe_owned_listener
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,33 +83,9 @@ class BaselineDeadlineTests(TestCase):
         self.assertEqual(output.getvalue(), '')
 
     def test_timed_out_parent_cannot_leave_its_same_group_listener_running(self):
-        child_code = """
-import socket
-import sys
-from pathlib import Path
-
-with socket.socket() as listener:
-    listener.bind(("127.0.0.1", 0))
-    listener.listen()
-    listener.settimeout(8)
-    ready = Path(sys.argv[1])
-    pending = ready.with_suffix(".pending")
-    pending.write_text(str(listener.getsockname()[1]))
-    pending.replace(ready)
-    for expected in (b"ready", b"probe"):
-        connection, _ = listener.accept()
-        with connection:
-            connection.settimeout(3)
-            with connection.makefile("rb") as stream:
-                if stream.read(len(expected)) != expected:
-                    raise RuntimeError("unexpected probe")
-            connection.sendall(b"owned-child-canary")
-            if expected == b"probe":
-                connection.recv(64)
-"""
         parent_code = (
             'import subprocess,sys; '
-            'raise SystemExit(subprocess.run([sys.executable,"-c",sys.argv[1],sys.argv[2]]).returncode)'
+            'raise SystemExit(subprocess.run([sys.executable,"-c",*sys.argv[1:]]).returncode)'
         )
         with tempfile.TemporaryDirectory() as temporary:
             ready = Path(temporary) / 'port'
@@ -131,35 +108,22 @@ with socket.socket() as listener:
                                 self.fail("listener did not become ready")
                             time.sleep(.01)
                         port = int(ready.read_text())
-                        with socket.create_connection(("127.0.0.1", port), timeout=1) as connection:
-                            connection.sendall(b"ready")
-                            with connection.makefile("rb") as stream:
-                                self.assertEqual(stream.read(), b"owned-child-canary")
+                        self.assertTrue(probe_owned_listener(port, b"ready", timeout=1))
                         observed["port"] = port
                         raise subprocess.TimeoutExpired(args[0], timeout)
                     return wait(timeout=timeout)
                 process.wait = controlled_timeout
                 return process
-            connection = None
+            argv = [sys.executable, '-c', parent_code, LOOPBACK_CHILD, str(ready), 'ready', 'probe']
+            with patch.object(baseline.subprocess, 'Popen', side_effect=spawn):
+                result = baseline._run_command(argv, ROOT)
+            self.assertEqual(result, (124, True))
+            self.assertIn('port', observed)
             try:
-                with patch.object(baseline.subprocess, 'Popen', side_effect=spawn):
-                    result = baseline._run_command([sys.executable, '-c', parent_code, child_code, str(ready)], ROOT)
-                self.assertEqual(result, (124, True))
-                self.assertIn('port', observed)
-                try:
-                    connection = socket.create_connection(('127.0.0.1', observed['port']), timeout=1)
-                    connection.sendall(b'probe')
-                    with connection.makefile('rb') as stream:
-                        still_alive = stream.read(len(b'owned-child-canary')) == b'owned-child-canary'
-                except OSError:
-                    still_alive = False
-                self.assertFalse(still_alive, 'timed-out check left its owned listener alive')
-            finally:
-                # The old direct-child-only implementation must not leak its reproduction.
-                if connection is not None:
-                    with contextlib.suppress(OSError):
-                        connection.sendall(b'stop')
-                    connection.close()
+                still_alive = probe_owned_listener(observed['port'], b'probe', timeout=1)
+            except OSError:
+                still_alive = False
+            self.assertFalse(still_alive, 'timed-out check left its owned listener alive')
 
     def test_cleanup_failure_preserves_child_artifacts_and_stops_the_bundle(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -201,7 +165,7 @@ with socket.socket() as listener:
                  patch.object(baseline.os, 'killpg') as stop:
                 with self.assertRaises(baseline._ProcessCleanupError):
                     baseline._run_command(['fixed'], ROOT, timeout_seconds=.1)
-            stop.assert_called_once_with(12345, baseline.signal.SIGKILL)
+            stop.assert_called_once_with(12345, signal.SIGKILL)
             self.assertEqual(process.wait.call_count, 2)
             self.assertEqual(process.wait.call_args.kwargs, {'timeout': 5})
 
@@ -212,7 +176,7 @@ with socket.socket() as listener:
              patch.object(baseline.os, 'killpg') as stop:
             with self.assertRaises(KeyboardInterrupt):
                 baseline._run_command(['fixed'], ROOT)
-        stop.assert_called_once_with(12345, baseline.signal.SIGKILL)
+        stop.assert_called_once_with(12345, signal.SIGKILL)
         self.assertEqual(process.wait.call_args.kwargs, {'timeout': 5})
 
     def test_process_start_consumes_budget_and_late_success_cannot_pass(self):

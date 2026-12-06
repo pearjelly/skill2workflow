@@ -617,9 +617,14 @@ class SqliteRunStore(_SQLiteStore):
         return summaries, counts, len(rows) > limit
 
     def list(self) -> List[RunState]:
+        return list(self.iter_states())
+
+    def iter_states(self):
+        """Hydrate authoritative checkpoints one at a time in a pinned snapshot."""
         with self._snapshot() as connection:
             rows = connection.execute(f"select {_CHECKPOINT_COLUMNS} from runs order by run_id", (MAX_SQLITE_RUN_STATE_BYTES,))
-            return [_checkpoint_from_row(connection, row) for row in rows]
+            for row in rows:
+                yield _checkpoint_from_row(connection, row)
 
     def list_bounded(self, limit: int) -> List[RunState]:
         """Read only the newest bounded run states without loading the full table."""
@@ -1511,17 +1516,18 @@ class SqliteControlStore(_SQLiteStore):
     def _audit_event_type_counts(connection, run_ids: List[str]) -> Dict[str, Dict[str, int]]:
         return _group_event_counts(connection, run_ids, "audit_events", "event_type")
 
-    def snapshot_window(self, limit: int) -> Dict[str, object]:
-        """Read recent registry and audit rows plus totals in one SQLite view."""
-
+    def snapshot_window(self, limit: int, *, include_audit=True) -> Dict[str, object]:
+        """Read the selected registry and optional audit window in one SQL snapshot."""
         with self._snapshot() as db:
             counts = status_counts(db, "workflow_versions")
             workflows = _recent_documents(db, "select record_json from workflow_versions order by published_at desc, record_key desc",
                                           limit, _decode_sqlite_workflow_record)
-            audit_total = db.execute("select count(*) from audit_events").fetchone()[0]
-            audit = _recent_documents(db, "select payload_json from audit_events order by sequence desc", limit, _decode_audit_event)
-        return {"workflow_total": sum(counts.values()), "workflow_status_counts": counts,
-                "workflows": workflows, "audit_total": audit_total, "audit_events": audit}
+            window = {"workflow_total": sum(counts.values()), "workflow_status_counts": counts, "workflows": workflows}
+            if include_audit:
+                window["audit_total"] = db.execute("select count(*) from audit_events").fetchone()[0]
+                window["audit_events"] = _recent_documents(db, "select payload_json from audit_events order by sequence desc",
+                                                           limit, _decode_audit_event)
+            return window
 
     def _initialize(self, workspace=None) -> None:
         self.workflows_dir.mkdir(parents=True, exist_ok=True)

@@ -13,9 +13,10 @@ from pathlib import Path
 from typing import Dict, List, Optional, get_args
 
 from ._cursors import decode_cursor, encode_cursor
+from ._json_values import is_sha256
 from .models import ExecutionStatus
 from .scheduler import DISPATCH_ID_FIELDS, DISPATCH_RESULT_FIELDS, DISPATCH_STATUSES, calendar_fields
-from .persistence.windows import status_inventory
+from .persistence.windows import inventory_metadata, status_inventory
 from ._visit_limit import recorded_visit_limit
 from .control_plane import (
     LocalControlPlane,
@@ -292,15 +293,8 @@ def build_run_list_from_control(
     selected = window["items"]
     status_counts = _fixed_status_counts(window.get("status_counts", {}).items(), _RUN_STATUS_VALUES, _safe_non_negative_int)
     runs = [_safe_run_summary(run) for run in selected if isinstance(run, dict)]
-    return {
-        "schema_version": RUN_LIST_SCHEMA_VERSION,
-        "summary": {
-            "total": total,
-            "status_counts": status_counts,
-        },
-        "runs": runs,
-        "window": {"max_items": max_items, **_window(total, len(runs))},
-    }
+    summary, window = inventory_metadata(runs, total, status_counts, max_items)
+    return {"schema_version": RUN_LIST_SCHEMA_VERSION, "summary": summary, "runs": runs, "window": window}
 
 
 def build_run_page_from_control(
@@ -368,19 +362,12 @@ def _build_run_page(read_page, *, max_items, cursor, status, workflow_id) -> Dic
     if page.get("has_more") and isinstance(page.get("next_cursor"), dict):
         next_cursor = _encode_run_page_cursor(page["next_cursor"])
     total = int(page.get("total", 0))
-    return {
-        "schema_version": RUN_PAGE_SCHEMA_VERSION,
-        "summary": {
-            "total": total,
-            "status_counts": _fixed_status_counts(page.get("status_counts", {}).items(), _RUN_STATUS_VALUES, _safe_non_negative_int),
-        },
-        "filters": {
-            "status": normalized_status,
-            "workflow_id": normalized_workflow_id,
-        },
-        "runs": runs,
-        "window": _page_window(max_items, total, runs, has_more=bool(page.get("has_more")), next_cursor=next_cursor),
-    }
+    counts = _fixed_status_counts(page.get("status_counts", {}).items(), _RUN_STATUS_VALUES, _safe_non_negative_int)
+    summary, window = inventory_metadata(runs, total, counts, max_items,
+                                         has_more=bool(page.get("has_more")), next_cursor=next_cursor)
+    return {"schema_version": RUN_PAGE_SCHEMA_VERSION, "summary": summary,
+            "filters": {"status": normalized_status, "workflow_id": normalized_workflow_id},
+            "runs": runs, "window": window}
 
 
 def build_recurring_schedule_list_from_store(
@@ -460,16 +447,10 @@ def build_recurring_schedule_dispatch_page_from_store(
     next_cursor = ""
     if has_more:
         next_cursor = _encode_dispatch_page_cursor(page.get("next_cursor"))
-    return {
-        "schema_version": RECURRING_SCHEDULE_DISPATCH_PAGE_SCHEMA_VERSION,
-        "schedule_id": normalized_schedule_id,
-        "summary": {
-            "total": total,
-            "status_counts": _dispatch_counts(page.get("status_counts", {})),
-        },
-        "dispatches": projected,
-        "window": _page_window(max_items, total, projected, has_more=has_more, next_cursor=next_cursor),
-    }
+    summary, window = inventory_metadata(projected, total, _dispatch_counts(page.get("status_counts", {})),
+                                         max_items, has_more=has_more, next_cursor=next_cursor)
+    return {"schema_version": RECURRING_SCHEDULE_DISPATCH_PAGE_SCHEMA_VERSION, "schedule_id": normalized_schedule_id,
+            "summary": summary, "dispatches": projected, "window": window}
 
 
 def _safe_dispatch_summary(record: Dict[str, object]) -> Dict[str, object]:
@@ -510,7 +491,7 @@ def build_workflow_inventory_from_control(
 
     _validate_limit(max_items, MAX_WORKFLOW_INVENTORY_ITEMS, "max_items")
 
-    window = control.store.snapshot_window(max_items)
+    window = control.store.snapshot_window(max_items, include_audit=False)
     total = int(window["workflow_total"])
     selected = window["workflows"]
     raw_counts = window["workflow_status_counts"]
@@ -524,59 +505,24 @@ def build_workflow_inventory_from_control(
         workflow_id = _inventory_reference(record.get("workflow_id"), "workflow_id")
         version = _inventory_reference(record.get("version"), "version")
         checksum = record.get("checksum")
-        if (
-            not isinstance(checksum, str)
-            or len(checksum) != 64
-            or any(char not in "0123456789abcdef" for char in checksum)
-        ):
+        if not is_sha256(checksum):
             raise ValueError("workflow inventory checksum is invalid")
         status = record.get("status")
         status = status if status in {"published", "deprecated"} else "other"
         aliases = record.get("aliases", [])
         if not isinstance(aliases, list) or len(aliases) > 16:
             raise ValueError("workflow inventory aliases are invalid")
-        normalized_aliases = []
-        for alias in aliases:
-            if not isinstance(alias, str) or not alias or len(alias) > 64:
-                raise ValueError("workflow inventory alias is invalid")
-            if any(
-                ord(char) < 0x20
-                or ord(char) == 0x7F
-                or char not in "abcdefghijklmnopqrstuvwxyz0123456789._-"
-                for char in alias
-            ):
-                raise ValueError("workflow inventory alias is invalid")
-            normalized_aliases.append(alias)
-        versions.append(
-            {
-                "workflow_id": workflow_id,
-                "version": version,
-                "status": status,
-                "aliases": sorted(set(normalized_aliases)),
-                "checksum": checksum,
-            }
-        )
+        if any(not isinstance(alias, str) or not re.fullmatch(r"[a-z0-9._-]{1,64}", alias) for alias in aliases):
+            raise ValueError("workflow inventory alias is invalid")
+        versions.append({"workflow_id": workflow_id, "version": version, "status": status,
+                         "aliases": sorted(set(aliases)), "checksum": checksum})
 
-    return {
-        "schema_version": WORKFLOW_INVENTORY_SCHEMA_VERSION,
-        "summary": {
-            "total": total,
-            "status_counts": status_counts,
-        },
-        "versions": versions,
-        "window": {"max_items": max_items, **_window(total, len(versions))},
-    }
+    summary, window = inventory_metadata(versions, total, status_counts, max_items)
+    return {"schema_version": WORKFLOW_INVENTORY_SCHEMA_VERSION, "summary": summary, "versions": versions, "window": window}
 
 
 def _inventory_reference(value: object, field: str) -> str:
-    if not isinstance(value, str) or not value or len(value) > 128:
-        raise ValueError(f"workflow inventory {field} is invalid")
-    if any(
-        ord(char) < 0x20
-        or ord(char) == 0x7F
-        or char in {"/", "?", "#"}
-        for char in value
-    ):
+    if not isinstance(value, str) or not re.fullmatch(r"[^\x00-\x1f\x7f/?#]{1,128}", value):
         raise ValueError(f"workflow inventory {field} is invalid")
     return value
 

@@ -4,6 +4,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 from contextlib import contextmanager, redirect_stdout, redirect_stderr
 from io import StringIO
+from types import SimpleNamespace
 import json
 import os
 import socket
@@ -209,7 +210,7 @@ class ReleasePreflightTests(TestCase):
 
         process.wait.side_effect = wait
         selector = Mock()
-        selector.select.return_value = [(None, None)]
+        selector.select.return_value = [(SimpleNamespace(fileobj=process.stdout, data="stdout"), None)]
         with TemporaryDirectory() as tmp, patch('scripts.release_preflight.time.monotonic', side_effect=[0, .1, .5, 1.1]), \
              patch('scripts.release_preflight.subprocess.Popen', return_value=process) as launch, \
              patch('scripts.release_preflight.selectors.DefaultSelector', return_value=selector), \
@@ -278,7 +279,8 @@ class ReleasePreflightTests(TestCase):
 
         class Selector:
             def register(self, *args): pass
-            def select(self, timeout=None): return [(None, None)]
+            def select(self, timeout=None): return [(SimpleNamespace(fileobj=reader, data="stdout"), None)]
+            def unregister(self, stream): pass
             def close(self): pass
         with TemporaryDirectory() as tmp, patch('scripts.release_preflight.subprocess.Popen', return_value=Process()), \
              patch('scripts.release_preflight.selectors.DefaultSelector', return_value=Selector()), \

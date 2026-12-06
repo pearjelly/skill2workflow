@@ -23,6 +23,8 @@ from scripts.skill2workflow_testing.service import (
     wait_until_ready as _wait_ready,
 )
 from scripts.skill2workflow_testing._smoke_workspace import prepare_smoke_workspace, smoke_workspace_session
+from scripts.skill2workflow_testing.process import process_groups_available as _package_process_groups_available
+from scripts.skill2workflow_testing.process import pipe_chunks, remaining_budget, stop_owned_group
 from scripts import _wheel_build
 from scripts.quickstart_input_smoke import require_input_checks
 from scripts.smoke_http_fixture import LoopbackPeer
@@ -126,22 +128,8 @@ class _PackageDiagnostics:
             raise RuntimeError('quickstart package diagnostic capture failed') from None
 
 
-def _package_process_groups_available() -> bool:
-    return os.name == 'posix' and callable(getattr(os, 'killpg', None))
-
-
-def _stop_package_process(process) -> None:
-    """Stop only the owned group while its leader is still unreaped."""
-    try:
-        if type(process.pid) is not int or process.pid <= 1 or process.returncode is not None:
-            raise _PackageCleanupError()
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait(timeout=PACKAGE_PROCESS_REAP_TIMEOUT_SECONDS)
-    except BaseException:
-        raise _PackageCleanupError() from None
+def _stop_package_process(process):
+    stop_owned_group(process, PACKAGE_PROCESS_REAP_TIMEOUT_SECONDS, _PackageCleanupError)
 
 
 def _run_package_qualification(repo_root: Path, package_work: Path, *, diagnostic_dir=None):
@@ -183,28 +171,18 @@ def _run_package_qualification(repo_root: Path, package_work: Path, *, diagnosti
 
 
 def _capture_package_streams(process, selector, command, deadline, diagnostics):
-    selector.register(process.stdout, selectors.EVENT_READ, 'stdout')
-    selector.register(process.stderr, selectors.EVENT_READ, 'stderr')
+    streams = {'stdout': process.stdout}
+    if diagnostics is not None:
+        streams['stderr'] = process.stderr
     captured = bytearray()
-    open_streams = 2
-    while open_streams:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise subprocess.TimeoutExpired(command, PACKAGE_QUALIFICATION_TIMEOUT_SECONDS)
-        events = selector.select(remaining)
-        if not events:
-            raise subprocess.TimeoutExpired(command, PACKAGE_QUALIFICATION_TIMEOUT_SECONDS)
-        for key, _ in events:
-            chunk = os.read(key.fileobj.fileno(), 65536)
-            if not chunk:
-                selector.unregister(key.fileobj)
-                open_streams -= 1
-            elif key.data == 'stderr':
-                diagnostics.record(chunk)
-            elif len(captured) + len(chunk) > PACKAGE_REPORT_MAX_BYTES:
-                raise RuntimeError('quickstart wheel qualification report exceeds byte limit')
-            else:
-                captured.extend(chunk)
+    for label, chunk in pipe_chunks(selector, streams, command, deadline,
+                                    PACKAGE_QUALIFICATION_TIMEOUT_SECONDS, chunk_size=65536):
+        if label == 'stderr':
+            diagnostics.record(chunk)
+        elif len(captured) + len(chunk) > PACKAGE_REPORT_MAX_BYTES:
+            raise RuntimeError('quickstart wheel qualification report exceeds byte limit')
+        else:
+            captured.extend(chunk)
     return captured
 
 
@@ -225,31 +203,14 @@ def _run_package_process(repo_root, package_work, deadline, diagnostics):
             raise RuntimeError('quickstart wheel qualification could not start') from None
         raise
     selector = None
-    captured = bytearray()
     try:
         selector = selectors.DefaultSelector()
-        if diagnostics is not None:
-            captured = _capture_package_streams(process, selector, command, deadline, diagnostics)
-        else:
-            selector.register(process.stdout, selectors.EVENT_READ)
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not selector.select(remaining):
-                    raise subprocess.TimeoutExpired(command, PACKAGE_QUALIFICATION_TIMEOUT_SECONDS)
-                chunk = os.read(process.stdout.fileno(), 65536)
-                if not chunk:
-                    break
-                if len(captured) + len(chunk) > PACKAGE_REPORT_MAX_BYTES:
-                    raise RuntimeError('quickstart wheel qualification report exceeds byte limit')
-                captured.extend(chunk)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise subprocess.TimeoutExpired(command, PACKAGE_QUALIFICATION_TIMEOUT_SECONDS)
-        returncode = process.wait(timeout=remaining)
+        captured = _capture_package_streams(process, selector, command, deadline, diagnostics)
+        returncode = process.wait(timeout=remaining_budget(deadline, command, PACKAGE_QUALIFICATION_TIMEOUT_SECONDS))
         if time.monotonic() >= deadline:
             raise subprocess.TimeoutExpired(command, PACKAGE_QUALIFICATION_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
-        # Do not signal a potentially reused group ID after the leader was reaped.
+        # A reaped leader cannot safely identify a process group for cleanup.
         _stop_package_process(process)
         raise _PackageTimeoutError() from None
     except BaseException:

@@ -1,4 +1,4 @@
-import { ErrorNotice } from "./feedback";
+import { ActionButtons, ErrorNotice } from "./feedback";
 import { useAction } from "./use-action";
 import { useRef, useState } from "preact/hooks";
 import { downloadJson, request, ServiceReplyError } from "./client";
@@ -127,30 +127,18 @@ export function Documents({
           Load example
         </button>
         <FilePicker label="Open DSL or SKILL.md" accept=".json,.md" disabled={busy || disabled} open={open} />
-        <button disabled={!workflow || disabled || busy} onClick={() => save()}>
-          Save DSL
-        </button>
-        <button
-          disabled={!workflow || disabled || busy}
-          onClick={() => save(true)}
-        >
-          Save graph
-        </button>
+        <ActionButtons disabled={!workflow || disabled || busy} actions={[
+          ["Save DSL", () => save()], ["Save graph", () => save(true)],
+        ]} />
       </div>
       <ErrorNotice error={error} />
       {candidate && (
         <div class="studio-viewbar">
           <span>{candidate.reason}</span>
-          <button
-            onClick={() => {
-              onLoad(candidate.draft);
-              setCandidate(null);
-            }}
-            disabled={disabled}
-          >
-            {candidate.recover ? "Open embedded DSL" : "Replace draft"}
-          </button>
-          <button onClick={() => setCandidate(null)}>Keep current draft</button>
+          <ActionButtons actions={[
+            [candidate.recover ? "Open embedded DSL" : "Replace draft", () => { onLoad(candidate.draft); setCandidate(null); }, disabled],
+            ["Keep current draft", () => setCandidate(null)],
+          ]} />
         </div>
       )}
     </section>

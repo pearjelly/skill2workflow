@@ -35,11 +35,18 @@ def _where(predicates):
     return " where " + " and ".join(predicates) if predicates else ""
 
 
+def inventory_metadata(items, total, counts, limit, **continuation):
+    """Describe the full population and the selected rows for list and cursor inventories."""
+    summary = {"total": total, "status_counts": counts}
+    window = {"max_items": limit, "total": total, "returned": len(items)}
+    window.update(continuation or {"truncated": len(items) < total})
+    return summary, window
+
+
 def status_inventory(version, collection, items, *, total, counts, limit, **scope):
     """Build a bounded inventory after its caller applies the appropriate field disclosure rules."""
-    return {"schema_version": version, **scope, collection: items,
-            "summary": {"total": total, "status_counts": counts},
-            "window": {"max_items": limit, "total": total, "returned": len(items), "truncated": len(items) < total}}
+    summary, window = inventory_metadata(items, total, counts, limit)
+    return {"schema_version": version, **scope, collection: items, "summary": summary, "window": window}
 
 
 def status_page(connection, *, table, columns, order, limit, before, label, decode,

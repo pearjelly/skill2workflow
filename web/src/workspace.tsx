@@ -51,6 +51,8 @@ function Workspace() {
     [preview, setPreview] = useState<{report: unknown} | {error: string} | null>(null);
   const check = useAction(), inputFile = useAction();
   const busy = acting || check.busy;
+  const draftLocked = busy || draft !== null;
+  const hasUnsavedEdits = edited || draft !== null;
   const [role, setRole] = useState<WorkspaceRole>(null);
   const needsAccess = tab === "Control plane" || review !== null;
   useResource<WorkspaceAccess>(needsAccess ? "/api/v1/workspace-access" : null,
@@ -105,14 +107,14 @@ function Workspace() {
   }
   useEffect(() => {
     const guard = (event: BeforeUnloadEvent) => {
-      if (edited || draft !== null) {
+      if (hasUnsavedEdits) {
         event.preventDefault();
         event.returnValue = "";
       }
     };
     window.addEventListener("beforeunload", guard);
     return () => window.removeEventListener("beforeunload", guard);
-  }, [edited, draft]);
+  }, [hasUnsavedEdits]);
   useReads([tab, workflow], setError, (signal, receive) => {
     if (tab !== "Topology" || !workflow) return;
     const timer = setTimeout(() => {
@@ -167,7 +169,7 @@ function Workspace() {
     setSelected(id);
   }
   function connect(id: string, port: string, to: string) {
-    if (workflow && draft === null && !busy) {
+    if (workflow && !draftLocked) {
       try {
         edit(setTransition(workflow, id, port, to));
       } catch (e) {
@@ -211,8 +213,8 @@ function Workspace() {
       {tab === "Topology" && (
         <Documents
           workflow={workflow}
-          dirty={edited}
-          disabled={busy || draft !== null}
+          dirty={hasUnsavedEdits}
+          disabled={draftLocked}
           onLoad={load}
           onSave={() => setEdited(false)}
         />
@@ -233,7 +235,7 @@ function Workspace() {
           <div class="studio-workspace">
             <section class="studio-canvas">
               <div class="studio-viewbar">
-                <Select label="DSL version" value={workflow.schema_version} disabled={busy || draft !== null}
+                <Select label="DSL version" value={workflow.schema_version} disabled={draftLocked}
                       options={Object.keys(nodeTypes)} change={schema_version => {
                         edit({ ...workflow, schema_version });
                         setKind("step");
@@ -241,7 +243,7 @@ function Workspace() {
                 <Select aria-label="New node type" value={kind} change={setKind}
                     options={nodeTypes[workflow.schema_version] ?? []} />
                 <button
-                  disabled={busy || draft !== null}
+                  disabled={draftLocked}
                   onClick={() => {
                     if (workflow.nodes.length >= 1000) {
                       setError("The canvas supports up to 1,000 nodes.");
@@ -254,7 +256,7 @@ function Workspace() {
                 >
                   Add node
                 </button>
-                <Select label="Entry" value={workflow.entry} disabled={busy || draft !== null} placeholder="Select entry"
+                <Select label="Entry" value={workflow.entry} disabled={draftLocked} placeholder="Select entry"
                     options={entries} change={entry => edit({ ...workflow, entry })} />
               </div>
               <WorkflowGraph
@@ -282,10 +284,10 @@ function Workspace() {
                     <h2>{node.title}</h2>
                     <code>{node.type}</code>
                   </header>
-                  <TextField label="Title" value={node.title} disabled={busy || draft !== null}
+                  <TextField label="Title" value={node.title} disabled={draftLocked}
                     change={title => edit(replaceNode(workflow, {...node, title}))} />
                   {ports(node).map(([port, to]) => (
-                    <Select key={port} label={port} aria-label={port + " target"} value={to} disabled={busy || draft !== null}
+                    <Select key={port} label={port} aria-label={port + " target"} value={to} disabled={draftLocked}
                       placeholder="Disconnected" options={targets} change={target => connect(node.id, port, target)} />
                   ))}
                   <details>
@@ -293,7 +295,7 @@ function Workspace() {
                     <JsonDraft {...draftField} value={node} apply={applyConfig} />
                   </details>
                   <button
-                    disabled={busy || draft !== null}
+                    disabled={draftLocked}
                     onClick={() => {
                       edit(removeNode(workflow, node.id));
                       setSelected("");
@@ -321,7 +323,7 @@ function Workspace() {
                     inputFile.read(() => readFile(file, 1, "JSON input"), changeInput, e => setError(message(e)));
                   }} />
                 <button
-                  disabled={busy || !validation?.valid || draft !== null}
+                  disabled={draftLocked || !validation?.valid}
                   onClick={checkInput}
                 >
                   Check input
@@ -345,7 +347,7 @@ function Workspace() {
                   </>
                 ) : (
                   <button
-                    disabled={busy || draft !== null || !validation?.valid}
+                    disabled={draftLocked || !validation?.valid}
                     onClick={release}
                   >
                     Review publication
