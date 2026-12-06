@@ -22,6 +22,21 @@ from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES
 
 
 class RecurringScheduleContractTests(TestCase):
+    def test_restart_smoke_waits_for_the_first_new_dispatch_to_settle(self):
+        from scripts import recurring_scheduler_smoke as smoke
+
+        prior = {"dispatch_id": "prior", "status": "completed"}
+        early = {"dispatch_id": "first-new", "status": "claimed"}
+        later = {"dispatch_id": "second-new", "status": "completed"}
+        for outcome in ("completed", "failed", "uncertain"):
+            with self.subTest(outcome=outcome), TemporaryDirectory() as tmp:
+                settled = {**early, "status": outcome}
+                with patch.object(smoke, "RecurringScheduleStore") as store:
+                    read = store.return_value.list_dispatches
+                    read.side_effect = [[prior, early, later], [prior, settled, later]]
+                    self.assertEqual(smoke._wait_for_first_dispatch(Path(tmp), {"prior"}), settled)
+                    self.assertEqual(read.call_count, 2)
+
     def test_normalize_recurring_schedule_has_explicit_recovery_semantics(self):
         schedule = normalize_recurring_schedule_definition(_recurring_definition())
 

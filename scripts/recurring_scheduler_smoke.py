@@ -73,7 +73,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
     active = _start_service(first_config)
     try:
         _wait_for_readiness(first_port, active, expected_status=200)
-        first_dispatches = _wait_for_dispatches(state_dir, minimum=1)
+        first_record = _wait_for_first_dispatch(state_dir)
     finally:
         graceful_exits.append(_stop_service(active))
 
@@ -84,12 +84,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
     standby = None
     try:
         _wait_for_readiness(first_port, restarted, expected_status=200)
-        recovered_dispatches = _wait_for_dispatches(
-            state_dir, minimum=len(prior_ids) + 1
-        )
-        # A delayed readiness observation can see ordinary ticks after recovery.
-        # The earliest new row is the one that must account for the missed ticks.
-        recovered_record = next(row for row in recovered_dispatches if row["dispatch_id"] not in prior_ids)
+        recovered_record = _wait_for_first_dispatch(state_dir, prior_ids)
 
         standby = _start_service(standby_config)
         _wait_for_health(standby_port, standby)
@@ -107,7 +102,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
     final_dispatches = RecurringScheduleStore(state_dir).list_dispatches(SCHEDULE_ID)
     return {
         "checks": {
-            "recurring_dispatch": len(first_dispatches) >= 1,
+            "recurring_dispatch": first_record["status"] == "completed",
             "restart_recovery": recovered_record["status"] == "completed",
             "latest_missed_run_coalesced": int(recovered_record["coalesced_occurrences"]) >= 1,
             "single_owner_readiness": standby_before == 503,
@@ -166,12 +161,14 @@ def _stop_service(process) -> int:
     return stop_service(process)[0]
 
 
-def _wait_for_dispatches(state_dir: Path, minimum: int):
+def _wait_for_first_dispatch(state_dir: Path, prior_ids=()):
+    """Wait for the first new occurrence even when a later dispatch settles first."""
     deadline = time.monotonic() + 6
     while time.monotonic() < deadline:
         records = RecurringScheduleStore(state_dir).list_dispatches(SCHEDULE_ID)
-        if len(records) >= minimum and records[-1]["status"] == "completed":
-            return records
+        record = next((row for row in records if row["dispatch_id"] not in prior_ids), None)
+        if record is not None and record["status"] != "claimed":
+            return record
         time.sleep(0.05)
     raise RuntimeError("recurring dispatch timed out")
 
