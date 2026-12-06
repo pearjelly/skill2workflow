@@ -5,7 +5,6 @@ from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
 
 from skill2workflow.authoring_artifacts import create_authoring_artifacts, preflight_authoring_repair, repair_authoring_artifacts, verify_authoring_artifacts
 from skill2workflow.cli import main
@@ -13,6 +12,7 @@ from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.parser import parse_skill_text
 from tests import test_ui as ui_tests
 from tests.support.cli import invoke_cli
+from tests.support.smoke import assert_installed_receipts
 
 
 ERROR = 'Invalid Skill workflow version declaration'
@@ -25,16 +25,11 @@ class SkillWorkflowVersionTests(TestCase):
         checks = {name: True for name in ('compile', 'artifacts', 'repair', 'bundles', 'publication',
                                          'immutable_conflict', 'pinned_runs', 'quickstart', 'ui', 'invalid_source')}
         complete = {'ok': True, 'installed': True, 'checks': checks}
-        cases = [complete, {}, dict(complete, installed=False), dict(complete, installed=1), dict(complete, ok=1)]
+        cases = [{}, dict(complete, installed=False), dict(complete, installed=1), dict(complete, ok=1)]
         cases += [dict(complete, checks=dict(checks, **{name: False})) for name in checks]
         cases += [dict(complete, checks=dict(checks, compile=1)), dict(complete, checks={})]
-        for result in cases:
-            with patch('scripts.package_smoke._run', return_value=json.dumps(result)):
-                if result is complete:
-                    self.assertTrue(package_smoke._qualify_installed_skill_versions(Path('/repo'), Path('/cli'), Path('/isolated')))
-                else:
-                    with self.assertRaises(RuntimeError):
-                        package_smoke._qualify_installed_skill_versions(Path('/repo'), Path('/cli'), Path('/isolated'))
+        assert_installed_receipts(self, package_smoke._qualify_installed_skill_versions, complete, cases,
+                                 root='/repo', cli='/cli', cwd='/isolated')
 
     def test_input_contract_and_version_declarations_coexist_without_inference_or_line_shifts(self):
         marker = '<!-- skill2workflow: workflow_version approval-verify -->'

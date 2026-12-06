@@ -311,13 +311,13 @@ def list_state_backups(
     validate_limit(limit, MAX_BACKUP_LIST_ITEMS, "backup list limit")
     if scan_limit is not None and (isinstance(scan_limit, bool) or not isinstance(scan_limit, int) or scan_limit < 1):
         raise ValueError("backup scan limit must be a positive integer")
-    return _inventory_report(parent_dir, limit, LocalBackupInventory, BACKUP_LIST_SCHEMA_VERSION, scan_limit=scan_limit)
+    return _inventory_report(parent_dir, limit, LocalBackupInventory, BACKUP_LIST_SCHEMA_VERSION, scan_limit=scan_limit).model_dump()
 
 
 def build_remote_backup_inventory(parent_dir: Path, max_items: int = MAX_REMOTE_BACKUP_INVENTORY_ITEMS) -> Dict[str, object]:
     """Return newest-first backup metadata without exporting operator-chosen names."""
     _remote_limit(max_items, MAX_REMOTE_BACKUP_INVENTORY_ITEMS, "remote backup inventory")
-    return _inventory_report(parent_dir, max_items, BackupInventory, REMOTE_BACKUP_INVENTORY_SCHEMA_VERSION)
+    return _inventory_report(parent_dir, max_items, BackupInventory, REMOTE_BACKUP_INVENTORY_SCHEMA_VERSION).model_dump()
 
 
 def build_remote_backup_inventory_page(
@@ -326,7 +326,7 @@ def build_remote_backup_inventory_page(
     """Seek by a normalized ordering timestamp and a digest of the private backup name."""
     _remote_limit(max_items, MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS, "remote backup inventory page")
     return _inventory_report(parent_dir, max_items, BackupPage, REMOTE_BACKUP_INVENTORY_PAGE_SCHEMA_VERSION,
-                             before=_decode_remote_backup_inventory_cursor(cursor))
+                             before=_decode_remote_backup_inventory_cursor(cursor)).model_dump()
 
 
 def _remote_limit(limit, maximum, label):
@@ -334,7 +334,7 @@ def _remote_limit(limit, maximum, label):
         raise ValueError(f"{label} max_items must be an integer from 1 through {maximum}")
 
 
-def _inventory_report(parent_dir, limit, model, version, *, scan_limit=None, before=None):
+def _inventory_report(parent_dir, limit, model, version, *, scan_limit=None, before=None, complete_only=False):
     paged = model is BackupPage
     total, selected = _select_backups(parent_dir, limit + int(paged), scan_limit=scan_limit, paged=paged, before=before)
     has_more = len(selected) > limit
@@ -343,7 +343,9 @@ def _inventory_report(parent_dir, limit, model, version, *, scan_limit=None, bef
     backups = []
     ordered = reversed(rows) if local else rows
     for _, path, metadata, signature in ordered:
-        item = _checked_backup_item(path, metadata, signature)
+        # A blocked retention plan exposes only its window; preserve name and
+        # metadata admission without opening payloads that cannot enter the plan.
+        item = metadata.copy() if complete_only and total > limit else _checked_backup_item(path, metadata, signature)
         if local:
             item["name"] = path.name
         backups.append(item)
@@ -353,7 +355,7 @@ def _inventory_report(parent_dir, limit, model, version, *, scan_limit=None, bef
         window.update(total=total, has_more=has_more, next_cursor=next_cursor)
     else:
         window["truncated"] = len(rows) < total
-    return model(schema_version=version, status="ok", total=total, backups=backups, window=window).model_dump()
+    return model(schema_version=version, status="ok", total=total, backups=backups, window=window)
 
 
 def _select_backups(parent_dir, limit, *, scan_limit=None, paged=False, before=None):
@@ -425,86 +427,51 @@ def normalize_backup_retention_policy(policy: object) -> Dict[str, object]:
     return normalize(policy, BACKUP_POLICY)
 
 
-def build_backup_retention_plan(
-    parent_dir: Path,
-    policy: object,
-    limit: int = MAX_BACKUP_LIST_ITEMS,
-) -> Dict[str, object]:
-    """Return a bounded, read-only plan for expiring old valid backups."""
+def build_backup_retention_plan(parent_dir: Path, policy: object, limit: int = MAX_BACKUP_LIST_ITEMS) -> Dict[str, object]:
+    """Return a bounded, read-only plan including the named local decisions."""
+    return _backup_plan(parent_dir, policy, limit, LocalBackupPlan, BACKUP_RETENTION_PLAN_SCHEMA_VERSION)
 
+
+def build_remote_backup_retention_plan(parent_dir: Path, policy: object, limit: int = MAX_BACKUP_LIST_ITEMS) -> Dict[str, object]:
+    """Return only aggregate counts and byte totals from the same decisions."""
+    return _backup_plan(parent_dir, policy, limit, BackupRetentionPlan, REMOTE_BACKUP_RETENTION_PLAN_SCHEMA_VERSION)
+
+
+def _backup_plan(parent_dir, policy, limit, model, version):
     validate_limit(limit, MAX_BACKUP_LIST_ITEMS, "backup list limit")
     normalized = normalize_backup_retention_policy(policy)
-    # Retention planning fails closed once the fixed inventory budget is
-    # exceeded.  Stop enumerating after the first over-budget directory so a
-    # remote request cannot spend unbounded time walking a hostile or simply
-    # overgrown backup parent before returning the already-determined block.
-    inventory = list_state_backups(parent_dir, limit=limit, scan_limit=limit)
-    base = {
-        "schema_version": BACKUP_RETENTION_PLAN_SCHEMA_VERSION,
-        "storage": "filesystem",
-        "policy_sha256": canonical_json_checksum(normalized),
-        **normalized["retention"],
-        "inventory": inventory["window"],
-        "candidates": [],
-        "preserved": [],
-    }
-    if inventory["window"]["truncated"]:
-        return LocalBackupPlan(
-            **base, status="blocked", blocking_reasons=["inventory_truncated"],
-            summary=dict.fromkeys(BackupPlanCounts.model_fields),
-        ).model_dump()
-
-    backups = inventory["backups"]
-    timestamps = {item["name"]: utc_timestamp(item["created_at"]) for item in backups if item["status"] == "valid"}
-    newest = heapq.nlargest(base["minimum_keep"], timestamps, key=lambda name: (timestamps[name], name))
-    protected = set(newest)
-    candidates, preserved = base["candidates"], base["preserved"]
-    for item in sorted(backups, key=lambda row: (row["created_at"], row["name"])):
-        name = item["name"]
-        entry = {field: item[field] for field in ("name", "status", "created_at", "total_bytes")}
-        if name not in timestamps:
-            reason = "invalid_backup"
-        elif name in protected:
-            reason = "minimum_keep"
-        elif timestamps[name] < base["expire_before"]:
-            candidates.append({**entry, "reason": "expired_beyond_minimum_keep"})
-            continue
-        else:
-            reason = "newer_than_expire_before"
-        preserved.append({**entry, "reason": reason})
-
-    return LocalBackupPlan.model_validate({
-        **base,
-        "status": "ready",
-        "blocking_reasons": [],
-        "summary": {
-            "valid_backups": len(timestamps),
-            "invalid_backups": len(backups) - len(timestamps),
-            "eligible_backups": len(candidates),
-            "eligible_bytes": sum(item["total_bytes"] for item in candidates),
-            "preserved_backups": len(preserved),
-            "preserved_bytes": sum(item["total_bytes"] for item in preserved),
-        },
-    }).model_dump()
-
-
-def build_remote_backup_retention_plan(
-    parent_dir: Path,
-    policy: object,
-    limit: int = MAX_BACKUP_LIST_ITEMS,
-) -> Dict[str, object]:
-    """Return a redacted aggregate backup-expiration plan for remote operators.
-
-    The local plan intentionally includes operator-chosen backup names so a
-    shell operator can act on a specific set.  The service projection keeps
-    only policy, completeness, counts, and byte totals; names, paths, and
-    per-backup reasons never cross the authenticated service boundary.
-    """
-
-    plan = build_backup_retention_plan(parent_dir, policy, limit=limit)
-    public = {field: plan[field] for field in BackupRetentionPlan.model_fields}
-    public["schema_version"] = REMOTE_BACKUP_RETENTION_PLAN_SCHEMA_VERSION
-    return BackupRetentionPlan.model_validate(public).model_dump()
+    settings = normalized["retention"]
+    inventory = _inventory_report(parent_dir, limit, LocalBackupInventory, BACKUP_LIST_SCHEMA_VERSION,
+                                  scan_limit=limit, complete_only=True)
+    window = inventory.window
+    blocked = window.truncated
+    summary = dict.fromkeys(BackupPlanCounts.model_fields, None if blocked else 0)
+    details = {"candidates": [], "preserved": []} if model is LocalBackupPlan else {}
+    if not blocked:
+        # The local inventory is already ordered by UTC timestamp, then name.
+        for item in reversed(inventory.backups):
+            valid = item.status == "valid"
+            if not valid:
+                reason = "invalid_backup"
+            elif summary["valid_backups"] < settings["minimum_keep"]:
+                reason = "minimum_keep"
+            elif utc_timestamp(item.created_at) < settings["expire_before"]:
+                reason = "expired_beyond_minimum_keep"
+            else:
+                reason = "newer_than_expire_before"
+            eligible = reason == "expired_beyond_minimum_keep"
+            group = "eligible" if eligible else "preserved"
+            summary["valid_backups" if valid else "invalid_backups"] += 1
+            summary[group + "_backups"] += 1
+            summary[group + "_bytes"] += item.total_bytes
+            if details:
+                entry = {"name": item.name, "status": item.status, "created_at": item.created_at, "total_bytes": item.total_bytes}
+                details["candidates" if eligible else "preserved"].append({**entry, "reason": reason})
+        for entries in details.values():
+            entries.sort(key=lambda row: (row["created_at"], row["name"]))
+    return model(schema_version=version, status="blocked" if blocked else "ready", storage="filesystem",
+                 policy_sha256=canonical_json_checksum(normalized), **settings, inventory=window.model_dump(), summary=summary,
+                 blocking_reasons=["inventory_truncated"] if blocked else [], **details).model_dump()
 
 
 def restore_state_backup(backup_dir: Path, state_dir: Path, *, require_clean_run_audit: bool = False) -> Dict[str, object]:

@@ -114,10 +114,21 @@ class StateExchangeTests(TestCase):
             raw = json.dumps(state).encode()
             original = legacy/"runs"/(state["run_id"] + ".json")
             original.write_bytes(raw)
+            shown = StringIO()
+            with redirect_stdout(shown):
+                self.assertEqual(main(["show", state["run_id"], "--storage", "json", "--state-dir", str(legacy)]), 0)
+            self.assertEqual(json.loads(shown.getvalue()), state)
+            self.assertEqual(sorted(path.name for path in legacy.iterdir()), ["runs"])
             for selector in ("sqlite", "json"):
                 with self.assertRaisesRegex(ValueError, "state import-json"):
                     LocalControlPlane(legacy, storage=selector)
             import_json(legacy, out)
             self.assertEqual(LocalControlPlane(out, storage="sqlite").get_run(state["run_id"]), state)
+            (out / "runs").mkdir()
+            (out / "runs" / original.name).write_text(json.dumps({**state, "status": "failed"}), encoding="utf-8")
+            shown = StringIO()
+            with redirect_stdout(shown):
+                self.assertEqual(main(["show", state["run_id"], "--storage", "json", "--state-dir", str(out)]), 0)
+            self.assertEqual(json.loads(shown.getvalue()), state)
             self.assertEqual(original.read_bytes(), raw)
             self.assertFalse(list(legacy.glob("*.sqlite3")))

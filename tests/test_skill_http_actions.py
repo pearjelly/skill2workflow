@@ -13,6 +13,7 @@ from skill2workflow.connectors import ConnectorRuntime
 from skill2workflow.credentials import StaticCredentialProvider
 from skill2workflow.executor import LocalExecutor
 from skill2workflow.parser import parse_skill_text
+from tests.support.review import HTTP_CREDENTIALS, HTTP_SEND, no_calls
 from tests.support.workflows import assert_skill_http_scheme_rules, assert_skill_http_target_rules
 
 
@@ -49,7 +50,7 @@ class SkillHttpActionTests(TestCase):
 
     def test_selected_sections_compile_typed_action_without_inference_or_io(self):
         for section in ('Checklist', 'Workflow', 'Steps'):
-            with self.subTest(section=section), patch('skill2workflow.connectors._open_http_request') as transport, patch('skill2workflow.connectors._apply_http_credentials') as credentials:
+            with self.subTest(section=section), no_calls(HTTP_SEND, HTTP_CREDENTIALS):
                 ir = parse_skill_text('## ' + section + '\n1. **提交请求** — 创建记录 ' + declaration() + '\n')
                 original = copy.deepcopy(ir)
                 workflow = compile_ir_to_workflow(ir)
@@ -65,8 +66,6 @@ class SkillHttpActionTests(TestCase):
                 self.assertEqual(node['metadata']['source']['section'], section)
                 self.assertEqual(validate_workflow(workflow), [])
                 self.assertEqual(ir, original)
-                transport.assert_not_called()
-                credentials.assert_not_called()
 
     def test_response_retention_is_explicit_and_bindings_are_copied(self):
         for mode in ('full', 'metadata'):

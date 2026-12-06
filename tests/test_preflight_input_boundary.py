@@ -11,6 +11,7 @@ from skill2workflow.preflight import build_workflow_preflight
 from skill2workflow.service_client import fetch_workflow_preflight
 from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES, normalize_trigger_input
 from tests.support.cli import invoke_cli
+from tests.support.smoke import assert_installed_receipts
 
 
 SKILL = "---\nname: input-boundary\n---\n## Steps\n1. Review <!-- skill2workflow: human_gate -->\n2. Finish\n"
@@ -33,24 +34,12 @@ class PreflightInputBoundaryTests(TestCase):
         from scripts.preflight_input_boundary_smoke import CHECKS
 
         complete = {"ok": True, "installed": True, "checks": {name: True for name in CHECKS}}
-        for result in (
-            complete,
-            dict(complete, installed=False),
-            dict(complete, checks={}),
+        rejected = (
+            dict(complete, installed=False), dict(complete, checks={}),
             dict(complete, checks=dict(complete["checks"], numeric_expansion=False)),
-        ):
-            with self.subTest(result=result), patch("scripts.package_smoke._run", return_value=json.dumps(result)):
-                if result == complete:
-                    self.assertTrue(
-                        package_smoke._qualify_installed_preflight_inputs(
-                            Path("/repo"), Path("/installed/skill2workflow"), Path("/isolated")
-                        )
-                    )
-                else:
-                    with self.assertRaisesRegex(RuntimeError, "qualification failed"):
-                        package_smoke._qualify_installed_preflight_inputs(
-                            Path("/repo"), Path("/installed/skill2workflow"), Path("/isolated")
-                        )
+        )
+        assert_installed_receipts(self, package_smoke._qualify_installed_preflight_inputs, complete, rejected,
+                                 root="/repo", cli="/installed/skill2workflow", cwd="/isolated")
 
     def test_exact_canonical_limit_matches_trigger_input_for_ascii_and_unicode(self):
         for character in ("x", "界"):

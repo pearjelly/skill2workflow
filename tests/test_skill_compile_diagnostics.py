@@ -11,6 +11,7 @@ from skill2workflow.cli import main
 from skill2workflow.parser import parse_skill_text
 from tests import test_ui as ui_tests
 from tests.support.cli import invoke_cli
+from tests.support.smoke import assert_installed_receipts
 
 
 VERSION = 'skill2workflow-skill-compile-diagnostic-0.1.0'
@@ -424,16 +425,12 @@ class SkillCompileDiagnosticTests(TestCase):
         complete = {'ok': True, 'installed': True, 'cases_verified': 30,
                     'diagnostic_cases_verified': 12, 'legacy_cases_verified': 2,
                     'cli_cases_verified': 11, 'module_served': True}
-        for result in (complete, {}, dict(complete, cases_verified=29), dict(complete, diagnostic_cases_verified=11),
-                       dict(complete, cases_verified=26, diagnostic_cases_verified=9),
-                       dict(complete, legacy_cases_verified=0), dict(complete, cli_cases_verified=0), dict(complete, module_served=False),
-                       dict(complete, module_served=1), dict(complete, installed=1), dict(complete, ok=1)):
-            with patch('scripts.package_smoke._run', return_value=json.dumps(result)):
-                if result is complete:
-                    self.assertTrue(package_smoke._qualify_installed_skill_compile_recovery(Path('/repo'), Path('/cli'), Path('/isolated')))
-                else:
-                    with self.assertRaises(RuntimeError):
-                        package_smoke._qualify_installed_skill_compile_recovery(Path('/repo'), Path('/cli'), Path('/isolated'))
+        rejected = ({}, dict(complete, cases_verified=29), dict(complete, diagnostic_cases_verified=11),
+                    dict(complete, cases_verified=26, diagnostic_cases_verified=9),
+                    dict(complete, legacy_cases_verified=0), dict(complete, cli_cases_verified=0), dict(complete, module_served=False),
+                    dict(complete, module_served=1), dict(complete, installed=1), dict(complete, ok=1))
+        assert_installed_receipts(self, package_smoke._qualify_installed_skill_compile_recovery, complete, rejected,
+                                 root='/repo', cli='/cli', cwd='/isolated')
     def test_diagnostics_do_not_change_comment_only_frontmatter_acceptance(self):
         for header in ('', '\t# ignored', '  # ignored\n\t# ignored'):
             self.assertEqual(parse_skill_text('---\n' + header + '\n---\n## Steps\n1. Review')['metadata'], {})

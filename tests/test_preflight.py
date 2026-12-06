@@ -16,6 +16,7 @@ from skill2workflow.preflight import (
     build_workflow_release_target_review,
     check_scoped_http_requests,
 )
+from tests.support.review import HTTP_CREDENTIALS, HTTP_SEND, no_calls
 from tests.support.schemas import load_schema
 from tests.support.cli import invoke_cli
 
@@ -372,7 +373,6 @@ class WorkflowPreflightTests(unittest.TestCase):
         self.assertEqual([issue["code"] for issue in report["issues"]], ["required_mapping_input_missing"])
 
     def test_opt_in_http_mapping_preflight_catches_deterministic_failures(self):
-        from unittest.mock import patch
         cases = [
             ([{'from': '/input/v', 'to': '/query/q'}], {'v': {'private-value-canary': 1}}, 'http_query_value_invalid'),
             ([{'from': '/input/v', 'to': '/query/q'}], {'v': 'x' * 17000}, 'http_url_too_large'),
@@ -381,8 +381,7 @@ class WorkflowPreflightTests(unittest.TestCase):
             ([{'from': '/input/v', 'to': '/body/a'}, {'from': '/input/v', 'to': '/body/b'}],
              {'v': 'x' * 600000}, 'http_body_too_large'),
         ]
-        with patch('skill2workflow.connectors._open_http_request') as transport, \
-                patch('skill2workflow.connectors._apply_http_credentials') as credentials:
+        with no_calls(HTTP_SEND, HTTP_CREDENTIALS):
             for mappings, supplied, code in cases:
                 workflow = copy.deepcopy(self.workflow)
                 call = next(node for node in workflow['nodes'] if node['id'] == 'call_api')
@@ -399,8 +398,6 @@ class WorkflowPreflightTests(unittest.TestCase):
                     self.assertEqual(report['issues'][0]['code'], code)
                     self.assertEqual(report['issues'][0]['node_id'], 'call_api')
                     self.assertNotIn('private-value-canary', json.dumps(report))
-            transport.assert_not_called()
-            credentials.assert_not_called()
 
     def test_opt_in_http_mapping_preflight_accepts_overwritten_values(self):
         workflow = copy.deepcopy(self.workflow)
@@ -667,32 +664,15 @@ for module in (connectors, preflight):
         self.assertNotIn("secret", json.dumps(report))
 
     def test_cli_preflight_returns_nonzero_for_blocked_input(self):
-        output = StringIO()
-        with redirect_stdout(output):
-            status = main([
-                "preflight",
-                "examples/workflows/http-connector.workflow.json",
-                "--format",
-                "json",
-            ])
-        self.assertEqual(status, 1)
-        payload = json.loads(output.getvalue())
-        self.assertFalse(payload["ready"])
+        output = invoke_cli("preflight", "examples/workflows/http-connector.workflow.json", "--format", "json")
+        self.assertFalse(json.loads(output.checked_stdout(self, status=1))["ready"])
 
     def test_cli_preflight_accepts_object_input_file(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "input.json"
             path.write_text('{"customer_id":"secret"}')
-            output = StringIO()
-            with redirect_stdout(output):
-                status = main([
-                    "preflight",
-                    "examples/workflows/http-connector.workflow.json",
-                    "--input",
-                    str(path),
-                ])
-        self.assertEqual(status, 0)
-        self.assertNotIn("secret", output.getvalue())
+            result = invoke_cli("preflight", "examples/workflows/http-connector.workflow.json", "--input", path)
+        self.assertNotIn("secret", result.checked_stdout(self))
 
     def test_release_target_review_distinguishes_new_idempotent_and_conflicting_versions(self):
         workflow = copy.deepcopy(self.workflow)

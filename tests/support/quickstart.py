@@ -1,8 +1,9 @@
 """Exercise the public quickstart and CLI admission boundaries on a fresh workspace."""
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from skill2workflow.quickstart import initialize_quickstart_workspace
 from tests.support.cli import invoke_cli
+from tests.support.review import HTTP_CREDENTIALS, HTTP_SEND, no_calls
 from tests.support.state import StateWorkspaceTestCase
 
 
@@ -11,8 +12,7 @@ class QuickstartCase(StateWorkspaceTestCase):
         destination = source.parent / "workspace"
         for dry_run in modes:
             token = Mock(return_value="q" * 48)
-            with self.subTest(dry_run=dry_run), patch("skill2workflow.connectors._open_http_request") as send, \
-                    patch("skill2workflow.connectors._apply_http_credentials") as credentials:
+            with self.subTest(dry_run=dry_run), no_calls(HTTP_SEND, HTTP_CREDENTIALS):
                 with self.assertRaisesRegex(ValueError, diagnostic) as refusal:
                     initialize_quickstart_workspace(destination, skill_path=source, dry_run=dry_run,
                                                    token_factory=token, **options)
@@ -23,10 +23,8 @@ class QuickstartCase(StateWorkspaceTestCase):
                     self.assertNotIn(hidden, message)
                 self.assertFalse(destination.exists())
                 token.assert_not_called()
-                credentials.assert_not_called()
-                send.assert_not_called()
 
-    def assert_cli_refused(self, source, diagnostic, *, input_path=None, workspace=None, private=()):
+    def assert_cli_refused(self, source, diagnostic, *, input_path=None, workspace=None, includes=(), private=()):
         destination = workspace or source.parent / "workspace"
         arguments = ["quickstart", "--root", destination, "--skill", source]
         if input_path is not None:
@@ -34,8 +32,9 @@ class QuickstartCase(StateWorkspaceTestCase):
         for mode in ([], ["--dry-run"]):
             with self.subTest(flags=mode):
                 reply = invoke_cli(*arguments, *mode)
-                self.assertEqual((reply.status, reply.stdout), (1, ""))
-                self.assertIn(diagnostic, reply.stderr)
+                stderr = reply.refusal(self)
+                for required in (diagnostic, *includes):
+                    self.assertIn(required, stderr)
                 for hidden in (str(source.parent), *private):
-                    self.assertNotIn(hidden, reply.stderr)
+                    self.assertNotIn(hidden, stderr)
                 self.assertFalse(destination.exists())

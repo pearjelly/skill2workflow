@@ -1,3 +1,5 @@
+from tests.support.review import HTTP_SEND, no_calls
+from tests.support.smoke import assert_installed_receipts
 import copy
 import json
 from pathlib import Path
@@ -56,10 +58,9 @@ class DraftInputPreflightTests(TestCase):
             self.assertEqual(status, 200)
             self.assertTrue(headers['Content-Type'].startswith('application/json'))
             with patch('skill2workflow.preflight._mapped_http_request', wraps=_mapped_http_request) as mapped, \
-                    patch('skill2workflow.connectors._open_http_request') as transport:
+                    no_calls(HTTP_SEND):
                 status, headers, raw = post(payload, headers={'Accept': media + ', application/json'})
                 self.assertEqual(mapped.call_count, 2)  # One pass on each of the two HTTP nodes.
-                transport.assert_not_called()
             self.assertEqual(status, 200)
             self.assertEqual(headers['Content-Type'].split(';')[0], media)
             self.assertEqual(json.loads(raw), {'report': json.loads(plain), 'mapping_indices': [1]})
@@ -101,37 +102,30 @@ class DraftInputPreflightTests(TestCase):
                 {'from': '/input/items/' + token, 'to': '/body/id', 'required': required}]
             supplied = {'items': ['private-value-canary'], 'record_id': 'synthetic-id'}
             before = copy.deepcopy((draft, supplied))
-            with self.subTest(token=token[:4], required=required), \
-                    patch('skill2workflow.connectors._open_http_request') as transport:
+            with self.subTest(token=token[:4], required=required), no_calls(HTTP_SEND):
                 status, headers, raw = post({'workflow': draft, 'input': supplied})
                 self.assertEqual(status, 200)
                 self.assertEqual(headers['Cache-Control'], 'no-store')
                 self.assertEqual(json.loads(raw), build_workflow_preflight(draft, supplied, input_present=True))
                 self.assertEqual(json.loads(raw)['ready'], ready)
                 self.assertNotIn(b'private-value-canary', raw)
-                transport.assert_not_called()
             self.assertEqual((draft, supplied), before)
 
     def test_installed_gate_requires_all_case_and_module_evidence(self):
         from scripts import package_smoke
         complete = {'ok': True, 'installed': True, 'cases_verified': 26, 'module_served': True,
                     'diagnostics_verified': 8, 'http_mapping_cases_verified': 7, 'http_request_cases_verified': 2}
-        for value in (complete, {}, dict(complete, cases_verified=17), dict(complete, module_served=False),
-                      dict(complete, diagnostics_verified=0), dict(complete, http_mapping_cases_verified=0),
-                      dict(complete, http_request_cases_verified=0)):
-            with patch('scripts.package_smoke._run', return_value=json.dumps(value)):
-                if value == complete:
-                    self.assertTrue(package_smoke._qualify_installed_draft_input_ui(Path('/repo'), Path('/bin/cli'), Path('/isolated')))
-                else:
-                    with self.assertRaisesRegex(RuntimeError, 'qualification failed'):
-                        package_smoke._qualify_installed_draft_input_ui(Path('/repo'), Path('/bin/cli'), Path('/isolated'))
+        rejected = ({}, dict(complete, cases_verified=17), dict(complete, module_served=False),
+                    dict(complete, diagnostics_verified=0), dict(complete, http_mapping_cases_verified=0),
+                    dict(complete, http_request_cases_verified=0))
+        assert_installed_receipts(self, package_smoke._qualify_installed_draft_input_ui, complete, rejected,
+                                 root='/repo', cli='/bin/cli', cwd='/isolated')
 
     def test_local_report_matches_existing_preflight_and_never_calls_a_provider(self):
         draft = workflow()
         supplied = {'record_id': 'private-input-canary', 'title': 'Synthetic request'}
         before = copy.deepcopy((draft, supplied))
-        with patch('skill2workflow.connectors._open_http_request') as transport, \
-             patch('skill2workflow.ui.read_service_bearer_token') as token:
+        with no_calls(HTTP_SEND, 'skill2workflow.ui.read_service_bearer_token'):
             for payload in ({'workflow': draft}, {'workflow': draft, 'input': supplied}):
                 status, headers, raw = post(payload)
                 self.assertEqual(status, 200)
@@ -140,8 +134,6 @@ class DraftInputPreflightTests(TestCase):
                 self.assertEqual(json.loads(raw), expected)
                 self.assertNotIn(b'private-input-canary', raw)
                 self.assertNotIn(b'https://', raw)
-            transport.assert_not_called()
-            token.assert_not_called()
         self.assertEqual((draft, supplied), before)
 
     def test_invalid_types_and_missing_mapping_return_blocked_not_an_execution(self):

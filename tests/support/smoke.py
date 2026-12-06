@@ -4,6 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from tests.support.state import StateWorkspaceTestCase
 
@@ -27,6 +28,17 @@ def check_workspace_smoke(case, script, timeout, *, required=(), private=(), evi
     for value in private:
         case.assertNotIn(value.lower(), result.stdout.lower())
     return evidence
+
+
+def assert_installed_receipts(case, check, complete, rejected, *, root, cli, cwd):
+    """Feed captured drill stdout into the actual package qualification boundary."""
+    arguments = tuple(map(Path, (root, cli, cwd)))
+    with patch("scripts.package_smoke._run", return_value=json.dumps(complete)):
+        case.assertTrue(check(*arguments))
+    for report in rejected:
+        with case.subTest(report=report), patch("scripts.package_smoke._run", return_value=json.dumps(report)):
+            with case.assertRaisesRegex(RuntimeError, "qualification failed"):
+                check(*arguments)
 
 
 class ArtifactJourneyTests(StateWorkspaceTestCase):

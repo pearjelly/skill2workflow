@@ -1,6 +1,5 @@
 import contextlib
 import http.client
-import json
 import os
 from pathlib import Path
 import shutil
@@ -8,6 +7,7 @@ import tempfile
 from unittest import TestCase
 from unittest.mock import patch
 from tests.http_fixtures import ThreadingHTTPServer
+from tests.support.smoke import assert_installed_receipts
 
 from scripts.release_manifest import PACKAGED_UI_DATA_FILES
 from skill2workflow import ui
@@ -242,13 +242,9 @@ class UiStaticBoundaryTests(TestCase):
     def test_installed_qualification_requires_complete_refusal_evidence(self):
         from scripts import package_smoke
         complete = {'ok': True, 'installed': True, 'cases_verified': 10, 'private_file_excluded': True}
-        for value in (complete, {}, dict(complete, cases_verified=9), dict(complete, private_file_excluded=False)):
-            with patch('scripts.package_smoke._run', return_value=json.dumps(value)):
-                if value == complete:
-                    self.assertTrue(package_smoke._qualify_installed_ui_static(Path('/repo'), Path('/venv/bin/cli'), Path('/isolated')))
-                else:
-                    with self.assertRaisesRegex(RuntimeError, 'qualification failed'):
-                        package_smoke._qualify_installed_ui_static(Path('/repo'), Path('/venv/bin/cli'), Path('/isolated'))
+        rejected = ({}, dict(complete, cases_verified=9), dict(complete, private_file_excluded=False))
+        assert_installed_receipts(self, package_smoke._qualify_installed_ui_static, complete, rejected,
+                                 root='/repo', cli='/venv/bin/cli', cwd='/isolated')
 
     def test_head_never_invokes_live_proxy_or_local_authoring_helpers(self):
         with tempfile.TemporaryDirectory() as temporary:

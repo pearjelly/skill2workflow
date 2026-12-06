@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from tests.support.quickstart import QuickstartCase
+from tests.support.review import HTTP_SEND, PROVISION_WORKSPACE, no_calls
 from unittest.mock import Mock, patch
 
 from skill2workflow.control_plane import LocalControlPlane
@@ -141,8 +142,7 @@ class QuickstartInputTests(QuickstartCase):
         gate = 'Review <!-- skill2workflow: human_gate -->'
         placeholder = 'Run private-command-canary'
         action = 'Submit <!-- skill2workflow: http {"request":{"url":"https://private-url-canary.invalid/"}} -->'
-        with TemporaryDirectory() as temporary, patch('skill2workflow.connectors._open_http_request') as transport, \
-                patch('skill2workflow.quickstart._provision_service_workspace') as provision:
+        with TemporaryDirectory() as temporary, no_calls(HTTP_SEND, PROVISION_WORKSPACE):
             parent = Path(temporary).resolve()
             skill, root = parent / 'private-source-canary.md', parent / 'workspace'
             for steps, reason, pointer in (
@@ -164,8 +164,6 @@ class QuickstartInputTests(QuickstartCase):
                         self.assertEqual((status, err), (0, ''))
                         self.assertTrue(json.loads(out)['ready'] if mode == 'json' else out.startswith('READY\n'))
                     self.assertFalse(root.exists())
-            provision.assert_not_called()
-            transport.assert_not_called()
 
     def test_gate_location_uses_the_compiled_index_not_visit_order_or_source_strings(self):
         from skill2workflow.quickstart import _require_pre_effect_gate
@@ -198,13 +196,12 @@ class QuickstartInputTests(QuickstartCase):
         self.assertEqual(validate_workflow(workflow), [])
         self.assertEqual(workflow['nodes'][2]['type'], 'step')
         self.assertNotIn('connector', workflow['nodes'][2])
-        with TemporaryDirectory() as temporary, patch('skill2workflow.connectors._open_http_request') as transport:
+        with TemporaryDirectory() as temporary, no_calls(HTTP_SEND):
             executor = LocalExecutor(Path(temporary))
             waiting = executor.run(workflow)
             self.assertEqual(waiting['status'], 'waiting')
             completed = executor.resume(waiting['run_id'])
             self.assertEqual(completed['status'], 'completed')
-            transport.assert_not_called()
 
     def test_valid_input_reaches_approval_without_http_and_survives_resume(self):
         with TemporaryDirectory() as temporary, patch('skill2workflow.connectors._open_http_request',
@@ -238,7 +235,7 @@ class QuickstartInputTests(QuickstartCase):
                 self.assert_refused(source, "", modes=(False,), trigger_input=value, private=("private-value",))
 
     def test_rejecting_the_input_aware_initial_gate_suppresses_http(self):
-        with TemporaryDirectory() as temporary, patch('skill2workflow.connectors._open_http_request') as transport:
+        with TemporaryDirectory() as temporary, no_calls(HTTP_SEND):
             parent = Path(temporary)
             root = parent / 'workspace'
             result = initialize_quickstart_workspace(root, port=0, skill_path=write_skill(parent),
@@ -246,7 +243,6 @@ class QuickstartInputTests(QuickstartCase):
             state = LocalControlPlane(root / 'state', storage='sqlite').resume_published_run(
                 result['run_id'], approved=False)
             self.assertEqual(state['status'], 'failed')
-            transport.assert_not_called()
 
     def test_input_normalization_is_bounded_finite_and_value_free_before_bootstrap(self):
         cyclic = {}

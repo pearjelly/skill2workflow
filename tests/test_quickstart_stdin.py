@@ -3,9 +3,9 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
 
 from tests.support.cli import piped_cli
+from tests.support.review import HTTP_SEND, no_calls
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES
 
@@ -64,7 +64,7 @@ class QuickstartStdinTests(TestCase):
             self.assertFalse(root.exists())
 
     def test_initialization_persists_exact_input_and_stops_at_the_first_gate(self):
-        with TemporaryDirectory() as tmp, patch("skill2workflow.connectors._open_http_request") as transport:
+        with TemporaryDirectory() as tmp, no_calls(HTTP_SEND):
             root = Path(tmp) / "workspace"
             value = {"case_id": "private-canary"}
             out = invoke(root, "--example", "two-stage-http", "--port", "0", "--input-stdin",
@@ -74,4 +74,3 @@ class QuickstartStdinTests(TestCase):
             self.assertNotIn("private-canary", out)
             state = LocalControlPlane(root / "state", storage="sqlite").get_run(result["run_id"])
             self.assertEqual(state["context"]["input"], value)
-            transport.assert_not_called()

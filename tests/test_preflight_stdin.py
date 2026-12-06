@@ -1,28 +1,22 @@
 """Local draft preflight accepts a one-off input stream without changing other commands."""
-from contextlib import redirect_stderr, redirect_stdout
-from io import BytesIO, StringIO
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
 import json
 import subprocess
 import sys
 
 from skill2workflow import cli
 from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES
+from tests.support.cli import piped_cli
 
 
 WORKFLOW = Path(__file__).resolve().parents[1] / "examples/workflows/two-stage-http.workflow.json"
 
 
 def invoke(args, raw=b"", *, tty=False, stream=None):
-    stdout, stderr = StringIO(), StringIO()
-    stdin = SimpleNamespace(buffer=BytesIO(raw) if stream is None else stream, isatty=lambda: tty)
-    with patch.object(cli.sys, "stdin", stdin), redirect_stdout(stdout), redirect_stderr(stderr):
-        code = cli.main(["preflight", str(WORKFLOW), *args])
-    return code, stdout.getvalue(), stderr.getvalue()
+    return piped_cli("preflight", WORKFLOW, *args, raw=raw, tty=tty, stream=stream)
 
 
 class PreflightStdinTests(TestCase):
@@ -68,16 +62,14 @@ class PreflightStdinTests(TestCase):
         with self.assertRaises(SystemExit) as conflict:
             invoke(["--input", "unused", "--input-stdin"], stream=NeverRead())
         self.assertEqual(conflict.exception.code, 2)
-        code, out, err = invoke(["--input-stdin"], tty=True, stream=NeverRead())
-        self.assertEqual((code, out), (1, ""))
+        err = invoke(["--input-stdin"], tty=True, stream=NeverRead()).refusal(self)
         self.assertIn("pipe or redirect", err)
 
     def test_stdin_refuses_invalid_sources_without_an_input_value_or_report(self):
         for raw in (b"", b"   ", b'null', b'[]', b'{"x":"private-canary"', b'{"x":1,"x":2}',
                     b'{"x":NaN}', b'{"x":1e1000}', b'{"x":"\xff"}', b'{}{}'):
             with self.subTest(raw=raw):
-                code, out, err = invoke(["--input-stdin"], raw)
-                self.assertEqual((code, out), (1, ""))
+                err = invoke(["--input-stdin"], raw).refusal(self)
                 self.assertTrue(err.strip())
                 self.assertNotIn("private-canary", err)
                 self.assertNotIn("Traceback", err)
@@ -94,8 +86,7 @@ class PreflightStdinTests(TestCase):
         exact = raw.ljust(MAX_TRIGGER_INPUT_BYTES)
         self.assertEqual(invoke(["--input-stdin"], stream=ShortReads(exact))[0], 0)
         stream = ShortReads(exact + b' surplus')
-        code, out, err = invoke(["--input-stdin"], stream=stream)
-        self.assertEqual((code, out), (1, ""))
+        err = invoke(["--input-stdin"], stream=stream).refusal(self)
         self.assertIn(str(MAX_TRIGGER_INPUT_BYTES), err)
         self.assertEqual(stream.tell(), MAX_TRIGGER_INPUT_BYTES + 1)
 

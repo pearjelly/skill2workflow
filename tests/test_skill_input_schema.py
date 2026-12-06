@@ -16,6 +16,7 @@ from skill2workflow.input_schema import INPUT_SCHEMA_MAX_BYTES
 from skill2workflow.parser import parse_skill_text
 from skill2workflow.visualizer import apply_litegraph_edits_to_workflow, workflow_to_litegraph
 from tests.support.cli import invoke_cli
+from tests.support.review import HTTP_SEND, no_calls
 
 
 SCHEMA = {
@@ -45,7 +46,7 @@ def skill(schema=SCHEMA, section='Steps'):
 class SkillInputSchemaTests(TestCase):
     def test_declared_contract_compiles_for_all_process_sections_without_io(self):
         for section in ('Checklist', 'Workflow', 'Steps'):
-            with self.subTest(section=section), patch('skill2workflow.connectors._open_http_request') as transport:
+            with self.subTest(section=section), no_calls(HTTP_SEND):
                 ir = parse_skill_text(skill(section=section))
                 original = copy.deepcopy(ir)
                 workflow = compile_ir_to_workflow(ir)
@@ -55,7 +56,6 @@ class SkillInputSchemaTests(TestCase):
                 self.assertEqual(workflow['nodes'][1]['title'], 'Deliver result')
                 self.assertEqual(validate_workflow(workflow), [])
                 self.assertEqual(ir, original)
-                transport.assert_not_called()
 
     def test_contract_is_data_not_guidance_and_creates_no_implicit_gate(self):
         schema = {'type': 'object', 'properties': {'text': {'type': 'string',

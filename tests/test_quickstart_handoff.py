@@ -8,6 +8,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from tests.support.cli import invoke_cli
+from tests.support.review import HTTP_CREDENTIALS, HTTP_SEND, PROVISION_WORKSPACE, no_calls
 from skill2workflow.cli import main
 from skill2workflow.service_bootstrap import _provision_service_workspace
 from tests.test_quickstart_preview import write_skill
@@ -57,9 +58,7 @@ class QuickstartHandoffTests(TestCase):
             for supplied, guidance, expected in cases:
                 with self.subTest(expected=guidance), \
                         patch("skill2workflow.quickstart.read_skill_text", side_effect=read_then_replace) as reading, \
-                        patch("skill2workflow.quickstart._provision_service_workspace") as provision, \
-                        patch("skill2workflow.connectors._open_http_request") as request, \
-                        patch("skill2workflow.connectors._apply_http_credentials") as credential:
+                        no_calls(PROVISION_WORKSPACE, HTTP_SEND, HTTP_CREDENTIALS):
                     source.write_text(original, encoding="utf-8")
                     data.write_text(json.dumps(supplied), encoding="utf-8")
                     status, text, errors = _cli(*args, "--format", "text")
@@ -70,9 +69,6 @@ class QuickstartHandoffTests(TestCase):
                     self.assertNotIn("Different source", text)
                     self.assertNotIn("resume-published", text)
                     reading.assert_called_once()
-                    provision.assert_not_called()
-                    request.assert_not_called()
-                    credential.assert_not_called()
                     self.assertFalse(root.exists())
 
     def test_text_preview_never_exposes_unknown_fields_and_keeps_json_report_unchanged(self):
@@ -106,8 +102,7 @@ class QuickstartHandoffTests(TestCase):
             original = source.read_text(encoding="utf-8")
             root = parent / "workspace"
             args = ["quickstart", "--root", str(root), "--skill", str(source), "--dry-run", "--format", "text"]
-            with patch("skill2workflow.quickstart._provision_service_workspace") as provision, \
-                    patch("skill2workflow.connectors._open_http_request") as request:
+            with no_calls(PROVISION_WORKSPACE, HTTP_SEND):
                 source.write_text(original.replace("1. Review <!-- skill2workflow: human_gate -->", "1. Prepare")
                                   .replace("3. Deliver", "3. Review <!-- skill2workflow: human_gate -->"), encoding="utf-8")
                 errors = _cli(*args).refusal(self)
@@ -122,8 +117,6 @@ class QuickstartHandoffTests(TestCase):
                 self.assertIn("must not already exist", errors)
                 self.assertEqual(marker.read_text(encoding="utf-8"), "preserve")
                 self.assertNotIn(temporary, errors)
-                provision.assert_not_called()
-                request.assert_not_called()
 
     def test_text_handoff_commands_review_and_decide_with_quoted_paths(self):
         for reject, terminal in ((False, "completed"), (True, "failed")):
@@ -203,13 +196,12 @@ class QuickstartHandoffTests(TestCase):
             alias = parent / "ordinary-alias"
             alias.symlink_to(unprintable, target_is_directory=True)
             for root in (parent / "private-root\x1bcanary", alias / "workspace", parent / "bidi\u202edraft"):
-                with self.subTest(root=repr(root)), patch("skill2workflow.quickstart._provision_service_workspace") as provision:
+                with self.subTest(root=repr(root)), no_calls(PROVISION_WORKSPACE):
                     stderr = _cli("quickstart", "--root", str(root), "--format", "text").refusal(self)
                     self.assertIn("use --format json", stderr)
                     self.assertNotIn(str(parent), stderr)
                     self.assertNotIn("canary", stderr)
                     self.assertFalse(root.exists())
-                    provision.assert_not_called()
             status, text, stderr = _cli("quickstart", "--root", str(alias / "workspace"))
             self.assertEqual((status, stderr), (0, ""), stderr)
             self.assertEqual(json.loads(text)["root"], str(unprintable / "workspace"))

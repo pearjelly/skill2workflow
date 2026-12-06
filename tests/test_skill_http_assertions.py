@@ -11,6 +11,7 @@ from skill2workflow.compiler import compile_ir_to_workflow, validate_workflow, s
 from skill2workflow.executor import LocalExecutor
 from skill2workflow.cli import main
 from skill2workflow.parser import parse_skill_text
+from tests.support.review import HTTP_CREDENTIALS, HTTP_SEND, no_calls
 from tests.support.workflows import assert_skill_http_scheme_rules, assert_skill_http_target_rules
 
 
@@ -53,10 +54,9 @@ class SkillHttpAssertionTests(TestCase):
         config = copy.deepcopy(CONFIG)
         config['credentials'] = [{'target': 'header', 'name': 'Authorization', 'handle': 'service_token'}]
         config['request']['input_mapping'] = [{'from': '/input/record', 'to': '/query/record', 'required': True}]
-        with patch('skill2workflow.connectors._apply_http_credentials') as credentials:
+        with no_calls(HTTP_CREDENTIALS):
             ir = parse_skill_text(f'## Steps\n1. Confirm readiness {declaration(config)}\n')
             workflow = compile_ir_to_workflow(ir)
-            credentials.assert_not_called()
         self.assertEqual(workflow['nodes'][1]['type'], 'tool_call')
         self.assertEqual(workflow['nodes'][1]['connector']['credentials'], config['credentials'])
         self.assertEqual(workflow['nodes'][1]['connector']['request'], config['request'])
@@ -84,7 +84,7 @@ class SkillHttpAssertionTests(TestCase):
 
     def test_declaration_compiles_without_keyword_inference_or_transport(self):
         for section in ('Checklist', 'Workflow', 'Steps'):
-            with self.subTest(section=section), patch('skill2workflow.connectors._open_http_request') as transport:
+            with self.subTest(section=section), no_calls(HTTP_SEND):
                 ir = parse_skill_text(f'## {section}\n1. **确认接口结果** — 判断是否就绪 {declaration()}\n2. 输出结果\n')
                 node = compile_ir_to_workflow(ir)['nodes'][1]
                 self.assertEqual(node['type'], 'tool_call')
@@ -94,7 +94,6 @@ class SkillHttpAssertionTests(TestCase):
                 self.assertEqual(node['metadata']['source']['line'], 2)
                 self.assertNotIn('<!--', json.dumps(node))
                 self.assertEqual(validate_workflow(compile_ir_to_workflow(ir)), [])
-                transport.assert_not_called()
 
     def test_malformed_unknown_duplicate_and_invalid_configurations_are_refused(self):
         payloads = ['{}', '{"request":{},"request":{}}', '{"x":NaN}', '{', '[]']

@@ -1,12 +1,10 @@
 import json
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from tests.support.quickstart import QuickstartCase
+from tests.support.review import HTTP_CREDENTIALS, HTTP_SEND, no_calls
 from unittest.mock import Mock, patch
 
-from skill2workflow.cli import main
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.quickstart import initialize_quickstart_workspace
 from tests.support.cli import invoke_cli
@@ -24,10 +22,17 @@ def write_skill(parent, mappings, schema=None):
 
 
 class QuickstartPreviewTests(QuickstartCase):
+    def assert_ready_preview(self, source, supplied):
+        workspace = source.parent / "workspace"
+        report = initialize_quickstart_workspace(workspace, skill_path=source, trigger_input=supplied, dry_run=True)
+        self.assertTrue(report["ready"])
+        self.assertFalse(workspace.exists())
+        return report
+
     def test_preview_locates_a_required_mapping_even_when_the_schema_field_is_optional(self):
         from skill2workflow.quickstart import preview_quickstart_text
 
-        with TemporaryDirectory() as tmp, patch('skill2workflow.connectors._open_http_request') as send:
+        with TemporaryDirectory() as tmp, no_calls(HTTP_SEND):
             parent = Path(tmp)
             source = write_skill(parent, [{'from': '/input/active', 'to': '/query/active'}],
                                  {'type': 'object', 'properties': {'active': {'type': 'boolean'}}})
@@ -41,7 +46,6 @@ class QuickstartPreviewTests(QuickstartCase):
             self.assertTrue(ready['ready'])
             self.assertNotIn('Provide the input', text)
             self.assertFalse(root.exists())
-            send.assert_not_called()
 
     def test_preview_and_initial_gate_keep_large_integer_input_exact_without_a_request(self):
         amount = 10**400 + 7
@@ -52,8 +56,7 @@ class QuickstartPreviewTests(QuickstartCase):
             root = parent / 'workspace'
             options = {'skill_path': source, 'trigger_input': {'amount': amount}, 'port': 0}
             token = Mock(return_value='q' * 48)
-            with patch('skill2workflow.connectors._open_http_request') as transport, \
-                    patch('skill2workflow.connectors._apply_http_credentials') as credentials:
+            with no_calls(HTTP_SEND, HTTP_CREDENTIALS):
                 with patch('skill2workflow.quickstart.RecurringScheduleStore') as scheduling:
                     report = initialize_quickstart_workspace(root, dry_run=True, token_factory=token, **options)
                 scheduling.assert_not_called()
@@ -69,8 +72,6 @@ class QuickstartPreviewTests(QuickstartCase):
                 self.assertIs(type(saved), int)
                 self.assertEqual(saved, amount)
                 token.assert_called_once()
-                transport.assert_not_called()
-                credentials.assert_not_called()
 
     def test_static_http_request_defects_are_refused_before_preview_or_provisioning(self):
         url = 'https://private-endpoint-canary.invalid/tasks'
@@ -112,21 +113,20 @@ class QuickstartPreviewTests(QuickstartCase):
                 source.write_text('## Steps\n1. Review <!-- skill2workflow: human_gate -->\n'
                                   '2. Submit <!-- skill2workflow: http ' + json.dumps(config) + ' -->\n',
                                   encoding='utf-8')
-                stdout, stderr = StringIO(), StringIO()
-                with self.subTest(origin=origin), redirect_stdout(stdout), redirect_stderr(stderr), \
+                with self.subTest(origin=origin), \
                         patch('skill2workflow.connectors._apply_http_credentials') as credentials:
-                    status = main(args)
+                    status, stdout, stderr = invoke_cli(*args)
                 credentials.assert_not_called()
-                self.assertNotIn('private-', stdout.getvalue() + stderr.getvalue())
-                self.assertNotIn(tmp, stdout.getvalue() + stderr.getvalue())
+                self.assertNotIn('private-', stdout + stderr)
+                self.assertNotIn(tmp, stdout + stderr)
                 self.assertFalse(root.exists())
                 if origin.startswith('https://private-policy'):
                     self.assertEqual(status, 1)
-                    self.assertEqual(stdout.getvalue(), '')
-                    self.assertIn('not allowed by allowed_origins', stderr.getvalue())
+                    self.assertEqual(stdout, '')
+                    self.assertIn('not allowed by allowed_origins', stderr)
                 else:
-                    self.assertEqual((status, stderr.getvalue()), (0, ''))
-                    report = json.loads(stdout.getvalue())
+                    self.assertEqual((status, stderr), (0, ''))
+                    report = json.loads(stdout)
                     self.assertTrue(report['ready'])
                     self.assertEqual(report['schema_version'], 'skill2workflow-workflow-preflight-0.1.0')
                     self.assertNotIn('http_requests', report)
@@ -143,10 +143,7 @@ class QuickstartPreviewTests(QuickstartCase):
         with TemporaryDirectory() as temporary:
             parent = Path(temporary)
             source = write_skill(parent, mappings)
-            report = initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
-                                                    trigger_input={'large': 'x' * 50000, 'small': 'ok'}, dry_run=True)
-            self.assertTrue(report['ready'])
-            self.assertFalse((parent / 'workspace').exists())
+            self.assert_ready_preview(source, {'large': 'x' * 50000, 'small': 'ok'})
 
     def test_http_assertion_oversized_query_refuses_before_workspace(self):
         from skill2workflow.connectors import MAX_HTTP_URL_BYTES
@@ -185,9 +182,7 @@ class QuickstartPreviewTests(QuickstartCase):
                 self.assertEqual(len(json.dumps({'out': value}, ensure_ascii=False).encode('utf-8')),
                                  MAX_HTTP_PAYLOAD_BYTES + extra)
                 if extra == 0:
-                    report = initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
-                                                            trigger_input={'v': value}, dry_run=True)
-                    self.assertTrue(report['ready'])
+                    self.assert_ready_preview(source, {'v': value})
                 else:
                     with self.assertRaisesRegex(ValueError, 'quickstart HTTP request body exceeds'):
                         initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
@@ -211,9 +206,7 @@ class QuickstartPreviewTests(QuickstartCase):
             parent = Path(temporary)
             source = write_skill(parent, mappings)
             supplied = {'large': 'x' * 900000, 'small': 'ok'}
-            report = initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
-                                                    trigger_input=supplied, dry_run=True)
-            self.assertTrue(report['ready'])
+            self.assert_ready_preview(source, supplied)
             self.assertEqual(len(supplied['large']), 900000)
 
     def test_body_overlay_json_matches_runtime_serialization(self):
@@ -277,9 +270,7 @@ class QuickstartPreviewTests(QuickstartCase):
         with TemporaryDirectory() as temporary:
             parent = Path(temporary)
             source = write_skill(parent, mappings)
-            report = initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
-                                                    trigger_input=supplied, dry_run=True)
-            self.assertTrue(report['ready'])
+            self.assert_ready_preview(source, supplied)
             self.assertEqual(supplied, {'first': {'old': 1}, 'second': 'one', 'third': None})
             self.assertFalse((parent / 'workspace').exists())
 
@@ -361,16 +352,12 @@ class QuickstartPreviewTests(QuickstartCase):
             source = write_skill(parent, [{'from': '/input/value', 'to': '/query/value', 'required': False}])
             for context in ({}, {'value': ''}, {'value': True}, {'value': 0}, {'value': 1.5}):
                 with self.subTest(context=context):
-                    report = initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
-                                                            trigger_input=context, dry_run=True)
-                    self.assertTrue(report['ready'])
+                    self.assert_ready_preview(source, context)
                     self.assertFalse((parent / 'workspace').exists())
             source = write_skill(parent, [{'from': '/input/value', 'to': '/body/value'}])
             for value in (None, [], {'nested': 'value'}):
                 with self.subTest(body_type=type(value).__name__):
-                    report = initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
-                                                            trigger_input={'value': value}, dry_run=True)
-                    self.assertTrue(report['ready'])
+                    self.assert_ready_preview(source, {'value': value})
 
     def test_query_check_preserves_existing_invalid_input_preview_report(self):
         with TemporaryDirectory() as temporary:
@@ -443,25 +430,12 @@ class QuickstartPreviewTests(QuickstartCase):
                           'line 3', 'one declaration'))
             for text, line, guidance in cases:
                 source.write_text(text, encoding='utf-8')
-                for dry_run in (False, True):
-                    with self.subTest(line=line, guidance=guidance, dry_run=dry_run), \
-                            patch('skill2workflow.service_bootstrap._new_ingress_token') as token, \
-                            patch('skill2workflow.connectors._open_http_request') as transport:
-                        stdout, stderr = StringIO(), StringIO()
-                        args = ['quickstart', '--root', str(parent / 'workspace'), '--skill', str(source)]
-                        if dry_run:
-                            args.append('--dry-run')
-                        with redirect_stdout(stdout), redirect_stderr(stderr):
-                            self.assertEqual(main(args), 1)
-                        self.assertEqual(stdout.getvalue(), '')
-                        self.assertIn(line, stderr.getvalue())
-                        self.assertIn(guidance, stderr.getvalue())
-                        for private in ('private-url-canary', 'private-value-canary', temporary):
-                            self.assertNotIn(private, stderr.getvalue())
-                        self.assertNotIn('workspace cleanup could not be confirmed', stderr.getvalue())
-                        self.assertFalse((parent / 'workspace').exists())
-                        token.assert_not_called()
-                        transport.assert_not_called()
+                with self.subTest(line=line, guidance=guidance), no_calls(
+                    'skill2workflow.service_bootstrap._new_ingress_token', HTTP_SEND,
+                ):
+                    self.assert_cli_refused(source, line, includes=(guidance,), private=(
+                        'private-url-canary', 'private-value-canary', 'workspace cleanup could not be confirmed',
+                    ))
 
     def test_specific_diagnostic_keeps_unconfirmed_cleanup_warning(self):
         from skill2workflow.frontmatter import SkillHttpSchemeError
@@ -507,7 +481,7 @@ class QuickstartPreviewTests(QuickstartCase):
             schema = {'type': 'object', 'properties': {'id': {'type': 'string'}}, 'required': ['id']}
             source = write_skill(parent, [{'from': '/input/id', 'to': '/body/id'}], schema)
             token = Mock(return_value='q' * 48)
-            with patch('skill2workflow.connectors._open_http_request') as transport:
+            with no_calls(HTTP_SEND):
                 report = initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
                                                         token_factory=token, dry_run=True)
             self.assertFalse(report['ready'])
@@ -516,7 +490,6 @@ class QuickstartPreviewTests(QuickstartCase):
                              {'input_invalid', 'required_mapping_input_missing'})
             self.assertFalse(report['input']['provided'])
             token.assert_not_called()
-            transport.assert_not_called()
             self.assertEqual(set(parent.iterdir()), {source})
 
     def test_corrected_preview_and_initialization_share_pointer_semantics(self):
@@ -528,7 +501,7 @@ class QuickstartPreviewTests(QuickstartCase):
             parent = Path(temporary)
             source = write_skill(parent, mappings)
             token = Mock(return_value='q' * 48)
-            with patch('skill2workflow.connectors._open_http_request') as transport:
+            with no_calls(HTTP_SEND):
                 report = initialize_quickstart_workspace(parent / 'workspace', skill_path=source,
                                                         trigger_input=supplied, dry_run=True, token_factory=token)
                 self.assertTrue(report['ready'])
@@ -542,7 +515,6 @@ class QuickstartPreviewTests(QuickstartCase):
                                                         trigger_input=supplied, token_factory=token)
             self.assertEqual(result['run_status'], 'waiting')
             self.assertEqual(token.call_count, 1)
-            transport.assert_not_called()
 
     def test_preview_validates_destination_host_port_without_changing_existing_data(self):
         with TemporaryDirectory() as temporary:

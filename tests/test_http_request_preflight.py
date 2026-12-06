@@ -14,6 +14,7 @@ from skill2workflow.parser import parse_skill_text
 from skill2workflow.preflight import build_workflow_preflight, build_workflow_release_preflight, render_workflow_preflight_text
 from skill2workflow.service import RuntimeService
 from skill2workflow.service_client import ServiceActionError, fetch_workflow_preflight
+from tests.support.review import HTTP_CREDENTIALS, HTTP_SEND, no_calls
 from tests.test_service import _service_config
 from tests.support.cli import invoke_cli
 
@@ -44,8 +45,7 @@ class HttpRequestPreflightTests(TestCase):
         def invoke(*args, supplied):
             path = Path(tmp) / "input.json"
             path.write_bytes(supplied)
-            status, out, err = invoke_cli(*args, "--input", path)
-            return status, out, err
+            return invoke_cli(*args, "--input", path)
 
         workflow = _example()
         node = _call(workflow)
@@ -235,9 +235,7 @@ class HttpRequestPreflightTests(TestCase):
             ((other,), [allowed], 'service_origin_blocked', 'http_service_origin_blocked', 'url'),
             ((other,), [other], 'service_origin_blocked', 'http_service_origin_blocked', 'url'),
         ):
-            with self.subTest(status=status), patch('socket.getaddrinfo') as dns, \
-                    patch('skill2workflow.connectors._open_http_request') as transport, \
-                    patch('skill2workflow.connectors._apply_http_credentials') as credentials:
+            with self.subTest(status=status), no_calls('socket.getaddrinfo', HTTP_SEND, HTTP_CREDENTIALS):
                 binding['request']['allowed_origins'] = declared
                 options = {'service_http_allowed_origins': service} if service is not None else {}
                 report = build_workflow_preflight(workflow, http_request_checks=True, **options)
@@ -251,9 +249,6 @@ class HttpRequestPreflightTests(TestCase):
                 self.assertNotIn('private-', (json.dumps(report) + render_workflow_preflight_text(report)).lower())
                 self.assertTrue(build_workflow_preflight(workflow)['ready'])
                 self.assertTrue(build_workflow_preflight(workflow, http_mapping_checks=True)['ready'])
-                dns.assert_not_called()
-                transport.assert_not_called()
-                credentials.assert_not_called()
 
         binding['request']['allowed_origins'] = [other]
         binding['request']['input_mapping'] = [{'from': '/input/q', 'to': '/query/q'}]
@@ -386,9 +381,7 @@ class HttpRequestPreflightTests(TestCase):
             with self.assertRaisesRegex(ValueError, "requires connector.request"):
                 control.publish_workflow(workflow)
             self.assertEqual(control.list_workflows(), [])
-        with patch('skill2workflow.connectors._open_http_request') as network, patch(
-            'skill2workflow.connectors._apply_http_credentials',
-        ) as credentials:
+        with no_calls(HTTP_SEND, HTTP_CREDENTIALS):
             report = build_workflow_preflight(workflow, http_request_checks=True)
         self.assertEqual(report['schema_version'], 'skill2workflow-workflow-preflight-0.3.0')
         self.assertFalse(report['ready'])
@@ -397,8 +390,6 @@ class HttpRequestPreflightTests(TestCase):
                                               'node_id': node['id'], 'path': ['connector', 'request']}])
         self.assertEqual(report['summary']['blocked_node_count'], 1)
         self.assertEqual(workflow, original)
-        network.assert_not_called()
-        credentials.assert_not_called()
 
     def test_static_request_issues_are_visible_when_input_is_invalid(self):
         for request, status, code, path in (
@@ -441,16 +432,12 @@ class HttpRequestPreflightTests(TestCase):
             ({'X-Example': '\u4e2d'}, 'invalid_metadata'),
         ):
             with self.subTest(status=status, keys=tuple(headers)), \
-                    patch('socket.getaddrinfo') as dns, patch('socket.create_connection') as connect, \
-                    patch('skill2workflow.connectors._apply_http_credentials') as resolve:
+                    no_calls('socket.getaddrinfo', 'socket.create_connection', HTTP_CREDENTIALS):
                 connector['request'] = {'url': 'https://b\u00fccher.example.invalid/check', 'headers': headers}
                 report = build_workflow_preflight(workflow, http_request_checks=True)
                 self.assertEqual(report['http_requests'], [{'node_id': 'call_api', 'status': status}])
                 self.assertEqual(report['ready'], status == 'configured')
                 self.assertNotIn('private-handle-canary', json.dumps(report))
-                dns.assert_not_called()
-                connect.assert_not_called()
-                resolve.assert_not_called()
                 self.assertTrue(build_workflow_preflight(workflow, http_mapping_checks=True)['ready'])
         # An otherwise encodable hostname may need a compatible explicit Host.
         connector['request'] = {'url': 'https://\u4f8b.example.invalid/check', 'headers': {'Host': 'xn--fsq.example.invalid'}}
@@ -576,9 +563,7 @@ class HttpRequestPreflightTests(TestCase):
 
     def test_cli_repair_from_reported_pointer_and_recheck_without_executing(self):
         draft = _unconfigured_http_workflow()
-        with TemporaryDirectory() as tmp, patch('socket.getaddrinfo') as dns, \
-                patch('skill2workflow.connectors._open_http_request') as transport, \
-                patch('skill2workflow.connectors._apply_http_credentials') as credentials:
+        with TemporaryDirectory() as tmp, no_calls('socket.getaddrinfo', HTTP_SEND, HTTP_CREDENTIALS):
             file = Path(tmp) / 'export.workflow.json'
 
             def check():
@@ -612,9 +597,6 @@ class HttpRequestPreflightTests(TestCase):
             self.assertEqual(status, 0)
             self.assertIn('http_request=configured', text)
             self.assertNotIn('(DSL ', text)
-            dns.assert_not_called()
-            transport.assert_not_called()
-            credentials.assert_not_called()
 
     def test_mixed_request_rows_identify_the_blocked_dsl_field_and_original_step(self):
         draft = json.loads((ROOT / 'tests/fixtures/two-stage-http.workflow.json').read_bytes())
@@ -729,11 +711,10 @@ class HttpRequestPreflightTests(TestCase):
                 self.assertFalse(report['ready'])
                 self.assertEqual(report['workflow']['status'], 'published')
                 self.assertEqual(report['issues'][0]['code'], 'http_url_missing')
-                status, stdout, stderr = invoke_cli(
+                stdout = invoke_cli(
                     'service-workflow-preflight', meta['id'], '--version', meta['version'], '--service-url', url,
                     '--auth-token-file', str(config.auth_token_file), '--http-request-checks', '--format', 'text',
-                )
-                self.assertEqual((status, stderr), (1, ''))
+                ).checked_stdout(self, status=1)
                 self.assertIn('Set an explicit HTTP(S) URL', stdout)
                 self.assertIn('; http_request=missing_url', stdout)
                 self.assertNotIn('recorded Skill line', stdout)

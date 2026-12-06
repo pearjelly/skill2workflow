@@ -163,9 +163,11 @@ These surfaces should remain compatible during the `0.1.x` line:
   socket, and exception text is not persisted in connector failure results;
   intentionally retained full response bodies remain governed by
   `response_mode`
-- SQLite run-state documents use the same fixed 8 MiB UTF-8 persistence bound
-  as the JSON backend across save, load, recovery, cancellation, deadline
-  expiry, and startup summary repair, documented in
+- SQLite run-state documents use a fixed 8 MiB UTF-8 persistence bound across
+  save, load, recovery, cancellation, deadline expiry, and startup summary
+  repair. Historical JSON run reads and imports use the same byte limit,
+  documented in [the legacy JSON run-state boundary](json-run-state-boundary.md).
+  See the live storage contract in
   [`sqlite-run-state-boundary.md`](sqlite-run-state-boundary.md)
 - Local audit events use a fixed 1 MiB UTF-8 JSON-object envelope across JSONL
   and SQLite writes, bounded JSONL line reads, SQLite payload decoding, and

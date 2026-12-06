@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from tests.support.bundles import BundleCase
 from tests.support.cli import piped_cli
+from tests.support.review import HTTP_SEND, no_calls
 from skill2workflow import cli
 from skill2workflow.bundles import create_workflow_bundle
 from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES
@@ -101,7 +102,7 @@ class BundleHttpPreflightTests(BundleCase):
 
     def test_guarded_run_checks_identity_then_current_input_and_keeps_consent_separate(self):
         guard = "--require-ready-http-request"
-        with patch("skill2workflow.connectors._open_http_request") as network:
+        with no_calls(HTTP_SEND):
             bundle, source, state = self.root / "review.s2w", self.root / "input.json", self.root / "state"
             draft = json.loads((FIXTURES / "two-stage-http.workflow.json").read_bytes())
             create_workflow_bundle(draft, bundle)
@@ -129,12 +130,11 @@ class BundleHttpPreflightTests(BundleCase):
             self.assertEqual(run["context"]["input"], {"case_id": "private-updated"})
             self.assertEqual(run["context"]["bundle_run"]["bundle_sha256"], digest)
             self.assertTrue(state.exists())
-            network.assert_not_called()
 
     def test_valid_input_missing_a_mapped_field_identifies_it_without_extracting_or_running(self):
         workflow = json.loads((FIXTURES / "two-stage-http.workflow.json").read_bytes())
         workflow["input_schema"]["required"] = []
-        with patch("skill2workflow.connectors._open_http_request") as send:
+        with no_calls(HTTP_SEND):
             draft, bundle, state = self.root / "draft.json", self.root / "received.s2w", self.root / "state"
             draft.write_text(json.dumps(workflow), encoding="utf-8")
             create_workflow_bundle(workflow, bundle)
@@ -146,7 +146,6 @@ class BundleHttpPreflightTests(BundleCase):
                 self.assertIn("input: valid", text)
                 self.assertFalse(state.exists())
             self.assertEqual(bundle.read_bytes(), original)
-            send.assert_not_called()
 
     def test_blocked_draft_and_verified_bundle_name_only_absent_required_fields(self):
         draft = FIXTURES / "http-action-flow.workflow.json"
@@ -192,11 +191,10 @@ class BundleHttpPreflightTests(BundleCase):
         create_workflow_bundle(workflow, bundle)
         args = ["bundle-preflight", str(bundle)]
         self.assertTrue(json.loads(invoke(args)[1])["ready"])
-        with patch("skill2workflow.connectors._open_http_request") as network:
+        with no_calls(HTTP_SEND):
             text = invoke([*args, "--http-request-checks", "--format", "text"]).checked_stdout(self, status=1)
             self.assertIn("http_request=missing_url; recorded Skill line 16; review connector.request.url "
                           "(DSL /nodes/1/connector/request/url)", text)
-            network.assert_not_called()
         self.assertEqual(list(bundle.parent.iterdir()), [bundle])
 
     def test_mapping_only_profile_detects_a_non_scalar_query_without_echoing_it(self):

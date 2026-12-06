@@ -43,18 +43,17 @@ class BackupRoutes:
                 raise service_module.WebhookError("backup inventory page cursor is invalid", status_code=400) from error
             raise
 
-    def _read_policy(self, operation, normalize):
+    def _read_policy(self, operation):
         contract = OPERATIONS[operation]
         try:
-            request = read_contract(self, contract.request, "expected one policy object")
-            return normalize(request["policy"])
+            return read_contract(self, contract.request, "expected one policy object")["policy"]
         except (ValueError, TypeError, OverflowError, RecursionError) as error:
             raise service_module.WebhookError(f"{contract.label} rejected", status_code=400) from error
 
     @admitted()
     @projection(OPERATIONS["retention_readiness"])
     def _handle_retention_readiness(self):
-        policy = self._read_policy("retention_readiness", service_module.normalize_retention_policy)
+        policy = self._read_policy("retention_readiness")
         return service_module.build_state_retention_readiness_report(
             self.runtime_service.backend or self.runtime_service.config.state_dir, policy,
         )
@@ -62,5 +61,5 @@ class BackupRoutes:
     @admitted()
     @projection(OPERATIONS["backup_retention_plan"])
     def _handle_backup_retention_plan(self):
-        policy = self._read_policy("backup_retention_plan", service_module.normalize_backup_retention_policy)
+        policy = self._read_policy("backup_retention_plan")
         return service_module.build_remote_backup_retention_plan(self._backup_directory("backup retention plan"), policy)

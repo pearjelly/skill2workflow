@@ -415,6 +415,13 @@ def cmd_show(args: argparse.Namespace) -> int:
         else:
             return _report(runtime._bundle_run_summary(state))
         return _report(report, render if args.format == "text" else None)
+    if args.storage == "json" and (args.state_dir / "runs").is_dir():
+        from .state_layout import EMPTY_STATE_LAYOUT, inspect_state_layout
+
+        if inspect_state_layout(args.state_dir) == EMPTY_STATE_LAYOUT:
+            from .storage import read_existing_run_state
+
+            return _report(read_existing_run_state(args.state_dir, args.storage, args.run_id))
     return _report(runtime.LocalExecutor(args.state_dir, storage=args.storage).get_run(args.run_id))
 
 

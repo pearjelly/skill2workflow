@@ -5,10 +5,10 @@ from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.parser import parse_skill_text
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
 import json
 import re
 from tests.support.schemas import load_schema
+from tests.support.smoke import assert_installed_receipts
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -312,14 +312,10 @@ class SkillInputSchemaContractTests(TestCase):
         self.assertEqual(workflow['nodes'][2]['connector']['request']['response_mode'], 'metadata')
 
     def test_installed_gate_rejects_incomplete_http_action_evidence(self):
-        for count in (4, 7, 9):
-            result = json.dumps({'ok': True, 'installed': True, 'cases_verified': count})
-            with self.subTest(count=count), patch('scripts.package_smoke._run', return_value=result):
-                if count != 9:
-                    with self.assertRaisesRegex(RuntimeError, 'qualification failed'):
-                        _qualify_installed_skill_http_actions(ROOT, Path('/test/skill2workflow'), Path('/test'))
-                else:
-                    self.assertTrue(_qualify_installed_skill_http_actions(ROOT, Path('/test/skill2workflow'), Path('/test')))
+        complete = {'ok': True, 'installed': True, 'cases_verified': 9}
+        rejected = [dict(complete, cases_verified=count) for count in (4, 7)]
+        assert_installed_receipts(self, _qualify_installed_skill_http_actions, complete, rejected,
+                                 root=ROOT, cli='/test/skill2workflow', cwd='/test')
 
 
 class SkillWorkflowVersionContractTests(TestCase):

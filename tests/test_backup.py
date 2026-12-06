@@ -1339,12 +1339,12 @@ class StateBackupTests(StateWorkspaceTestCase):
         parent.mkdir(mode=0o700)
         policy = _retention_policy(minimum_keep=1)
         with patch(
-            "skill2workflow.backup.list_state_backups",
-            wraps=list_state_backups,
+            "skill2workflow.backup._select_backups",
+            wraps=backup_module._select_backups,
         ) as inventory:
             result = build_backup_retention_plan(parent, policy, limit=7)
 
-        inventory.assert_called_once_with(parent, limit=7, scan_limit=7)
+        inventory.assert_called_once_with(parent, 7, scan_limit=7, paged=False, before=None)
         self.assertEqual(result["status"], "ready")
 
     def test_remote_backup_inventory_redacts_names_and_orders_newest_first(self):
@@ -1448,7 +1448,12 @@ class StateBackupTests(StateWorkspaceTestCase):
         for name in ("backup_old", "backup_new"):
             create_state_backup(state_dir, parent / name)
         policy = _retention_policy(minimum_keep=1)
-        result = build_backup_retention_plan(parent, policy, limit=1)
+        with patch.object(backup_module, "_verify_inventory_snapshot",
+                          wraps=backup_module._verify_inventory_snapshot) as verify:
+            result = build_backup_retention_plan(parent, policy, limit=1)
+            remote = build_remote_backup_retention_plan(parent, policy, limit=1)
+            self.assertEqual(remote["summary"], result["summary"])
+            verify.assert_not_called()
         self.assertEqual(result["status"], "blocked")
         self.assertEqual(result["blocking_reasons"], ["inventory_truncated"])
         self.assertIsNone(result["summary"]["eligible_backups"])
@@ -1461,6 +1466,20 @@ class StateBackupTests(StateWorkspaceTestCase):
         ):
             with self.assertRaisesRegex(ValueError, "backup retention"):
                 normalize_backup_retention_policy(invalid_policy)
+
+    def test_backup_plan_ranks_verified_sets_by_utc_and_displays_original_timestamp_order(self):
+        parent = _inventory_fixture(self.root, (
+            ("a", "2026-08-14T01:00:00+01:00"), ("z", "2026-08-13T20:00:00-04:00"),
+            ("earlier", "2026-08-14T02:59:59+03:00"), ("broken-newest", "2027-03-01T00:00:00Z"),
+        ))
+        (parent / "broken-newest" / "runs.sqlite3").write_bytes(b"corrupt")
+        policy = _retention_policy(minimum_keep=1, cutoff="2026-09-01T00:00:00Z")
+        local = build_backup_retention_plan(parent, policy)
+        remote = build_remote_backup_retention_plan(parent, policy)
+        self.assertEqual(local["summary"], remote["summary"])
+        self.assertEqual([item["name"] for item in local["candidates"]], ["a", "earlier"])
+        self.assertEqual([(item["name"], item["reason"]) for item in local["preserved"]],
+                         [("z", "minimum_keep"), ("broken-newest", "invalid_backup")])
 
     def test_remote_backup_retention_plan_is_aggregate_and_redacted(self):
         parent = _inventory_fixture(self.root, (
@@ -1478,9 +1497,9 @@ class StateBackupTests(StateWorkspaceTestCase):
         self.assertNotIn("preserved", result)
         self.assertNotIn("private-old", json.dumps(result))
         self.assertNotIn("private-new", json.dumps(result))
-        local = build_backup_retention_plan(parent, policy)
-        local["minimum_keep"] = True
-        with patch.object(backup_module, "build_backup_retention_plan", return_value=local), self.assertRaises(ValueError):
+        invalid = normalize_backup_retention_policy(policy)
+        invalid["retention"]["minimum_keep"] = True
+        with patch.object(backup_module, "normalize_backup_retention_policy", return_value=invalid), self.assertRaises(ValueError):
             build_remote_backup_retention_plan(parent, policy)
 
 
