@@ -15,34 +15,54 @@ def admitted(*, audit=None, empty=None, ready=False, scheduler=False, execution=
             if execution:
                 kwargs["execution_guard"] = resource.runtime_service.scheduler.capture_execution_guard()
             if scheduler:
-                guard = resource._recurring_operator_write_guard()
-                if guard is None:
-                    return
-                kwargs["lease_guard"] = guard
-            elif (ready or execution) and resource.runtime_service.readiness()[0] != 200:
-                resource._send_json(503, {"error": "service is not ready"})
-                return
-            if not resource._authenticate(audit):
-                return
-            if empty and not resource._empty_request(empty):
-                return
+                kwargs["lease_guard"] = resource.runtime_service.scheduler.capture_operator_write_guard()
+            if (scheduler or ready or execution) and resource.runtime_service.readiness()[0] != 200:
+                from ..webhooks import WebhookError
+                raise WebhookError("service is not ready", 503)
+            if denied := resource._authentication_error(audit):
+                return denied
+            if empty:
+                resource._require_empty(empty)
             return operation(resource, *args, **kwargs)
         return wrapped
     return decorate
 
 
-def read_contract(resource, contract, message):
+def read_contract(resource, contract, message, *, context=None, reject_envelope=False):
     from .. import service
     body = service.read_request_body(resource)
-    if not body:
-        if contract.body_required:
-            raise ValueError(message)
-        return contract.parse({}, message)
     try:
-        payload = json.loads(body.decode("utf-8"), object_pairs_hook=service.request_json_object)
+        payload = json.loads(body.decode("utf-8"), object_pairs_hook=service.request_json_object) if body else {}
     except RecursionError:
         raise json.JSONDecodeError("JSON nesting exceeds the decoder limit", "", 0) from None
-    return contract.parse(payload, message)
+    try:
+        if not body and contract.body_required:
+            raise ValueError(message)
+        return contract.parse(payload, message, context=context)
+    except ValueError:
+        if reject_envelope:
+            raise service.WebhookError(message) from None
+        raise
+
+
+def mutation(contract, required, failure, *, context=None):
+    """Read and confirm a bounded write using its registered envelope and domain error policy."""
+    def decorate(commit):
+        @wraps(commit)
+        def handle(resource, *args, **kwargs):
+            from .. import service
+            try:
+                payload = read_contract(resource, contract.request, required, context=context, reject_envelope=True)
+                result = commit(resource, payload, *args, **kwargs)
+                data = bounded_json(result, contract.byte_limit, contract.label + " exceeds response limit")
+            except (OSError, sqlite3.Error):
+                raise service.WebhookError(contract.label + " unavailable", 503) from None
+            except (ValueError, TypeError, OverflowError, RecursionError) as error:
+                status, message = failure(error)
+                raise service.WebhookError(message, status) from None
+            return resource._send_bytes(200, data)
+        return handle
+    return decorate
 
 
 def projection(contract, *, label=None, missing=None, missing_file=None, bad_request=False, compact=False):
@@ -59,27 +79,19 @@ def projection(contract, *, label=None, missing=None, missing_file=None, bad_req
                 value = read(resource, *args, **kwargs)
                 validate(value)
                 encoded = bounded_json(value, contract.byte_limit, f"{label} exceeds response limit", compact=compact)
-            except service.WebhookError as error:
-                resource._send_json(error.status_code, {"error": str(error)})
-                return
             except ValidationError:
-                resource._send_json(503, {"error": f"{label} unavailable"})
-                return
+                raise service.WebhookError(f"{label} unavailable", 503) from None
             except ValueError as error:
                 if missing and "version not found" in str(error).lower():
-                    resource._send_json(404, {"error": missing})
-                elif bad_request:
-                    resource._send_json(400, {"error": str(error)})
-                else:
-                    resource._send_json(503, {"error": f"{label} unavailable"})
-                return
+                    raise service.WebhookError(missing, 404) from None
+                if bad_request:
+                    raise service.WebhookError(str(error)) from None
+                raise service.WebhookError(f"{label} unavailable", 503) from None
             except (OSError, sqlite3.Error, RecursionError) as error:
                 if missing_file and isinstance(error, FileNotFoundError):
-                    resource._send_json(404, {"error": missing_file})
-                else:
-                    resource._send_json(503, {"error": f"{label} unavailable"})
-                return
-            resource._send_bytes(200, encoded)
+                    raise service.WebhookError(missing_file, 404) from None
+                raise service.WebhookError(f"{label} unavailable", 503) from None
+            return resource._send_bytes(200, encoded)
         return wrapped
     return decorate
 
@@ -103,7 +115,7 @@ def discovery(contract, read, *, request_label=None, label=None, bad_request=Fal
 
 
 class ResourceTransport:
-    def _authenticate(self, audit_route=None):
+    def _authentication_error(self, audit_route=None):
         result = getattr(self, "authentication", None)
         if result is None:
             result = self.runtime_service.authenticator.authenticate(self.headers.get("Authorization", ""))
@@ -115,29 +127,22 @@ class ResourceTransport:
             else:
                 audit(False, self.command, audit_route, reason=reason)
         if accepted:
-            return True
+            return None
         if reason == "provider_unavailable":
-            self._send_json(503, {"error": "authentication unavailable"})
-        else:
-            self._send_json(401, {"error": "authentication required"}, headers={"WWW-Authenticate": "Bearer"})
-        return False
+            return self._send_json(503, {"error": "authentication unavailable"})
+        return self._send_json(401, {"error": "authentication required"}, headers={"WWW-Authenticate": "Bearer"})
 
-    def _empty_request(self, message):
-        from ..service import _content_length, WebhookError
-        try:
-            if _content_length(self) == 0:
-                return True
-            self._send_json(400, {"error": message})
-        except WebhookError as error:
-            self._send_json(error.status_code, {"error": str(error)})
-        return False
+    def _require_empty(self, message):
+        from ..webhooks import _content_length, WebhookError
+        if _content_length(self):
+            raise WebhookError(message)
 
     def _send_json(self, status_code, payload, headers=None, *, compact=False):
         data = encode_json(payload, compact=compact)
-        self._send_bytes(status_code, data, "application/json", headers)
+        return self._send_bytes(status_code, data, "application/json", headers)
 
     def _send_text(self, status_code, payload):
-        self._send_bytes(status_code, payload.encode("utf-8"), "text/plain; version=0.0.4; charset=utf-8")
+        return self._send_bytes(status_code, payload.encode("utf-8"), "text/plain; version=0.0.4; charset=utf-8")
 
 
 def encode_json(payload, *, compact=False):

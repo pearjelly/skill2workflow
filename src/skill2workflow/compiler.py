@@ -24,7 +24,7 @@ from .decisions import decision_errors
 from .domain.graph import child_routes, decision_routes as _decision_targets, declared_routes
 from .domain.pointers import from_tokens, tokens
 from .domain.expr import expression_atoms, guard_errors, OPERATORS
-from .agent_protocol import agent_node_errors, skill_agent_config
+from .agent_protocol import agent_node_errors, compile_agent_binding, skill_agent_config
 from .workflow_shapes import dag_diagnostics, legacy_shape_diagnostics, validate_workflow_shapes
 
 from .models import SkillIR, Workflow
@@ -783,11 +783,12 @@ def _validate_dag_dependencies(node_map, successors, entry, indexes, errors):
 
 def _compile_extended_graph(workflow, steps):
     resolve = _step_resolver(steps, [node["id"] for node in workflow["nodes"][1:-2]])
+    gates = {node["id"] for node in workflow["nodes"] if node["type"] == "human_gate"}
+    workflow["schema_version"] = "0.2.0"
     # Resolve all agent inputs first to retain the original admission error order.
     for node, step in zip(workflow["nodes"][1:-2], steps, strict=True):
-        if step.get("agent") is not None:
-            node["requires"] = [resolve(ref) for ref in step["agent"]["requires"]]
-    workflow["schema_version"] = "0.2.0"
+        if step.get("agent") is not None and compile_agent_binding(node, step["agent"], resolve, gates):
+            workflow["schema_version"] = "0.3.0"
     for index, step in enumerate(steps, start=1):
         node = workflow["nodes"][index]
         if "extension" in step:

@@ -25,7 +25,7 @@ from .domain.backup import (
 from .domain.inventory import BackupInventory, BackupPage
 from .domain.operations import BackupPlanCounts, BackupRetentionPlan
 from .persistence.windows import read_snapshot, validate_limit
-from .persistence import schema
+from .persistence import schema, snapshot_shapes
 from .security.safe_io import (existing_directory, file_identity, new_output_path, path_has_symlink_component,
                                read_stable_regular_file, regular_file_info, require_private_directory, stable_descriptor)
 from ._directory_publish import publish_directory, staged_directory
@@ -915,6 +915,8 @@ def _validate_database(path: Path, name: str, *, connection=None) -> None:
                 raise ValueError(f"SQLite foreign key check failed: {name}")
             for domain in (_DATABASES if name == UNIFIED_DATABASE else (name,)):
                 _require_tables(connection, domain)
+            if name in ("runs.sqlite3", UNIFIED_DATABASE):
+                snapshot_shapes.validate(connection)
             if name in ("control.sqlite3", UNIFIED_DATABASE):
                 audit_result = _verify_audit_integrity_connection(connection)
                 if audit_result.get("status") == "invalid":

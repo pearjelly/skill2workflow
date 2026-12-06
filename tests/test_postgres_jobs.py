@@ -14,6 +14,59 @@ from skill2workflow.triggers import TriggerIdempotencyError
 
 @skipUnless(os.environ.get("HALFBEAK_TEST_POSTGRES_DSN"), "requires a disposable PostgreSQL database")
 class PostgresJobsTests(TestCase):
+    def test_bounded_operator_snapshots_match_sqlite_and_own_their_overlays(self):
+        import json
+        import psycopg
+        from psycopg import sql
+        from contextlib import ExitStack, closing
+        from scripts.skill2workflow_testing.service import linear_workflow
+        from skill2workflow.dashboard import build_control_snapshot_from_control
+
+        workflow = linear_workflow("workflow_parity", "Shared fixture")
+        instant = "2026-02-01T10:00:00+00:00"
+        with TemporaryDirectory() as tmp, ExitStack() as stack:
+            dsn = os.environ["HALFBEAK_TEST_POSTGRES_DSN"]
+            backend = PostgresBackend(dsn, workspace=uuid.uuid4().hex)
+            def drop_namespace():
+                with psycopg.connect(dsn) as db:
+                    db.execute(sql.SQL("drop schema {} cascade").format(sql.Identifier(backend.namespace)))
+            stack.callback(drop_namespace)
+            stack.callback(backend.close)
+            with backend.connection() as db:
+                self.assertIsNone(db.execute("select to_regclass('run_snapshot_rows')").fetchone()[0])
+            controls = [stack.enter_context(closing(LocalControlPlane(Path(tmp) / name, storage=storage)))
+                        for name, storage in (("local", "sqlite"), ("remote", backend))]
+            for control in controls:
+                store = control.executor.store
+                for i in range(40):
+                    failed = i == 0
+                    run_id = f"run_parity_{i:02}"
+                    result = {"status": "failed", "error": "same failure"} if failed else {"status": "completed"}
+                    store.save({
+                        "run_id": run_id, "workflow_id": workflow["workflow"]["id"], "workflow_version": "0.1.0",
+                        "workflow": workflow, "status": "failed" if failed else "completed", "current_node": "end",
+                        "context": {"input": {"message": "private-input"}}, "node_results": {"start": result},
+                        "events": [{"type": "node_completed", "node_id": "start", "timestamp": instant}],
+                    })
+                    with store._connection() as db:
+                        # Equal persisted times exercise the run-ID tie breaker on both engines.
+                        db.execute("update runs set updated_at=? where run_id=?", (instant, run_id))
+            for limit in (32, 40):
+                local, remote = [build_control_snapshot_from_control(control, max_items=limit) for control in controls]
+                self.assertEqual(local, remote)
+                self.assertEqual(local["window"]["runs"], {"total": 40, "returned": limit, "truncated": limit < 40})
+                self.assertEqual(local["summary"]["run_status_counts"], {"completed": 39, "failed": 1})
+                ids = [f"run_parity_{i:02}" for i in range(40 - limit, 40)]
+                self.assertEqual([row["run_id"] for row in local["runs"]], ids)
+                self.assertNotIn("private-input", json.dumps(local))
+                if limit == 40:
+                    self.assertEqual(local["runs"][0]["node_overlays"]["start"]["error"], "same failure")
+                for page, control in zip((local, remote), controls, strict=True):
+                    page["runs"][-1]["node_overlays"]["start"]["status"] = "changed"
+                    self.assertNotEqual(page["runs"][-2]["node_overlays"]["start"]["status"], "changed")
+                    again = build_control_snapshot_from_control(control, max_items=limit)
+                    self.assertNotEqual(again["runs"][-1]["node_overlays"]["start"]["status"], "changed")
+
     def test_recovered_trigger_replays_only_its_bound_receipt(self):
         import asyncio
         from contextlib import closing

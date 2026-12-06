@@ -65,6 +65,9 @@ class RunAuditPageTests(TestCase):
             ids = [f'run_zz_{number:03d}' for number in range(256)]
             for run_id in ids:
                 store.save({**seed, 'run_id': run_id})
+            # The gap must precede every member of the recent window, even across clock adjustments.
+            with store._writer() as db:
+                db.execute("update runs set updated_at='2000-01-01' where run_id=?", (gap,))
             control.store.append_audit_batch([{**event, 'run_id': run_id} for run_id in ids for event in events])
             recent = control.inspect_run_audit(summary_only=True)['summary']
             self.assertEqual((recent['run_count'], recent['attention_runs'], recent['truncated']), (258, 0, True))

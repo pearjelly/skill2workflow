@@ -46,6 +46,11 @@ class StateExchangeTests(TestCase):
                 self.assertFalse(db.execute("select name from sqlite_sequence group by name having count(*)>1").fetchall())
             self.assertFalse(list(exchange.rglob("*.sqlite3")))
             encoded = exchange / "state.jsonl"
+            from skill2workflow.persistence import snapshot_shapes
+            with encoded.open() as handle:
+                self.assertTrue(snapshot_shapes.TABLES.isdisjoint(json.loads(handle.readline())[1]))
+            with closing(sqlite3.connect(reopened.store.db_path)) as db:
+                self.assertTrue(snapshot_shapes.validate(db))
             encoded.write_bytes(encoded.read_bytes().replace(b'"test"', b'"lost"'))
             from skill2workflow.persistence.json_exchange import import_json
             rejected = restored.parent / "rejected"

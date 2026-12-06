@@ -21,9 +21,8 @@ class OpsRoutes:
                 recurring_dispatch_enabled=self.runtime_service.config.recurring_dispatch_enabled,
             )
         except (OSError, service_module.sqlite3.Error, ValueError):
-            self._send_json(503, {"error": "metrics unavailable"})
-            return
-        self._send_text(200, payload)
+            raise service_module.WebhookError("metrics unavailable", 503) from None
+        return self._send_text(200, payload)
 
     _handle_control_snapshot = discovery(
         resources.SNAPSHOT, lambda runtime: service_module.build_control_snapshot_from_control(
@@ -48,22 +47,13 @@ class OpsRoutes:
                 )
                 challenge, expected = service_module.validate_workspace_readiness_request(request)
                 include_dispatch = request.get("include_recurring_dispatch", False)
-        except service_module.WebhookError as error:
-            self._send_json(error.status_code, {"error": str(error)})
-            return
         except (ValueError, RecursionError):
-            self._send_json(400, {"error": "operational readiness workspace check rejected"})
-            return
+            raise service_module.WebhookError("operational readiness workspace check rejected") from None
         if not check_workspace and content_length != 0:
-            self._send_json(
-                400,
-                {"error": "operational readiness request must not include a body"},
-            )
-            return
+            raise service_module.WebhookError("operational readiness request must not include a body")
         try:
             if check_workspace and not self.runtime_service._matches_workspace_readiness(challenge, expected):
-                self._send_json(412, {"error": service_module.WORKSPACE_READINESS_MISMATCH})
-                return
+                raise service_module.WebhookError(service_module.WORKSPACE_READINESS_MISMATCH, 412)
             report = service_module.build_operational_readiness_report(self.runtime_service)
             if report.get("schema_version") != service_module.OPERATIONAL_READINESS_SCHEMA_VERSION:
                 raise ValueError("operational readiness schema is invalid")
@@ -79,20 +69,17 @@ class OpsRoutes:
                     audit = (service.backend.workspace_run_audit(challenge, request["audit_proof"], permitted=allowed)
                              if service.backend is not None else None)
                     if audit is None:
-                        self._send_json(412, {"error": service_module.WORKSPACE_READINESS_MISMATCH})
-                        return
+                        raise service_module.WebhookError(service_module.WORKSPACE_READINESS_MISMATCH, 412)
                     if allowed and service.readiness()[0] != 200:
                         raise ValueError("service readiness changed during audit")
                     result.update(schema_version="skill2workflow-workspace-readiness-0.3.0", recurring_dispatch=mode, run_audit=audit)
                 if not service._matches_workspace_readiness(challenge, expected):
-                    self._send_json(412, {"error": service_module.WORKSPACE_READINESS_MISMATCH})
-                    return
+                    raise service_module.WebhookError(service_module.WORKSPACE_READINESS_MISMATCH, 412)
                 report = result
             encoded = bounded_json(report, service_module.MAX_OPERATIONAL_READINESS_RESPONSE_BYTES, 'operational readiness exceeds response limit')
         except (ValueError, OSError, service_module.sqlite3.Error):
-            self._send_json(503, {"error": "operational readiness unavailable"})
-            return
-        self._send_bytes(200, encoded)
+            raise service_module.WebhookError("operational readiness unavailable", 503) from None
+        return self._send_bytes(200, encoded)
 
     _handle_audit_integrity = discovery(
         resources.AUDIT_INTEGRITY, lambda runtime: runtime.control_plane.verify_audit_integrity(),
@@ -133,8 +120,7 @@ class OpsRoutes:
                     raise ValueError("audit consistency query is invalid")
                 page = service_module._run_audit_page_query(query)
             except ValueError:
-                self._send_json(400, {"error": "audit consistency query is invalid"})
-                return
+                raise service_module.WebhookError("audit consistency query is invalid") from None
         try:
             if page is None:
                 options = {"summary_only": True} if summary_only else {}
@@ -152,9 +138,8 @@ class OpsRoutes:
                 limit = service_module.MAX_RUN_AUDIT_SUMMARY_RESPONSE_BYTES
             encoded = bounded_json(payload, limit, "audit consistency exceeds response limit", compact=True)
         except (ValueError, OSError, service_module.sqlite3.Error):
-            self._send_json(503, {"error": "audit consistency unavailable"})
-            return
-        self._send_bytes(200, encoded)
+            raise service_module.WebhookError("audit consistency unavailable", 503) from None
+        return self._send_bytes(200, encoded)
 
     @admitted(empty='support bundle request must not include a body')
     @projection(resources.SUPPORT)
@@ -173,8 +158,8 @@ class OpsRoutes:
         )
 
     def _handle_health(self):
-        self._send_json(200, {"service": "skill2workflow", "status": "ok"})
+        return self._send_json(200, {"service": "skill2workflow", "status": "ok"})
 
     def _handle_ready(self):
         status_code, payload = self.runtime_service.readiness()
-        self._send_json(status_code, payload)
+        return self._send_json(status_code, payload)

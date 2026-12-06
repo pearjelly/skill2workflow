@@ -28,12 +28,12 @@ class ServiceDoctorTests(TestCase):
             secret.write_text("private-app-secret", encoding="utf-8")
             secret.chmod(0o600)
             before = _workspace_snapshot(root)
-            with patch("skill2workflow.credentials.urllib.request.build_opener") as opener:
+            with patch("skill2workflow.credentials.request_bytes") as exchange:
                 result = diagnose_service(Path(initialized["config_file"]))
             after = _workspace_snapshot(root)
 
         self.assertEqual(result["status"], "ready")
-        opener.assert_not_called()
+        exchange.assert_not_called()
         self.assertEqual(before, after)
 
     def test_doctor_checks_tenant_startup_policy_without_opening_its_database(self):

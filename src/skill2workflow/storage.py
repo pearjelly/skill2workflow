@@ -8,6 +8,7 @@ import sqlite3
 import stat
 from collections import Counter
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from itertools import chain, islice
@@ -16,7 +17,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .models import is_local_run_id
-from .persistence import SQLWorkspaceStore, create_store, schema
+from .persistence import SQLWorkspaceStore, create_store, schema, snapshot_shapes
 from .persistence.windows import read_snapshot as _sqlite_read_snapshot, status_counts, status_page, validate_limit
 from . import _retention_links, _run_checkpoint
 from .visualizer import OVERLAY_DEFAULTS, run_overlay_for_nodes
@@ -77,8 +78,8 @@ _LEGACY_AUDIT_COLUMNS = {
 }
 _CURRENT_AUDIT_COLUMNS = _LEGACY_AUDIT_COLUMNS | {"prev_digest", "digest"}
 
-_RUN_HEADER = ("run_id", "workflow_id", "workflow_version", "status", "current_node")
-_RUN_SUMMARY_FIELDS = (*_RUN_HEADER, "event_count", "node_result_count")
+_RUN_HEADER = schema.RUN_HEADER
+_RUN_SUMMARY_FIELDS = schema.RUN_SUMMARY_FIELDS
 _RUN_UPSERT = schema.projection_upsert(
     "runs", "run_id", (*_RUN_HEADER[1:], "state_json", "updated_at"), values={"updated_at": "datetime('now')"},
     updates={"updated_at": "case when runs.state_json=excluded.state_json then runs.updated_at else excluded.updated_at end"},
@@ -719,6 +720,11 @@ class SqliteRunStore(_SQLiteStore):
                 if not repeated:
                     # Keep only the version on a first read. Changing workspaces need no retained page.
                     self._dashboard_run_window = stamp, None, None
+            if stamp and limit >= 32 and getattr(self, "_has_snapshot_shapes", False):
+                page = snapshot_shapes.page(db, limit, stamp[2])
+                if page is not None:
+                    counts = dict(db.execute("select status,count(*) from runs group by status"))
+                    return self._shape_snapshot(page, counts, stamp, repeated)
             rows = db.execute(f"""
                 select {_run_summary_columns("s")}, s.detail_projection_json, s.snapshot_errors_json
                 from runs r join run_summaries s using (run_id) {order_by}
@@ -738,25 +744,52 @@ class SqliteRunStore(_SQLiteStore):
         for row in rows:
             projection = row[7:]
             if projection != last_projection:
-                template = _expand_overlays(json.loads(row[7])["node_overlays"])
-                errors = json.loads(row[8])
-                for node_id, overlay in template.items():
-                    overlay.pop("has_error", None)
-                    overlay["error"] = errors.get(node_id, "")
+                template = _snapshot_overlay(*projection)
+                clone = _overlay_copier(template)
                 last_projection = projection
                 if budget > 0:
                     budget -= 1024 * len(template) + 4 * (len(row[7]) + len(row[8]))
-                    if any(isinstance(v, (list, dict)) for overlay in template.values() for v in overlay.values()):
+                    if clone is deepcopy:
                         budget = 0
             item = _run_summary_from_row(row)
             if budget > 0:
                 budget -= 512 + 4 * sum(len(item[field]) for field in _RUN_HEADER)
-            item.update(node_overlays=template if repeated else _copy_run_overlays(template), created_at="", updated_at="")
+            overlays = template if repeated and clone is not deepcopy else clone(template)
+            item.update(node_overlays=overlays, created_at="", updated_at="")
             items.append(item)
         if repeated:
             if budget > 0:
                 self._dashboard_run_window = stamp, items, counts
             return _copy_snapshot_runs(items, counts)
+        return {"total": sum(counts.values()), "status_counts": counts, "items": items}
+
+    def _shape_snapshot(self, page, counts, stamp, repeated):
+        rows, definitions = page
+        templates = {}
+        cached = getattr(self, "_dashboard_shape", None)
+        budget = 1024 * 1024 if repeated else 0
+        for raw in definitions:
+            if cached and raw == cached[0]:
+                item, clone = cached[1], _copy_run_overlays
+            else:
+                overlay = _snapshot_overlay(*raw[-2:])
+                clone = _overlay_copier(overlay)
+                item = _run_summary_from_row(raw)
+                item.update(created_at="", updated_at="", node_overlays=overlay)
+                if clone is not deepcopy and 1024 * len(overlay) < 256 * 1024:
+                    self._dashboard_shape = raw, item
+            templates[raw[0]] = item, clone
+            if budget > 0:
+                budget = 0 if clone is deepcopy else budget - 1024 * len(item["node_overlays"]) - 4 * sum(
+                    len(value) for value in raw if isinstance(value, str))
+        if budget > 0 and budget > sum(512 + 4 * len(str(run_id)) for run_id, _ in rows):
+            items = [{**templates[shape][0], "run_id": str(run_id)} for run_id, shape in reversed(rows)]
+            self._dashboard_run_window = stamp, items, counts
+            return _copy_snapshot_runs(items, counts)
+        items = []
+        for run_id, shape in reversed(rows):
+            item, clone = templates[shape]
+            items.append({**item, "run_id": str(run_id), "node_overlays": clone(item["node_overlays"])})
         return {"total": sum(counts.values()), "status_counts": counts, "items": items}
 
     def snapshot_window(self, limit: int) -> Dict[str, object]:
@@ -977,11 +1010,15 @@ class SqliteRunStore(_SQLiteStore):
                 if not had_journal:
                     upgrade_run_checkpoints(connection)
             columns = schema.column_names(connection, "run_summaries")
+            if "detail_projection_json" not in columns or "snapshot_errors_json" not in columns:
+                snapshot_shapes.discard(connection)
             for column in ("detail_projection_json", "snapshot_errors_json"):
                 if column not in columns:
                     connection.execute(f"alter table run_summaries add column {column} text not null default ''")
             _initialize_workflow_deadline_index(connection)
             repair_run_projections(connection)
+            snapshot_shapes.install(connection)
+            self._has_snapshot_shapes = True
 
 
 def repair_run_projections(db):
@@ -2649,6 +2686,21 @@ def _upsert_sqlite_summary(connection, state: RunState) -> None:
         *_run_header(state), len(events), len(node_results), state["run_id"],
         detail_projection, json.dumps(errors) if errors else "{}",
     ))
+
+
+def _snapshot_overlay(projection, raw_errors):
+    template = _expand_overlays(json.loads(projection)["node_overlays"])
+    errors = json.loads(raw_errors)
+    for node_id, overlay in template.items():
+        overlay.pop("has_error", None)
+        overlay["error"] = errors.get(node_id, "")
+    return template
+
+
+def _overlay_copier(template):
+    if any(isinstance(value, (list, dict)) for node in template.values() for value in node.values()):
+        return deepcopy
+    return _copy_run_overlays
 
 
 def _copy_run_overlays(template):

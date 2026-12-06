@@ -12,8 +12,8 @@ from ..run_event_page import EventCursorError
 
 
 async def events_response(resource, run_id):
-    if not await anyio.to_thread.run_sync(resource._authenticate):
-        return resource.response
+    if denied := await anyio.to_thread.run_sync(resource._authentication_error):
+        return denied
     cursors = resource.headers.get_all("Last-Event-ID", ["0"])
     if len(cursors) != 1 or re.fullmatch(r"0|[1-9][0-9]{0,9}", cursors[0]) is None or int(cursors[0]) > 10**9:
         return JSONResponse({"error": "invalid event cursor"}, 400)

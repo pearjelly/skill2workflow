@@ -13,7 +13,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from .domain.pointers import MISSING as _MISSING, mapping_value as _json_pointer_get, tokens as _json_pointer_tokens
 from .credentials import CredentialResolutionError
 from .http_assertions import _request_target_is_wire_safe, evaluate_http_assertions, validate_http_assertion_binding
-from .agent_protocol import AGENT_PROTOCOL_VERSION, agent_node_errors, agent_request
+from .agent_protocol import AGENT_PROTOCOL_VERSION, MCP_PROTOCOL, agent_node_errors, agent_request
 from .input_schema import InputSchemaValidationError, validate_trigger_input
 
 
@@ -366,9 +366,13 @@ class ConnectorRuntime:
         """Execute a connector through the built-in path or an explicit external fixture."""
         binding = node.get("connector")
         ref = connector_ref(binding)
-        if ref["id"] in self.profiles:
+        profile = self.profiles.get(ref["id"])
+        if (ref["kind"] == "agent" and isinstance(binding, dict) and binding.get("protocol") == MCP_PROTOCOL
+                and (profile is None or not profile.provider.startswith("mcp_"))):
+            raise ConnectorExecutionError("MCP tool requires a configured MCP profile")
+        if profile is not None:
             from .adapters.native import execute
-            return execute(self.profiles[ref["id"]], node, credential_provider, context or {}, self.http_allowed_origins)
+            return execute(profile, node, credential_provider, context or {}, self.http_allowed_origins)
         if ref["id"] in self._external_connectors:
             if ref["kind"] == "agent" or self.is_agent_connector(ref["id"]):
                 if ref["kind"] != "agent" or not self.is_agent_connector(ref["id"]):

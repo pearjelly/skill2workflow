@@ -20,8 +20,7 @@ def install_jobs(app, resources):
         resource = resources(request)
         route = JOB_ROUTES[operation].name
         if not request.scope.get("grant"):
-            await anyio.to_thread.run_sync(resource._authenticate, route)
-            return resource.response
+            return await anyio.to_thread.run_sync(resource._authentication_error, route)
         worker = request.scope["workers"]
         await worker.audit_admission(route)
         if resource.runtime_service.status != "ready":
@@ -107,8 +106,8 @@ def install_jobs(app, resources):
     @app.get(NATIVE_READ_PATHS["job_detail"], response_model=HTTP_RESPONSES["job_detail"][200], response_model_exclude_unset=True)
     async def job(request: Request, job_id: str):
         resource = resources(request)
-        if not await anyio.to_thread.run_sync(resource._authenticate):
-            return resource.response
+        if denied := await anyio.to_thread.run_sync(resource._authentication_error):
+            return denied
         try:
             return await request.scope["workers"].get(job_id)
         except FileNotFoundError:

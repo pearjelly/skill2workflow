@@ -17,9 +17,10 @@ from tests.support.workflows import bearer_header, mapped_customer_workflow, too
 from tests.support.http import ConnectorPeer, authenticated_peer, json_peer
 from tests.support.cli import invoke_cli
 from tests.support.service_reports import (
+    filtered_run_page, run_listing, schedule_deleted, schedule_write, workflow_diff, workflow_inventory, workflow_receipt,
     artifact_report, audit_consistency, backup_inventory, backup_page, backup_plan, backup_readiness, dispatch_review,
     audit_page, dispatch_list, dispatch_page, schedule_list,
-    audit_integrity, disabled_schedule, ready_probe, release_preflight, release_target_review, runtime_info, trigger_receipt,
+    audit_integrity, schedule_state, probe_report, release_preflight, release_target_review, runtime_info, trigger_receipt,
 )
 
 
@@ -614,39 +615,13 @@ name: authoring-publish
         )
 
     def test_service_runs_command_prints_redacted_run_list(self):
-        expected = {
-            "schema_version": "skill2workflow-run-list-0.1.0",
-            "summary": {
-                "total": 0,
-                "status_counts": {
-                    "created": 0,
-                    "running": 0,
-                    "waiting": 0,
-                    "completed": 0,
-                    "failed": 0,
-                    "cancelled": 0,
-                    "interrupted": 0,
-                    "other": 0,
-                },
-            },
-            "runs": [],
-            "window": {"max_items": 100, "total": 0, "returned": 0, "truncated": False},
-        }
+        expected = run_listing()
         self.assert_service_report(
             'fetch_run_list', ['service-runs'], expected,
         )
 
     def test_service_run_page_command_prints_filtered_cursor_page(self):
-        expected = {
-            "schema_version": "skill2workflow-run-list-0.2.0",
-            "summary": {"total": 0, "status_counts": {
-                "created": 0, "running": 0, "waiting": 0, "completed": 0,
-                "failed": 0, "cancelled": 0, "interrupted": 0, "other": 0,
-            }},
-            "filters": {"status": "failed", "workflow_id": "workflow"},
-            "runs": [],
-            "window": {"max_items": 25, "total": 0, "returned": 0, "has_more": False, "next_cursor": None},
-        }
+        expected = filtered_run_page(25)
         self.assert_service_report(
             'fetch_run_page',
             [
@@ -731,57 +706,32 @@ name: authoring-publish
             'fetch_operational_readiness', ['service-operational-readiness'], expected,
         )
 
-    def test_service_probe_command_prints_contract_and_maps_ready_exit_code(self):
-        expected = ready_probe()
-        with patch("skill2workflow.cli.fetch_service_probe", return_value=expected) as fetch:
-            reply = self.assert_cli("service-probe", "--service-url", "https://service.example")
+    def assert_readiness_cli(self, command, status, exit_code, *arguments, **sdk_options):
+        operation = "fetch_service_probe" if command == "service-probe" else "wait_for_service_ready"
+        report = probe_report(status)
+        origin = "https://service.example"
+        with patch("skill2workflow.cli." + operation, return_value=report) as action:
+            result = self.assert_cli(command, "--service-url", origin, *arguments, status=exit_code)
+        self.assertEqual(json.loads(result.stdout), report)
+        action.assert_called_once_with(origin, **sdk_options)
 
-        self.assertEqual(json.loads(reply.stdout), expected)
-        fetch.assert_called_once_with("https://service.example")
+    def test_service_probe_command_prints_contract_and_maps_ready_exit_code(self):
+        self.assert_readiness_cli("service-probe", "ready", 0)
 
     def test_service_probe_command_maps_not_ready_exit_code(self):
-        expected = {
-            "schema_version": "skill2workflow-service-probe-0.1.0",
-            "status": "not_ready",
-            "health": {"status": "ok", "http_status": 200},
-            "readiness": {"status": "not_ready", "http_status": 503},
-        }
-        with patch("skill2workflow.cli.fetch_service_probe", return_value=expected):
-            reply = self.assert_cli("service-probe", "--service-url", "https://service.example", status=1)
-
-        self.assertEqual(json.loads(reply.stdout), expected)
+        self.assert_readiness_cli("service-probe", "not_ready", 1)
 
     def test_service_wait_command_prints_ready_contract_and_options(self):
-        expected = ready_probe()
-        with patch("skill2workflow.cli.wait_for_service_ready", return_value=expected) as wait:
-            reply = self.assert_cli(
-                "service-wait", "--service-url", "https://service.example", "--timeout-seconds", "12",
-                "--poll-interval-seconds", "0.25",
-            )
-
-        self.assertEqual(json.loads(reply.stdout), expected)
-        wait.assert_called_once_with(
-            "https://service.example",
-            timeout_seconds=12.0,
-            poll_interval_seconds=0.25,
-        )
+        self.assert_readiness_cli("service-wait", "ready", 0, "--timeout-seconds", "12", "--poll-interval-seconds", "0.25",
+                                  timeout_seconds=12.0, poll_interval_seconds=0.25)
 
     def test_service_wait_command_maps_unavailable_exit_code(self):
-        expected = {
-            "schema_version": "skill2workflow-service-probe-0.1.0",
-            "status": "unavailable",
-            "health": {"status": "unavailable", "http_status": 0},
-            "readiness": {"status": "unavailable", "http_status": 0},
-        }
-        with patch("skill2workflow.cli.wait_for_service_ready", return_value=expected):
-            reply = self.assert_cli("service-wait", "--service-url", "https://service.example", status=2)
-
-        self.assertEqual(json.loads(reply.stdout), expected)
+        self.assert_readiness_cli("service-wait", "unavailable", 2, timeout_seconds=60.0, poll_interval_seconds=1.0)
 
     def test_service_wait_config_uses_only_the_configured_loopback_address(self):
         from skill2workflow.service_bootstrap import initialize_service_workspace
 
-        report = ready_probe()
+        report = probe_report()
         for host, origin in (("127.0.0.1", "127.0.0.1"), ("localhost", "127.0.0.1"), ("::1", "[::1]")):
             with self.subTest(host=host), TemporaryDirectory() as temporary:
                 root = Path(temporary) / "workspace"
@@ -849,8 +799,7 @@ name: authoring-publish
     def test_service_release_commands_submit_the_supplied_workflow(self):
         workflow = _approval_workflow()
         workflow_id, version = "workflow_demo", "0.1.0"
-        published = {"schema_version": "skill2workflow-workflow-release-0.1.0",
-                     "workflow_id": workflow_id, "version": version, "status": "published", "checksum": "a" * 64}
+        published = workflow_receipt("release", workflow_id, version, "published", "a" * 64)
         cases = (
             ("service-workflow-publish", "post_workflow_release", published),
             ("service-workflow-release-preflight", "post_workflow_release_preflight",
@@ -871,8 +820,7 @@ name: authoring-publish
             ("authoring-target-review", "authoring-service-release-target-review", "post_workflow_release_target_review",
              release_target_review("workflow_authoring_target_review", "0.1.0", nodes=1, checksum="a" * 64)),
             ("authoring-remote-publish", "authoring-service-publish", "post_workflow_release",
-             {"schema_version": "skill2workflow-workflow-release-0.1.0", "workflow_id": "workflow_authoring_remote_publish",
-              "version": "0.1.0", "status": "published", "checksum": "a" * 64}),
+             workflow_receipt("release", "workflow_authoring_remote_publish", "0.1.0", "published", "a" * 64)),
         )
         for name, command, operation, expected in cases:
             with self.subTest(command=command), TemporaryDirectory() as temporary:
@@ -899,14 +847,7 @@ name: authoring-publish
                 send.assert_not_called()
 
     def test_service_workflow_promote_command_uses_cas_options(self):
-        expected = {
-            "schema_version": "skill2workflow-workflow-promotion-0.1.0",
-            "workflow_id": "workflow_demo",
-            "version": "0.2.0",
-            "alias": "production",
-            "status": "promoted",
-            "checksum": "b" * 64,
-        }
+        expected = workflow_receipt("promotion", "workflow_demo", "0.2.0", "promoted", "b" * 64, alias="production")
         self.assert_service_report(
             'post_workflow_promotion',
             [
@@ -917,23 +858,10 @@ name: authoring-publish
         )
 
     def test_service_workflow_diff_command_uses_version_options(self):
-        expected = {
-            "schema_version": "skill2workflow-workflow-diff-0.1.0",
-            "workflow_id": "workflow_demo",
-            "from": {"version": "0.1.0", "status": "published", "checksum": "a" * 64, "aliases": []},
-            "to": {"version": "0.2.0", "status": "published", "checksum": "b" * 64, "aliases": ["production"]},
-            "changed": False,
-            "changes": {
-                "sections": [],
-                "workflow_changed": False,
-                "entry_changed": False,
-                "input_schema_changed": False,
-                "policies_changed": False,
-                "other_changed": False,
-                "nodes": {"added": [], "removed": [], "changed": []},
-                "edges": {"added": [], "removed": [], "changed": []},
-            },
-        }
+        expected = workflow_diff(
+            "workflow_demo", "0.1.0", "0.2.0",
+            production_version="0.2.0",
+        )
         self.assert_service_report(
             'fetch_workflow_diff',
             [
@@ -943,35 +871,13 @@ name: authoring-publish
         )
 
     def test_service_workflows_command_prints_inventory(self):
-        expected = {
-            "schema_version": "skill2workflow-workflow-inventory-0.1.0",
-            "summary": {
-                "total": 1,
-                "status_counts": {"published": 1, "deprecated": 0, "other": 0},
-            },
-            "versions": [
-                {
-                    "workflow_id": "workflow_demo",
-                    "version": "0.1.0",
-                    "status": "published",
-                    "aliases": ["production"],
-                    "checksum": "a" * 64,
-                }
-            ],
-            "window": {"max_items": 100, "total": 1, "returned": 1, "truncated": False},
-        }
+        expected = workflow_inventory("workflow_demo", "0.1.0")
         self.assert_service_report(
             'fetch_workflow_inventory', ['service-workflows'], expected,
         )
 
     def test_service_workflow_deprecate_command_uses_version_options(self):
-        expected = {
-            "schema_version": "skill2workflow-workflow-deprecation-0.1.0",
-            "workflow_id": "workflow_demo",
-            "version": "0.1.0",
-            "status": "deprecated",
-            "checksum": "a" * 64,
-        }
+        expected = workflow_receipt("deprecation", "workflow_demo", "0.1.0", "deprecated", "a" * 64)
         self.assert_service_report(
             'post_workflow_deprecation',
             ['service-workflow-deprecate', 'workflow_demo', '--version', '0.1.0'], expected,
@@ -979,20 +885,14 @@ name: authoring-publish
         )
 
     def test_service_schedule_state_command_prints_action(self):
-        expected = disabled_schedule()
+        expected = schedule_state(enabled=False)
         self.assert_service_report(
             'post_recurring_schedule_state', ['service-schedule-disable', 'schedule_hourly_report'], expected,
             'schedule_hourly_report', enabled=False,
         )
 
     def test_service_schedule_state_command_accepts_expected_next_run_at(self):
-        expected = {
-            "schema_version": "skill2workflow-recurring-schedule-action-0.1.0",
-            "schedule_id": "schedule_hourly_report",
-            "enabled": True,
-            "status": "active",
-            "changed": True,
-        }
+        expected = schedule_state(enabled=True)
         self.assert_service_report(
             'post_recurring_schedule_state',
             [
@@ -1009,20 +909,17 @@ name: authoring-publish
         definition = {"schema_version": "skill2workflow-schedule-0.2.0", "schedule": schedule, "trigger": {"input": {}}}
         timing = {"starts_at": "2026-08-11T00:00:00Z", "interval_seconds": 120, "missed_run_policy": "latest", "enabled": True}
         patch_fields = {"workflow_id": "workflow_v2", "version": "2.0.0", "interval_seconds": 120}
-        summary = {"schedule_id": schedule_id, "status": "active", "enabled": True, "starts_at": expected_next,
-                   "next_run_at": expected_next, "workflow_id": "workflow", "workflow_version": "1.0.0",
-                   "interval_seconds": 120, "missed_run_policy": "latest"}
         cases = (
-            ("add", "create", "post_recurring_schedule_create", definition, {"interval_seconds": 60, "created": True}),
+            ("add", "create", "post_recurring_schedule_create", definition, {"workflow_id": "workflow", "created": True}),
             ("update", "update", "put_recurring_schedule_update", {**definition, "schedule": {**schedule, **timing}},
-             {"changed": True}),
+             {"workflow_id": "workflow", "changed": True, "interval": 120}),
             ("patch", "patch", "patch_recurring_schedule", patch_fields,
-             {"changed": True, "workflow_id": "workflow_v2", "workflow_version": "2.0.0", "next_run_at": "2026-08-11T00:01:00+00:00"}),
+             {"changed": True, "interval": 120, "workflow_id": "workflow_v2", "version": "2.0.0", "next_run_at": "2026-08-11T00:01:00+00:00"}),
         )
         for command, action, operation, document, result in cases:
             with self.subTest(command=command):
                 source.write_text(json.dumps(document), encoding="utf-8")
-                expected = {"schema_version": f"skill2workflow-recurring-schedule-{action}-0.1.0", **summary, **result}
+                expected = schedule_write(action, schedule_id=schedule_id, **result)
                 args = [f"service-recurring-schedule-{command}"]
                 if action == "create":
                     self.assert_service_report(operation, [*args, source], expected, document)
@@ -1031,11 +928,7 @@ name: authoring-publish
                                                expected, schedule_id, document, expected_next_run_at=expected_next)
 
     def test_service_recurring_schedule_delete_command_prints_delete_result(self):
-        expected = {
-            "schema_version": "skill2workflow-recurring-schedule-delete-0.1.0",
-            "schedule_id": "schedule_remote",
-            "deleted": True,
-        }
+        expected = schedule_deleted("schedule_remote")
         self.assert_service_report(
             'delete_recurring_schedule',
             [

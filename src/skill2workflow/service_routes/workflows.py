@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from functools import partial, wraps
+from functools import partial
 
 from .. import service as service_module
 from ..domain import requests, resources
-from ..api.transport import admitted, discovery, bounded_json, projection, read_contract
+from ..api.transport import admitted, discovery, mutation, projection, read_contract
 from ..preflight import HttpMappingPreflightBudgetError, build_workflow_release_request_preflight
 
 
@@ -15,28 +15,16 @@ def release_operation(operation, *, audit=False, errors=()):
     contract = requests.OPERATIONS[operation]
     label = contract.label
 
+    def failure(error):
+        if isinstance(error, service_module.WorkflowCandidateMismatch):
+            return 412, str(error)
+        reason = str(error).lower()
+        return next(((code, message) for match, code, message in errors if match in reason),
+                    (400, label + " rejected"))
+
     def decorate(operation_handler):
-        @admitted(ready=True, audit=operation if audit else None)
-        @wraps(operation_handler)
-        def handle(resource):
-            try:
-                payload = read_contract(resource, contract.request, label + " rejected")
-                response = operation_handler(resource, payload)
-                data = bounded_json(response, contract.byte_limit, label + " exceeds response limit")
-            except service_module.WebhookError as error:
-                resource._send_json(error.status_code, {"error": str(error)})
-            except service_module.WorkflowCandidateMismatch as error:
-                resource._send_json(412, {"error": str(error)})
-            except (ValueError, TypeError, OverflowError, RecursionError) as error:
-                reason = str(error).lower()
-                code, message = next(((code, message) for match, code, message in errors if match in reason),
-                                     (400, label + " rejected"))
-                resource._send_json(code, {"error": message})
-            except (OSError, service_module.sqlite3.Error):
-                resource._send_json(503, {"error": label + " unavailable"})
-            else:
-                resource._send_bytes(200, data)
-        return handle
+        write = mutation(contract, label + " rejected", failure)(operation_handler)
+        return admitted(ready=True, audit=operation if audit else None)(write)
     return decorate
 
 

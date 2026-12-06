@@ -357,6 +357,13 @@ class UnifiedStorageTests(TestCase):
                                     self.assertEqual(legacy.load(run_id), control.get_run(run_id))
                                 projection = "run_id,workflow_id,workflow_version,status,current_node,updated_at"
                             sql = 'select ' + projection + ' from "' + table + '"'
+                            if table in {"run_snapshot_shapes", "run_snapshot_rows"}:
+                                from skill2workflow.persistence import snapshot_shapes
+                                fields = ",".join("s." + field for field in snapshot_shapes.FIELDS)
+                                sql = "select " + fields + " from run_snapshot_shapes s"
+                                if table == "run_snapshot_rows":
+                                    sql = ("select w.run_id,w.updated_at," + fields + " from run_snapshot_rows w "
+                                           "left join run_snapshot_shapes s using(shape_id)")
                             self.assertCountEqual(old.execute(sql).fetchall(), migrated.execute(sql).fetchall(), table)
                 self.assertEqual(migrated.execute("pragma foreign_key_check").fetchall(), [])
             self.assertEqual(control.store.verify_audit_integrity()["status"], "valid")

@@ -64,31 +64,29 @@ class Resources(ResourceTransport, AuthoringRoutes, ResourceHandlers):
         for key, value in request.scope["headers"]:
             self.headers[key.decode("ascii")] = value.decode("latin1")
         self.rfile = RequestBody(request)
-        self.response = None
 
     def _cancel_queued(self, run_id):
         return anyio.from_thread.run(self.scope["workers"].cancel_queued, run_id)
 
     def _send_bytes(self, status_code, data, content_type="application/json", headers=None):
-        self.response = Response(data, status_code=status_code, headers={
+        return Response(data, status_code=status_code, headers={
             "Content-Type": content_type, "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff", **(headers or {}),
         })
 
     def _write_json(self, status, payload, *, content_type="application/json"):
         data = json.dumps(payload, separators=(",", ":")).encode() if isinstance(payload, dict) else payload
-        self._send_bytes(status, data, content_type)
+        return self._send_bytes(status, data, content_type)
 
     def handle(self, label, route, arguments):
         if route is None or route.name == "workflow_trigger":
-            self._handle_webhook(label)
-        elif route.mode == "authoring":
-            if self._authenticate():
-                getattr(self, route.handler)()
-        else:
-            args, kwargs = arguments
-            getattr(self, "_handle_" + (route.handler or route.name))(*args, **kwargs)
-        return self.response
+            return self._handle_webhook(label)
+        if route.mode == "authoring":
+            if denied := self._authentication_error():
+                return denied
+            return getattr(self, route.handler)()
+        args, kwargs = arguments
+        return getattr(self, "_handle_" + (route.handler or route.name))(*args, **kwargs)
 
 
 def create_app(runtime=None):
@@ -130,15 +128,15 @@ def create_app(runtime=None):
     @read("workspace_access")
     async def workspace_access(request: Request):
         resource = Resources(request)
-        if not await anyio.to_thread.run_sync(resource._authenticate):
-            return resource.response
+        if denied := await anyio.to_thread.run_sync(resource._authentication_error):
+            return denied
         return WorkspaceAccess(role=request.scope["grant"].role)
 
     async def approval_read(request, run_id, waiting_sequence=None):
         from ..engine.signals import current_approval, recorded_vote
         resource = Resources(request)
-        if not await anyio.to_thread.run_sync(resource._authenticate):
-            return resource.response
+        if denied := await anyio.to_thread.run_sync(resource._authentication_error):
+            return denied
         store = resource.runtime_service.control_plane.executor.store
         try:
             if waiting_sequence is None:
@@ -146,10 +144,9 @@ def create_app(runtime=None):
             return await anyio.to_thread.run_sync(recorded_vote, store, run_id, waiting_sequence,
                                                   request.scope["grant"].actor_id, limiter=read_lane)
         except FileNotFoundError:
-            resource._send_json(404, {"error": "run not found"})
+            return resource._send_json(404, {"error": "run not found"})
         except (KeyError, TypeError, ValueError, RecursionError, service.sqlite3.Error):
-            resource._send_json(503, {"error": "approval unavailable"})
-        return resource.response
+            return resource._send_json(503, {"error": "approval unavailable"})
 
     @read("run_approval", response_model_exclude_unset=True)
     async def run_approval(request: Request, run_id: str):
@@ -167,15 +164,14 @@ def create_app(runtime=None):
     @read("workflow_definition", response_model_exclude_unset=True)
     async def published_definition(request: Request, workflow_id: str, version: str):
         resource = Resources(request)
-        if not await anyio.to_thread.run_sync(resource._authenticate):
-            return resource.response
+        if denied := await anyio.to_thread.run_sync(resource._authentication_error):
+            return denied
         try:
             workflow = await anyio.to_thread.run_sync(resource.runtime_service.control_plane.get_workflow,
                                                       workflow_id, version)
             return PublishedTopology.project(workflow)
         except (FileNotFoundError, ValueError):
-            resource._send_json(404, {"error": "workflow not found"})
-            return resource.response
+            return resource._send_json(404, {"error": "workflow not found"})
 
     @app.api_route("/examples/{asset:path}", methods=["GET", "HEAD"], include_in_schema=False)
     @app.api_route("/web/{asset:path}", methods=["GET", "HEAD"], include_in_schema=False)
@@ -192,23 +188,21 @@ def create_app(runtime=None):
         try:
             drain_route, _, _ = request_route(request.scope, request.url.path)
             if request.app.state.runtime.rejects_during_drain(request.method, drain_route):
-                resource._send_json(503, {"error": "service is draining"}, headers={"Retry-After": "1"})
-                return resource.response
+                return resource._send_json(503, {"error": "service is draining"}, headers={"Retry-After": "1"})
             preferences = (item.strip().lower() for header in request.headers.getlist("prefer") for item in header.split(","))
             use_queue = "wait_ms" in request.query_params or "respond-async" in preferences
             execution = label in {"workflow_trigger", "run_resume"}
             if use_queue and execution and request.path_params:
                 operation = "trigger" if label == "workflow_trigger" else "resume"
-                resource.response = await admit(request, operation, **request.path_params)
-                return resource.response
+                return await admit(request, operation, **request.path_params)
             return await anyio.to_thread.run_sync(resource.handle, label, route, arguments,
                                                   limiter=execution_lane if execution else read_lane)
-        except (TimeoutError, service.WebhookError) as error:
-            resource._send_json(getattr(error, "status_code", 408), {"error": str(error) or "request timed out"})
-            return resource.response
+        except service.WebhookError as error:
+            return resource._send_json(error.status_code, {"error": str(error)})
+        except TimeoutError as error:
+            return resource._send_json(408, {"error": str(error) or "request timed out"})
         except Exception:
-            resource._send_json(503, {"error": "service unavailable"})
-            return resource.response
+            return resource._send_json(503, {"error": "service unavailable"})
 
     for route in sorted(DISPATCH_ROUTES, key=lambda r: (r.method, r.path)):
         options = {"parameters": [{"in": "path", "name": field, "required": True, "schema": {"type": "string"}}

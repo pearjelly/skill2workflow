@@ -157,22 +157,23 @@ def trigger_receipt():
     }
 
 
-def disabled_schedule():
+def schedule_state(*, enabled):
     return {
         "schema_version": "skill2workflow-recurring-schedule-action-0.1.0",
         "schedule_id": "schedule_hourly_report",
-        "enabled": False,
-        "status": "disabled",
+        "enabled": enabled,
+        "status": "active" if enabled else "disabled",
         "changed": True,
     }
 
 
-def ready_probe():
+def probe_report(status="ready"):
+    unavailable = status == "unavailable"
     return {
         "schema_version": "skill2workflow-service-probe-0.1.0",
-        "status": "ready",
-        "health": {"status": "ok", "http_status": 200},
-        "readiness": {"status": "ready", "http_status": 200},
+        "status": status,
+        "health": {"status": "unavailable" if unavailable else "ok", "http_status": 0 if unavailable else 200},
+        "readiness": {"status": status, "http_status": {"ready": 200, "not_ready": 503, "unavailable": 0}[status]},
     }
 
 
@@ -337,3 +338,82 @@ def backup_readiness():
         "backup_allowed": False,
         "blocking_reasons": ["active_scheduler_lease"],
     }
+
+
+def run_status_counts(**counts):
+    return {**dict.fromkeys(("created", "running", "waiting", "completed", "failed", "cancelled",
+                             "interrupted", "other"), 0), **counts}
+
+
+def run_listing(*rows):
+    counts = run_status_counts()
+    for row in rows:
+        counts[row["status"]] += 1
+    return {
+        "schema_version": "skill2workflow-run-list-0.1.0",
+        "summary": {"total": len(rows), "status_counts": counts},
+        "runs": list(rows),
+        "window": {"max_items": 100, "total": len(rows), "returned": len(rows), "truncated": False},
+    }
+
+
+def filtered_run_page(limit, *, failed=0, cursor=None):
+    return {
+        "schema_version": "skill2workflow-run-list-0.2.0",
+        "summary": {"total": failed, "status_counts": run_status_counts(failed=failed)},
+        "filters": {"status": "failed", "workflow_id": "workflow"},
+        "runs": [],
+        "window": {"max_items": limit, "total": failed, "returned": 0,
+                   "has_more": cursor is not None, "next_cursor": cursor},
+    }
+
+
+def workflow_receipt(action, workflow_id, version, status, checksum, **fields):
+    return {
+        "schema_version": f"skill2workflow-workflow-{action}-0.1.0",
+        "workflow_id": workflow_id, "version": version, "status": status, "checksum": checksum, **fields,
+    }
+
+
+def workflow_inventory(workflow_id, version):
+    return {
+        "schema_version": "skill2workflow-workflow-inventory-0.1.0",
+        "summary": {"total": 1, "status_counts": {"published": 1, "deprecated": 0, "other": 0}},
+        "versions": [{"workflow_id": workflow_id, "version": version, "status": "published",
+                      "aliases": ["production"], "checksum": "a" * 64}],
+        "window": {"max_items": 100, "total": 1, "returned": 1, "truncated": False},
+    }
+
+
+def workflow_diff(workflow_id, old_version, new_version, *, production_version, sections=(), added_nodes=()):
+    def revision(version, checksum):
+        return {"version": version, "status": "published", "checksum": checksum,
+                "aliases": ["production"] if production_version == version else []}
+
+    return {
+        "schema_version": "skill2workflow-workflow-diff-0.1.0", "workflow_id": workflow_id,
+        "from": revision(old_version, "a" * 64), "to": revision(new_version, "b" * 64),
+        "changed": bool(sections),
+        "changes": {
+            "sections": list(sections),
+            "workflow_changed": "workflow" in sections, "entry_changed": False, "input_schema_changed": False,
+            "policies_changed": False, "other_changed": False,
+            "nodes": {"added": list(added_nodes), "removed": [], "changed": []},
+            "edges": {"added": [], "removed": [], "changed": []},
+        },
+    }
+
+
+def schedule_write(action, *, schedule_id="schedule_hourly_report", workflow_id="workflow_recurring",
+                   version="1.0.0", interval=60, next_run_at="2026-08-11T00:00:00+00:00", **result):
+    return {
+        "schema_version": f"skill2workflow-recurring-schedule-{action}-0.1.0",
+        "schedule_id": schedule_id, "workflow_id": workflow_id, "workflow_version": version,
+        "status": "active", "enabled": True, "starts_at": "2026-08-11T00:00:00+00:00",
+        "interval_seconds": interval, "missed_run_policy": "latest", "next_run_at": next_run_at, **result,
+    }
+
+
+def schedule_deleted(schedule_id):
+    return {"schema_version": "skill2workflow-recurring-schedule-delete-0.1.0",
+            "schedule_id": schedule_id, "deleted": True}

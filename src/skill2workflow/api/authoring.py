@@ -1,6 +1,7 @@
 """Shared source-free authoring projections for the service and installed workspace."""
 import json
 import re
+from functools import wraps
 
 from .._json_values import reject_constant, request_json_object
 from ..artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
@@ -47,69 +48,64 @@ def _local_workflow_validation_error(error: object) -> dict:
     return finding
 
 
+def authoring_request(operation, malformed, too_large):
+    """Use the same bounded request on the local UI listener and the ASGI service."""
+    contract = REQUESTS[operation]
+
+    def decorate(project):
+        @wraps(project)
+        def handle(resource):
+            lengths = resource.headers.get_all("Content-Length", [])
+            try:
+                if resource.headers.get("Transfer-Encoding") or len(lengths) != 1:
+                    raise ValueError
+                size = int(lengths[0])
+                if size < 0:
+                    raise ValueError
+                if size > contract.byte_limit:
+                    return resource._write_json(413, {"error": too_large})
+                body = resource.rfile.read(size)
+                if len(body) != size:
+                    raise ValueError
+                value = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object, parse_constant=reject_constant)
+                payload = contract.parse(value, malformed)
+            except (ValueError, RecursionError):
+                return resource._write_json(400, {"error": malformed})
+            return project(resource, payload)
+        return handle
+    return decorate
+
+
 class AuthoringRoutes:
     """Local, bounded operations on unpublished workflow candidates."""
 
-    def _read_authoring_request(self, operation, malformed, too_large):
-        contract = REQUESTS[operation]
-        lengths = self.headers.get_all("Content-Length", [])
-        try:
-            if self.headers.get("Transfer-Encoding") or len(lengths) != 1:
-                raise ValueError
-            size = int(lengths[0])
-            if size < 0:
-                raise ValueError
-            if size > contract.byte_limit:
-                self._write_json(413, {"error": too_large})
-                return None
-            body = self.rfile.read(size)
-            if len(body) != size:
-                raise ValueError
-            payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object, parse_constant=reject_constant)
-            return contract.parse(payload, malformed)
-        except (ValueError, RecursionError):
-            self._write_json(400, {"error": malformed})
-            return None
-
-    def _graph_document(self, *, exporting):
+    def _graph_document(self, payload, *, exporting):
         from ..editor_exports import import_editor_graph
         from ..visualizer import workflow_to_litegraph
 
-        operation = "graph_export" if exporting else "graph_import"
-        payload = self._read_authoring_request(operation, "graph document rejected", "graph document too large")
-        if payload is None:
-            return
         try:
-            if exporting:
-                workflow = payload["workflow"]
-                if validate_workflow_structured(workflow):
-                    raise ValueError
-                result = {"graph": workflow_to_litegraph(workflow)}
-            else:
-                graph = payload.graph
-                workflow = graph["extra"]["source_workflow"]
-                if validate_workflow_structured(workflow):
-                    raise ValueError
-                result = {"workflow": import_editor_graph(graph, workflow)}
+            workflow = payload["workflow"] if exporting else payload.graph["extra"]["source_workflow"]
+            if validate_workflow_structured(workflow):
+                raise ValueError
+            result = ({"graph": workflow_to_litegraph(workflow)} if exporting else
+                      {"workflow": import_editor_graph(payload.graph, workflow)})
             body = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
             if len(body) > MAX_GRAPH_DOCUMENT_BYTES:
                 raise ValueError
         except (TypeError, ValueError, KeyError, IndexError, RecursionError, OverflowError, AttributeError):
-            self._write_json(400, {"error": "graph document rejected"})
-            return
-        self._write_json(200, body)
+            return self._write_json(400, {"error": "graph document rejected"})
+        return self._write_json(200, body)
 
-    def _export_graph(self):
-        self._graph_document(exporting=True)
+    @authoring_request("graph_export", "graph document rejected", "graph document too large")
+    def _export_graph(self, payload):
+        return self._graph_document(payload, exporting=True)
 
-    def _import_graph(self):
-        self._graph_document(exporting=False)
+    @authoring_request("graph_import", "graph document rejected", "graph document too large")
+    def _import_graph(self, payload):
+        return self._graph_document(payload, exporting=False)
 
-    def _serve_local_skill_compile(self):
-        payload = self._read_authoring_request("skill_compile", "skill compile body is malformed",
-                                               "skill compile body is too large")
-        if payload is None:
-            return
+    @authoring_request("skill_compile", "skill compile body is malformed", "skill compile body is too large")
+    def _serve_local_skill_compile(self, payload):
         try:
             ir = parse_skill_text(payload["skill_markdown"], source_path="SKILL.md")
             workflow = compile_checked_ir(ir)
@@ -120,16 +116,11 @@ class AuthoringRoutes:
             if payload.get('diagnostics') is True:
                 rejected['diagnostic'] = skill_compile_diagnostic(
                     error, version=payload.get('diagnostic_version'))
-            self._write_json(400, rejected)
-            return
-        self._write_json(200, response_body, content_type="application/json")
+            return self._write_json(400, rejected)
+        return self._write_json(200, response_body, content_type="application/json")
 
-    def _serve_draft_input_preflight(self):
-        rejected = {"error": "draft input preflight rejected"}
-        payload = self._read_authoring_request("draft_input_preflight", rejected["error"],
-                                       "draft input preflight body is too large")
-        if payload is None:
-            return
+    @authoring_request("draft_input_preflight", "draft input preflight rejected", "draft input preflight body is too large")
+    def _serve_draft_input_preflight(self, payload):
         try:
             workflow = payload['workflow']
             encoded = json.dumps(workflow, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
@@ -151,15 +142,11 @@ class AuthoringRoutes:
                 if len(response) > MAX_WORKFLOW_PREFLIGHT_BYTES + 512:
                     raise ValueError("mapping review too large")
         except (ValueError, TypeError, UnicodeError, OverflowError, RecursionError):
-            self._write_json(400, rejected)
-            return
-        self._write_json(200, response, content_type=_DRAFT_MAPPING_MEDIA if indices is not None else "application/json")
+            return self._write_json(400, {"error": "draft input preflight rejected"})
+        return self._write_json(200, response, content_type=_DRAFT_MAPPING_MEDIA if indices is not None else "application/json")
 
-    def _serve_local_workflow_validation(self):
-        payload = self._read_authoring_request("workflow_validation", "workflow validation body is malformed",
-                                               "workflow validation body is too large")
-        if payload is None:
-            return
+    @authoring_request("workflow_validation", "workflow validation body is malformed", "workflow validation body is too large")
+    def _serve_local_workflow_validation(self, payload):
         try:
             errors = validate_workflow_structured(payload["workflow"])
             safe_errors = [
@@ -177,9 +164,8 @@ class AuthoringRoutes:
                 _LOCAL_WORKFLOW_VALIDATION_MAX_RESPONSE_BYTES, "workflow validation result is too large", compact=True,
             )
         except (TypeError, ValueError, OverflowError, RecursionError):
-            self._write_json(400, {"error": "workflow validation rejected"})
-            return
-        self._write_json(200, response_body, content_type="application/json")
+            return self._write_json(400, {"error": "workflow validation rejected"})
+        return self._write_json(200, response_body, content_type="application/json")
 
 
 

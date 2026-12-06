@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Dict
 import urllib.request
 
+from .adapters.http import request_bytes
 from .security.safe_io import read_secret_file
 
 MAX_AUTH_TOKEN_BYTES = 16 * 1024
@@ -209,30 +210,31 @@ def _issue_lark_tenant_access_token(
 ) -> tuple[str, int]:
     """Exchange private App credentials directly for one in-memory token."""
 
+    from .connectors import ConnectorCancelled
+
     payload = json.dumps(
         {"app_id": app_id, "app_secret": app_secret},
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
-    request = urllib.request.Request(
-        LARK_TENANT_ACCESS_TOKEN_URL,
-        data=payload,
-        headers={"Content-Type": "application/json; charset=utf-8"},
-        method="POST",
-    )
+    headers = {"Content-Type": "application/json; charset=utf-8"}
     try:
         if token_transport is None:
-            response = urllib.request.build_opener(
-                urllib.request.ProxyHandler({})
-            ).open(request, timeout=LARK_TENANT_ACCESS_TOKEN_TIMEOUT_SECONDS)
+            status, _, raw = request_bytes("POST", LARK_TENANT_ACCESS_TOKEN_URL, {**headers, "Accept-Encoding": "identity"}, payload,
+                                           LARK_TENANT_ACCESS_TOKEN_TIMEOUT_SECONDS, MAX_DIRECTORY_CREDENTIAL_BYTES)
+            if not 200 <= status < 300:
+                raise ValueError("unexpected token response status")
         else:
+            request = urllib.request.Request(LARK_TENANT_ACCESS_TOKEN_URL, data=payload, headers=headers, method="POST")
             response = token_transport(request, LARK_TENANT_ACCESS_TOKEN_TIMEOUT_SECONDS)
-        try:
-            raw = response.read(MAX_DIRECTORY_CREDENTIAL_BYTES + 1)
-        finally:
-            close = getattr(response, "close", None)
-            if callable(close):
-                close()
+            try:
+                raw = response.read(MAX_DIRECTORY_CREDENTIAL_BYTES + 1)
+            finally:
+                close = getattr(response, "close", None)
+                if callable(close):
+                    close()
+    except ConnectorCancelled:
+        raise
     except Exception:
         raise ValueError("lark tenant token exchange failed") from None
     if not isinstance(raw, bytes) or len(raw) > MAX_DIRECTORY_CREDENTIAL_BYTES:

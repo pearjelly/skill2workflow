@@ -26,6 +26,17 @@ Supported model protocols are `openai`, `openai_compatible` and `anthropic`. Pro
 
 For MCP over HTTP, the adapter initializes a session before calling an allowlisted tool. A `mcp_stdio` profile uses a `command` array with an absolute executable. Put `tool`, optional constant `arguments`, and optional `argument_paths` in the node's `connector`. Paths read declared inputs or outputs. A tool classified as `side_effect` also needs an `approval_gate` naming an actual positive approval in the run.
 
+A deterministic Skill can use the `orders` profile above directly. A `tool` declaration compiles to a Workflow DSL 0.3 Agent binding with `protocol: "mcp"`. This example reads an order, waits for approval and reserves the quantity returned by the lookup.
+
+```markdown
+## Steps
+1. Look up order <!-- skill2workflow: agent {"connector":"orders","instruction":"Read the requested order","tool":"lookup","argument_paths":{"order_id":"/input/order_id"},"requires":[],"output_schema":{"type":"object","properties":{"quantity":{"type":"integer"}},"required":["quantity"]}} -->
+2. Approve reservation <!-- skill2workflow: human_gate -->
+3. Reserve order <!-- skill2workflow: agent {"connector":"orders","instruction":"Reserve reviewed quantity","tool":"reserve","arguments":{"source":"review"},"argument_paths":{"order_id":"/input/order_id","quantity":"/nodes/1/output/quantity"},"approval_gate":"Approve reservation","requires":[1],"output_schema":{"type":"object","properties":{"reserved":{"type":"boolean"}},"required":["reserved"]}} -->
+```
+
+`requires` names every upstream output the call may read. In `argument_paths` and `approval_gate`, a one-based step number, unique step title or generated node ID resolves during compilation. Escape `/` and `~` in JSON Pointer segments as `~1` and `~0`. Each tool parameter has one source, either a constant in `arguments` or a pointer in `argument_paths`. Supply credentials, endpoints, stdio commands and tool classifications through the workspace profile. The compiler uses only the checked-in Skill text. The executor consults that profile and the recorded approval before opening the tool session.
+
 To review a model-assisted draft locally, supply the same profiles and a protected development credential file. The `compile` result contains source-line evidence, confidence and a candidate checksum. Inspect the proposed DSL and use that exact checksum to extract the workflow for publication.
 
 ```bash
@@ -37,13 +48,12 @@ skill2workflow validate workflow.json --format json
 
 ## Agent Connector Protocol
 
-DSL 0.2 supports explicit Agent work through the existing external connector
-registry. No LLM provider or SDK ships in the runtime. Register a reviewed
+DSL 0.2 supports explicit Agent work through workspace profiles and the external
+connector registry. For a custom external connector, register a reviewed
 adapter with `kind: "agent"` and
 `execution_contract.protocol: "skill2workflow-agent-0.1.0"`, using the existing
-external execution contract. The deterministic
-[test adapter](../examples/connectors/deterministic_agent_connector.py) is the
-only Agent implementation included here.
+external execution contract. The deterministic test adapter demonstrates this external execution contract.
+[Example adapter](../examples/connectors/deterministic_agent_connector.py)
 
 An Agent is a `tool_call` with an `agent_instruction` action, a mandatory
 `output_schema` using the existing bounded object-root input-schema subset,

@@ -420,7 +420,7 @@ class LiveStreamAccessTests(IsolatedAsyncioTestCase):
         state = SimpleNamespace(access=access, workspaces={"default": (service, None)})
         headers = Message()
         headers["Authorization"] = "Bearer previous"
-        resource = SimpleNamespace(runtime_service=service, headers=headers, _authenticate=lambda: True,
+        resource = SimpleNamespace(runtime_service=service, headers=headers, _authentication_error=lambda: None,
                                    scope={"app": SimpleNamespace(state=state), "grant": "old"})
         with patch("skill2workflow.api.sse.anyio.current_time", side_effect=[0, 0, 16]):
             response = await events_response(resource, "run_demo")

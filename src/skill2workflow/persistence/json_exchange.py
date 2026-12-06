@@ -7,7 +7,7 @@ import re
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from . import schema
+from . import schema, snapshot_shapes
 from .._directory_publish import publish_directory, staged_directory
 from ..models import is_local_run_id
 from .._sqlite_access import sqlite_connection
@@ -43,7 +43,7 @@ def _output(source, destination):
 
 def _tables(db):
     tables = {}
-    for name in sorted(schema.table_names(db)):
+    for name in sorted(set(schema.table_names(db)) - snapshot_shapes.TABLES):
         if not re.fullmatch(r"[a-z_]+", name):
             raise ValueError("unsupported table in state exchange")
         tables[name] = list(schema.column_names(db, name))
@@ -109,6 +109,8 @@ def _restore_stream(root, stage, control):
         db.execute("pragma foreign_keys=on")
         db.execute("begin immediate")
         db.execute("pragma defer_foreign_keys=on")
+        # Rebuild derived shape IDs from the trusted rows after import.
+        snapshot_shapes.discard(db)
         # Only use trigger DDL from our freshly initialized, trusted schema.
         triggers = db.execute("select name,sql from sqlite_schema where type='trigger'").fetchall()
         for name, _ in triggers:
@@ -154,6 +156,7 @@ def _restore_stream(root, stage, control):
         for _, sql in triggers:
             db.execute(sql)
         upgrade_run_checkpoints(db)
+        snapshot_shapes.install(db)
         if db.execute("pragma foreign_key_check").fetchone():
             raise ValueError("inconsistent state exchange references")
 

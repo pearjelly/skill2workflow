@@ -81,6 +81,17 @@ def serve_webhook_requests(
             server.serve_forever()
 
 
+def respond_to_webhook(handler, control_plane, dispatch, read_body):
+    """Serve the same webhook status and document on both HTTP listeners."""
+    try:
+        reply = dispatch(control_plane, handler.command, handler.path, read_body(handler))
+        return handler._send_json(200, reply)
+    except (WebhookError, TriggerIdempotencyError) as error:
+        return handler._send_json(error.status_code, {"error": str(error)})
+    except ValueError as error:
+        return handler._send_json(400, {"error": str(error)})
+
+
 def _handler_for(control_plane):
     class LocalWebhookRequestHandler(BaseHTTPRequestHandler):
         def setup(self):
@@ -88,28 +99,9 @@ def _handler_for(control_plane):
             self.connection.settimeout(REQUEST_SOCKET_TIMEOUT_SECONDS)
 
         def do_POST(self):
-            self._handle_webhook()
+            respond_to_webhook(self, control_plane, handle_webhook_request, read_request_body)
 
-        def do_GET(self):
-            self._handle_webhook()
-
-        def do_PUT(self):
-            self._handle_webhook()
-
-        def do_DELETE(self):
-            self._handle_webhook()
-
-        def _handle_webhook(self):
-            try:
-                body = read_request_body(self)
-                payload = handle_webhook_request(control_plane, self.command, self.path, body)
-                self._send_json(200, payload)
-            except WebhookError as error:
-                self._send_json(error.status_code, {"error": str(error)})
-            except TriggerIdempotencyError as error:
-                self._send_json(error.status_code, {"error": str(error)})
-            except ValueError as error:
-                self._send_json(400, {"error": str(error)})
+        do_GET = do_PUT = do_DELETE = do_POST
 
         def _send_json(self, status_code: int, payload: Dict[str, object]) -> None:
             data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")

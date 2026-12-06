@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from .. import service as service_module
-from ..api.transport import admitted, discovery, bounded_json, projection, read_contract
+from ..api.transport import admitted, discovery, bounded_json, mutation, projection, read_contract
 from ..domain import resources
 from ..domain.requests import DISPATCH_REVIEW, OPERATIONS, SCHEDULE_ACTION, progress_timestamp, schedule_guards
 
@@ -11,6 +11,17 @@ from ..domain.requests import DISPATCH_REVIEW, OPERATIONS, SCHEDULE_ACTION, prog
 def _mutation_failure(operation, error):
     """Translate scheduler domain errors into the fixed public error vocabulary."""
     label = "recurring schedule " + operation
+    if isinstance(error, (UnicodeDecodeError, service_module.json.JSONDecodeError, RecursionError)):
+        return 400, label + " body must be valid JSON"
+    if isinstance(error, service_module.SchedulerLeaseError):
+        return 503, "service is not ready"
+    if isinstance(error, (service_module.ScheduleKeyRepairConflict, service_module.ScheduleRevisionConflict,
+                          service_module.ScheduleUpdateOperationConflict)):
+        return 409, str(error)
+    if isinstance(error, service_module.ScheduleTriggerKeyError):
+        return 400, str(error)
+    if not isinstance(error, ValueError):
+        raise error
     reason = str(error)
     if reason.startswith("recurring schedule not found: "):
         return 404, "recurring schedule not found"
@@ -73,38 +84,11 @@ def _apply_schedule_mutation(runtime, operation, payload, lease_guard, schedule_
 
 def schedule_mutation(operation, required_body):
     contract = SCHEDULE_ACTION if operation == "action" else OPERATIONS["recurring_schedule_" + operation]
-    label = contract.label
-
     @admitted(scheduler=True, audit="recurring_schedule_" + operation)
-    def invoke(resource, schedule_id=None, enabled=None, *, lease_guard):
-        try:
-            body = service_module.read_request_body(resource)
-            payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=service_module.request_json_object) if body else None
-            message = label + " " + required_body
-            try:
-                # The store validates nested author fields after the operation's guards.
-                payload = contract.request.parse(payload, message, context={"schedule_envelope": True})
-            except ValueError:
-                raise service_module.WebhookError(message) from None
-            reply = _apply_schedule_mutation(resource.runtime_service, operation, payload, lease_guard, schedule_id, enabled)
-            resource._send_bytes(200, bounded_json(reply, contract.byte_limit, label + " exceeds response limit"))
-            return
-        except service_module.WebhookError as error:
-            status, message = error.status_code, str(error)
-        except (UnicodeDecodeError, service_module.json.JSONDecodeError, RecursionError):
-            status, message = 400, label + " body must be valid JSON"
-        except service_module.SchedulerLeaseError:
-            status, message = 503, "service is not ready"
-        except (service_module.ScheduleKeyRepairConflict, service_module.ScheduleRevisionConflict,
-                service_module.ScheduleUpdateOperationConflict) as error:
-            status, message = 409, str(error)
-        except service_module.ScheduleTriggerKeyError as error:
-            status, message = 400, str(error)
-        except ValueError as error:
-            status, message = _mutation_failure(operation, error)
-        except (OSError, service_module.sqlite3.Error):
-            status, message = 503, label + " unavailable"
-        resource._send_json(status, {"error": message})
+    @mutation(contract, contract.label + " " + required_body, lambda error: _mutation_failure(operation, error),
+              context={"schedule_envelope": True})
+    def invoke(resource, payload, schedule_id=None, enabled=None, *, lease_guard):
+        return _apply_schedule_mutation(resource.runtime_service, operation, payload, lease_guard, schedule_id, enabled)
     return invoke
 
 
@@ -141,41 +125,26 @@ class ScheduleRoutes:
                     changed,
                 )
             else:
-                if not self._empty_request("recurring dispatch review request must not include a body"):
-                    return
+                self._require_empty("recurring dispatch review request must not include a body")
                 review = self.runtime_service.scheduler.dispatcher.store.get_dispatch_review(dispatch_id)
                 changed = False
-            response = service_module.build_recurring_schedule_dispatch_review_response(
-                review,
-                changed=changed,
-            )
-            encoded = bounded_json(response, service_module.MAX_RECURRING_SCHEDULE_DISPATCH_REVIEW_RESPONSE_BYTES, 'recurring dispatch review exceeds response limit')
-            self._send_bytes(200, encoded)
-        except service_module.WebhookError as error:
-            self._send_json(error.status_code, {"error": str(error)})
+            response = service_module.build_recurring_schedule_dispatch_review_response(review, changed=changed)
+            return self._send_bytes(200, bounded_json(response, service_module.MAX_RECURRING_SCHEDULE_DISPATCH_REVIEW_RESPONSE_BYTES,
+                                               "recurring dispatch review exceeds response limit"))
         except (UnicodeDecodeError, service_module.json.JSONDecodeError):
-            self._send_json(
-                400,
-                {"error": "recurring dispatch review body must be valid JSON"},
-            )
+            raise service_module.WebhookError("recurring dispatch review body must be valid JSON") from None
         except service_module.SchedulerLeaseError:
-            self._send_json(503, {"error": "service is not ready"})
-        except ValueError as error:
-            message = str(error)
-            if "not found" in message:
-                self._send_json(404, {"error": "recurring dispatch review not found"})
-            elif (
-                "precondition failed" in message
-                or "not uncertain" in message
-                or "already exists" in message
-            ):
-                self._send_json(409, {"error": "recurring dispatch review conflict"})
-            elif "body must" in message or "outcome must" in message or "timestamp" in message:
-                self._send_json(400, {"error": message})
-            else:
-                self._send_json(503, {"error": "recurring dispatch review unavailable"})
-        except (OSError, service_module.sqlite3.Error):
-            self._send_json(503, {"error": "recurring dispatch review unavailable"})
+            raise service_module.WebhookError("service is not ready", 503) from None
+        except (ValueError, OSError, service_module.sqlite3.Error) as error:
+            if isinstance(error, ValueError):
+                message = str(error)
+                if "not found" in message:
+                    raise service_module.WebhookError("recurring dispatch review not found", 404) from None
+                if any(term in message for term in ("precondition failed", "not uncertain", "already exists")):
+                    raise service_module.WebhookError("recurring dispatch review conflict", 409) from None
+                if any(term in message for term in ("body must", "outcome must", "timestamp")):
+                    raise service_module.WebhookError(message) from None
+            raise service_module.WebhookError("recurring dispatch review unavailable", 503) from None
 
     _handle_recurring_schedule_dispatch_list = discovery(resources.DISPATCHES, lambda runtime, schedule_id:
         service_module.build_recurring_schedule_dispatch_list_from_store(runtime.scheduler.dispatcher.store,
@@ -185,27 +154,16 @@ class ScheduleRoutes:
         service_module.build_recurring_schedule_dispatch_page_from_store(
             runtime.scheduler.dispatcher.store, schedule_id=schedule_id, **page), bad_request=True)
 
-    def _recurring_operator_write_guard(self):
-        # Capture before probing readiness; a recovery racing the probe
-        # cannot silently re-admit this request under a new generation.
-        guard = self.runtime_service.scheduler.capture_operator_write_guard()
-        if self.runtime_service.readiness()[0] == 200:
-            return guard
-        self._send_json(503, {"error": "service is not ready"})
-        return None
-
     @admitted()
     def _handle_recurring_dispatch_run_review(self, dispatch_id: str):
         """Read claim-time run evidence without changing dispatch state."""
         target = service_module.urlsplit(self.path)
         if target.query or target.fragment:
-            self._send_json(404, {"error": "recurring dispatch run evidence not found"})
-            return
+            raise service_module.WebhookError("recurring dispatch run evidence not found", 404)
         if self.command != "GET":
-            self._send_json(405, {"error": "recurring dispatch run lookup requires GET"}, headers={"Allow": "GET"})
-            return
-        if self._empty_request("recurring dispatch run lookup must not include a body"):
-            self._dispatch_run_evidence(dispatch_id)
+            return self._send_json(405, {"error": "recurring dispatch run lookup requires GET"}, headers={"Allow": "GET"})
+        self._require_empty("recurring dispatch run lookup must not include a body")
+        return self._dispatch_run_evidence(dispatch_id)
 
     @projection(resources.DISPATCH_RUN, compact=True)
     def _dispatch_run_evidence(self, dispatch_id):

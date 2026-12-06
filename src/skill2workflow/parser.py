@@ -420,6 +420,9 @@ def _apply_step_annotations(lines: SkillLines, steps: List[Dict[str, Any]]) -> N
                 raise ValueError('nested comment delimiter')
             load_config = load_skill_json if kind in {'http', 'http_assert'} else load_assertion_json
             config = load_config(payload) if payload is not None else {}
+            if kind == 'agent' and isinstance(config, dict) and 'arguments' in config:
+                # MCP constants are transmitted as authored. Keep the legacy decoder for older Agent annotations.
+                config = load_skill_json(payload)
             extension = {}
             fields = {"guard", "side_effect", "compensation"}
             fields.update({"parallel": {"branches", "max_concurrency"},

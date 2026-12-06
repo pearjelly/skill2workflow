@@ -82,6 +82,24 @@ class HttpJsonAdmissionTests(TestCase):
         self.assertEqual(error.exception.msg, 'JSON document contains duplicate object keys')
         self.assertNotIn('private-', str(error.exception))
 
+    def test_legacy_run_writes_validate_the_envelope_before_looking_up_the_run(self):
+        with TemporaryDirectory() as directory:
+            config = _service_config(Path(directory))
+            with _runtime(config) as address:
+                for action, body, expected in (
+                    ("cancel", "{", "run cancellation body must be valid JSON"),
+                    ("cancel", '{"private":1}', "run cancellation body must be an empty JSON object"),
+                    ("resume", "{", "run resume body must contain approved boolean"),
+                    ("resume", '{"approved":null}', "run resume body must contain approved boolean"),
+                ):
+                    with self.subTest(action=action, body=body):
+                        path = "/runs/run_missing/" + action
+                        self.assertEqual(_post(address, path, body, token=AUTH_TOKEN), (400, {"error": expected}))
+                        self.assertEqual(_post(address, path, body), (401, {"error": "authentication required"}))
+                for action, body in (("cancel", "{}"), ("resume", '{"approved":true}')):
+                    self.assertEqual(_post(address, "/runs/run_missing/" + action, body, token=AUTH_TOKEN),
+                                     (404, {"error": "run not found"}))
+
     def test_ambiguous_approval_never_consumes_a_waiting_gate(self):
         with TemporaryDirectory() as directory:
             config = _service_config(Path(directory))

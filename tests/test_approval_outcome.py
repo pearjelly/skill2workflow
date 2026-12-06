@@ -219,8 +219,7 @@ class ApprovalOutcomeTests(TestCase):
                             response_started.set()
                             # Uvicorn closes an incomplete HTTP/1 response at return.
 
-                    request.response = DroppedResponse()
-                    return
+                    return DroppedResponse()
                 return send(request, status, payload, **kwargs)
 
             with patch.object(handler, '_send_json', new=lose_response):

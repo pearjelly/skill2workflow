@@ -147,9 +147,9 @@ class ClientContractTests(TestCase):
     def test_schedule_toggle_binds_both_id_and_requested_state_before_confirming_a_guarded_write(self):
         from skill2workflow.service_client import post_recurring_schedule_state
         from tests.support.http import authenticated_peer, json_peer
-        from tests.support.service_reports import disabled_schedule
+        from tests.support.service_reports import schedule_state
 
-        reply = disabled_schedule()
+        reply = schedule_state(enabled=False)
         guards = dict(expected_next_run_at="2099-08-11T00:00:00Z", expected_revision="schedrev_" + "a" * 32)
         for schedule_id, enabled in (("another_schedule", False), (reply["schedule_id"], True)):
             for receipt in ({}, {"operation_id": "schedop_" + "a" * 32}):

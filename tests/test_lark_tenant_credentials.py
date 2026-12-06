@@ -2,11 +2,14 @@ import json
 from unittest import TestCase
 from unittest.mock import patch
 
+from skill2workflow.connectors import ConnectorCancelled
 from skill2workflow.credentials import (
     CredentialResolutionError,
     LarkTenantAccessTokenCredentialProvider,
     StaticCredentialProvider,
 )
+from skill2workflow.engine.io_window import bind
+from tests.support.http import LoopbackServer, json_peer
 
 
 class _Response:
@@ -24,6 +27,33 @@ class _Response:
 
 
 class LarkTenantAccessTokenCredentialProviderTests(TestCase):
+    def test_default_exchange_does_not_follow_provider_redirects(self):
+        provider = LarkTenantAccessTokenCredentialProvider(StaticCredentialProvider({"source": "local-app-secret"}),
+                                                           handle="derived", app_id="example", app_secret_handle="source")
+        forwarded = []
+        accepted = {"code": 0, "expire": 100, "tenant_access_token": "unexpected-token"}
+        with LoopbackServer(json_peer("GET", accepted, observed=forwarded)) as other:
+            sent = []
+            redirect = json_peer("POST", {}, status=302, observed=sent, headers={"Location": other.url("/redirect")},
+                                 fields=("path", "body"))
+            with LoopbackServer(redirect) as origin, patch("skill2workflow.credentials.LARK_TENANT_ACCESS_TOKEN_URL",
+                                                           origin.url("/exchange")):
+                with self.assertRaisesRegex(CredentialResolutionError, "credential handle not found: derived"):
+                    provider.resolve("derived")
+            self.assertEqual(sent, [{"path": "/exchange", "body": {"app_id": "example", "app_secret": "local-app-secret"}}])
+        self.assertEqual(forwarded, [])
+
+    def test_cancelled_workflow_refuses_default_exchange_before_sending(self):
+        provider = LarkTenantAccessTokenCredentialProvider(StaticCredentialProvider({"source": "local-app-secret"}),
+                                                           handle="derived", app_id="example", app_secret_handle="source")
+        observed = []
+        with LoopbackServer(json_peer("POST", {}, observed=observed)) as origin, \
+                patch("skill2workflow.credentials.LARK_TENANT_ACCESS_TOKEN_URL", origin.url("/exchange")), \
+                bind((), 5, lambda: True):
+            with self.assertRaises(ConnectorCancelled):
+                provider.resolve("derived")
+        self.assertEqual(observed, [])
+
     def test_exchanges_only_target_handle_and_reserves_app_secret(self):
         observed = []
 

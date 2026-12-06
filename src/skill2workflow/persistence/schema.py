@@ -28,6 +28,9 @@ create table if not exists workflow_topology_counts (
 );
 """
 
+RUN_HEADER = ("run_id", "workflow_id", "workflow_version", "status", "current_node")
+RUN_SUMMARY_FIELDS = (*RUN_HEADER, "event_count", "node_result_count")
+
 RUNS = """
 CREATE TABLE IF NOT EXISTS runs (
     run_id text primary key,

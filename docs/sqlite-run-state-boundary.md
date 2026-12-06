@@ -29,6 +29,18 @@ one selected run. Authenticated detail responses show fixed status and error
 indicators. Trigger input, raw provider errors and connector results stay
 in the durable run.
 
+For bounded dashboard reads, SQLite keeps an ordered directory of run IDs and
+shares up to 64 distinct summary and overlay definitions of at most 16 KiB
+each. Run and summary writes maintain the directory in the same transaction.
+A window with many distinct definitions or an uncatalogued run reads the
+original summaries. Each SQLite connection verifies the requested recent range
+against those summaries before reusing it. A schema change or a request that
+reaches farther back verifies that window again. Backup verification checks
+the entire directory. The response gives each returned node its own mutable
+overlay. Removing the last reference to a definition deletes it, including
+its stored error text. Offline JSON exchange rebuilds the directory on
+import. PostgreSQL serves the same response from its existing projections.
+
 The deadline index records run IDs, deadlines and terminal timeout markers.
 A sweep selects due candidates and checks their persisted state before
 expiring them. A writable open builds missing projections in a transaction.

@@ -15,7 +15,7 @@ from .backup import (
     inspect_state_backup_readiness,
     restore_state_backup,
 )
-from .persistence import schema
+from .persistence import schema, snapshot_shapes
 from .state_layout import (
     CURRENT_STATE_LAYOUT_VERSION,
     LEGACY_STATE_LAYOUT_VERSION,
@@ -139,10 +139,12 @@ def _merge_split_state(split: Path, unified: Path) -> None:
         transferred = set()
         for domain in ("control", "runs", "scheduler"):
             names = set(schema.table_names(db, catalog=domain))
-            if names.difference(allowed) or names.intersection(transferred):
+            if (names.difference(allowed) or names.intersection(transferred)
+                    or domain != "runs" and not names.isdisjoint(snapshot_shapes.TABLES)):
                 raise ValueError("unrecognized or conflicting source table in state upgrade")
             for table in allowed:
-                if table not in names or table == "sqlite_sequence":
+                # The target derives its own shape IDs as the authoritative summaries arrive.
+                if table not in names or table == "sqlite_sequence" or table in snapshot_shapes.TABLES:
                     continue
                 columns = schema.column_names(db, table)
                 projection = schema.column_projection(columns, schema.column_names(db, table, catalog=domain))

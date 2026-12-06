@@ -15,8 +15,9 @@ from scripts.skill2workflow_testing.service import linear_workflow
 from tests.http_fixtures import HTTPServer
 from tests.support.http import LoopbackServer, authenticated_peer, bearer_file, json_peer, request_peer, send_json as _send_json
 from tests.support.service_reports import (
+    filtered_run_page, probe_report, run_listing, run_status_counts, schedule_deleted, schedule_write, workflow_diff, workflow_inventory, workflow_receipt,
     artifact_report, audit_consistency, backup_inventory, backup_page, backup_plan, backup_readiness, dispatch_review,
-    audit_integrity, audit_page, disabled_schedule, dispatch_list, dispatch_page,
+    audit_integrity, audit_page, schedule_state, dispatch_list, dispatch_page,
     release_preflight, release_target_review, runtime_info, schedule_list, trigger_receipt,
 )
 
@@ -107,9 +108,12 @@ class ServiceClientTests(TestCase):
     def assert_peer(self, *exchanges):
         observed, expected, handlers = [], [], []
         for method, path, body, response in exchanges:
-            expected.append({"method": method, "path": path, "authorization": f"Bearer {AUTH_TOKEN}", "body": body})
+            entry = {"method": method, "path": path, "authorization": f"Bearer {AUTH_TOKEN}", "body": body}
+            if method == "GET":
+                entry["content_length"] = None
+            expected.append(entry)
             handlers.append(json_peer(method, response, observed=observed, raw_body=isinstance(body, bytes),
-                                      fields=("method", "path", "authorization", "body")))
+                                      fields=tuple(entry)))
         with authenticated_peer(handlers[0], AUTH_TOKEN, *handlers[1:]) as remote:
             yield remote
         self.assertEqual(observed, expected)
@@ -257,11 +261,7 @@ class ServiceClientTests(TestCase):
         self.assertEqual(service_endpoint('https://example.invalid', '/runs'), 'https://example.invalid/runs')
 
     def test_recurring_schedule_delete_uses_authenticated_delete_and_validates_contract(self):
-        payload = {
-            "schema_version": "skill2workflow-recurring-schedule-delete-0.1.0",
-            "schedule_id": "schedule_hourly_report",
-            "deleted": True,
-        }
+        payload = schedule_deleted("schedule_hourly_report")
 
         result = self.assert_wire(
             delete_recurring_schedule, "DELETE", "/api/v1/recurring-schedules/schedule_hourly_report",
@@ -270,6 +270,14 @@ class ServiceClientTests(TestCase):
         )
 
         self.assertTrue(result["deleted"])
+
+    def assert_refused_before_transport(self, cases, *, origin="https://service.example"):
+        with bearer_file(AUTH_TOKEN) as token, patch("urllib.request.build_opener") as transport:
+            for operation, args, options, diagnostic in cases:
+                with self.subTest(operation=operation.__name__, args=args, options=options):
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        operation(origin, token, *args, **options)
+                    transport.assert_not_called()
 
     def test_invalid_schedule_arguments_are_refused_before_transport(self):
         cases = (
@@ -284,13 +292,7 @@ class ServiceClientTests(TestCase):
             (post_recurring_schedule_create, ({"schedule": "not-a-definition"},),
              {}, None),
         )
-        with bearer_file(AUTH_TOKEN) as token, patch("urllib.request.build_opener") as transport:
-            origin = "https://service.example"
-            for operation, args, options, diagnostic in cases:
-                with self.subTest(operation=operation.__name__, args=args, options=options):
-                    with self.assertRaisesRegex(ValueError, diagnostic):
-                        operation(origin, token, *args, **options)
-                    transport.assert_not_called()
+        self.assert_refused_before_transport(cases)
 
     def test_recurring_schedule_update_uses_authenticated_put_and_validates_redacted_contract(self):
         definition = _recurring_definition()
@@ -303,19 +305,10 @@ class ServiceClientTests(TestCase):
         )
         definition["trigger"]["input"] = {"report": "updated"}
 
-        payload = {
-            "schema_version": "skill2workflow-recurring-schedule-update-0.1.0",
-            "schedule_id": "schedule_hourly_report",
-            "workflow_id": "workflow_recurring_v2",
-            "workflow_version": "2.0.0",
-            "status": "active",
-            "enabled": True,
-            "starts_at": "2026-08-11T00:00:00+00:00",
-            "next_run_at": "2026-08-11T00:01:00+00:00",
-            "interval_seconds": 120,
-            "missed_run_policy": "latest",
-            "changed": True,
-        }
+        payload = schedule_write(
+            "update", workflow_id="workflow_recurring_v2", version="2.0.0", interval=120,
+            next_run_at="2026-08-11T00:01:00+00:00", changed=True,
+        )
 
         result = self.assert_wire(
             put_recurring_schedule_update, "PUT", "/api/v1/recurring-schedules/schedule_hourly_report",
@@ -328,19 +321,10 @@ class ServiceClientTests(TestCase):
     def test_recurring_schedule_patch_uses_authenticated_patch_and_rejects_trigger_input(self):
         patch_fields = {"workflow_id": "workflow_recurring_v2", "version": "2.0.0", "interval_seconds": 120}
 
-        payload = {
-            "schema_version": "skill2workflow-recurring-schedule-patch-0.1.0",
-            "schedule_id": "schedule_hourly_report",
-            "workflow_id": "workflow_recurring_v2",
-            "workflow_version": "2.0.0",
-            "status": "active",
-            "enabled": True,
-            "starts_at": "2026-08-11T00:00:00+00:00",
-            "next_run_at": "2026-08-11T00:01:00+00:00",
-            "interval_seconds": 120,
-            "missed_run_policy": "latest",
-            "changed": True,
-        }
+        payload = schedule_write(
+            "patch", workflow_id="workflow_recurring_v2", version="2.0.0", interval=120,
+            next_run_at="2026-08-11T00:01:00+00:00", changed=True,
+        )
 
         result = self.assert_wire(
             patch_recurring_schedule, "PATCH", "/api/v1/recurring-schedules/schedule_hourly_report",
@@ -354,19 +338,7 @@ class ServiceClientTests(TestCase):
     def test_recurring_schedule_create_uses_authenticated_post_and_redacted_contract(self):
         definition = _recurring_definition()
 
-        payload = {
-            "schema_version": "skill2workflow-recurring-schedule-create-0.1.0",
-            "schedule_id": "schedule_hourly_report",
-            "workflow_id": "workflow_recurring",
-            "workflow_version": "1.0.0",
-            "status": "active",
-            "enabled": True,
-            "starts_at": "2026-08-11T00:00:00+00:00",
-            "next_run_at": "2026-08-11T00:00:00+00:00",
-            "interval_seconds": 60,
-            "missed_run_policy": "latest",
-            "created": True,
-        }
+        payload = schedule_write("create", created=True)
 
         result = self.assert_wire(
             post_recurring_schedule_create, "POST", "/api/v1/recurring-schedules", payload, definition,
@@ -377,52 +349,17 @@ class ServiceClientTests(TestCase):
 
     def test_recurring_schedule_create_accepts_replay_with_advanced_progress(self):
         definition = _recurring_definition()
-
-        handler = json_peer("POST", {
-            "schema_version": "skill2workflow-recurring-schedule-create-0.1.0",
-            "schedule_id": "schedule_hourly_report",
-            "workflow_id": "workflow_recurring",
-            "workflow_version": "1.0.0",
-            "status": "active",
-            "enabled": True,
-            "starts_at": "2026-08-11T00:00:00+00:00",
-            "next_run_at": "2026-08-11T01:00:00+00:00",
-            "interval_seconds": 60,
-            "missed_run_policy": "latest",
-            "created": False,
-        })
-
-        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
-            result = post_recurring_schedule_create(
-                url,
-                token_file,
-                definition,
-            )
-
-        self.assertFalse(result["created"])
-        self.assertEqual(result["next_run_at"], "2026-08-11T01:00:00+00:00")
+        payload = schedule_write("create", next_run_at="2026-08-11T01:00:00+00:00", created=False)
+        self.assert_wire(post_recurring_schedule_create, "POST", "/api/v1/recurring-schedules",
+                         payload, definition, body={"schedule": definition})
 
     def test_audit_event_page_uses_authenticated_get_and_validates_contract(self):
-        observed = []
-
-        handler = json_peer("GET", audit_page(RUN_ID), observed=observed)
-
-        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
-            page = fetch_audit_events(
-                url,
-                token_file,
-                max_items=10,
-                cursor="cursor-token",
-                workflow_id="workflow",
-                workflow_version="0.1.0",
-                run_id=RUN_ID,
-                event_type="connector_failed",
-            )
-
-        self.assertEqual(page["schema_version"], "skill2workflow-audit-event-list-0.1.0")
-        self.assertEqual(observed[0]["authorization"], f"Bearer {AUTH_TOKEN}")
-        for value in ("max_items=10", "cursor=cursor-token", "workflow_id=workflow", "event_type=connector_failed"):
-            self.assertIn(value, observed[0]["path"])
+        self.assert_wire(
+            fetch_audit_events, "GET", "/api/v1/audit-events?max_items=10&cursor=cursor-token"
+            f"&workflow_id=workflow&workflow_version=0.1.0&run_id={RUN_ID}&event_type=connector_failed",
+            audit_page(RUN_ID), max_items=10, cursor="cursor-token", workflow_id="workflow",
+            workflow_version="0.1.0", run_id=RUN_ID, event_type="connector_failed",
+        )
 
     def test_invalid_identifiers_are_refused_before_transport(self):
         cases = (
@@ -434,60 +371,19 @@ class ServiceClientTests(TestCase):
              {}, "safe run identifier"),
             (fetch_audit_consistency, "http://127.0.0.1:1", (), {"run_id": "../private"}, None),
         )
-        with bearer_file(AUTH_TOKEN) as token, patch("urllib.request.build_opener") as transport:
-            for operation, origin, args, options, diagnostic in cases:
-                with self.subTest(operation=operation.__name__, args=args, options=options):
-                    with self.assertRaisesRegex(ValueError, diagnostic):
-                        operation(origin, token, *args, **options)
-                    transport.assert_not_called()
+        for operation, origin, args, options, diagnostic in cases:
+            self.assert_refused_before_transport([(operation, args, options, diagnostic)], origin=origin)
+
 
     def test_run_page_uses_authenticated_get_with_filters_and_cursor(self):
-        observed = []
-
-        handler = json_peer("GET", {
-            "schema_version": "skill2workflow-run-list-0.2.0",
-            "summary": {
-                "total": 1,
-                "status_counts": {
-                    "created": 0, "running": 0, "waiting": 0,
-                    "completed": 0, "failed": 1, "cancelled": 0,
-                    "interrupted": 0, "other": 0,
-                },
-            },
-            "filters": {"status": "failed", "workflow_id": "workflow"},
-            "runs": [],
-            "window": {
-                "max_items": 10, "total": 1, "returned": 0,
-                "has_more": True, "next_cursor": "cursor-token",
-            },
-        }, observed=observed)
-
-        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
-            page = fetch_run_page(
-                url,
-                token_file,
-                status="failed",
-                workflow_id="workflow",
-                cursor="cursor-token",
-                max_items=10,
-            )
-
-        self.assertEqual(page["schema_version"], "skill2workflow-run-list-0.2.0")
-        self.assertEqual(observed[0]["authorization"], f"Bearer {AUTH_TOKEN}")
-        self.assertIn("status=failed", observed[0]["path"])
-        self.assertIn("workflow_id=workflow", observed[0]["path"])
-        self.assertIn("cursor=cursor-token", observed[0]["path"])
+        self.assert_wire(fetch_run_page, "GET", "/api/v1/runs?max_items=10&cursor=cursor-token&status=failed&workflow_id=workflow",
+                         filtered_run_page(10, failed=1, cursor="cursor-token"), status="failed",
+                         workflow_id="workflow", cursor="cursor-token", max_items=10)
 
     def test_service_probe_returns_fixed_ready_contract_without_credentials(self):
-        self.assertEqual(
-            self.probe_service(),
-            {
-                "schema_version": SERVICE_PROBE_SCHEMA_VERSION,
-                "status": "ready",
-                "health": {"status": "ok", "http_status": 200},
-                "readiness": {"status": "ready", "http_status": 200},
-            },
-        )
+        expected = probe_report()
+        self.assertEqual(expected["schema_version"], SERVICE_PROBE_SCHEMA_VERSION)
+        self.assertEqual(self.probe_service(), expected)
 
     def test_service_probe_distinguishes_not_ready_from_unavailable(self):
         report = self.probe_service(PROBE_NOT_READY, status=503)
@@ -511,70 +407,22 @@ class ServiceClientTests(TestCase):
         with self.assertRaisesRegex(ValueError, "unambiguous HTTPS"):
             fetch_service_probe("http://service.example")
 
+    def assert_probe_sequence(self, statuses, *, timeout, sleeps):
+        probes = [probe_report(status) for status in statuses]
+        elapsed = []
+
+        with patch("skill2workflow.service_client._fetch_service_probe", side_effect=probes) as probe:
+            result = wait_for_service_ready("http://127.0.0.1:8080", timeout_seconds=timeout, poll_interval_seconds=2,
+                                            monotonic=lambda: sum(elapsed), sleep=elapsed.append)
+        self.assertEqual(result, probes[-1])
+        self.assertEqual(probe.call_count, len(probes))
+        self.assertEqual(elapsed, sleeps)
+
     def test_service_wait_polls_until_ready_with_bounded_sleep(self):
-        not_ready = {
-            "schema_version": SERVICE_PROBE_SCHEMA_VERSION,
-            "status": "not_ready",
-            "health": {"status": "ok", "http_status": 200},
-            "readiness": {"status": "not_ready", "http_status": 503},
-        }
-        ready = {
-            "schema_version": SERVICE_PROBE_SCHEMA_VERSION,
-            "status": "ready",
-            "health": {"status": "ok", "http_status": 200},
-            "readiness": {"status": "ready", "http_status": 200},
-        }
-        now = [0.0]
-        sleeps = []
-
-        def monotonic():
-            return now[0]
-
-        def sleep(seconds):
-            sleeps.append(seconds)
-            now[0] += seconds
-
-        with patch(
-            "skill2workflow.service_client._fetch_service_probe",
-            side_effect=[not_ready, ready],
-        ) as probe:
-            result = wait_for_service_ready(
-                "http://127.0.0.1:8080",
-                timeout_seconds=5,
-                poll_interval_seconds=2,
-                monotonic=monotonic,
-                sleep=sleep,
-            )
-
-        self.assertEqual(result, ready)
-        self.assertEqual(probe.call_count, 2)
-        self.assertEqual(sleeps, [2.0])
+        self.assert_probe_sequence(["not_ready", "ready"], timeout=5, sleeps=[2.0])
 
     def test_service_wait_returns_last_not_ready_probe_at_deadline(self):
-        not_ready = {
-            "schema_version": SERVICE_PROBE_SCHEMA_VERSION,
-            "status": "not_ready",
-            "health": {"status": "ok", "http_status": 200},
-            "readiness": {"status": "not_ready", "http_status": 503},
-        }
-        now = [0.0]
-        sleeps = []
-
-        with patch(
-            "skill2workflow.service_client._fetch_service_probe",
-            side_effect=[not_ready, not_ready],
-        ) as probe:
-            result = wait_for_service_ready(
-                "http://127.0.0.1:8080",
-                timeout_seconds=3,
-                poll_interval_seconds=2,
-                monotonic=lambda: now[0],
-                sleep=lambda seconds: (sleeps.append(seconds), now.__setitem__(0, now[0] + seconds)),
-            )
-
-        self.assertEqual(result, not_ready)
-        self.assertEqual(probe.call_count, 2)
-        self.assertEqual(sleeps, [2.0, 1.0])
+        self.assert_probe_sequence(["not_ready", "not_ready"], timeout=3, sleeps=[2.0, 1.0])
 
     def test_service_wait_refuses_late_ready_and_retains_the_last_complete_probe(self):
         for completed_at in (3.0, 3.5):
@@ -598,12 +446,7 @@ class ServiceClientTests(TestCase):
                         sleep=lambda seconds, now=now: now.__setitem__(0, now[0] + seconds),
                     )
 
-                self.assertEqual(result, {
-                    "schema_version": SERVICE_PROBE_SCHEMA_VERSION,
-                    "status": "not_ready",
-                    "health": {"status": "ok", "http_status": 200},
-                    "readiness": {"status": "not_ready", "http_status": 503},
-                })
+                self.assertEqual(result, probe_report("not_ready"))
                 self.assertEqual(paths, ["/healthz", "/readyz"] * 2)
 
     def test_service_wait_shares_real_transport_budget_and_does_not_contact_after_expiry(self):
@@ -674,56 +517,17 @@ class ServiceClientTests(TestCase):
             )
 
     def test_service_workflow_inventory_uses_fixed_redacted_contract(self):
-        payload = {
-            "schema_version": "skill2workflow-workflow-inventory-0.1.0",
-            "summary": {
-                "total": 1,
-                "status_counts": {"published": 1, "deprecated": 0, "other": 0},
-            },
-            "versions": [
-                {
-                    "workflow_id": "workflow_remote_release",
-                    "version": "1.2.3",
-                    "status": "published",
-                    "aliases": ["production"],
-                    "checksum": "a" * 64,
-                }
-            ],
-            "window": {"max_items": 100, "total": 1, "returned": 1, "truncated": False},
-        }
+        payload = workflow_inventory("workflow_remote_release", "1.2.3")
 
         self.assert_wire(
             fetch_workflow_inventory, "GET", "/api/v1/workflows", payload,
         )
 
     def test_service_workflow_diff_uses_fixed_redacted_contract(self):
-        payload = {
-            "schema_version": "skill2workflow-workflow-diff-0.1.0",
-            "workflow_id": "workflow_remote_release",
-            "from": {
-                "version": "1.2.2",
-                "status": "published",
-                "checksum": "a" * 64,
-                "aliases": ["production"],
-            },
-            "to": {
-                "version": "1.2.3",
-                "status": "published",
-                "checksum": "b" * 64,
-                "aliases": [],
-            },
-            "changed": True,
-            "changes": {
-                "sections": ["workflow", "policies", "nodes"],
-                "workflow_changed": True,
-                "entry_changed": False,
-                "input_schema_changed": False,
-                "policies_changed": False,
-                "other_changed": False,
-                "nodes": {"added": ["review"], "removed": [], "changed": []},
-                "edges": {"added": [], "removed": [], "changed": []},
-            },
-        }
+        payload = workflow_diff(
+            "workflow_remote_release", "1.2.2", "1.2.3",
+            production_version="1.2.2", sections=("workflow", "policies", "nodes"), added_nodes=("review",),
+        )
 
         self.assert_wire(
             fetch_workflow_diff, "GET", "/api/v1/workflow-diffs/workflow_remote_release/1.2.2/1.2.3",
@@ -731,13 +535,7 @@ class ServiceClientTests(TestCase):
         )
 
     def test_service_workflow_deprecate_uses_fixed_redacted_contract(self):
-        payload = {
-            "schema_version": "skill2workflow-workflow-deprecation-0.1.0",
-            "workflow_id": "workflow_remote_release",
-            "version": "1.2.2",
-            "status": "deprecated",
-            "checksum": "a" * 64,
-        }
+        payload = workflow_receipt("deprecation", "workflow_remote_release", "1.2.2", "deprecated", "a" * 64)
 
         self.assert_wire(
             post_workflow_deprecation, "POST", "/api/v1/workflow-deprecations", payload,
@@ -746,37 +544,11 @@ class ServiceClientTests(TestCase):
         )
 
     def test_service_workflow_deprecate_sends_compare_and_swap_metadata(self):
-        observed = {}
-        payload = {
-            "schema_version": "skill2workflow-workflow-deprecation-0.1.0",
-            "workflow_id": "workflow_remote_release",
-            "version": "1.2.2",
-            "status": "deprecated",
-            "checksum": "a" * 64,
-        }
-
-        handler = json_peer("POST", payload, observed=observed, fields=('body',))
-
-        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
-            report = post_workflow_deprecation(
-                url,
-                token_file,
-                "workflow_remote_release",
-                "1.2.2",
-                expected_checksum="a" * 64,
-                expected_aliases=[],
-            )
-
-        self.assertEqual(report, payload)
-        self.assertEqual(
-            observed["body"],
-            {
-                "workflow_id": "workflow_remote_release",
-                "version": "1.2.2",
-                "expected_checksum": "a" * 64,
-                "expected_aliases": [],
-            },
-        )
+        payload = workflow_receipt("deprecation", "workflow_remote_release", "1.2.2", "deprecated", "a" * 64)
+        guard = {"expected_checksum": "a" * 64, "expected_aliases": []}
+        self.assert_wire(post_workflow_deprecation, "POST", "/api/v1/workflow-deprecations", payload,
+                         "workflow_remote_release", "1.2.2", **guard,
+                         body={"workflow_id": "workflow_remote_release", "version": "1.2.2", **guard})
 
     def test_invalid_workflow_arguments_are_refused_before_transport(self):
         cases = (
@@ -793,23 +565,12 @@ class ServiceClientTests(TestCase):
             (post_workflow_trigger, ("../private", "0.1.0"),
              {"idempotency_key": "remote-001"}, "safe workflow identifier"),
         )
-        with bearer_file(AUTH_TOKEN) as token, patch("urllib.request.build_opener") as transport:
-            origin = "https://service.example"
-            for operation, args, options, diagnostic in cases:
-                with self.subTest(operation=operation.__name__, args=args, options=options):
-                    with self.assertRaisesRegex(ValueError, diagnostic):
-                        operation(origin, token, *args, **options)
-                    transport.assert_not_called()
+        self.assert_refused_before_transport(cases)
 
     def test_service_workflow_promote_uses_fixed_contract(self):
-        payload = {
-            "schema_version": "skill2workflow-workflow-promotion-0.1.0",
-            "workflow_id": "workflow_remote_release",
-            "version": "1.2.3",
-            "alias": "production",
-            "status": "promoted",
-            "checksum": "b" * 64,
-        }
+        payload = workflow_receipt(
+            "promotion", "workflow_remote_release", "1.2.3", "promoted", "b" * 64, alias="production",
+        )
 
         self.assert_wire(
             post_workflow_promotion, "POST", "/api/v1/workflow-promotions", payload,
@@ -819,13 +580,7 @@ class ServiceClientTests(TestCase):
 
     def test_service_workflow_publish_uses_fixed_contract(self):
         workflow = _workflow_document()
-        payload = {
-            "schema_version": "skill2workflow-workflow-release-0.1.0",
-            "workflow_id": "workflow_remote_release",
-            "version": "1.2.3",
-            "status": "published",
-            "checksum": publication_candidate_checksum(workflow),
-        }
+        payload = workflow_receipt("release", "workflow_remote_release", "1.2.3", "published", publication_candidate_checksum(workflow))
 
         self.assert_wire(
             post_workflow_release, "POST", "/api/v1/workflow-releases", payload, workflow,
@@ -922,58 +677,10 @@ class ServiceClientTests(TestCase):
                          audit_consistency(RUN_ID), run_id=RUN_ID)
 
     def test_run_list_uses_authenticated_get_and_validates_contract(self):
-        observed = []
-
-        handler = json_peer("GET", {
-            "schema_version": "skill2workflow-run-list-0.1.0",
-            "summary": {
-                "total": 1,
-                "status_counts": {
-                    "created": 0,
-                    "running": 0,
-                    "waiting": 1,
-                    "completed": 0,
-                    "failed": 0,
-                    "cancelled": 0,
-                    "interrupted": 0,
-                    "other": 0,
-                },
-            },
-            "runs": [
-                {
-                    "run_id": RUN_ID,
-                    "workflow_id": "workflow",
-                    "workflow_version": "0.1.0",
-                    "status": "waiting",
-                    "current_node": "review",
-                    "event_count": 2,
-                    "node_result_count": 0,
-                }
-            ],
-            "window": {
-                "max_items": 100,
-                "total": 1,
-                "returned": 1,
-                "truncated": False,
-            },
-        }, observed=observed)
-
-        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
-            listing = fetch_run_list(
-                url,
-                token_file,
-            )
-
-        self.assertEqual(listing["runs"][0]["run_id"], RUN_ID)
-        self.assertEqual(
-            observed,
-            [
-                {
-                    "path": "/runs",
-                    "authorization": f"Bearer {AUTH_TOKEN}",
-                }
-            ],
-        )
+        self.assert_wire(fetch_run_list, "GET", "/runs", run_listing({
+            "run_id": RUN_ID, "workflow_id": "workflow", "workflow_version": "0.1.0",
+            "status": "waiting", "current_node": "review", "event_count": 2, "node_result_count": 0,
+        }))
 
     def test_backup_retention_plan_posts_authenticated_policy_and_validates_contract(self):
         payload = backup_plan()
@@ -988,14 +695,7 @@ class ServiceClientTests(TestCase):
         self.assert_oversize_refused(fetch_backup_retention_plan, MAX_REMOTE_BACKUP_RETENTION_PLAN_RESPONSE_BYTES, {}, method='POST')
 
     def test_retention_readiness_posts_policy_and_validates_fixed_contract(self):
-        policy = {
-            "schema_version": "skill2workflow-retention-policy-0.3.0",
-            "retention": {
-                "delete_before": "2026-01-01T00:00:00+00:00",
-                "terminal_run_statuses": ["completed", "failed", "cancelled", "interrupted"],
-                "terminal_dispatch_statuses": ["completed", "failed", "skipped", "uncertain"],
-            },
-        }
+        policy = _retention_policy()
         payload = {
             "schema_version": "skill2workflow-retention-readiness-0.1.0",
             "status": "blocked",
@@ -1023,14 +723,7 @@ class ServiceClientTests(TestCase):
         )
 
     def test_retention_readiness_rejects_oversized_response(self):
-        policy = {
-            "schema_version": "skill2workflow-retention-policy-0.3.0",
-            "retention": {
-                "delete_before": "2026-01-01T00:00:00+00:00",
-                "terminal_run_statuses": ["completed", "failed", "cancelled", "interrupted"],
-                "terminal_dispatch_statuses": ["completed", "failed", "skipped", "uncertain"],
-            },
-        }
+        policy = _retention_policy()
         self.assert_oversize_refused(fetch_retention_readiness, MAX_RETENTION_READINESS_RESPONSE_BYTES,
                                      policy, method="POST")
 
@@ -1130,30 +823,11 @@ class ServiceClientTests(TestCase):
         self.assert_oversize_refused(fetch_recurring_schedule_dispatches, MAX_RECURRING_SCHEDULE_DISPATCH_LIST_RESPONSE_BYTES)
 
     def test_recurring_dispatch_page_uses_cursor_and_validates_contract(self):
-        observed = []
-        payload = dispatch_page(
-            schedule_id="schedule_hourly_report", next_cursor="next-page"
-        )
-
-        handler = json_peer("GET", payload, observed=observed)
-
-        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
-            result = fetch_recurring_schedule_dispatch_page(
-                url,
-                token_file,
-                schedule_id="schedule_hourly_report",
-                max_items=1,
-                cursor="cursor-token",
-            )
-
-        self.assertEqual(result, payload)
-        self.assertEqual(
-            observed,
-            [{
-                "path": "/api/v1/recurring-schedules/schedule_hourly_report/dispatch-pages?max_items=1&cursor=cursor-token",
-                "authorization": f"Bearer {AUTH_TOKEN}",
-            }],
-        )
+        schedule_id = "schedule_hourly_report"
+        self.assert_wire(fetch_recurring_schedule_dispatch_page, "GET",
+                         f"/api/v1/recurring-schedules/{schedule_id}/dispatch-pages?max_items=1&cursor=cursor-token",
+                         dispatch_page(schedule_id, next_cursor="next-page"), schedule_id=schedule_id,
+                         max_items=1, cursor="cursor-token")
 
     def test_recurring_dispatch_page_rejects_oversized_response(self):
         self.assert_oversize_refused(fetch_recurring_schedule_dispatch_page, MAX_RECURRING_SCHEDULE_DISPATCH_PAGE_RESPONSE_BYTES)
@@ -1176,7 +850,7 @@ class ServiceClientTests(TestCase):
         expected_at = "2026-08-11T00:00:00Z"
         for options, body in (({}, b"{}"), ({"expected_next_run_at": expected_at}, {"expected_next_run_at": expected_at})):
             with self.subTest(options=options):
-                self.assert_wire(post_recurring_schedule_state, "POST", path, disabled_schedule(),
+                self.assert_wire(post_recurring_schedule_state, "POST", path, schedule_state(enabled=False),
                                  schedule_id, body=body, enabled=False, **options)
 
     def test_recurring_schedule_state_rejects_unsafe_identifier_and_contract_drift(self):
@@ -1190,55 +864,16 @@ class ServiceClientTests(TestCase):
                 post_recurring_schedule_state(url, token, "schedule_hourly_report", enabled=True)
 
     def test_run_detail_uses_authenticated_get_and_validates_redacted_contract(self):
-        observed = []
-
-        handler = json_peer("GET", {
-            "schema_version": "skill2workflow-run-detail-0.1.0",
-            "run": {
-                "run_id": RUN_ID,
-                "workflow_id": "workflow",
-                "workflow_version": "0.1.0",
-                "status": "waiting",
-                "current_node": "review",
-                "event_count": 1,
-                "node_result_count": 0,
-                "node_overlays": {},
-                "created_at": "",
-                "updated_at": "",
-            },
-            "events": [
-                {
-                    "sequence": 1,
-                    "type": "human_gate_waiting",
-                    "has_error": False,
-                }
-            ],
-            "window": {
-                "max_events": 50,
-                "total": 1,
-                "returned": 1,
-                "truncated": False,
-            },
-        }, observed=observed, fields=('path', 'authorization', 'content_length'))
-
-        with authenticated_peer(handler, AUTH_TOKEN) as (url, token_file):
-            detail = fetch_run_detail(
-                url,
-                token_file,
-                RUN_ID,
-            )
-
-        self.assertEqual(detail["run"]["run_id"], RUN_ID)
-        self.assertEqual(
-            observed,
-            [
-                {
-                    "path": f"/runs/{RUN_ID}",
-                    "authorization": f"Bearer {AUTH_TOKEN}",
-                    "content_length": None,
-                }
-            ],
-        )
+        run = {
+            "run_id": RUN_ID, "workflow_id": "workflow", "workflow_version": "0.1.0", "status": "waiting",
+            "current_node": "review", "event_count": 1, "node_result_count": 0, "node_overlays": {},
+            "created_at": "", "updated_at": "",
+        }
+        self.assert_wire(fetch_run_detail, "GET", f"/runs/{RUN_ID}", {
+            "schema_version": "skill2workflow-run-detail-0.1.0", "run": run,
+            "events": [{"sequence": 1, "type": "human_gate_waiting", "has_error": False}],
+            "window": {"max_events": 50, "total": 1, "returned": 1, "truncated": False},
+        }, RUN_ID)
 
     def test_run_detail_rejects_extra_fields_in_provider_response(self):
         handler = json_peer("GET", {
@@ -1301,16 +936,6 @@ class ServiceClientTests(TestCase):
 
 
 def _support_bundle_payload():
-    status_counts = {
-        "created": 0,
-        "running": 0,
-        "waiting": 0,
-        "completed": 0,
-        "failed": 0,
-        "cancelled": 0,
-        "interrupted": 0,
-        "other": 0,
-    }
     routes = (
         "health", "readiness", "metrics", "control_snapshot", "support_bundle",
         "run_list", "run_detail", "workflow_trigger", "run_cancel", "run_resume", "unknown",
@@ -1324,19 +949,14 @@ def _support_bundle_payload():
             "storage": "sqlite",
             "scheduler_lease_owned": True,
         },
-        "run_list": {
-            "schema_version": "skill2workflow-run-list-0.1.0",
-            "summary": {"total": 0, "status_counts": dict(status_counts)},
-            "runs": [],
-            "window": {"max_items": 100, "total": 0, "returned": 0, "truncated": False},
-        },
+        "run_list": run_listing(),
         "observability": {
             "service_status": "ready",
             "ready": True,
             "scheduler_lease_owned": True,
             "uptime_seconds": 1.25,
             "workflow_status_counts": {"published": 0, "deprecated": 0, "other": 0},
-            "run_status_counts": dict(status_counts),
+            "run_status_counts": run_status_counts(),
             "dispatch_status_counts": {
                 "claimed": 0, "completed": 0, "failed": 0, "skipped": 0,
                 "uncertain": 0, "other": 0,
@@ -1350,6 +970,17 @@ def _support_bundle_payload():
 
 def _workflow_document():
     return linear_workflow('workflow_remote_release', 'Remote release', '1.2.3')
+
+
+def _retention_policy():
+    return {
+        "schema_version": "skill2workflow-retention-policy-0.3.0",
+        "retention": {
+            "delete_before": "2026-01-01T00:00:00+00:00",
+            "terminal_run_statuses": ["completed", "failed", "cancelled", "interrupted"],
+            "terminal_dispatch_statuses": ["completed", "failed", "skipped", "uncertain"],
+        },
+    }
 
 
 def _recurring_definition():

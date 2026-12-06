@@ -78,7 +78,9 @@ class GuardedRestoreAuditTests(TestCase):
             self.assertFalse(destination.exists())
             self.assertFalse(list(root.glob('.guarded.restore-*')))
 
+            from skill2workflow.persistence import snapshot_shapes
             with control.executor.store._connection() as connection:
+                snapshot_shapes.discard(connection)
                 connection.execute('drop table run_summaries')
             missing = root / 'missing-projection'
             create_state_backup(config.state_dir, missing)

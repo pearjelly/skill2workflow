@@ -17,7 +17,7 @@ from contextlib import closing, contextmanager, ExitStack
 from pathlib import Path
 from tests.support.smoke import check_workspace_smoke
 from tests.support.workflows import bearer_header, tool_workflow
-from tests.support.http import BlockingConnectorPeer, ConnectorPeer
+from tests.support.http import BlockingConnectorPeer, ConnectorPeer, LoopbackServer, json_peer
 from tests.support.http import recv_http_response as _recv_http_response
 from tests.support.http import get_raw as _get_raw, request_json as _request_json
 from functools import cached_property, partial
@@ -116,12 +116,13 @@ class ServiceConfigTests(StateWorkspaceTestCase):
                     "app_secret_handle": "lark_app_secret",
                 },
             )
-            responses = [
-                io.BytesIO(b'{"code":0,"tenant_access_token":"first-token"}'),
-                io.BytesIO(b'{"code":0,"tenant_access_token":"second-token"}'),
-            ]
-            with patch("skill2workflow.credentials.urllib.request.build_opener") as opener:
-                opener.return_value.open.side_effect = responses
+            responses = iter({"code": 0, "tenant_access_token": value} for value in ("first-token", "second-token"))
+            wire = []
+            peer = json_peer("POST", lambda _: next(responses), observed=wire, fields=("body",))
+            proxies = {key: "http://127.0.0.1:1" for key in ("HTTP_PROXY", "http_proxy")}
+            with (LoopbackServer(peer) as exchange,
+                  patch.dict("os.environ", {**proxies, "NO_PROXY": "", "no_proxy": ""}),
+                  patch("skill2workflow.credentials.LARK_TENANT_ACCESS_TOKEN_URL", exchange.url("/exchange"))):
                 service = RuntimeService(config)
                 try:
                     self.assertEqual(service.credential_provider.resolve("lark_bot_access_token"), "first-token")
@@ -131,8 +132,7 @@ class ServiceConfigTests(StateWorkspaceTestCase):
                         service.credential_provider.resolve("lark_app_secret")
                 finally:
                     service._server.server_close()
-            sent = [json.loads(call.args[0].data.decode("utf-8")) for call in opener.return_value.open.call_args_list]
-            self.assertEqual(sent, [
+            self.assertEqual([item["body"] for item in wire], [
                 {"app_id": "cli_example", "app_secret": "first-private-secret"},
                 {"app_id": "cli_example", "app_secret": "rotated-private-secret"},
             ])
