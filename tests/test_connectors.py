@@ -592,6 +592,30 @@ class ConnectorTests(TestCase):
         self.assertEqual(policy["booleans"], {"request_id_present"})
         self.assertEqual(policy["lists"], {"safe_keys"})
 
+    def test_registered_metadata_policy_isolated_from_callers_and_replaced_with_manifest(self):
+        fixture = load_echo_module()
+        manifest = json.loads(json.dumps(fixture.MANIFEST))
+        fields = {"string_enums": {"region": ["eu"]}, "booleans": ["present"], "lists": ["keys"]}
+        manifest["audit_contract"]["durable_metadata"] = fields
+        extension = ExternalConnector(manifest, fixture.execute)
+        runtime = ConnectorRuntime([extension])
+        with patch("skill2workflow.connectors.durable_metadata_policy", side_effect=AssertionError("policy rescanned")):
+            original = runtime.external_durable_metadata_policy("local_echo")
+        original["string_enums"].clear()
+        original["booleans"].clear()
+        original["lists"].clear()
+        fields["string_enums"]["region"] = ["us"]
+        with patch("skill2workflow.connectors.durable_metadata_policy", side_effect=AssertionError("policy rescanned")):
+            self.assertEqual(runtime.external_durable_metadata_policy("local_echo"),
+                             {"string_enums": {"region": frozenset({"eu"})}, "booleans": {"present"}, "lists": {"keys"}})
+        fields["lists"].append("present")
+        with self.assertRaisesRegex(ValueError, "contains duplicate field names"):
+            runtime.register_external_connector(extension)
+        self.assertEqual(runtime.external_durable_metadata_policy("local_echo")["string_enums"]["region"], {"eu"})
+        fields["lists"].pop()
+        runtime.register_external_connector(extension)
+        self.assertEqual(runtime.external_durable_metadata_policy("local_echo")["string_enums"]["region"], {"us"})
+
     def test_manifest_declared_metadata_policy_rejects_unsafe_shape(self):
         fixture = load_echo_module()
         manifest = json.loads(json.dumps(fixture.MANIFEST))

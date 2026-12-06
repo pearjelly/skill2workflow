@@ -63,191 +63,125 @@ def metadata_identifier(value: object) -> str:
     return value
 
 
-def _validate_durable_metadata_policy(value: object, label: str) -> List[str]:
-    """Validate an optional value-free metadata vocabulary in a manifest."""
+_METADATA_SECTIONS = {"string_enums": dict, "booleans": list, "lists": list}
 
+
+def _validate_durable_metadata_policy(value: object, label: str) -> List[str]:
     if value is None:
         return []
     if not isinstance(value, dict):
         return [f"{label} must be an object"]
-    allowed_sections = {"string_enums", "booleans", "lists"}
     errors = []
-    unknown_sections = [key for key in value if key not in allowed_sections]
-    if unknown_sections:
+    if value.keys() - _METADATA_SECTIONS.keys():
         errors.append(f"{label} contains unsupported sections")
-
-    string_enums = value.get("string_enums", {})
-    if not isinstance(string_enums, dict):
-        errors.append(f"{label}.string_enums must be an object")
-        string_enums = {}
-    if len(string_enums) > MAX_EXTERNAL_METADATA_FIELDS:
-        errors.append(
-            f"{label}.string_enums exceeds {MAX_EXTERNAL_METADATA_FIELDS} fields"
-        )
-    declared_names = set()
-    for name, choices in string_enums.items():
-        normalized_name = metadata_identifier(name)
-        if not normalized_name:
-            errors.append(f"{label}.string_enums contains an invalid field name")
+    declared: set[str] = set()
+    for section, container in _METADATA_SECTIONS.items():
+        members = value.get(section, container())
+        path = f"{label}.{section}"
+        if not isinstance(members, container):
+            expected = "an object" if container is dict else "a list"
+            errors.append(f"{path} must be {expected}")
             continue
-        if normalized_name in declared_names:
-            errors.append(f"{label} contains duplicate field names")
-        declared_names.add(normalized_name)
-        if (
-            not isinstance(choices, list)
-            or not choices
-            or len(choices) > MAX_EXTERNAL_METADATA_ENUM_VALUES
-        ):
-            errors.append(
-                f"{label}.string_enums.{normalized_name} must contain 1-"
-                f"{MAX_EXTERNAL_METADATA_ENUM_VALUES} values"
-            )
-            continue
-        normalized_choices = []
-        for choice in choices:
-            normalized_choice = metadata_identifier(choice)
-            if not normalized_choice:
-                errors.append(
-                    f"{label}.string_enums.{normalized_name} contains an invalid value"
-                )
+        if len(members) > MAX_EXTERNAL_METADATA_FIELDS:
+            errors.append(f"{path} exceeds {MAX_EXTERNAL_METADATA_FIELDS} fields")
+        for name in members:
+            if not metadata_identifier(name):
+                errors.append(f"{path} contains an invalid field name")
                 continue
-            if normalized_choice in normalized_choices:
-                errors.append(
-                    f"{label}.string_enums.{normalized_name} contains duplicate values"
-                )
-            normalized_choices.append(normalized_choice)
-
-    for section in ("booleans", "lists"):
-        names = value.get(section, [])
-        if not isinstance(names, list):
-            errors.append(f"{label}.{section} must be a list")
-            continue
-        if len(names) > MAX_EXTERNAL_METADATA_FIELDS:
-            errors.append(
-                f"{label}.{section} exceeds {MAX_EXTERNAL_METADATA_FIELDS} fields"
-            )
-        for name in names:
-            normalized_name = metadata_identifier(name)
-            if not normalized_name:
-                errors.append(f"{label}.{section} contains an invalid field name")
-                continue
-            if normalized_name in declared_names:
+            if name in declared:
                 errors.append(f"{label} contains duplicate field names")
-            declared_names.add(normalized_name)
+            declared.add(name)
+            if container is dict:
+                choices = members[name]
+                if not isinstance(choices, list) or not 1 <= len(choices) <= MAX_EXTERNAL_METADATA_ENUM_VALUES:
+                    errors.append(f"{path}.{name} must contain 1-{MAX_EXTERNAL_METADATA_ENUM_VALUES} values")
+                    continue
+                seen = []
+                for choice in choices:
+                    if not metadata_identifier(choice):
+                        errors.append(f"{path}.{name} contains an invalid value")
+                    elif choice in seen:
+                        errors.append(f"{path}.{name} contains duplicate values")
+                    else:
+                        seen.append(choice)
     return errors
 
 
 def durable_metadata_policy(manifest: object) -> Dict[str, Any]:
-    """Return a normalized manifest-declared durable metadata policy.
-
-    Validation happens when a manifest is registered. This helper remains
-    defensive because manifests can also be inspected as plain dictionaries.
-    """
-
-    if not isinstance(manifest, dict):
-        return {}
-    audit_contract = manifest.get("audit_contract")
-    if not isinstance(audit_contract, dict):
-        return {}
-    value = audit_contract.get("durable_metadata")
+    """Project a possibly unvalidated manifest into the durable metadata vocabulary."""
+    audit = manifest.get("audit_contract") if isinstance(manifest, dict) else None
+    value = audit.get("durable_metadata") if isinstance(audit, dict) else None
     if not isinstance(value, dict):
         return {}
-    result: Dict[str, Any] = {
-        "string_enums": {},
-        "booleans": set(),
-        "lists": set(),
-    }
-    string_enums = value.get("string_enums", {})
-    if isinstance(string_enums, dict):
-        result["string_enums"] = {
-            str(name): frozenset(str(choice) for choice in choices)
-            for name, choices in string_enums.items()
-            if metadata_identifier(name) and isinstance(choices, list)
-        }
-    for section in ("booleans", "lists"):
-        names = value.get(section, [])
-        if isinstance(names, list):
-            result[section] = {
-                str(name) for name in names if metadata_identifier(name)
-            }
+    result: Dict[str, Any] = {}
+    for section, container in _METADATA_SECTIONS.items():
+        members = value.get(section)
+        members = members if isinstance(members, container) else container()
+        if container is dict:
+            result[section] = {str(name): frozenset(map(str, choices)) for name, choices in members.items()
+                               if metadata_identifier(name) and isinstance(choices, list)}
+        else:
+            result[section] = {str(name) for name in members if metadata_identifier(name)}
     return result
 
 
+def _builtin_manifest(identifier, name, description, node_type, *, schema, entrypoint,
+                      receives, returns, targets, events):
+    return {
+        "manifest_version": CONNECTOR_MANIFEST_VERSION,
+        "id": identifier,
+        "name": name,
+        "kind": identifier,
+        "status": "active",
+        "node_types": [node_type],
+        "description": description,
+        "config_schema": schema,
+        "execution_contract": {
+            "contract_version": CONNECTOR_EXECUTION_CONTRACT_VERSION,
+            "mode": "built_in",
+            "entrypoint": entrypoint,
+            "receives": receives,
+            "returns": returns,
+        },
+        "credential_contract": {
+            "supports_handles": bool(targets),
+            "targets": targets,
+            "resolved_value_policy": "never_in_workflow_run_state_or_audit",
+        },
+        "audit_contract": {"value_policy": "compact_no_payload_values", "events": events},
+    }
+
+
+_HTTP_REQUEST_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "method": {"type": "string"},
+        "url": {"type": "string"},
+        "headers": {"type": "object"},
+        "body": {},
+        "input_mapping": {"type": "array"},
+        "allowed_origins": {"type": "array", "maxItems": MAX_HTTP_ALLOWED_ORIGINS, "items": {"type": "string"}},
+        "timeout_ms": {"type": "integer"},
+        "response_mode": {"type": "string", "enum": list(HTTP_RESPONSE_MODES)},
+    },
+    "required": ["url"],
+}
+
 DEFAULT_CONNECTORS: List[Dict[str, Any]] = [
-    {
-        "manifest_version": CONNECTOR_MANIFEST_VERSION,
-        "id": "manual",
-        "name": "Manual Human Gate",
-        "kind": "manual",
-        "status": "active",
-        "node_types": ["human_gate"],
-        "description": "Built-in connector for local human approval and manual review gates.",
-        "config_schema": {"type": "object", "additionalProperties": True},
-        "execution_contract": {
-            "contract_version": CONNECTOR_EXECUTION_CONTRACT_VERSION,
-            "mode": "built_in",
-            "entrypoint": "human_gate_run_state",
-            "receives": ["node.connector", "run_state"],
-            "returns": ["run_event", "node_result"],
-        },
-        "credential_contract": {
-            "supports_handles": False,
-            "targets": [],
-            "resolved_value_policy": "never_in_workflow_run_state_or_audit",
-        },
-        "audit_contract": {
-            "value_policy": "compact_no_payload_values",
-            "events": ["human_gate_waiting", "human_gate_resumed"],
-        },
-    },
-    {
-        "manifest_version": CONNECTOR_MANIFEST_VERSION,
-        "id": "http",
-        "name": "HTTP Connector",
-        "kind": "http",
-        "status": "active",
-        "node_types": ["tool_call"],
-        "description": "Built-in connector for bounded HTTP requests from tool-call nodes.",
-        "config_schema": {
-            "type": "object",
-            "properties": {
-                "request": {
-                    "type": "object",
-                    "properties": {
-                        "method": {"type": "string"},
-                        "url": {"type": "string"},
-                        "headers": {"type": "object"},
-                        "body": {},
-                        "input_mapping": {"type": "array"},
-                        "allowed_origins": {
-                            "type": "array",
-                            "maxItems": MAX_HTTP_ALLOWED_ORIGINS,
-                            "items": {"type": "string"},
-                        },
-                        "timeout_ms": {"type": "integer"},
-                        "response_mode": {"type": "string", "enum": list(HTTP_RESPONSE_MODES)},
-                    },
-                    "required": ["url"],
-                }
-            },
-        },
-        "execution_contract": {
-            "contract_version": CONNECTOR_EXECUTION_CONTRACT_VERSION,
-            "mode": "built_in",
-            "entrypoint": "skill2workflow.connectors:execute_connector",
-            "receives": ["node.connector", "run_context", "credential_provider"],
-            "returns": ["status", "connector", "output", "error", "input_mapping"],
-        },
-        "credential_contract": {
-            "supports_handles": True,
-            "targets": ["header"],
-            "resolved_value_policy": "never_in_workflow_run_state_or_audit",
-        },
-        "audit_contract": {
-            "value_policy": "compact_no_payload_values",
-            "events": ["connector_started", "connector_completed", "connector_failed"],
-        },
-    },
+    _builtin_manifest(
+        "manual", "Manual Human Gate", "Built-in connector for local human approval and manual review gates.", "human_gate",
+        schema={"type": "object", "additionalProperties": True}, entrypoint="human_gate_run_state",
+        receives=["node.connector", "run_state"], returns=["run_event", "node_result"],
+        targets=[], events=["human_gate_waiting", "human_gate_resumed"],
+    ),
+    _builtin_manifest(
+        "http", "HTTP Connector", "Built-in connector for bounded HTTP requests from tool-call nodes.", "tool_call",
+        schema={"type": "object", "properties": {"request": _HTTP_REQUEST_SCHEMA}},
+        entrypoint="skill2workflow.connectors:execute_connector",
+        receives=["node.connector", "run_context", "credential_provider"],
+        returns=["status", "connector", "output", "error", "input_mapping"],
+        targets=["header"], events=["connector_started", "connector_completed", "connector_failed"],
+    ),
 ]
 
 _assert_manifest = copy.deepcopy(DEFAULT_CONNECTORS[1])
@@ -288,6 +222,11 @@ class ExternalConnector:
     preflight: Optional[ExternalConnectorPreflight] = None
 
 
+@dataclass(frozen=True, kw_only=True)
+class _RegisteredConnector(ExternalConnector):
+    durable_policy: Dict[str, Any]
+
+
 class ConnectorRuntime:
     """Execute built-in connectors plus explicitly registered external fixtures."""
 
@@ -308,7 +247,7 @@ class ConnectorRuntime:
                 if name in BUILTIN_CONNECTOR_IDS or not isinstance(name, str) or not name:
                     raise ValueError("invalid native adapter name")
                 self.profiles[name] = Profile.model_validate(profile)
-        self._external_connectors: Dict[str, ExternalConnector] = {}
+        self._external_connectors: Dict[str, _RegisteredConnector] = {}
         for connector in external_connectors or []:
             self.register_external_connector(connector)
 
@@ -327,8 +266,9 @@ class ConnectorRuntime:
             raise ValueError(f"external connector id conflicts with built-in connector: {connector_id}")
         if not callable(connector.executor):
             raise ValueError("external connector executor must be callable")
-        self._external_connectors[connector_id] = ExternalConnector(
-            manifest=copy.deepcopy(connector.manifest),
+        manifest = copy.deepcopy(connector.manifest)
+        self._external_connectors[connector_id] = _RegisteredConnector(
+            manifest=manifest, durable_policy=durable_metadata_policy(manifest),
             executor=connector.executor,
             preflight=connector.preflight,
         )
@@ -353,9 +293,7 @@ class ConnectorRuntime:
         """Return one registered external connector's safe metadata vocabulary."""
 
         connector = self._external_connectors.get(str(connector_id or ""))
-        if connector is None:
-            return {}
-        return durable_metadata_policy(connector.manifest)
+        return {key: fields.copy() for key, fields in connector.durable_policy.items()} if connector else {}
 
     def is_agent_connector(self, connector_id: object) -> bool:
         if str(connector_id) in self.profiles:
@@ -427,12 +365,9 @@ def validate_connector_manifest(manifest: object) -> List[str]:
     errors = []
     if manifest.get("manifest_version") != CONNECTOR_MANIFEST_VERSION:
         errors.append(f"manifest_version must be {CONNECTOR_MANIFEST_VERSION}")
-    if not str(manifest.get("id") or ""):
-        errors.append("id is required")
-    if not str(manifest.get("kind") or ""):
-        errors.append("kind is required")
-    if not str(manifest.get("status") or ""):
-        errors.append("status is required")
+    for field in ("id", "kind", "status"):
+        if not str(manifest.get(field) or ""):
+            errors.append(f"{field} is required")
 
     node_types = manifest.get("node_types")
     if not isinstance(node_types, list) or not node_types or not all(isinstance(item, str) and item for item in node_types):
@@ -450,12 +385,10 @@ def validate_connector_manifest(manifest: object) -> List[str]:
             errors.append("execution_contract.mode must be built_in or external")
         if not str(execution_contract.get("entrypoint") or ""):
             errors.append("execution_contract.entrypoint is required")
-        receives = execution_contract.get("receives")
-        if not isinstance(receives, list) or not receives:
-            errors.append("execution_contract.receives must be a non-empty list")
-        returns = execution_contract.get("returns")
-        if not isinstance(returns, list) or not returns:
-            errors.append("execution_contract.returns must be a non-empty list")
+        for field in ("receives", "returns"):
+            members = execution_contract.get(field)
+            if not isinstance(members, list) or not members:
+                errors.append(f"execution_contract.{field} must be a non-empty list")
 
     credential_contract = manifest.get("credential_contract")
     if not isinstance(credential_contract, dict):

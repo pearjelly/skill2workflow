@@ -3,6 +3,7 @@ import argparse
 from binascii import crc32
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import faulthandler
 from io import StringIO
 import multiprocessing
 from multiprocessing.connection import wait
@@ -21,6 +22,7 @@ CONTEXT = multiprocessing.get_context("forkserver" if "forkserver" in multiproce
 # Process.start() reaps previously started children. Serialize its status reads
 # with each worker's join so two threads cannot consume the same forkserver pipe.
 _PROCESS_LIFECYCLE = Lock()
+_SLOW_MODULE_SECONDS = 90
 
 
 def discovered_modules():
@@ -102,8 +104,19 @@ def run(module, count, coverage_file):
 
 
 def _child(result, module, count, coverage_file):
+    if faulthandler.is_enabled():
+        # This native timer also covers interpreter shutdown after reporting.
+        faulthandler.dump_traceback_later(_SLOW_MODULE_SECONDS)
     with result:
         result.send(run(module, count, coverage_file))
+
+
+def _await_module(handle, module, pid, phase):
+    diagnostic_after = _SLOW_MODULE_SECONDS if faulthandler.is_enabled() else None
+    if not wait([handle], timeout=diagnostic_after):
+        print(f"{module} (pid {pid}) still waiting for {phase} after {diagnostic_after}s",
+              file=sys.stderr, flush=True)
+        wait([handle])
 
 
 def isolated_module(module, count, coverage_file):
@@ -115,10 +128,12 @@ def isolated_module(module, count, coverage_file):
             child.start()
         sender.close()
         try:
+            if faulthandler.is_enabled():
+                _await_module(receiver, module, child.pid, "test result")
             outcome = receiver.recv()
         except EOFError:
             outcome = (0, 0, module + " exited without reporting its results")
-        wait([child.sentinel])
+        _await_module(child.sentinel, module, child.pid, "process exit")
         with _PROCESS_LIFECYCLE:
             child.join()
             code = child.exitcode
@@ -171,4 +186,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if faulthandler.is_enabled():
+        # A launcher can block before it has a child PID or a readable pipe.
+        faulthandler.dump_traceback_later(2 * _SLOW_MODULE_SECONDS)
     sys.exit(main())

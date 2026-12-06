@@ -81,6 +81,24 @@ class ContinuousIntegrationContractTests(TestCase):
             self.assertEqual(first.result(), (1, 0, ""))
             self.assertEqual(second, (0, 0, "9 exited with code 9"))
 
+        # A slow phase remains a diagnostic, and its original result stays readable.
+        for phase in ("test result", "process exit"):
+            with self.subTest(phase=phase):
+                reader, writer = test_suite.CONTEXT.Pipe(duplex=False)
+                with reader, writer, patch.object(test_suite, "_SLOW_MODULE_SECONDS", 0), \
+                        patch.object(test_suite.faulthandler, "is_enabled", return_value=True), \
+                        patch("builtins.print", side_effect=lambda *_, send=writer.send, **__: send("original")) as report:
+                    test_suite._await_module(reader, "tests.example", 42, phase)
+                    report.assert_called_once_with(
+                        f"tests.example (pid 42) still waiting for {phase} after 0s",
+                        file=test_suite.sys.stderr, flush=True,
+                    )
+                    self.assertEqual(reader.recv(), "original")
+                    writer.send("already ready")
+                    test_suite._await_module(reader, "tests.example", 42, phase)
+                    self.assertEqual(report.call_count, 1)
+                    self.assertEqual(reader.recv(), "already ready")
+
     def test_supported_interpreters_run_the_contracts_and_boundary_drills(self):
         from scripts.test_suite import discovered_modules, select_shard
 
