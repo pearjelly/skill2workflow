@@ -764,6 +764,7 @@ class RecurringScheduleStore(SQLWorkspaceStore):
         self.state_dir = Path(state_dir)
         self.changed = threading.Event()
         self._armed_timer = _UNARMED
+        self.timer_listening = None
         self.distributed = getattr(storage, "name", None) == "postgres"
         if self.distributed:
             self.db_path = self._connections = storage
@@ -1298,7 +1299,9 @@ class RecurringScheduleStore(SQLWorkspaceStore):
 
     def _timer_moved(self, db):
         # Historical writers and repaired projections can move the head without a revision update.
-        return self._armed_timer is not _UNARMED and self._armed_timer != db.execute(_NEXT_ENABLED).fetchone()
+        listening = self.timer_listening
+        return (self._armed_timer is not _UNARMED and (listening is None or not listening.is_set())
+                and self._armed_timer != db.execute(_NEXT_ENABLED).fetchone())
 
     def _read_connection(self):
         return self._connections.connection() if self.distributed else sqlite_connection(self.db_path, mode="ro")

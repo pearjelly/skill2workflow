@@ -154,10 +154,11 @@ jobs:
       - uses: ./.github/actions/checkout-workspace
       - run: python -m pip install '.[postgres,otel,oidc]'
       - run: >-
-          python -m unittest -v tests.test_postgres_jobs tests.test_timer_job_recovery
+          python -m unittest -v tests.test_postgres_jobs tests.test_postgres_timer_notifications tests.test_timer_job_recovery
           tests.test_api_access tests.test_trace_context tests.e2e.test_assisted_workflow tests.e2e.test_checkpoint_recovery
           tests.test_service_schedule_jobs.ServiceScheduleJobTests.test_postgres_workers_execute_independent_cron_jobs
           tests.test_service_schedule_jobs.ServiceScheduleJobTests.test_postgres_new_scheduler_resumes_only_the_never_started_job
+          tests.test_service_schedule_jobs.ServiceScheduleJobTests.test_listening_postgres_standby_takes_over_an_existing_queued_job
 
   systemd-verify:
     name: systemd unit verification

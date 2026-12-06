@@ -215,6 +215,10 @@ class ServiceScheduleJobTests(TestCase):
     def test_postgres_new_scheduler_resumes_only_the_never_started_job(self):
         self.check_crash_handoff("postgres")
 
+    @skipUnless(os.environ.get("HALFBEAK_TEST_POSTGRES_DSN"), "requires a disposable PostgreSQL database")
+    def test_listening_postgres_standby_takes_over_an_existing_queued_job(self):
+        self.check_crash_handoff("postgres", standing=True)
+
     def test_running_standby_wakes_after_takeover_with_no_new_due_schedule(self):
         self.check_crash_handoff("sqlite", standing=True)
 

@@ -72,7 +72,11 @@ The first occurrence is the first matching instant at or after `starts_at`. The 
 
 `concurrency_policy` defaults to `allow`. With `forbid`, an earlier active run skips the new occurrence. With `replace`, the dispatcher requests cancellation of the earlier runs and admits the replacement once all have reached a terminal state. A cancellation still in progress skips that occurrence. Both guarded policies fence an unresolved earlier claim with unknown effects.
 
-The HTTP service waits for the earlier of the next enabled recurring occurrence and the next durable workflow timer, including retry backoff. The worker loop keeps only the earliest indexed deadline from each source in its wakeup heap. Operator edits wake the local scheduler after commit. Lease renewal checks for an updated recurring deadline from another process, and worker maintenance checks for newly persisted workflow timers.
+The HTTP service waits for the earlier of the next enabled recurring occurrence and the next durable workflow timer, including retry backoff. The worker loop keeps only the earliest indexed deadline from each source in its wakeup heap. Operator edits wake the local scheduler after commit. On SQLite, lease renewal checks the indexed recurring deadline for changes from another process, and worker maintenance checks for newly persisted workflow timers.
+
+PostgreSQL sends workspace notifications when transactions commit changes to either timer index. With psycopg 3.2.4 or later, each committed renewal of the recurring scheduler lease also sends its expiry through the same channel. While that delivery is current, service and worker maintenance continue with zero idle timer-index reads. The worker bounds confirmation by the lease expiry and by ten seconds on its local monotonic clock.
+
+If the listener disconnects or confirmation expires, maintenance resumes both index checks. On reconnect the worker subscribes before reading both deadlines. A fresh lease notification after a delivery gap also prompts a read of both indexes. Older drivers retain the maintenance checks throughout.
 
 The [standalone schema export](reference.md#standalone-json-schemas) includes `recurring-schedule-0.3.0.schema.json`.
 

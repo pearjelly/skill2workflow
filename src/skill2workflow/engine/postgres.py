@@ -1,9 +1,40 @@
 """PostgreSQL worker queue with row-level claims and cross-replica wakeups."""
 
+import math
+import re
 import threading
 import time
 
 from .job_store import CLAIMABLE, JobQueue
+
+
+def _buffers_notifications(version):
+    # Earlier generators can lose notices outside iteration; keep their maintenance probes.
+    release = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:\+.+)?", version)
+    return release is not None and tuple(map(int, release.groups())) >= (3, 2, 4)
+
+
+class _TimerWatch:
+    """Trust the listener only through a recently delivered, unexpired scheduler lease."""
+
+    def __init__(self):
+        self.until = 0.0
+
+    def is_set(self):
+        return time.monotonic() < self.until
+
+    def confirm(self, expiry):
+        try:
+            remaining = float(expiry) - time.time()
+        except ValueError:
+            return False
+        if not math.isfinite(remaining) or remaining <= 0:
+            return False
+        expired = not self.is_set()
+        # An unusually long lease or a writer's wall-clock skew cannot extend
+        # the local delivery guarantee past a normal service lease.
+        self.until = time.monotonic() + min(remaining, 10.0)
+        return expired
 
 
 class PostgresJobQueue(JobQueue):
@@ -23,6 +54,7 @@ class PostgresJobQueue(JobQueue):
         self._connections = backend
         self._pool = backend.pool
         self._namespace = backend.namespace
+        self.timer_listening = _TimerWatch()
         self._stop = threading.Event()
         self._watcher = None
 
@@ -31,14 +63,26 @@ class PostgresJobQueue(JobQueue):
         def listen():
             import psycopg
             from psycopg import sql
+            reliable = _buffers_notifications(psycopg.__version__)
             while not self._stop.is_set():
                 try:
                     with psycopg.connect(self._pool.conninfo, autocommit=True, connect_timeout=3) as db:
                         db.execute(sql.SQL("listen {}").format(sql.Identifier(self._namespace)))
-                        callback("work")
-                        while not self._stop.is_set():
-                            for notice in db.notifies(timeout=0.5, stop_after=16):
-                                callback(notice.payload)
+                        # LISTEN is committed before catch-up reads. Changes after those
+                        # snapshots are delivered on this same connection.
+                        try:
+                            callback("resync")
+                            while not self._stop.is_set():
+                                for notice in db.notifies(timeout=0.5, stop_after=16):
+                                    if notice.payload.startswith("clock:"):
+                                        if reliable and self.timer_listening.confirm(notice.payload[6:]):
+                                            callback("resync")
+                                    else:
+                                        callback(notice.payload)
+                        finally:
+                            self.timer_listening.until = 0.0
+                            if not self._stop.is_set():
+                                callback("resync")
                 except psycopg.Error:
                     self._stop.wait(1)
 

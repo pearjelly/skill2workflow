@@ -755,10 +755,11 @@ class ServiceScheduleLoop:
                 with suppress(Exception):
                     self.telemetry.end_scheduler_dispatch(tracked)
 
-    def set_worker_wakeup(self, wake, *, arm_timer=None):
+    def set_worker_wakeup(self, wake, *, arm_timer=None, timer_listening=None):
         with self._dispatch_gate_lock:
             self._wake_workers = wake
             self._arm_recurring_timer = arm_timer
+            self.dispatcher.store.timer_listening = timer_listening
             self.dispatcher.store.changed.set()  # Hand the clock to or from the worker loop.
             if wake is not None:
                 wake()  # Durable jobs may predate this worker lifespan.

@@ -16,6 +16,30 @@ END $$;
 CREATE OR REPLACE TRIGGER notify_job_status AFTER INSERT OR UPDATE OF status ON worker_jobs
     FOR EACH ROW EXECUTE FUNCTION notify_job();
 
+CREATE OR REPLACE FUNCTION notify_timer() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_notify(TG_TABLE_SCHEMA, TG_ARGV[0]);
+    RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER notify_recurring_rows AFTER INSERT OR DELETE ON recurring_schedule_summaries
+    FOR EACH ROW EXECUTE FUNCTION notify_timer('recurring');
+CREATE OR REPLACE TRIGGER notify_recurring_due AFTER UPDATE OF enabled,next_run_at ON recurring_schedule_summaries
+    FOR EACH ROW WHEN ((OLD.enabled,OLD.next_run_at) IS DISTINCT FROM (NEW.enabled,NEW.next_run_at))
+    EXECUTE FUNCTION notify_timer('recurring');
+CREATE OR REPLACE TRIGGER notify_timer_rows AFTER INSERT OR DELETE ON run_timers
+    FOR EACH ROW EXECUTE FUNCTION notify_timer('timer');
+CREATE OR REPLACE TRIGGER notify_run_due AFTER UPDATE OF due_at ON run_timers
+    FOR EACH ROW WHEN (OLD.due_at IS DISTINCT FROM NEW.due_at) EXECUTE FUNCTION notify_timer('timer');
+
+CREATE OR REPLACE FUNCTION notify_clock_lease() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_notify(TG_TABLE_SCHEMA, 'clock:' || NEW.expires_at::text);
+    RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER notify_clock_lease AFTER UPDATE OF expires_at ON scheduler_leases
+    FOR EACH ROW WHEN (NEW.lease_name='recurring-dispatcher' AND NEW.owner_id=OLD.owner_id
+                       AND NEW.expires_at>OLD.expires_at) EXECUTE FUNCTION notify_clock_lease();
+
 CREATE OR REPLACE FUNCTION release_workflow_document() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     DELETE FROM run_workflow_documents d WHERE d.digest=OLD.digest AND NOT EXISTS (

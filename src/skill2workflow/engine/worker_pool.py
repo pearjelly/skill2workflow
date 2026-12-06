@@ -83,6 +83,7 @@ class WorkerPool:
         self._wake = asyncio.Event()
         self._timers = []  # One indexed head per durable source, owned by the event loop.
         self._probe_timers = True
+        self._timer_listening = getattr(self.queue, "timer_listening", None)
         self._waiters = {}
         self._pump = None
         self._active = {}
@@ -106,6 +107,7 @@ class WorkerPool:
                 self.scheduler.set_worker_wakeup(
                     lambda: loop.call_soon_threadsafe(self._notify_schedules),
                     arm_timer=lambda when: loop.call_soon_threadsafe(self._arm_timer, "recurring", when),
+                    timer_listening=self._timer_listening,
                 )
             self._pump = asyncio.create_task(self._dispatch())
             if self.scheduler is not None:
@@ -120,8 +122,14 @@ class WorkerPool:
         self._wake.set()
 
     def _notify(self, payload):
-        if payload == "work":
-            self._probe_timers = True
+        if payload in ("timer", "recurring", "resync"):
+            if payload != "timer" and self.scheduler is not None:
+                self.scheduler.dispatcher.store.changed.set()
+            if payload != "recurring":
+                self._probe_timers = True
+                self._wake.set()
+        elif payload == "work":
+            self._probe_unwatched_timers()
             self._wake.set()
         else:
             for waiter in self._waiters.get(payload, ()):
@@ -321,6 +329,10 @@ class WorkerPool:
         if notify:
             self._wake.set()
 
+    def _probe_unwatched_timers(self):
+        if self._timer_listening is None or not self._timer_listening.is_set():
+            self._probe_timers = True
+
     async def _dispatch(self):
         loop = asyncio.get_running_loop()
         heartbeat = loop.time() + self.lease_seconds / 3
@@ -335,7 +347,7 @@ class WorkerPool:
                     else:
                         workflow_due = True
                 if loop.time() >= heartbeat:
-                    self._probe_timers = True  # Independent processes may have committed a wait.
+                    self._probe_unwatched_timers()
                     await self._db(self.queue.maintain, self.owner, self.lease_seconds, tuple(key for key in self._active.values() if key is not None))
                     heartbeat = loop.time() + self.lease_seconds / 3
                 if (self._probe_timers or workflow_due) and not self._closing:
@@ -396,7 +408,7 @@ class WorkerPool:
             self.scheduler.execute_job(generation, job)
 
     def _finished(self, task):
-        self._probe_timers = True  # A workflow may have suspended at a new durable timer.
+        self._probe_unwatched_timers()
         if self._active.pop(task) is None:
             # Settling this occurrence can release its next forbid/replace job.
             self._scheduled_work = True
