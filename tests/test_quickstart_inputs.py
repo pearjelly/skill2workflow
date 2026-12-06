@@ -72,10 +72,9 @@ class QuickstartInputTests(QuickstartCase):
 
     def test_installed_gate_requires_every_input_and_approval_check(self):
         from scripts import package_smoke
-        checks = {name: True for name in ('custom_input_waiting', 'invalid_input_no_workspace',
-                  'network_prefix_refused', 'custom_input_approved_http', 'custom_input_compact_result',
-                  'quickstart_preview_no_workspace', 'required_mapping_no_workspace',
-                  'custom_input_rejected_without_http', 'unconfigured_action_refused', 'reviewed_first_run')}
+        from scripts.quickstart_input_smoke import INPUT_CHECKS
+
+        checks = dict.fromkeys(INPUT_CHECKS, True)
         for result in (checks, dict(checks, network_prefix_refused=False), dict(checks, reviewed_first_run=False),
                        {k: v for k, v in checks.items() if k != 'reviewed_first_run'},
                        dict(checks, custom_input_rejected_without_http=False),
@@ -84,13 +83,16 @@ class QuickstartInputTests(QuickstartCase):
                         if key != 'custom_input_rejected_without_http'},
                        {'custom_input_waiting': True}):
             with self.subTest(check_count=len(result)), patch('scripts.package_smoke._run', return_value=json.dumps(result)):
+                verified = {}
                 if result == checks:
                     self.assertTrue(package_smoke._qualify_installed_quickstart_inputs(
-                        Path('/test/python'), Path('/test/skill2workflow'), Path('/test')))
+                        Path('/test/skill2workflow'), Path('/test'), verified))
+                    self.assertEqual(verified, checks)
                 else:
                     with self.assertRaisesRegex(RuntimeError, 'qualification failed'):
                         package_smoke._qualify_installed_quickstart_inputs(
-                            Path('/test/python'), Path('/test/skill2workflow'), Path('/test'))
+                            Path('/test/skill2workflow'), Path('/test'), verified)
+                    self.assertEqual(verified, {})
 
     def test_required_input_is_validated_before_bootstrap_even_when_omitted(self):
         self.assert_refused(write_skill(self.root), "required trigger input property is missing", modes=(False,))

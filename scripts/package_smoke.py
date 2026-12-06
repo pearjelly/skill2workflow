@@ -25,9 +25,11 @@ from typing import Callable, Dict, List, Optional
 
 if __package__:
     from . import _wheel_build as wheel_build
+    from .quickstart_input_smoke import require_input_checks
     from .workspace_smoke import command_environment, running_workspace, workspace_response
 else:  # Direct checkout script.
     import _wheel_build as wheel_build
+    from quickstart_input_smoke import require_input_checks
     from workspace_smoke import command_environment, running_workspace, workspace_response
 
 _run = wheel_build.run_command
@@ -457,7 +459,7 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
     mark("runtime-and-recovery")
     _qualify_installed_runtime_and_trigger_boundaries(repo_root, python_bin, console_script, isolated_dir)
     mark("authoring-and-input")
-    _qualify_installed_authoring_journeys(repo_root, python_bin, console_script, isolated_dir)
+    quickstart_input_checks = _qualify_installed_authoring_journeys(repo_root, console_script, isolated_dir)
     mark("static-ui")
     _qualify_installed_ui_static(repo_root, console_script, isolated_dir)
     mark("artifact-round-trip")
@@ -642,6 +644,7 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
         "required_command_help_contains_usage": required_help_status,
         "validate_status": True,
         "compile_review_status": True,
+        "quickstart_input_checks": quickstart_input_checks,
         "authoring_artifact_status": True,
         "authoring_repair_preflight_status": True,
         "authoring_repair_status": True,
@@ -1059,18 +1062,20 @@ _qualify_installed_skill_versions = _installed_drill(
                           "pinned_runs", "quickstart", "ui", "invalid_source"), True))
 
 
-def _qualify_installed_authoring_journeys(repo_root: Path, python_bin: Path, console_script: Path, isolated_dir: Path) -> bool:
+def _qualify_installed_authoring_journeys(repo_root: Path, console_script: Path, isolated_dir: Path) -> dict:
     """Use one three-job pool; each drill owns its own inputs, outputs and listeners."""
     args = (repo_root, console_script, isolated_dir)
+    quickstart_input_checks = {}
     jobs = (
         (_qualify_installed_skill_compile_recovery, args), (_qualify_installed_skill_versions, args),
         (_qualify_installed_draft_input_ui, args),
-        (_qualify_installed_quickstart_inputs, (python_bin, console_script, isolated_dir)),
+        (_qualify_installed_quickstart_inputs, (console_script, isolated_dir, quickstart_input_checks)),
         (_qualify_installed_preflight_inputs, args), (_qualify_installed_skill_compiles, (console_script, isolated_dir)),
     )
     # The static exclusion check deliberately creates a file under the installed
     # asset root; keep it outside this batch.
-    return _qualify_isolated_checks(jobs, "installed authoring journey qualification failed")
+    _qualify_isolated_checks(jobs, "installed authoring journey qualification failed")
+    return quickstart_input_checks
 
 
 def _qualify_isolated_checks(jobs, failure: str) -> bool:
@@ -1083,17 +1088,12 @@ def _qualify_isolated_checks(jobs, failure: str) -> bool:
     return True
 
 
-def _qualify_installed_quickstart_inputs(python_bin: Path, console_script: Path, isolated_dir: Path) -> bool:
+def _qualify_installed_quickstart_inputs(console_script: Path, isolated_dir: Path, checks: dict) -> bool:
     result = json.loads(_run([
         sys.executable, str(Path(__file__).resolve().parent / "quickstart_input_smoke.py"),
         "--executable", str(console_script), "--work-dir", str(isolated_dir),
     ], cwd=isolated_dir))
-    expected = {name: True for name in ('custom_input_waiting', 'invalid_input_no_workspace',
-                'network_prefix_refused', 'custom_input_approved_http', 'custom_input_compact_result',
-                'quickstart_preview_no_workspace', 'required_mapping_no_workspace',
-                'custom_input_rejected_without_http', 'unconfigured_action_refused', 'reviewed_first_run')}
-    if not _matches_evidence(result, expected):
-        raise RuntimeError('installed input-aware quickstart qualification failed')
+    checks.update(require_input_checks(result))
     return True
 
 

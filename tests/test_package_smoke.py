@@ -13,6 +13,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from scripts import package_smoke
+from scripts.quickstart_input_smoke import INPUT_CHECKS
 from tests.support.cli import invoke_cli
 from tests.support.http import workspace_gateway, workspace_request
 from tests.wheel_source_fixtures import seed_wheel_sources
@@ -294,6 +295,8 @@ class PackageSmokeTests(TestCase):
                     )
                 if command[-1:] == ["--version"]:
                     return "skill2workflow 0.1.0\n"
+                if len(command) > 1 and Path(command[1]).name == "quickstart_input_smoke.py":
+                    return json.dumps(dict.fromkeys(INPUT_CHECKS, True))
                 if Path(command[0]).stem == "skill2workflow":
                     # The fixture isolates build and installation. Exercise the real CLI for each artifact journey.
                     reply = invoke_cli(*command[1:])
@@ -303,7 +306,7 @@ class PackageSmokeTests(TestCase):
 
             checks = (
                 "sqlite_probe", "backup_uri_paths", "ui", "skill_compiles", "http_assertions", "skill_http_actions",
-                "quickstart_inputs", "draft_input_ui", "ui_static", "skill_compile_recovery", "skill_versions",
+                "draft_input_ui", "ui_static", "skill_compile_recovery", "skill_versions",
                 "preflight_inputs",
             )
             with ExitStack() as stack:
@@ -368,11 +371,14 @@ class PackageSmokeTests(TestCase):
         executable_index = systemd_commands[0].index("--executable") + 1
         self.assertTrue(systemd_commands[0][executable_index].endswith("skill2workflow"))
         live_snapshot.assert_called_once()
-        for name in ("ui", "http_assertions", "skill_http_actions", "quickstart_inputs", "draft_input_ui",
+        for name in ("ui", "http_assertions", "skill_http_actions", "draft_input_ui",
                      "ui_static", "skill_compile_recovery", "skill_versions", "preflight_inputs"):
             with self.subTest(qualification=name):
                 probes[name].assert_called_once()
         probes["skill_compiles"].assert_called_once_with(Path(result["console_script"]), (work / "isolated").resolve())
+        inputs = [command for command, _ in commands if len(command) > 1 and Path(command[1]).name == "quickstart_input_smoke.py"]
+        self.assertEqual(len(inputs), 1)
+        self.assertEqual(result["quickstart_input_checks"], dict.fromkeys(INPUT_CHECKS, True))
         self.assertTrue(any("audit-evidence-verify" in command and "--check-page-consistency" in command
                             for command, _cwd in commands))
         self.assertEqual(

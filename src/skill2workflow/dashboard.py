@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, ExitStack
 from datetime import datetime
 from itertools import pairwise
 from pathlib import Path
@@ -164,21 +164,28 @@ def build_control_snapshot_from_control(
     ):
         raise ValueError("max_items must be an integer from 1 through 1000")
 
-    if max_items is not None:
-        control_window = control.store.snapshot_window(max_items)
-        workflows = control_window["workflows"]
-        audit_events = control_window["audit_events"]
-        workflow_total = int(control_window["workflow_total"])
-        audit_total = int(control_window["audit_total"])
-        workflow_status_counts = control_window["workflow_status_counts"]
-    else:
-        workflows = control.list_workflows()
-        audit_events = control.list_audit_events()
-        workflow_total = len(workflows)
-        audit_total = len(audit_events)
-        workflow_status_counts = _status_counts(workflows)
+    with ExitStack() as reading:
+        connection = None
+        if control._unified:
+            connection = reading.enter_context(control.store._snapshot())
+            reading.enter_context(control.store.join_checkpoint(connection))
+        if max_items is not None:
+            control_window = control.store.snapshot_window(max_items)
+            workflows = control_window["workflows"]
+            audit_events = control_window["audit_events"]
+            workflow_total = int(control_window["workflow_total"])
+            audit_total = int(control_window["audit_total"])
+            workflow_status_counts = control_window["workflow_status_counts"]
+        else:
+            workflows = control.list_workflows()
+            audit_events = control.list_audit_events()
+            workflow_total = len(workflows)
+            audit_total = len(audit_events)
+            workflow_status_counts = _status_counts(workflows)
+        window = control.executor.store.snapshot_runs(max_items, connection=connection)
+        all_connectors = control.list_connectors()
+        all_version_comparisons = _version_comparisons(control, workflows)
 
-    window = control.executor.store.snapshot_runs(max_items)
     runs = window["items"]
     run_total = window["total"]
     run_status_counts = window["status_counts"]
@@ -190,9 +197,7 @@ def build_control_snapshot_from_control(
             if overlay is not None:
                 overlay["audit_event_count"] += 1
 
-    all_connectors = control.list_connectors()
     connectors = _tail(all_connectors, max_items)
-    all_version_comparisons = _version_comparisons(control, workflows)
     version_comparisons = _tail(all_version_comparisons, max_items)
 
     snapshot = {

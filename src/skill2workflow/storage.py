@@ -689,7 +689,7 @@ class SqliteRunStore(_SQLiteStore):
             (limit,),
         ).fetchall()
 
-    def snapshot_runs(self, limit: Optional[int]) -> Dict[str, object]:
+    def snapshot_runs(self, limit: Optional[int], *, connection=None) -> Dict[str, object]:
         """Read the operator snapshot (including overlays) in one read transaction."""
         if limit is None:
             order_by = "order by s.run_id"
@@ -698,15 +698,16 @@ class SqliteRunStore(_SQLiteStore):
             _validate_snapshot_limit(limit)
             order_by = "order by r.updated_at desc, r.run_id desc limit ?"
             params = (limit,)
-        with self._snapshot() as connection:
-            rows = connection.execute(f"""
+        snapshot = self._snapshot() if connection is None else nullcontext(connection)
+        with snapshot as db:
+            rows = db.execute(f"""
                 select {_run_summary_columns("s")}, s.detail_projection_json, s.snapshot_errors_json
                 from runs r join run_summaries s using (run_id) {order_by}
             """, params).fetchall()
             if limit is None:
                 counts = dict(Counter(row[3] for row in rows))
             else:
-                counts = dict(connection.execute("select status, count(*) from runs group by status"))
+                counts = dict(db.execute("select status, count(*) from runs group by status"))
                 rows.reverse()
         items = []
         # Adjacent runs following the same path commonly have identical overlay
@@ -1483,7 +1484,7 @@ class SqliteControlStore(_SQLiteStore):
 
     @contextmanager
     def join_checkpoint(self, connection):
-        """Use the run writer's transaction only while projecting this checkpoint."""
+        """Share the enclosing run or control transaction for these related queries."""
         token = self._checkpoint_transaction.set(connection)
         try:
             yield

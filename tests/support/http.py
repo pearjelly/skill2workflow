@@ -43,6 +43,32 @@ class LoopbackServer:
         self.close()
 
 
+class BlockingConnectorPeer(LoopbackServer):
+    """Hold a real GET until the test releases the in-flight connector request."""
+    def __init__(self, response=b'{"ok":true}'):
+        self.entered, self.release = Event(), Event()
+        super().__init__(_BlockedGET, entered=self.entered, release=self.release, response=response)
+
+    def close(self):
+        self.release.set()
+        super().close()
+
+
+class _BlockedGET(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.requests.append(self.path)
+        self.server.entered.set()
+        if self.server.release.wait(timeout=8):
+            data = self.server.response
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    def log_message(self, *_):
+        pass
+
+
 class ConnectorPeer(LoopbackServer):
     """Record real connector requests and optionally fail the first attempt."""
     def __init__(self, path="/connector", *, methods=("POST",), fail_first=False):

@@ -24,6 +24,7 @@ from scripts.skill2workflow_testing.service import (
 )
 from scripts.skill2workflow_testing._smoke_workspace import prepare_smoke_workspace, smoke_workspace_session
 from scripts import _wheel_build
+from scripts.quickstart_input_smoke import require_input_checks
 
 
 # Wheel qualification builds an isolated virtual environment. On a busy CI
@@ -300,6 +301,7 @@ def _run_quickstart_in_workspace(repo_root: Path, work_dir: Path, *, package_dia
 
 def _run_installed_quickstart(work_dir: Path, package_result: dict) -> Dict[str, object]:
     """Exercise the installed CLI selected by a successful wheel qualification."""
+    input_checks = require_input_checks(package_result.get("quickstart_input_checks"))
     console = Path(str(package_result["console_script"]))
     isolated = work_dir / "isolated-user"
     isolated.mkdir(mode=0o700)
@@ -355,7 +357,6 @@ Do not complete the review before an operator approves it.
     custom_workflow_path = custom_workspace / "example" / "workflow.json"
     custom_workflow = json.loads(custom_workflow_path.read_text(encoding="utf-8"))
     custom_workspace_skill = custom_workspace / "example" / "SKILL.md"
-    input_checks = _qualify_input_quickstart(console, isolated, environment)
     state_dir = Path(str(initialized["state_dir"]))
     config_file = Path(str(initialized["config_file"]))
     ingress_file = Path(str(initialized["token_file"]))

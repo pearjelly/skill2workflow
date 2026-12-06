@@ -4,6 +4,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from scripts import package_smoke
+from scripts.quickstart_input_smoke import INPUT_CHECKS
 
 
 AUTHORING_JOURNEYS = (
@@ -70,14 +71,15 @@ class PackageQualificationParallelismTests(TestCase):
         self.assertIsNot(seen[Path('build')], seen[Path('runtime')])
 
     def test_authoring_journeys_keep_each_installed_check_under_three_workers(self):
-        root, python, cli, isolated = args = tuple(map(Path, ('/repo', '/installed/python', '/installed/cli', '/isolated')))
+        root, cli, isolated = args = tuple(map(Path, ('/repo', '/installed/cli', '/isolated')))
+        proof = dict.fromkeys(INPUT_CHECKS, True)
         barrier, lock = threading.Barrier(3), threading.Lock()
         active = peak = 0
 
         def execute(index):
             def run(*actual):
                 nonlocal active, peak
-                expected = (python, cli, isolated) if index == 3 else ((cli, isolated) if index == 5 else (root, cli, isolated))
+                expected = (cli, isolated, {}) if index == 3 else ((cli, isolated) if index == 5 else (root, cli, isolated))
                 self.assertEqual(actual, expected)
                 with lock:
                     active += 1
@@ -85,6 +87,8 @@ class PackageQualificationParallelismTests(TestCase):
                 try:
                     if index < 3:
                         barrier.wait(timeout=5)
+                    if index == 3:
+                        actual[2].update(proof)
                     return True
                 finally:
                     with lock:
@@ -93,7 +97,7 @@ class PackageQualificationParallelismTests(TestCase):
 
         checks = {name: Mock(side_effect=execute(index)) for index, name in enumerate(AUTHORING_JOURNEYS)}
         with patch.multiple(package_smoke, **checks):
-            self.assertTrue(package_smoke._qualify_installed_authoring_journeys(*args))
+            self.assertEqual(package_smoke._qualify_installed_authoring_journeys(*args), proof)
         self.assertEqual((active, peak), (0, 3))
         for check in checks.values():
             check.assert_called_once()

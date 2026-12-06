@@ -9,6 +9,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 
+from scripts.quickstart_input_smoke import INPUT_CHECKS
+
 
 class InstalledQuickstartTests(TestCase):
     @skipUnless(importlib.util.find_spec("ensurepip"), "installed quickstart smoke requires ensurepip (python3-venv)")
@@ -43,9 +45,6 @@ class InstalledQuickstartTests(TestCase):
         evidence = json.loads(completed.stdout)
         self.assertEqual(evidence["status"], "passed")
         self.assertTrue(all(evidence["checks"].values()))
-        for check in ('custom_input_waiting', 'invalid_input_no_workspace',
-                      'network_prefix_refused', 'custom_input_approved_http', 'custom_input_compact_result',
-                      'quickstart_preview_no_workspace', 'required_mapping_no_workspace', 'reviewed_first_run',
-                      'custom_input_rejected_without_http', 'unconfigured_action_refused'):
+        for check in INPUT_CHECKS:
             self.assertTrue(evidence['checks'][check])
         self.assertNotIn("secret", json.dumps(evidence).lower())

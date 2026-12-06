@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 from scripts.skill2workflow_testing.service import approval_workflow, linear_workflow
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -192,6 +193,32 @@ class DashboardTests(TestCase):
             self.assertEqual(len(snapshot["audit_events"]), 1)
             self.assertTrue(snapshot["window"]["workflows"]["truncated"])
             self.assertTrue(snapshot["window"]["runs"]["truncated"])
+
+    def test_bounded_snapshot_pins_registry_runs_and_audit_to_one_connection(self):
+        with TemporaryDirectory() as tmp, closing(LocalControlPlane(Path(tmp))) as control:
+            control.publish_workflow(_workflow(version="1.0.0", node_title="Start"))
+            control.publish_workflow(_workflow(version="2.0.0", node_title="Start again"))
+            previous = build_control_snapshot_from_control(control, max_items=20)
+            run_store = control.executor.store
+            snapshot_runs = run_store.snapshot_runs
+
+            def commit_during_snapshot(*args, **kwargs):
+                with closing(LocalControlPlane(Path(tmp))) as writer:
+                    writer.run_published_workflow("workflow_dashboard", "2.0.0")
+                return snapshot_runs(*args, **kwargs)
+
+            with patch.object(run_store, "snapshot_runs", side_effect=commit_during_snapshot), \
+                    patch.object(control.store._runtime, "connection", wraps=control.store._runtime.connection) as control_open, \
+                    patch.object(run_store._runtime, "connection", wraps=run_store._runtime.connection) as run_open:
+                during = build_control_snapshot_from_control(control, max_items=20)
+
+            self.assertEqual(during, previous)
+            control_open.assert_called_once_with()
+            run_open.assert_not_called()
+            after = build_control_snapshot_from_control(control, max_items=20)
+            self.assertEqual(after["summary"]["run_count"], 1)
+            run, = after["runs"]
+            self.assertTrue(any(event.get("run_id") == run["run_id"] for event in after["audit_events"]))
 
     def test_bounded_snapshot_reports_total_and_returned_windows(self):
         with TemporaryDirectory() as tmp:

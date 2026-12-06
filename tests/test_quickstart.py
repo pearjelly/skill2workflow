@@ -143,6 +143,19 @@ class InstalledQuickstartTests(WorkspaceOwnershipChecks, TestCase):
             with self.assertRaises(Invoked):
                 _qualify_input_quickstart(Path('installed-cli'), Path(temporary), {})
 
+    def test_installed_quickstart_rejects_unverified_package_input_checks(self):
+        from scripts.quickstart_input_smoke import INPUT_CHECKS
+        from scripts.skill2workflow_testing.quickstart_smoke import _run_installed_quickstart
+
+        with TemporaryDirectory() as temporary, patch('scripts.skill2workflow_testing.quickstart_smoke._run_json') as invoke:
+            workspace = Path(temporary)
+            checks_with_untyped_value = {**dict.fromkeys(INPUT_CHECKS, True), 'custom_input_waiting': 1}
+            for checks in (None, {}, {'custom_input_waiting': True, 'unexpected': 'private-canary'}, checks_with_untyped_value):
+                with self.subTest(checks=checks), self.assertRaisesRegex(RuntimeError, 'installed input-aware quickstart'):
+                    _run_installed_quickstart(workspace, {'console_script': 'installed-cli', 'quickstart_input_checks': checks})
+            invoke.assert_not_called()
+            self.assertEqual(list(workspace.iterdir()), [])
+
     def test_quickstart_warns_when_cleanup_cannot_be_confirmed(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / 'private-path-canary'

@@ -13,17 +13,15 @@ import traceback
 import urllib.error
 import urllib.request
 from scripts.skill2workflow_testing.service import approval_workflow, linear_workflow
-from contextlib import closing, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 from pathlib import Path
-from http.server import BaseHTTPRequestHandler
 from tests.support.smoke import check_workspace_smoke
 from tests.support.workflows import bearer_header, tool_workflow
-from tests.support.http import ConnectorPeer
-from tests.http_fixtures import HTTPServer
+from tests.support.http import BlockingConnectorPeer, ConnectorPeer
 from tests.support.http import recv_http_response as _recv_http_response
 from tests.support.http import get_raw as _get_raw, request_json as _request_json
 from functools import cached_property, partial
-from tests.support.runtime import api_request, asgi_client, serving, serving_address, service_sdk
+from tests.support.runtime import api_request, asgi_client, poll_until, serving, serving_address, serving_entry, service_sdk
 from tempfile import TemporaryDirectory
 from tests.support.state import StateWorkspaceTestCase, published_control
 from unittest import skipUnless
@@ -45,7 +43,6 @@ from skill2workflow.service import (
     ServiceScheduleLoop,
     ServiceConfig,
     load_service_config,
-    serve_runtime_service,
 )
 from skill2workflow.schedules import (
     LocalScheduleRunner, RecurringScheduleDispatcher, RecurringScheduleStore, SchedulerLeaseError,
@@ -551,152 +548,73 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
     def test_service_old_batch_stays_fenced_after_same_process_reacquires(self):
         self._exercise_service_batch_lease_loss('reacquire')
 
-    def _exercise_service_batch_lease_loss(self, mode):
-        entered, release = threading.Event(), threading.Event()
-        calls = []
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                calls.append(self.path)
-                entered.set()
-                if not release.wait(timeout=8):
-                    return
-                payload = b'{"ok":true}'
-                self.send_response(200)
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-            def log_message(self, *args):
-                pass
-        server = HTTPServer(('127.0.0.1', 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
+    def seed_recurring_connector(self, scheduler, url, *schedule_ids):
+        workflow = _credential_workflow(url)
+        connector = workflow["nodes"][1]["connector"]
+        connector.pop("credentials")
+        connector["request"]["timeout_ms"] = 10000
+        scheduler.dispatcher.control_plane.publish_workflow(workflow)
+        start = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+        for schedule_id in schedule_ids:
+            scheduler.dispatcher.store.add(_recurring(schedule_id, starts_at=start, interval_seconds=3600,
+                                                       workflow_id="workflow_service_credential"))
+
+    @contextmanager
+    def running_dispatch(self, scheduler, peer, timeout):
+        scheduler.start()
         try:
-            root = self.root
-            scheduler = ServiceScheduleLoop(root)
-            if mode in ('renewal_error', 'reacquire'):
-                scheduler.dispatcher.lease_seconds = 0.6
-            url = 'http://127.0.0.1:' + str(server.server_address[1]) + '/effect'
-            workflow = _credential_workflow(url)
-            workflow['nodes'][1]['connector'].pop('credentials')
-            workflow['nodes'][1]['connector']['request']['timeout_ms'] = 10000
-            scheduler.dispatcher.control_plane.publish_workflow(workflow)
-            start = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
-            for schedule_id in ('first', 'second'):
-                scheduler.dispatcher.store.add(_recurring(schedule_id,
-                                                   starts_at=start,
-                                                   workflow_id='workflow_service_credential',
-                                                   interval_seconds=3600))
-            successor = RecurringScheduleDispatcher(root, owner_id='successor', lease_seconds=10)
-            scheduler.start()
-            try:
-                self.assertTrue(entered.wait(timeout=5))
-                if mode == 'renewal_error':
-                    def fail_renew(*args, **kwargs):
-                        raise sqlite3.OperationalError('private renewal error')
-                    scheduler.dispatcher.renew = fail_renew
-                    deadline = time.monotonic() + 5
-                    while time.monotonic() < deadline and not scheduler._last_error:
-                        time.sleep(0.01)
-                    self.assertEqual(scheduler._last_error, 'OperationalError')
-                else:
-                    with successor.store._connection() as connection:
-                        connection.execute('update scheduler_leases set expires_at = 0')
-                acquired = False
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline and not acquired:
-                    acquired = successor.try_acquire(now_epoch=time.time())
-                    if not acquired:
-                        time.sleep(0.01)
-                self.assertTrue(acquired)
-                if mode == 'reacquire':
-                    deadline = time.monotonic() + 5
-                    while time.monotonic() < deadline and scheduler._recovery_complete.is_set():
-                        time.sleep(0.01)
-                    self.assertFalse(scheduler._recovery_complete.is_set())
-                    successor.release()
-                    deadline = time.monotonic() + 5
-                    while time.monotonic() < deadline and not scheduler.is_ready():
-                        time.sleep(0.01)
-                    self.assertTrue(scheduler.is_ready())
-                release.set()
-                deadline = time.monotonic() + 5
-                second_status = 'claimed'
-                while time.monotonic() < deadline and second_status == 'claimed':
-                    rows = scheduler.dispatcher.store.list_dispatches()
-                    second_status = next(row['status'] for row in rows if row['schedule_id'] == 'second')
-                    if second_status == 'claimed':
-                        time.sleep(0.01)
-                self.assertNotEqual(second_status, 'claimed')
-            finally:
-                release.set()
-                scheduler.stop()
-            if mode != 'reacquire':
-                self.assertTrue(successor.has_lease(now_epoch=time.time()))
-            self.assertEqual(calls, ['/effect'])
-            records = {item['schedule_id']: item for item in scheduler.dispatcher.store.list_dispatches()}
-            if mode == 'reacquire':
-                self.assertIn(records['first']['status'], ('completed', 'uncertain', 'failed'))
-            else:
-                self.assertEqual(records['first']['status'], 'completed')
-            self.assertEqual(records['second']['status'], 'uncertain')
-            self.assertEqual(len(scheduler.dispatcher.control_plane.list_runs()), 1)
-            successor.release()
+            self.assertTrue(peer.entered.wait(timeout))
+            yield
         finally:
-            release.set()
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=3)
+            peer.release.set()
+            scheduler.stop()
+
+    def _exercise_service_batch_lease_loss(self, mode):
+        scheduler = ServiceScheduleLoop(self.root)
+        if mode in ("renewal_error", "reacquire"):
+            scheduler.dispatcher.lease_seconds = 0.6
+        with BlockingConnectorPeer() as peer:
+            self.seed_recurring_connector(scheduler, peer.url("/effect"), "first", "second")
+            if mode == "shutdown":
+                with self.running_dispatch(scheduler, peer, 5):
+                    scheduler.stop_dispatching()
+            else:
+                successor = RecurringScheduleDispatcher(self.root, owner_id="successor", lease_seconds=10)
+                self.addCleanup(successor.release)
+                with self.running_dispatch(scheduler, peer, 5):
+                    if mode == "renewal_error":
+                        def fail_renew(*args, **kwargs):
+                            raise sqlite3.OperationalError("private renewal error")
+                        scheduler.dispatcher.renew = fail_renew
+                        self.assertEqual(poll_until(lambda: scheduler._last_error, timeout=5), "OperationalError")
+                    else:
+                        with successor.store._connection() as connection:
+                            connection.execute("update scheduler_leases set expires_at = 0")
+                    self.assertTrue(poll_until(lambda: successor.try_acquire(now_epoch=time.time()), timeout=5))
+                    if mode == "reacquire":
+                        self.assertTrue(poll_until(lambda: not scheduler._recovery_complete.is_set(), timeout=5))
+                        successor.release()
+                        self.assertTrue(poll_until(scheduler.is_ready, timeout=5))
+                    peer.release.set()
+
+                    def second_status():
+                        return next(r["status"] for r in scheduler.dispatcher.store.list_dispatches()
+                                    if r["schedule_id"] == "second")
+                    self.assertNotEqual(poll_until(second_status, lambda status: status != "claimed", timeout=5), "claimed")
+                if mode != "reacquire":
+                    self.assertTrue(successor.has_lease(now_epoch=time.time()))
+            self.assertEqual(peer.requests, ["/effect"])
+            records = {item["schedule_id"]: item for item in scheduler.dispatcher.store.list_dispatches()}
+            if mode == "reacquire":
+                self.assertIn(records["first"]["status"], ("completed", "uncertain", "failed"))
+            else:
+                self.assertEqual(records["first"]["status"], "completed")
+            self.assertEqual(records["second"]["status"], "uncertain")
+            self.assertEqual(len(scheduler.dispatcher.control_plane.list_runs()), 1)
 
     def test_shutdown_batch_gate_prevents_second_real_http_effect(self):
-        entered, release = threading.Event(), threading.Event()
-        calls = []
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                calls.append(self.path)
-                entered.set()
-                if not release.wait(timeout=8):
-                    return
-                payload = b'{"ok":true}'
-                self.send_response(200)
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-            def log_message(self, *args):
-                pass
-        server = HTTPServer(('127.0.0.1', 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        scheduler = None
-        try:
-            scheduler = ServiceScheduleLoop(self.root)
-            url = 'http://127.0.0.1:' + str(server.server_address[1]) + '/effect'
-            workflow = _credential_workflow(url)
-            workflow['nodes'][1]['connector'].pop('credentials')
-            workflow['nodes'][1]['connector']['request']['timeout_ms'] = 10000
-            scheduler.dispatcher.control_plane.publish_workflow(workflow)
-            start = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
-            for schedule_id in ('first', 'second'):
-                scheduler.dispatcher.store.add(_recurring(schedule_id,
-                                                   starts_at=start,
-                                                   workflow_id='workflow_service_credential',
-                                                   interval_seconds=3600))
-            scheduler.start()
-            try:
-                self.assertTrue(entered.wait(timeout=5))
-                scheduler.stop_dispatching()
-            finally:
-                release.set()
-                scheduler.stop()
-            self.assertEqual(calls, ['/effect'])
-            records = {item['schedule_id']: item for item in scheduler.dispatcher.store.list_dispatches()}
-            self.assertEqual(records['first']['status'], 'completed')
-            self.assertEqual(records['second']['status'], 'uncertain')
-            self.assertEqual(len(scheduler.dispatcher.control_plane.list_runs()), 1)
-        finally:
-            release.set()
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=3)
+        self._exercise_service_batch_lease_loss("shutdown")
+
     def test_shutdown_does_not_start_later_claims_in_admitted_batch(self):
         scheduler = ServiceScheduleLoop(self.root)
         start = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
@@ -726,18 +644,22 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertEqual(records['second']['status'], 'uncertain')
         self.assertEqual(records['second']['error_type'], 'DispatchNotAdmitted')
 
+    def seed_corrupt_claim(self, root, store):
+        future_start = (datetime.now(timezone.utc) + timedelta(days=365)).isoformat()
+        store.add(_recurring("future", starts_at=future_start))
+        old = RecurringScheduleDispatcher(root, owner_id="old-owner", lease_seconds=10)
+        self.assertTrue(old.try_acquire(now_epoch=1))
+        self.assertEqual(len(old.claim_due(future_start, now_epoch=1)), 1)
+        with store._connection() as connection:
+            original = connection.execute("select record_json from schedule_dispatches").fetchone()[0]
+            connection.execute("update schedule_dispatches set record_json = '{'")
+        return original
+
     def test_service_startup_corrupt_stale_claim_releases_listener_and_lease_without_replay(self):
         config = self.config
         service = RuntimeService(config)
         store = RecurringScheduleStore(config.state_dir)
-        future_start = (datetime.now(timezone.utc) + timedelta(days=365)).isoformat()
-        store.add(_recurring('future', starts_at=future_start))
-        old = RecurringScheduleDispatcher(config.state_dir, owner_id='old-owner', lease_seconds=10)
-        self.assertTrue(old.try_acquire(now_epoch=1))
-        self.assertEqual(len(old.claim_due(future_start, now_epoch=1)), 1)
-        with store._connection() as connection:
-            original = connection.execute('select record_json from schedule_dispatches').fetchone()[0]
-            connection.execute("update schedule_dispatches set record_json = '{'")
+        original = self.seed_corrupt_claim(config.state_dir, store)
         address = service.server_address
         with self.assertRaises(ValueError):
             service.serve()
@@ -766,13 +688,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         root = self.root
         scheduler = ServiceScheduleLoop(root)
         store = scheduler.dispatcher.store
-        future_start = (datetime.now(timezone.utc) + timedelta(days=365)).isoformat()
-        store.add(_recurring('future', starts_at=future_start))
-        old = RecurringScheduleDispatcher(root, owner_id='old-owner', lease_seconds=10)
-        self.assertTrue(old.try_acquire(now_epoch=1))
-        self.assertEqual(len(old.claim_due(future_start, now_epoch=1)), 1)
-        with store._connection() as connection:
-            connection.execute("update schedule_dispatches set record_json = '{'")
+        self.seed_corrupt_claim(root, store)
         holder = RecurringScheduleDispatcher(root, owner_id='holder')
         self.assertTrue(holder.try_acquire(now_epoch=time.time()))
         successor = RecurringScheduleDispatcher(root, owner_id='successor')
@@ -781,16 +697,10 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             self.assertFalse(scheduler.is_ready())
             holder.release()
             deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and not scheduler._last_error:
-                time.sleep(0.01)
-            self.assertEqual(scheduler._last_error, 'JSONDecodeError')
+            self.assertEqual(poll_until(lambda: scheduler._last_error, timeout=5), "JSONDecodeError")
             self.assertFalse(scheduler.is_ready())
-            acquired = False
-            while time.monotonic() < deadline and not acquired:
-                acquired = successor.try_acquire(now_epoch=time.time())
-                if not acquired:
-                    time.sleep(0.01)
-            self.assertTrue(acquired)
+            self.assertTrue(poll_until(lambda: successor.try_acquire(now_epoch=time.time()),
+                                       timeout=deadline - time.monotonic()))
             self.assertEqual(scheduler.dispatcher.control_plane.list_runs(), [])
             with store._connection() as connection:
                 self.assertEqual(connection.execute('select status, record_json from schedule_dispatches').fetchone(),
@@ -805,14 +715,8 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         config = self.config
         state_dir = config.state_dir
         control = published_control(state_dir, _workflow())
-        ready, holder = threading.Event(), {}
-        thread = threading.Thread(target=serve_runtime_service,
-            kwargs={'config': config, 'ready_callback': lambda service: (holder.update(service=service), ready.set())},
-            daemon=True)
-        thread.start()
-        try:
-            self.assertTrue(ready.wait(timeout=3))
-            host, port = holder['service'].server_address
+        with serving_entry(config, ready_timeout=3) as (service, thread):
+            host, port = service.server_address
             url = f'http://{host}:{port}/webhooks/workflow_service/0.1.0'
             cases = [({'idempotency_key': 'safe-idem', 'input': {'x': 'private-value-canary\ud800'}},
                       'webhook input must be valid UTF-8'),
@@ -836,10 +740,6 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             self.assertEqual(response['source'], '合作方😀')
             self.assertEqual(len(control.list_runs()), 1)
             self.assertEqual(control.get_run(response['run_id'])['context']['input'], {'姓名': '张三😀'})
-        finally:
-            if 'service' in holder:
-                holder['service'].begin_shutdown()
-            thread.join(timeout=3)
         self.assertFalse(thread.is_alive())
 
     def test_standby_is_not_ready_or_dispatching_until_takeover_recovery_finishes(self):
@@ -1270,68 +1170,25 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertEqual(audit_tail["type"], "run_failed")
 
     def test_deadline_expires_while_recurring_connector_is_still_in_flight(self):
-        entered, release = threading.Event(), threading.Event()
-        calls = []
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                calls.append(self.path)
-                entered.set()
-                if release.wait(timeout=8):
-                    self.send_response(200)
-                    self.send_header("Content-Length", "2")
-                    self.end_headers()
-                    self.wfile.write(b"{}")
-
-            def log_message(self, *args):
-                pass
-
-        server = HTTPServer(("127.0.0.1", 0), Handler)
-        receiver = threading.Thread(target=server.serve_forever, daemon=True)
-        receiver.start()
-        try:
-            scheduler = ServiceScheduleLoop(self.root)
-            control = scheduler.dispatcher.control_plane
-            workflow = _credential_workflow(f"http://127.0.0.1:{server.server_port}/slow")
-            workflow["nodes"][1]["connector"].pop("credentials")
-            workflow["nodes"][1]["connector"]["request"]["timeout_ms"] = 10000
-            control.publish_workflow(workflow)
+        scheduler = ServiceScheduleLoop(self.root)
+        control = scheduler.dispatcher.control_plane
+        with BlockingConnectorPeer(response=b"{}") as peer:
+            self.seed_recurring_connector(scheduler, peer.url("/slow"), "slow")
             approval = _approval_workflow()
             approval["policies"] = {"workflow_timeout_ms": 350}
             control.publish_workflow(approval)
-            scheduler.dispatcher.store.add(_recurring('slow',
-                                               starts_at=(datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),
-                                               workflow_id='workflow_service_credential',
-                                               interval_seconds=3600))
-            scheduler.start()
-            try:
-                self.assertTrue(entered.wait(timeout=3))
+            with self.running_dispatch(scheduler, peer, 3):
                 waiting = control.run_published_workflow("workflow_service_approval", "0.1.0")
                 self.assertEqual(waiting["status"], "waiting")
-                until = time.monotonic() + 3
-                failed_audit = []
-                while time.monotonic() < until:
-                    failed_audit = control.list_audit_events(
-                        run_id=waiting["run_id"], event_type="run_failed",
-                    )
-                    if failed_audit:
-                        break
-                    time.sleep(0.02)
+                events = partial(control.list_audit_events, run_id=waiting["run_id"], event_type="run_failed")
+                failed_audit = poll_until(events, timeout=3, interval=0.02)
                 self.assertEqual(control.get_run(waiting["run_id"])["status"], "failed")
                 self.assertEqual(len(failed_audit), 1)
                 self.assertEqual(failed_audit[0]["error_code"], "workflow_timeout")
-                self.assertFalse(release.is_set())
-            finally:
-                release.set()
-                scheduler.stop()
-            self.assertEqual(calls, ["/slow"])
+                self.assertFalse(peer.release.is_set())
+            self.assertEqual(peer.requests, ["/slow"])
             dispatch, = scheduler.dispatcher.store.list_dispatches()
             self.assertEqual(dispatch["status"], "completed")
-        finally:
-            release.set()
-            server.shutdown()
-            server.server_close()
-            receiver.join(timeout=3)
 
     def test_shutdown_drains_admitted_deadline_sweep_before_releasing_lease(self):
         state_dir = self.root
@@ -1829,45 +1686,22 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             trigger_id="trigger_dispatch_private_001",
             error_type="ProviderPrivateError",
         )
-        older_record = dict(record)
-        older_record.update(
-            {
-                "dispatch_id": "dispatch_private_000",
-                "scheduled_for": "2026-08-10T00:00:00+00:00",
-            }
-        )
+        older_record = dict(record, dispatch_id="dispatch_private_000", scheduled_for="2026-08-10T00:00:00+00:00")
         _seed_dispatches(config.state_dir, [record, older_record])
         with api_request(config) as request:
-            self.assertUnauthorized(request('GET', '/api/v1/recurring-schedule-dispatches'))
-            accepted = self.assertResponseStatus(
-                request("GET", "/api/v1/recurring-schedule-dispatches", token=AUTH_TOKEN)
-            )
-            targeted = self.assertResponseStatus(
-                request(
-                    "GET",
-                    "/api/v1/recurring-schedules/schedule_private_report/dispatches",
-                    token=AUTH_TOKEN,
-                )
-            )
-            page = self.assertResponseStatus(
-                request(
-                    "GET",
-                    "/api/v1/recurring-schedules/schedule_private_report/dispatch-pages?max_items=1",
-                    token=AUTH_TOKEN,
-                )
-            )
-            page_next = self.assertResponseStatus(
-                request(
-                    "GET",
-                    f"/api/v1/recurring-schedules/schedule_private_report/dispatch-pages?max_items=1&cursor={page['window']['next_cursor']}",
-                    token=AUTH_TOKEN,
-                )
-            )
+            all_dispatches = "/api/v1/recurring-schedule-dispatches"
+            schedule = "/api/v1/recurring-schedules/schedule_private_report"
+            pages = schedule + "/dispatch-pages?max_items=1"
+            def get(path):
+                return self.assertResponseStatus(request("GET", path, token=AUTH_TOKEN))
 
-        self.assertEqual(
-            accepted["schema_version"],
-            "skill2workflow-recurring-schedule-dispatch-list-0.1.0",
-        )
+            self.assertUnauthorized(request("GET", all_dispatches))
+            accepted = get(all_dispatches)
+            targeted = get(schedule + "/dispatches")
+            page = get(pages)
+            page_next = get(pages + "&cursor=" + page["window"]["next_cursor"])
+
+        self.assertEqual(accepted["schema_version"], "skill2workflow-recurring-schedule-dispatch-list-0.1.0")
         self.assertEqual(accepted["summary"]["status_counts"]["uncertain"], 2)
         self.assertEqual(targeted["schedule_id"], "schedule_private_report")
         self.assertEqual(targeted["dispatches"][0]["status"], "uncertain")
@@ -1877,14 +1711,10 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertTrue(page["window"]["has_more"])
         self.assertEqual(page_next["window"]["returned"], 1)
         self.assertFalse(page_next["window"]["has_more"])
-        serialized = json.dumps(accepted, ensure_ascii=False)
-        page_serialized = json.dumps(page, ensure_ascii=False)
-        self.assertNotIn("private-dispatch-owner", serialized)
-        self.assertNotIn("private-dispatch-input", serialized)
-        self.assertNotIn("claim_expires_at", serialized)
-        self.assertNotIn("private-dispatch-owner", page_serialized)
-        self.assertNotIn("private-dispatch-input", page_serialized)
-        self.assertNotIn("claim_expires_at", page_serialized)
+        for report in (accepted, page):
+            serialized = json.dumps(report, ensure_ascii=False)
+            for private in ("private-dispatch-owner", "private-dispatch-input", "claim_expires_at"):
+                self.assertNotIn(private, serialized)
 
     def test_uncertain_dispatch_review_is_authenticated_cas_and_durable(self):
         config = self.config
@@ -1898,51 +1728,13 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         _seed_dispatches(config.state_dir, [record])
         with api_request(config) as request:
             base = "/api/v1/recurring-schedule-dispatches/dispatch_review_001/review"
-            self.assertUnauthorized(
-                request(
-                    "POST",
-                    base,
-                    {
-                        "expected_completed_at": record["completed_at"],
-                        "outcome": "effect_not_observed",
-                    },
-                )
-            )
-            accepted = self.assertResponseStatus(
-                request(
-                    "POST",
-                    base,
-                    {
-                        "expected_completed_at": record["completed_at"],
-                        "outcome": "effect_not_observed",
-                    },
-                    token=AUTH_TOKEN,
-                )
-            )
-            replay = self.assertResponseStatus(
-                request(
-                    "POST",
-                    base,
-                    {
-                        "expected_completed_at": record["completed_at"],
-                        "outcome": "effect_not_observed",
-                    },
-                    token=AUTH_TOKEN,
-                )
-            )
-            self.assertApiError(
-                request(
-                    "POST",
-                    base,
-                    {
-                        "expected_completed_at": record["completed_at"],
-                        "outcome": "effect_confirmed",
-                    },
-                    token=AUTH_TOKEN,
-                ),
-                409,
-                "recurring dispatch review conflict",
-            )
+            def review(outcome, token=AUTH_TOKEN):
+                return request("POST", base, {"expected_completed_at": record["completed_at"], "outcome": outcome}, token)
+
+            self.assertUnauthorized(review("effect_not_observed", token=None))
+            accepted = self.assertResponseStatus(review("effect_not_observed"))
+            replay = self.assertResponseStatus(review("effect_not_observed"))
+            self.assertApiError(review("effect_confirmed"), 409, "recurring dispatch review conflict")
             fetched = self.assertResponseStatus(request('GET', base, token=AUTH_TOKEN))
         persisted = RecurringScheduleStore(state_dir).list_dispatches()[0]
         audit_events = LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
@@ -2541,37 +2333,29 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertEqual(payload, {"error": "metrics request must not include a body"})
         render.assert_not_called()
 
-    def test_unexpected_scheduler_failure_releases_lease_for_standby(self):
+    def assert_failed_dispatch_releases_lease(self, failure):
         state_dir = self.root / "state"
         scheduler = ServiceScheduleLoop(state_dir)
+        replacement = RecurringScheduleDispatcher(state_dir, owner_id="replacement-owner", lease_seconds=10)
 
-        def fail_dispatch(*_args, **_kwargs):
-            raise RuntimeError("unexpected scheduler failure")
+        def fail_dispatch(*args, **kwargs):
+            raise failure
 
         scheduler.dispatcher.dispatch_due = fail_dispatch
         scheduler.start()
-        replacement = RecurringScheduleDispatcher(
-            state_dir,
-            owner_id="replacement-owner",
-            lease_seconds=10,
-        )
-        acquired = False
         try:
-            deadline = time.monotonic() + 2
-            while time.monotonic() < deadline:
-                if scheduler._last_error:
-                    acquired = replacement.try_acquire(now_epoch=time.time())
-                    if acquired:
-                        break
-                time.sleep(0.02)
+            acquired = poll_until(lambda: scheduler._last_error and replacement.try_acquire(now_epoch=time.time()),
+                                  timeout=2, interval=0.02)
+            self.assertFalse(scheduler.is_ready())
         finally:
             scheduler.stop()
-            if acquired:
-                replacement.release()
-
-        self.assertEqual(scheduler._last_error, "RuntimeError")
+            replacement.release()
+        self.assertEqual(scheduler._last_error, type(failure).__name__)
         self.assertTrue(acquired)
         self.assertFalse(scheduler.is_ready())
+
+    def test_unexpected_scheduler_failure_releases_lease_for_standby(self):
+        self.assert_failed_dispatch_releases_lease(RuntimeError("unexpected scheduler failure"))
 
     def test_heartbeat_storage_failure_is_fail_closed_without_killing_threads(self):
         state_dir = self.root / "state"
@@ -2596,35 +2380,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertFalse(scheduler.is_ready())
 
     def test_dispatch_disk_io_failure_is_fail_closed_and_releases_lease(self):
-        state_dir = self.root / "state"
-        scheduler = ServiceScheduleLoop(state_dir)
-        replacement = RecurringScheduleDispatcher(
-            state_dir, owner_id="replacement-owner", lease_seconds=10
-        )
-
-        def fail_dispatch(*_args, **_kwargs):
-            raise sqlite3.OperationalError("disk I/O error")
-
-        scheduler.dispatcher.dispatch_due = fail_dispatch
-        scheduler.start()
-        acquired = False
-        try:
-            deadline = time.monotonic() + 2
-            while time.monotonic() < deadline:
-                if scheduler._last_error:
-                    acquired = replacement.try_acquire(now_epoch=time.time())
-                    if acquired:
-                        break
-                time.sleep(0.02)
-            ready_after_error = scheduler.is_ready()
-        finally:
-            scheduler.stop()
-            if acquired:
-                replacement.release()
-
-        self.assertEqual(scheduler._last_error, "OperationalError")
-        self.assertFalse(ready_after_error)
-        self.assertTrue(acquired)
+        self.assert_failed_dispatch_releases_lease(sqlite3.OperationalError("disk I/O error"))
 
     def assert_scheduler_storage_outage(self, service, private_error):
         deadline = time.monotonic() + 3
@@ -2660,31 +2416,9 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         RecurringScheduleStore(state_dir).add(
             _recurring('schedule_service_tick', starts_at=starts_at)
         )
-        ready = threading.Event()
-        holder = {}
-        thread = threading.Thread(
-            target=serve_runtime_service,
-            kwargs={
-                "config": config,
-                "ready_callback": lambda service: (
-                    holder.update({"service": service}),
-                    ready.set(),
-                ),
-            },
-            daemon=True,
-        )
-        thread.start()
-        self.assertTrue(ready.wait(timeout=2))
-
-        deadline = time.monotonic() + 5
-        runs = []
-        while time.monotonic() < deadline:
-            runs = LocalControlPlane(state_dir, storage="sqlite").list_runs()
-            if runs:
-                break
-            time.sleep(0.05)
-        holder["service"].begin_shutdown()
-        thread.join(timeout=3)
+        with serving_entry(config):
+            runs = poll_until(lambda: LocalControlPlane(state_dir, storage="sqlite").list_runs(),
+                              timeout=5, interval=0.05)
         dispatches = RecurringScheduleStore(state_dir).list_dispatches()
 
         self.assertEqual(len(runs), 1)
@@ -2705,101 +2439,34 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
                                       getattr(error, "sqlite_errorname", None), frames))
             return original_record_failure(loop, error)
 
-        patcher = patch.object(ServiceScheduleLoop, "_record_failure", new=capture_failure)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        config = self.config
-        first_ready = threading.Event()
-        second_ready = threading.Event()
-        holders = {}
-        first_thread = threading.Thread(
-            target=serve_runtime_service,
-            kwargs={
-                "config": config,
-                "ready_callback": lambda service: (
-                    holders.update({"first": service}),
-                    first_ready.set(),
-                ),
-            },
-            daemon=True,
-        )
-        first_thread.start()
-        self.assertTrue(first_ready.wait(timeout=2))
-        second_thread = threading.Thread(
-            target=serve_runtime_service,
-            kwargs={
-                "config": config,
-                "ready_callback": lambda service: (
-                    holders.update({"second": service}),
-                    second_ready.set(),
-                ),
-            },
-            daemon=True,
-        )
-        second_thread.start()
-        self.assertTrue(second_ready.wait(timeout=2))
-
-        ownership_deadline = time.monotonic() + max(
-            holders["first"].scheduler.dispatcher.lease_seconds,
-            holders["second"].scheduler.dispatcher.lease_seconds,
-        ) + 3
-        first_status = second_status = 503
-        while time.monotonic() < ownership_deadline:
-            first_status, _ = holders["first"].readiness()
-            second_status, _ = holders["second"].readiness()
-            if sorted((first_status, second_status)) == [200, 503]:
-                break
-            time.sleep(0.05)
-        if first_status == 200 and second_status == 503:
-            active = holders["first"]
-            active_thread = first_thread
-            standby = holders["second"]
-            standby_thread = second_thread
-        elif first_status == 503 and second_status == 200:
-            active = holders["second"]
-            active_thread = second_thread
-            standby = holders["first"]
-            standby_thread = first_thread
-        else:
-            holders["first"].begin_shutdown()
-            holders["second"].begin_shutdown()
-            first_thread.join(timeout=3)
-            second_thread.join(timeout=3)
-            self.fail(
-                "exactly one service must own the scheduler lease before takeover"
-            )
-        active.begin_shutdown()
-        active_thread.join(timeout=3)
-        deadline = (
-            time.monotonic()
-            + standby.scheduler.dispatcher.lease_seconds
-            + 3
-        )
-        takeover_status = 503
-        while time.monotonic() < deadline:
-            takeover_status, _ = standby.readiness()
-            if takeover_status == 200:
-                break
-            time.sleep(0.05)
-        takeover_diagnostics = {
-            "service_status": standby.status,
-            "scheduler_error_type": standby.scheduler._last_error,
-            "recorded_failures": [
-                ("standby" if loop is standby.scheduler else "active", message, code, frames)
-                for loop, message, code, frames in recorded_failures
-            ],
-            "heartbeat_alive": standby.scheduler._heartbeat_thread.is_alive(),
-            "dispatch_alive": standby.scheduler._dispatch_thread.is_alive(),
-            "recovery_complete": standby.scheduler._recovery_complete.is_set(),
-            "active_thread_alive": active_thread.is_alive(),
-        }
-        standby.begin_shutdown()
-        standby_thread.join(timeout=3)
-
-        self.assertEqual(sorted((first_status, second_status)), [200, 503])
+        with patch.object(ServiceScheduleLoop, "_record_failure", new=capture_failure), \
+                serving_entry(self.config) as first, serving_entry(self.config) as second:
+            servers = (first, second)
+            budget = max(service.scheduler.dispatcher.lease_seconds for service, _ in servers) + 3
+            statuses = poll_until(lambda: [service.readiness()[0] for service, _ in servers],
+                                  lambda values: sorted(values) == [200, 503], timeout=budget, interval=0.05)
+            self.assertEqual(sorted(statuses), [200, 503], "exactly one service must own the scheduler lease before takeover")
+            active, active_thread = servers[statuses.index(200)]
+            standby, _ = servers[statuses.index(503)]
+            active.begin_shutdown()
+            active_thread.join(timeout=3)
+            takeover_status = poll_until(lambda: standby.readiness()[0], lambda status: status == 200,
+                                         timeout=standby.scheduler.dispatcher.lease_seconds + 3, interval=0.05)
+            takeover_diagnostics = {
+                "service_status": standby.status,
+                "scheduler_error_type": standby.scheduler._last_error,
+                "recorded_failures": [
+                    ("standby" if loop is standby.scheduler else "active", message, code, frames)
+                    for loop, message, code, frames in recorded_failures
+                ],
+                "heartbeat_alive": standby.scheduler._heartbeat_thread.is_alive(),
+                "dispatch_alive": standby.scheduler._dispatch_thread.is_alive(),
+                "recovery_complete": standby.scheduler._recovery_complete.is_set(),
+                "active_thread_alive": active_thread.is_alive(),
+            }
         self.assertEqual(takeover_status, 200, repr(takeover_diagnostics))
-        self.assertFalse(first_thread.is_alive())
-        self.assertFalse(second_thread.is_alive())
+        for _, thread in servers:
+            self.assertFalse(thread.is_alive())
 
     def assert_failed_serve_releases_listener(self, service, message, *patches, ready_callback=None):
         address = service.server_address
@@ -2835,37 +2502,16 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
                                                  stop, ready_callback=lambda running: running.begin_shutdown())
 
     def test_service_exposes_health_readiness_and_graceful_draining(self):
-        root = self.root
-        state_dir = root / "state"
-        ready = threading.Event()
-        address = {}
-        service_holder = {}
-        thread = threading.Thread(
-            target=serve_runtime_service,
-            kwargs={
-                "config": _service_config(root, state_dir=state_dir),
-                "ready_callback": lambda service: (
-                    service_holder.update({"service": service}),
-                    address.update({"value": service.server_address}),
-                    ready.set(),
-                ),
-            },
-            daemon=True,
-        )
-        thread.start()
-        self.assertTrue(ready.wait(timeout=2))
-        host, port = address["value"]
-
-        health = self.assertResponseStatus(_get_json(f'http://{host}:{port}/healthz'))
-        readiness = self.assertResponseStatus(_get_json(f'http://{host}:{port}/readyz'))
-        service_holder["service"].begin_shutdown()
-        thread.join(timeout=3)
+        with serving_entry(self.config) as (service, thread):
+            host, port = service.server_address
+            health = self.assertResponseStatus(_get_json(f'http://{host}:{port}/healthz'))
+            readiness = self.assertResponseStatus(_get_json(f'http://{host}:{port}/readyz'))
 
         self.assertEqual(health, {"service": "skill2workflow", "status": "ok"})
         self.assertEqual(readiness["status"], "ready")
         self.assertEqual(readiness["storage"], "sqlite")
         self.assertFalse(thread.is_alive())
-        self.assertEqual(service_holder["service"].status, "stopped")
+        self.assertEqual(service.status, "stopped")
 
     def test_sqlite_workflow_and_run_state_continue_after_service_restart(self):
         root = self.root

@@ -1,22 +1,42 @@
 """Exercise service resources in process or with their real socket boundary."""
 from contextlib import contextmanager
+from functools import partial
 from threading import Event, Thread
+from time import monotonic, sleep
 
 from fastapi.testclient import TestClient
 
 from skill2workflow.api.app import create_app
-from skill2workflow.service import RuntimeService
+from skill2workflow.service import RuntimeService, serve_runtime_service
+
+
+def poll_until(observe, matches=bool, *, timeout, interval=0.01):
+    """Return the last observation within the deadline, including failures for diagnostics."""
+    deadline = monotonic() + timeout
+    last = None
+    while monotonic() < deadline:
+        last = observe()
+        if matches(last):
+            break
+        sleep(interval)
+    return last
 
 
 @contextmanager
-def serving(config_or_runtime):
-    runtime = config_or_runtime if isinstance(config_or_runtime, RuntimeService) else RuntimeService(config_or_runtime)
-    ready = Event()
+def _service_thread(start, ready_timeout, join_timeout, runtime=None):
+    ready, stopping = Event(), Event()
     errors = []
+
+    def bound(service):
+        nonlocal runtime
+        runtime = service
+        if stopping.is_set():
+            service.begin_shutdown()
+        ready.set()
 
     def serve():
         try:
-            runtime.serve(lambda _: ready.set())
+            start(bound)
         except BaseException as error:
             errors.append(error)
             ready.set()
@@ -24,18 +44,32 @@ def serving(config_or_runtime):
     thread = Thread(target=serve, daemon=True)
     thread.start()
     try:
-        if not ready.wait(4):
+        if not ready.wait(ready_timeout):
             raise TimeoutError("service did not become ready")
         if errors:
             raise errors[0]
-        yield runtime
+        yield runtime, thread
     finally:
-        runtime.begin_shutdown()
-        thread.join(5)
+        stopping.set()
+        if runtime is not None and thread.is_alive():
+            runtime.begin_shutdown()
+        thread.join(join_timeout)
         if thread.is_alive():
             raise TimeoutError("service did not finish shutdown")
         if errors:
             raise errors[0]
+
+
+def serving_entry(config, *, ready_timeout=2):
+    """Exercise the public entry point, including its exporter and signal-handler lifecycle."""
+    return _service_thread(partial(serve_runtime_service, config), ready_timeout, 3)
+
+
+@contextmanager
+def serving(config_or_runtime):
+    runtime = config_or_runtime if isinstance(config_or_runtime, RuntimeService) else RuntimeService(config_or_runtime)
+    with _service_thread(runtime.serve, 4, 5, runtime):
+        yield runtime
 
 
 @contextmanager
