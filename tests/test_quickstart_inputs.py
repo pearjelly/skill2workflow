@@ -43,6 +43,23 @@ def write_skill(parent, network_first=False, assertion=False):
 
 
 class QuickstartInputTests(QuickstartCase):
+    def test_preview_reuses_validation_of_the_compiled_workflow_and_canonical_input(self):
+        from skill2workflow import compiler, triggers
+
+        check_graph = Mock(wraps=compiler.validate_workflow_structured)
+        workspace = self.root / "workspace"
+        value = {"data": "旅程" * (MAX_TRIGGER_INPUT_BYTES // 16)}
+        with patch.object(compiler, "validate_workflow_structured", check_graph), \
+                patch("skill2workflow.preflight.validate_workflow_structured", check_graph), \
+                patch.object(triggers, "encode_finite_json", wraps=triggers.encode_finite_json) as encode_input:
+            result = initialize_quickstart_workspace(workspace, trigger_input=value, dry_run=True)
+
+        self.assertTrue(result["ready"])
+        self.assertEqual(result["input"]["provided_property_count"], 1)
+        self.assertFalse(workspace.exists())
+        self.assertEqual(check_graph.call_count, 1)
+        self.assertEqual(encode_input.call_count, 1)
+
     def test_initial_dag_paths_must_reach_approval_before_an_external_action(self):
         branch = 'Inspect <!-- skill2workflow: http {"request":{"url":"https://example.invalid"}} -->'
         flows = [

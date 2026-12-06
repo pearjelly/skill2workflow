@@ -13,9 +13,13 @@ async function openRun(page, port, id, role) {
   await page.locator("article header").getByText("waiting", { exact: true }).waitFor();
 }
 
-async function approve(page) {
+async function approve(page, repeat = false) {
   const receipt = page.waitForResponse(r => r.url().includes("/resume?wait_ms="));
-  await page.getByRole("button", { name: "Approve", exact: true }).click();
+  const button = page.getByRole("button", { name: "Approve", exact: true });
+  if (repeat) {
+    // Both native submissions arrive before Preact can disable the button.
+    await button.evaluate(btn => { btn.form.requestSubmit(btn); btn.form.requestSubmit(btn); });
+  } else await button.click();
   return receipt;
 }
 
@@ -59,7 +63,9 @@ try {
       await page.getByRole("alert").filter({ hasText: "HTTP 400" }).waitFor();
       await form.fill(good);
     }
-    const response = await approve(page);
+    let submissions = 0;
+    page.on("request", req => { if (req.url().includes("/resume?wait_ms=")) submissions++; });
+    const response = await approve(page, !index);
     assert.equal(response.status(), 200);
     assert.match(response.request().postData(), /"amount":9007199254740993/);
     assert.equal((await response.json()).status, index === 0 ? "waiting" : "completed");
@@ -67,6 +73,7 @@ try {
       await page.getByText("Your approval is recorded.").waitFor();
       assert.equal(await page.getByRole("button", { name: "Approve", exact: true }).count(), 0);
     }
+    assert.equal(submissions, 1, "one decision must send one approval request");
     await page.close();
   }
 
@@ -95,9 +102,13 @@ try {
   await controller.getByText("Review nested request · Waiting for approval").waitFor();
   assert.equal(await controller.getByRole("button", { name: /^(Approve|Reject)$/ }).count(), 0);
   await controller.getByRole("button", { name: "Cancel run", exact: true }).click();
-  await controller.getByRole("button", { name: "Confirm cancellation", exact: true }).click();
+  let cancellations = 0;
+  controller.on("request", req => { if (req.url().endsWith("/cancel")) cancellations++; });
+  const confirm = controller.getByRole("button", { name: "Confirm cancellation", exact: true });
+  await confirm.evaluate(button => { button.click(); button.click(); });
   await observer.locator("article header").getByText("cancelled", { exact: true }).waitFor();
   await observer.locator("article li").filter({ hasText: "run_cancelled" }).waitFor();
+  assert.equal(cancellations, 1, "one cancellation must send one request");
   const atTerminal = connections;
   await new Promise(resolve => setTimeout(resolve, 1200));
   assert.equal(connections, atTerminal);

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import sys
 import urllib.error
@@ -25,24 +24,19 @@ from scripts.skill2workflow_testing.service import (
     available_port as _available_port,
     wait_until_ready as _wait_until_ready,
 )
-from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
+from scripts.skill2workflow_testing._smoke_workspace import run_evidence_drill
 
 
 AUTH_TOKEN = "service-boundary-smoke-token-0123456789abcdef"
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-
-    return run_smoke_workspace_cli(ROOT, args.work_dir, kind='service-boundary', exercise=_run_in_workspace)
+    return run_evidence_drill(argv, ROOT, __doc__, kind="service-boundary", exercise=_run_in_workspace)
 
 
 def _run_in_workspace(work_dir: Path) -> dict:
     state_dir = work_dir / "state"
     config_path = work_dir / "service.json"
-    evidence_path = work_dir / "service-boundary-smoke.json"
     token_file, credential_dir = service_credentials(work_dir, AUTH_TOKEN, exist_ok=True)
     port = _available_port()
     write_config(config_path, state_dir, token_file, credential_dir, port)
@@ -55,9 +49,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
     reloaded = LocalControlPlane(state_dir, storage="sqlite")
     run_ids = sorted(run["run_id"] for run in reloaded.list_runs())
 
-    evidence = {
-        "schema_version": "skill2workflow-service-boundary-evidence-0.1.0",
-        "status": "passed",
+    return {
         "checks": {
             "health": True,
             "readiness": True,
@@ -71,10 +63,6 @@ def _run_in_workspace(work_dir: Path) -> dict:
         "cycles": 2,
         "persisted_run_count": len(run_ids),
     }
-    if not all(evidence["checks"].values()):
-        evidence["status"] = "failed"
-    evidence_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
-    return evidence
 
 
 def _service_cycle(config_path: Path, port: int, idempotency_key: str):

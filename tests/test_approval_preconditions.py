@@ -14,11 +14,11 @@ from skill2workflow.approval_review import fetch_service_approval_outcome
 from skill2workflow.connectors import ConnectorRuntime
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.dashboard import build_run_detail_from_control
-from skill2workflow.service import serve_runtime_service
 from skill2workflow.rehearsal import _FixtureHandler, _serving
 from skill2workflow.service_client import ServiceActionError, fetch_run_detail, post_run_resume
 from skill2workflow.sqlite_lock_probe import _wal_writer
 from skill2workflow.storage import ExecutionFencedError
+from tests.support.runtime import serving_entry
 from tests.support.storage_layout import split_layout
 from tests.support.sqlite import install_run_fixture, before_query
 from tests.test_approval_concurrency import _RecordingRuntime, _workflow
@@ -56,24 +56,10 @@ def _service(root, *, legacy=False):
     control = LocalControlPlane(config.state_dir, storage='sqlite')
     control.publish_workflow(_workflow())
     waiting = control.run_published_workflow('workflow_concurrent_approval', '0.1.0')
-    ready, holder = threading.Event(), {}
-    thread = threading.Thread(target=serve_runtime_service, kwargs={
-        'config': config,
-        'ready_callback': lambda instance: (holder.update(service=instance), ready.set()),
-    }, daemon=True)
-    thread.start()
-    try:
-        if not ready.wait(3):
-            raise AssertionError('synthetic approval service did not become ready')
-        instance, runtime = holder['service'], _RecordingRuntime()
+    with serving_entry(config, ready_timeout=3) as (instance, _):
+        runtime = _RecordingRuntime()
         instance.control_plane.executor.connector_runtime = runtime
         yield instance, runtime, waiting, config
-    finally:
-        if 'service' in holder:
-            holder['service'].begin_shutdown()
-        thread.join(3)
-        if thread.is_alive():
-            raise AssertionError('synthetic approval service did not stop')
 
 
 class ApprovalPreconditionTests(TestCase):

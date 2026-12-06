@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
-import json
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -26,7 +24,7 @@ from scripts.skill2workflow_testing.service import (
     start_service as _start_service,
     stop_service,
 )
-from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
+from scripts.skill2workflow_testing._smoke_workspace import run_evidence_drill
 from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringScheduleStore
 
 
@@ -36,11 +34,7 @@ SCHEDULE_ID = "schedule_recurring_scheduler_smoke"
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-
-    return run_smoke_workspace_cli(ROOT, args.work_dir, kind='recurring-scheduler', exercise=_run_in_workspace)
+    return run_evidence_drill(argv, ROOT, __doc__, kind="recurring-scheduler", exercise=_run_in_workspace)
 
 
 def _run_in_workspace(work_dir: Path) -> dict:
@@ -111,9 +105,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
 
     uncertain = _stale_claim_evidence(work_dir / "stale-claim-state")
     final_dispatches = RecurringScheduleStore(state_dir).list_dispatches(SCHEDULE_ID)
-    evidence = {
-        "schema_version": "skill2workflow-recurring-scheduler-evidence-0.1.0",
-        "status": "passed",
+    return {
         "checks": {
             "recurring_dispatch": len(first_dispatches) >= 1,
             "restart_recovery": recovered_record["status"] == "completed",
@@ -128,13 +120,6 @@ def _run_in_workspace(work_dir: Path) -> dict:
         ),
         "uncertain_dispatches": 1 if uncertain else 0,
     }
-    if not all(evidence["checks"].values()):
-        evidence["status"] = "failed"
-    evidence_path = work_dir / "recurring-scheduler-smoke.json"
-    evidence_path.write_text(
-        json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    return evidence
 
 
 def _stale_claim_evidence(state_dir: Path) -> bool:

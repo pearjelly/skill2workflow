@@ -1,8 +1,12 @@
+import io
+import json
 import os
 import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
@@ -16,6 +20,46 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SmokeWorkspaceRegressionTests(TestCase):
+    def test_service_boundary_evidence_preserves_bytes_and_records_failed_cycles(self):
+        from scripts import service_boundary_smoke as drill
+        from skill2workflow.control_plane import LocalControlPlane
+        from skill2workflow.service import load_service_config
+
+        def cycle(work, exit_code, config_path, port, key):
+            config = load_service_config(config_path)
+            self.assertEqual((config.host, config.port), ('127.0.0.1', port))
+            self.assertEqual(config.state_dir, work.resolve() / 'state')
+            self.assertEqual(config.auth_token_file.read_text(), drill.AUTH_TOKEN)
+            control = LocalControlPlane(config.state_dir, storage='sqlite')
+            run = control.run_published_workflow('workflow_service_boundary', '0.1.0')
+            return run, exit_code
+
+        with tempfile.TemporaryDirectory() as temporary:
+            for exit_code in (0, 1):
+                work = Path(temporary) / f'cycle-{exit_code}'
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with self.subTest(exit_code=exit_code), patch.object(
+                    drill, '_service_cycle', side_effect=partial(cycle, work, exit_code),
+                ) as send:
+                    with redirect_stdout(stdout), redirect_stderr(stderr):
+                        self.assertEqual(drill.main(['--work-dir', str(work)]), exit_code)
+                    self.assertEqual([call.args[-1] for call in send.call_args_list], ['restart-cycle-1', 'restart-cycle-2'])
+                    receipt = {
+                        'schema_version': 'skill2workflow-service-boundary-evidence-0.1.0',
+                        'status': 'passed' if exit_code == 0 else 'failed',
+                        'checks': {'health': True, 'readiness': True, 'graceful_sigterm': exit_code == 0,
+                                   'sqlite_restart_continuity': True},
+                        'cycles': 2, 'persisted_run_count': 2,
+                    }
+                    artifact = work / 'service-boundary-smoke.json'
+                    expected = json.dumps(receipt, indent=2)
+                    self.assertEqual(artifact.read_bytes(), expected.encode())
+                    self.assertEqual(stdout.getvalue(), expected + '\n')
+                    self.assertEqual(stderr.getvalue(), '')
+                    reference = work / 'reference'
+                    reference.touch()
+                    self.assertEqual(stat.S_IMODE(artifact.stat().st_mode), stat.S_IMODE(reference.stat().st_mode))
+
     def test_existing_unmarked_data_is_never_reset(self):
         with tempfile.TemporaryDirectory() as temporary:
             work = Path(temporary) / 'private-path-canary'

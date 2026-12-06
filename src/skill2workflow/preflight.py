@@ -173,16 +173,22 @@ def _preflight_for_input(
     mapping_hints: Optional[MappingHints] = None,
     mapping_indices: Optional[List[Optional[int]]] = None,
 ) -> Dict[str, object]:
-    http_request_checks = request_status is not None
-    detailed_checks = http_mapping_checks or http_request_checks
     if not isinstance(workflow, dict):
         raise ValueError("workflow document must be a JSON object")
-    errors = validate_workflow_structured(http_review_document(workflow) if http_request_checks else workflow)
+    errors = validate_workflow_structured(http_review_document(workflow) if request_status is not None else workflow)
     if errors:
         raise ValueError(str(errors[0]["message"]))
-    raw_nodes = workflow.get("nodes", [])
-    if not isinstance(raw_nodes, list):  # validator already reports this.
-        raise ValueError("workflow.nodes must be a list")
+    raw_nodes, effective_input = _bounded_preflight_inputs(workflow, input_value, input_present)
+    effective_input, input_bytes = _copy_preflight_input(effective_input)
+    return _preflight_report(
+        workflow, raw_nodes, effective_input, input_present=input_present, input_bytes=input_bytes,
+        http_mapping_checks=http_mapping_checks, request_status=request_status,
+        mapping_hints=mapping_hints, mapping_indices=mapping_indices,
+    )
+
+
+def _bounded_preflight_inputs(workflow, input_value, input_present):
+    raw_nodes = workflow["nodes"]
     if len(raw_nodes) > MAX_WORKFLOW_PREFLIGHT_NODES:
         raise ValueError(
             "workflow preflight supports at most "
@@ -196,8 +202,16 @@ def _preflight_for_input(
             "preflight input must contain at most "
             f"{MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS} top-level properties"
         )
-    effective_input, input_bytes = _copy_preflight_input(effective_input)
+    return raw_nodes, effective_input
 
+
+def _preflight_report(
+    workflow, raw_nodes, effective_input, *, input_present, input_bytes,
+    http_mapping_checks=False, request_status=None, mapping_hints=None, mapping_indices=None,
+):
+    """Project an already validated graph and canonical input without reading them again."""
+    http_request_checks = request_status is not None
+    detailed_checks = http_mapping_checks or http_request_checks
     input_report = _input_report(workflow.get("input_schema"), effective_input, input_present,
                                  redact_unknown_property=detailed_checks)
     issues: List[Dict[str, object]] = []

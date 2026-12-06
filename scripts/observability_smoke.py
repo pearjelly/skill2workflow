@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import subprocess
 import sys
@@ -26,7 +25,7 @@ from scripts.skill2workflow_testing.service import (
     start_service,
     wait_until_ready as _wait_until_ready,
 )
-from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
+from scripts.skill2workflow_testing._smoke_workspace import run_evidence_drill
 from skill2workflow.service import SERVICE_SCHEMA_VERSION
 from skill2workflow.telemetry import TELEMETRY_EVENT_SCHEMA_VERSION
 
@@ -37,10 +36,7 @@ PRIVATE_INPUT = "private-customer-observability-value"
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-    return run_smoke_workspace_cli(ROOT, args.work_dir, kind='observability', exercise=_run_in_workspace)
+    return run_evidence_drill(argv, ROOT, __doc__, kind="observability", exercise=_run_in_workspace)
 
 
 def _run_in_workspace(work_dir: Path) -> dict:
@@ -101,9 +97,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
         if event.get("event_type") == "service_lifecycle"
     }
     requests = [event for event in events if event.get("event_type") == "http_request_completed"]
-    evidence = {
-        "schema_version": "skill2workflow-observability-evidence-0.1.0",
-        "status": "passed",
+    return {
         "checks": {
             "unauthenticated_metrics_denied": denied_status == 401,
             "authenticated_metrics_exported": first_status == 200 and second_status == 200,
@@ -144,12 +138,6 @@ def _run_in_workspace(work_dir: Path) -> dict:
         "metric_label_key_count": len(label_keys),
         "operational_event_count": len(events),
     }
-    if not all(evidence["checks"].values()):
-        evidence["status"] = "failed"
-    (work_dir / "observability-smoke.json").write_text(
-        json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    return evidence
 
 
 def _start_service(config_path: Path):

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import shutil
@@ -31,7 +30,7 @@ from scripts.skill2workflow_testing.service import (
     stop_service,
     wait_until_ready as _wait_ready,
 )
-from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
+from scripts.skill2workflow_testing._smoke_workspace import run_evidence_drill
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.migration import inspect_state_upgrade, upgrade_state
 from skill2workflow.schedules import RecurringScheduleStore
@@ -43,11 +42,7 @@ WORKFLOW_ID = "workflow_state_upgrade_smoke"
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-
-    return run_smoke_workspace_cli(ROOT, args.work_dir, kind='state-upgrade', exercise=_run_in_workspace)
+    return run_evidence_drill(argv, ROOT, __doc__, kind="state-upgrade", exercise=_run_in_workspace)
 
 
 def _run_in_workspace(work_dir: Path) -> dict:
@@ -104,9 +99,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
     except ValueError:
         future_rejected = True
 
-    evidence = {
-        "schema_version": "skill2workflow-state-upgrade-evidence-0.1.0",
-        "status": "passed",
+    return {
         "checks": {
             "preflight_detected_legacy": plan["status"] == "upgrade_required",
             "preupgrade_backup_verified": verified["status"] == "valid",
@@ -121,12 +114,6 @@ def _run_in_workspace(work_dir: Path) -> dict:
         "migrated_database_count": result["database_count"],
         "migrated_workflow_artifact_count": result["workflow_artifact_count"],
     }
-    if not all(evidence["checks"].values()):
-        evidence["status"] = "failed"
-    (work_dir / "state-upgrade-smoke.json").write_text(
-        json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    return evidence
 
 
 def _state_digest(state_dir: Path) -> str:

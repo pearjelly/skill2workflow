@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import sqlite3
 import sys
@@ -35,7 +34,7 @@ from scripts.skill2workflow_testing.service import (
     stop_service,
     wait_until_ready as _wait_until_ready,
 )
-from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
+from scripts.skill2workflow_testing._smoke_workspace import run_evidence_drill
 from skill2workflow.retention import apply_state_retention
 from skill2workflow.state_layout import UNIFIED_DATABASE
 
@@ -45,18 +44,13 @@ PRIVATE_SENTINEL = "private-cancellation-smoke-value-48392"
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-
-    return run_smoke_workspace_cli(ROOT, args.work_dir, kind='cancellation', exercise=_run_in_workspace)
+    return run_evidence_drill(argv, ROOT, __doc__, kind="cancellation", exercise=_run_in_workspace, ascii_artifact=True)
 
 
 def _run_in_workspace(work_dir: Path) -> dict:
     state_dir = work_dir / "state"
     token_file, credential_dir = service_credentials(work_dir, AUTH_TOKEN, exist_ok=True)
     config_path = work_dir / "service.json"
-    evidence_path = work_dir / "cancellation-smoke.json"
 
     provider_started = threading.Event()
     provider_release = threading.Event()
@@ -193,9 +187,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
                 (running_state["run_id"],),
             ).fetchone()[0]
         )
-    evidence = {
-        "schema_version": "skill2workflow-cancellation-evidence-0.1.0",
-        "status": "passed",
+    return {
         "checks": {
             "unauthenticated_denied": denied_status == 401,
             "concurrent_request_persisted": (
@@ -238,10 +230,6 @@ def _run_in_workspace(work_dir: Path) -> dict:
         ),
         "cancellation_audit_count": len(cancellation_audit),
     }
-    if not all(evidence["checks"].values()):
-        evidence["status"] = "failed"
-    evidence_path.write_text(json.dumps(evidence, indent=2), encoding="utf-8")
-    return evidence
 
 
 def _stop_service(process) -> None:

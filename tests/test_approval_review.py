@@ -1,17 +1,16 @@
 import json
 import shlex
 import sqlite3
-from contextlib import closing, redirect_stderr, redirect_stdout
-from io import StringIO
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from skill2workflow.cli import main
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.quickstart import initialize_quickstart_workspace
 from skill2workflow.storage import SqliteRunStore
+from tests.support.cli import invoke_cli
 from tests.support.sqlite import durable_files
 from tests.test_quickstart_approval_preconditions import TWO_GATES, _waiting_sequence
 
@@ -21,10 +20,7 @@ SCHEMA = Path(__file__).resolve().parents[1] / "schemas/approval-review-0.1.0.sc
 
 
 def _invoke(arguments):
-    output, errors = StringIO(), StringIO()
-    with redirect_stdout(output), redirect_stderr(errors):
-        status = main(arguments)
-    return status, output.getvalue(), errors.getvalue()
+    return invoke_cli(*arguments)
 
 
 def _quickstart(root, name="workspace"):

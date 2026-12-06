@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "preact/hooks";
-import { downloadJson, message, request, ServiceReplyError } from "./client";
+import { useAction } from "./use-action";
+import { useRef, useState } from "preact/hooks";
+import { downloadJson, request, ServiceReplyError } from "./client";
 import type { Workflow } from "./topology";
 
 import { Select } from "./select";
@@ -92,9 +93,8 @@ export function Documents({
   onLoad(draft: Workflow): void;
   onSave(): void;
 }) {
-  const [sample, setSample] = useState(examples[0]),
-    [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [sample, setSample] = useState(examples[0]);
+  const { busy, error, setError, perform, signal } = useAction();
   const [candidate, setCandidate] = useState<{
     draft: Workflow;
     reason: string;
@@ -102,19 +102,11 @@ export function Documents({
   } | null>(null);
   const current = useRef({ workflow, dirty });
   current.current = { workflow, dirty };
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-  async function open(file?: File) {
-    const starting = workflow;
-    setBusy(true);
-    setError("");
-    setCandidate(null);
-    try {
+  function open(file?: File) {
+    return perform(async () => {
+      const starting = workflow;
+      setError("");
+      setCandidate(null);
       let draft: Workflow,
         reason = "", recover = false;
       if (!file) {
@@ -152,7 +144,7 @@ export function Documents({
           } else draft = renderableWorkflow(raw);
         }
       }
-      if (!mounted.current) return;
+      if (signal.aborted) return;
       if (
         current.current.dirty ||
         current.current.workflow !== starting ||
@@ -163,35 +155,16 @@ export function Documents({
           reason: reason || "The current draft has unsaved edits.",
         });
       else onLoad(draft);
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
-  async function save(graph = false) {
+  function save(graph = false) {
     if (!workflow) return;
-    let documentToSave: unknown = workflow;
-    if (graph) {
-      setBusy(true);
-      try {
-        documentToSave = (
-          await request<{ graph: unknown }>("/api/v1/graph-exports", {
-            workflow,
-          })
-        ).graph;
-      } catch (e) {
-        setError(message(e));
-        return;
-      } finally {
-        setBusy(false);
-      }
-    }
-    downloadJson(
-      workflow.workflow.id + (graph ? ".litegraph.json" : ".workflow.json"),
-      documentToSave,
-    );
-    if (!graph) onSave();
+    if (graph) return perform(async () => {
+      const result = await request<{ graph: unknown }>("/api/v1/graph-exports", { workflow });
+      downloadJson(workflow.workflow.id + ".litegraph.json", result.graph);
+    });
+    downloadJson(workflow.workflow.id + ".workflow.json", workflow);
+    onSave();
   }
   return (
     <section class="studio-docs">

@@ -1,3 +1,4 @@
+import { useAction } from "./use-action";
 import { useState } from "preact/hooks";
 import { message, objectRequest, request, ServiceReplyError, type GateVote, type Job, type PublishedTopology } from "./client";
 import { useReads } from "./use-reads";
@@ -25,9 +26,8 @@ export function Approval({
 }) {
   const schema = node.form_schema as Schema | undefined;
   const [fields, setFields] = useState<Record<string, string>>(Object.create(null));
-  const [busy, setBusy] = useState(false),
-    [error, setError] = useState(""),
-    [job, setJob] = useState<Job | null>(null);
+  const { busy, error, setError, perform } = useAction();
+  const [job, setJob] = useState<Job | null>(null);
   const [attempted, setAttempted] = useState(false);
   const [raw, setRaw] = useState<string | null>(null);
   const [ballot, setBallot] = useState<GateVote | null>(null);
@@ -51,11 +51,10 @@ export function Approval({
     }
     return "{" + pairs.join(",") + "}";
   }
-  async function decide(approved: boolean) {
-    if (busy || job || attempted) return;
-    setError("");
-    setBusy(true);
-    try {
+  function decide(approved: boolean) {
+    if (job || attempted) return;
+    return perform(async () => {
+      setError("");
       const path = "/api/v1/runs/" + encodeURIComponent(runId) + "/resume?wait_ms=3000";
       const guard = { approved, expected_waiting_sequence: sequence };
       type Receipt = Job | { approved: boolean; run_id: string };
@@ -73,17 +72,14 @@ export function Approval({
         throw new Error(
           "Decision unconfirmed. Refresh the run before retrying.",
         );
-    } catch (e) {
+    }, e => {
       if (e instanceof ServiceReplyError && [400, 422].includes(e.status)) setAttempted(false);
       setError(message(e));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
-  async function checkJob() {
-    if (!job || busy) return;
-    setBusy(true);
-    try {
+  function checkJob() {
+    if (!job) return;
+    return perform(async () => {
       const next = await request<Job>(
         "/api/v1/jobs/" + encodeURIComponent(job.job_id),
       );
@@ -94,11 +90,7 @@ export function Approval({
         setJob(next);
         if (next.error) setError(next.error.message);
       }
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
   const progress = quorum && <p>{votesRecorded} of {quorum.required} approvals recorded.</p>;
   if (quorum && (!ballot || ballot.recorded_approved !== null || !quorum.approvers.includes(ballot.actor_id))) {

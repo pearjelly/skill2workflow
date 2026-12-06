@@ -24,6 +24,27 @@ class LoopbackServer(LoopbackPeer):
         super().__init__(handler, **{"requests": self.requests, **attributes})
 
 
+@contextmanager
+def recorded_action_posts(*, status=200):
+    """Record each real action in order and return its empty success response."""
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            self.server.requests.append((self.path, json.loads(body)))
+            response = b"" if status == 204 else b"{}"
+            self.send_response(status)
+            if response:
+                self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+        def log_message(self, *_):
+            pass
+
+    with LoopbackServer(Handler) as peer:
+        yield peer.url(), peer.requests
+
+
 class BlockingConnectorPeer(LoopbackServer):
     """Hold a real GET until the test releases the in-flight connector request."""
     def __init__(self, response=b'{"ok":true}'):

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import sys
 from http.server import BaseHTTPRequestHandler
@@ -30,7 +29,7 @@ from scripts.skill2workflow_testing.service import (
     stop_service,
     wait_until_ready as _wait_until_ready,
 )
-from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
+from scripts.skill2workflow_testing._smoke_workspace import run_evidence_drill
 from skill2workflow.service_bootstrap import rotate_service_token
 
 
@@ -41,10 +40,7 @@ SECOND_CONNECTOR_TOKEN = "rotated-connector-token"
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-    return run_smoke_workspace_cli(ROOT, args.work_dir, kind='security-boundary', exercise=_run_in_workspace)
+    return run_evidence_drill(argv, ROOT, __doc__, kind="security-boundary", exercise=_run_in_workspace)
 
 
 def _run_in_workspace(work_dir: Path) -> dict:
@@ -97,9 +93,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
             SECOND_CONNECTOR_TOKEN,
         )
     )
-    evidence = {
-        "schema_version": "skill2workflow-security-boundary-evidence-0.1.0",
-        "status": "passed",
+    return {
         "checks": {
             "unauthenticated_denied": missing_status == 401,
             "ingress_token_rotation": first_status == 200 and old_status == 401 and second_status == 200,
@@ -114,11 +108,6 @@ def _run_in_workspace(work_dir: Path) -> dict:
         "authenticated_events": sum(event["type"] == "ingress_authenticated" for event in ingress_events),
         "denied_events": sum(event["type"] == "ingress_authentication_denied" for event in ingress_events),
     }
-    if not all(evidence["checks"].values()):
-        evidence["status"] = "failed"
-    evidence_path = work_dir / "security-boundary-smoke.json"
-    evidence_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
-    return evidence
 
 
 def _request(port: int, token=None, idempotency_key=""):

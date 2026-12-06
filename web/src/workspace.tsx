@@ -1,3 +1,4 @@
+import { useAction } from "./use-action";
 import { render } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
@@ -41,11 +42,10 @@ function Workspace() {
     [kind, setKind] = useState("step");
   const [edited, setEdited] = useState(false),
     [draft, setDraft] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState(""),
-    [error, setError] = useState("");
+  const [feedback, setFeedback] = useState("");
+  const { busy, error, setError, perform } = useAction();
   const [validation, setValidation] = useState<Validation | null>(null);
-  const [review, setReview] = useState<ReleaseReview | null>(null),
-    [busy, setBusy] = useState(false);
+  const [review, setReview] = useState<ReleaseReview | null>(null);
   const [input, setInput] = useState("{}"),
     [preview, setPreview] = useState<unknown>(null);
   const [role, setRole] = useState<WorkspaceRole>(null);
@@ -113,13 +113,12 @@ function Workspace() {
     }, 240);
     return () => clearTimeout(timer);
   });
-  async function operate(mode: "preview" | "review" | "publish") {
-    if (!workflow || busy || draft !== null) return;
+  function operate(mode: "preview" | "review" | "publish") {
+    if (!workflow || draft !== null) return;
     const rev = generation.current;
-    setBusy(true);
-    setError("");
-    setFeedback("");
-    try {
+    return perform(async () => {
+      setError("");
+      setFeedback("");
       if (mode === "preview") {
         const result = await inputRequest(
           "/api/v1/draft-input-preflights",
@@ -170,11 +169,7 @@ function Workspace() {
           "Published " + workflow.workflow.id + "@" + workflow.workflow.version,
         );
       }
-    } catch (e) {
-      if (rev === generation.current) setError(message(e));
-    } finally {
-      setBusy(false);
-    }
+    }, e => { if (rev === generation.current) setError(message(e)); });
   }
   function select(id: string) {
     if (draft !== null) {

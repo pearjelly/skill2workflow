@@ -1,8 +1,6 @@
 """A review previews only this gate's declared continuation, without deciding."""
 
 import json
-import threading
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -12,7 +10,7 @@ from skill2workflow.bundles import create_workflow_bundle
 from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.gate_preview import build_gate_preview, render_gate_preview
 from skill2workflow.parser import parse_skill_text
-from tests.http_fixtures import HTTPServer
+from tests.support.http import recorded_action_posts
 from tests.test_approval_review import _invoke
 
 
@@ -374,55 +372,35 @@ class BundleGatePreviewTests(TestCase):
                 self.assertNotIn(value, out)
 
     def test_next_gate_needs_a_fresh_preview_and_both_previews_match_real_loopback_dispatch(self):
-        requests = []
-
-        class Provider(BaseHTTPRequestHandler):
-            def do_POST(self):
-                requests.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
-                self.send_response(200)
-                self.send_header("Content-Length", "2")
-                self.end_headers()
-                self.wfile.write(b"{}")
-
-            def log_message(self, *args):
-                pass
-
-        with HTTPServer(("127.0.0.1", 0), Provider) as provider, TemporaryDirectory() as temp:
-            server = threading.Thread(target=provider.serve_forever, daemon=True)
-            server.start()
-            try:
-                origin = "http://127.0.0.1:" + str(provider.server_port)
-                skill = (ROOT / "examples/skills/two-stage-http/SKILL.md").read_text(encoding="utf-8")
-                workflow = compile_ir_to_workflow(parse_skill_text(skill.replace("https://example.invalid", origin)))
-                first, args, decide = _start(self, Path(temp), "sqlite", workflow)
-                for index, target in enumerate(("prepare", "commit")):
-                    with self.subTest(stage=target):
-                        code, out, err = _invoke([*decide, "--dry-run"])
-                        self.assertEqual((code, err), (0, ""))
-                        preview = json.loads(out)
-                        effects = preview["branches"]["approve"]["connector_nodes"]
-                        self.assertEqual(len(effects), 1)
-                        code, detail, err = _invoke([*decide, "--dry-run", "--http-request-checks"])
-                        self.assertEqual((code, err), (0, ""))
-                        self.assertEqual(json.loads(detail)["http_request_checks"], [
-                            {"node_id": effects[0]["node_id"], "status": "passed", "issue": None}])
-                        self.assertEqual(len(requests), index)
-                        self.assertNotIn(origin, out)
-                        self.assertNotIn(PRIVATE, out)
-                        code, receipt, err = _invoke(decide)
-                        self.assertEqual((code, err), (0, ""))
-                        self.assertEqual(json.loads(receipt)["status"], "waiting" if index == 0 else "completed")
-                        raw = json.loads(_invoke(["show", first["run_id"], *args])[1])
-                        admitted = [e["node_id"] for e in raw["events"][preview["waiting_event_sequence"]:]
-                                    if e["type"] == "connector_started"]
-                        self.assertEqual(admitted, [effects[0]["node_id"]])
-                        self.assertEqual(requests[-1], ("/" + target, {"case_id": PRIVATE, "stage": target}))
-                        self.assertEqual(_invoke([*decide, "--dry-run"])[:2], (1, ""))
-                        self.assertEqual(_invoke([*decide, "--dry-run", "--http-request-checks"])[:2], (1, ""))
-                        self.assertEqual(len(requests), index + 1)
-                        review = Path(temp) / "next.json"
-                        review.write_text(receipt, encoding="utf-8")
-                        decide = ["resume", first["run_id"], *args, "--reviewed-bundle-summary", str(review)]
-            finally:
-                provider.shutdown()
-                server.join(3)
+        with recorded_action_posts() as (origin, requests), TemporaryDirectory() as temp:
+            skill = (ROOT / "examples/skills/two-stage-http/SKILL.md").read_text(encoding="utf-8")
+            workflow = compile_ir_to_workflow(parse_skill_text(skill.replace("https://example.invalid", origin)))
+            first, args, decide = _start(self, Path(temp), "sqlite", workflow)
+            for index, target in enumerate(("prepare", "commit")):
+                with self.subTest(stage=target):
+                    code, out, err = _invoke([*decide, "--dry-run"])
+                    self.assertEqual((code, err), (0, ""))
+                    preview = json.loads(out)
+                    effects = preview["branches"]["approve"]["connector_nodes"]
+                    self.assertEqual(len(effects), 1)
+                    code, detail, err = _invoke([*decide, "--dry-run", "--http-request-checks"])
+                    self.assertEqual((code, err), (0, ""))
+                    self.assertEqual(json.loads(detail)["http_request_checks"], [
+                        {"node_id": effects[0]["node_id"], "status": "passed", "issue": None}])
+                    self.assertEqual(len(requests), index)
+                    self.assertNotIn(origin, out)
+                    self.assertNotIn(PRIVATE, out)
+                    code, receipt, err = _invoke(decide)
+                    self.assertEqual((code, err), (0, ""))
+                    self.assertEqual(json.loads(receipt)["status"], "waiting" if index == 0 else "completed")
+                    raw = json.loads(_invoke(["show", first["run_id"], *args])[1])
+                    admitted = [e["node_id"] for e in raw["events"][preview["waiting_event_sequence"]:]
+                                if e["type"] == "connector_started"]
+                    self.assertEqual(admitted, [effects[0]["node_id"]])
+                    self.assertEqual(requests[-1], ("/" + target, {"case_id": PRIVATE, "stage": target}))
+                    self.assertEqual(_invoke([*decide, "--dry-run"])[:2], (1, ""))
+                    self.assertEqual(_invoke([*decide, "--dry-run", "--http-request-checks"])[:2], (1, ""))
+                    self.assertEqual(len(requests), index + 1)
+                    review = Path(temp) / "next.json"
+                    review.write_text(receipt, encoding="utf-8")
+                    decide = ["resume", first["run_id"], *args, "--reviewed-bundle-summary", str(review)]

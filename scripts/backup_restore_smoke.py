@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import shutil
 import subprocess
@@ -37,7 +36,7 @@ from scripts.skill2workflow_testing.service import (
     stop_service,
     wait_until_ready as _wait_until_ready,
 )
-from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
+from scripts.skill2workflow_testing._smoke_workspace import run_evidence_drill
 from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringScheduleStore
 from skill2workflow.state_layout import UNIFIED_DATABASE
 
@@ -49,11 +48,7 @@ SCHEDULE_ID = "schedule_backup_restore_smoke"
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-
-    return run_smoke_workspace_cli(ROOT, args.work_dir, kind='backup-restore', exercise=_run_in_workspace)
+    return run_evidence_drill(argv, ROOT, __doc__, kind="backup-restore", exercise=_run_in_workspace)
 
 
 def _run_in_workspace(work_dir: Path) -> dict:
@@ -171,9 +166,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
         AUTH_TOKEN.encode("utf-8") not in backup_bytes
         and CONNECTOR_SECRET.encode("utf-8") not in backup_bytes
     )
-    evidence = {
-        "schema_version": "skill2workflow-backup-restore-evidence-0.1.0",
-        "status": "passed",
+    return {
         "checks": {
             "active_lease_blocked": active_lease_blocked,
             "verified_before_restore": verified["status"] == "valid",
@@ -194,12 +187,6 @@ def _run_in_workspace(work_dir: Path) -> dict:
         "restored_database_count": verified["database_count"],
         "restored_workflow_artifact_count": verified["workflow_artifact_count"],
     }
-    if not all(evidence["checks"].values()):
-        evidence["status"] = "failed"
-    (work_dir / "backup-restore-smoke.json").write_text(
-        json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    return evidence
 
 
 def _check_restored_offline_audit(state_dir: Path) -> bool:

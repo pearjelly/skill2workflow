@@ -1,30 +1,106 @@
 import { a as e, c as t, i as n, l as r, n as i, o as a, r as o, s, t as c, u as l } from "./vendor.js";
+// src/client.ts
+async function u(e, t, n) {
+	return h(e, t === void 0 ? void 0 : JSON.stringify(t), n);
+}
+function d(e, t = "Trigger input") {
+	let n = window.skill2workflowEditorJson.parseUniqueJson(e, (e) => {
+		if (!Number.isFinite(Number(e))) throw Error("Input numbers must be finite.");
+	}, !0);
+	if (!n || typeof n != "object" || Array.isArray(n)) throw Error(t + " must be a JSON object.");
+	return e;
+}
+function f(e, t, n, r) {
+	return p(e, t, "input", n, r);
+}
+function p(e, t, n, r, i) {
+	let a = JSON.stringify(t).slice(0, -1);
+	return h(e, a + (a === "{" ? "" : ",") + JSON.stringify(n) + ":" + d(r, n === "form" ? "Approval form" : "Trigger input") + "}", i);
+}
+var m = class extends Error {
+	status;
+	constructor(e) {
+		super(`Request failed (HTTP ${e}).`), this.status = e;
+	}
+};
+async function h(e, t, n) {
+	let r = await fetch(e, {
+		method: t === void 0 ? "GET" : "POST",
+		cache: "no-store",
+		credentials: "same-origin",
+		redirect: "error",
+		signal: n,
+		...t === void 0 ? {} : {
+			headers: { "Content-Type": "application/json" },
+			body: t
+		}
+	});
+	if (!r.ok) {
+		if (e === "/api/v1/skill-compiles" && r.status === 400) {
+			let e = (await r.json().catch(() => ({}))).diagnostic;
+			if (e?.schema_version === "skill2workflow-skill-compile-diagnostic-0.6.0" && typeof e.code == "string" && /^[a-z_]{1,50}$/.test(e.code) && (e.line === null || Number.isSafeInteger(e.line) && e.line > 0 && e.line <= 2097153)) throw Error(e.code.replaceAll("_", " ") + (e.line ? " on line " + e.line : "") + ".");
+		}
+		throw new m(r.status);
+	}
+	return r.json();
+}
+function g(e, t) {
+	let n = URL.createObjectURL(new Blob([JSON.stringify(t, null, 2) + "\n"], { type: "application/json" })), r = document.createElement("a");
+	r.href = n, r.download = e, r.click(), setTimeout(() => URL.revokeObjectURL(n), 1e3);
+}
+function _(e) {
+	return e instanceof Error ? e.message : "Request failed.";
+}
+// src/use-action.ts
+function v() {
+	let [t, n] = s(!1), [r, i] = s(""), o = e(!1), [c] = s(() => new AbortController()), { signal: l } = c;
+	a(() => () => c.abort(), [c]);
+	async function u(e, t = (e) => i(_(e))) {
+		if (!o.current) {
+			o.current = !0, n(!0);
+			try {
+				await e();
+			} catch (e) {
+				l.aborted || t(e);
+			} finally {
+				o.current = !1, l.aborted || n(!1);
+			}
+		}
+	}
+	return {
+		busy: t,
+		error: r,
+		setError: i,
+		perform: u,
+		signal: l
+	};
+}
 // src/topology.ts
-var u = {
+var y = {
 	next: "on_success",
 	failure: "on_failure",
 	fallback: "on_fallback"
 };
-function d(e) {
+function b(e) {
 	if (e.type === "end" || e.type === "failure") return [];
 	let t = (e.branches || []).map((t, n) => [`${e.type === "parallel" ? "parallel" : "branch"}_${n}`, typeof t == "string" ? t : t.to]);
 	if (e.type === "decision") return [...t, ["default", e.default || ""]];
 	let n = [["next", e.on_success || ""]];
 	return e.type !== "start" && n.push(["failure", e.on_failure || ""]), (e.type === "tool_call" || e.on_fallback) && n.push(["fallback", e.on_fallback || ""]), e.type === "parallel" && n.push(...t), e.type === "for_each" && n.push(["body", e.body || ""]), n;
 }
-function f(e, t, n) {
+function x(e, t, n) {
 	let r = e.label?.toLowerCase(), i = r === "success" ? "next" : r === "next" && n !== "0.3.0" ? void 0 : r;
 	for (let [e] of t) if (e === i) return e;
 	for (let n = t.length - 1; n >= 0; n--) if (t[n][1] === e.to) return t[n][0];
 	return t[0]?.[0] || "next";
 }
-function p(e, t) {
+function S(e, t) {
 	let n = t;
 	for (let r = 2; e.has(n); r++) n = `${t}_${r}`;
 	return n;
 }
-function m(e, t) {
-	let n = p(new Set(e.nodes.map((e) => e.id)), t), r = {
+function C(e, t) {
+	let n = S(new Set(e.nodes.map((e) => e.id)), t), r = {
 		id: n,
 		type: t,
 		title: t.replaceAll("_", " ")
@@ -48,10 +124,10 @@ function m(e, t) {
 		nodes: [...e.nodes, r]
 	}, n];
 }
-function h(e, t) {
+function w(e, t) {
 	let n = e.nodes.find((e) => e.id === t.id);
 	if (!n) throw Error("Choose a node in this workflow.");
-	let r = e.nodes.map((e) => e === n ? t : e), i = d(n), a = d(t);
+	let r = e.nodes.map((e) => e === n ? t : e), i = b(n), a = b(t);
 	if (i.length === a.length && i.every(([e, t], n) => a[n][0] === e && a[n][1] === t)) return {
 		...e,
 		nodes: r
@@ -62,14 +138,14 @@ function h(e, t) {
 			c.push(t);
 			continue;
 		}
-		let r = f(t, o, e.schema_version), i = s.get(r);
+		let r = x(t, o, e.schema_version), i = s.get(r);
 		i && (l.add(r), c.push({
 			...t,
 			to: i
 		}));
 	}
 	for (let [e, n] of s) if (n && !l.has(e)) {
-		let r = p(u, `edge_${t.id}_${e}`);
+		let r = S(u, `edge_${t.id}_${e}`);
 		u.add(r), c.push({
 			id: r,
 			from: t.id,
@@ -84,7 +160,7 @@ function h(e, t) {
 		edges: c
 	};
 }
-function g(e, t, n) {
+function T(e, t, n) {
 	if (/^(?:branch|parallel)_/.test(t) && (e.type === "decision" || e.type === "parallel")) {
 		let r = Number(t.split("_")[1]);
 		return {
@@ -95,33 +171,33 @@ function g(e, t, n) {
 			} : e)
 		};
 	}
-	let r = t === "body" ? "body" : t === "default" ? "default" : u[t];
+	let r = t === "body" ? "body" : t === "default" ? "default" : y[t];
 	if (!r) throw Error("Choose a valid output port.");
 	let i = { ...e };
 	return n ? i[r] = n : delete i[r], i;
 }
-function _(e, t, n, r) {
+function E(e, t, n, r) {
 	let i = e.nodes.find((e) => e.id === t);
-	if (!i || !d(i).some((e) => e[0] === n) || r && !e.nodes.some((e) => e.id === r)) throw Error("The selected connection no longer exists.");
-	return h(e, g(i, n, r));
+	if (!i || !b(i).some((e) => e[0] === n) || r && !e.nodes.some((e) => e.id === r)) throw Error("The selected connection no longer exists.");
+	return w(e, T(i, n, r));
 }
-function v(e, t) {
+function D(e, t) {
 	return {
 		...e,
 		entry: e.entry === t ? "" : e.entry,
 		nodes: e.nodes.filter((e) => e.id !== t).map((e) => {
 			let n = e;
-			for (let [r, i] of d(e)) i === t && (n = g(n, r, ""));
+			for (let [r, i] of b(e)) i === t && (n = T(n, r, ""));
 			return n;
 		}),
 		edges: e.edges.filter((e) => e.from !== t && e.to !== t)
 	};
 }
 // src/graph.tsx
-var y = 196, b = 68, x = /* @__PURE__ */ new WeakMap();
-function S({ workflow: t, selected: a, onSelect: l, onWire: u, active: f }) {
-	let p = n(() => {
-		let e = x.get(t.edges);
+var O = 196, k = 68, A = /* @__PURE__ */ new WeakMap();
+function j({ workflow: t, selected: a, onSelect: l, onWire: u, active: d }) {
+	let f = n(() => {
+		let e = A.get(t.edges);
 		if (e && e.ids.length === t.nodes.length && e.ids.every((e, n) => t.nodes[n].id === e)) return e.diagram;
 		let n = new o({ multigraph: !0 });
 		n.setGraph({
@@ -133,22 +209,22 @@ function S({ workflow: t, selected: a, onSelect: l, onWire: u, active: f }) {
 		});
 		let r = t.nodes.map((e) => e.id);
 		for (let e of r) n.setNode("n:" + e, {
-			width: y,
-			height: b
+			width: O,
+			height: k
 		});
 		return t.edges.forEach((e, t) => {
 			n.hasNode("n:" + e.from) && n.hasNode("n:" + e.to) && n.setEdge("n:" + e.from, "n:" + e.to, {}, String(t));
-		}), i(n), x.set(t.edges, {
+		}), i(n), A.set(t.edges, {
 			ids: r,
 			diagram: n
 		}), n;
-	}, [t.nodes, t.edges]), m = n(() => p.edges().map((e) => /* @__PURE__ */ c("polyline", {
+	}, [t.nodes, t.edges]), p = n(() => f.edges().map((e) => /* @__PURE__ */ c("polyline", {
 		"marker-end": "url(#flow-arrow)",
-		points: p.edge(e).points.map((e) => e.x + "," + e.y).join(" ")
-	}, e.name)), [p]), h = e(null), g = p.graph(), [_, v] = s(1), S = e(null), C = g.width || 160, w = g.height || 120;
-	function T() {
-		let e = S.current;
-		e && v(Math.min(1, e.clientWidth / C, Math.max(220, e.clientHeight) / w));
+		points: f.edge(e).points.map((e) => e.x + "," + e.y).join(" ")
+	}, e.name)), [f]), m = e(null), h = f.graph(), [g, _] = s(1), v = e(null), y = h.width || 160, x = h.height || 120;
+	function S() {
+		let e = v.current;
+		e && _(Math.min(1, e.clientWidth / y, Math.max(220, e.clientHeight) / x));
 	}
 	return /* @__PURE__ */ c(r, { children: [/* @__PURE__ */ c("div", {
 		class: "studio-zoom",
@@ -157,35 +233,35 @@ function S({ workflow: t, selected: a, onSelect: l, onWire: u, active: f }) {
 		children: [
 			/* @__PURE__ */ c("button", {
 				"aria-label": "Zoom out",
-				onClick: () => v((e) => Math.max(.1, e / 1.25)),
+				onClick: () => _((e) => Math.max(.1, e / 1.25)),
 				children: "−"
 			}),
-			/* @__PURE__ */ c("output", { children: [Math.round(_ * 100), "%"] }),
+			/* @__PURE__ */ c("output", { children: [Math.round(g * 100), "%"] }),
 			/* @__PURE__ */ c("button", {
 				"aria-label": "Zoom in",
-				onClick: () => v((e) => Math.min(3, e * 1.25)),
+				onClick: () => _((e) => Math.min(3, e * 1.25)),
 				children: "+"
 			}),
 			/* @__PURE__ */ c("button", {
-				onClick: T,
+				onClick: S,
 				children: "Fit graph"
 			})
 		]
 	}), /* @__PURE__ */ c("div", {
-		ref: S,
+		ref: v,
 		class: "studio-graph",
 		"aria-label": "Workflow topology",
 		children: /* @__PURE__ */ c("svg", {
-			viewBox: `0 0 ${C} ${w}`,
-			width: C * _,
-			height: w * _,
+			viewBox: `0 0 ${y} ${x}`,
+			width: y * g,
+			height: x * g,
 			role: "group",
 			"aria-label": "Workflow nodes and connections",
 			onPointerUp: () => {
-				h.current = null;
+				m.current = null;
 			},
 			onPointerCancel: () => {
-				h.current = null;
+				m.current = null;
 			},
 			children: [
 				/* @__PURE__ */ c("defs", { children: /* @__PURE__ */ c("marker", {
@@ -201,22 +277,22 @@ function S({ workflow: t, selected: a, onSelect: l, onWire: u, active: f }) {
 						fill: "#7995a8"
 					})
 				}) }),
-				m,
+				p,
 				t.nodes.map((e) => {
-					let t = p.node("n:" + e.id), n = u ? d(e) : [];
+					let t = f.node("n:" + e.id), n = u ? b(e) : [];
 					return /* @__PURE__ */ c("g", {
-						transform: `translate(${t.x - y / 2} ${t.y - b / 2})`,
+						transform: `translate(${t.x - O / 2} ${t.y - k / 2})`,
 						role: "button",
 						tabindex: 0,
 						"aria-label": e.title + " (" + e.type + ")",
 						"aria-pressed": a === e.id,
-						class: "studio-node" + (a === e.id ? " selected" : "") + (f === e.id ? " running" : ""),
+						class: "studio-node" + (a === e.id ? " selected" : "") + (d === e.id ? " running" : ""),
 						onClick: () => l(e.id),
 						onKeyDown: (t) => {
 							(t.key === "Enter" || t.key === " ") && (t.preventDefault(), l(e.id));
 						},
 						onPointerUp: () => {
-							h.current && u?.(h.current.id, h.current.port, e.id), h.current = null;
+							m.current && u?.(m.current.id, m.current.port, e.id), m.current = null;
 						},
 						children: [
 							/* @__PURE__ */ c("title", { children: [
@@ -225,8 +301,8 @@ function S({ workflow: t, selected: a, onSelect: l, onWire: u, active: f }) {
 								e.id
 							] }),
 							/* @__PURE__ */ c("rect", {
-								width: y,
-								height: b,
+								width: O,
+								height: k,
 								rx: "9"
 							}),
 							/* @__PURE__ */ c("text", {
@@ -241,12 +317,12 @@ function S({ workflow: t, selected: a, onSelect: l, onWire: u, active: f }) {
 								children: e.title.length > 22 ? e.title.slice(0, 21) + "…" : e.title
 							}),
 							u && n.map(([t], r) => /* @__PURE__ */ c("circle", {
-								cx: y,
-								cy: (r + 1) * b / (n.length + 1),
+								cx: O,
+								cy: (r + 1) * k / (n.length + 1),
 								r: "6",
 								class: "port",
 								onPointerDown: (n) => {
-									n.preventDefault(), n.stopPropagation(), n.currentTarget.hasPointerCapture(n.pointerId) && n.currentTarget.releasePointerCapture(n.pointerId), h.current = {
+									n.preventDefault(), n.stopPropagation(), n.currentTarget.hasPointerCapture(n.pointerId) && n.currentTarget.releasePointerCapture(n.pointerId), m.current = {
 										id: e.id,
 										port: t
 									};
@@ -260,60 +336,8 @@ function S({ workflow: t, selected: a, onSelect: l, onWire: u, active: f }) {
 		})
 	})] });
 }
-// src/client.ts
-async function C(e, t, n) {
-	return O(e, t === void 0 ? void 0 : JSON.stringify(t), n);
-}
-function w(e, t = "Trigger input") {
-	let n = window.skill2workflowEditorJson.parseUniqueJson(e, (e) => {
-		if (!Number.isFinite(Number(e))) throw Error("Input numbers must be finite.");
-	}, !0);
-	if (!n || typeof n != "object" || Array.isArray(n)) throw Error(t + " must be a JSON object.");
-	return e;
-}
-function T(e, t, n, r) {
-	return E(e, t, "input", n, r);
-}
-function E(e, t, n, r, i) {
-	let a = JSON.stringify(t).slice(0, -1);
-	return O(e, a + (a === "{" ? "" : ",") + JSON.stringify(n) + ":" + w(r, n === "form" ? "Approval form" : "Trigger input") + "}", i);
-}
-var D = class extends Error {
-	status;
-	constructor(e) {
-		super(`Request failed (HTTP ${e}).`), this.status = e;
-	}
-};
-async function O(e, t, n) {
-	let r = await fetch(e, {
-		method: t === void 0 ? "GET" : "POST",
-		cache: "no-store",
-		credentials: "same-origin",
-		redirect: "error",
-		signal: n,
-		...t === void 0 ? {} : {
-			headers: { "Content-Type": "application/json" },
-			body: t
-		}
-	});
-	if (!r.ok) {
-		if (e === "/api/v1/skill-compiles" && r.status === 400) {
-			let e = (await r.json().catch(() => ({}))).diagnostic;
-			if (e?.schema_version === "skill2workflow-skill-compile-diagnostic-0.6.0" && typeof e.code == "string" && /^[a-z_]{1,50}$/.test(e.code) && (e.line === null || Number.isSafeInteger(e.line) && e.line > 0 && e.line <= 2097153)) throw Error(e.code.replaceAll("_", " ") + (e.line ? " on line " + e.line : "") + ".");
-		}
-		throw new D(r.status);
-	}
-	return r.json();
-}
-function k(e, t) {
-	let n = URL.createObjectURL(new Blob([JSON.stringify(t, null, 2) + "\n"], { type: "application/json" })), r = document.createElement("a");
-	r.href = n, r.download = e, r.click(), setTimeout(() => URL.revokeObjectURL(n), 1e3);
-}
-function A(e) {
-	return e instanceof Error ? e.message : "Request failed.";
-}
 // src/events.ts
-function j(e, t, n) {
+function M(e, t, n) {
 	let r = "", i = "", a = [];
 	for (let t of e.split("\n")) t.startsWith("event:") ? r = t.slice(6).trim() : t.startsWith("id:") ? i = t.slice(3).trim() : t.startsWith("data:") && a.push(t.slice(5).trimStart());
 	if (r !== "run_event") return null;
@@ -323,7 +347,7 @@ function j(e, t, n) {
 	if (o.sequence !== n + 1) throw Error("Run event sequence skipped. Refresh the run.");
 	return o;
 }
-async function M(e, t, n, r) {
+async function ee(e, t, n, r) {
 	for (; !n.aborted;) {
 		let i;
 		try {
@@ -355,7 +379,7 @@ async function M(e, t, n, r) {
 					o += n.value, o = o.replaceAll("\r\n", "\n");
 					for (let n = o.indexOf("\n\n"); n !== -1; n = o.indexOf("\n\n")) {
 						if (n > 131072) throw Error("Run event exceeds the display limit.");
-						let i = j(o.slice(0, n), e, t);
+						let i = M(o.slice(0, n), e, t);
 						if (o = o.slice(n + 2), i && (t = i.sequence, !r({
 							...i.event,
 							sequence: t
@@ -455,22 +479,22 @@ function I({ label: e, accept: t = ".json", disabled: n, open: r }) {
 		})]
 	});
 }
-async function L(e, t, n) {
+async function te(e, t, n) {
 	if (e.size > t * 1024 * 1024) throw Error(`Choose a ${n} of at most ${t} MiB.`);
 	return new TextDecoder("utf-8", { fatal: !0 }).decode(await e.arrayBuffer());
 }
-function R(e) {
+function L(e) {
 	return window.skill2workflowEditorJson.parseDraftJson(e);
 }
-function z(e) {
+function R(e) {
 	return typeof e == "object" && !!e && !Array.isArray(e);
 }
-function B(e) {
-	if (!z(e) || !z(e.workflow) || typeof e.workflow.id != "string" || typeof e.workflow.version != "string" || typeof e.entry != "string" || !Array.isArray(e.nodes) || !Array.isArray(e.edges) || e.nodes.some((e) => !z(e) || typeof e.id != "string" || typeof e.type != "string" || typeof e.title != "string" || e.branches != null && (!Array.isArray(e.branches) || e.branches.some((t) => e.type === "parallel" ? typeof t != "string" : !z(t) || typeof t.to != "string"))) || e.edges.some((e) => !z(e) || typeof e.from != "string" || typeof e.to != "string")) throw Error("Open a Workflow DSL document with workflow identity, nodes and edges.");
+function z(e) {
+	if (!R(e) || !R(e.workflow) || typeof e.workflow.id != "string" || typeof e.workflow.version != "string" || typeof e.entry != "string" || !Array.isArray(e.nodes) || !Array.isArray(e.edges) || e.nodes.some((e) => !R(e) || typeof e.id != "string" || typeof e.type != "string" || typeof e.title != "string" || e.branches != null && (!Array.isArray(e.branches) || e.branches.some((t) => e.type === "parallel" ? typeof t != "string" : !R(t) || typeof t.to != "string"))) || e.edges.some((e) => !R(e) || typeof e.from != "string" || typeof e.to != "string")) throw Error("Open a Workflow DSL document with workflow identity, nodes and edges.");
 	if (e.nodes.length > 1e3) throw Error("The canvas supports up to 1,000 nodes. Review larger workflows with the installed CLI.");
 	return e;
 }
-async function ee(e, t) {
+async function ne(e, t) {
 	if (!P.includes(e)) throw Error("Example not available.");
 	let n = await fetch("../examples/workflows/" + e + ".workflow.json", {
 		signal: t,
@@ -478,74 +502,58 @@ async function ee(e, t) {
 		credentials: "same-origin"
 	});
 	if (!n.ok) throw Error("Example unavailable.");
-	return B(R(await n.text()));
+	return z(L(await n.text()));
 }
-function te({ workflow: n, dirty: r, disabled: i, onLoad: a, onSave: o }) {
-	let [l, u] = s(P[0]), [d, f] = s(!1), [p, m] = s(""), [h, g] = s(null), _ = e({
-		workflow: n,
-		dirty: r
+function re({ workflow: t, dirty: n, disabled: r, onLoad: i, onSave: a }) {
+	let [o, l] = s(P[0]), { busy: d, error: f, setError: p, perform: h, signal: _ } = v(), [y, b] = s(null), x = e({
+		workflow: t,
+		dirty: n
 	});
-	_.current = {
-		workflow: n,
-		dirty: r
+	x.current = {
+		workflow: t,
+		dirty: n
 	};
-	let v = e(!0);
-	t(() => (v.current = !0, () => {
-		v.current = !1;
-	}), []);
-	async function y(e) {
-		let t = n;
-		f(!0), m(""), g(null);
-		try {
-			let n, r = "", i = !1;
-			if (!e) n = await ee(l);
+	function S(e) {
+		return h(async () => {
+			let n = t;
+			p(""), b(null);
+			let r, a = "", s = !1;
+			if (!e) r = await ne(o);
 			else {
-				let t = await L(e, 8, "document");
+				let t = await te(e, 8, "document");
 				if (/\.md$/i.test(e.name)) {
-					let e = await C("/api/v1/skill-compiles", {
+					let e = await u("/api/v1/skill-compiles", {
 						skill_markdown: t,
 						diagnostics: !0,
 						diagnostic_version: "0.6.0"
 					});
-					n = B(e.workflow), e.review.ordered_step_count || (r = "This Skill has no ordered steps. The compiler created a descriptive fallback step.");
+					r = z(e.workflow), e.review.ordered_step_count || (a = "This Skill has no ordered steps. The compiler created a descriptive fallback step.");
 				} else {
-					let e = R(t);
-					if (z(e) && e.version === "skill2workflow-litegraph-0.1.0") try {
-						n = B((await C("/api/v1/graph-imports", { graph: e })).workflow);
+					let e = L(t);
+					if (R(e) && e.version === "skill2workflow-litegraph-0.1.0") try {
+						r = z((await u("/api/v1/graph-imports", { graph: e })).workflow);
 					} catch (t) {
-						if (!(t instanceof D) || t.status !== 400 || !z(e.extra)) throw t;
-						n = B(e.extra.source_workflow), r = "Graph import failed. Open its embedded DSL to replace the current draft and discard the visual edits.", i = !0;
+						if (!(t instanceof m) || t.status !== 400 || !R(e.extra)) throw t;
+						r = z(e.extra.source_workflow), a = "Graph import failed. Open its embedded DSL to replace the current draft and discard the visual edits.", s = !0;
 					}
-					else n = B(e);
+					else r = z(e);
 				}
 			}
-			if (!v.current) return;
-			_.current.dirty || _.current.workflow !== t || r ? g({
-				draft: n,
-				recover: i,
-				reason: r || "The current draft has unsaved edits."
-			}) : a(n);
-		} catch (e) {
-			m(A(e));
-		} finally {
-			f(!1);
-		}
+			_.aborted || (x.current.dirty || x.current.workflow !== n || a ? b({
+				draft: r,
+				recover: s,
+				reason: a || "The current draft has unsaved edits."
+			}) : i(r));
+		});
 	}
-	async function b(e = !1) {
-		if (!n) return;
-		let t = n;
-		if (e) {
-			f(!0);
-			try {
-				t = (await C("/api/v1/graph-exports", { workflow: n })).graph;
-			} catch (e) {
-				m(A(e));
-				return;
-			} finally {
-				f(!1);
-			}
+	function C(e = !1) {
+		if (t) {
+			if (e) return h(async () => {
+				let e = await u("/api/v1/graph-exports", { workflow: t });
+				g(t.workflow.id + ".litegraph.json", e.graph);
+			});
+			g(t.workflow.id + ".workflow.json", t), a();
 		}
-		k(n.workflow.id + (e ? ".litegraph.json" : ".workflow.json"), t), e || o();
 	}
 	return /* @__PURE__ */ c("section", {
 		class: "studio-docs",
@@ -555,51 +563,51 @@ function te({ workflow: n, dirty: r, disabled: i, onLoad: a, onSave: o }) {
 				children: [
 					/* @__PURE__ */ c(N, {
 						"aria-label": "Workflow example",
-						value: l,
-						disabled: d || i,
+						value: o,
+						disabled: d || r,
 						options: P,
-						change: u
+						change: l
 					}),
 					/* @__PURE__ */ c("button", {
-						disabled: d || i,
-						onClick: () => y(),
+						disabled: d || r,
+						onClick: () => S(),
 						children: "Load example"
 					}),
 					/* @__PURE__ */ c(I, {
 						label: "Open DSL or SKILL.md",
 						accept: ".json,.md",
-						disabled: d || i,
-						open: y
+						disabled: d || r,
+						open: S
 					}),
 					/* @__PURE__ */ c("button", {
-						disabled: !n || i || d,
-						onClick: () => b(),
+						disabled: !t || r || d,
+						onClick: () => C(),
 						children: "Save DSL"
 					}),
 					/* @__PURE__ */ c("button", {
-						disabled: !n || i || d,
-						onClick: () => b(!0),
+						disabled: !t || r || d,
+						onClick: () => C(!0),
 						children: "Save graph"
 					})
 				]
 			}),
-			p && /* @__PURE__ */ c("p", {
+			f && /* @__PURE__ */ c("p", {
 				role: "alert",
-				children: p
+				children: f
 			}),
-			h && /* @__PURE__ */ c("div", {
+			y && /* @__PURE__ */ c("div", {
 				class: "studio-viewbar",
 				children: [
-					/* @__PURE__ */ c("span", { children: h.reason }),
+					/* @__PURE__ */ c("span", { children: y.reason }),
 					/* @__PURE__ */ c("button", {
 						onClick: () => {
-							a(h.draft), g(null);
+							i(y.draft), b(null);
 						},
-						disabled: i,
-						children: h.recover ? "Open embedded DSL" : "Replace draft"
+						disabled: r,
+						children: y.recover ? "Open embedded DSL" : "Replace draft"
 					}),
 					/* @__PURE__ */ c("button", {
-						onClick: () => g(null),
+						onClick: () => b(null),
 						children: "Keep current draft"
 					})
 				]
@@ -608,13 +616,13 @@ function te({ workflow: n, dirty: r, disabled: i, onLoad: a, onSave: o }) {
 	});
 }
 // src/use-reads.ts
-function V(e, t, n) {
+function B(e, t, n) {
 	a(() => {
 		let e = new AbortController(), { signal: r } = e, i = n(r, (e, n) => {
 			e.then((e) => {
 				if (!r.aborted) return n(e);
 			}).catch((e) => {
-				r.aborted || t(A(e));
+				r.aborted || t(_(e));
 			});
 		});
 		return () => {
@@ -623,20 +631,20 @@ function V(e, t, n) {
 	}, e);
 }
 // src/approval.tsx
-function ne({ runId: e, sequence: t, votesRecorded: n, node: r, onDecided: i }) {
-	let a = r.form_schema, [o, l] = s(Object.create(null)), [u, d] = s(!1), [f, p] = s(""), [m, h] = s(null), [g, _] = s(!1), [v, y] = s(null), [b, x] = s(null), S = r.quorum;
-	V([
+function V({ runId: e, sequence: t, votesRecorded: n, node: r, onDecided: i }) {
+	let a = r.form_schema, [o, l] = s(Object.create(null)), { busy: d, error: f, setError: h, perform: g } = v(), [y, b] = s(null), [x, S] = s(!1), [C, w] = s(null), [T, E] = s(null), D = r.quorum;
+	B([
 		e,
 		t,
 		n,
-		!!S
-	], p, (n, r) => {
-		S && r(C(`/api/v1/runs/${encodeURIComponent(e)}/approval-votes/${t}`, void 0, n), (n) => {
+		!!D
+	], h, (n, r) => {
+		D && r(u(`/api/v1/runs/${encodeURIComponent(e)}/approval-votes/${t}`, void 0, n), (n) => {
 			if (n.run_id !== e || n.waiting_event_sequence !== t) throw Error("Unexpected vote receipt.");
-			x(n);
+			E(n);
 		});
 	});
-	function w(e) {
+	function O(e) {
 		let t = [];
 		for (let [n, r] of Object.entries(a?.properties || {})) if (!Object.hasOwn(o, n) || o[n] === "" && r.type !== "string") {
 			if (e && a?.required?.includes(n)) throw Error("Complete the required field " + n + ".");
@@ -646,54 +654,43 @@ function ne({ runId: e, sequence: t, votesRecorded: n, node: r, onDecided: i }) 
 		}
 		return "{" + t.join(",") + "}";
 	}
-	async function T(n) {
-		if (!(u || m || g)) {
-			p(""), d(!0);
-			try {
-				let r = "/api/v1/runs/" + encodeURIComponent(e) + "/resume?wait_ms=3000", o = {
-					approved: n,
-					expected_waiting_sequence: t
-				}, s = a ? E(r, o, "form", v ?? w(!0)) : C(r, o);
-				_(!0);
-				let c = await s;
-				if (c.run_id !== e) throw Error("Unexpected approval receipt. Refresh the run before retrying.");
-				if ("job_id" in c) h(c);
-				else if (c.approved === n) i();
-				else throw Error("Decision unconfirmed. Refresh the run before retrying.");
-			} catch (e) {
-				e instanceof D && [400, 422].includes(e.status) && _(!1), p(A(e));
-			} finally {
-				d(!1);
-			}
-		}
+	function k(n) {
+		if (!(y || x)) return g(async () => {
+			h("");
+			let r = "/api/v1/runs/" + encodeURIComponent(e) + "/resume?wait_ms=3000", o = {
+				approved: n,
+				expected_waiting_sequence: t
+			}, s = a ? p(r, o, "form", C ?? O(!0)) : u(r, o);
+			S(!0);
+			let c = await s;
+			if (c.run_id !== e) throw Error("Unexpected approval receipt. Refresh the run before retrying.");
+			if ("job_id" in c) b(c);
+			else if (c.approved === n) i();
+			else throw Error("Decision unconfirmed. Refresh the run before retrying.");
+		}, (e) => {
+			e instanceof m && [400, 422].includes(e.status) && S(!1), h(_(e));
+		});
 	}
-	async function O() {
-		if (m && !u) {
-			d(!0);
-			try {
-				let t = await C("/api/v1/jobs/" + encodeURIComponent(m.job_id));
-				if (t.job_id !== m.job_id || t.run_id !== e) throw Error("Unexpected job receipt.");
-				t.status === "succeeded" ? i() : (h(t), t.error && p(t.error.message));
-			} catch (e) {
-				p(A(e));
-			} finally {
-				d(!1);
-			}
-		}
+	function A() {
+		if (y) return g(async () => {
+			let t = await u("/api/v1/jobs/" + encodeURIComponent(y.job_id));
+			if (t.job_id !== y.job_id || t.run_id !== e) throw Error("Unexpected job receipt.");
+			t.status === "succeeded" ? i() : (b(t), t.error && h(t.error.message));
+		});
 	}
-	let k = S && /* @__PURE__ */ c("p", { children: [
+	let j = D && /* @__PURE__ */ c("p", { children: [
 		n,
 		" of ",
-		S.required,
+		D.required,
 		" approvals recorded."
 	] });
-	if (S && (!b || b.recorded_approved !== null || !S.approvers.includes(b.actor_id))) {
-		let e = b ? b.recorded_approved === null ? "This gate is assigned to other approvers." : b.recorded_approved ? "Your approval is recorded." : "Your rejection is recorded." : "Checking your vote…";
+	if (D && (!T || T.recorded_approved !== null || !D.approvers.includes(T.actor_id))) {
+		let e = T ? T.recorded_approved === null ? "This gate is assigned to other approvers." : T.recorded_approved ? "Your approval is recorded." : "Your rejection is recorded." : "Checking your vote…";
 		return /* @__PURE__ */ c("section", {
 			class: "studio-approval",
 			children: [
 				/* @__PURE__ */ c("h3", { children: r.title }),
-				k,
+				j,
 				f ? /* @__PURE__ */ c("p", {
 					role: "alert",
 					children: [
@@ -711,28 +708,28 @@ function ne({ runId: e, sequence: t, votesRecorded: n, node: r, onDecided: i }) 
 	return /* @__PURE__ */ c("form", {
 		class: "studio-approval",
 		onSubmit: (e) => {
-			e.preventDefault(), T(e.submitter?.value !== "reject");
+			e.preventDefault(), k(e.submitter?.value !== "reject");
 		},
 		children: [
 			/* @__PURE__ */ c("h3", { children: r.title }),
-			k,
-			a && v === null && /* @__PURE__ */ c("button", {
+			j,
+			a && C === null && /* @__PURE__ */ c("button", {
 				type: "button",
-				disabled: u || g,
-				onClick: () => y(w(!1)),
+				disabled: d || x,
+				onClick: () => w(O(!1)),
 				children: "Edit form as JSON"
 			}),
-			v !== null && /* @__PURE__ */ c("label", { children: ["Approval form JSON", /* @__PURE__ */ c("textarea", {
-				value: v,
-				disabled: u || g,
-				onInput: (e) => y(e.currentTarget.value)
+			C !== null && /* @__PURE__ */ c("label", { children: ["Approval form JSON", /* @__PURE__ */ c("textarea", {
+				value: C,
+				disabled: d || x,
+				onInput: (e) => w(e.currentTarget.value)
 			})] }),
-			v === null && Object.entries(a?.properties || {}).map(([e, t]) => {
+			C === null && Object.entries(a?.properties || {}).map(([e, t]) => {
 				let n = t.type === "boolean" ? ["true", "false"] : t.enum?.map((e) => typeof e == "string" ? e : JSON.stringify(e)), r = {
 					"aria-label": t.title || e,
 					value: Object.hasOwn(o, e) ? o[e] : "",
 					required: t.type !== "string" && a?.required?.includes(e),
-					disabled: u || g || !!m
+					disabled: d || x || !!y
 				}, i = (t) => l({
 					...o,
 					[e]: t
@@ -759,26 +756,26 @@ function ne({ runId: e, sequence: t, votesRecorded: n, node: r, onDecided: i }) 
 			/* @__PURE__ */ c("div", {
 				class: "studio-viewbar",
 				children: [/* @__PURE__ */ c("button", {
-					disabled: u || g || !!m,
+					disabled: d || x || !!y,
 					type: "submit",
 					value: "approve",
 					children: "Approve"
 				}), /* @__PURE__ */ c("button", {
-					disabled: u || g || !!m,
+					disabled: d || x || !!y,
 					type: "submit",
 					value: "reject",
 					children: "Reject"
 				})]
 			}),
-			m && /* @__PURE__ */ c("p", { children: [
-				m.status,
+			y && /* @__PURE__ */ c("p", { children: [
+				y.status,
 				" · ",
-				m.job_id,
+				y.job_id,
 				" ",
 				/* @__PURE__ */ c("button", {
 					type: "button",
-					disabled: u,
-					onClick: O,
+					disabled: d,
+					onClick: A,
 					children: "Check decision"
 				})
 			] }),
@@ -787,7 +784,7 @@ function ne({ runId: e, sequence: t, votesRecorded: n, node: r, onDecided: i }) 
 				children: [
 					f,
 					" ",
-					g && /* @__PURE__ */ c("button", {
+					x && /* @__PURE__ */ c("button", {
 						type: "button",
 						onClick: i,
 						children: "Review current run"
@@ -883,7 +880,7 @@ function X(t, r) {
 		change: l
 	};
 }
-function re({ entries: t, columns: r, choose: i }) {
+function ie({ entries: t, columns: r, choose: i }) {
 	let a = e(i);
 	return a.current = i, n(() => /* @__PURE__ */ c("table", { children: [/* @__PURE__ */ c("thead", { children: /* @__PURE__ */ c("tr", { children: r.map((e) => /* @__PURE__ */ c("th", { children: e.replaceAll("_", " ") }, e)) }) }), /* @__PURE__ */ c("tbody", { children: t.map(({ row: e, key: t, values: n }) => /* @__PURE__ */ c("tr", { children: n.map((t, n) => /* @__PURE__ */ c("td", { children: n ? t : /* @__PURE__ */ c("button", {
 		onClick: () => a.current(e),
@@ -925,42 +922,42 @@ var Z = {
 		field: "",
 		columns: []
 	}
-}, ie = [
+}, ae = [
 	"dispatch_id",
 	"status",
 	"completed_at",
 	"run_id"
 ];
-function ae({ path: e, title: t }) {
+function oe({ path: e, title: t }) {
 	let [n, r] = s("Checking…");
-	return V([e], r, (t, n) => {
-		n(C(e, void 0, t), (e) => r(e.status));
+	return B([e], r, (t, n) => {
+		n(u(e, void 0, t), (e) => r(e.status));
 	}), /* @__PURE__ */ c("p", { children: [
 		t,
 		" · ",
 		n
 	] });
 }
-var oe = [];
+var se = [];
 function Q(n, r) {
-	let [i, a] = s(null), o = i?.path === n ? i : null, [c, l] = s(!1), [u, d] = s(""), f = e(null);
-	t(() => () => f.current?.abort(), []);
-	async function p(e, t) {
-		f.current?.abort();
+	let [i, a] = s(null), o = i?.path === n ? i : null, [c, l] = s(!1), [d, f] = s(""), p = e(null);
+	t(() => () => p.current?.abort(), []);
+	async function m(e, t) {
+		p.current?.abort();
 		let n = new AbortController();
-		f.current = n, l(!0), d("");
+		p.current = n, l(!0), f("");
 		try {
 			let r = await e(n.signal);
 			n.signal.aborted || t(r);
 		} catch (e) {
-			n.signal.aborted || d(A(e));
+			n.signal.aborted || f(_(e));
 		} finally {
 			n.signal.aborted || l(!1);
 		}
 	}
-	function m(e = "") {
+	function h(e = "") {
 		let t = e ? (n.includes("?") ? "&" : "?") + "cursor=" + encodeURIComponent(e) : "";
-		return p((e) => C(n + t, void 0, e), (t) => {
+		return m((e) => u(n + t, void 0, e), (t) => {
 			let i = r ? t[r] : [];
 			if (!Array.isArray(i)) throw Error("Unexpected service projection.");
 			a((r) => ({
@@ -970,26 +967,26 @@ function Q(n, r) {
 			}));
 		});
 	}
-	function h() {
-		a(null), m();
+	function g() {
+		a(null), h();
 	}
 	return {
 		page: o?.page,
-		rows: o?.rows ?? oe,
+		rows: o?.rows ?? se,
 		busy: c,
-		error: u,
-		setError: d,
-		run: p,
-		load: m,
-		reset: h
+		error: d,
+		setError: f,
+		run: m,
+		load: h,
+		reset: g
 	};
 }
-function se({ openRun: e, role: n }) {
-	let [r, i] = s("versions"), [a, o] = s(null), [l, u] = s(0), d = Z[r], { page: f, rows: p, busy: m, error: h, setError: g, load: _, reset: v } = Q(d.path, d.field), { entries: y, change: b } = X(p, d.columns);
+function ce({ openRun: e, role: n }) {
+	let [r, i] = s("versions"), [a, o] = s(null), [l, d] = s(0), f = Z[r], { page: p, rows: m, busy: h, error: v, setError: y, load: b, reset: x } = Q(f.path, f.field), { entries: S, change: C } = X(m, f.columns);
 	t(() => {
-		o(null), v();
+		o(null), x();
 	}, [r, l]);
-	function x(t) {
+	function w(t) {
 		r === "runs" ? e(H(t, "run_id")) : o(t);
 	}
 	return /* @__PURE__ */ c("section", {
@@ -1004,16 +1001,16 @@ function se({ openRun: e, role: n }) {
 						change: i
 					}),
 					/* @__PURE__ */ c("button", {
-						disabled: m,
-						onClick: () => u((e) => e + 1),
+						disabled: h,
+						onClick: () => d((e) => e + 1),
 						children: "Reload"
 					}),
 					/* @__PURE__ */ c("button", {
 						onClick: async () => {
 							try {
-								k("skill2workflow-support-bundle.json", await C("/api/v1/support-bundle"));
+								g("skill2workflow-support-bundle.json", await u("/api/v1/support-bundle"));
 							} catch (e) {
-								g(A(e));
+								y(_(e));
 							}
 						},
 						children: "Download support bundle"
@@ -1022,91 +1019,84 @@ function se({ openRun: e, role: n }) {
 			}),
 			/* @__PURE__ */ c(Y, {
 				label: "Filter service records",
-				change: b
+				change: C
 			}),
-			h && /* @__PURE__ */ c("p", {
+			v && /* @__PURE__ */ c("p", {
 				role: "alert",
-				children: h
+				children: v
 			}),
-			f?.window && /* @__PURE__ */ c("p", { children: [
-				p.length,
+			p?.window && /* @__PURE__ */ c("p", { children: [
+				m.length,
 				" loaded of ",
-				f.window.total,
-				f.window.truncated || f.window.has_more ? " · bounded window" : ""
+				p.window.total,
+				p.window.truncated || p.window.has_more ? " · bounded window" : ""
 			] }),
 			r === "readiness" ? /* @__PURE__ */ c("div", { children: [
-				/* @__PURE__ */ c(ae, {
+				/* @__PURE__ */ c(oe, {
 					path: "/healthz",
 					title: "Service health"
 				}),
-				/* @__PURE__ */ c(ae, {
+				/* @__PURE__ */ c(oe, {
 					path: "/readyz",
 					title: "Service readiness"
 				}),
-				f && /* @__PURE__ */ c(J, { data: f })
-			] }, l) : /* @__PURE__ */ c(re, {
-				entries: y,
+				p && /* @__PURE__ */ c(J, { data: p })
+			] }, l) : /* @__PURE__ */ c(ie, {
+				entries: S,
 				columns: Z[r].columns,
-				choose: x
+				choose: w
 			}),
-			f?.window?.next_cursor && /* @__PURE__ */ c("button", {
-				disabled: m,
-				onClick: () => _(f.window.next_cursor),
+			p?.window?.next_cursor && /* @__PURE__ */ c("button", {
+				disabled: h,
+				onClick: () => b(p.window.next_cursor),
 				children: "Load older records"
 			}),
-			f && a && r === "versions" && /* @__PURE__ */ c(ce, {
+			p && a && r === "versions" && /* @__PURE__ */ c(le, {
 				role: n,
 				row: a,
-				complete: !f?.window?.truncated && !f?.window?.has_more,
-				versions: p,
+				complete: !p?.window?.truncated && !p?.window?.has_more,
+				versions: m,
 				openRun: e,
-				refresh: () => u((e) => e + 1)
+				refresh: () => d((e) => e + 1)
 			}, H(a, "workflow_id") + ":" + H(a, "version")),
-			f && a && r === "schedules" && /* @__PURE__ */ c(le, {
+			p && a && r === "schedules" && /* @__PURE__ */ c(ue, {
 				mayReview: n === "admin",
 				schedule: H(a, "schedule_id")
 			}, H(a, "schedule_id")),
-			f && a && r === "audit" && /* @__PURE__ */ c(J, { data: a })
+			p && a && r === "audit" && /* @__PURE__ */ c(J, { data: a })
 		]
 	});
 }
-function ce({ role: n, row: i, versions: a, complete: o, openRun: l, refresh: u }) {
-	let d = H(i, "workflow_id"), f = H(i, "version"), p = encodeURIComponent(d) + "/" + encodeURIComponent(f), [m, h] = s("{}"), [g, _] = s(""), [v, y] = s(""), [b, x] = s(null), [S, w] = s(!1), [E, D] = s(""), [O, k] = s(!1), j = e(new AbortController()), [M, P] = s(""), F = e(crypto.randomUUID()), [I, L] = s("");
-	t(() => () => j.current.abort(), []);
-	async function R(e) {
-		if (!O) {
-			k(!0), y(""), D("");
-			try {
-				let t, n = (e, t) => C(e, t, j.current.signal);
-				if (e === "explain" && (t = await n("/api/v1/workflow-explanations/" + p)), e === "compare" && (t = await n("/api/v1/workflow-diffs/" + p + "/" + encodeURIComponent(g))), e === "check" && (t = await T("/api/v1/workflow-preflights/" + p, {}, m, j.current.signal), j.current.signal.aborted || w(t.ready === !0)), e === "trigger" && (t = await T("/api/v1/triggers/" + p + "?wait_ms=3000", {
-					source: "live-ui",
-					idempotency_key: F.current
-				}, m, j.current.signal), j.current.signal.aborted || (typeof t.job_id == "string" ? L(t.job_id) : typeof t.run_id == "string" && P(t.run_id), w(!1))), e === "job") {
-					if (t = await n("/api/v1/jobs/" + encodeURIComponent(I)), t.job_id !== I || t.operation !== "trigger") throw Error("Unexpected trigger job.");
-					!j.current.signal.aborted && t.status === "succeeded" && (P(String(t.run_id)), L(""));
-				}
-				if (e === "promote" || e === "deprecate") {
-					let t = a.find((e) => e.workflow_id === d && Array.isArray(e.aliases) && e.aliases.includes("production"));
-					if (e === "promote" && !t && !o) throw Error("Refresh a complete registry before changing the production alias.");
-					await n("/api/v1/workflow-" + (e === "promote" ? "promotions" : "deprecations"), {
-						workflow_id: d,
-						version: f,
-						...e === "promote" ? {
-							alias: "production",
-							expected_current_version: t?.version || ""
-						} : {
-							expected_checksum: i.checksum,
-							expected_aliases: i.aliases
-						}
-					}), j.current.signal.aborted || u();
-				}
-				j.current.signal.aborted || x(t);
-			} catch (e) {
-				j.current.signal.aborted || y(A(e));
-			} finally {
-				j.current.signal.aborted || k(!1);
+function le({ role: t, row: n, versions: i, complete: a, openRun: o, refresh: l }) {
+	let d = H(n, "workflow_id"), p = H(n, "version"), m = encodeURIComponent(d) + "/" + encodeURIComponent(p), [h, g] = s("{}"), [_, y] = s(""), [b, x] = s(null), { busy: S, error: C, setError: w, perform: T, signal: E } = v(), [D, O] = s(!1), [k, A] = s(""), [j, M] = s(""), ee = e(crypto.randomUUID()), [P, F] = s("");
+	function I(e) {
+		return T(async () => {
+			w(""), A("");
+			let t, r = (e, t) => u(e, t, E);
+			if (e === "explain" && (t = await r("/api/v1/workflow-explanations/" + m)), e === "compare" && (t = await r("/api/v1/workflow-diffs/" + m + "/" + encodeURIComponent(_))), e === "check" && (t = await f("/api/v1/workflow-preflights/" + m, {}, h, E), E.aborted || O(t.ready === !0)), e === "trigger" && (t = await f("/api/v1/triggers/" + m + "?wait_ms=3000", {
+				source: "live-ui",
+				idempotency_key: ee.current
+			}, h, E), E.aborted || (typeof t.job_id == "string" ? F(t.job_id) : typeof t.run_id == "string" && M(t.run_id), O(!1))), e === "job") {
+				if (t = await r("/api/v1/jobs/" + encodeURIComponent(P)), t.job_id !== P || t.operation !== "trigger") throw Error("Unexpected trigger job.");
+				!E.aborted && t.status === "succeeded" && (M(String(t.run_id)), F(""));
 			}
-		}
+			if (e === "promote" || e === "deprecate") {
+				let t = i.find((e) => e.workflow_id === d && Array.isArray(e.aliases) && e.aliases.includes("production"));
+				if (e === "promote" && !t && !a) throw Error("Refresh a complete registry before changing the production alias.");
+				await r("/api/v1/workflow-" + (e === "promote" ? "promotions" : "deprecations"), {
+					workflow_id: d,
+					version: p,
+					...e === "promote" ? {
+						alias: "production",
+						expected_current_version: t?.version || ""
+					} : {
+						expected_checksum: n.checksum,
+						expected_aliases: n.aliases
+					}
+				}), E.aborted || l();
+			}
+			E.aborted || x(t);
+		});
 	}
 	return /* @__PURE__ */ c("article", {
 		class: "studio-operator",
@@ -1114,120 +1104,120 @@ function ce({ role: n, row: i, versions: a, complete: o, openRun: l, refresh: u 
 			/* @__PURE__ */ c("h3", { children: [
 				d,
 				" · ",
-				f
+				p
 			] }),
 			/* @__PURE__ */ c("fieldset", {
-				disabled: O,
+				disabled: S,
 				children: [
 					/* @__PURE__ */ c("button", {
-						onClick: () => R("explain"),
+						onClick: () => I("explain"),
 						children: "Review workflow plan"
 					}),
 					/* @__PURE__ */ c("label", { children: ["Compare to", /* @__PURE__ */ c(N, {
-						value: g,
-						change: _,
+						value: _,
+						change: y,
 						placeholder: "Select version",
-						options: a.filter((e) => e.workflow_id === d && e.version !== f).map((e) => H(e, "version"))
+						options: i.filter((e) => e.workflow_id === d && e.version !== p).map((e) => H(e, "version"))
 					})] }),
 					/* @__PURE__ */ c("button", {
-						disabled: !g,
-						onClick: () => R("compare"),
+						disabled: !_,
+						onClick: () => I("compare"),
 						children: "Compare versions"
 					}),
 					/* @__PURE__ */ c("label", { children: ["Trigger input JSON", /* @__PURE__ */ c("textarea", {
-						value: m,
+						value: h,
 						onInput: (e) => {
-							h(e.currentTarget.value), w(!1), D(""), P(""), L(""), x(null), F.current = crypto.randomUUID();
+							g(e.currentTarget.value), O(!1), A(""), M(""), F(""), x(null), ee.current = crypto.randomUUID();
 						}
 					})] }),
 					/* @__PURE__ */ c("button", {
-						onClick: () => R("check"),
+						onClick: () => I("check"),
 						children: "Check trigger input"
 					}),
-					(n === "admin" || n === "operator") && /* @__PURE__ */ c("button", {
-						disabled: !S,
-						onClick: () => D("trigger"),
+					(t === "admin" || t === "operator") && /* @__PURE__ */ c("button", {
+						disabled: !D,
+						onClick: () => A("trigger"),
 						children: "Start run"
 					}),
-					I && /* @__PURE__ */ c("button", {
-						onClick: () => R("job"),
+					P && /* @__PURE__ */ c("button", {
+						onClick: () => I("job"),
 						children: "Check trigger job"
 					}),
-					M && /* @__PURE__ */ c("button", {
-						onClick: () => l(M),
+					j && /* @__PURE__ */ c("button", {
+						onClick: () => o(j),
 						children: "Review started run"
 					}),
-					n === "admin" && i.status === "published" && /* @__PURE__ */ c(r, { children: [/* @__PURE__ */ c("button", {
-						onClick: () => D("promote"),
+					t === "admin" && n.status === "published" && /* @__PURE__ */ c(r, { children: [/* @__PURE__ */ c("button", {
+						onClick: () => A("promote"),
 						children: "Promote to production"
 					}), /* @__PURE__ */ c("button", {
-						onClick: () => D("deprecate"),
+						onClick: () => A("deprecate"),
 						children: "Deprecate version"
 					})] }),
-					E && /* @__PURE__ */ c("div", {
+					k && /* @__PURE__ */ c("div", {
 						role: "group",
 						children: [
 							/* @__PURE__ */ c("p", { children: [
-								E,
+								k,
 								" · ",
 								d,
 								"@",
-								f
+								p
 							] }),
 							/* @__PURE__ */ c("button", {
-								onClick: () => R(E),
-								children: ["Confirm ", E]
+								onClick: () => I(k),
+								children: ["Confirm ", k]
 							}),
 							/* @__PURE__ */ c("button", {
-								onClick: () => D(""),
+								onClick: () => A(""),
 								children: "Keep existing state"
 							})
 						]
 					})
 				]
 			}),
-			v && /* @__PURE__ */ c("p", {
+			C && /* @__PURE__ */ c("p", {
 				role: "alert",
-				children: v
+				children: C
 			}),
 			b != null && /* @__PURE__ */ c(J, { data: b })
 		]
 	});
 }
-function le({ schedule: e, mayReview: t }) {
-	let [i, a] = s(null), [o, l] = s("no_conclusion"), [u, d] = s(!1), { page: f, rows: p, busy: m, error: h, load: g, run: _ } = Q("/api/v1/recurring-schedules/" + encodeURIComponent(e) + "/dispatch-pages?max_items=100", "dispatches");
-	function v() {
-		i && (d(!1), _((e) => C("/api/v1/recurring-schedule-dispatches/" + encodeURIComponent(H(i, "dispatch_id")) + "/review", {
+function ue({ schedule: e, mayReview: t }) {
+	let [i, a] = s(null), [o, l] = s("no_conclusion"), [d, f] = s(!1), { page: p, rows: m, busy: h, error: g, load: _, run: v } = Q("/api/v1/recurring-schedules/" + encodeURIComponent(e) + "/dispatch-pages?max_items=100", "dispatches");
+	function y() {
+		i && (f(!1), v((e) => u("/api/v1/recurring-schedule-dispatches/" + encodeURIComponent(H(i, "dispatch_id")) + "/review", {
 			expected_completed_at: i.completed_at,
 			outcome: o
 		}, e), () => {
-			a(null), g();
+			a(null), _();
 		}));
 	}
-	let y = n(() => U(p, ie)(""), [p]);
+	let b = n(() => U(m, ae)(""), [m]);
 	return /* @__PURE__ */ c("article", {
 		class: "studio-operator",
 		children: [
 			/* @__PURE__ */ c("h3", { children: e }),
 			/* @__PURE__ */ c("button", {
-				disabled: m,
-				onClick: () => g(),
+				disabled: h,
+				onClick: () => _(),
 				children: "Load dispatch evidence"
 			}),
-			f && /* @__PURE__ */ c(re, {
-				entries: y,
-				columns: ie,
+			p && /* @__PURE__ */ c(ie, {
+				entries: b,
+				columns: ae,
 				choose: (e) => {
-					a(e), d(!1);
+					a(e), f(!1);
 				}
 			}),
-			f?.window?.next_cursor && /* @__PURE__ */ c("button", {
-				disabled: m,
-				onClick: () => g(f.window.next_cursor),
+			p?.window?.next_cursor && /* @__PURE__ */ c("button", {
+				disabled: h,
+				onClick: () => _(p.window.next_cursor),
 				children: "Load older dispatches"
 			}),
 			i && /* @__PURE__ */ c(r, { children: [/* @__PURE__ */ c(J, { data: i }), t && i.status === "uncertain" && /* @__PURE__ */ c("fieldset", {
-				disabled: m,
+				disabled: h,
 				children: [
 					/* @__PURE__ */ c("label", { children: ["Review outcome", /* @__PURE__ */ c(N, {
 						value: o,
@@ -1237,22 +1227,22 @@ function le({ schedule: e, mayReview: t }) {
 							"effect_not_observed"
 						],
 						change: (e) => {
-							l(e), d(!1);
+							l(e), f(!1);
 						}
 					})] }),
 					/* @__PURE__ */ c("button", {
-						onClick: () => d(!0),
+						onClick: () => f(!0),
 						children: "Record review"
 					}),
-					u && /* @__PURE__ */ c("button", {
-						onClick: v,
+					d && /* @__PURE__ */ c("button", {
+						onClick: y,
 						children: ["Confirm review for ", H(i, "dispatch_id")]
 					})
 				]
 			})] }),
-			h && /* @__PURE__ */ c("p", {
+			g && /* @__PURE__ */ c("p", {
 				role: "alert",
-				children: h
+				children: g
 			})
 		]
 	});
@@ -1291,22 +1281,22 @@ var $ = {
 			"edge_count_delta"
 		]
 	}
-}, ue = {
+}, de = {
 	workflow_count: "Workflow versions",
 	run_count: "Runs",
 	audit_event_count: "Audit events",
 	connector_count: "Connectors"
-}, de = Object.keys(ue);
-function fe(e) {
+}, fe = Object.keys(de);
+function pe(e) {
 	if (!e || typeof e != "object") throw Error("Choose a control-plane snapshot.");
 	let t = e;
-	if (t.schema_version !== "skill2workflow-control-snapshot-0.1.0" || !t.summary || typeof t.summary != "object" || de.some((e) => {
+	if (t.schema_version !== "skill2workflow-control-snapshot-0.1.0" || !t.summary || typeof t.summary != "object" || fe.some((e) => {
 		let n = t.summary[e];
 		return typeof n != "number" || !Number.isSafeInteger(n) || n < 0;
 	}) || !t.operator_insights || Object.keys($).some((e) => !Array.isArray(t[e]) || t[e].some((e) => !e || typeof e != "object" || Array.isArray(e)))) throw Error("Unrecognized control-plane snapshot.");
 	return t;
 }
-function pe({ snapshot: e, openRun: r }) {
+function me({ snapshot: e, openRun: r }) {
 	let [i, a] = s("runs"), [o, l] = s(null);
 	t(() => l(null), [e, i]);
 	let { columns: u } = $[i], d = e[i], f = e.window?.[i], { entries: p, change: m } = X(d, u), h = n(() => JSON.stringify({
@@ -1316,7 +1306,7 @@ function pe({ snapshot: e, openRun: r }) {
 	return /* @__PURE__ */ c("section", { children: [
 		/* @__PURE__ */ c("dl", {
 			class: "studio-stats",
-			children: de.map((t) => /* @__PURE__ */ c("div", { children: [/* @__PURE__ */ c("dt", { children: ue[t] }), /* @__PURE__ */ c("dd", { children: e.summary[t] })] }, t))
+			children: fe.map((t) => /* @__PURE__ */ c("div", { children: [/* @__PURE__ */ c("dt", { children: de[t] }), /* @__PURE__ */ c("dd", { children: e.summary[t] })] }, t))
 		}),
 		/* @__PURE__ */ c("div", {
 			class: "studio-viewbar",
@@ -1340,7 +1330,7 @@ function pe({ snapshot: e, openRun: r }) {
 		] }),
 		/* @__PURE__ */ c("div", {
 			class: "studio-table",
-			children: /* @__PURE__ */ c(re, {
+			children: /* @__PURE__ */ c(ie, {
 				entries: p,
 				columns: u,
 				choose: (e) => i === "runs" && r ? r(H(e, "run_id")) : l(e)
@@ -1350,66 +1340,66 @@ function pe({ snapshot: e, openRun: r }) {
 	] });
 }
 // src/monitor.tsx
-function me({ role: t }) {
-	let [r, i] = s(null), [a, o] = s(null), [l, u] = s(null), [d, f] = s(""), [p, m] = s(null), [h, g] = s([]), [_, v] = s(0), [y, b] = s(""), [x, w] = s("live"), [T, E] = s(!1), D = x === "live", [O, k] = s(null), j = e(0), P = x === "file" ? O : l;
-	V([_, x], b, (e, t) => {
-		x !== "file" && (b(""), t(C(D ? "/api/v1/control-snapshot" : "../examples/control-plane-snapshot.json", void 0, e), (e) => u(fe(e))));
-	}), V([
-		d,
-		_,
+function he({ role: t }) {
+	let [r, i] = s(null), [a, o] = s(null), [l, d] = s(null), [f, p] = s(""), [m, h] = s(null), [g, v] = s([]), [y, b] = s(0), [x, S] = s(""), [C, w] = s("live"), [T, E] = s(!1), D = C === "live", [O, k] = s(null), A = e(0), M = C === "file" ? O : l;
+	B([y, C], S, (e, t) => {
+		C !== "file" && (S(""), t(u(D ? "/api/v1/control-snapshot" : "../examples/control-plane-snapshot.json", void 0, e), (e) => d(pe(e))));
+	}), B([
+		f,
+		y,
 		D
-	], b, (e, t) => {
-		if (m(null), i(null), o(null), g([]), !d || !D) return;
+	], S, (e, t) => {
+		if (h(null), i(null), o(null), v([]), !f || !D) return;
 		let n = 0;
 		function r() {
 			let t = ++n;
-			C("/api/v1/runs/" + encodeURIComponent(d) + "/approval", void 0, e).then((r) => {
-				if (r.run_id !== d) throw Error("Approval belongs to another run.");
+			u("/api/v1/runs/" + encodeURIComponent(f) + "/approval", void 0, e).then((r) => {
+				if (r.run_id !== f) throw Error("Approval belongs to another run.");
 				!e.aborted && t === n && o(r.gate);
 			}).catch((r) => {
-				!e.aborted && t === n && b(A(r));
+				!e.aborted && t === n && S(_(r));
 			});
 		}
-		t(C("/runs/" + encodeURIComponent(d), void 0, e), async (n) => {
-			m(n), g(n.events), n.run.status === "waiting" && r();
+		t(u("/runs/" + encodeURIComponent(f), void 0, e), async (n) => {
+			h(n), v(n.events), n.run.status === "waiting" && r();
 			let { workflow_id: a, workflow_version: o } = n.run;
-			t(C("/api/v1/workflow-definitions/" + encodeURIComponent(a) + "/" + encodeURIComponent(o), void 0, e), i), [
+			t(u("/api/v1/workflow-definitions/" + encodeURIComponent(a) + "/" + encodeURIComponent(o), void 0, e), i), [
 				"completed",
 				"failed",
 				"cancelled",
 				"interrupted"
-			].includes(n.run.status) || await M(d, n.events.at(-1)?.sequence || 0, e, (t) => !e.aborted && (g((e) => [...e.slice(-99), t]), t.type === "gate_vote_recorded" && r(), ![
+			].includes(n.run.status) || await ee(f, n.events.at(-1)?.sequence || 0, e, (t) => !e.aborted && (v((e) => [...e.slice(-99), t]), t.type === "gate_vote_recorded" && r(), ![
 				"run_completed",
 				"run_failed",
 				"run_cancelled",
 				"run_interrupted",
 				"human_gate_waiting",
 				"human_gate_resumed"
-			].includes(t.type) || (v((e) => e + 1), !1)));
+			].includes(t.type) || (b((e) => e + 1), !1)));
 		});
 	});
-	function F(e) {
-		j.current++, w(e), u(null), f(""), E(!1), b("");
+	function P(e) {
+		A.current++, w(e), d(null), p(""), E(!1), S("");
 	}
-	async function R(e) {
-		F("file"), k(null);
-		let t = j.current;
+	async function F(e) {
+		P("file"), k(null);
+		let t = A.current;
 		try {
-			let n = await L(e, 8, "snapshot");
-			t === j.current && k(fe(JSON.parse(n)));
+			let n = await te(e, 8, "snapshot");
+			t === A.current && k(pe(JSON.parse(n)));
 		} catch (e) {
-			t === j.current && b(A(e));
+			t === A.current && S(_(e));
 		}
 	}
-	let z = n(() => P && /* @__PURE__ */ c(pe, {
-		snapshot: P,
-		openRun: D ? f : void 0
-	}), [P, D]), B = h.at(-1)?.node_id, ee = n(() => r && /* @__PURE__ */ c(S, {
+	let L = n(() => M && /* @__PURE__ */ c(me, {
+		snapshot: M,
+		openRun: D ? p : void 0
+	}), [M, D]), R = g.at(-1)?.node_id, z = n(() => r && /* @__PURE__ */ c(j, {
 		workflow: r,
 		selected: "",
 		onSelect: () => {},
-		active: B
-	}), [r, B]);
+		active: R
+	}), [r, R]);
 	return /* @__PURE__ */ c("section", {
 		class: "studio-monitor",
 		children: [
@@ -1417,114 +1407,109 @@ function me({ role: t }) {
 				/* @__PURE__ */ c("h2", { children: "Control plane" }),
 				/* @__PURE__ */ c(N, {
 					"aria-label": "Snapshot source",
-					value: x,
-					change: F,
+					value: C,
+					change: P,
 					options: [
 						["live", "Live service"],
 						["sample", "Example snapshot"],
 						["file", "Local file"]
 					]
 				}),
-				x === "file" ? /* @__PURE__ */ c(I, {
+				C === "file" ? /* @__PURE__ */ c(I, {
 					label: "Open snapshot",
-					open: R
+					open: F
 				}) : /* @__PURE__ */ c("button", {
-					onClick: () => v((e) => e + 1),
+					onClick: () => b((e) => e + 1),
 					children: "Refresh"
 				}),
 				D && /* @__PURE__ */ c("button", {
 					onClick: () => {
-						f(""), E(!T);
+						p(""), E(!T);
 					},
 					children: T ? "View snapshot" : "Operator tools"
 				})
 			] }),
-			y && /* @__PURE__ */ c("p", {
+			x && /* @__PURE__ */ c("p", {
 				role: "alert",
-				children: y
+				children: x
 			}),
-			D && T ? /* @__PURE__ */ c(se, {
+			D && T ? /* @__PURE__ */ c(ce, {
 				role: t,
 				openRun: (e) => {
-					E(!1), f(e);
+					E(!1), p(e);
 				}
-			}) : z,
-			D && p?.run.run_id === d && p && /* @__PURE__ */ c("article", { children: [
-				/* @__PURE__ */ c("header", { children: [/* @__PURE__ */ c("h3", { children: p.run.run_id }), /* @__PURE__ */ c("span", { children: p.run.status })] }),
-				p.run.status === "waiting" && a && t !== "admin" && t !== "approver" && /* @__PURE__ */ c("p", { children: [a.node.title, " · Waiting for approval"] }),
-				p.run.status === "waiting" && a && (t === "admin" || t === "approver") && /* @__PURE__ */ c(ne, {
-					runId: d,
+			}) : L,
+			D && m?.run.run_id === f && m && /* @__PURE__ */ c("article", { children: [
+				/* @__PURE__ */ c("header", { children: [/* @__PURE__ */ c("h3", { children: m.run.run_id }), /* @__PURE__ */ c("span", { children: m.run.status })] }),
+				m.run.status === "waiting" && a && t !== "admin" && t !== "approver" && /* @__PURE__ */ c("p", { children: [a.node.title, " · Waiting for approval"] }),
+				m.run.status === "waiting" && a && (t === "admin" || t === "approver") && /* @__PURE__ */ c(V, {
+					runId: f,
 					node: a.node,
 					votesRecorded: a.votes_recorded,
 					sequence: a.expected_waiting_sequence,
-					onDecided: () => v((e) => e + 1)
-				}, d + ":" + a.node.id + ":" + a.expected_waiting_sequence),
+					onDecided: () => b((e) => e + 1)
+				}, f + ":" + a.node.id + ":" + a.expected_waiting_sequence),
 				(t === "admin" || t === "operator") && [
 					"waiting",
 					"running",
 					"created"
-				].includes(p.run.status) && /* @__PURE__ */ c(he, {
-					id: d,
-					onReview: () => v((e) => e + 1)
-				}, d + ":" + _),
-				ee,
-				/* @__PURE__ */ c("ol", { children: h.map((e) => /* @__PURE__ */ c("li", { children: [
+				].includes(m.run.status) && /* @__PURE__ */ c(ge, {
+					id: f,
+					onReview: () => b((e) => e + 1)
+				}, f + ":" + y),
+				z,
+				/* @__PURE__ */ c("ol", { children: g.map((e) => /* @__PURE__ */ c("li", { children: [
 					e.type,
 					" · ",
-					e.node_id || p.run.workflow_id
+					e.node_id || m.run.workflow_id
 				] }, e.sequence)) })
 			] })
 		]
 	});
 }
-function he({ id: n, onReview: i }) {
-	let [a, o] = s(!1), [l, u] = s(!1), [d, f] = s(""), p = e(new AbortController());
-	t(() => () => p.current.abort(), []);
-	async function m() {
-		if (!l) {
-			u(!0);
-			try {
-				let e = await C("/runs/" + encodeURIComponent(n) + "/cancel", {}, p.current.signal);
-				if (e.run_id !== n || !e.status) throw Error("Cancellation unconfirmed.");
-				p.current.signal.aborted || i();
-			} catch (e) {
-				p.current.signal.aborted || f(A(e));
-			}
-		}
+function ge({ id: e, onReview: t }) {
+	let [n, i] = s(!1), [a, o] = s(!1), { error: l, perform: d, signal: f } = v();
+	function p() {
+		if (!a) return d(async () => {
+			o(!0);
+			let n = await u("/runs/" + encodeURIComponent(e) + "/cancel", {}, f);
+			if (n.run_id !== e || !n.status) throw Error("Cancellation unconfirmed.");
+			f.aborted || t();
+		});
 	}
-	return /* @__PURE__ */ c("section", { children: [a ? /* @__PURE__ */ c(r, { children: [
+	return /* @__PURE__ */ c("section", { children: [n ? /* @__PURE__ */ c(r, { children: [
 		/* @__PURE__ */ c("p", { children: [
 			"Request cancellation of ",
-			n,
+			e,
 			"?"
 		] }),
 		/* @__PURE__ */ c("button", {
-			disabled: l,
-			onClick: m,
+			disabled: a,
+			onClick: p,
 			children: "Confirm cancellation"
 		}),
 		/* @__PURE__ */ c("button", {
-			disabled: l,
-			onClick: () => o(!1),
+			disabled: a,
+			onClick: () => i(!1),
 			children: "Keep running"
 		})
 	] }) : /* @__PURE__ */ c("button", {
-		onClick: () => o(!0),
+		onClick: () => i(!0),
 		children: "Cancel run"
-	}), d && /* @__PURE__ */ c("p", {
+	}), l && /* @__PURE__ */ c("p", {
 		role: "alert",
 		children: [
-			d,
+			l,
 			" ",
 			/* @__PURE__ */ c("button", {
-				onClick: i,
+				onClick: t,
 				children: "Refresh run"
 			})
 		]
 	})] });
 }
 // src/source.tsx
-function ge({ value: e, draft: t, change: i, apply: a, report: o, source: s, busy: l }) {
+function _e({ value: e, draft: t, change: i, apply: a, report: o, source: s, busy: l }) {
 	let u = n(() => JSON.stringify(e, null, 2), [e]), d = t === null || l;
 	return /* @__PURE__ */ c(r, { children: [/* @__PURE__ */ c("textarea", {
 		"aria-label": s ? "Workflow DSL source" : "Node JSON",
@@ -1540,9 +1525,9 @@ function ge({ value: e, draft: t, change: i, apply: a, report: o, source: s, bus
 			disabled: d,
 			onClick: () => {
 				try {
-					a(R(t)), i(null);
+					a(L(t)), i(null);
 				} catch (e) {
-					o(A(e));
+					o(_(e));
 				}
 			},
 			children: s ? "Apply source" : "Apply"
@@ -1556,96 +1541,93 @@ function ge({ value: e, draft: t, change: i, apply: a, report: o, source: s, bus
 	})] });
 }
 // src/workspace.tsx
-function _e() {
+function ve() {
 	let [i, a] = s(() => {
 		let e = new URLSearchParams(window.location.search).get("view");
 		return e === "inspector" ? "Source" : e === "control" ? "Control plane" : "Topology";
-	}), [o, l] = s(null), [u, f] = s(""), [p, g] = s("step"), [y, b] = s(!1), [x, w] = s(null), [E, D] = s(""), [O, k] = s(""), [j, M] = s(null), [P, R] = s(null), [z, ne] = s(!1), [H, U] = s("{}"), [W, G] = s(null), [K, q] = s(null), J = i === "Control plane" || P !== null;
-	V([J], () => q(null), (e, t) => {
-		J && t(C("/api/v1/workspace-access", void 0, e), (e) => q(e.role));
+	}), [o, l] = s(null), [d, p] = s(""), [m, h] = s("step"), [g, y] = s(!1), [x, S] = s(null), [T, O] = s(""), { busy: k, error: A, setError: M, perform: ee } = v(), [P, L] = s(null), [R, V] = s(null), [H, U] = s("{}"), [W, G] = s(null), [K, q] = s(null), J = i === "Control plane" || R !== null;
+	B([J], () => q(null), (e, t) => {
+		J && t(u("/api/v1/workspace-access", void 0, e), (e) => q(e.role));
 	});
-	let Y = e(0), [X, re] = s("0.1.0"), Z = o?.nodes.find((e) => e.id === u), ie = n(() => o?.nodes.map((e) => [e.id, e.title + " · " + e.id]) ?? [], [o?.nodes]), ae = i !== "Control plane";
-	V([ae, o], k, (e, t) => {
-		if (!ae || o) return;
+	let Y = e(0), [X, ie] = s("0.1.0"), Z = o?.nodes.find((e) => e.id === d), ae = n(() => o?.nodes.map((e) => [e.id, e.title + " · " + e.id]) ?? [], [o?.nodes]), oe = i !== "Control plane";
+	B([oe, o], M, (e, t) => {
+		if (!oe || o) return;
 		let n = Y.current;
-		t(ee("approval-flow", e), (e) => {
-			Y.current === n && (l(e), f(e.entry));
+		t(ne("approval-flow", e), (e) => {
+			Y.current === n && (l(e), p(e.entry));
 		});
 	});
-	function oe(e) {
-		Q(e), b(!1), f(e.entry), w(null), U("{}");
+	function se(e) {
+		Q(e), y(!1), p(e.entry), S(null), U("{}");
 	}
 	function Q(e) {
-		Y.current++, l(e), b(!0), R(null), M(null), D(""), G(null), k("");
+		Y.current++, l(e), y(!0), V(null), L(null), O(""), G(null), M("");
 	}
-	function se(e) {
-		z || i === e || (x === null ? (a(e), k(""), D("")) : k("Apply or discard the pending edits first."));
+	function ce(e) {
+		k || i === e || (x === null ? (a(e), M(""), O("")) : M("Apply or discard the pending edits first."));
 	}
 	t(() => {
 		let e = (e) => {
-			(y || x !== null) && (e.preventDefault(), e.returnValue = "");
+			(g || x !== null) && (e.preventDefault(), e.returnValue = "");
 		};
 		return window.addEventListener("beforeunload", e), () => window.removeEventListener("beforeunload", e);
-	}, [y, x]), V([i, o], k, (e, t) => {
+	}, [g, x]), B([i, o], M, (e, t) => {
 		if (i !== "Topology" || !o) return;
 		let n = setTimeout(() => {
-			t(C("/api/v1/workflow-validations", { workflow: o }, e), M);
+			t(u("/api/v1/workflow-validations", { workflow: o }, e), L);
 		}, 240);
 		return () => clearTimeout(n);
 	});
-	async function ce(e) {
-		if (!o || z || x !== null) return;
+	function le(e) {
+		if (!o || x !== null) return;
 		let t = Y.current;
-		ne(!0), k(""), D("");
-		try {
-			if (e === "preview") {
-				let e = await T("/api/v1/draft-input-preflights", {
+		return ee(async () => {
+			if (M(""), O(""), e === "preview") {
+				let e = await f("/api/v1/draft-input-preflights", {
 					workflow: o,
 					...X === "0.1.0" ? {} : { report_version: X }
 				}, H);
 				t === Y.current && G(e);
 			} else if (e === "review") {
-				if (!(await C("/api/v1/workflow-release-preflights", { workflow: o })).document_valid) throw Error("Release preflight rejected this draft.");
-				let e = await C("/api/v1/workflow-release-target-reviews", { workflow: o });
+				if (!(await u("/api/v1/workflow-release-preflights", { workflow: o })).document_valid) throw Error("Release preflight rejected this draft.");
+				let e = await u("/api/v1/workflow-release-target-reviews", { workflow: o });
 				if (t === Y.current) {
 					if (e.workflow?.id !== o.workflow.id || e.workflow.version !== o.workflow.version || !e.publication_ready || !/^[a-f0-9]{64}$/.test(e.candidate_checksum)) throw Error("This version cannot be published to the selected target.");
-					R(e);
+					V(e);
 				}
-			} else if (P && t === Y.current) {
-				R(null);
-				let e = await C("/api/v1/workflow-releases", {
+			} else if (R && t === Y.current) {
+				V(null);
+				let e = await u("/api/v1/workflow-releases", {
 					workflow: o,
-					expected_candidate_checksum: P.candidate_checksum
+					expected_candidate_checksum: R.candidate_checksum
 				});
-				if (e.status !== "published" || e.checksum !== P.candidate_checksum) throw Error("Publication outcome could not be confirmed. Refresh the registry before retrying.");
-				D("Published " + o.workflow.id + "@" + o.workflow.version);
+				if (e.status !== "published" || e.checksum !== R.candidate_checksum) throw Error("Publication outcome could not be confirmed. Refresh the registry before retrying.");
+				O("Published " + o.workflow.id + "@" + o.workflow.version);
 			}
-		} catch (e) {
-			t === Y.current && k(A(e));
-		} finally {
-			ne(!1);
-		}
-	}
-	function le(e) {
-		x === null ? f(e) : k("Apply or discard the pending node configuration.");
-	}
-	function $(e, t, n) {
-		if (o && x === null && !z) try {
-			Q(_(o, e, t, n));
-		} catch (e) {
-			k(A(e));
-		}
+		}, (e) => {
+			t === Y.current && M(_(e));
+		});
 	}
 	function ue(e) {
+		x === null ? p(e) : M("Apply or discard the pending node configuration.");
+	}
+	function $(e, t, n) {
+		if (o && x === null && !k) try {
+			Q(E(o, e, t, n));
+		} catch (e) {
+			M(_(e));
+		}
+	}
+	function de(e) {
 		let t = e;
 		if (!t || t.id !== Z?.id || typeof t.title != "string" || typeof t.type != "string") throw Error("Keep the current node ID and provide a title and type.");
-		Q(h(o, t));
+		Q(w(o, t));
 	}
-	let de = {
+	let fe = {
 		draft: x,
-		change: w,
-		report: k,
-		busy: z
+		change: S,
+		report: M,
+		busy: k
 	};
 	return /* @__PURE__ */ c(r, { children: [
 		/* @__PURE__ */ c("nav", {
@@ -1656,33 +1638,33 @@ function _e() {
 				"Source",
 				"Control plane"
 			].map((e) => /* @__PURE__ */ c("button", {
-				disabled: z,
+				disabled: k,
 				"aria-current": i === e ? "page" : void 0,
-				onClick: () => se(e),
+				onClick: () => ce(e),
 				children: e
 			}, e))
 		}),
-		O && /* @__PURE__ */ c("div", {
+		A && /* @__PURE__ */ c("div", {
 			class: "studio-alert",
 			role: "alert",
-			children: O
+			children: A
 		}),
-		i === "Control plane" && /* @__PURE__ */ c(me, { role: K }),
+		i === "Control plane" && /* @__PURE__ */ c(he, { role: K }),
 		i === "Source" && o && /* @__PURE__ */ c("section", {
 			class: "studio-source",
-			children: [/* @__PURE__ */ c("h2", { children: "Workflow DSL" }), /* @__PURE__ */ c(ge, {
-				...de,
+			children: [/* @__PURE__ */ c("h2", { children: "Workflow DSL" }), /* @__PURE__ */ c(_e, {
+				...fe,
 				source: !0,
 				value: o,
-				apply: (e) => Q(B(e))
+				apply: (e) => Q(z(e))
 			})]
 		}),
-		i === "Topology" && /* @__PURE__ */ c(te, {
+		i === "Topology" && /* @__PURE__ */ c(re, {
 			workflow: o,
-			dirty: y,
-			disabled: z || x !== null,
-			onLoad: oe,
-			onSave: () => b(!1)
+			dirty: g,
+			disabled: k || x !== null,
+			onLoad: se,
+			onSave: () => y(!1)
 		}),
 		i === "Topology" && o && /* @__PURE__ */ c("main", {
 			class: "studio",
@@ -1691,7 +1673,7 @@ function _e() {
 				/* @__PURE__ */ c("span", { children: o.workflow.version }),
 				/* @__PURE__ */ c("output", {
 					"aria-live": "polite",
-					children: j ? j.valid ? "Valid DSL" : j.errors.length + " validation issues" : "Checking…"
+					children: P ? P.valid ? "Valid DSL" : P.errors.length + " validation issues" : "Checking…"
 				})
 			] }), /* @__PURE__ */ c("div", {
 				class: "studio-workspace",
@@ -1703,30 +1685,30 @@ function _e() {
 							children: [
 								/* @__PURE__ */ c("label", { children: ["DSL version", /* @__PURE__ */ c(N, {
 									value: o.schema_version,
-									disabled: z || x !== null,
+									disabled: k || x !== null,
 									options: Object.keys(F),
 									change: (e) => {
 										Q({
 											...o,
 											schema_version: e
-										}), g("step");
+										}), h("step");
 									}
 								})] }),
 								/* @__PURE__ */ c(N, {
 									"aria-label": "New node type",
-									value: p,
-									change: g,
+									value: m,
+									change: h,
 									options: F[o.schema_version] ?? []
 								}),
 								/* @__PURE__ */ c("button", {
-									disabled: z || x !== null,
+									disabled: k || x !== null,
 									onClick: () => {
 										if (o.nodes.length >= 1e3) {
-											k("The canvas supports up to 1,000 nodes.");
+											M("The canvas supports up to 1,000 nodes.");
 											return;
 										}
-										let [e, t] = m(o, p);
-										Q(e), f(t);
+										let [e, t] = C(o, m);
+										Q(e), p(t);
 									},
 									children: "Add node"
 								}),
@@ -1735,7 +1717,7 @@ function _e() {
 									" ",
 									/* @__PURE__ */ c(N, {
 										value: o.entry,
-										disabled: z || x !== null,
+										disabled: k || x !== null,
 										placeholder: "Select entry",
 										options: o.nodes.map((e) => [e.id, e.title]),
 										change: (e) => Q({
@@ -1746,15 +1728,15 @@ function _e() {
 								] })
 							]
 						}),
-						/* @__PURE__ */ c(S, {
+						/* @__PURE__ */ c(j, {
 							workflow: o,
-							selected: u,
-							onSelect: le,
+							selected: d,
+							onSelect: ue,
 							onWire: $
 						}),
-						j && !j.valid && /* @__PURE__ */ c("ul", {
+						P && !P.valid && /* @__PURE__ */ c("ul", {
 							class: "studio-issues",
-							children: j.errors.map((e, t) => /* @__PURE__ */ c("li", { children: [e.node_index != null && `Node ${e.node_index + 1} · `, e.code] }, t))
+							children: P.errors.map((e, t) => /* @__PURE__ */ c("li", { children: [e.node_index != null && `Node ${e.node_index + 1} · `, e.code] }, t))
 						})
 					]
 				}), /* @__PURE__ */ c("aside", {
@@ -1763,30 +1745,30 @@ function _e() {
 						Z && /* @__PURE__ */ c("section", { children: [
 							/* @__PURE__ */ c("header", { children: [/* @__PURE__ */ c("h2", { children: Z.title }), /* @__PURE__ */ c("code", { children: Z.type })] }),
 							/* @__PURE__ */ c("label", { children: ["Title", /* @__PURE__ */ c("input", {
-								disabled: z || x !== null,
+								disabled: k || x !== null,
 								value: Z.title,
-								onInput: (e) => Q(h(o, {
+								onInput: (e) => Q(w(o, {
 									...Z,
 									title: e.currentTarget.value
 								}))
 							})] }),
-							d(Z).map(([e, t]) => /* @__PURE__ */ c("label", { children: [e, /* @__PURE__ */ c(N, {
+							b(Z).map(([e, t]) => /* @__PURE__ */ c("label", { children: [e, /* @__PURE__ */ c(N, {
 								"aria-label": e + " target",
 								value: t,
-								disabled: z || x !== null,
+								disabled: k || x !== null,
 								placeholder: "Disconnected",
-								options: ie,
+								options: ae,
 								change: (t) => $(Z.id, e, t)
 							})] }, e)),
-							/* @__PURE__ */ c("details", { children: [/* @__PURE__ */ c("summary", { children: "Node configuration" }), /* @__PURE__ */ c(ge, {
-								...de,
+							/* @__PURE__ */ c("details", { children: [/* @__PURE__ */ c("summary", { children: "Node configuration" }), /* @__PURE__ */ c(_e, {
+								...fe,
 								value: Z,
-								apply: ue
+								apply: de
 							})] }),
 							/* @__PURE__ */ c("button", {
-								disabled: z || x !== null,
+								disabled: k || x !== null,
 								onClick: () => {
-									Q(v(o, Z.id)), f("");
+									Q(D(o, Z.id)), p("");
 								},
 								children: "Delete node"
 							})
@@ -1802,7 +1784,7 @@ function _e() {
 									["0.3.0", "HTTP requests"]
 								],
 								change: (e) => {
-									re(e), G(null);
+									ie(e), G(null);
 								}
 							})] }),
 							/* @__PURE__ */ c("label", { children: ["Test input", /* @__PURE__ */ c("textarea", {
@@ -1813,47 +1795,47 @@ function _e() {
 							})] }),
 							/* @__PURE__ */ c(I, {
 								label: "Open input JSON",
-								disabled: z,
+								disabled: k,
 								open: async (e) => {
 									let t = Y.current;
 									try {
-										let n = await L(e, 1, "JSON input");
+										let n = await te(e, 1, "JSON input");
 										t === Y.current && (U(n), G(null));
 									} catch (e) {
-										t === Y.current && k(A(e));
+										t === Y.current && M(_(e));
 									}
 								}
 							}),
 							/* @__PURE__ */ c("button", {
-								disabled: z || !j?.valid || x !== null,
-								onClick: () => ce("preview"),
+								disabled: k || !P?.valid || x !== null,
+								onClick: () => le("preview"),
 								children: "Check input"
 							}),
 							W != null && /* @__PURE__ */ c("pre", { children: JSON.stringify(W, null, 2) })
 						] }),
 						/* @__PURE__ */ c("section", { children: [
 							/* @__PURE__ */ c("h2", { children: "Publication" }),
-							P ? /* @__PURE__ */ c(r, { children: [
+							R ? /* @__PURE__ */ c(r, { children: [
 								/* @__PURE__ */ c("p", { children: [
-									P.workflow.id,
+									R.workflow.id,
 									"@",
-									P.workflow.version,
+									R.workflow.version,
 									" ·",
 									" ",
-									P.target.state
+									R.target.state
 								] }),
-								/* @__PURE__ */ c("code", { children: P.candidate_checksum }),
+								/* @__PURE__ */ c("code", { children: R.candidate_checksum }),
 								K === "admin" && /* @__PURE__ */ c("button", {
-									disabled: z,
-									onClick: () => ce("publish"),
+									disabled: k,
+									onClick: () => le("publish"),
 									children: "Publish this version"
 								})
 							] }) : /* @__PURE__ */ c("button", {
-								disabled: z || x !== null || !j?.valid,
-								onClick: () => ce("review"),
+								disabled: k || x !== null || !P?.valid,
+								onClick: () => le("review"),
 								children: "Review publication"
 							}),
-							/* @__PURE__ */ c("output", { children: E })
+							/* @__PURE__ */ c("output", { children: T })
 						] })
 					]
 				})]
@@ -1861,5 +1843,5 @@ function _e() {
 		})
 	] });
 }
-var ve = document.getElementById("workflow-workspace");
-ve && l(/* @__PURE__ */ c(_e, {}), ve);
+var ye = document.getElementById("workflow-workspace");
+ye && l(/* @__PURE__ */ c(ve, {}), ye);

@@ -1,4 +1,5 @@
-import { useEffect, useState, useRef, useMemo } from "preact/hooks";
+import { useAction } from "./use-action";
+import { useState, useRef, useMemo } from "preact/hooks";
 import {
   message,
   request,
@@ -201,25 +202,21 @@ export function Monitor({ role }: { role: import("./client").WorkspaceRole }) {
 
 function CancelRun({ id, onReview }: { id: string; onReview: () => void }) {
   const [confirm, setConfirm] = useState(false),
-    [attempted, setAttempted] = useState(false),
-    [error, setError] = useState("");
-  const abort = useRef(new AbortController());
-  useEffect(() => () => abort.current.abort(), []);
-  async function cancel() {
+    [attempted, setAttempted] = useState(false);
+  const { error, perform, signal } = useAction();
+  function cancel() {
     if (attempted) return;
-    setAttempted(true);
-    try {
+    return perform(async () => {
+      setAttempted(true);
       const result = await request<{ run_id: string; status: string }>(
         "/runs/" + encodeURIComponent(id) + "/cancel",
         {},
-        abort.current.signal,
+        signal,
       );
       if (result.run_id !== id || !result.status)
         throw Error("Cancellation unconfirmed.");
-      if (!abort.current.signal.aborted) onReview();
-    } catch (e) {
-      if (!abort.current.signal.aborted) setError(message(e));
-    }
+      if (!signal.aborted) onReview();
+    });
   }
   return (
     <section>

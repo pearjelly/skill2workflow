@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.executor import LocalExecutor
-from skill2workflow.service import serve_runtime_service
 from skill2workflow.storage import ExecutionFencedError
+from tests.support.runtime import serving_entry
 from tests.support.storage_layout import split_layout
 from tests.test_http_json_admission import _post
 from tests.test_service import AUTH_TOKEN, _service_config
@@ -105,62 +105,52 @@ class ApprovalConcurrencyTests(TestCase):
             control = LocalControlPlane(config.state_dir, storage='sqlite')
             control.publish_workflow(_workflow())
             waiting = control.run_published_workflow('workflow_concurrent_approval', '0.1.0')
-            ready, holder = threading.Event(), {}
-            service_thread = threading.Thread(target=serve_runtime_service, kwargs={
-                'config': config,
-                'ready_callback': lambda instance: (holder.update(service=instance), ready.set()),
-            }, daemon=True)
-            service_thread.start()
-            entered, release, outcome = threading.Event(), threading.Event(), {}
-            request_thread = None
-            try:
-                self.assertTrue(ready.wait(3))
-                instance, runtime = holder['service'], _RecordingRuntime()
-                instance.control_plane.executor.connector_runtime = runtime
-                original_resume = instance.control_plane.executor.resume
+            with serving_entry(config, ready_timeout=3) as (instance, _):
+                entered, release, outcome = threading.Event(), threading.Event(), {}
+                request_thread = None
+                try:
+                    runtime = _RecordingRuntime()
+                    instance.control_plane.executor.connector_runtime = runtime
+                    original_resume = instance.control_plane.executor.resume
 
-                def delay_first_request(*args, **kwargs):
-                    if not entered.is_set():
-                        entered.set()
-                        if not release.wait(3):
-                            raise AssertionError('synthetic HTTP handoff did not release')
-                    return original_resume(*args, **kwargs)
+                    def delay_first_request(*args, **kwargs):
+                        if not entered.is_set():
+                            entered.set()
+                            if not release.wait(3):
+                                raise AssertionError('synthetic HTTP handoff did not release')
+                        return original_resume(*args, **kwargs)
 
-                route = '/runs/{}/resume'.format(waiting['run_id'])
+                    route = '/runs/{}/resume'.format(waiting['run_id'])
 
-                def submit_old_request():
-                    try:
-                        outcome['response'] = _post(instance.server_address, route, '{"approved":true}', token=AUTH_TOKEN)
-                    except Exception as error:
-                        outcome['error'] = error
+                    def submit_old_request():
+                        try:
+                            outcome['response'] = _post(instance.server_address, route, '{"approved":true}', token=AUTH_TOKEN)
+                        except Exception as error:
+                            outcome['error'] = error
 
-                with patch.object(instance.control_plane.executor, 'resume', side_effect=delay_first_request):
-                    request_thread = threading.Thread(target=submit_old_request, daemon=True)
-                    request_thread.start()
-                    try:
-                        self.assertTrue(entered.wait(2))
-                        status, payload = _post(instance.server_address, route, '{"approved":true}', token=AUTH_TOKEN)
-                        self.assertEqual((status, payload['status']), (200, 'waiting'))
+                    with patch.object(instance.control_plane.executor, 'resume', side_effect=delay_first_request):
+                        request_thread = threading.Thread(target=submit_old_request, daemon=True)
+                        request_thread.start()
+                        try:
+                            self.assertTrue(entered.wait(2))
+                            status, payload = _post(instance.server_address, route, '{"approved":true}', token=AUTH_TOKEN)
+                            self.assertEqual((status, payload['status']), (200, 'waiting'))
+                            self.assertEqual(control.get_run(waiting['run_id'])['current_node'], 'gate_two')
+                        finally:
+                            release.set()
+                            request_thread.join(3)
+                        self.assertFalse(request_thread.is_alive())
+                        self.assertEqual(runtime.calls, ['effect_one'])
+                        self.assertEqual(outcome.get('response'), (409, {'error': 'run is not waiting'}))
                         self.assertEqual(control.get_run(waiting['run_id'])['current_node'], 'gate_two')
-                    finally:
-                        release.set()
+                        self.assertEqual(len(control.list_audit_events(run_id=waiting['run_id'], event_type='run_resumed')), 1)
+                        status, payload = _post(instance.server_address, route, '{"approved":false}', token=AUTH_TOKEN)
+                        self.assertEqual((status, payload['status']), (200, 'failed'))
+                        self.assertEqual(runtime.calls, ['effect_one'])
+                finally:
+                    release.set()
+                    if request_thread is not None:
                         request_thread.join(3)
-                    self.assertFalse(request_thread.is_alive())
-                    self.assertEqual(runtime.calls, ['effect_one'])
-                    self.assertEqual(outcome.get('response'), (409, {'error': 'run is not waiting'}))
-                    self.assertEqual(control.get_run(waiting['run_id'])['current_node'], 'gate_two')
-                    self.assertEqual(len(control.list_audit_events(run_id=waiting['run_id'], event_type='run_resumed')), 1)
-                    status, payload = _post(instance.server_address, route, '{"approved":false}', token=AUTH_TOKEN)
-                    self.assertEqual((status, payload['status']), (200, 'failed'))
-                    self.assertEqual(runtime.calls, ['effect_one'])
-            finally:
-                release.set()
-                if request_thread is not None:
-                    request_thread.join(3)
-                if 'service' in holder:
-                    holder['service'].begin_shutdown()
-                service_thread.join(3)
-                self.assertFalse(service_thread.is_alive())
 
     def test_supplied_resume_snapshot_is_copied_and_cannot_target_another_run(self):
         with TemporaryDirectory() as directory:
@@ -320,22 +310,9 @@ class ApprovalConcurrencyTests(TestCase):
     def test_service_maps_fenced_decision_to_existing_conflict_response(self):
         with TemporaryDirectory() as directory:
             config = _service_config(Path(directory))
-            ready, holder = threading.Event(), {}
-            thread = threading.Thread(target=serve_runtime_service, kwargs={
-                'config': config,
-                'ready_callback': lambda instance: (holder.update(service=instance), ready.set()),
-            }, daemon=True)
-            thread.start()
-            try:
-                self.assertTrue(ready.wait(3))
-                instance = holder['service']
+            with serving_entry(config, ready_timeout=3) as (instance, _):
                 with patch.object(instance.control_plane, 'resume_published_run',
                                   side_effect=ExecutionFencedError('execution ownership was fenced')):
                     status, payload = _post(instance.server_address, '/runs/run_concurrent/resume',
                                             '{"approved":true}', token=AUTH_TOKEN)
                 self.assertEqual((status, payload), (409, {'error': 'run is not waiting'}))
-            finally:
-                if 'service' in holder:
-                    holder['service'].begin_shutdown()
-                thread.join(3)
-                self.assertFalse(thread.is_alive())

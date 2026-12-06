@@ -26,10 +26,10 @@ from .schedules import RecurringScheduleStore
 from .input_schema import validate_trigger_input
 from .explain import MAX_WORKFLOW_EXPLANATION_BYTES, render_workflow_execution_notes
 from .preflight import (
-    HTTP_REQUEST_PREFLIGHT_ISSUES, _http_mapping_failure, _http_request_status, build_workflow_preflight,
+    HTTP_REQUEST_PREFLIGHT_ISSUES, _bounded_preflight_inputs, _http_mapping_failure, _http_request_status, _preflight_report,
     render_workflow_preflight_text,
 )
-from .triggers import MAX_TRIGGER_INPUT_BYTES, normalize_trigger_input
+from .triggers import MAX_TRIGGER_INPUT_BYTES, normalize_trigger_input_with_size
 
 
 QUICKSTART_RESULT_SCHEMA_VERSION = "skill2workflow-quickstart-result-0.1.0"
@@ -244,15 +244,14 @@ def _prepare_quickstart(root, *, host, port, skill_path, example_name, trigger_i
     workflow = compile_ir_to_workflow(
         parse_skill_text(skill_text, source_path="SKILL.md")
     )
-    if validate_workflow(workflow) or not _has_human_gate(workflow):
+    if validate_workflow(workflow) or not any(node["type"] == "human_gate" for node in workflow["nodes"]):
         raise ValueError(
             "quickstart SKILL must compile to a valid workflow with a human gate"
         )
     _require_pre_effect_gate(workflow)
     _require_configured_http_actions(workflow)
     try:
-        normalized_input = normalize_trigger_input({} if trigger_input is None else trigger_input)
-        json.dumps(normalized_input, ensure_ascii=False, allow_nan=False)
+        normalized_input, input_bytes = normalize_trigger_input_with_size({} if trigger_input is None else trigger_input)
     except (ValueError, TypeError, OverflowError, RecursionError) as error:
         raise ValueError(
             f"quickstart input must be a finite JSON object of at most {MAX_TRIGGER_INPUT_BYTES} UTF-8 bytes"
@@ -260,9 +259,9 @@ def _prepare_quickstart(root, *, host, port, skill_path, example_name, trigger_i
     if not dry_run:
         # Preserve existing value-free contract diagnostics for real admission.
         validate_trigger_input(workflow.get('input_schema'), normalized_input)
-    readiness = build_workflow_preflight(
-        workflow, normalized_input, input_present=trigger_input is not None
-    )
+    input_present = trigger_input is not None
+    nodes, effective_input = _bounded_preflight_inputs(workflow, normalized_input, input_present)
+    readiness = _preflight_report(workflow, nodes, effective_input, input_present=input_present, input_bytes=input_bytes)
     if readiness['ready']:
         _require_static_http_request_readiness(workflow)
         _require_http_mapping_values(workflow, normalized_input)
@@ -311,14 +310,6 @@ def _require_text_handoff_argument(argument: str, *, encoding: Optional[str] = N
 
 
 
-def _has_human_gate(workflow: Dict[str, object]) -> bool:
-    nodes = workflow.get("nodes")
-    return isinstance(nodes, list) and any(
-        isinstance(node, dict) and node.get("type") == "human_gate"
-        for node in nodes
-    )
-
-
 def _require_pre_effect_gate(workflow: Dict[str, object]) -> None:
     """Examine every initially executable path before provisioning the workspace."""
     from .gate_preview import before_next_gate
@@ -344,15 +335,20 @@ def _require_pre_effect_gate(workflow: Dict[str, object]) -> None:
 
 def _require_configured_http_actions(workflow: Dict[str, object]) -> None:
     """Refuse compiler-inferred HTTP placeholders before creating a workspace."""
-    for index, node in enumerate(workflow['nodes']):
-        connector = node.get('connector')
-        if (node.get('type') == 'tool_call' and isinstance(connector, dict)
-                and connector.get('id') == 'http'
+    for index, node, connector in _http_bindings(workflow):
+        if (node.get('type') == 'tool_call' and connector.get('id') == 'http'
                 and not isinstance(connector.get('request'), dict)):
             raise ValueError(
                 'quickstart SKILL contains an unconfigured HTTP action; use an explicit HTTP declaration. '
                 'Inferred shell commands are not executed. ' + source_field_hint(node, index, 'connector', 'request')
             )
+
+
+def _http_bindings(workflow):
+    for index, node in enumerate(workflow['nodes']):
+        connector = node.get('connector')
+        if isinstance(connector, dict) and connector.get('id') in ('http', 'http_assert'):
+            yield index, node, connector
 
 
 def _request_refusal(reason, node, index, *fields, mapping_index=None):
@@ -366,10 +362,8 @@ def _request_refusal(reason, node, index, *fields, mapping_index=None):
 
 def _require_static_http_request_readiness(workflow: Dict[str, object]) -> None:
     """Refuse deterministic request failures without changing the preview report."""
-    for index, node in enumerate(workflow['nodes']):
-        connector = node.get('connector')
-        if (node.get('type') != 'tool_call' or not isinstance(connector, dict)
-                or connector.get('id') not in ('http', 'http_assert')):
+    for index, node, connector in _http_bindings(workflow):
+        if node.get('type') != 'tool_call':
             continue
         status = _http_request_status(connector, None)
         if status == 'configured':
@@ -388,10 +382,7 @@ def _require_static_http_request_readiness(workflow: Dict[str, object]) -> None:
 
 def _require_http_mapping_values(workflow: Dict[str, object], value: Dict[str, object]) -> None:
     """Check deterministic input mapping failures without I/O or value copies."""
-    for index, node in enumerate(workflow['nodes']):
-        connector = node.get('connector')
-        if not isinstance(connector, dict) or connector.get('id') not in ('http', 'http_assert'):
-            continue
+    for index, node, connector in _http_bindings(workflow):
         request = connector.get('request')
         if not request or not request.get('input_mapping'):
             continue

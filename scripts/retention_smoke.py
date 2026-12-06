@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import sqlite3
@@ -30,7 +29,7 @@ from scripts.skill2workflow_testing.service import (
     stop_service,
     wait_until_ready as _wait_until_ready,
 )
-from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
+from scripts.skill2workflow_testing._smoke_workspace import run_evidence_drill
 from skill2workflow.schedules import RecurringScheduleStore
 from skill2workflow.state_layout import UNIFIED_DATABASE
 
@@ -40,10 +39,7 @@ PRIVATE_OLD_VALUE = "private-old-retention-payload-49382"
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-    return run_smoke_workspace_cli(ROOT, args.work_dir, kind='retention', exercise=_run_in_workspace)
+    return run_evidence_drill(argv, ROOT, __doc__, kind="retention", exercise=_run_in_workspace)
 
 
 def _run_in_workspace(work_dir: Path) -> dict:
@@ -87,9 +83,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
         _stop_service(retained_process)
 
     serialized_operation = applied.stdout + applied.stderr + blocked.stdout + blocked.stderr
-    evidence = {
-        "schema_version": "skill2workflow-retention-evidence-0.1.0",
-        "status": "passed",
+    return {
         "checks": {
             "active_service_blocked": (
                 blocked.returncode == 1
@@ -120,12 +114,6 @@ def _run_in_workspace(work_dir: Path) -> dict:
         )
         + int(applied_summary.get("preserved_claimed_dispatches", 0)),
     }
-    if not all(evidence["checks"].values()):
-        evidence["status"] = "failed"
-    (work_dir / "retention-smoke.json").write_text(
-        json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    return evidence
 
 
 def _populate(state_dir: Path) -> None:

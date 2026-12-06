@@ -14,6 +14,7 @@ from skill2workflow.control_plane import LocalControlPlane
 import skill2workflow
 from skill2workflow.service_client import ServiceActionError
 from skill2workflow.storage import SqliteControlStore
+from tests.support.http import recorded_action_posts
 from tests.http_fixtures import HTTPServer
 from tests.test_approval_review import _invoke
 from tests.test_http_json_admission import _runtime
@@ -132,63 +133,43 @@ class TriggerOutcomeRecoveryTests(TestCase):
                 self.assertEqual(emit.call_count, int(phase == 'output'))
 
     def test_effect_already_happened_before_receipt_storage_failure(self):
-        received = []
+        with recorded_action_posts(status=204) as (origin, received), TemporaryDirectory() as tmp:
+            config = _service_config(Path(tmp), http_allowed_origins=[origin])
+            control = LocalControlPlane(config.state_dir, storage='sqlite')
+            workflow = _workflow()
+            workflow['nodes'][0]['on_success'] = 'send'
+            workflow['nodes'].insert(1, {'id': 'send', 'type': 'tool_call', 'title': 'Send', 'on_success': 'end',
+                'connector': {'id': 'http', 'kind': 'http', 'request': {
+                    'url': origin + '/effect', 'method': 'POST', 'body': {'record': 'synthetic'}}}})
+            workflow['edges'] = [{'id': 'to_send', 'from': 'start', 'to': 'send'},
+                                 {'id': 'to_end', 'from': 'send', 'to': 'end'}]
+            control.publish_workflow(workflow)
+            with _runtime(config) as (host, port):
+                url = f'http://{host}:{port}'
+                args = _args(url, config.auth_token_file)
+                with patch.object(SqliteControlStore, 'complete_trigger_idempotency',
+                                  side_effect=OSError('private receipt storage error')):
+                    code, out, errors = _invoke(args + ['--require-ready-input'])
+                self.assertEqual((code, out), (1, ''))
+                self.assertIn('service unavailable', errors)
+                self.assertIn('Trigger outcome not confirmed', errors)
+                self.assertIn('--receipt-only', errors)
+                self.assertIn('--find-run', errors)
+                self.assertNotIn('private receipt storage error', errors)
+                self.assertNotIn(AUTH_TOKEN, errors)
+                self.assertEqual(received, [('/effect', {'record': 'synthetic'})])
 
-        class Receiver(BaseHTTPRequestHandler):
-            def do_POST(self):
-                body = self.rfile.read(int(self.headers['Content-Length']))
-                received.append((self.path, json.loads(body)))
-                self.send_response(204)
-                self.end_headers()
-
-            def log_message(self, *_args):
-                pass
-
-        with HTTPServer(('127.0.0.1', 0), Receiver) as receiver, TemporaryDirectory() as tmp:
-            thread = threading.Thread(target=receiver.serve_forever, daemon=True)
-            thread.start()
-            try:
-                origin = f'http://127.0.0.1:{receiver.server_port}'
-                config = _service_config(Path(tmp), http_allowed_origins=[origin])
-                control = LocalControlPlane(config.state_dir, storage='sqlite')
-                workflow = _workflow()
-                workflow['nodes'][0]['on_success'] = 'send'
-                workflow['nodes'].insert(1, {'id': 'send', 'type': 'tool_call', 'title': 'Send', 'on_success': 'end',
-                    'connector': {'id': 'http', 'kind': 'http', 'request': {
-                        'url': origin + '/effect', 'method': 'POST', 'body': {'record': 'synthetic'}}}})
-                workflow['edges'] = [{'id': 'to_send', 'from': 'start', 'to': 'send'},
-                                     {'id': 'to_end', 'from': 'send', 'to': 'end'}]
-                control.publish_workflow(workflow)
-                with _runtime(config) as (host, port):
-                    url = f'http://{host}:{port}'
-                    args = _args(url, config.auth_token_file)
-                    with patch.object(SqliteControlStore, 'complete_trigger_idempotency',
-                                      side_effect=OSError('private receipt storage error')):
-                        code, out, errors = _invoke(args + ['--require-ready-input'])
-                    self.assertEqual((code, out), (1, ''))
-                    self.assertIn('service unavailable', errors)
-                    self.assertIn('Trigger outcome not confirmed', errors)
-                    self.assertIn('--receipt-only', errors)
-                    self.assertIn('--find-run', errors)
-                    self.assertNotIn('private receipt storage error', errors)
-                    self.assertNotIn(AUTH_TOKEN, errors)
-                    self.assertEqual(received, [('/effect', {'record': 'synthetic'})])
-
-                    result = _post_json(url + '/webhooks/workflow_service/0.1.0', {
-                        'source': 'service-cli', 'idempotency_key': 'once-only', 'input': {}}, token=AUTH_TOKEN)
-                    self.assertEqual(result, (409, {'error': 'idempotency key has an unresolved outcome; '
-                                                           'inspect existing run and audit evidence before retrying'}))
-                    code, out, errors = _invoke(args + ['--receipt-only'])
-                    self.assertEqual((code, out, errors), (1, '', 'trigger receipt cannot be confirmed\n'))
-                    code, out, errors = _invoke(args + ['--find-run'])
-                    self.assertEqual((code, errors), (0, ''))
-                    self.assertEqual(json.loads(out)['run_id'], control.list_runs()[0]['run_id'])
-                    self.assertEqual(received, [('/effect', {'record': 'synthetic'})])
-                    self.assertEqual(len(control.list_runs()), 1)
-            finally:
-                receiver.shutdown()
-                thread.join(timeout=3)
-            self.assertFalse(thread.is_alive())
+                result = _post_json(url + '/webhooks/workflow_service/0.1.0', {
+                    'source': 'service-cli', 'idempotency_key': 'once-only', 'input': {}}, token=AUTH_TOKEN)
+                self.assertEqual(result, (409, {'error': 'idempotency key has an unresolved outcome; '
+                                                       'inspect existing run and audit evidence before retrying'}))
+                code, out, errors = _invoke(args + ['--receipt-only'])
+                self.assertEqual((code, out, errors), (1, '', 'trigger receipt cannot be confirmed\n'))
+                code, out, errors = _invoke(args + ['--find-run'])
+                self.assertEqual((code, errors), (0, ''))
+                self.assertEqual(json.loads(out)['run_id'], control.list_runs()[0]['run_id'])
+                self.assertEqual(received, [('/effect', {'record': 'synthetic'})])
+                self.assertEqual(len(control.list_runs()), 1)
 
     def test_cli_guides_ambiguous_submission_failures_without_followup_requests(self):
         args = _args('https://service.example', '/unused/token')

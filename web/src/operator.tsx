@@ -1,3 +1,4 @@
+import { useAction } from "./use-action";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { downloadJson, inputRequest, message, request, type WorkspaceRole } from "./client";
 
@@ -203,25 +204,20 @@ function Version({
     ref = encodeURIComponent(id) + "/" + encodeURIComponent(version);
   const [input, setInput] = useState("{}"),
     [target, setTarget] = useState(""),
-    [error, setError] = useState(""),
     [data, setData] = useState<unknown>(null);
+  const { busy, error, setError, perform, signal } = useAction();
   const [ready, setReady] = useState(false),
-    [pending, setPending] = useState(""),
-    [busy, setBusy] = useState(false);
-  const abort = useRef(new AbortController()),
-    [run, setRun] = useState("");
+    [pending, setPending] = useState("");
+  const [run, setRun] = useState("");
   const key = useRef(crypto.randomUUID());
   const [job, setJob] = useState("");
-  useEffect(() => () => abort.current.abort(), []);
-  async function act(action: string) {
-    if (busy) return;
-    setBusy(true);
-    setError("");
-    setPending("");
-    try {
+  function act(action: string) {
+    return perform(async () => {
+      setError("");
+      setPending("");
       let response;
       const post = (path: string, body?: unknown) =>
-        request<Row>(path, body, abort.current.signal);
+        request<Row>(path, body, signal);
       if (action === "explain")
         response = await post("/api/v1/workflow-explanations/" + ref);
       if (action === "compare")
@@ -233,18 +229,18 @@ function Version({
           "/api/v1/workflow-preflights/" + ref,
           {},
           input,
-          abort.current.signal,
+          signal,
         );
-        if (!abort.current.signal.aborted) setReady(response.ready === true);
+        if (!signal.aborted) setReady(response.ready === true);
       }
       if (action === "trigger") {
         response = await inputRequest<Row>(
           "/api/v1/triggers/" + ref + "?wait_ms=3000",
           { source: "live-ui", idempotency_key: key.current },
           input,
-          abort.current.signal,
+          signal,
         );
-        if (!abort.current.signal.aborted) {
+        if (!signal.aborted) {
           if (typeof response.job_id === "string") setJob(response.job_id);
           else if (typeof response.run_id === "string") setRun(response.run_id);
           setReady(false);
@@ -254,7 +250,7 @@ function Version({
         response = await post("/api/v1/jobs/" + encodeURIComponent(job));
         if (response.job_id !== job || response.operation !== "trigger")
           throw Error("Unexpected trigger job.");
-        if (!abort.current.signal.aborted && response.status === "succeeded") {
+        if (!signal.aborted && response.status === "succeeded") {
           setRun(String(response.run_id));
           setJob("");
         }
@@ -286,14 +282,10 @@ function Version({
                 expected_aliases: row.aliases,
               }),
         });
-        if (!abort.current.signal.aborted) refresh();
+        if (!signal.aborted) refresh();
       }
-      if (!abort.current.signal.aborted) setData(response);
-    } catch (e) {
-      if (!abort.current.signal.aborted) setError(message(e));
-    } finally {
-      if (!abort.current.signal.aborted) setBusy(false);
-    }
+      if (!signal.aborted) setData(response);
+    });
   }
   return (
     <article class="studio-operator">
