@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
+from .example_skills import EXAMPLE_WORKFLOW_NAMES
 from .api.authoring import AUTHORING_ROUTES, AuthoringRoutes
 from .security.safe_io import read_stable_regular_file
 from .service import read_service_bearer_token
@@ -26,26 +27,8 @@ UI_STATIC_FILES = frozenset({
     "web/assets/workspace.js", "web/assets/vendor.js", "web/assets/workspace.css", "web/assets/licenses.md",
     "web/control.html", "web/editor-json.js", "web/index.html",
     "examples/control-plane-snapshot.json",
-    "examples/workflows/approval-flow.litegraph.json",
-    "examples/workflows/approval-flow.workflow.json",
-    "examples/workflows/customer-service-escalation.litegraph.json",
-    "examples/workflows/customer-service-escalation.workflow.json",
-    "examples/workflows/http-connector.litegraph.json",
-    "examples/workflows/http-connector.workflow.json",
-    "examples/workflows/http-action-flow.litegraph.json",
-    "examples/workflows/http-action-flow.workflow.json",
-    "examples/workflows/http-operation-retry.litegraph.json",
-    "examples/workflows/http-operation-retry.workflow.json",
-    "examples/workflows/operations-analysis.litegraph.json",
-    "examples/workflows/operations-analysis.workflow.json",
-    "examples/workflows/risk-review.litegraph.json",
-    "examples/workflows/risk-review.workflow.json",
-    "examples/workflows/risk-routing.litegraph.json",
-    "examples/workflows/risk-routing.workflow.json",
-    "examples/workflows/sales-follow-up.litegraph.json",
-    "examples/workflows/sales-follow-up.workflow.json",
-    "examples/workflows/two-stage-http.litegraph.json",
-    "examples/workflows/two-stage-http.workflow.json",
+    *(f"examples/workflows/{name}.{kind}.json" for name in EXAMPLE_WORKFLOW_NAMES
+      for kind in ("workflow", "litegraph")),
 })
 _MAX_UI_ASSET_BYTES = 8 * 1024 * 1024
 
@@ -217,9 +200,12 @@ def serve_ui(
             for name, value in (headers or {}).items():
                 self.send_header(name, value)
             self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(body)
+            try:
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
 
     class NoReverseDns:
         def server_bind(self):

@@ -7,7 +7,7 @@ from urllib.parse import parse_qsl
 from .. import service as service_module
 from ..domain import resources
 from ..domain.requests import EMPTY_OBJECT, LEGACY_RESUME, LOOKUP
-from ..api.transport import admitted, bounded_json, projection
+from ..api.transport import admitted, bounded_json, projection, read_contract
 
 
 class RunRoutes:
@@ -114,20 +114,10 @@ class RunRoutes:
         except ValueError as error:
             self._send_json(400, {"error": str(error)})
 
-    def _handle_cancel(self, run_id: str):
-        execution_guard = self.runtime_service.scheduler.capture_execution_guard()
-        readiness_status, _ = self.runtime_service.readiness()
-        if readiness_status != 200:
-            self._send_json(503, {"error": "service is not ready"})
-            return
-        if not self._authenticate('run_cancel'):
-            return
+    @admitted(execution=True, audit="run_cancel")
+    def _handle_cancel(self, run_id: str, *, execution_guard):
         try:
-            body = service_module.read_request_body(self)
-            if not body:
-                raise ValueError("run cancellation body must be an empty JSON object")
-            payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=service_module.request_json_object)
-            EMPTY_OBJECT.parse(payload, "run cancellation body must be an empty JSON object")
+            read_contract(self, EMPTY_OBJECT, "run cancellation body must be an empty JSON object")
             with self.runtime_service.control_plane.executor.bind_execution_guard(execution_guard):
                 execution_guard()
                 cancel_queued = getattr(self, "_cancel_queued", None)
@@ -163,20 +153,10 @@ class RunRoutes:
             )
             self._send_json(status_code, {"error": str(error)})
 
-    def _handle_resume(self, run_id: str):
-        execution_guard = self.runtime_service.scheduler.capture_execution_guard()
-        readiness_status, _ = self.runtime_service.readiness()
-        if readiness_status != 200:
-            self._send_json(503, {"error": "service is not ready"})
-            return
-        if not self._authenticate('run_resume'):
-            return
+    @admitted(execution=True, audit="run_resume")
+    def _handle_resume(self, run_id: str, *, execution_guard):
         try:
-            body = service_module.read_request_body(self)
-            if not body:
-                raise ValueError("run resume body must contain approved boolean")
-            payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=service_module.request_json_object)
-            options = LEGACY_RESUME.parse(payload, "run resume body must contain approved boolean")
+            options = read_contract(self, LEGACY_RESUME, "run resume body must contain approved boolean")
             from ..api.identity import current_identity
             actor = current_identity().get("actor_id")
             if actor:
@@ -190,7 +170,7 @@ class RunRoutes:
             # its requested choice as though that choice was recorded.
             vote_recorded = any(e.get("type") == "gate_vote_recorded" and e.get("actor_id") == actor
                                 for e in state.get("events", [])[-1:]) if actor else False
-            if not vote_recorded and service_module.last_recorded_approval(state) is not payload["approved"]:
+            if not vote_recorded and service_module.last_recorded_approval(state) is not options["approved"]:
                 self._send_json(409, {"error": "requested decision not recorded; review the current gate"})
                 return
             self._send_json(
@@ -198,7 +178,7 @@ class RunRoutes:
                 {
                     "run_id": run_id,
                     "status": str(state["status"]),
-                    "approved": payload["approved"],
+                    "approved": options["approved"],
                 },
             )
         except FileNotFoundError:
@@ -244,9 +224,7 @@ class RunRoutes:
             self._send_json(405, {"error": f"{label} lookup requires POST"}, headers={"Allow": "POST"})
             return
         try:
-            body = service_module.read_request_body(self)
-            payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=service_module.request_json_object)
-            payload = LOOKUP.parse(payload, "invalid trigger lookup envelope")
+            payload = read_contract(self, LOOKUP, "invalid trigger lookup envelope")
             payload.update(workflow_id=parts[0], version=parts[1])
             lookup = (self.runtime_service.control_plane.lookup_trigger_run if find_run
                       else self.runtime_service.control_plane.lookup_trigger_receipt)

@@ -32,6 +32,36 @@ class ClientContractTests(TestCase):
                 with self.subTest(options=options), self.assertRaises(ServiceActionError):
                     sdk.read(AUDIT_EVENTS, **options)
 
+    def test_audit_page_checks_each_record_and_omitted_filters(self):
+        from skill2workflow.domain.resources import AUDIT_EVENTS
+        from tests.support.service_reports import audit_page
+        sdk = WorkflowClient("http://127.0.0.1", Path("unused"))
+        response = audit_page("run_a")
+        for options in ({"run_id": "run_a", "max_items": 10}, {**response["filters"], "max_items": 10}):
+            if "workflow_id" in options:
+                response["events"][0]["run_id"] = "run_other"
+            with self.subTest(options=options), patch("skill2workflow.client.operations._get_json", return_value=response):
+                with self.assertRaises(ServiceActionError):
+                    sdk.read(AUDIT_EVENTS, **options)
+
+    def test_last_run_page_keeps_the_filtered_total_after_a_cursor(self):
+        from tempfile import TemporaryDirectory
+        from skill2workflow.domain.resources import RUN_PAGE
+        from tests.support.runtime import serving
+        from tests.test_service import _service_config, _workflow
+        with TemporaryDirectory() as tmp, serving(_service_config(Path(tmp))) as runtime:
+            control = runtime.control_plane
+            control.publish_workflow(_workflow())
+            ids = {control.run_published_workflow("workflow_service", "0.1.0")["run_id"] for _ in range(2)}
+            sdk = WorkflowClient("http://127.0.0.1:" + str(runtime.server_address[1]), runtime.config.auth_token_file)
+            first = sdk.read(RUN_PAGE, status="completed", max_items=1)
+            last = sdk.read(RUN_PAGE, status="completed", max_items=1, cursor=first.window.next_cursor)
+            self.assertEqual(ids, {first.runs[0].run_id, last.runs[0].run_id})
+            self.assertTrue(first.window.has_more)
+            self.assertFalse(last.window.has_more)
+            self.assertEqual(last.window.total, 2)
+            self.assertIsNone(last.window.next_cursor)
+
     def test_dispatch_page_is_bound_to_requested_window_and_schedule(self):
         from skill2workflow.service_client import fetch_recurring_schedule_dispatch_page
         from tests.support.service_reports import dispatch_page
@@ -85,6 +115,10 @@ class ClientContractTests(TestCase):
 
     def test_openapi_uses_domain_types_without_reading_schema_files(self):
         from skill2workflow.api.app import create_app
+        from skill2workflow.domain.api import HTTP_RESPONSES
+        from skill2workflow.domain.requests import OPERATIONS
+        from skill2workflow.domain.resources import DISCOVERY
+        from skill2workflow.service_routes import ENDPOINTS
         app = create_app()
         with patch.object(Path, "read_bytes", side_effect=AssertionError("read static contract")):
             schema = app.openapi()
@@ -93,6 +127,8 @@ class ClientContractTests(TestCase):
         self.assertEqual(schema["paths"]["/healthz"]["get"]["security"], [])
         submit = schema["paths"]["/api/v1/triggers/{workflow_id}/{version}"]["post"]
         self.assertIn("wait_ms", {entry["name"] for entry in submit["parameters"]})
+        json_routes = set(HTTP_RESPONSES) | set(OPERATIONS) | {item.operation for item in DISCOVERY}
+        self.assertEqual(set(ENDPOINTS) - json_routes, {"metrics", "run_event_stream"})
         for path, methods in schema["paths"].items():
             for method, operation in methods.items():
                 if method in {"post", "put", "patch", "delete"}:
@@ -165,6 +201,18 @@ class ClientContractTests(TestCase):
         with patch.object(sdk, "_call", return_value=malformed), self.assertRaises(ServiceActionError) as caught:
             sdk.job(malformed["job_id"])
         self.assertNotIn("response-canary", str(caught.exception))
+
+    def test_durable_sdk_validates_the_representation_for_the_actual_http_status(self):
+        from tests.support.http import authenticated_peer, json_peer
+        from tests.test_service import AUTH_TOKEN
+        job = {"job_id": "job_" + "a" * 32, "operation": "trigger", "run_id": "run_test", "status": "queued"}
+        receipt = {"trigger_id": "trigger_example", "workflow_id": "example", "workflow_version": "2",
+                   "run_id": "run_test", "run_status": "completed", "source": "local-webhook",
+                   "idempotency_key": "", "input_keys": []}
+        for status, payload in ((200, job), (202, receipt)):
+            with self.subTest(status=status), authenticated_peer(json_peer("POST", payload, status=status), AUTH_TOKEN) as (url, token):
+                with self.assertRaises(ServiceActionError):
+                    WorkflowClient(url, token).trigger("example", "2", Trigger(), wait_ms=100)
 
     def test_trigger_receipt_binds_requested_version_and_allows_workflow_aliases(self):
         sdk = WorkflowClient("http://127.0.0.1", Path("unused"))

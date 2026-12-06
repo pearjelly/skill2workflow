@@ -7,7 +7,7 @@ from functools import wraps
 from .. import service as service_module
 from ..api.transport import admitted, bounded_json, projection
 from ..domain import resources
-from ..domain.requests import DISPATCH_REVIEW, SCHEDULE_WRITES
+from ..domain.requests import DISPATCH_REVIEW, OPERATIONS, SCHEDULE_ACTION, progress_timestamp, schedule_guards
 
 
 def _mutation_failure(operation, error):
@@ -33,7 +33,8 @@ def _mutation_failure(operation, error):
 
 
 def schedule_mutation(operation, required_body):
-    label = "recurring schedule " + operation
+    contract = SCHEDULE_ACTION if operation == "action" else OPERATIONS["recurring_schedule_" + operation]
+    label = contract.label
 
     def decorate(handler):
         @admitted(scheduler=True, audit="recurring_schedule_" + operation)
@@ -44,12 +45,11 @@ def schedule_mutation(operation, required_body):
                 payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=service_module.request_json_object) if body else None
                 message = label + " " + required_body
                 try:
-                    payload = SCHEDULE_WRITES[operation].parse(payload, message)
+                    payload = contract.request.parse(payload, message)
                 except ValueError:
                     raise service_module.WebhookError(message) from None
                 reply = handler(resource, *args, payload=payload, lease_guard=lease_guard, **route_parameters)
-                limit = getattr(service_module, "MAX_RECURRING_SCHEDULE_" + operation.upper() + "_RESPONSE_BYTES")
-                resource._send_bytes(200, bounded_json(reply, limit, label + " exceeds response limit"))
+                resource._send_bytes(200, bounded_json(reply, contract.byte_limit, label + " exceeds response limit"))
                 return
             except service_module.WebhookError as error:
                 status, message = error.status_code, str(error)
@@ -104,9 +104,8 @@ class ScheduleRoutes:
         definition, changed = self.runtime_service.scheduler.dispatcher.store.update_with_result(
             schedule_id,
             payload["schedule"],
-            expected_next_run_at=payload["expected_next_run_at"],
             lease_guard=lease_guard,
-            **service_module._schedule_edit_options(payload),
+            **schedule_guards(payload),
         )
         self.runtime_service.control_plane.record_recurring_schedule_definition_updated(
             schedule_id,
@@ -122,16 +121,15 @@ class ScheduleRoutes:
         """Patch schedule fields or repair only an unusable trigger key prefix."""
 
         store = self.runtime_service.scheduler.dispatcher.store
-        expected = payload["expected_next_run_at"]
-        options = service_module._schedule_edit_options(payload)
+        options = schedule_guards(payload)
         if "repair_key_prefix" in payload:
             definition, changed = store.repair_key_prefix_with_result(
-                schedule_id, payload["repair_key_prefix"], expected_next_run_at=expected,
+                schedule_id, payload["repair_key_prefix"],
                 lease_guard=lease_guard, **options,
             )
         else:
             definition, changed = store.patch_with_result(
-                schedule_id, payload["schedule"], expected_next_run_at=expected,
+                schedule_id, payload["schedule"],
                 lease_guard=lease_guard, **options,
             )
         self.runtime_service.control_plane.record_recurring_schedule_patched(
@@ -151,9 +149,8 @@ class ScheduleRoutes:
             raise service_module.WebhookError("recurring schedule delete body must contain expected_next_run_at and confirm")
         deleted = self.runtime_service.scheduler.dispatcher.store.delete_with_result(
             schedule_id,
-            expected_next_run_at=payload["expected_next_run_at"],
             lease_guard=lease_guard,
-            **service_module._schedule_revision_options(payload),
+            **schedule_guards(payload),
         )
         self.runtime_service.control_plane.record_recurring_schedule_deleted(
             schedule_id,
@@ -168,28 +165,13 @@ class ScheduleRoutes:
     def _handle_recurring_schedule_action(self, schedule_id: str, enabled: bool, *, payload, lease_guard):
         """Apply one authenticated, idempotent recurring-schedule state change."""
 
-        has_expected_next_run_at = "expected_next_run_at" in payload
-        expected_next_run_at = payload.get("expected_next_run_at")
-        if has_expected_next_run_at and (
-            not isinstance(expected_next_run_at, str)
-            or not expected_next_run_at
-            or len(expected_next_run_at) > 64
-            or any(
-                ord(char) < 0x20 or ord(char) == 0x7F
-                for char in expected_next_run_at
-            )
-        ):
-            raise ValueError(
-                "expected_next_run_at must be a non-empty timestamp"
-            )
-        state_kwargs = service_module._schedule_edit_options(payload)
-        if has_expected_next_run_at:
-            state_kwargs["expected_next_run_at"] = expected_next_run_at
+        if "expected_next_run_at" in payload:
+            progress_timestamp(payload["expected_next_run_at"])
         definition, changed = self.runtime_service.scheduler.dispatcher.store.set_enabled_with_result(
             schedule_id,
             enabled,
             lease_guard=lease_guard,
-            **state_kwargs,
+            **schedule_guards(payload),
         )
         self.runtime_service.control_plane.record_recurring_schedule_change(
             schedule_id,

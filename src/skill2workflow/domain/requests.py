@@ -2,25 +2,24 @@
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, ConfigDict, Field, TypeAdapter, ValidationError, WithJsonSchema, with_config
-from typing_extensions import NotRequired, TypedDict
+from pydantic import AfterValidator, Field, TypeAdapter, ValidationError, WithJsonSchema
+from typing_extensions import NotRequired
 
-from . import explanation_page, mutations, operations, reviews
-from .api import GraphDocument, Resume, Signal, Trigger
+from . import audit, explanation_page, mutations, operations, reviews, run_detail
+from .api import GraphDocument, RequestFields, Resume, Signal, Trigger
 from .inventory import Digest, Nonempty
 from .reviews import Yes
-from ..backup import MAX_BACKUP_LIST_ITEMS
+from .retention import BackupPolicy, RunRetentionPolicy
 from ..webhooks import MAX_REQUEST_BODY_BYTES
 from ..explain import MAX_WORKFLOW_EXPLANATION_BYTES
 from ..preflight import MAX_WORKFLOW_PREFLIGHT_BYTES, MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS
-from ..triggers import MAX_IDEMPOTENCY_KEY_BYTES, _IDEMPOTENCY_KEY_PATTERN
+from ..triggers import MAX_IDEMPOTENCY_KEY_BYTES, MAX_TRIGGER_RUN_REVIEW_BYTES, _IDEMPOTENCY_KEY_PATTERN
+from ..operational_readiness import MAX_WORKSPACE_READINESS_REQUEST_BYTES
 from ..control_plane import _WORKFLOW_ALIAS_PATTERN, MAX_EXPECTED_WAITING_SEQUENCE
-from ..schedules import DISPATCH_REVIEW_OUTCOMES, _RECURRING_REVISION, _RECURRING_UPDATE_OPERATION
-
-
-@with_config(ConfigDict(extra="forbid", strict=True))
-class RequestFields(TypedDict):
-    pass
+from ..schedules import (
+    DISPATCH_REVIEW_OUTCOMES, _RECURRING_REVISION, _RECURRING_UPDATE_OPERATION,
+    validate_recurring_schedule_revision, validate_recurring_schedule_update_operation,
+)
 
 
 class Publication(RequestFields):
@@ -148,30 +147,8 @@ class ReviewDispatch(RequestFields):
     outcome: Annotated[str, WithJsonSchema({"type": "string", "enum": sorted(DISPATCH_REVIEW_OUTCOMES)})]
 
 
-class BackupLimits(RequestFields):
-    expire_before: str
-    minimum_keep: Annotated[int, Field(ge=1, le=MAX_BACKUP_LIST_ITEMS)]
-
-
-class BackupPolicy(RequestFields):
-    schema_version: Literal["skill2workflow-backup-retention-policy-0.1.0"]
-    retention: BackupLimits
-
-
 class BackupRetentionRequest(RequestFields):
     policy: BackupPolicy
-
-
-class RunRetentionLimits(RequestFields):
-    delete_before: str
-    terminal_run_statuses: list[Literal["completed", "failed", "cancelled", "interrupted"]]
-    terminal_dispatch_statuses: list[Literal["completed", "failed", "skipped", "uncertain"]]
-
-
-class RunRetentionPolicy(RequestFields):
-    schema_version: Literal["skill2workflow-retention-policy-0.1.0", "skill2workflow-retention-policy-0.2.0",
-                            "skill2workflow-retention-policy-0.3.0"]
-    retention: RunRetentionLimits
 
 
 class RunRetentionRequest(RequestFields):
@@ -207,9 +184,21 @@ RELEASE_REVIEW = RequestContract(Publication)
 RELEASE_PREFLIGHT = RequestContract(Publication | ReleaseChecks)
 PROMOTION = RequestContract(PromoteRequest)
 DEPRECATION = RequestContract(WorkflowTarget | GuardedDeprecation)
-SCHEDULE_WRITES = {"create": RequestContract(NewSchedule), "update": RequestContract(ScheduleUpdateRequest),
-                   "patch": RequestContract(ScheduleUpdateRequest | ScheduleRepair),
-                   "delete": RequestContract(ScheduleDeleteRequest), "action": RequestContract(ScheduleActionRequest)}
+def progress_timestamp(value):
+    if not isinstance(value, str) or not 1 <= len(value) <= 64 or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("expected_next_run_at must be a non-empty timestamp")
+    return value
+
+
+def schedule_guards(payload):
+    """Preserve the difference between omitted preconditions and explicit nulls."""
+    fields = {key: payload[key] for key in ("expected_next_run_at", "expected_revision", "operation_id") if key in payload}
+    if "expected_revision" in fields:
+        validate_recurring_schedule_revision(fields["expected_revision"])
+    if "operation_id" in fields:
+        validate_recurring_schedule_update_operation(fields["operation_id"], fields.get("expected_revision"), fields.get("expected_next_run_at"))
+    return fields
+
 
 @dataclass(frozen=True)
 class OperationContract:
@@ -224,15 +213,43 @@ class OperationContract:
     request_limit: int = MAX_REQUEST_BODY_BYTES
 
 
+def _schedule_write(label, request, response, conflict):
+    return OperationContract("recurring schedule " + label, RequestContract(request), (response,), 16 * 1024,
+                             conflict=conflict, not_found="recurring schedule not found")
+
+
+SCHEDULE_ACTION = _schedule_write("action", ScheduleActionRequest, mutations.ScheduleAction, "recurring schedule action precondition failed")
+PREFLIGHT_REPORTS = (reviews.Preflight, reviews.MappingPreflight, reviews.RequestPreflight)
+
+
 OPERATIONS = {
+    "run_detail": OperationContract("run detail", None, (run_detail.ExecutionDetail, run_detail.RunDetail, run_detail.ExplainedEventPage,
+                                                        run_detail.RunEventPage, run_detail.ApprovalOutcome), 64 * 1024, reject_duplicate_keys=True),
+    "workspace_readiness": OperationContract("operational readiness", WORKSPACE_PROOF, (operations.WorkspaceReadiness, operations.WorkspaceDispatchReadiness),
+                                             16 * 1024, request_limit=MAX_WORKSPACE_READINESS_REQUEST_BYTES, reject_duplicate_keys=True),
+    "all_audit_consistency": OperationContract("audit consistency", None, (audit.RunAuditReport, audit.RunAuditPage, audit.RunAuditSummary),
+                                               64 * 1024, reject_duplicate_keys=True),
+    "audit_consistency": OperationContract("audit consistency", None, (audit.RunAuditReport,), 64 * 1024, reject_duplicate_keys=True),
+    "draft_input_preflight": OperationContract("draft input preflight", DRAFT_PREFLIGHT, PREFLIGHT_REPORTS, MAX_WORKFLOW_PREFLIGHT_BYTES),
+    "trigger_run_review": OperationContract("trigger run evidence", LOOKUP, (run_detail.TriggerRunReview,), MAX_TRIGGER_RUN_REVIEW_BYTES,
+                                           "trigger run evidence cannot be confirmed", "bound run not found or lookup unsupported; outcome is not confirmed",
+                                           reject_duplicate_keys=True),
+    "recurring_schedule_create": OperationContract("recurring schedule create", RequestContract(NewSchedule), (mutations.ScheduleCreate,),
+                                                   16 * 1024, conflict="recurring schedule already exists"),
+    "recurring_schedule_update": _schedule_write("update", ScheduleUpdateRequest, mutations.ScheduleUpdate, "recurring schedule update precondition failed"),
+    "recurring_schedule_patch": _schedule_write("patch", ScheduleUpdateRequest | ScheduleRepair, mutations.SchedulePatch, "recurring schedule patch precondition failed"),
+    "recurring_schedule_delete": _schedule_write("delete", ScheduleDeleteRequest, mutations.ScheduleDelete, "recurring schedule deletion conflict"),
+    "recurring_schedule_enable": SCHEDULE_ACTION,
+    "recurring_schedule_disable": SCHEDULE_ACTION,
+    "record_dispatch_review": OperationContract("recurring dispatch review", DISPATCH_REVIEW, (mutations.DispatchReview,), 16 * 1024,
+                                                "recurring dispatch review conflict", "recurring dispatch review not found"),
     "retention_readiness": OperationContract("retention readiness", RETENTION_POLICY, (operations.RetentionReadiness,), 16 * 1024,
                                              request_limit=64 * 1024),
     "backup_retention_plan": OperationContract("backup retention plan", BACKUP_POLICY, (operations.BackupRetentionPlan,), 16 * 1024),
     "workflow_explanation": OperationContract("workflow explanation", None, (reviews.WorkflowExplanation, explanation_page.WorkflowExplanationPage),
                                              MAX_WORKFLOW_EXPLANATION_BYTES, not_found="workflow version not found"),
     "workflow_diff": OperationContract("workflow diff", None, (mutations.WorkflowDiff,), 64 * 1024, not_found="workflow version not found"),
-    "workflow_preflight": OperationContract("workflow preflight", INPUT_PREFLIGHT,
-                                           (reviews.Preflight, reviews.MappingPreflight, reviews.RequestPreflight),
+    "workflow_preflight": OperationContract("workflow preflight", INPUT_PREFLIGHT, PREFLIGHT_REPORTS,
                                            MAX_WORKFLOW_PREFLIGHT_BYTES, not_found="workflow version not found", reject_duplicate_keys=True),
     "workflow_release_preflight": OperationContract("workflow release preflight", RELEASE_PREFLIGHT,
                                                    (reviews.ReleasePreflight, reviews.ReleaseRequestPreflight), MAX_WORKFLOW_PREFLIGHT_BYTES),
@@ -257,17 +274,7 @@ REQUESTS = {
     "graph_export": RELEASE_REVIEW,
     "workflow_validation": VALIDATE,
     "run_resume": LEGACY_RESUME,
-    "draft_input_preflight": DRAFT_PREFLIGHT,
     "trigger_receipt": LOOKUP,
-    "trigger_run_review": LOOKUP,
-    "record_dispatch_review": DISPATCH_REVIEW,
-    "workspace_readiness": WORKSPACE_PROOF,
     "run_cancel": EMPTY_OBJECT,
     "submit_checkpoint": EMPTY_OBJECT,
-    "recurring_schedule_create": SCHEDULE_WRITES["create"],
-    "recurring_schedule_update": SCHEDULE_WRITES["update"],
-    "recurring_schedule_patch": SCHEDULE_WRITES["patch"],
-    "recurring_schedule_delete": SCHEDULE_WRITES["delete"],
-    **{"recurring_schedule_" + action: SCHEDULE_WRITES["action"]
-       for action in ("enable", "disable")},
 }

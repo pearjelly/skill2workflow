@@ -11,6 +11,39 @@ from skill2workflow.api.__main__ import openapi_bytes
 from scripts.response_schemas import responses
 from skill2workflow.domain.schema import workflow_schema
 from skill2workflow.domain.config import ServiceDocument
+from skill2workflow.domain.backup import BackupManifest
+from skill2workflow.example_skills import EXAMPLE_WORKFLOW_NAMES
+
+WORKFLOW_VERSIONS = ("0.1.0", "0.2.0", "0.3.0")
+from skill2workflow.domain.retention import BackupPolicy, LegacyPolicy, CancellationPolicy, CurrentPolicy
+from pydantic import TypeAdapter
+
+
+def retention_schemas():
+    """Preserve the published standalone schemas' inline policy paths."""
+    schemas = {}
+    for policy in (BackupPolicy, LegacyPolicy, CancellationPolicy, CurrentPolicy):
+        schema = TypeAdapter(policy).json_schema()
+        properties = schema["properties"]
+        key = properties["retention"]["$ref"].rsplit("/", 1)[-1]
+        properties["retention"] = schema.pop("$defs")[key]
+        name = properties["schema_version"]["const"].removeprefix("skill2workflow-")
+        filename = f"{name}.schema.json"
+        title = name.replace("-", " ")
+        if policy is BackupPolicy:
+            title = "local " + title
+        schemas[filename] = {**schema, "$schema": "https://json-schema.org/draft/2020-12/schema",
+                             "$id": f"https://skill2workflow.dev/schemas/{filename}",
+                             "title": f"skill2workflow {title}"}
+    return schemas
+
+
+def backup_schema():
+    schema = BackupManifest.model_json_schema()
+    schema["properties"]["files"]["items"] = schema.pop("$defs")["BackupMember"]
+    return {**schema, "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://skill2workflow.dev/schemas/state-backup-manifest-0.1.0.schema.json",
+            "title": "skill2workflow self-hosted state backup manifest"}
 
 
 def service_config_schema():
@@ -29,17 +62,34 @@ def service_config_schema():
             "title": "skill2workflow self-hosted service configuration"}
 
 
+def workspace_catalog():
+    node_types = {}
+    for version in WORKFLOW_VERSIONS:
+        node = workflow_schema(version)["$defs"]["node"]
+        if "discriminator" in node:
+            node_types[version] = list(node["discriminator"]["mapping"])
+        else:
+            node_types[version] = node["properties"]["type"]["enum"]
+    return {"examples": EXAMPLE_WORKFLOW_NAMES, "nodeTypes": node_types}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--openapi", metavar="PATH", type=Path, help="Write just the current OpenAPI document")
+    parser.add_argument("--workspace-catalog", action="store_true", help="Print the browser's versioned node types and examples")
     args = parser.parse_args()
+    if args.workspace_catalog:
+        print(json.dumps(workspace_catalog()))
+        return 0
     if args.openapi is not None:
         args.openapi.write_bytes(openapi_bytes())
         return 0
     schemas = responses()
+    schemas.update(retention_schemas())
+    schemas["state-backup-manifest-0.1.0.schema.json"] = backup_schema()
     schemas["service-config-0.2.0.schema.json"] = service_config_schema()
-    for version in ("0.1.0", "0.2.0", "0.3.0"):
+    for version in WORKFLOW_VERSIONS:
         name = "workflow.schema.json" if version == "0.1.0" else f"workflow-{version}.schema.json"
         schemas[name] = workflow_schema(version)
     def write_or_check(filename, schema):

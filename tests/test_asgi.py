@@ -13,6 +13,30 @@ from tests.test_service import _service_config, AUTH_TOKEN
 
 
 class ASGICompatibilityTests(TestCase):
+    def test_trigger_contract_rejects_unrecognized_and_oversized_requests_before_admission(self):
+        import sqlite3
+        import httpx
+        from skill2workflow.webhooks import MAX_REQUEST_BODY_BYTES
+        from tests.support.runtime import serving
+        from tests.test_service import _workflow
+
+        with TemporaryDirectory() as directory, serving(_service_config(Path(directory))) as runtime:
+            runtime.control_plane.publish_workflow(_workflow())
+            headers = {"Authorization": "Bearer " + AUTH_TOKEN}
+            with httpx.Client(base_url="http://{}:{}".format(*runtime.server_address), trust_env=False) as client:
+                for path in ("/webhooks/workflow_service/0.1.0", "/webhooks/workflow_service/0.1.0?wait_ms=30",
+                             "/api/v1/triggers/workflow_service/0.1.0"):
+                    for body, status in ((b'{"actor_id":"private-field"}', 400),
+                                         (b'{"source":{"unexpected":"private-field"}}', 400),
+                                         (b" " * (MAX_REQUEST_BODY_BYTES + 1), 413)):
+                        with self.subTest(path=path, size=len(body), status=status):
+                            response = client.post(path, content=body, headers=headers)
+                            self.assertEqual(response.status_code, status)
+                            self.assertNotIn("private-field", response.text)
+                self.assertEqual(runtime.control_plane.list_runs(), [])
+                with sqlite3.connect(runtime.control_plane.executor.store.db_path) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM worker_jobs").fetchone()[0], 0)
+
     def test_completed_service_is_collectible_after_a_real_lifespan(self):
         with TemporaryDirectory() as directory:
             runtime = RuntimeService(_service_config(Path(directory)))

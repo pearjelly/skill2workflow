@@ -6,6 +6,29 @@ from skill2workflow.api.app import create_app
 
 
 class ExportedContractTests(TestCase):
+    def test_retention_policy_versions_publish_and_enforce_the_same_terminal_sets(self):
+        from skill2workflow.domain.requests import RETENTION_POLICY
+        from skill2workflow.retention import normalize_retention_policy
+        from jsonschema import Draft202012Validator
+        from scripts.export_contracts import retention_schemas
+        exported = retention_schemas()
+        for minor, runs in enumerate((["completed", "failed"], ["completed", "failed", "cancelled"],
+                                      ["completed", "failed", "cancelled", "interrupted"]), start=1):
+            version = f"0.{minor}.0"
+            schema = json.loads((Path(__file__).resolve().parents[1] / "schemas" / f"retention-policy-{version}.schema.json").read_bytes())
+            self.assertEqual(schema, exported[f"retention-policy-{version}.schema.json"])
+            policy = {"schema_version": "skill2workflow-retention-policy-" + version, "retention": {
+                "delete_before": "2030-01-01T01:00:00+01:00", "terminal_run_statuses": runs,
+                "terminal_dispatch_statuses": ["completed", "failed", "skipped", "uncertain"]}}
+            validator = Draft202012Validator(schema)
+            self.assertTrue(validator.is_valid(policy))
+            self.assertEqual(normalize_retention_policy(policy)["retention"]["delete_before"], "2030-01-01T00:00:00+00:00")
+            RETENTION_POLICY.parse({"policy": policy}, "retention policy invalid")
+            policy["retention"]["terminal_run_statuses"] = list(reversed(runs))
+            self.assertFalse(validator.is_valid(policy))
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                RETENTION_POLICY.parse({"policy": policy}, "retention policy invalid")
+
     def test_published_openapi_matches_runtime_including_execution_and_authoring(self):
         import hashlib
         from skill2workflow.api.__main__ import openapi_bytes

@@ -20,23 +20,23 @@ from ..service_routes import (
 )
 from .transport import MAX_SERVICE_ACTION_RESPONSE_BYTES, ServiceActionError, _decode_response, open_response, service_endpoint
 from ..domain import audit, mutations, operations, resources, reviews, run_detail
-from ..domain.requests import OPERATIONS
-from ..domain.api import ContinuationReceipt, Health, NotReady, Ready, ResumeReceipt, TriggerReceipt
+from ..domain.requests import OPERATIONS, progress_timestamp, schedule_guards
+from ..domain.api import ContinuationReceipt, HTTP_RESPONSES, ResumeReceipt, TriggerReceipt
 from ..backup import (
     MAX_REMOTE_BACKUP_INVENTORY_ITEMS,
     MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS,
 )
 from ..operational_readiness import (
-    MAX_WORKSPACE_READINESS_REQUEST_BYTES, WORKSPACE_READINESS_MISMATCH,
+    WORKSPACE_READINESS_MISMATCH,
     _workspace_directory_identity, _workspace_proof_for_identity,
 )
 from ..dashboard import (
     MAX_RECURRING_SCHEDULE_DISPATCH_PAGE_ITEMS,
-    MAX_RECURRING_SCHEDULE_DISPATCH_REVIEW_RESPONSE_BYTES,
-    MAX_RECURRING_SCHEDULE_CREATE_RESPONSE_BYTES,
-    MAX_RECURRING_SCHEDULE_UPDATE_RESPONSE_BYTES,
-    MAX_RECURRING_SCHEDULE_PATCH_RESPONSE_BYTES,
-    MAX_RECURRING_SCHEDULE_DELETE_RESPONSE_BYTES,
+    MAX_RECURRING_SCHEDULE_DISPATCH_REVIEW_RESPONSE_BYTES as MAX_RECURRING_SCHEDULE_DISPATCH_REVIEW_RESPONSE_BYTES,
+    MAX_RECURRING_SCHEDULE_CREATE_RESPONSE_BYTES as MAX_RECURRING_SCHEDULE_CREATE_RESPONSE_BYTES,
+    MAX_RECURRING_SCHEDULE_UPDATE_RESPONSE_BYTES as MAX_RECURRING_SCHEDULE_UPDATE_RESPONSE_BYTES,
+    MAX_RECURRING_SCHEDULE_PATCH_RESPONSE_BYTES as MAX_RECURRING_SCHEDULE_PATCH_RESPONSE_BYTES,
+    MAX_RECURRING_SCHEDULE_DELETE_RESPONSE_BYTES as MAX_RECURRING_SCHEDULE_DELETE_RESPONSE_BYTES,
     RUN_DETAIL_SCHEMA_VERSION,
     MAX_RUN_PAGE_ITEMS,
     MAX_AUDIT_EVENT_LIST_ITEMS,
@@ -60,13 +60,12 @@ from ..preflight import (
 )
 from ..credentials import read_service_bearer_token
 from ..run_audit_scan import DEFAULT_RUN_AUDIT_SCAN_PAGES, scan_run_audit_pages
-from ..triggers import MAX_TRIGGER_RUN_REVIEW_BYTES, normalize_trigger_request, valid_trigger_run_review
+from ..triggers import normalize_trigger_request, valid_trigger_run_review
 from ..scheduler import calendar_fields
 from ..schedules import (
     MAX_RECURRING_SCHEDULE_EDIT_STATE_BYTES as MAX_RECURRING_SCHEDULE_EDIT_STATE_BYTES, SCHEDULE_PATCH_FIELDS,
     MAX_RECURRING_SCHEDULE_UPDATE_RECEIPT_BYTES as MAX_RECURRING_SCHEDULE_UPDATE_RECEIPT_BYTES,
     normalize_recurring_schedule_definition, validate_recurring_key_prefix,
-    validate_recurring_schedule_revision, validate_recurring_schedule_update_operation,
     validate_recurring_schedule_update_operation_id,
 )
 from ..webhooks import MAX_REQUEST_BODY_BYTES
@@ -168,8 +167,11 @@ def read_resource(resource, service_url, token_file, options=None):
     result = validated_response(payload, resource.model, **path_fields)
     if options and result.window.max_items != options["max_items"]:
         raise ServiceActionError("service returned a different page size")
-    if options and (filters := getattr(result, "filters", None)):
-        if any(options[key] != value for key, value in filters.model_dump().items() if key in options):
+    if resource is resources.RUN_PAGE and not options.get("cursor"):
+        if result.window.has_more != (result.window.returned < result.window.total):
+            raise ServiceActionError("service returned an inconsistent first page")
+    if filters := getattr(result, "filters", None):
+        if any(options.get(key, "") != value for key, value in filters.model_dump().items()):
             raise ServiceActionError("service returned different page filters")
     return payload, result
 
@@ -223,8 +225,8 @@ def _fetch_service_probe(
     monotonic=time.monotonic,
 ) -> Dict[str, object]:
     budget = {"deadline": deadline, "monotonic": monotonic}
-    health = _fetch_probe_endpoint(service_url, url_for("health"), models={200: Health}, **budget)
-    readiness = _fetch_probe_endpoint(service_url, url_for("readiness"), models={200: Ready, 503: NotReady}, **budget)
+    health = _fetch_probe_endpoint(service_url, url_for("health"), models=HTTP_RESPONSES["health"], **budget)
+    readiness = _fetch_probe_endpoint(service_url, url_for("readiness"), models=HTTP_RESPONSES["readiness"], **budget)
     return _service_probe_report(health, readiness)
 
 
@@ -422,18 +424,10 @@ def read_run_detail(
     """Fetch one authenticated, redacted operator detail projection."""
 
     normalized_run_id = run_identifier(run_id)
-    path = url_for("run_detail", run_id=normalized_run_id)
-    if detail_version is not None:
-        if detail_version not in ("0.1.0", "0.2.0"):
-            raise ValueError("unsupported run detail version")
-        path += "?detail_version=" + detail_version
-    payload = _get_json(
-        service_url,
-        token_file,
-        path,
-        conflict_message="run detail unavailable",
-        reject_duplicate_keys=True,
-    )
+    if detail_version is not None and detail_version not in ("0.1.0", "0.2.0"):
+        raise ValueError("unsupported run detail version")
+    payload = _exchange(service_url, token_file, "run_detail", run_id=normalized_run_id,
+                        query={"detail_version": detail_version} if detail_version is not None else None)
     detail = _checked_detail(payload, normalized_run_id)
     if detail_version is not None and payload["schema_version"] != "skill2workflow-run-detail-" + detail_version:
         raise ServiceActionError("service returned a different run detail version")
@@ -449,12 +443,12 @@ def fetch_run_event_page(service_url: str, token_file: Path, run_id: str, *, lim
 
     run_id = run_identifier(run_id)
     checked_options(limit, before_sequence)
-    path = url_for("run_detail", run_id=run_id) + f"?event_page={2 if explain_stop else 1}&limit={limit}"
+    query = {"event_page": 2 if explain_stop else 1, "limit": limit}
     if before_sequence is not None:
-        path += f"&before_sequence={before_sequence}"
+        query["before_sequence"] = before_sequence
     try:
-        page = _get_json(service_url, token_file, path, conflict_message="event cursor outside current run",
-                         max_response_bytes=MAX_BYTES, reject_duplicate_keys=True)
+        page = _exchange(service_url, token_file, "run_detail", run_id=run_id, query=query,
+                         conflict="event cursor outside current run", response_limit=MAX_BYTES)
     except ServiceActionError as error:
         if explain_stop and error.status_code == 400:
             raise ServiceActionError("service refused the explained event page; check the service version", status_code=400) from None
@@ -475,10 +469,8 @@ def fetch_run_approval_evidence(service_url: str, token_file: Path, run_id: str,
     """Ask for the exact gate pair; older services return the ordinary detail."""
     normalized_run_id = run_identifier(run_id)
     sequence = normalize_expected_waiting_sequence(waiting_sequence)
-    payload = _get_json(
-        service_url, token_file, url_for("run_detail", run_id=normalized_run_id) + f"?approval_outcome={sequence}",
-        conflict_message="approval outcome unavailable", reject_duplicate_keys=True,
-    )
+    payload = _exchange(service_url, token_file, "run_detail", run_id=normalized_run_id,
+                        query={"approval_outcome": sequence}, conflict="approval outcome unavailable")
     schema = payload.get("schema_version")
     if schema == RUN_DETAIL_SCHEMA_VERSION:
         _checked_detail(payload, normalized_run_id)
@@ -555,18 +547,25 @@ fetch_workflow_artifact_report = resources.ARTIFACTS.document
 fetch_workflow_inventory = resources.WORKFLOWS.document
 
 
-def _exchange(service_url, token_file, operation, body=None, *, reject_duplicate_keys=False, **path_fields):
+def _exchange(service_url, token_file, operation, body=None, *, query=None, response_limit=None,
+              reject_duplicate_keys=False, conflict=None, **path_fields):
     contract = OPERATIONS[operation]
     path = url_for(operation, **path_fields)
+    if query:
+        path += "?" + urlencode(query)
     options = {
-        "max_response_bytes": contract.byte_limit,
-        "conflict_message": contract.conflict or contract.label + " unavailable",
+        "max_response_bytes": contract.byte_limit if response_limit is None else response_limit,
+        "conflict_message": conflict or contract.conflict or contract.label + " unavailable",
         "not_found_message": contract.not_found,
         "reject_duplicate_keys": reject_duplicate_keys or contract.reject_duplicate_keys,
     }
     if contract.request is None:
         return _get_json(service_url, token_file, path, **options)
-    return _post_json(service_url, token_file, path, body, max_request_bytes=contract.request_limit, **options)
+    method = ENDPOINTS[operation].method
+    if method == "POST":
+        return _post_json(service_url, token_file, path, body, max_request_bytes=contract.request_limit, **options)
+    return _request_json(service_url, token_file, path, method=method,
+                         body=_encode_request_body(body, contract.request_limit), **options)
 
 
 def explain_workflow(
@@ -709,13 +708,7 @@ def fetch_workspace_operational_readiness(
     request = {"challenge": challenge, "workspace_proof": proof}
     if require_recurring_dispatch_held:
         request["include_recurring_dispatch"] = True
-    payload = _post_json(
-        service_url, token_file, path, request,
-        conflict_message="operational readiness unavailable",
-        max_request_bytes=MAX_WORKSPACE_READINESS_REQUEST_BYTES,
-        max_response_bytes=MAX_OPERATIONAL_READINESS_RESPONSE_BYTES,
-        reject_duplicate_keys=True,
-    )
+    payload = _exchange(service_url, token_file, "workspace_readiness", request)
     model = operations.WorkspaceDispatchReadiness if require_recurring_dispatch_held else operations.WorkspaceReadiness
     validated_response(payload, model, challenge=challenge)
     report = payload["operational_readiness"]
@@ -838,9 +831,10 @@ def post_workflow_trigger(
         route, conflict = "trigger_receipt", "trigger receipt cannot be confirmed"
         options["not_found_message"] = "trigger receipt not found or lookup unsupported; outcome is not confirmed"
     elif find_run:
-        route, conflict = "trigger_run_review", "trigger run evidence cannot be confirmed"
-        options = {"not_found_message": "bound run not found or lookup unsupported; outcome is not confirmed",
-                   "max_response_bytes": MAX_TRIGGER_RUN_REVIEW_BYTES}
+        route = "trigger_run_review"
+        contract = OPERATIONS[route]
+        conflict = contract.conflict
+        options = {"not_found_message": contract.not_found, "max_response_bytes": contract.byte_limit}
     try:
         payload = _request_json(
             service_url,
@@ -1068,17 +1062,9 @@ def set_schedule_enabled(
         raise ValueError("enabled must be a boolean")
     normalized_schedule_id = schedule_identifier(schedule_id)
     action = "enable" if enabled else "disable"
-    body_payload = _schedule_edit_fields(expected_revision, expected_next_run_at, operation_id)
+    body_payload = _schedule_edit_fields(expected_revision, expected_next_run_at, operation_id, optional_progress=True)
     with _schedule_edit_confirmation(operation_id):
-        payload = _post_json(
-            service_url,
-            token_file,
-            url_for("recurring_schedule_" + action, schedule_id=normalized_schedule_id),
-            body_payload,
-            conflict_message=_schedule_edit_conflict("recurring schedule action precondition failed", operation_id),
-            not_found_message="recurring schedule not found",
-            **({"reject_duplicate_keys": True} if operation_id is not None else {}),
-        )
+        payload = _send_schedule_edit(service_url, token_file, normalized_schedule_id, action, body_payload)
         return validated_response(payload, mutations.ScheduleAction, schedule_id=normalized_schedule_id, enabled=enabled)
 
 
@@ -1095,15 +1081,7 @@ def create_schedule(
     if not isinstance(definition, dict):
         raise ValueError("recurring schedule definition must be an object")
     normalized = normalize_recurring_schedule_definition(definition)
-    payload = _post_json(
-        service_url,
-        token_file,
-        url_for("recurring_schedule_create"),
-        {"schedule": definition},
-        conflict_message="recurring schedule already exists",
-        max_request_bytes=MAX_RECURRING_SCHEDULE_CREATE_REQUEST_BYTES,
-        max_response_bytes=MAX_RECURRING_SCHEDULE_CREATE_RESPONSE_BYTES,
-    )
+    payload = _exchange(service_url, token_file, "recurring_schedule_create", {"schedule": definition})
     return _checked_schedule_definition(payload, mutations.ScheduleCreate, normalized)
 
 
@@ -1125,7 +1103,6 @@ def update_schedule(
     normalized_schedule_id = schedule_identifier(schedule_id)
     if not isinstance(definition, dict):
         raise ValueError("recurring schedule definition must be an object")
-    _schedule_timestamp(expected_next_run_at)
     normalized = normalize_recurring_schedule_definition(definition)
     raw_schedule = definition.get("schedule")
     if not isinstance(raw_schedule, dict) or "enabled" not in raw_schedule:
@@ -1134,8 +1111,7 @@ def update_schedule(
         raise ValueError("recurring schedule definition id does not match schedule_id")
     fields = {"schedule": definition, **_schedule_edit_fields(expected_revision, expected_next_run_at, operation_id)}
     with _schedule_edit_confirmation(operation_id):
-        payload = _send_schedule_edit(service_url, token_file, normalized_schedule_id, "update", fields,
-                                      conflict="recurring schedule update precondition failed")
+        payload = _send_schedule_edit(service_url, token_file, normalized_schedule_id, "update", fields)
         return _checked_schedule_definition(payload, mutations.ScheduleUpdate, normalized)
 
 
@@ -1164,11 +1140,9 @@ def patch_schedule(
         validate_recurring_key_prefix(patch["repair_key_prefix"])
     elif set(patch) - SCHEDULE_PATCH_FIELDS:
         raise ValueError("recurring schedule patch contains unsupported fields")
-    _schedule_timestamp(expected_next_run_at)
     body_fields = dict(patch) if repair else {"schedule": patch}
     body_fields.update(_schedule_edit_fields(expected_revision, expected_next_run_at, operation_id))
-    conflict = ("recurring schedule key repair refused; refresh schedule evidence before retrying"
-                if repair else "recurring schedule patch precondition failed")
+    conflict = "recurring schedule key repair refused; refresh schedule evidence before retrying" if repair else None
     with _schedule_edit_confirmation(operation_id):
         payload = _send_schedule_edit(service_url, token_file, normalized_schedule_id, "patch", body_fields, conflict=conflict)
         return validated_response(payload, mutations.SchedulePatch, schedule_id=normalized_schedule_id)
@@ -1188,54 +1162,30 @@ def delete_schedule(
     """Retire one disabled recurring schedule through the service boundary."""
 
     normalized_schedule_id = schedule_identifier(schedule_id)
-    _schedule_timestamp(expected_next_run_at)
     fields = {"confirm": True, **_schedule_edit_fields(expected_revision, expected_next_run_at, None)}
-    payload = _send_schedule_edit(service_url, token_file, normalized_schedule_id, "delete", fields,
-                                  conflict="recurring schedule deletion conflict")
+    payload = _send_schedule_edit(service_url, token_file, normalized_schedule_id, "delete", fields)
     return validated_response(payload, mutations.ScheduleDelete, schedule_id=normalized_schedule_id)
 
 
 delete_recurring_schedule = _as_document(delete_schedule)
 
 
-_SCHEDULE_EDIT_LIMITS = {
-    "update": (MAX_RECURRING_SCHEDULE_UPDATE_REQUEST_BYTES, MAX_RECURRING_SCHEDULE_UPDATE_RESPONSE_BYTES),
-    "patch": (MAX_RECURRING_SCHEDULE_PATCH_REQUEST_BYTES, MAX_RECURRING_SCHEDULE_PATCH_RESPONSE_BYTES),
-    "delete": (MAX_RECURRING_SCHEDULE_DELETE_REQUEST_BYTES, MAX_RECURRING_SCHEDULE_DELETE_RESPONSE_BYTES),
-}
-
-
-def _send_schedule_edit(service_url, token_file, schedule_id, action, fields, *, conflict):
-    request_limit, response_limit = _SCHEDULE_EDIT_LIMITS[action]
+def _send_schedule_edit(service_url, token_file, schedule_id, action, fields, *, conflict=None):
     operation = "recurring_schedule_" + action
-    return _request_json(
-        service_url, token_file, url_for(operation, schedule_id=schedule_id), method=ENDPOINTS[operation].method,
-        body=_encode_request_body(fields, request_limit), max_response_bytes=response_limit,
-        conflict_message=_schedule_edit_conflict(conflict, fields.get("operation_id")),
-        not_found_message="recurring schedule not found",
-        reject_duplicate_keys="operation_id" in fields or "repair_key_prefix" in fields,
-    )
+    return _exchange(service_url, token_file, operation, fields, schedule_id=schedule_id,
+                     conflict=_schedule_edit_conflict(conflict or OPERATIONS[operation].conflict, fields.get("operation_id")),
+                     reject_duplicate_keys="operation_id" in fields or "repair_key_prefix" in fields)
 
 
-def _schedule_timestamp(value):
-    if not isinstance(value, str) or not 1 <= len(value) <= 64 or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-        raise ValueError("expected_next_run_at must be a non-empty timestamp")
-    return value
-
-
-def _schedule_edit_fields(
-    expected_revision: Optional[str], expected_next_run_at: Optional[str], operation_id: Optional[str],
-) -> Dict[str, str]:
+def _schedule_edit_fields(expected_revision, expected_next_run_at, operation_id, *, optional_progress=False):
     fields = {}
-    if expected_next_run_at is not None:
-        fields["expected_next_run_at"] = _schedule_timestamp(expected_next_run_at)
+    if expected_next_run_at is not None or not optional_progress:
+        fields["expected_next_run_at"] = progress_timestamp(expected_next_run_at)
     if expected_revision is not None:
-        validate_recurring_schedule_revision(expected_revision)
         fields["expected_revision"] = expected_revision
     if operation_id is not None:
-        validate_recurring_schedule_update_operation(operation_id, expected_revision, expected_next_run_at)
         fields["operation_id"] = operation_id
-    return fields
+    return schedule_guards(fields)
 
 
 def _schedule_edit_conflict(default: str, operation_id: Optional[str]) -> str:
@@ -1312,20 +1262,8 @@ def post_recurring_schedule_dispatch_review(
         raise ValueError(
             "outcome must be effect_confirmed, effect_not_observed, or no_conclusion"
         )
-    body = _encode_request_body({
-            "expected_completed_at": expected_completed_at,
-            "outcome": outcome,
-        }, MAX_RECURRING_SCHEDULE_DISPATCH_REVIEW_REQUEST_BYTES)
-    payload = _request_json(
-        service_url,
-        token_file,
-        url_for("record_dispatch_review", dispatch_id=normalized_dispatch_id),
-        method="POST",
-        body=body,
-        conflict_message="recurring dispatch review conflict",
-        not_found_message="recurring dispatch review not found",
-        max_response_bytes=MAX_RECURRING_SCHEDULE_DISPATCH_REVIEW_RESPONSE_BYTES,
-    )
+    payload = _exchange(service_url, token_file, "record_dispatch_review",
+                        {"expected_completed_at": expected_completed_at, "outcome": outcome}, dispatch_id=normalized_dispatch_id)
     _checked_response(payload, mutations.DispatchReview, dispatch_id=normalized_dispatch_id,
                       expected_completed_at=expected_completed_at, outcome=outcome)
     return payload
@@ -1362,18 +1300,11 @@ def fetch_audit_consistency(
         raise ValueError("summary_only must be a boolean")
     if summary_only and run_id:
         raise ValueError("audit consistency summary cannot target a run")
-    normalized_run_id = run_identifier(run_id) if run_id else ""
-    path = url_for("audit_consistency", run_id=normalized_run_id) if normalized_run_id else url_for("all_audit_consistency")
-    if summary_only:
-        path += "?summary=1"
-    payload = _get_json(
-        service_url,
-        token_file,
-        path,
-        conflict_message="audit consistency unavailable",
-        max_response_bytes=(MAX_RUN_AUDIT_SUMMARY_RESPONSE_BYTES if summary_only else MAX_AUDIT_CONSISTENCY_RESPONSE_BYTES),
-        reject_duplicate_keys=True,
-    )
+    if run_id:
+        payload = _exchange(service_url, token_file, "audit_consistency", run_id=run_identifier(run_id))
+    else:
+        payload = _exchange(service_url, token_file, "all_audit_consistency", query={"summary": 1} if summary_only else None,
+                            response_limit=MAX_RUN_AUDIT_SUMMARY_RESPONSE_BYTES if summary_only else None)
     return _checked_response(payload, audit.RunAuditSummary if summary_only else audit.RunAuditReport)
 
 
@@ -1385,11 +1316,7 @@ def fetch_run_audit_page(
     params = {"page": "1", "max_items": str(max_items)}
     if cursor:
         params["cursor"] = cursor
-    payload = _get_json(
-        service_url, token_file, url_for("all_audit_consistency") + "?" + urlencode(params),
-        conflict_message="audit consistency unavailable", max_response_bytes=MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES,
-        reject_duplicate_keys=True,
-    )
+    payload = _exchange(service_url, token_file, "all_audit_consistency", query=params, response_limit=MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES)
     _checked_response(payload, audit.RunAuditPage)
     if payload["window"]["max_items"] != max_items or (payload["runs"] and payload["runs"][0]["run_id"] <= after_run_id):
         raise ServiceActionError()
@@ -1474,8 +1401,9 @@ def _request_json(
     not_found_message: str = "run not found",
     reject_duplicate_keys: bool = False,
     accepted_statuses=(200,),
+    include_status=False,
     timeout: float = 5,
-) -> Dict[str, object]:
+):
     endpoint = service_endpoint(service_url, path)
     token = read_service_bearer_token(token_file)
     try:
@@ -1483,7 +1411,8 @@ def _request_json(
             status = int(response.status)
             if status not in accepted_statuses:
                 raise ServiceActionError(_error_message(status, conflict_message, not_found_message), status_code=status)
-            return _decode_response(response, max_response_bytes=max_response_bytes, reject_duplicate_keys=reject_duplicate_keys)
+            payload = _decode_response(response, max_response_bytes=max_response_bytes, reject_duplicate_keys=reject_duplicate_keys)
+            return (status, payload) if include_status else payload
     except ServiceActionError:
         raise
     except (OSError, urllib.error.URLError, TimeoutError, HTTPException):

@@ -29,6 +29,8 @@ class WebhookError(Exception):
 
 def parse_webhook_request(method: str, path: str, body: bytes) -> Dict[str, object]:
     """Translate a local webhook HTTP request into a trigger request."""
+    from pydantic import ValidationError
+    from .domain.api import Trigger
 
     if str(method).upper() != "POST":
         raise WebhookError("webhook requests must use POST", status_code=405)
@@ -40,14 +42,17 @@ def parse_webhook_request(method: str, path: str, body: bytes) -> Dict[str, obje
         trigger_input = {}
     try:
         trigger_input = normalize_trigger_input(trigger_input, "webhook input")
+        request = Trigger.model_validate(payload)
+    except ValidationError:
+        raise WebhookError("invalid webhook request fields") from None
     except ValueError as error:
         raise WebhookError(str(error), status_code=400) from error
 
     return {
         "workflow_id": workflow_id,
         "version": version,
-        "source": _optional_text(payload, "source") or "local-webhook",
-        "idempotency_key": _optional_text(payload, "idempotency_key"),
+        "source": request.source or "local-webhook",
+        "idempotency_key": request.idempotency_key or "",
         "input": trigger_input,
     }
 
@@ -159,13 +164,6 @@ def _parse_json_body(body: bytes) -> Dict[str, object]:
     if not isinstance(payload, dict):
         raise WebhookError("webhook body must be a JSON object", status_code=400)
     return payload
-
-
-def _optional_text(payload: Dict[str, object], key: str) -> str:
-    value = payload.get(key, "")
-    if value is None:
-        return ""
-    return str(value)
 
 
 def _content_length(handler: BaseHTTPRequestHandler) -> int:

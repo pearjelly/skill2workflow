@@ -85,20 +85,27 @@ test("fan-out edges retain independent targets and metadata when retitled or rew
   assert.equal(changed.edges[1].to, "no");
 });
 
-test("editing a legacy edge labelled next preserves its actual fallback destination", () => {
-  const step = {id: "task", type: "tool_call", title: "Task", on_success: "yes", on_failure: "no", on_fallback: "no"};
+test("legacy next labels follow their destination while modern next labels identify the success port", () => {
+  const step = {id: "task", type: "tool_call", title: "Task", on_success: "yes",
+    on_failure: "no", on_fallback: "no"};
   const flow = {...draft, nodes: [step, ...draft.nodes.slice(1)], edges: [
     {id: "continue", from: "task", to: "yes", label: "success"},
     {id: "recover", from: "task", to: "no", label: "next", extension: {review: true}},
   ]};
+  assert.deepEqual(replaceNode(flow, {...step, title: "Edited"}).edges, flow.edges);
   const result = setTransition(flow, "task", "fallback", "yes");
   assert.deepEqual(result.edges.find(e => e.id === "recover"), {...flow.edges[1], to: "yes"});
   assert.equal(result.edges.find(e => e.id === "continue")?.to, "yes");
+  const modern = {...flow, schema_version: "0.3.0", nodes: [
+    {...step, on_success: "no"}, ...flow.nodes.slice(1),
+  ]};
+  const reconnected = setTransition(modern, "task", "next", "yes");
+  assert.equal(reconnected.edges.find(e => e.id === "recover")?.to, "yes");
 });
 
 test("a topology edit preserves all conditioned edges on the same declared port", () => {
   const extra = {...draft.edges[0], id: "second-condition", condition: {flag: true}};
   const flow = {...draft, edges: [...draft.edges, extra]};
   const result = setTransition(flow, "route", "branch_0", "no");
-  assert.deepEqual(result.edges, [ {...draft.edges[0], to: "no"}, draft.edges[1], {...extra, to: "no"} ]);
+  assert.deepEqual(result.edges, [{...draft.edges[0], to: "no"}, draft.edges[1], {...extra, to: "no"}]);
 });

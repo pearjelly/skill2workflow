@@ -121,8 +121,8 @@ def forward_resource(handler):
                 handler.send_header("Cache-Control", "no-store")
                 handler.send_header("X-Content-Type-Options", "nosniff")
                 handler.send_header("Connection", "close")
-                handler.end_headers()
                 committed = True
+                handler.end_headers()
                 handler.close_connection = True
                 for block in upstream.iter_raw():
                     handler.wfile.write(block)

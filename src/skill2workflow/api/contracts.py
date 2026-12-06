@@ -20,20 +20,6 @@ PUBLISHED_MODELS = (*audit.MODELS, *explanation_page.MODELS, *inventory.MODELS, 
 _RESPONSES = {
     **{resource.operation: (resource.model,) for resource in resources.DISCOVERY},
     **{op: resource.responses for op, resource in OPERATIONS.items()},
-    "draft_input_preflight": OPERATIONS["workflow_preflight"].responses,
-    "workspace_readiness": (operations.WorkspaceReadiness, operations.WorkspaceDispatchReadiness),
-    "trigger_run_review": (run_detail.TriggerRunReview,),
-    "all_audit_consistency": (audit.RunAuditReport, audit.RunAuditPage, audit.RunAuditSummary),
-    "audit_consistency": (audit.RunAuditReport,),
-    "run_detail": (
-        run_detail.ExecutionDetail, run_detail.RunDetail, run_detail.ExplainedEventPage, run_detail.RunEventPage, run_detail.ApprovalOutcome),
-    "recurring_schedule_create": (mutations.ScheduleCreate,),
-    "recurring_schedule_patch": (mutations.SchedulePatch,),
-    "recurring_schedule_update": (mutations.ScheduleUpdate,),
-    "recurring_schedule_delete": (mutations.ScheduleDelete,),
-    "recurring_schedule_enable": (mutations.ScheduleAction,),
-    "recurring_schedule_disable": (mutations.ScheduleAction,),
-    "record_dispatch_review": (mutations.DispatchReview,),
 }
 
 

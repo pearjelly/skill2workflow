@@ -7,10 +7,18 @@ import sqlite3
 import tempfile
 import time
 from contextlib import ExitStack, closing
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict
 
+from .domain.retention import (
+    CANCELLATION_RETENTION_POLICY_SCHEMA_VERSION as CANCELLATION_RETENTION_POLICY_SCHEMA_VERSION,
+    LEGACY_RETENTION_POLICY_SCHEMA_VERSION as LEGACY_RETENTION_POLICY_SCHEMA_VERSION,
+    RETENTION_POLICY_SCHEMA_VERSION as RETENTION_POLICY_SCHEMA_VERSION,
+    CANCELLATION_TERMINAL_RUN_STATUSES as CANCELLATION_TERMINAL_RUN_STATUSES,
+    LEGACY_TERMINAL_RUN_STATUSES as LEGACY_TERMINAL_RUN_STATUSES,
+    TERMINAL_RUN_STATUSES as TERMINAL_RUN_STATUSES, TERMINAL_DISPATCH_STATUSES as TERMINAL_DISPATCH_STATUSES,
+    RUN_POLICY, normalize,
+)
 from .security.safe_io import new_output_path
 from . import _retention_links
 from .persistence import schema
@@ -27,65 +35,14 @@ from .state_layout import CURRENT_STATE_LAYOUT_VERSION, UNIFIED_DATABASE, VERSIO
 from .storage import _append_audit_connection, _audit_digest, _decode_audit_event, rebuild_audit_integrity, verify_audit_integrity
 
 
-LEGACY_RETENTION_POLICY_SCHEMA_VERSION = "skill2workflow-retention-policy-0.1.0"
-CANCELLATION_RETENTION_POLICY_SCHEMA_VERSION = "skill2workflow-retention-policy-0.2.0"
-RETENTION_POLICY_SCHEMA_VERSION = "skill2workflow-retention-policy-0.3.0"
 RETENTION_EVIDENCE_SCHEMA_VERSION = "skill2workflow-state-retention-0.3.0"
 RETENTION_READINESS_SCHEMA_VERSION = "skill2workflow-retention-readiness-0.1.0"
-LEGACY_TERMINAL_RUN_STATUSES = ("completed", "failed")
-CANCELLATION_TERMINAL_RUN_STATUSES = ("completed", "failed", "cancelled")
-TERMINAL_RUN_STATUSES = ("completed", "failed", "cancelled", "interrupted")
-TERMINAL_DISPATCH_STATUSES = ("completed", "failed", "skipped", "uncertain")
-_POLICY_KEYS = {"schema_version", "retention"}
-_RETENTION_KEYS = {
-    "delete_before",
-    "terminal_run_statuses",
-    "terminal_dispatch_statuses",
-}
 
 
 def normalize_retention_policy(policy: object) -> Dict[str, object]:
     """Validate and canonicalize the deliberately narrow retention policy."""
 
-    if not isinstance(policy, dict) or set(policy) != _POLICY_KEYS:
-        raise ValueError("retention policy must contain only schema_version and retention")
-    schema_version = policy.get("schema_version")
-    if schema_version not in {
-        LEGACY_RETENTION_POLICY_SCHEMA_VERSION,
-        CANCELLATION_RETENTION_POLICY_SCHEMA_VERSION,
-        RETENTION_POLICY_SCHEMA_VERSION,
-    }:
-        raise ValueError(
-            "retention policy schema_version must be a supported version"
-        )
-    retention = policy.get("retention")
-    if not isinstance(retention, dict) or set(retention) != _RETENTION_KEYS:
-        raise ValueError("retention policy retention section has an invalid shape")
-    cutoff = _normalize_cutoff(retention.get("delete_before"))
-    if schema_version == LEGACY_RETENTION_POLICY_SCHEMA_VERSION:
-        run_statuses = LEGACY_TERMINAL_RUN_STATUSES
-    elif schema_version == CANCELLATION_RETENTION_POLICY_SCHEMA_VERSION:
-        run_statuses = CANCELLATION_TERMINAL_RUN_STATUSES
-    else:
-        run_statuses = TERMINAL_RUN_STATUSES
-    if retention.get("terminal_run_statuses") != list(run_statuses):
-        raise ValueError(
-            "retention terminal_run_statuses do not match the policy version"
-        )
-    if retention.get("terminal_dispatch_statuses") != list(
-        TERMINAL_DISPATCH_STATUSES
-    ):
-        raise ValueError(
-            "retention terminal_dispatch_statuses must be completed, failed, skipped, and uncertain"
-        )
-    return {
-        "schema_version": schema_version,
-        "retention": {
-            "delete_before": cutoff,
-            "terminal_run_statuses": list(run_statuses),
-            "terminal_dispatch_statuses": list(TERMINAL_DISPATCH_STATUSES),
-        },
-    }
+    return normalize(policy, RUN_POLICY)
 
 
 def inspect_state_retention(
@@ -474,20 +431,6 @@ def _purge_retained_copy(
         "deleted_run_executions": deleted.get("run_executions", 0),
         "deleted_run_audit_events": deleted_audit, "deleted_terminal_dispatches": deleted_dispatches,
     }
-
-
-def _normalize_cutoff(value: object) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError("retention delete_before must be an aware ISO-8601 timestamp")
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError as error:
-        raise ValueError(
-            "retention delete_before must be an aware ISO-8601 timestamp"
-        ) from error
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise ValueError("retention delete_before must be an aware ISO-8601 timestamp")
-    return parsed.astimezone(timezone.utc).isoformat()
 
 
 def _existing_directory(path: Path, label: str) -> Path:

@@ -23,3 +23,11 @@ def cancellation_workflow(workflow_id, name):
     workflow["edges"][1]["label"] = "approved"
     workflow["edges"][2]["label"] = "rejected"
     return workflow
+
+
+def published_control(root, *workflows):
+    from skill2workflow.control_plane import LocalControlPlane
+    control = LocalControlPlane(root, storage="sqlite")
+    for workflow in workflows:
+        control.publish_workflow(workflow)
+    return control

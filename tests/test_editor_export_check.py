@@ -68,7 +68,7 @@ class EditorExportCheckTests(TestCase):
         self.assertEqual((code, out), (1, ''))
         self.assertIn(f'Graph: /nodes/{i}/properties/connector/request/input_mapping/1/from\n', err)
         self.assertIn(f'Saved DSL: /nodes/{j}/connector/request/input_mapping/1/from\n', err)
-        self.assertIn('Use DSL mappings in graph', err)
+        self.assertIn('review this connector in Source', err)
         self.assertNotIn('private-', err)
         self.assertNotIn(props['workflow_node_id'], err)
         self.assertCountEqual(read.call_args_list, [call(p) for p in before])
@@ -83,7 +83,7 @@ class EditorExportCheckTests(TestCase):
         code, _, err = self.explain()
         self.assertEqual(code, 1)
         self.assertIn("/connector/request/url (absent)", err)
-        self.assertIn('Restore missing fields from DSL', err)
+        self.assertIn('review this connector in Source', err)
         req['url'] = 'https://example.invalid/private-correction'
         # The replay and embedded draft disagree only inside opaque JSON body data.
         req['body'] = {'private-key': 1}
@@ -128,7 +128,7 @@ class EditorExportCheckTests(TestCase):
                 code, out, err = self.explain()
                 self.assertEqual((code, out), (1, ''))
                 self.assertIn('Graph: ' + location + '\n', err)
-                self.assertIn('Reconnect missing ports', err)
+                self.assertIn('review its connections in Topology', err)
                 self.assertNotIn('private-', err)
 
     def test_edited_pair_matches_without_writing_even_when_layout_differs(self):
@@ -360,7 +360,7 @@ class EditorExportCheckTests(TestCase):
                 self.assertEqual((code, out), (1, ''))
                 self.assertIn(f'Graph: /nodes/{i}/properties/retry/{key}\n', err)
                 self.assertIn(f'Saved DSL: /nodes/{j}/retry (absent)\n', err)
-                self.assertIn('Download graph without unused retries', err)
+                self.assertIn('regenerate its inherited retry policy', err)
                 self.assertNotIn('private-', err)
 
     def test_null_sparse_and_explicit_retry_declarations_keep_their_meanings(self):
@@ -430,7 +430,7 @@ class EditorExportCheckTests(TestCase):
         code, out, err = self.explain()
         self.assertEqual((code, out), (1, ''))
         self.assertIn('/connector/credentials/0/handle\n', err)
-        self.assertIn('Match graph connector to DSL', err)
+        self.assertIn('review this connector in Source', err)
         self.assertNotIn('task_api_token', err)
         self.assertNotIn('private-', err)
         self.assertNotIn('Use DSL mappings', err)

@@ -17,6 +17,8 @@ mode.
 1. Choose **Load example** or **Open DSL or SKILL.md**. The file picker accepts
    a Workflow DSL document, an exported LiteGraph document or a Markdown Skill.
    An import that would replace an edited workflow requires **Replace draft**.
+   For rejected graph edits, **Open embedded DSL** recovers the saved source
+   and **Keep current draft** leaves the current work open.
 2. In **Topology**, select a node to edit its title, transitions or JSON
    configuration. Connect a node's output port to a destination or choose the
    destination with the keyboard. Add and remove nodes on the canvas. The DSL
@@ -61,7 +63,7 @@ staged triggers, dispatch review and paginated run and audit records. The readin
 view checks service health and readiness without sending credentials to those probes.
 
 The historical `/web/control.html` address opens the same Control plane view.
-CI exercises the installed wheel with Chromium, checks three downloaded DSL and graph pairs,
+CI exercises the installed wheel with Chromium, checks four downloaded DSL and graph pairs (original, corrected, rewired and recovered),
 and repacks the edited workflow as a verified Bundle. A second Chromium journey submits
 a nested approval form through two separately authenticated workspaces and verifies
 the parent reaches completion. To run this check locally, use

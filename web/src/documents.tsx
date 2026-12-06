@@ -1,19 +1,9 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { downloadJson, message, request } from "./client";
+import { downloadJson, message, request, ServiceReplyError } from "./client";
 import type { Workflow } from "./topology";
 
-const examples = [
-  "approval-flow",
-  "sales-follow-up",
-  "customer-service-escalation",
-  "risk-review",
-  "risk-routing",
-  "operations-analysis",
-  "http-connector",
-  "http-action-flow",
-  "http-operation-retry",
-  "two-stage-http",
-];
+declare const __WORKSPACE_CATALOG__: {examples: string[]; nodeTypes: Record<string, string[]>};
+export const {examples, nodeTypes} = __WORKSPACE_CATALOG__;
 export function parseDocument(text: string) {
   return window.skill2workflowEditorJson.parseDraftJson(text);
 }
@@ -90,6 +80,7 @@ export function Documents({
   const [candidate, setCandidate] = useState<{
     draft: Workflow;
     reason: string;
+    recover: boolean;
   } | null>(null);
   const current = useRef({ workflow, dirty });
   current.current = { workflow, dirty };
@@ -107,7 +98,7 @@ export function Documents({
     setCandidate(null);
     try {
       let draft: Workflow,
-        reason = "";
+        reason = "", recover = false;
       if (!file) {
         draft = await loadExample(sample);
       } else {
@@ -132,11 +123,18 @@ export function Documents({
         } else {
           const raw = parseDocument(source);
           if (object(raw) && raw.version === "skill2workflow-litegraph-0.1.0") {
-            const result = await request<{ workflow: unknown }>(
-              "/api/v1/graph-imports",
-              { graph: raw },
-            );
-            draft = renderableWorkflow(result.workflow);
+            try {
+              const result = await request<{ workflow: unknown }>(
+                "/api/v1/graph-imports", { graph: raw },
+              );
+              draft = renderableWorkflow(result.workflow);
+            } catch (error) {
+              if (!(error instanceof ServiceReplyError) || error.status !== 400 || !object(raw.extra))
+                throw error;
+              draft = renderableWorkflow(raw.extra.source_workflow);
+              reason = "Graph import failed. Open its embedded DSL to replace the current draft and discard the visual edits.";
+              recover = true;
+            }
           } else draft = renderableWorkflow(raw);
         }
       }
@@ -147,7 +145,7 @@ export function Documents({
         reason
       )
         setCandidate({
-          draft,
+          draft, recover,
           reason: reason || "The current draft has unsaved edits.",
         });
       else onLoad(draft);
@@ -231,7 +229,7 @@ export function Documents({
             }}
             disabled={disabled}
           >
-            Replace draft
+            {candidate.recover ? "Open embedded DSL" : "Replace draft"}
           </button>
           <button onClick={() => setCandidate(null)}>Keep current draft</button>
         </div>

@@ -23,7 +23,7 @@ The same flag is available on `explain` and `preflight` with `--skill` or
 ## Compile A Local SKILL.md
 
 Starting with a colleague's `.s2w` instead? [Export its verified DSL and
-open it with **Load JSON**](workflow-bundles.md#open-a-received-bundle-in-the-editor).
+open it with **Open DSL or SKILL.md**](workflow-bundles.md#open-a-received-bundle-in-the-editor).
 
 Need a starting file? The installed CLI can [copy a bundled example Skill](examples.md#copy-a-source-skill-from-an-installation)
 into your own directory. You can edit it before compiling or opening it in the editor.
@@ -86,164 +86,19 @@ strict UTF-8. Invalid UTF-8 stops the import rather than replacing bytes with
 look-alike characters. A single leading UTF-8 byte order mark is optional;
 the editor and CLI read the same frontmatter and step lines with or without it.
 If the file has multiple leading marks, re-save it as UTF-8 and select it again.
-The successful compile response is streamed and limited
-to 2 MiB of strict UTF-8 as well; a browser without streaming response support
-must use the CLI. While a new Skill is being read, compilation is disabled.
-If that read fails, the previous Skill remains staged and the error identifies
-it as the input for the next compile; choose a corrected file to replace it.
-If a draft edit cancels the read, the editor likewise identifies any previous
-staged Skill and asks you to choose the new file again.
-It has no filesystem output, does not access the runtime
-state directory or a service token, and never executes, publishes, or persists
-the result. The generated source reference is the fixed `SKILL.md`, not the
-browser's local file path. The editor renders the returned Workflow DSL only
-after its normal local validation. Use the CLI `compile` command when you need
-a durable JSON artifact in a specified filesystem location.
+The workspace sends the selected text to the installed compile endpoint. It opens
+the resulting workflow as a draft and records its source as `SKILL.md`. Choose
+**Topology** to review the nodes, or **Source** to review the complete DSL.
+For a durable file, use `skill2workflow compile SKILL.md -o workflow.json`.
 
-When a compiled workflow is opened, the editor shows a source-free **SKILL Compile
-Review**: inferred process, human-gate, verification, and hard-gate
-declaration counts, plus fixed notices when a checklist, approval node, or
-verification node was not inferred. Explicit
-[Skill HTTP assertions](http-json-assertions.md#declare-a-check-in-skillmd) count
-as verification nodes even though their executable DSL type is `tool_call`.
-Ordinary steps and text-only verification nodes record progress; they do not
-execute their described work or check results. A hard-gate declaration alone
-does not pause a run: use a human gate for approval and an explicit connector
-for an automated action or check. This is a conservative review aid, not a
-proof of business safety or an execution policy. Review and edit the Workflow
-DSL before publication; the summary neither changes the draft nor authorizes a
-side effect.
-
-The HTTP connector status in the validation area updates as the draft changes,
-including when a URL is cleared or left incomplete. It applies to both
-Skill-compiled drafts and imported workflows. Configure an HTTP(S) URL in each
-`http` connector request when an HTTP call is intended, or revise the Skill and
-compile it again. Inferred shell commands are not executed. This status checks
-for a missing or incomplete URL or host. An omitted, `null` or empty URL is
-missing. An imported number, boolean, array or object is present but is not
-a text address. The URL field cannot display that value; the hint explains
-the type error. Inspect the complete connector configuration to see the
-original JSON. Enter a text URL for an action, or fix the source for a
-read-only assertion. Inspection and unrelated node edits preserve the value.
-If the address starts with `HTTPS://`,
-change just the scheme to lowercase `https://` (likewise for `http://`); keep
-the host, path and query as written. The full literal URL, including its query
-and fragment, must fit in 16,384 **UTF-8 bytes**, not characters. The editor
-flags an oversized address without truncating it. It also flags a username
-or password before the host, and an explicit port
-outside 0–65535 or not written in ASCII digits. Some older Python versions
-accept spellings like `:+443`; the editor recommends `:443` for portability.
-A port is optional; the colons
-inside a bracketed IPv6 host are not port separators. The warning never
-repeats the address. Use **Find HTTP request to correct** to locate the field.
-This advice does not rewrite imported URLs, change export rules, or validate
-endpoint availability, credentials, or execution. The compile counts and inferred notices
-remain a snapshot of the original compilation, not later edits.
-Spaces or tabs in a URL's unsent `#` fragment do not produce a missing-request
-warning. The editor preserves the literal URL rather than stripping or
-rewriting that fragment. Runtime URL checks and metadata-control refusals
-remain unchanged; absence of this warning is not full request validation.
-
-A long URL can wrap on screen. A **literal line break** is different: the
-editor shows it in the URL field and asks you to remove it, even at the end of
-a paste or in a fragment. It never joins the lines for you. Opening and
-exporting an untouched HTTP action preserves its original URL, including
-Windows line endings. A newly entered multiline address stays pending until
-corrected. For a read-only assertion, make that correction in the source.
-
-If a path contains spaces, control characters or non-ASCII text, the editor
-points to the path. For example, change `/审批` to `/%E5%AE%A1%E6%89%B9`.
-The same guidance applies to a literal query string. If the source request maps
-input to a query key, however, the runtime encodes the query (including an
-existing `?q=two words` or `?q=审批`), even when optional input is absent.
-A literal tab in that query must still be written as `%09`. A body mapping
-does not encode the query, and query mapping does not fix the path. These
-hints never encode an address for you. Use **Check HTTP requests** for the
-fuller static review.
-
-When the selected HTTP node's URL is missing or incomplete, a short correction
-hint also appears next to that field. It follows the field's current text;
-the separate draft-wide status still reflects all HTTP nodes and any pending
-invalid inspector edits. If another invalid field prevents an entered URL from
-being applied to the graph, the draft-wide status keeps the missing-URL warning
-and explains that an entered URL is pending. Correct all pending errors before
-exporting; the field hint alone does not mean the request has been applied.
-Clearing a URL after configuring the request restores the missing-URL status,
-even when the empty text equals the original imported field and other pending
-edits prevent the request from being changed. The last valid graph request is
-retained until all inspector edits are valid; pending invalid edits block export.
-
-When a request is missing, **Find missing HTTP request** selects and centers
-the affected action and focuses its editable URL. If the next target is an
-assertion, **Inspect HTTP assertion** focuses its read-only **Endpoint**: correct
-`connector.request.url` in the source DSL and reload it, or update the Skill
-and compile it again. Its [field hint](http-json-assertions.md) identifies the
-reason and source location even when the draft-wide picker previews another
-request. Repeated activation cycles through both kinds of
-missing endpoint in graph order. After you repair a node in the middle,
-the next activation continues from that node and wraps at the end. The
-button disappears once none remain.
-With two or more affected nodes, use **Request to inspect** to choose one
-by title and Workflow node ID. Each option says whether the URL is missing or
-needs correction and marks read-only assertions. Choosing a node previews its
-URL hint and source location while the current form stays open. It does not
-move focus, apply pending edits, or change the draft. Activate the button to
-go there; the picker then returns to **Next affected node**. If you choose a node and continue
-editing another, the picker keeps your choice as long as it still needs attention.
-The notice counts missing or incomplete URLs separately from URLs that need a
-correction. Fixing one node updates those counts without saving the draft.
-An explicit choice gets its own source DSL pointer, such as
-`/nodes/3/connector/request/url`. With no explicit choice, the details
-describe the affected node in the inspector or the only remaining request.
-When the compiler recorded an ordered-step line it also shows that line
-number. It is a location in the Skill **at compilation**, not a live link
-to the current file. No file name or step text is copied into the notice.
-Graphs without embedded DSL and ambiguous or mismatched nodes do not get
-a guessed source location.
-When you switch nodes, the editor keeps the text visible in the outgoing
-form, including autofill that has not yet sent an input event. Valid edits
-update the draft; unfinished fields are restored when you return and still
-block export. If an imported node's
-source identity no longer matches, navigation focuses its read-only Workflow
-ID instead of silently repairing or changing the connector. This action only
-changes the selection and canvas framing; it does not edit the DSL, move nodes,
-make a request or resolve credentials.
-
-Invalid HTTP headers or body JSON is reported without copying the parser's
-error or the draft contents into the validation list. Unfinished inspector
-input is retained across node selection and blocks export until corrected or
-explicitly discarded, including when it is first detected by a save action.
-
-For a selected HTTP action, **Review complete connector configuration** shows
-the current graph binding as read-only JSON, including response retention and
-the exact-origin allowlist. Pending invalid form edits are not included until
-they can be applied atomically. Imported graph changes to `response_mode` and
-`allowed_origins` are written into the saved DSL, as in CLI write-back: review
-them before exporting. An omitted response mode retains the runtime's existing
-default; an omitted workflow allowlist does not add a per-workflow restriction.
-Service-wide egress policy still applies independently. The review does not
-resolve credentials or execute a request.
-
-The read-only note below **Type** explains what the selected node does in the
-built-in runtime: ordinary steps record progress, text verification does not
-check business results, human gates wait for a decision, and tool calls use a
-connector rather than executing shell/code instructions. Terminal completion
-does not prove the described business work was done. The note follows the
-selection and uses the source DSL's matching identity/type/connector; graph-only,
-unsupported or mismatched nodes get fixed review guidance instead of a confident
-execution claim. It checks no request, credential, provider or runtime policy.
-Pending invalid fields are not applied or presented as readiness; the separate
-HTTP request notice and validation still identify what needs correction.
-This advisory text changes no graph data, exported DSL, publication or execution.
-
-Selecting an explicit HTTP assertion node opens a read-only criteria panel
-above the ordinary fields. It shows the endpoint, typed expected values,
-source-DSL success/failure destinations, and expandable connector configuration.
-When the graph contains source DSL, the panel reads the assertion binding
-from that DSL. A URL present only in the visual graph cannot clear the
-warning or change what **Save DSL** exports.
-It does not execute the check or resolve credential handles. See
-[editor assertion review](http-json-assertions.md#review-in-the-editor).
+For an HTTP action or assertion, select the node and expand **Node configuration**.
+Review `connector.request`, `connector.assertions` and any credential handles in
+the JSON. Edit the node and choose **Apply**, or edit the complete workflow in
+**Source** and choose **Apply source**. To check an unfinished URL, request mapping
+or required input, select **HTTP requests** under **Check scope**, enter a test input
+and choose **Check input**. Edit the reported field and repeat the check before
+saving the DSL and graph. The check runs locally and does not contact the endpoint.
+See the [HTTP assertion guide](http-json-assertions.md#review-in-the-editor).
 
 Numbered steps under an exact `Workflow` or `Steps` heading are also supported
 when no Checklist section is recognized. Multiple populated process sections
@@ -252,7 +107,7 @@ defines precedence, nesting, fences, and source mapping for both CLI and editor
 compilation. The legacy `checklist_not_found` notice means no supported ordered
 steps were found, not that a heading must literally be named Checklist.
 
-The same review is available to local automation. To write the ordinary DSL
+The compiler can also emit a step and declaration summary for local automation. To write the ordinary DSL
 artifact while emitting only the source-free review on standard output:
 
 ```bash
@@ -736,55 +591,19 @@ For retry counts and backoff, `null` in the graph means “inherit the workflow
 default,” not zero. Resetting a numeric override this way removes it from the
 exported DSL; an existing legacy `null` is left untouched. An omitted graph
 field leaves the source field alone.
-In the node inspector, clear **Retries after first attempt** or **Retry Backoff
-(ms)** to inherit just that field. Enter `0` to disable retries or the delay
-instead. If an imported graph omits a retry field, the inspector shows the
-retained source DSL override, if any. Saving without editing it keeps that
-field absent from the graph. Enter a whole non-negative number for a numeric override;
-booleans and fractional edits are refused. See [runtime retry policy](runtime-policy.md).
+In **Node configuration**, edit `retry.max_attempts` and `retry.backoff_ms`.
+An omitted override inherits the corresponding workflow default. An explicit
+zero disables retries or the backoff. Retries may repeat an HTTP action
+or an assertion’s GET. Review the effective policy with
+`skill2workflow explain saved.workflow.json --format json`. See the
+[runtime retry policy](runtime-policy.md).
 
-Select an HTTP action or HTTP assertion to see its retry limit **per visit**
-beside those two fields. For example, if the workflow allows two retries at
-125 ms and you enter `1` for the count, the preview shows one initial attempt
-plus at most one retry (node override), with 125 ms before that retry
-(workflow default). Clear the count to inherit two retries; enter `0` and the
-delay is unused. With no declaration at either level the runtime default is
-zero. A retry can send an action's request again, or repeat an assertion's
-GET and its checks.
-
-This is a policy preview, not a prediction of network traffic. It does not
-call the endpoint or write defaults into your DSL. Unfinished edits on this
-node hide the limit until corrected or discarded; a graph without matching
-source DSL cannot supply it. Invalid settings are flagged instead of being
-presented as zero retries. To check the downloaded policy outside the
-editor, run `skill2workflow explain saved.workflow.json --format json` and
-inspect the node's `retry` object.
-
-To set the first override on a tool call with no `retry` object, enter just
-the count or delay you want to change. For example, entering a count of
-`1` with no delay override gives the connector one retry using the workflow's
-default delay. A retry may send the request again; check that repeating
-the operation is appropriate. Leaving both fields empty keeps a missing or
-null source policy as it was.
-
-**Save DSL** uses the existing `retry` object format. **Save Graph** marks a
-first declaration with `properties.declare_retry: true` so `write-back` can
-apply it to the original workflow. Without that literal boolean, retry
-values in an old graph still cannot introduce a policy absent from its
-source DSL. When sharing with an older release, use **Save DSL**: older
-write-back tools ignore first declarations in graphs.
-
-Such an old graph can say `max_attempts: 0` while the DSL actually inherits,
-for example, two retries. **Save Graph** keeps the original fields for recovery
-and reports **Graph saved (unused retry fields)**. Choose **Download graph
-without unused retries** for a separate copy of that export, with its layout
-intact. Share the copy with **Save DSL** and run the
-[export-pair check](#browser-graph-export). The copy drops only concrete,
-unused `max_attempts` and `backoff_ms` fields; it does not change the open
-draft, workflow defaults, declared overrides, or extension data. To actually
-disable retries, explicitly enter `0` in the tool's inspector instead.
-
-Unsupported visual edits should be rejected or ignored rather than silently changing execution semantics.
+The CLI accepts `properties.declare_retry: true` in a legacy graph to apply a
+new node-level retry declaration to an original DSL without one. A new graph
+export includes the entire current DSL. When authoring a first declaration in
+**Source** or **Node configuration**, save both files and use that DSL as the
+write-back base. To regenerate a graph displaying dormant retry overrides or
+damaged links, open the saved DSL, review it and choose **Save graph**.
 
 ### Browser Graph Export
 
@@ -803,10 +622,10 @@ dispatching the request.
 
 When adding a node type:
 
-1. Update `schemas/workflow.schema.json`.
+1. Update the versioned models in `src/skill2workflow/domain/dsl.py` and export the public schemas with `python scripts/export_contracts.py`.
 2. Update `compile_ir_to_workflow()` if the parser/compiler can emit the node type.
 3. Update `validate_workflow_structured()` with node-specific requirements.
-4. Update `workflow_to_litegraph()` and `web/app.js` so the editor can render and inspect it.
+4. Add transition and authoring behavior to `domain/graph.py` and `web/src/topology.ts` when required. The workspace builds its node menu from the versioned DSL schemas.
 5. Add tests before behavior changes.
 6. Add or update an example workflow if the node type is user-facing.
 

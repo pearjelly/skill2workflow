@@ -9,8 +9,8 @@ from skill2workflow.service import RuntimeService
 
 
 @contextmanager
-def serving(config):
-    runtime = RuntimeService(config)
+def serving(config_or_runtime):
+    runtime = config_or_runtime if isinstance(config_or_runtime, RuntimeService) else RuntimeService(config_or_runtime)
     ready = Event()
     errors = []
 
@@ -45,28 +45,28 @@ def serving_address(config):
 
 
 @contextmanager
-def asgi_client(runtime):
-    """Exercise the ASGI lifespan without acquiring a service scheduler lease."""
+def asgi_client(runtime, *, ready=False):
+    """Run the ASGI lifespan with an optional real scheduler lease."""
     try:
+        if ready:
+            runtime.scheduler.start()
+            runtime._status = "ready"
         with TestClient(create_app(runtime)) as client:
             yield client
     finally:
-        runtime._server.server_close()
-        runtime.close_storage()
+        try:
+            if ready:
+                runtime.scheduler.stop()
+        finally:
+            runtime._server.server_close()
+            runtime.close_storage()
 
 
 @contextmanager
 def api_request(config):
-    runtime = RuntimeService(config)
-    try:
-        runtime.scheduler.start()
-        runtime._status = "ready"
-        with TestClient(create_app(runtime)) as client:
-            def send(method, path, payload=None, token=None):
-                headers = {"Authorization": f"Bearer {token}"} if token is not None else {}
-                result = client.request(method, path, json=payload, headers=headers)
-                return result.status_code, result.json()
-            yield send
-    finally:
-        runtime.scheduler.stop()
-        runtime._server.server_close()
+    with asgi_client(RuntimeService(config), ready=True) as client:
+        def send(method, path, payload=None, token=None):
+            headers = {"Authorization": f"Bearer {token}"} if token is not None else {}
+            result = client.request(method, path, json=payload, headers=headers)
+            return result.status_code, result.json()
+        yield send

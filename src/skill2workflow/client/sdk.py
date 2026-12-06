@@ -14,8 +14,8 @@ from ..domain.explanation_page import WorkflowExplanationPage
 from ..artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from ..explain import MAX_WORKFLOW_EXPLANATION_BYTES
 from ..domain.api import (
-    CompiledSkill, ContinuationReceipt, GateVote, GraphDocument, Job, PublishedTopology, Resume, ResumeReceipt,
-    RunApproval, Signal, SkillCompile, Trigger, TriggerReceipt, WorkflowReview, WorkflowValidation, WorkspaceAccess,
+    CompiledSkill, ContinuationReceipt, GateVote, HTTP_RESPONSES, Job, PublishedTopology, Resume, ResumeReceipt,
+    RunApproval, Signal, SkillCompile, Trigger, TriggerReceipt, WorkflowValidation, WorkspaceAccess,
 )
 from ..control_plane import _WORKFLOW_ALIAS_PATTERN, normalize_expected_waiting_sequence
 from .operations import (
@@ -34,25 +34,40 @@ class WorkflowClient:
         self.service_url = service_url
         self.token_file = Path(token_file)
 
-    def _call(self, path, *, body=None, wait_ms=0, limit=MAX_WORKFLOW_ARTIFACT_BYTES):
+    def _call(self, path, *, body=None, wait_ms=0, limit=MAX_WORKFLOW_ARTIFACT_BYTES, responses=None):
         if type(wait_ms) is not int or not 0 <= wait_ms <= MAX_WAIT_MS:
             raise ValueError(f"wait_ms must be an integer between 0 and {MAX_WAIT_MS}")
         if wait_ms:
             path += f"?wait_ms={wait_ms}"
-        return _request_json(
+        reply = _request_json(
             self.service_url, self.token_file, path, method="GET" if body is None else "POST",
             body=_encode_request_body(body, limit + 1024) if body is not None else None,
             conflict_message="service resource conflict", not_found_message="service resource not found",
             max_response_bytes=limit, reject_duplicate_keys=True,
-            accepted_statuses=(200, 202), timeout=5 + wait_ms / 1000,
+            accepted_statuses=tuple(responses) if responses else (200,), include_status=responses is not None,
+            timeout=5 + wait_ms / 1000,
         )
+        if responses is None:
+            return reply
+        status, payload = reply
+        try:
+            return validated_response(payload, responses[status])
+        except ServiceActionError:
+            raise ServiceActionError(status_code=status) from None
+
+    def _submit(self, operation, body, wait_ms, **path_fields):
+        return self._call(url_for(operation, **path_fields), body=body, wait_ms=wait_ms, responses=HTTP_RESPONSES[operation])
+
+    def _resource(self, operation, *, body=None, limit=MAX_WORKFLOW_ARTIFACT_BYTES, identity=None, **path_fields):
+        payload = self._call(url_for(operation, **path_fields), body=body, limit=limit)
+        return validated_response(payload, HTTP_RESPONSES[operation][200], **(identity or {}))
 
     def trigger(self, workflow_id: str, version: str, request: Trigger, *, wait_ms: int = 0) -> Job | TriggerReceipt:
         workflow_id = workflow_identifier(workflow_id, "workflow_id")
         version = workflow_identifier(version, "version")
-        reply = self._call(url_for("submit_trigger", workflow_id=workflow_id, version=version),
-                           body=request.model_dump(exclude_none=True), wait_ms=wait_ms)
-        if "job_id" in reply:
+        reply = self._submit("submit_trigger", request.model_dump(exclude_none=True), wait_ms,
+                             workflow_id=workflow_id, version=version)
+        if isinstance(reply, Job):
             return validated_response(reply, Job, operation="trigger")
         receipt = trigger_receipt(reply, workflow_id=workflow_id, source=request.source or "local-webhook",
                                   idempotency_key=request.idempotency_key or "", input_keys=sorted(request.input or {}))
@@ -63,9 +78,8 @@ class WorkflowClient:
     def resume(self, run_id: str, request: Resume, *, wait_ms: int = 0) -> Job | ResumeReceipt:
         guarded = request.expected_waiting_sequence is not None
         with approval_confirmation(guarded):
-            reply = self._call(url_for("submit_resume", run_id=run_identifier(run_id)),
-                               body=request.model_dump(exclude_none=True), wait_ms=wait_ms)
-            if "job_id" in reply:
+            reply = self._submit("submit_resume", request.model_dump(exclude_none=True), wait_ms, run_id=run_identifier(run_id))
+            if isinstance(reply, Job):
                 return validated_response(reply, Job, run_id=run_id, operation="resume")
             return approval_receipt(reply, run_id, request.approved, guarded=guarded)
 
@@ -77,50 +91,47 @@ class WorkflowClient:
 
     def approval(self, run_id: str) -> RunApproval:
         run_id = run_identifier(run_id)
-        return validated_response(self._call(url_for("run_approval", run_id=run_id)), RunApproval, run_id=run_id)
+        return self._resource("run_approval", run_id=run_id, identity={"run_id": run_id})
 
     def vote(self, run_id: str, waiting_sequence: int) -> GateVote:
         run_id = run_identifier(run_id)
         sequence = normalize_expected_waiting_sequence(waiting_sequence)
-        return validated_response(self._call(url_for("run_vote", run_id=run_id, waiting_sequence=sequence)),
-                                  GateVote, run_id=run_id, waiting_event_sequence=sequence)
+        return self._resource("run_vote", run_id=run_id, waiting_sequence=sequence,
+                              identity={"run_id": run_id, "waiting_event_sequence": sequence})
 
     def resume_from_checkpoint(self, run_id: str, *, wait_ms: int = 0) -> Job | ContinuationReceipt:
         return self._continue(run_id, "checkpoint", {}, wait_ms)
 
     def _continue(self, run_id, operation, body, wait_ms):
-        reply = self._call(url_for("submit_" + operation, run_id=run_identifier(run_id)), body=body, wait_ms=wait_ms)
-        if "job_id" in reply:
+        reply = self._submit("submit_" + operation, body, wait_ms, run_id=run_identifier(run_id))
+        if isinstance(reply, Job):
             return validated_response(reply, Job, run_id=run_id, operation=operation)
         return validated_response(reply, ContinuationReceipt, run_id=run_id)
 
     def compile(self, request: SkillCompile) -> CompiledSkill:
-        return validated_response(self._call(url_for("skill_compile"), body=request.model_dump(exclude_none=True)), CompiledSkill)
+        return self._resource("skill_compile", body=request.model_dump(exclude_none=True))
 
     def export_graph(self, workflow: dict) -> dict:
-        result = self._call(url_for("graph_export"), body={"workflow": workflow}, limit=8 * 1024 * 1024)
-        return validated_response(result, GraphDocument).graph
+        return self._resource("graph_export", body={"workflow": workflow}, limit=8 * 1024 * 1024).graph
 
     def import_graph(self, graph: dict) -> dict:
-        result = self._call(url_for("graph_import"), body={"graph": graph}, limit=8 * 1024 * 1024)
-        return validated_response(result, WorkflowReview).workflow
+        return self._resource("graph_import", body={"graph": graph}, limit=8 * 1024 * 1024).workflow
 
     def job(self, job_id: str) -> Job:
         if not isinstance(job_id, str) or not re.fullmatch(r"job_[0-9a-f]{32}", job_id):
             raise ValueError("invalid job ID")
-        return validated_response(self._call(url_for("job_detail", job_id=job_id)), Job, job_id=job_id)
+        return self._resource("job_detail", job_id=job_id, identity={"job_id": job_id})
 
     def topology(self, workflow_id: str, version: str) -> PublishedTopology:
         workflow_id = workflow_identifier(workflow_id, "workflow_id")
         version = workflow_identifier(version, "version")
-        document = validated_response(self._call(
-            url_for("workflow_definition", workflow_id=workflow_id, version=version)), PublishedTopology)
+        document = self._resource("workflow_definition", workflow_id=workflow_id, version=version)
         if document.workflow.get("id") != workflow_id or document.workflow.get("version") != version:
             raise ServiceActionError("unexpected workflow identity")
         return document
 
     def validate(self, workflow: dict) -> WorkflowValidation:
-        return validated_response(self._call(url_for("workflow_validation"), body={"workflow": workflow}), WorkflowValidation)
+        return self._resource("workflow_validation", body={"workflow": workflow})
 
     def read(self, resource: Discovery[Result], **query) -> Result:
         """Fetch a typed discovery projection, including optional cursor parameters."""
@@ -191,7 +202,7 @@ class WorkflowClient:
         return delete_schedule(self.service_url, self.token_file, observed.schedule_id, **observed.preconditions())
 
     def access(self) -> WorkspaceAccess:
-        return validated_response(self._call(url_for("workspace_access")), WorkspaceAccess)
+        return self._resource("workspace_access")
 
     def snapshot(self) -> LiveSnapshot:
         return self.read(SNAPSHOT)

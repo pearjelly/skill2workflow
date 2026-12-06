@@ -272,6 +272,7 @@ Supported fields:
 | `source` | No | Local webhook source label. Defaults to `local-webhook`. |
 | `idempotency_key` | No | SQLite service requests enforce the durable replay contract below; local JSON webhook runs record it only. |
 | `input` | No | JSON object copied into durable run context. Responses and audit events expose only keys. |
+| `trigger_id` | No | Legacy clients may include a string hint. The service assigns the trigger ID and ignores this field when matching retries. |
 
 The local adapter accepts at most 1 MiB of request body. It rejects transfer
 encoding, duplicate/invalid/negative `Content-Length` values, and oversized
@@ -300,7 +301,7 @@ The response shape matches the CLI trigger response:
 }
 ```
 
-The adapter rejects unsupported methods, malformed webhook paths, invalid JSON bodies, non-object bodies, and non-object `input` fields with JSON error responses. It does not persist raw HTTP headers or raw request bodies by default.
+The adapter rejects unsupported methods, malformed webhook paths, invalid JSON bodies, extra top-level fields, and non-object bodies or `input` values with JSON error responses. It does not persist raw HTTP headers or raw request bodies by default.
 
 ## Local Scheduled Triggers
 

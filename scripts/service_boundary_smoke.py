@@ -5,8 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -22,7 +20,7 @@ from skill2workflow.control_plane import LocalControlPlane
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.skill2workflow_testing.service import (
-    linear_workflow,
+    linear_workflow, start_service, stop_service,
     available_port as _available_port,
     wait_until_ready as _wait_until_ready,
 )
@@ -104,17 +102,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
 
 
 def _service_cycle(config_path: Path, port: int, idempotency_key: str):
-    environment = dict(os.environ)
-    existing_pythonpath = environment.get("PYTHONPATH", "")
-    environment["PYTHONPATH"] = str(SRC) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
-    process = subprocess.Popen(
-        [sys.executable, "-m", "skill2workflow.cli", "service", "--config", str(config_path)],
-        cwd=str(ROOT),
-        env=environment,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    process = start_service(config_path)
     try:
         _wait_until_ready(port, process)
         health = _request_json(f"http://127.0.0.1:{port}/healthz")
@@ -129,16 +117,8 @@ def _service_cycle(config_path: Path, port: int, idempotency_key: str):
             },
         )
     finally:
-        if process.poll() is None:
-            process.terminate()
-        try:
-            exit_code = process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
-            raise RuntimeError("service did not stop after SIGTERM") from None
+        exit_code, stderr = stop_service(process)
     if exit_code != 0:
-        stderr = process.stderr.read().strip() if process.stderr else ""
         raise RuntimeError(f"service exited with {exit_code}: {stderr}")
     return result, exit_code
 

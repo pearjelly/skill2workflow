@@ -85,6 +85,7 @@ def bundle_command(directory, *args):
 
 def qualify(cli, headed=False, bundle_handoff=False):
     from skill2workflow.ui import find_ui_root
+    from skill2workflow.visualizer import workflow_to_litegraph
 
     root = find_ui_root().resolve()
     if root != (Path(sysconfig.get_path('data')) / 'share' / 'skill2workflow').resolve():
@@ -100,6 +101,10 @@ def qualify(cli, headed=False, bundle_handoff=False):
         directory = Path(tmp)
         sample = directory / 'unfinished.workflow.json'
         sample.write_text(json.dumps(original), encoding='utf-8')
+        damaged = workflow_to_litegraph(original)
+        origin_node = next(node for node in damaged["nodes"] if node["id"] == damaged["links"][0][1])
+        origin_node["outputs"][damaged["links"][0][2]]["links"].clear()
+        (directory / "damaged.graph.json").write_text(json.dumps(damaged), encoding="utf-8")
         def run(*args):
             result = subprocess.run([program, '-s=' + session, *args], cwd=tmp,
                                     text=True, capture_output=True, timeout=60)
@@ -136,10 +141,12 @@ def qualify(cli, headed=False, bundle_handoff=False):
         try:
             run('open', 'about:blank', '--idle-timeout=60000', *(['--headed'] if headed else []))
             observed = journey()
-            if observed != {"export_pairs": 3, "preflights": 2, "roundtrip": True, "topology": True}:
+            if observed != {"export_pairs": 4, "preflights": 2, "roundtrip": True, "topology": True, "recovered": True}:
                 raise RuntimeError("the workspace journey returned incomplete evidence")
             verify_downloads(directory, original)
-            for phase in ("original", "corrected"):
+            if json.loads((directory / "recovered.dsl.json").read_bytes()) != original:
+                raise RuntimeError("recovery did not preserve the original embedded DSL")
+            for phase in ("original", "corrected", "recovered"):
                 checked = installed_command(directory, "write-back", args["bundleDsl"], phase + ".graph.json",
                                             "--check-export", phase + ".dsl.json")
                 if checked != "Editor exports match.\n":

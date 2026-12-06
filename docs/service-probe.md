@@ -70,7 +70,8 @@ defined by [`schemas/service-probe-0.1.0.schema.json`](../schemas/service-probe-
 }
 ```
 
-`status` is `ready` only when both fixed payloads return HTTP 200. It is
+`status` is `ready` when both endpoints return HTTP 200 and match their published response types.
+The readiness payload accepts `sqlite` and `postgres` storage. The probe reports
 `not_ready` when health is valid and readiness returns the service's exact
 HTTP 503 `{"service":"skill2workflow","status":"not_ready"}` payload. Any
 network failure, redirect, unsafe response headers, invalid or duplicate-field

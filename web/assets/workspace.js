@@ -12,13 +12,11 @@ function u(e) {
 	let n = [["next", e.on_success || ""]];
 	return e.type !== "start" && n.push(["failure", e.on_failure || ""]), (e.type === "tool_call" || e.on_fallback) && n.push(["fallback", e.on_fallback || ""]), e.type === "parallel" && n.push(...t), e.type === "for_each" && n.push(["body", e.body || ""]), n;
 }
-function d(e, t) {
-	return e.label && (e.label === "body" || e.label === "default" || /^(?:branch|parallel)_[0-9]+$/.test(e.label)) ? e.label : [
-		"next",
-		"success",
-		"failure",
-		"fallback"
-	].includes(e.label || "") ? e.label === "success" ? "next" : e.label : u(t).find(([, t]) => t === e.to)?.[0] || "next";
+function d(e, t, n) {
+	let r = e.label?.toLowerCase(), i = r === "success" ? "next" : r === "next" && n !== "0.3.0" ? void 0 : r;
+	for (let [e] of t) if (e === i) return e;
+	for (let n = t.length - 1; n >= 0; n--) if (t[n][1] === e.to) return t[n][0];
+	return t[0]?.[0] || "next";
 }
 function f(e, t) {
 	let n = t;
@@ -53,24 +51,26 @@ function p(e, t) {
 function m(e, t) {
 	let n = e.nodes.find((e) => e.id === t.id);
 	if (!n) throw Error("Choose a node in this workflow.");
-	let r = new Map(u(t)), i = [], a = /* @__PURE__ */ new Set(), o = new Set(e.edges.map((e) => e.id));
+	let r = e.nodes.map((e) => e === n ? t : e), i = u(n), a = u(t);
+	if (i.length === a.length && i.every(([e, t], n) => a[n][0] === e && a[n][1] === t)) return {
+		...e,
+		nodes: r
+	};
+	let o = i.filter(([, e]) => e), s = new Map(a), c = [], l = /* @__PURE__ */ new Set(), p = new Set(e.edges.map((e) => e.id));
 	for (let t of e.edges) {
 		if (t.from !== n.id) {
-			i.push(t);
+			c.push(t);
 			continue;
 		}
-		let e = d(t, n), o = r.get(e);
-		if (o) {
-			if (a.has(e)) throw Error("Multiple edges occupy one output. Repair the DSL before editing.");
-			a.add(e), i.push({
-				...t,
-				to: o
-			});
-		}
+		let r = d(t, o, e.schema_version), i = s.get(r);
+		i && (l.add(r), c.push({
+			...t,
+			to: i
+		}));
 	}
-	for (let [e, n] of r) if (n && !a.has(e)) {
-		let r = f(o, `edge_${t.id}_${e}`);
-		o.add(r), i.push({
+	for (let [e, n] of s) if (n && !l.has(e)) {
+		let r = f(p, `edge_${t.id}_${e}`);
+		p.add(r), c.push({
 			id: r,
 			from: t.id,
 			to: n,
@@ -80,8 +80,8 @@ function m(e, t) {
 	}
 	return {
 		...e,
-		nodes: e.nodes.map((e) => e === n ? t : e),
-		edges: i
+		nodes: r,
+		edges: c
 	};
 }
 function h(e, t, n) {
@@ -1276,18 +1276,59 @@ function G({ id: n, onReview: r }) {
 	})] });
 }
 // src/documents.tsx
-var K = [
-	"approval-flow",
-	"sales-follow-up",
-	"customer-service-escalation",
-	"risk-review",
-	"risk-routing",
-	"operations-analysis",
-	"http-connector",
-	"http-action-flow",
-	"http-operation-retry",
-	"two-stage-http"
-];
+var { examples: K, nodeTypes: te } = {
+	examples: [
+		"approval-flow",
+		"customer-service-escalation",
+		"http-action-flow",
+		"http-connector",
+		"http-operation-retry",
+		"operations-analysis",
+		"risk-review",
+		"risk-routing",
+		"sales-follow-up",
+		"two-stage-http"
+	],
+	nodeTypes: {
+		"0.1.0": [
+			"start",
+			"step",
+			"human_gate",
+			"tool_call",
+			"verification",
+			"instruction",
+			"failure",
+			"end"
+		],
+		"0.2.0": [
+			"start",
+			"step",
+			"human_gate",
+			"tool_call",
+			"verification",
+			"instruction",
+			"decision",
+			"failure",
+			"end"
+		],
+		"0.3.0": [
+			"decision",
+			"end",
+			"failure",
+			"for_each",
+			"human_gate",
+			"instruction",
+			"parallel",
+			"start",
+			"step",
+			"sub_workflow",
+			"timer",
+			"tool_call",
+			"verification",
+			"wait_signal"
+		]
+	}
+};
 function q(e) {
 	return window.skill2workflowEditorJson.parseDraftJson(e);
 }
@@ -1299,7 +1340,7 @@ function Y(e) {
 	if (e.nodes.length > 1e3) throw Error("The canvas supports up to 1,000 nodes. Review larger workflows with the installed CLI.");
 	return e;
 }
-async function X(e, t) {
+async function ne(e, t) {
 	if (!K.includes(e)) throw Error("Example not available.");
 	let n = await fetch("../examples/workflows/" + e + ".workflow.json", {
 		signal: t,
@@ -1309,7 +1350,7 @@ async function X(e, t) {
 	if (!n.ok) throw Error("Example unavailable.");
 	return Y(q(await n.text()));
 }
-function te({ workflow: t, dirty: n, disabled: r, onLoad: i, onSave: o }) {
+function re({ workflow: t, dirty: n, disabled: r, onLoad: i, onSave: o }) {
 	let [l, u] = a(K[0]), [d, f] = a(!1), [p, m] = a(""), [h, g] = a(null), _ = e({
 		workflow: t,
 		dirty: n
@@ -1326,8 +1367,8 @@ function te({ workflow: t, dirty: n, disabled: r, onLoad: i, onSave: o }) {
 		let n = t;
 		f(!0), m(""), g(null);
 		try {
-			let t, r = "";
-			if (!e) t = await X(l);
+			let t, r = "", a = !1;
+			if (!e) t = await ne(l);
 			else {
 				if (e.size > 8388608) throw Error("Choose a document of at most 8 MiB.");
 				let n = new TextDecoder("utf-8", { fatal: !0 }).decode(await e.arrayBuffer());
@@ -1340,12 +1381,19 @@ function te({ workflow: t, dirty: n, disabled: r, onLoad: i, onSave: o }) {
 					t = Y(e.workflow), e.review.ordered_step_count || (r = "This Skill has no ordered steps. The compiler created a descriptive fallback step.");
 				} else {
 					let e = q(n);
-					t = J(e) && e.version === "skill2workflow-litegraph-0.1.0" ? Y((await x("/api/v1/graph-imports", { graph: e })).workflow) : Y(e);
+					if (J(e) && e.version === "skill2workflow-litegraph-0.1.0") try {
+						t = Y((await x("/api/v1/graph-imports", { graph: e })).workflow);
+					} catch (n) {
+						if (!(n instanceof T) || n.status !== 400 || !J(e.extra)) throw n;
+						t = Y(e.extra.source_workflow), r = "Graph import failed. Open its embedded DSL to replace the current draft and discard the visual edits.", a = !0;
+					}
+					else t = Y(e);
 				}
 			}
 			if (!v.current) return;
 			_.current.dirty || _.current.workflow !== n || r ? g({
 				draft: t,
+				recover: a,
 				reason: r || "The current draft has unsaved edits."
 			}) : i(t);
 		} catch (e) {
@@ -1425,7 +1473,7 @@ function te({ workflow: t, dirty: n, disabled: r, onLoad: i, onSave: o }) {
 							i(h.draft), g(null);
 						},
 						disabled: r,
-						children: "Replace draft"
+						children: h.recover ? "Open embedded DSL" : "Replace draft"
 					}),
 					/* @__PURE__ */ c("button", {
 						onClick: () => g(null),
@@ -1437,7 +1485,7 @@ function te({ workflow: t, dirty: n, disabled: r, onLoad: i, onSave: o }) {
 	});
 }
 // src/source.tsx
-function ne({ workflow: e, onEdit: t, onPending: n }) {
+function ie({ workflow: e, onEdit: t, onPending: n }) {
 	let [r, i] = a(null), [o, s] = a("");
 	function l(e) {
 		i(e), s(""), n(e !== null);
@@ -1479,7 +1527,7 @@ function ne({ workflow: e, onEdit: t, onPending: n }) {
 	});
 }
 // src/workspace.tsx
-function Z() {
+function X() {
 	let [n, r] = a(() => {
 		let e = new URLSearchParams(window.location.search).get("view");
 		return e === "inspector" ? "Source" : e === "control" ? "Control plane" : "Topology";
@@ -1493,22 +1541,23 @@ function Z() {
 			e.signal.aborted || V(null);
 		}), () => e.abort();
 	}, [H]);
-	let U = e(0), [W, G] = a(!1), [K, J] = a("0.1.0"), Y = i?.nodes.find((e) => e.id === l);
+	let U = e(0), [W, G] = a(!1), [K, J] = a("0.1.0"), Y = i?.nodes.find((e) => e.id === l), X = n !== "Control plane";
 	s(() => {
+		if (!X || i) return;
 		let e = new AbortController(), t = U.current;
-		return X("approval-flow", e.signal).then((n) => {
+		return ne("approval-flow", e.signal).then((n) => {
 			!e.signal.aborted && U.current === t && (o(n), d(n.entry));
 		}).catch((t) => {
 			e.signal.aborted || k(O(t));
 		}), () => e.abort();
-	}, []);
+	}, [X, i]);
 	function Z(e) {
 		Q(e), y(!1), d(e.entry), w(null), L("{}");
 	}
 	function Q(e) {
 		U.current++, o(e), y(!0), N(null), j(null), E(""), z(null), k("");
 	}
-	function re(e) {
+	function ae(e) {
 		P || n === e || (S !== null || W ? k("Apply or discard the pending edits first.") : (r(e), k(""), E("")));
 	}
 	s(() => {
@@ -1568,17 +1617,17 @@ function Z() {
 			F(!1);
 		}
 	}
-	function ie(e) {
+	function oe(e) {
 		S === null ? d(e) : k("Apply or discard the pending node configuration.");
 	}
-	function ae(e, t, n) {
+	function se(e, t, n) {
 		if (i && S === null && !P) try {
 			Q(g(i, e, t, n));
 		} catch (e) {
 			k(O(e));
 		}
 	}
-	function oe() {
+	function ce() {
 		if (i && Y && S !== null) try {
 			let e = q(S);
 			if (!e || e.id !== Y.id || typeof e.title != "string" || typeof e.type != "string") throw Error("Keep the current node ID and provide a title and type.");
@@ -1598,7 +1647,7 @@ function Z() {
 			].map((e) => /* @__PURE__ */ c("button", {
 				disabled: P,
 				"aria-current": n === e ? "page" : void 0,
-				onClick: () => re(e),
+				onClick: () => ae(e),
 				children: e
 			}, e))
 		}),
@@ -1608,12 +1657,12 @@ function Z() {
 			children: D
 		}),
 		n === "Control plane" && /* @__PURE__ */ c(ee, { role: B }),
-		n === "Source" && i && /* @__PURE__ */ c(ne, {
+		n === "Source" && i && /* @__PURE__ */ c(ie, {
 			workflow: i,
 			onEdit: Q,
 			onPending: G
 		}),
-		n === "Topology" && /* @__PURE__ */ c(te, {
+		n === "Topology" && /* @__PURE__ */ c(re, {
 			workflow: i,
 			dirty: v,
 			disabled: P || S !== null,
@@ -1646,34 +1695,13 @@ function Z() {
 											schema_version: e.currentTarget.value
 										}), h("step");
 									},
-									children: [
-										"0.1.0",
-										"0.2.0",
-										"0.3.0"
-									].map((e) => /* @__PURE__ */ c("option", { children: e }, e))
+									children: Object.keys(te).map((e) => /* @__PURE__ */ c("option", { children: e }, e))
 								})] }),
 								/* @__PURE__ */ c("select", {
 									"aria-label": "New node type",
 									value: f,
 									onChange: (e) => h(e.currentTarget.value),
-									children: [
-										"start",
-										"step",
-										"end",
-										"failure",
-										"human_gate",
-										"decision",
-										"tool_call",
-										"verification",
-										"instruction",
-										...i.schema_version === "0.3.0" ? [
-											"parallel",
-											"for_each",
-											"sub_workflow",
-											"wait_signal",
-											"timer"
-										] : []
-									].map((e) => /* @__PURE__ */ c("option", { children: e }))
+									children: (te[i.schema_version] ?? []).map((e) => /* @__PURE__ */ c("option", { children: e }))
 								}),
 								/* @__PURE__ */ c("button", {
 									disabled: P || S !== null,
@@ -1711,8 +1739,8 @@ function Z() {
 						/* @__PURE__ */ c(b, {
 							workflow: i,
 							selected: l,
-							onSelect: ie,
-							onWire: ae
+							onSelect: oe,
+							onWire: se
 						}),
 						A && !A.valid && /* @__PURE__ */ c("ul", {
 							class: "studio-issues",
@@ -1736,7 +1764,7 @@ function Z() {
 								"aria-label": e + " target",
 								value: t,
 								disabled: P || S !== null,
-								onChange: (t) => ae(Y.id, e, t.currentTarget.value),
+								onChange: (t) => se(Y.id, e, t.currentTarget.value),
 								children: [/* @__PURE__ */ c("option", {
 									value: "",
 									children: "Disconnected"
@@ -1759,7 +1787,7 @@ function Z() {
 								}),
 								/* @__PURE__ */ c("button", {
 									disabled: S === null || P,
-									onClick: oe,
+									onClick: ce,
 									children: "Apply"
 								}),
 								/* @__PURE__ */ c("button", {
@@ -1862,5 +1890,5 @@ function Z() {
 		})
 	] });
 }
-var Q = document.getElementById("workflow-workspace");
-Q && r(/* @__PURE__ */ c(Z, {}), Q);
+var Z = document.getElementById("workflow-workspace");
+Z && r(/* @__PURE__ */ c(X, {}), Z);

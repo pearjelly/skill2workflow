@@ -8,7 +8,7 @@ from ._json_values import encode_finite_json
 from .compiler import validate_workflow
 from .visualizer import (
     LITEGRAPH_FORMAT_VERSION, apply_litegraph_edits_to_workflow, editor_integer_text, litegraph_workflow_header,
-    workflow_branch_connections,
+    _replay_graph_edits, workflow_branch_connections,
 )
 
 
@@ -71,27 +71,13 @@ def _comparison_error(message, explain, left, right, shape, left_label, left_pat
     def location(base, absent):
         return ((base + suffix) or '(document root)') + (' (absent)' if absent else '')
 
-    tip = advice(path) if callable(advice) else advice
     return ValueError(f"{message}\n{left_label}: {location(left_path, left_absent)}\n"
-                      f"Saved DSL: {location(saved_path, saved_absent)}\n{tip}")
+                      f"Saved DSL: {location(saved_path, saved_absent)}\n{advice}")
 
 
-def _connector_tip(path, props, node):
-    old = node.get("connector") or {}
-    visual = props.get("connector") or {}
-    if (isinstance(visual, dict) and node["type"] == "tool_call" and old.get("id") in ("http", "http_assert")
-            and old.get("id") == visual.get("id") and old.get("kind") == visual.get("kind")):
-        source_request = old.get("request")
-        request = visual.get("request", _ABSENT)
-        if old["id"] == "http" and isinstance(source_request, dict) and path[:1] == ["request"] and (
-                request is _ABSENT or isinstance(request, dict) and len(path) > 1 and path[1] not in request):
-            return "In the editor, select this HTTP action and choose Restore missing fields from DSL."
-        if path[:2] == ["request", "input_mapping"] and isinstance(request, dict):
-            action = ("Use DSL mappings in graph" if isinstance(source_request, dict) and "input_mapping" in source_request
-                      else "Remove graph-only mappings")
-            return f"In the editor, review this node's request and choose {action} after restoring any missing fields."
-    return ("Review the intended connector in the source DSL. Keep the recovery graph; use Match graph connector to DSL "
-            "if offered, then save a new matching pair.")
+def import_editor_graph(graph, workflow):
+    """Replay an embedded draft's allowlisted fields after checking both ends of every wire."""
+    return _replay_graph_edits(workflow, graph, verify_graph_wiring, preserve_http_draft=True)
 
 
 def _inspector_action(action):
@@ -162,7 +148,7 @@ def verify_editor_exports(original: dict, graph: dict, saved: dict, *, explain_m
             raise _comparison_error("graph connector configuration differs from the saved DSL", explain_mismatch,
                                     props.get("connector", _ABSENT), node.get("connector", _ABSENT), _CONNECTOR,
                                     "Graph", f"/nodes/{i}/properties/connector", f"/nodes/{j}/connector",
-                                    lambda path, props=props, node=node: _connector_tip(path, props, node))
+                                    "Open the saved DSL, review this connector in Source, then choose Save graph.")
         if _encoded(_inspector_action(props.get("action"))) != _encoded(_inspector_action(node.get("action"))):
             raise _comparison_error("graph action differs from the saved DSL", explain_mismatch,
                                     props.get("action", _ABSENT), node.get("action", _ABSENT), _ACTION,
@@ -182,7 +168,7 @@ def verify_editor_exports(original: dict, graph: dict, saved: dict, *, explain_m
                     raise _comparison_error("graph shows an unused node retry override", explain_mismatch,
                                             props["retry"][field], node.get("retry", _ABSENT), None,
                                             "Graph", f"/nodes/{i}/properties/retry/{field}", f"/nodes/{j}/retry",
-                                            "This node uses workflow defaults. Choose Save Graph, then Download graph without unused retries.")
+                                            "Open the saved DSL and choose Save graph to regenerate its inherited retry policy.")
         # Ordinary write-back still accepts historical Python integer strings.
         # Don't certify those spellings as an editable browser handoff.
         numeric = [("timeout_ms", props.get("timeout_ms"), node.get("timeout_ms"))]
@@ -203,7 +189,7 @@ def verify_editor_exports(original: dict, graph: dict, saved: dict, *, explain_m
         if str(error) == _BRANCH_ERROR:
             tip = "Compare the complete set of graph connections with the saved DSL's branches; no single link is proven wrong."
         else:
-            tip = "Check the link table and both endpoint ports. Use Reconnect missing ports only if offered by the editor."
+            tip = "Open the saved DSL, review its connections in Topology, then choose Save graph."
         raise ValueError(f"{error}\nGraph: {pointer}\n{tip}") from None
 
 

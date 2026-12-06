@@ -329,6 +329,19 @@ class VisualizerTests(TestCase):
                 with self.assertRaisesRegex(ValueError, "graph topology does not match"):
                     apply_litegraph_edits_to_workflow(workflow, graph)
 
+    def test_expression_dsl_next_label_disambiguates_shared_targets(self):
+        workflow = _authoring_workflow()
+        workflow["schema_version"] = "0.3.0"
+        step = workflow["nodes"][2]
+        step["on_failure"] = step["on_success"]
+        edge = next(edge for edge in workflow["edges"] if edge["from"] == step["id"])
+        edge.update(to=step["on_success"], label="next")
+        graph = workflow_to_litegraph(workflow)
+        canvas = next(n for n in graph["nodes"] if n["properties"]["workflow_node_id"] == step["id"])
+        link = next(link for link in graph["links"] if link[1] == canvas["id"])
+        self.assertEqual(canvas["outputs"][link[2]]["name"], "success")
+        self.assertEqual(apply_litegraph_edits_to_workflow(workflow, graph), workflow)
+
     def test_write_back_rejects_conflicting_node_types_but_accepts_omitted_legacy_metadata(self):
         workflow = _authoring_workflow()
         for change in ("graph_type", "property_type", "both"):

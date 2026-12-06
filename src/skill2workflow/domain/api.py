@@ -1,9 +1,15 @@
 """Typed public requests and receipts for the durable execution API."""
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator, with_config
+from typing_extensions import TypedDict
 
 from .dsl import Quorum
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class RequestFields(TypedDict):
+    pass
 
 
 class APIModel(BaseModel):
@@ -37,6 +43,7 @@ class Trigger(APIModel):
     input: dict[str, Any] | None = None
     source: str | None = None
     idempotency_key: str | None = None
+    trigger_id: str | None = Field(default=None, exclude=True, description="Legacy hint ignored by the service when assigning trigger IDs.")
 
 
 class Resume(APIModel):
@@ -190,3 +197,20 @@ class CompiledSkill(APIModel):
 
 class GraphDocument(APIModel):
     graph: dict[str, Any]
+
+
+# A durable POST has two distinct successful response representations.
+# Keep the legacy and durable endpoints on the same status-to-model contract.
+_TRIGGER_RESPONSES = {200: TriggerReceipt, 202: Job}
+_RESUME_RESPONSES = {200: ResumeReceipt, 202: Job}
+_CONTINUATION_RESPONSES = {200: ContinuationReceipt, 202: Job}
+HTTP_RESPONSES = {
+    "job_detail": {200: Job}, "workflow_definition": {200: PublishedTopology}, "workspace_access": {200: WorkspaceAccess},
+    "run_approval": {200: RunApproval}, "run_vote": {200: GateVote},
+    "health": {200: Health}, "readiness": {200: Ready, 503: NotReady},
+    "run_cancel": {200: ContinuationReceipt}, "run_resume": _RESUME_RESPONSES, "workflow_trigger": _TRIGGER_RESPONSES,
+    "trigger_receipt": {200: TriggerReceipt}, "submit_trigger": _TRIGGER_RESPONSES, "submit_resume": _RESUME_RESPONSES,
+    "submit_signal": _CONTINUATION_RESPONSES, "submit_checkpoint": _CONTINUATION_RESPONSES,
+    "skill_compile": {200: CompiledSkill}, "workflow_validation": {200: WorkflowValidation},
+    "graph_export": {200: GraphDocument}, "graph_import": {200: WorkflowReview},
+}

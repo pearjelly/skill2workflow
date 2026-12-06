@@ -4,17 +4,19 @@ import sqlite3
 from functools import wraps
 
 
-def admitted(*, audit=None, empty=None, ready=False, scheduler=False):
+def admitted(*, audit=None, empty=None, ready=False, scheduler=False, execution=False):
     """Apply resource guards in their wire order before invoking the operation."""
     def decorate(operation):
         @wraps(operation)
         def wrapped(resource, *args, **kwargs):
+            if execution:
+                kwargs["execution_guard"] = resource.runtime_service.scheduler.capture_execution_guard()
             if scheduler:
                 guard = resource._recurring_operator_write_guard()
                 if guard is None:
                     return
                 kwargs["lease_guard"] = guard
-            elif ready and resource.runtime_service.readiness()[0] != 200:
+            elif (ready or execution) and resource.runtime_service.readiness()[0] != 200:
                 resource._send_json(503, {"error": "service is not ready"})
                 return
             if not resource._authenticate(audit):
@@ -29,7 +31,9 @@ def admitted(*, audit=None, empty=None, ready=False, scheduler=False):
 def read_contract(resource, contract, message):
     from .. import service
     body = service.read_request_body(resource)
-    if not body and not contract.body_required:
+    if not body:
+        if contract.body_required:
+            raise ValueError(message)
         return contract.parse({}, message)
     return contract.parse(json.loads(body.decode("utf-8"), object_pairs_hook=service.request_json_object), message)
 

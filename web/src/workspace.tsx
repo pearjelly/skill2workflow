@@ -11,7 +11,7 @@ import {
 } from "./topology";
 import { WorkflowGraph } from "./graph";
 import { Monitor } from "./monitor";
-import { Documents, loadExample, parseDocument } from "./documents";
+import { Documents, nodeTypes, loadExample, parseDocument } from "./documents";
 import { Source } from "./source";
 import {
   inputRequest,
@@ -59,7 +59,9 @@ function Workspace() {
   const [sourcePending, setSourcePending] = useState(false);
   const [checkMode, setCheckMode] = useState("0.1.0");
   const node = workflow?.nodes.find((n) => n.id === selected);
+  const authoring = tab !== "Control plane";
   useEffect(() => {
+    if (!authoring || workflow) return;
     const abort = new AbortController();
     const rev = generation.current;
     loadExample("approval-flow", abort.signal)
@@ -73,7 +75,7 @@ function Workspace() {
         if (!abort.signal.aborted) setError(message(e));
       });
     return () => abort.abort();
-  }, []);
+  }, [authoring, workflow]);
   function load(draft: Workflow) {
     edit(draft);
     setEdited(false);
@@ -298,7 +300,7 @@ function Workspace() {
                       setKind("step");
                     }}
                   >
-                    {["0.1.0", "0.2.0", "0.3.0"].map((v) => (
+                    {Object.keys(nodeTypes).map((v) => (
                       <option key={v}>{v}</option>
                     ))}
                   </select>
@@ -308,26 +310,7 @@ function Workspace() {
                   value={kind}
                   onChange={(e) => setKind(e.currentTarget.value)}
                 >
-                  {[
-                    "start",
-                    "step",
-                    "end",
-                    "failure",
-                    "human_gate",
-                    "decision",
-                    "tool_call",
-                    "verification",
-                    "instruction",
-                    ...(workflow.schema_version === "0.3.0"
-                      ? [
-                          "parallel",
-                          "for_each",
-                          "sub_workflow",
-                          "wait_signal",
-                          "timer",
-                        ]
-                      : []),
-                  ].map((type) => (
+                  {(nodeTypes[workflow.schema_version] ?? []).map((type) => (
                     <option>{type}</option>
                   ))}
                 </select>

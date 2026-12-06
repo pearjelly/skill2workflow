@@ -62,7 +62,8 @@ class RunCursorWindow(CountWindow):
 
     def check(self, size, total):
         super().check(size, total)
-        if self.has_more != (size < total) or self.has_more != (self.next_cursor is not None):
+        # The total covers every match, including rows before the request cursor.
+        if (self.has_more and size >= total) or self.has_more != (self.next_cursor is not None):
             raise ValueError("inconsistent run pagination")
 
 
@@ -132,7 +133,14 @@ class Inventory(APIModel):
         expected = self.summary.total if hasattr(self, "summary") else getattr(self, "total", total)
         if total != expected:
             raise ValueError("inconsistent window total")
-        self.window.check(len(getattr(self, self.collection)), total)
+        rows = getattr(self, self.collection)
+        self.window.check(len(rows), total)
+        filters = getattr(self, "filters", None)
+        if filters is not None:
+            expected = {("type" if field == "event_type" else field): value
+                        for field, value in filters.model_dump().items() if value}
+            if any(getattr(row, field) != value for row in rows for field, value in expected.items()):
+                raise ValueError("record does not match the page filters")
         return self
 
 

@@ -45,6 +45,20 @@ class AuditIntegrityContractTests(TestCase):
 
 
 class BackupContractTests(TestCase):
+    def test_manifest_schema_rejects_synthesized_versioned_scheduler_and_mismatched_file_kind(self):
+        from jsonschema import Draft202012Validator
+        from skill2workflow.state_layout import SPLIT_STATE_LAYOUT_VERSION
+        validate = Draft202012Validator(load_schema("state-backup-manifest-0.1.0.schema.json")).is_valid
+        files = [{"path": name + ".sqlite3", "kind": "sqlite", "size_bytes": 0, "sha256": "0" * 64}
+                 for name in ("runs", "control", "scheduler")]
+        manifest = {"schema_version": "skill2workflow-state-backup-0.1.0",
+                    "state_layout_version": SPLIT_STATE_LAYOUT_VERSION, "created_at": "2026-01-01T00:00:00Z",
+                    "storage": "sqlite", "database_count": 3, "workflow_artifact_count": 0,
+                    "scheduler_leases_cleared": True, "scheduler_database_synthesized": False, "files": files}
+        self.assertTrue(validate(manifest))
+        self.assertFalse(validate({**manifest, "scheduler_database_synthesized": True}))
+        self.assertFalse(validate({**manifest, "files": [{**files[0], "kind": "workflow_artifact"}, *files[1:]]}))
+
     def test_manifest_schema_matches_runtime_contract(self):
         schema = load_schema("state-backup-manifest-0.1.0.schema.json")
         self.assertEqual(

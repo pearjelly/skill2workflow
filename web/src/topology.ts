@@ -51,18 +51,14 @@ export function ports(node: WorkflowNode): [string, string][] {
   return result;
 }
 
-function edgePort(edge: Edge, node: WorkflowNode): string {
-  if (
-    edge.label &&
-    (edge.label === "body" ||
-      edge.label === "default" ||
-      /^(?:branch|parallel)_[0-9]+$/.test(edge.label))
-  )
-    return edge.label;
-  if (["next", "success", "failure", "fallback"].includes(edge.label || "")) {
-    return edge.label === "success" ? "next" : edge.label!;
-  }
-  return ports(node).find(([, to]) => to === edge.to)?.[0] || "next";
+function edgePort(edge: Edge, declared: [string, string][], version: string): string {
+  // Historical "next" labels also appear on fallback and failure links.
+  const label = edge.label?.toLowerCase();
+  const named = label === "success" ? "next" : label === "next" && version !== "0.3.0" ? undefined : label;
+  for (const [name] of declared) if (name === named) return name;
+  for (let i = declared.length - 1; i >= 0; i--)
+    if (declared[i][1] === edge.to) return declared[i][0];
+  return declared[0]?.[0] || "next";
 }
 function freshId(used: Set<string>, stem: string) {
   let id = stem;
@@ -95,7 +91,14 @@ export function replaceNode(
 ): Workflow {
   const original = workflow.nodes.find((n) => n.id === updated.id);
   if (!original) throw new Error("Choose a node in this workflow.");
-  const targets = new Map(ports(updated));
+  const nodes = workflow.nodes.map((node) => node === original ? updated : node);
+  const originalPorts = ports(original);
+  const updatedPorts = ports(updated);
+  if (originalPorts.length === updatedPorts.length && originalPorts.every(
+    ([name, target], i) => updatedPorts[i][0] === name && updatedPorts[i][1] === target,
+  )) return {...workflow, nodes};
+  const declared = originalPorts.filter(([, target]) => target);
+  const targets = new Map(updatedPorts);
   const edges: Edge[] = [];
   const seen = new Set<string>();
   const used = new Set(workflow.edges.map((e) => e.id));
@@ -104,13 +107,9 @@ export function replaceNode(
       edges.push(edge);
       continue;
     }
-    const port = edgePort(edge, original);
+    const port = edgePort(edge, declared, workflow.schema_version);
     const target = targets.get(port);
     if (target) {
-      if (seen.has(port))
-        throw new Error(
-          "Multiple edges occupy one output. Repair the DSL before editing.",
-        );
       seen.add(port);
       edges.push({ ...edge, to: target });
     }
@@ -130,7 +129,7 @@ export function replaceNode(
   }
   return {
     ...workflow,
-    nodes: workflow.nodes.map((n) => (n === original ? updated : n)),
+    nodes,
     edges,
   };
 }

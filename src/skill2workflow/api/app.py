@@ -16,10 +16,7 @@ from .transport import ResourceTransport
 from .. import service
 from ..service_routes import DISPATCH_ROUTES, ENDPOINTS, NATIVE_READ_PATHS, dispatch
 from ..service_routes.handlers import ResourceHandlers
-from ..domain.api import (
-    CompiledSkill, ContinuationReceipt, GateVote, GraphDocument, Health, Job, NotReady, PublishedTopology, Ready,
-    ResumeReceipt, RunApproval, TriggerReceipt, WorkflowReview, WorkflowValidation, WorkspaceAccess,
-)
+from ..domain.api import HTTP_RESPONSES, PublishedTopology, WorkspaceAccess
 from .notifications import notifications
 from .observability import RequestMetrics
 from .auth import AccessRegistry
@@ -127,7 +124,10 @@ def create_app(runtime=None):
 
     admit = install_jobs(app, Resources)
 
-    @app.get(NATIVE_READ_PATHS["workspace_access"], response_model=WorkspaceAccess)
+    def read(operation, **options):
+        return app.get(NATIVE_READ_PATHS[operation], response_model=HTTP_RESPONSES[operation][200], **options)
+
+    @read("workspace_access")
     async def workspace_access(request: Request):
         resource = Resources(request)
         if not await anyio.to_thread.run_sync(resource._authenticate):
@@ -151,11 +151,11 @@ def create_app(runtime=None):
             resource._send_json(503, {"error": "approval unavailable"})
         return resource.response
 
-    @app.get(NATIVE_READ_PATHS["run_approval"], response_model=RunApproval, response_model_exclude_unset=True)
+    @read("run_approval", response_model_exclude_unset=True)
     async def run_approval(request: Request, run_id: str):
         return await approval_read(request, run_id)
 
-    @app.get(NATIVE_READ_PATHS["run_vote"], response_model=GateVote)
+    @read("run_vote")
     async def run_vote(request: Request, run_id: str, waiting_sequence: int = Path(ge=1, le=10**9)):
         return await approval_read(request, run_id, waiting_sequence)
 
@@ -164,8 +164,7 @@ def create_app(runtime=None):
     async def stream_run_events(request: Request, run_id: str):
         return await events_response(Resources(request), run_id)
 
-    @app.get(NATIVE_READ_PATHS["workflow_definition"], response_model=PublishedTopology,
-             response_model_exclude_unset=True)
+    @read("workflow_definition", response_model_exclude_unset=True)
     async def published_definition(request: Request, workflow_id: str, version: str):
         resource = Resources(request)
         if not await anyio.to_thread.run_sync(resource._authenticate):
@@ -222,23 +221,15 @@ def create_app(runtime=None):
             resource._send_json(503, {"error": "service unavailable"})
             return resource.response
 
-    models = {
-        "health": Health, "readiness": Ready, "run_cancel": ContinuationReceipt, "run_resume": ResumeReceipt,
-        "workflow_trigger": TriggerReceipt, "trigger_receipt": TriggerReceipt, "skill_compile": CompiledSkill,
-        "workflow_validation": WorkflowValidation, "graph_export": GraphDocument, "graph_import": WorkflowReview,
-    }
     for route in sorted(DISPATCH_ROUTES, key=lambda r: (r.method, r.path)):
         options = {"parameters": [{"in": "path", "name": field, "required": True, "schema": {"type": "string"}}
                                   for field in route.fields]} if route.fields else {}
-        extra = {}
+        models = HTTP_RESPONSES.get(route.operation, {})
+        extra = {"responses": {code: {"model": model} for code, model in models.items() if code != 200}}
         if route.operation == "metrics":
             extra["response_class"] = PlainTextResponse
-        elif route.operation == "readiness":
-            extra["responses"] = {503: {"model": NotReady}}
-        elif route.operation in ("run_resume", "workflow_trigger"):
-            extra["responses"] = {202: {"model": Job}}
         app.add_api_route(route.path, route_request, methods=[route.method], openapi_extra=options,
-                          response_model=models.get(route.operation), **extra)
+                          response_model=models.get(200), **extra)
     app.add_api_route("/{rest:path}", route_request, methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
                       include_in_schema=False)
     generate = app.openapi

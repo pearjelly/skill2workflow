@@ -11,14 +11,14 @@
 | 读取和取消 | P99 <30 ms，无 429 | 同轮读取 P99 为 3.34 ms，取消为 15.53 ms，429 为 0。四个 100 ms HTTP 分支并行执行的端到端中位数为 139.25 ms |
 | 跨进程工作流 | 从辅助编译到崩溃恢复的全链路 | `tests.e2e.test_assisted_workflow` 从真实 CLI 编译、审阅、发布，经并行 MCP/HTTP、模型决策和双人审批，在最终读取期间强杀服务。恢复后检查调用次数、表单、审计链及 trace 父子关系 |
 | PostgreSQL 多实例 | 异机抢占、接管、隔离 | `tests.test_postgres_jobs` 用两个独立服务实例、连接池和本地目录检验工作区隔离、调度接管、LISTEN/NOTIFY、通知游标与分批保留 |
-| Linux Docker | 从镜像安装至持久化恢复 | 固定快照 `29c945c` 在独立 Linux VM 内通过 19 项检查，含断网导出 OpenAPI、恢复后审批、定时任务暂停与恢复 |
+| Linux Docker | 从镜像安装至持久化恢复 | 固定快照 `e75ccdd` 在独立 Linux VM 内通过 19 项检查，含断网导出 OpenAPI、恢复后审批、定时任务暂停与恢复 |
 | 浏览器筛选交互 | 计划预计延迟改善 >20 倍 | 同一 Chromium 158 加载 400 次运行，预热两轮后按版本交替测七轮。逐键输入到下一可绘制帧 19.05→8.15 ms（2.34 倍）。首键到匹配行首次可绘制 356.2→157.4 ms（2.26 倍），含固定 8 ms 击键间隔。末键到该帧 3.7→4.5 ms。运行 `node scripts/bench_workspace.mjs 2a432eb` 可复测 |
 
 工作区使用的索引在输入时同步筛选，中文输入法在组合结束后提交。此前按帧延迟筛选时，末键到匹配行需 30.5 ms（同期基线 6.8 ms）。去掉这层延迟后，正式资产两次七轮复测分别为 11.4 ms（基线 6.4 ms）和 4.5 ms（基线 3.7 ms）。逐键帧延迟与首键到首次匹配均低于基线，末键仍有 0.8–5.0 ms 差距。脚本另保留了确认匹配后再等待一帧的 `settled_ms`，这个值含观测耗时。[三组原始样本](benchmarks/workspace-filter.json)
 
 恢复测试删除了等待审批运行的状态和查询投影，从追加事件与持久检查点恢复，再执行审批、重启并与原终态核对。历史三库升级时会建立首个可回放的检查点。升级前未记录的中间状态无法重建。
 
-SQLite 数字来自 macOS arm64、Python 3.14.2 与 SQLite 3.51.3。HTTP 触发测量的是服务返回持久化接收回执的速率。端到端用例在本地启动模型及 MCP 协议对端，能复现返回值、延迟与进程中断。配置可见 [执行与恢复指南](durable-execution.md) 和 [运行时可观测性](observability.md)。
+15 步基准使用描述性节点，执行器在下一个有外部效果的步骤或终态批量提交它们的事件。SQLite 数字来自 macOS arm64、Python 3.14.2 与 SQLite 3.51.3。HTTP 触发测量的是服务返回持久化接收回执的速率。端到端用例在本地启动模型及 MCP 协议对端，能复现返回值、延迟与进程中断。配置可见 [执行与恢复指南](durable-execution.md) 和 [运行时可观测性](observability.md)。
 
 ## 固定快照验收
 
@@ -32,12 +32,30 @@ SQLite 数字来自 macOS arm64、Python 3.14.2 与 SQLite 3.51.3。HTTP 触发�
 | 离线 wheel，Git tree `d840a81` | 发行资格 68.37 秒。SHA-256 为 `df4c424457ff410b7664b7e469bb87372804dd6681e400def82fecd250e0255e`。同包通过 quickstart 23 项检查、真实 Chromium 编辑与导出、两名独立审批人在父运行提交同一子流程表单，以及编译到崩溃恢复的安装态 E2E |
 | macOS arm64 与 Linux，Git tree `29c945c` | 三个环境均通过 2,742 项测试。最低版本 Python 3.10.19 用时 67.26 秒，跳过 8 项。Linux Python 3.12 用时 96.26 秒，跳过 8 项。macOS Python 3.14.2 的四进程覆盖率测试用时 79.84 秒，跳过 5 项，覆盖 7,792/9,610 个分支（81.082%） |
 | 离线 wheel，Git tree `29c945c` | SHA-256 为 `32c5ed3e1d02c5363a73cc553b5858ee9c02ce7d95775cde2a1bb0041ebc7029`。同包通过 quickstart 23 项、安装态浏览器与企业 E2E 两项、Docker 19 项。断网且禁用构建缓存时，Linux 仅使用本地 wheel 完成安装，导出的 OpenAPI 与发行指纹一致 |
+| macOS Python 3.10 与 Linux Python 3.12，Git tree `e75ccdd` | 两端各通过 2,747 项，分别用时 62.27 秒和 93.13 秒，各跳过 8 项 |
+| 离线 wheel 与 Docker，Git tree `e75ccdd` | SHA-256 为 `19e3ffa265eda37814f41f2610e72d1dc0d1963000cfc51a0979f18f485869f3`。资格验收 65.52 秒，SBOM 含 26 项依赖。Quickstart 23/23，Docker 19/19，安装态浏览器与企业 E2E 均通过。使用同一 wheel 断网重建并启动的镜像，导出 OpenAPI 的 SHA-256 与本地安装结果一致 |
 | PostgreSQL | 两个独立服务进程或实例使用同一 PostgreSQL，验证主备触发与审批、相互取消、工作区隔离、接管与在线保留。对应专项 5 项全过 |
 
 E2E 模型与 MCP 使用本地协议对端。进程强杀、网络、数据库、浏览器、审计和 trace 均在实际运行中验证。对锁争用或机器负载敏感的微基准应保留原始多轮结果。
 
 ## 规模与整条 CI 耗时
 
-在 `29c945c`，`src` 44,887 行、`web` 9,231 行、`schemas` 17,210 行、`scripts` 14,584 行、`tests` 76,530 行。源码较基线净减 2,561 行，目标为 16,000 行。核心合计 54,118 行，限额 18,500 行。五个目录合计 162,442 行，限额 50,000 行。运行 `python scripts/refactor_gates.py --require-size` 可复查，同一命令附加 `--coverage coverage.json` 可验证分支比例。
+在 `e75ccdd`，`src` 44,474 行、`web` 9,221 行、`schemas` 17,210 行、`scripts` 14,302 行、`tests` 76,094 行。源码较基线净减 2,974 行，目标为 16,000 行。核心合计 53,695 行，限额 18,500 行。五个目录合计 161,301 行，限额 50,000 行。运行 `python scripts/refactor_gates.py --require-size` 可复查，同一命令附加 `--coverage coverage.json` 可验证分支比例。
+
+
+同一计数口径下，工作区前端的构成如下。浏览器使用本地构建产物，wheel 随附 7 个前端文件。安装后可离线打开工作区。
+
+| `web` 内容 | `e75ccdd` | `2066850` |
+| --- | ---: | ---: |
+| 手写 TS、样式、HTML 与 JSON 数值解析器 | 3,083 | 3,063 |
+| TS 测试 | 192 | 217 |
+| 构建与包配置 | 83 | 90 |
+| Vite 生成的应用 JS 和 CSS | 1,868 | 1,896 |
+| 可独立缓存的第三方 JS | 2,606 | 2,606 |
+| 第三方许可 | 71 | 71 |
+| npm 锁文件 | 1,318 | 1,318 |
+| **合计** | **9,221** | **9,261** |
+
+`2066850` 的节点菜单从各版本 DSL schema 生成。安装版 Chromium 验证了 0.1、0.2、0.3 三版菜单，在控制台入口确认只请求监控数据，随后编辑、预检并验证原稿、HTTP 修订、拓扑修订和坏图恢复四对下载。选择保留现稿时，新增的节点仍可继续编辑。
 
 `2a432eb` 的 GitHub Actions push CI 历时 297 秒，对应提速 50% 的上限为 148.5 秒。合入前的 PR 另跑 release-preflight，两个工作流从同时创建到最后完成共 309 秒。全量测试的本地墙钟时间单独报告，整条 CI 的比较需要相同触发类型和成功的托管运行记录。[基线 push](https://github.com/pearjelly/skill2workflow/actions/runs/47527955380) · [基线 PR CI](https://github.com/pearjelly/skill2workflow/actions/runs/47527472402) · [基线 PR 发行检查](https://github.com/pearjelly/skill2workflow/actions/runs/47527472530)

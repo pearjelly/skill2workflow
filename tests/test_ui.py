@@ -533,6 +533,33 @@ class UiTests(TestCase):
                     self.assertNotIn(GATEWAY_TOKEN.encode(), body)
         self.assertEqual(observed, [{"path": path, "authorization": f"Bearer {GATEWAY_TOKEN}"} for path in replies])
 
+    def test_browser_disconnect_cannot_start_a_second_response(self):
+        import struct
+        from http.server import BaseHTTPRequestHandler
+        from socketserver import BaseServer
+
+        started, finish = threading.Event(), threading.Event()
+
+        def reply(_):
+            started.set()
+            if not finish.wait(2):
+                raise TimeoutError("browser did not close")
+            return {"run_id": "run_demo"}
+
+        statuses = []
+        with patch.object(BaseServer, "handle_error") as lost_request:
+            with patch.object(BaseHTTPRequestHandler, "log_request", lambda h, code, *_: statuses.append(code)):
+                with workspace_gateway(json_peer("GET", reply)) as port:
+                    try:
+                        with socket.create_connection(("127.0.0.1", port)) as browser:
+                            browser.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                            browser.sendall(f"GET /runs/run_demo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+                            self.assertTrue(started.wait(2))
+                    finally:
+                        finish.set()
+        self.assertEqual(statuses, [200, 200])  # One upstream reply and one browser reply.
+        lost_request.assert_not_called()
+
     def test_native_actions_preserve_request_bytes_accepted_jobs_and_error_responses(self):
         cases = [
             ("/api/v1/triggers/demo/1.0?wait_ms=3000", {"input": {"invoice": 7}}, 202, {"job_id": "job_accepted"}),

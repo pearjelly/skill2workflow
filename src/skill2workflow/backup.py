@@ -16,14 +16,16 @@ from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional, Tuple
 
-from .security.safe_io import new_output_path
+from .domain.retention import (BACKUP_POLICY, MAX_BACKUP_LIST_ITEMS, normalize, utc_timestamp,
+                               BACKUP_RETENTION_POLICY_SCHEMA_VERSION as BACKUP_RETENTION_POLICY_SCHEMA_VERSION)
+from .domain.backup import BACKUP_SCHEMA_VERSION, BackupManifest, workflow_artifact_path
 from .persistence import schema
-from .security.safe_io import file_identity, read_stable_regular_file, stable_descriptor
+from .security.safe_io import file_identity, new_output_path, read_stable_regular_file, stable_descriptor
 from ._directory_publish import publish_directory
 from ._cursors import decode_cursor, encode_cursor
 from ._json_values import canonical_json_checksum, unique_json_object
 from ._sqlite_access import sqlite_connection
-from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES, read_workflow_artifact_bytes
+from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES as MAX_WORKFLOW_ARTIFACT_BYTES, read_workflow_artifact_bytes
 from .state_layout import (
     CURRENT_STATE_LAYOUT_VERSION,
     LEGACY_STATE_LAYOUT_VERSION,
@@ -39,10 +41,8 @@ from .state_layout import (
 from .storage import _verify_audit_integrity_connection
 
 
-BACKUP_SCHEMA_VERSION = "skill2workflow-state-backup-0.1.0"
 BACKUP_READINESS_SCHEMA_VERSION = "skill2workflow-backup-readiness-0.1.0"
 BACKUP_LIST_SCHEMA_VERSION = "skill2workflow-state-backup-list-0.1.0"
-BACKUP_RETENTION_POLICY_SCHEMA_VERSION = "skill2workflow-backup-retention-policy-0.1.0"
 BACKUP_RETENTION_PLAN_SCHEMA_VERSION = "skill2workflow-backup-retention-plan-0.1.0"
 REMOTE_BACKUP_RETENTION_PLAN_SCHEMA_VERSION = (
     "skill2workflow-remote-backup-retention-plan-0.1.0"
@@ -53,7 +53,6 @@ REMOTE_BACKUP_INVENTORY_SCHEMA_VERSION = (
 REMOTE_BACKUP_INVENTORY_PAGE_SCHEMA_VERSION = (
     "skill2workflow-remote-backup-inventory-page-0.1.0"
 )
-MAX_BACKUP_LIST_ITEMS = 1000
 MAX_BACKUP_MANIFEST_BYTES = 16 * 1024 * 1024
 _BACKUP_CHUNK_BYTES = 1024 * 1024
 _BACKUP_DIR_FD = (
@@ -83,18 +82,6 @@ _BACKUP_TABLES = {
          "recurring_schedule_summaries"},
     ),
 }
-_MANIFEST_KEYS = {
-    "schema_version",
-    "state_layout_version",
-    "created_at",
-    "storage",
-    "database_count",
-    "workflow_artifact_count",
-    "scheduler_leases_cleared",
-    "scheduler_database_synthesized",
-    "files",
-}
-_FILE_KEYS = {"path", "kind", "size_bytes", "sha256"}
 
 
 def _backup_source(state_dir):
@@ -459,40 +446,7 @@ def _decode_remote_backup_inventory_cursor(cursor):
 def normalize_backup_retention_policy(policy: object) -> Dict[str, object]:
     """Validate and canonicalize the deliberately narrow backup policy."""
 
-    if not isinstance(policy, dict) or set(policy) != {"schema_version", "retention"}:
-        raise ValueError(
-            "backup retention policy must contain only schema_version and retention"
-        )
-    if policy.get("schema_version") != BACKUP_RETENTION_POLICY_SCHEMA_VERSION:
-        raise ValueError(
-            "backup retention policy schema_version must be "
-            f"{BACKUP_RETENTION_POLICY_SCHEMA_VERSION}"
-        )
-    retention = policy.get("retention")
-    if not isinstance(retention, dict) or set(retention) != {
-        "expire_before",
-        "minimum_keep",
-    }:
-        raise ValueError("backup retention policy retention section has an invalid shape")
-    minimum_keep = retention.get("minimum_keep")
-    if (
-        isinstance(minimum_keep, bool)
-        or not isinstance(minimum_keep, int)
-        or not 1 <= minimum_keep <= MAX_BACKUP_LIST_ITEMS
-    ):
-        raise ValueError(
-            "backup retention minimum_keep must be an integer from 1 through "
-            f"{MAX_BACKUP_LIST_ITEMS}"
-        )
-    return {
-        "schema_version": BACKUP_RETENTION_POLICY_SCHEMA_VERSION,
-        "retention": {
-            "expire_before": _aware_timestamp(
-                retention.get("expire_before"), "backup retention expire_before"
-            ),
-            "minimum_keep": minimum_keep,
-        },
-    }
+    return normalize(policy, BACKUP_POLICY)
 
 
 def build_backup_retention_plan(
@@ -763,7 +717,7 @@ def _iter_workflow_artifact_records(connection):
     for raw_path, raw_checksum in rows:
         path = str(raw_path)
         checksum = str(raw_checksum)
-        _safe_relative_path(path, expected_prefix="workflows", expected_suffix=".json")
+        workflow_artifact_path(path)
         if path == previous_path:
             continue
         if len(checksum) != 64 or any(char not in "0123456789abcdef" for char in checksum):
@@ -778,9 +732,7 @@ def _validate_workflow_artifact(
     expected_checksum: str,
     *, copy_to: Path = None,
 ):
-    relative = _safe_relative_path(
-        relative_path, expected_prefix="workflows", expected_suffix=".json"
-    )
+    relative = workflow_artifact_path(relative_path)
     source = source_root.joinpath(*relative.parts)
     _require_regular_no_symlink(source, "workflow artifact")
     _require_no_symlink_components(source_root, relative)
@@ -837,7 +789,7 @@ def _verify_backup_directory(backup: Path) -> Dict[str, object]:
     workflow_paths = set()
     state_layout_paths = set()
     for entry in manifest["files"]:
-        relative = _validate_file_entry(entry)
+        relative = PurePosixPath(entry["path"])
         path_text = relative.as_posix()
         if relative in declared:
             raise ValueError("backup manifest contains duplicate paths")
@@ -931,7 +883,7 @@ def _verify_backup_tree(backup: Path, declared, *, identities=None) -> None:
 
 def _inventory_fingerprint(backup):
     manifest = _read_backup_manifest(backup)
-    declared = [_validate_file_entry(entry) for entry in manifest["files"]]
+    declared = [PurePosixPath(entry["path"]) for entry in manifest["files"]]
     identities = []
     _verify_backup_tree(backup, declared, identities=identities)
     digest = hashlib.sha256()
@@ -999,68 +951,6 @@ def _copy_backup_member(backup: Path, relative: PurePosixPath, size: int, target
     with target.open("xb") as handle:
         _stream_backup_member(backup, relative, size, handle.write)
     target.chmod(0o600)
-
-
-def _validate_manifest_shape(manifest: object) -> None:
-    if not isinstance(manifest, dict) or set(manifest) != _MANIFEST_KEYS:
-        raise ValueError("backup manifest has an invalid shape")
-    if manifest.get("schema_version") != BACKUP_SCHEMA_VERSION:
-        raise ValueError(f"backup schema_version must be {BACKUP_SCHEMA_VERSION}")
-    if manifest.get("state_layout_version") not in (*VERSIONED_LAYOUTS, LEGACY_STATE_LAYOUT_VERSION):
-        raise ValueError("backup state_layout_version is unsupported")
-    if manifest.get("storage") != "sqlite":
-        raise ValueError("backup storage must be sqlite")
-    if type(manifest.get("database_count")) is not int or manifest["database_count"] != len(database_names(manifest["state_layout_version"])):
-        raise ValueError("backup database_count does not match the layout")
-    if type(manifest.get("workflow_artifact_count")) is not int or manifest["workflow_artifact_count"] < 0:
-        raise ValueError("backup workflow_artifact_count must be a non-negative integer")
-    if manifest.get("scheduler_leases_cleared") is not True:
-        raise ValueError("backup must declare cleared scheduler leases")
-    if type(manifest.get("scheduler_database_synthesized")) is not bool:
-        raise ValueError("backup scheduler_database_synthesized must be a boolean")
-    if (
-        manifest.get("state_layout_version") in VERSIONED_LAYOUTS
-        and manifest["scheduler_database_synthesized"]
-    ):
-        raise ValueError("current-layout backup cannot claim a synthesized scheduler database")
-    if not isinstance(manifest.get("files"), list):
-        raise ValueError("backup files must be a list")
-    _aware_timestamp(manifest.get("created_at"), "backup created_at")
-
-
-def _validate_file_entry(entry: object) -> PurePosixPath:
-    if not isinstance(entry, dict) or set(entry) != _FILE_KEYS:
-        raise ValueError("backup file entry has an invalid shape")
-    path = entry.get("path")
-    kind = entry.get("kind")
-    if kind == "sqlite":
-        relative = _safe_relative_path(path)
-        if relative.as_posix() not in (*_DATABASES, UNIFIED_DATABASE):
-            raise ValueError("unsafe backup path")
-    elif kind == "workflow_artifact":
-        relative = _safe_relative_path(
-            path, expected_prefix="workflows", expected_suffix=".json"
-        )
-    elif kind == "state_layout":
-        relative = _safe_relative_path(path)
-        if relative.as_posix() != STATE_LAYOUT_MARKER:
-            raise ValueError("unsafe backup path")
-    else:
-        raise ValueError(
-            "backup file kind must be sqlite, workflow_artifact, or state_layout"
-        )
-    if type(entry.get("size_bytes")) is not int or entry["size_bytes"] < 0:
-        raise ValueError("backup file size_bytes must be a non-negative integer")
-    if kind == "workflow_artifact" and entry["size_bytes"] > MAX_WORKFLOW_ARTIFACT_BYTES:
-        raise ValueError(
-            f"workflow artifact exceeds {MAX_WORKFLOW_ARTIFACT_BYTES} bytes"
-        )
-    checksum = entry.get("sha256")
-    if not isinstance(checksum, str) or len(checksum) != 64 or any(
-        char not in "0123456789abcdef" for char in checksum
-    ):
-        raise ValueError("backup file sha256 must be a lowercase SHA-256 digest")
-    return relative
 
 
 def _validate_runtime_state(
@@ -1252,35 +1142,6 @@ def _require_database_files(
     return identities
 
 
-def _safe_relative_path(
-    value: object,
-    expected_prefix: str = "",
-    expected_suffix: str = "",
-) -> PurePosixPath:
-    if not isinstance(value, str) or not value or "\\" in value:
-        raise ValueError("unsafe backup path")
-    path = PurePosixPath(value)
-    if path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
-        raise ValueError("unsafe backup path")
-    if path.as_posix() != value:
-        raise ValueError("unsafe backup path")
-    if expected_prefix and (not path.parts or path.parts[0] != expected_prefix):
-        raise ValueError("unsafe backup path")
-    if expected_prefix == "workflows":
-        if len(path.parts) != 3 or any(
-            not part
-            or any(
-                not (char.isalnum() or char in {"-", "_", "."})
-                for char in part
-            )
-            for part in path.parts[1:]
-        ):
-            raise ValueError("unsafe backup path")
-    if expected_suffix and not value.endswith(expected_suffix):
-        raise ValueError("unsafe backup path")
-    return path
-
-
 def _require_no_symlink_components(root: Path, relative: PurePosixPath) -> None:
     current = root
     for part in relative.parts:
@@ -1351,15 +1212,10 @@ def _file_checksum(path: Path) -> str:
 
 
 def _aware_timestamp(value: object, label: str) -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"{label} must be a timezone-aware ISO-8601 timestamp")
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            raise ValueError
-        return parsed.astimezone(timezone.utc).isoformat()
-    except (ValueError, OverflowError) as error:
-        raise ValueError(f"{label} must be a timezone-aware ISO-8601 timestamp") from error
+        return utc_timestamp(value)
+    except ValueError:
+        raise ValueError(f"{label} must be a timezone-aware ISO-8601 timestamp") from None
 
 
 def _validate_backup_list_limit(limit: object) -> None:
@@ -1384,8 +1240,6 @@ def _backup_inventory_metadata(backup: Path):
     }
     try:
         manifest = _read_backup_manifest(backup)
-        for entry in manifest["files"]:
-            _validate_file_entry(entry)
         metadata.update(_backup_inventory_summary(manifest))
         sort_key = (
             1,
@@ -1456,7 +1310,7 @@ def _read_backup_manifest(backup: Path) -> Dict[str, object]:
         raise ValueError(
             "backup manifest must be valid UTF-8 JSON with unique keys and integer numbers"
         ) from error
-    _validate_manifest_shape(manifest)
+    BackupManifest.check(manifest)
     return manifest
 
 

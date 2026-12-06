@@ -12,7 +12,7 @@ from tests.http_fixtures import HTTPServer
 from tests.support.http import send_json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from tests.support.state import StateWorkspaceTestCase
+from tests.support.state import StateWorkspaceTestCase, published_control
 from unittest.mock import patch
 
 from tests.support.sqlite import install_run_fixture
@@ -47,20 +47,13 @@ def _publish(workflow):
     return lambda operator: operator.publish_workflow(workflow)
 
 
-def _published(root, *workflows):
-    control = LocalControlPlane(root, storage="sqlite")
-    for workflow in workflows:
-        control.publish_workflow(workflow)
-    return control
-
-
 def _control_trigger(version, key, **fields):
     return {"workflow_id": "workflow_control", "version": version, "idempotency_key": key, **fields}
 
 
 class ControlPlaneTests(StateWorkspaceTestCase):
     def test_unavailable_alias_does_not_replay_completed_receipt(self):
-        control = _published(self.root, _workflow('1.0.0'))
+        control = published_control(self.root, _workflow('1.0.0'))
         control.promote_workflow('workflow_control', '1.0.0', alias='production')
         request = _control_trigger('production', 'alias-removed')
         control.trigger_workflow(request)
@@ -127,7 +120,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_validation_failure_rechecks_completed_claim_created_during_validation(self):
         root = self.root
-        control = _published(root, _workflow('1.0.0'))
+        control = published_control(root, _workflow('1.0.0'))
         request = _control_trigger('1.0.0', 'race-key')
         first = control.trigger_workflow(request)
         with closing(sqlite3.connect(root / 'state.sqlite3')) as connection, connection:
@@ -143,7 +136,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(len(control.list_runs()), 1)
 
     def test_sqlite_valid_receipt_replays_legacy_unicode_and_whitespace_metadata(self):
-        control = _published(self.root, _workflow('14.1.0'))
+        control = published_control(self.root, _workflow('14.1.0'))
         request = _control_trigger('14.1.0', 'receipt-002',
                       trigger_id='  ', source=' 源😀 ', input={'': 'empty-name', '名称': '测试'})
         first = control.trigger_workflow(request)
@@ -157,7 +150,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
     def test_sqlite_trigger_rejects_structurally_corrupt_receipts_without_second_http_effect(self):
         with _ConnectorTestServer() as server:
             root = self.root
-            control = _published(root, _connector_workflow('14.0.0', server.url))
+            control = published_control(root, _connector_workflow('14.0.0', server.url))
             request = {'workflow_id': 'workflow_connector', 'version': '14.0.0',
                        'source': 'partner', 'idempotency_key': 'receipt-001',
                        'input': {'customer_id': 'synthetic'}}
@@ -197,7 +190,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
             self.assertEqual(len(server.requests), 1)
 
     def test_sqlite_registry_readiness_check_does_not_load_records(self):
-        control = _published(self.root, _workflow("1.0.0"))
+        control = published_control(self.root, _workflow("1.0.0"))
         with patch.object(
             control,
             "list_workflows",
@@ -208,7 +201,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(count, 1)
 
     def test_sqlite_alias_resolution_does_not_load_global_registry(self):
-        control = _published(self.root, _workflow("1.0.0"), _workflow("2.0.0"))
+        control = published_control(self.root, _workflow("1.0.0"), _workflow("2.0.0"))
         control.promote_workflow("workflow_control", "1.0.0", alias="production")
         with patch.object(
             control,
@@ -242,7 +235,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(control.resolve_workflow_version("workflow_control", "production"), "12.0.0")
 
     def test_sqlite_alias_index_rolls_back_with_failed_promotion_audit(self):
-        control = _published(self.root, _workflow("1.0.0"), _workflow("2.0.0"))
+        control = published_control(self.root, _workflow("1.0.0"), _workflow("2.0.0"))
         control.promote_workflow("workflow_control", "1.0.0", alias="production")
         before = control.list_audit_events()
         with patch("skill2workflow.storage._append_audit_connection", side_effect=OSError("unavailable")):
@@ -278,7 +271,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         workflow = _approval_workflow("8.0.0")
         workflow["policies"] = {"workflow_timeout_ms": 5}
 
-        control = _published(self.root, workflow)
+        control = published_control(self.root, workflow)
         control.executor._clock = clock
         waiting = control.run_published_workflow("workflow_control", "8.0.0")
         clock.advance(5)
@@ -338,7 +331,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         clock = _TestClock()
         workflow = _approval_workflow("8.0.0")
         workflow["policies"] = {"workflow_timeout_ms": 5}
-        control = _published(self.root, workflow)
+        control = published_control(self.root, workflow)
         control.executor._clock = clock
         runs = [control.run_published_workflow("workflow_control", "8.0.0")["run_id"] for _ in range(3)]
         clock.advance(5)
@@ -361,7 +354,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         clock = _TestClock()
         workflow = _connector_workflow("8.0.0", "https://unused.invalid")
         workflow["policies"] = {"workflow_timeout_ms": 5}
-        control = _published(self.root, workflow)
+        control = published_control(self.root, workflow)
         control.executor._clock = clock
         control.executor.connector_runtime = _AdvancingConnectorRuntime(clock)
         def append_legacy_terminal_timestamp(events):
@@ -521,7 +514,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_sqlite_concurrent_publication_preserves_each_version_and_audit(self):
         state_dir = self.root
-        bootstrap = _published(state_dir, _workflow("1.0.0"))
+        bootstrap = published_control(state_dir, _workflow("1.0.0"))
         results, failures = _race(state_dir, *(_publish(_workflow(v)) for v in ("2.0.0", "3.0.0")))
         published_versions = [record["version"] for record in results]
 
@@ -606,7 +599,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
             return _append_audit_connection(db, event)
 
         state_dir = self.root
-        control = _published(state_dir, _workflow("1.0.0"))
+        control = published_control(state_dir, _workflow("1.0.0"))
         with patch(
             "skill2workflow.storage._append_audit_connection",
             side_effect=fail_after_first,
@@ -622,7 +615,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_run_audit_consistency_report_detects_missing_and_duplicate_events(self):
         state_dir = self.root
-        control = _published(state_dir, _workflow("1.0.0"))
+        control = published_control(state_dir, _workflow("1.0.0"))
         state = control.run_published_workflow("workflow_control", "1.0.0")
         run_id = state["run_id"]
 
@@ -657,7 +650,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_run_audit_consistency_report_is_clean_for_waiting_and_resumed_run(self):
         state_dir = self.root
-        control = _published(state_dir, _approval_workflow("1.0.0"))
+        control = published_control(state_dir, _approval_workflow("1.0.0"))
         waiting = control.run_published_workflow("workflow_control", "1.0.0")
         control.resume_published_run(waiting["run_id"], approved=True)
 
@@ -668,7 +661,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(report["summary"]["attention_runs"], 0)
 
     def test_run_audit_consistency_report_is_clean_for_waiting_run(self):
-        control = _published(self.root, _approval_workflow("1.1.0"))
+        control = published_control(self.root, _approval_workflow("1.1.0"))
         waiting = control.run_published_workflow("workflow_control", "1.1.0")
 
         report = control.inspect_run_audit(run_id=waiting["run_id"])
@@ -679,7 +672,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_run_audit_consistency_report_is_clean_for_interrupted_run(self):
         state_dir = self.root
-        control = _published(state_dir, _workflow("1.2.0"))
+        control = published_control(state_dir, _workflow("1.2.0"))
         state = control.run_published_workflow("workflow_control", "1.2.0")
         state["status"] = "interrupted"
         state["events"] = [
@@ -721,7 +714,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(report["summary"]["attention_runs"], 0)
 
     def test_run_audit_consistency_global_report_uses_bounded_run_window(self):
-        control = _published(self.root, _workflow("1.3.0"))
+        control = published_control(self.root, _workflow("1.3.0"))
         control.run_published_workflow("workflow_control", "1.3.0")
         original_list_runs = control.executor.list_runs
 
@@ -738,7 +731,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_run_audit_global_projection_does_not_load_full_sqlite_run_state(self):
         state_dir = self.root
-        control = _published(state_dir, _workflow("1.3.1"))
+        control = published_control(state_dir, _workflow("1.3.1"))
         control.run_published_workflow("workflow_control", "1.3.1")
         with closing(sqlite3.connect(state_dir / "state.sqlite3")) as connection:
             connection.execute(
@@ -753,7 +746,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(report["summary"]["checked_runs"], 1)
 
     def test_run_audit_consistency_target_reads_one_run_without_listing_all_runs(self):
-        control = _published(self.root, _workflow("1.4.0"))
+        control = published_control(self.root, _workflow("1.4.0"))
         state = control.run_published_workflow("workflow_control", "1.4.0")
         with patch.object(
             control.executor,
@@ -767,7 +760,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_workflow_artifact_report_is_bounded_and_finds_registry_and_orphan_gaps(self):
         state_dir = self.root
-        control = _published(state_dir, _workflow("1.0.0"), _workflow("2.0.0"))
+        control = published_control(state_dir, _workflow("1.0.0"), _workflow("2.0.0"))
 
         missing = state_dir / "workflows" / "workflow_control" / "1.0.0.json"
         missing.unlink()
@@ -856,7 +849,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_sqlite_workflow_artifact_report_streams_registry_without_loading_index(self):
         state_dir = self.root
-        control = _published(state_dir, _workflow("3.0.0"))
+        control = published_control(state_dir, _workflow("3.0.0"))
 
         with patch.object(
             control,
@@ -923,7 +916,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_sqlite_concurrent_publication_and_deprecation_preserve_both_mutations(self):
         state_dir = self.root
-        bootstrap = _published(state_dir, _workflow("1.0.0"))
+        bootstrap = published_control(state_dir, _workflow("1.0.0"))
         _, failures = _race(state_dir, _publish(_workflow("2.0.0")),
                             lambda operator: operator.deprecate_workflow("workflow_control", "1.0.0"))
 
@@ -937,7 +930,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_sqlite_deprecation_rolls_back_registry_when_audit_append_fails(self):
         state_dir = self.root
-        control = _published(state_dir, _workflow("1.0.0"))
+        control = published_control(state_dir, _workflow("1.0.0"))
         with patch(
             "skill2workflow.storage._append_audit_connection",
             side_effect=RuntimeError("audit append failed"),
@@ -1082,7 +1075,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertNotIn("Changed customer workflow", serialized)
 
     def test_promotion_expected_version_precondition_is_compare_and_swap(self):
-        control = _published(self.root, _workflow("1.0.0"), _workflow("2.0.0"))
+        control = published_control(self.root, _workflow("1.0.0"), _workflow("2.0.0"))
         control.promote_workflow("workflow_control", "1.0.0", alias="production")
         promoted = control.promote_workflow(
             "workflow_control",
@@ -1108,7 +1101,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(audit_types.count("workflow_promoted"), 2)
 
     def test_repeating_same_promotion_is_a_noop_without_duplicate_audit(self):
-        control = _published(self.root, _workflow("1.0.0"))
+        control = published_control(self.root, _workflow("1.0.0"))
         control.promote_workflow("workflow_control", "1.0.0", alias="production")
         first_audit_count = len(control.list_audit_events())
         repeated = control.promote_workflow(
@@ -1130,7 +1123,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(second_audit_count, first_audit_count)
 
     def test_sqlite_promotion_does_not_load_the_global_registry(self):
-        control = _published(self.root, _workflow("1.0.0"), _workflow("2.0.0"))
+        control = published_control(self.root, _workflow("1.0.0"), _workflow("2.0.0"))
         control.promote_workflow("workflow_control", "1.0.0", alias="production")
         control._load_index = lambda: (_ for _ in ()).throw(
             AssertionError("sqlite promotion loaded the global registry")
@@ -1275,7 +1268,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_workflow_alias_promotion_resolves_triggers_and_pins_replays(self):
         state_dir = self.root
-        control = _published(state_dir, _workflow("1.0.0"), _workflow("2.0.0"))
+        control = published_control(state_dir, _workflow("1.0.0"), _workflow("2.0.0"))
 
         promoted = control.promote_workflow(
             "workflow_control", "1.0.0", alias="production"
@@ -1351,7 +1344,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertNotIn("aliases", deprecated)
 
     def test_exact_version_takes_precedence_over_same_named_alias(self):
-        control = _published(self.root, _workflow("production"), _workflow("1.0.0"))
+        control = published_control(self.root, _workflow("production"), _workflow("1.0.0"))
         control.promote_workflow("workflow_control", "1.0.0", alias="production")
 
         result = control.trigger_workflow(
@@ -1378,7 +1371,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(audit_events[1]["run_id"], run_state["run_id"])
 
     def test_trigger_workflow_starts_published_run_with_trigger_metadata(self):
-        control = _published(self.root, _workflow("10.0.0"))
+        control = published_control(self.root, _workflow("10.0.0"))
 
         result = control.trigger_workflow(
             _control_trigger("10.0.0", "demo-1", source="local-test", input={"customer_id": "customer_123"})
@@ -1412,7 +1405,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertNotIn("input", started_events[0])
 
     def test_sqlite_trigger_idempotency_replays_without_new_run_or_audit(self):
-        control = _published(self.root, _workflow("10.1.0"))
+        control = published_control(self.root, _workflow("10.1.0"))
         request = _control_trigger("10.1.0", "event-001", source="partner", input={"customer_id": "customer_123"})
 
         first = control.trigger_workflow(request)
@@ -1431,7 +1424,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertNotIn("customer_123", json.dumps(idempotency_rows))
 
     def test_sqlite_trigger_idempotency_conflicts_on_changed_request(self):
-        control = _published(self.root, _workflow("10.2.0"))
+        control = published_control(self.root, _workflow("10.2.0"))
         base = _control_trigger("10.2.0", "event-002", source="partner", input={"customer_id": "customer_123"})
         control.trigger_workflow(base)
 
@@ -1442,7 +1435,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(str(raised.exception), "idempotency key conflicts with an existing request")
 
     def test_sqlite_trigger_idempotency_keeps_unknown_outcome_fail_closed(self):
-        control = _published(self.root, _workflow("10.3.0"))
+        control = published_control(self.root, _workflow("10.3.0"))
         request = _control_trigger("10.3.0", "event-003", input={"customer_id": "customer_123"})
         with patch.object(control, "run_published_workflow", side_effect=RuntimeError("private failure")):
             with self.assertRaisesRegex(RuntimeError, "private failure"):
@@ -1456,7 +1449,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_sqlite_trigger_idempotency_rejects_corrupt_replay_document_fail_closed(self):
         state_dir = self.root
-        control = _published(state_dir, _workflow("10.3.1"))
+        control = published_control(state_dir, _workflow("10.3.1"))
         request = _control_trigger("10.3.1", "event-003-corrupt")
         control.trigger_workflow(request)
         oversized = '{"run_id":"' + "x" * MAX_SQLITE_TRIGGER_RESPONSE_BYTES + '"}'
@@ -1474,7 +1467,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
                          "idempotency key has an unresolved outcome; inspect existing run and audit evidence before retrying")
 
     def test_sqlite_trigger_idempotency_rejects_concurrent_claim_without_duplicate_run(self):
-        control = _published(self.root, _workflow("10.4.0"))
+        control = published_control(self.root, _workflow("10.4.0"))
         request = _control_trigger("10.4.0", "event-004")
         entered = threading.Event()
         release = threading.Event()
@@ -1507,7 +1500,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_run_published_workflow_can_use_sqlite_run_storage(self):
         state_dir = self.root
-        control = _published(state_dir, _workflow("2.0.0"))
+        control = published_control(state_dir, _workflow("2.0.0"))
 
         run_state = control.run_published_workflow("workflow_control", "2.0.0")
         run_summary = LocalControlPlane(state_dir, storage="sqlite").list_runs()[0]
@@ -1554,7 +1547,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(audit_types_after_run, ["workflow_published", "run_started", "node_completed", "run_completed"])
 
     def test_resume_published_run_records_resume_and_terminal_audit(self):
-        control = _published(self.root, _approval_workflow("5.0.0"))
+        control = published_control(self.root, _approval_workflow("5.0.0"))
 
         waiting = control.run_published_workflow("workflow_control", "5.0.0")
         completed = control.resume_published_run(waiting["run_id"], approved=True)
@@ -1577,7 +1570,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_resume_retry_reconciles_audit_after_run_state_commit(self):
         state_dir = self.root
-        control = _published(state_dir, _approval_workflow("5.1.0"))
+        control = published_control(state_dir, _approval_workflow("5.1.0"))
         waiting = control.run_published_workflow("workflow_control", "5.1.0")
 
         with patch(
@@ -1602,7 +1595,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(report["status"], "clean")
 
     def test_audit_events_can_filter_by_workflow_version_and_run_id(self):
-        control = _published(self.root, _workflow("6.0.0"), _workflow("7.0.0"))
+        control = published_control(self.root, _workflow("6.0.0"), _workflow("7.0.0"))
 
         first = control.run_published_workflow("workflow_control", "6.0.0")
         second = control.run_published_workflow("workflow_control", "7.0.0")
@@ -1631,7 +1624,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_published_connector_run_records_connector_audit_events(self):
         with _ConnectorTestServer() as server:
-            control = _published(self.root, _connector_workflow("8.0.0", server.url))
+            control = published_control(self.root, _connector_workflow("8.0.0", server.url))
 
             run_state = control.run_published_workflow("workflow_connector", "8.0.0")
             started_events = control.list_audit_events(
@@ -1670,7 +1663,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_triggered_connector_mapping_promotes_compact_audit_metadata(self):
         with _ConnectorTestServer() as server:
-            control = _published(self.root, _mapped_connector_workflow("12.0.0", server.url))
+            control = published_control(self.root, _mapped_connector_workflow("12.0.0", server.url))
 
             result = control.trigger_workflow(
                 {
@@ -1781,7 +1774,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
             ]
         )
 
-        control = _published(self.root, workflow)
+        control = published_control(self.root, workflow)
         control.executor.connector_runtime = _FailingConnectorRuntime()
         state = control.run_published_workflow("workflow_connector", "9.1.0")
         fallback_events = control.list_audit_events(

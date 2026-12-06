@@ -94,8 +94,7 @@ from .schedules import (
     MAX_RECURRING_SCHEDULE_UPDATE_RECEIPT_BYTES as MAX_RECURRING_SCHEDULE_UPDATE_RECEIPT_BYTES,
     RecurringScheduleDispatcher, ScheduleKeyRepairConflict as ScheduleKeyRepairConflict, ScheduleRevisionConflict as ScheduleRevisionConflict,
     ScheduleTriggerKeyError as ScheduleTriggerKeyError, SchedulerLeaseError, ScheduleUpdateOperationConflict as ScheduleUpdateOperationConflict,
-    valid_recurring_schedule_edit_state as valid_recurring_schedule_edit_state, validate_recurring_schedule_revision,
-    validate_recurring_schedule_update_operation,
+    valid_recurring_schedule_edit_state as valid_recurring_schedule_edit_state,
 )
 from .retention import (
     build_state_retention_readiness_report as build_state_retention_readiness_report,
@@ -967,25 +966,6 @@ def _http_server(host: str, port: int, handler):
 
         return IPv6HTTPServer((host, port), handler)
     return RuntimeHTTPServer((host, port), handler)
-
-
-def _schedule_revision_options(payload: Dict[str, object]) -> Dict[str, object]:
-    if "expected_revision" not in payload:
-        return {}
-    revision = payload["expected_revision"]
-    validate_recurring_schedule_revision(revision)
-    return {"expected_revision": revision}
-
-
-def _schedule_edit_options(payload: Dict[str, object]) -> Dict[str, object]:
-    options = _schedule_revision_options(payload)
-    if "operation_id" in payload:
-        operation_id = payload["operation_id"]
-        validate_recurring_schedule_update_operation(
-            operation_id, options.get("expected_revision"), payload.get("expected_next_run_at"),
-        )
-        options["operation_id"] = operation_id
-    return options
 
 
 def _recurring_schedule_update(path: str):

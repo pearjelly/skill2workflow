@@ -19,7 +19,18 @@ async (page, {origin, directory, url, bundleDsl}) => {
     if (!result.http_requests.some(row => row.status === status)) throw Error("unexpected HTTP preflight");
     await page.locator("pre").filter({hasText:status}).waitFor();
   }
-  await page.goto(origin + "/web/");
+  const authoringReads = [];
+  const recordAuthoring = req => {
+    if (req.url().includes("/examples/workflows/") || req.url().endsWith("/workflow-validations"))
+      authoringReads.push(req.url());
+  };
+  page.on("request", recordAuthoring);
+  await page.goto(origin + "/web/control.html");
+  await page.getByLabel("Snapshot source").selectOption("sample");
+  await page.locator("tbody tr").first().waitFor();
+  if (authoringReads.length) throw Error("control review fetched an authoring workflow");
+  await button("Topology").click();
+  page.off("request", recordAuthoring);
   await page.getByText("Valid DSL", {exact:true}).waitFor();
   await load(bundleDsl);
   await page.getByRole("heading", {name:"sales-follow-up"}).waitFor();
@@ -60,8 +71,29 @@ async (page, {origin, directory, url, bundleDsl}) => {
   await page.getByText("Valid DSL",{exact:true}).waitFor();
   await save("Save DSL","topology.dsl.json");
   await save("Save graph","topology.graph.json");
+  // A corrupt visual link must never replace a changed draft without an explicit recovery choice.
+  const recover = button("Open embedded DSL");
+  await input.setInputFiles(directory + "/damaged.graph.json");
+  await recover.waitFor();
+  await button("Keep current draft").click();
+  await button("Source").click();
+  if (!JSON.parse(await source.inputValue()).nodes.some(node => node.id === "step"))
+    throw Error("cancelling recovery discarded the edited topology");
+  await button("Topology").click();
+  await input.setInputFiles(directory + "/damaged.graph.json");
+  await recover.click();
+  await save("Save DSL","recovered.dsl.json");
+  await save("Save graph","recovered.graph.json");
+  const version = page.getByLabel("DSL version");
+  const newTypes = page.getByLabel("New node type");
+  for (const [v, decision, groups] of [["0.1.0",false,false], ["0.2.0",true,false], ["0.3.0",true,true]]) {
+    await version.selectOption(v);
+    const values = await newTypes.locator("option").allTextContents();
+    if (values.includes("decision") !== decision || values.includes("parallel") !== groups)
+      throw Error("node palette does not match the selected DSL version");
+  }
   await button("Control plane").click();
   await page.getByLabel("Snapshot source").selectOption("sample");
   await page.locator("tbody tr").first().waitFor();
-  return {export_pairs:3,preflights:2,roundtrip:true,topology:true};
+  return {export_pairs:4,preflights:2,roundtrip:true,topology:true,recovered:true};
 }

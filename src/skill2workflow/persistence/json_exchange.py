@@ -13,7 +13,8 @@ from .._directory_publish import publish_directory
 from .._sqlite_access import sqlite_connection
 from .._json_values import unique_json_object
 from ..artifact_io import encode_workflow_artifact, read_workflow_artifact
-from ..backup import create_state_backup, _safe_relative_path, _validate_runtime_state
+from ..backup import create_state_backup, _validate_runtime_state
+from ..domain.backup import workflow_artifact_path
 from ..control_plane import LocalControlPlane, _safe_artifact_reference
 from ..schedules import MAX_SCHEDULE_FILE_BYTES, RecurringScheduleStore, normalize_schedule_definition
 from ..security.safe_io import read_stable_regular_file, stable_descriptor
@@ -135,7 +136,7 @@ def _restore_stream(root, stage, control):
                     continue
                 db.execute(inserts[key], value)
             elif kind == "artifact" and _safe_artifact_reference(key):
-                relative = _safe_relative_path(key, expected_prefix="workflows", expected_suffix=".json")
+                relative = workflow_artifact_path(key)
                 path = stage/relative
                 path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 with path.open("xb") as output:
@@ -207,7 +208,7 @@ def _restore_legacy(root, stage, control):
                     or key != record["workflow_id"] + "@" + record["version"]):
                 raise ValueError("invalid legacy workflow version identity")
             relative = _safe_artifact_reference(record.get("artifact"))
-            relative = _safe_relative_path(relative, expected_prefix="workflows", expected_suffix=".json")
+            relative = workflow_artifact_path(relative)
             if (root/relative).parent.is_symlink():
                 raise ValueError("invalid legacy workflow reference")
             path = stage/relative

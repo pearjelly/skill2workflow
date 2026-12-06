@@ -80,8 +80,8 @@ class AuthoringRoutes:
             return None
 
     def _graph_document(self, *, exporting):
-        from ..editor_exports import verify_graph_wiring
-        from ..visualizer import apply_litegraph_edits_to_workflow, workflow_to_litegraph
+        from ..editor_exports import import_editor_graph
+        from ..visualizer import workflow_to_litegraph
 
         payload = self._read_json_body(_MAX_GRAPH_DOCUMENT_BYTES, "graph document rejected", "graph document too large")
         if payload is None:
@@ -97,8 +97,7 @@ class AuthoringRoutes:
                 workflow = graph["extra"]["source_workflow"]
                 if validate_workflow_structured(workflow):
                     raise ValueError
-                verify_graph_wiring(graph, workflow)
-                result = {"workflow": apply_litegraph_edits_to_workflow(workflow, graph, preserve_http_draft=True)}
+                result = {"workflow": import_editor_graph(graph, workflow)}
             else:
                 raise ValueError
             body = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
