@@ -724,6 +724,10 @@ def _encode_http_request_body(body: object) -> Optional[bytes]:
     """Use the existing outbound JSON representation and byte limit."""
     if body is None:
         return None
+    if isinstance(body, _EncodedHttpBody):
+        if body.payload is None:
+            raise ConnectorExecutionError("http connector request.body must be JSON serializable")
+        return body.payload
     try:
         data = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError, OverflowError, RecursionError):
@@ -972,18 +976,7 @@ def _mapped_http_request(request_spec: Dict[str, Any], context: object, *, check
     if query_url is not None:
         url = _bounded_query_url(query_url, query_parts or [])
     if body_mapped and use_overlay:
-        # Count the final body before copying repeated mapped values. A small
-        # input may otherwise expand into an arbitrarily large in-memory body
-        # long before the existing HTTP payload limit is checked.
-        try:
-            body_bytes = 0
-            for chunk in _body_overlay_json_chunks(overlay):
-                body_bytes += len(chunk.encode("utf-8"))
-                if body_bytes > MAX_HTTP_PAYLOAD_BYTES:
-                    raise _HttpRequestBodyTooLarge()
-        except (TypeError, ValueError, OverflowError, RecursionError, UnicodeError) as error:
-            raise ConnectorExecutionError("http connector request.body must be JSON serializable") from error
-        body = None if check_only else _materialize_body_overlay(overlay)
+        body = _encode_body_overlay(overlay, check_only=check_only)
     elif not body_mapped:
         body = None if check_only else copy.deepcopy(original_body)
     return url, body, {
@@ -1172,7 +1165,7 @@ def _plain_unaliased_json_tree(value):
 
 
 class _BodyMappingOverlay:
-    """Copy-on-write view used to size a body before copying mapped values."""
+    """Copy-on-write view of a mapped request body."""
 
     def __init__(self, base):
         self.base = base
@@ -1205,8 +1198,8 @@ class _BodyMappingOverlay:
                 yield key, value
 
 
-def _body_overlay_json_chunks(overlay):
-    """Emit runtime-compatible JSON without materializing the mapped body."""
+def _body_overlay_json_chunks(overlay, *, allow_nan=False):
+    """Emit the same JSON as an ordinary request body."""
     stack = [[iter(overlay.items()), True]]
     yield '{'
     while stack:
@@ -1219,36 +1212,46 @@ def _body_overlay_json_chunks(overlay):
         if not stack[-1][1]:
             yield ', '
         stack[-1][1] = False
-        # json.dumps permits numeric, boolean and null keys by converting them
-        # to JSON strings. Keep direct Python connector calls compatible too.
-        yield (json.dumps(key, ensure_ascii=False) if isinstance(key, str)
-               else json.dumps({key: None}, ensure_ascii=False)[1:-7])
+        yield json.dumps(key, ensure_ascii=False)
         yield ': '
         if isinstance(value, _BodyMappingOverlay):
             yield '{'
             stack.append([iter(value.items()), True])
         else:
-            yield json.dumps(value, ensure_ascii=False)
+            yield json.dumps(value, ensure_ascii=False, allow_nan=allow_nan)
 
 
-def _materialize_body_overlay(overlay):
-    """Copy only final values after the bounded JSON size check succeeds."""
-    result: Dict[str, Any] = {}
-    stack = [(result, iter(overlay.items()))]
-    while stack:
-        target, items = stack[-1]
-        try:
-            key, value = next(items)
-        except StopIteration:
-            stack.pop()
-            continue
-        if isinstance(value, _BodyMappingOverlay):
-            child: Dict[str, Any] = {}
-            target[key] = child
-            stack.append((child, iter(value.items())))
-        else:
-            target[key] = copy.deepcopy(value)
-    return result
+@dataclass(frozen=True)
+class _EncodedHttpBody:
+    payload: Optional[bytes]
+
+
+def _encode_body_overlay(overlay, *, check_only):
+    try:
+        if not check_only:
+            try:
+                return _EncodedHttpBody(_bounded_overlay_bytes(overlay, keep=True))
+            except ValueError:
+                # Direct Python callers can supply nonfinite numbers. Size still
+                # precedes origin admission, while validity follows it.
+                pass
+        _bounded_overlay_bytes(overlay, keep=False)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        raise ConnectorExecutionError("http connector request.body must be JSON serializable") from None
+    return None if check_only else _EncodedHttpBody(None)
+
+
+def _bounded_overlay_bytes(overlay, *, keep):
+    body = bytearray() if keep else None
+    total = 0
+    for chunk in _body_overlay_json_chunks(overlay, allow_nan=not keep):
+        data = chunk.encode("utf-8")
+        total += len(data)
+        if total > MAX_HTTP_PAYLOAD_BYTES:
+            raise _HttpRequestBodyTooLarge()
+        if body is not None:
+            body.extend(data)
+    return bytes(body) if body is not None else None
 
 
 def _replace_query_parameter(parts, key, value):

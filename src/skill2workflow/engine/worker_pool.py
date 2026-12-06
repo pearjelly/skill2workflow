@@ -119,15 +119,13 @@ class WorkerPool:
         self._branches.shutdown()
         self.queue.close()
 
-    def _enqueue_trigger(self, request, identity):
-        trigger = normalize_trigger_request(request)
-        key = trigger["idempotency_key"]
-        scope = _encode(["trigger", trigger["workflow_id"], trigger["version"], key]) if key else None
+    def _enqueue_keyed_trigger(self, trigger, identity):
+        scope = _encode(["trigger", trigger["workflow_id"], trigger["version"], trigger["idempotency_key"]])
         fingerprint = trigger_request_fingerprint(trigger)
         previous = self.queue.replay(scope, fingerprint)
         if previous:
             return previous
-        receipt = self.control.lookup_trigger_receipt(trigger) if key else None
+        receipt = self.control._trigger_claim_receipt(trigger, fingerprint)
         if receipt is not None:
             return self.queue.enqueue("trigger", receipt["run_id"], {}, scope, fingerprint, result=receipt)
         pinned = self.control.resolve_workflow_version(trigger["workflow_id"], trigger["version"])
@@ -152,7 +150,7 @@ class WorkerPool:
             try:
                 trigger = normalize_trigger_request(request)
                 if trigger["idempotency_key"]:
-                    responses[index] = self._enqueue_trigger(trigger, identity)
+                    responses[index] = self._enqueue_keyed_trigger(trigger, identity)
                     continue
                 scope = (trigger["workflow_id"], trigger["version"])
                 if scope not in verified:
@@ -336,12 +334,7 @@ class WorkerPool:
         guard()
         with self.control.executor.bind_execution_guard(guard):
             if job["operation"] == "trigger" and payload.get("_checkpoint_recovery"):
-                from .recover_jobs import repair_trigger
-                state = self.control.get_run(job["run_id"])
-                if state["status"] == "interrupted":
-                    state = self.control.executor.resume_from_checkpoint(job["run_id"])
-                self.control.audit_continuation(state)
-                return repair_trigger(self.control, state, payload)
+                return self.control.recover_trigger(job["run_id"], payload["trigger"], payload["pinned_version"])
             if job["operation"] == "trigger":
                 return self.control.trigger_workflow(payload["trigger"], pinned_version=payload["pinned_version"],
                                                      assigned_run_id=job["run_id"])

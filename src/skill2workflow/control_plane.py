@@ -18,6 +18,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from .persistence.windows import validate_limit
 from ._json_values import unique_json_object
+from .domain.api import StoredTriggerReceipt
 from ._deadlines import DEADLINES
 from ._visit_limit import VISIT_LIMIT_CODE
 from .connectors import default_connectors
@@ -127,29 +128,8 @@ def _waiting_sequence_before_latest_resume(state: RunState):
     return None
 
 
-def _trigger_receipt_matches(response: object, trigger: Dict[str, object]) -> bool:
-    """Reject malformed or mismatched compact replay data without echoing it."""
-    fields = {
-        "trigger_id", "workflow_id", "workflow_version", "run_id",
-        "run_status", "source", "idempotency_key", "input_keys",
-    }
-    if not isinstance(response, dict) or set(response) != fields:
-        return False
-    for name in fields - {"input_keys"}:
-        value = response[name]
-        if not isinstance(value, str) or not value:
-            return False
-        try:
-            value.encode("utf-8")
-        except UnicodeEncodeError:
-            return False
-    return (
-        response["workflow_id"] == trigger["workflow_id"]
-        and response["source"] == trigger["source"]
-        and response["idempotency_key"] == trigger["idempotency_key"]
-        and isinstance(response["input_keys"], list)
-        and response["input_keys"] == trigger["input_keys"]
-    )
+def _trigger_key(trigger):
+    return trigger["workflow_id"], trigger.get("idempotency_version", trigger["version"]), trigger["idempotency_key"]
 
 
 def _replay_trigger_claim(claim: Dict[str, object], fingerprint: str, trigger: Dict[str, object]) -> Dict[str, object]:
@@ -158,12 +138,15 @@ def _replay_trigger_claim(claim: Dict[str, object], fingerprint: str, trigger: D
     if str(claim.get("status", "")) != "completed":
         raise TriggerIdempotencyError("unresolved")
     try:
-        cached = json.loads(str(claim.get("response_json", "")), object_pairs_hook=unique_json_object)
-    except (TypeError, ValueError, RecursionError):
+        cached = json.loads(claim["response_json"], object_pairs_hook=unique_json_object)
+        StoredTriggerReceipt.model_validate(cached)
+        if not all(value.encode("utf-8") for value in cached.values() if isinstance(value, str)):
+            raise ValueError("empty receipt field")
+    except (KeyError, TypeError, ValueError, RecursionError):
         raise TriggerIdempotencyError("unresolved") from None
-    if not _trigger_receipt_matches(cached, trigger):
+    if any(cached[field] != trigger[field] for field in ("workflow_id", "source", "idempotency_key", "input_keys")):
         raise TriggerIdempotencyError("unresolved")
-    return copy.deepcopy(cached)
+    return cached
 
 
 class LocalControlPlane:
@@ -590,8 +573,7 @@ class LocalControlPlane:
                     emit(state, first, started=started, settled=settled)
                     if settled and trigger_fingerprint:
                         self.store.complete_trigger_idempotency(
-                            workflow_id, str(trigger.get("idempotency_version", version)), str(trigger["idempotency_key"]),
-                            trigger_fingerprint, trigger_response(trigger, state),
+                            *_trigger_key(trigger), trigger_fingerprint, trigger_response(trigger, state),
                         )
                     started = True
 
@@ -621,10 +603,7 @@ class LocalControlPlane:
         key = str(trigger["idempotency_key"])
         if not key:
             raise ValueError("trigger receipt lookup requires SQLite and an idempotency key")
-        existing = self._lookup_trigger_claim(str(trigger["workflow_id"]), str(trigger["version"]), key)
-        if existing is None:
-            return None
-        return _replay_trigger_claim(existing, trigger_request_fingerprint(trigger), trigger)
+        return self._trigger_claim_receipt(trigger, trigger_request_fingerprint(trigger))
 
     def lookup_trigger_run(self, request: Dict[str, object]) -> Optional[Dict[str, object]]:
         """Find run-state evidence bound to the exact request, not a replay receipt."""
@@ -641,11 +620,20 @@ class LocalControlPlane:
         report = {"schema_version": TRIGGER_RUN_REVIEW_SCHEMA_VERSION, **run}
         return report if valid_trigger_run_review(report, workflow_id) else None
 
-    def _lookup_trigger_claim(self, workflow_id: str, requested_version: str, key: str):
+    def _trigger_claim_receipt(self, trigger, fingerprint, *, reserve=False):
+        key = _trigger_key(trigger)
         try:
-            return self.store.lookup_trigger_idempotency(workflow_id, requested_version, key)
+            claim = (self.store.claim_trigger_idempotency(*key, fingerprint) if reserve
+                     else self.store.lookup_trigger_idempotency(*key))
         except (TypeError, ValueError, RecursionError) as error:
             raise TriggerIdempotencyError("unresolved") from error
+        if claim is None:
+            if reserve:
+                raise TriggerIdempotencyError("unresolved")
+            return None
+        if reserve and claim.get("status") == "claimed" and claim.get("request_fingerprint") == fingerprint:
+            return None
+        return _replay_trigger_claim(claim, fingerprint, trigger)
 
     def trigger_workflow(self, request: Dict[str, object], *, pinned_version: str = "", assigned_run_id: str = "") -> Dict[str, object]:
         """Trigger a published workflow through the local control-plane boundary."""
@@ -663,7 +651,6 @@ class LocalControlPlane:
         trigger["version"] = workflow_version
         idempotency_key = str(trigger.get("idempotency_key", ""))
         if not idempotency_key:
-            self._validate_trigger_input(workflow_id, workflow_version, trigger.get("input", {}))
             return self._execute_trigger(trigger, **allocation)
 
         record = self._workflow_record(workflow_id, workflow_version)
@@ -672,31 +659,22 @@ class LocalControlPlane:
                 f"workflow version is not published: {workflow_id}@{workflow_version}"
             )
         request_fingerprint = trigger_request_fingerprint(trigger)
-        idempotency_version = str(trigger.get("idempotency_version", workflow_version))
-        claim_key = (workflow_id, idempotency_version, idempotency_key)
+        claim_key = _trigger_key(trigger)
 
-        existing = self._lookup_trigger_claim(*claim_key)
+        existing = self._trigger_claim_receipt(trigger, request_fingerprint)
         if existing is not None:
-            return _replay_trigger_claim(existing, request_fingerprint, trigger)
+            return existing
         try:
             self._validate_trigger_input(workflow_id, workflow_version, trigger.get("input", {}))
         except ValueError:
             # Another request may have claimed this key after the first read.
-            existing = self._lookup_trigger_claim(*claim_key)
+            existing = self._trigger_claim_receipt(trigger, request_fingerprint)
             if existing is not None:
-                return _replay_trigger_claim(existing, request_fingerprint, trigger)
+                return existing
             raise
-        try:
-            claim = self.store.claim_trigger_idempotency(*claim_key, request_fingerprint)
-        except (TypeError, ValueError, json.JSONDecodeError) as error:
-            # A completed ledger row with an invalid replay document is not
-            # safe to execute again. Keep the public idempotency contract
-            # fail-closed instead of exposing a storage/parser traceback.
-            raise TriggerIdempotencyError("unresolved") from error
-        if str(claim.get("request_fingerprint", "")) != request_fingerprint:
-            raise TriggerIdempotencyError("conflict")
-        if str(claim.get("status", "")) != "claimed":
-            return _replay_trigger_claim(claim, request_fingerprint, trigger)
+        replay = self._trigger_claim_receipt(trigger, request_fingerprint, reserve=True)
+        if replay is not None:
+            return replay
 
         try:
             response = self._execute_trigger(trigger, trigger_fingerprint=request_fingerprint, **allocation)
@@ -711,6 +689,34 @@ class LocalControlPlane:
         """Resolve an exact version or a published stable alias to its version."""
 
         return self.store.resolve_workflow_version(str(workflow_id), str(version))
+
+    def recover_trigger(self, run_id, original, pinned_version):
+        """Finish an expired worker's trigger, reusing the original receipt if it committed."""
+        trigger = {**original, "idempotency_version": original["version"], "version": pinned_version}
+        key = _trigger_key(trigger)
+        fingerprint = trigger_request_fingerprint(trigger) if key[-1] else None
+        guard = self.executor._current_execution_guard()
+
+        def settle(*, may_resume):
+            with self.store.recovering_trigger(self.executor.store, key, fingerprint, run_id, pinned_version, guard) as (state, claim):
+                if state is None:
+                    saved = _replay_trigger_claim(claim, fingerprint, trigger)
+                    if (saved["run_id"], saved["workflow_version"], saved["trigger_id"]) != (run_id, pinned_version, trigger["trigger_id"]):
+                        raise TriggerIdempotencyError("unresolved")
+                    return saved
+                if may_resume and state["status"] == "interrupted":
+                    return None
+                self.audit_continuation(state)
+                response = trigger_response(trigger, state)
+                if claim:
+                    self.store.complete_trigger_idempotency(*key, fingerprint, response, recovery=True)
+                return response
+
+        result = settle(may_resume=True)
+        if result is None:
+            self.executor.resume_from_checkpoint(run_id)
+            return settle(may_resume=False)
+        return result
 
     def _execute_trigger(self, trigger: Dict[str, object], *, trigger_fingerprint: str = "", assigned_run_id: str = "") -> Dict[str, object]:
         state = self.run_published_workflow(
@@ -770,8 +776,8 @@ class LocalControlPlane:
             if kind in _ASYNC_WAITS or kind == "run_interrupted":
                 batch.append({**scope, "type": _LIFECYCLE_AUDIT[kind], "timestamp": event["timestamp"]})
         if state["status"] != "waiting":
-            batch.append({**scope, "type": "run_" + state["status"], "timestamp": state["events"][-1]["timestamp"]})
-        self._append_missing_audit_events(batch)
+            batch.append(_terminal_audit_event(scope, state, state["events"][-1]["timestamp"]))
+        self.store.append_audit_batch_if_missing(batch, single_terminal=True, write_guard=self.executor._current_execution_guard())
 
     def resume_published_run(
         self, run_id: str, approved: bool = True, *, expected_waiting_sequence: int = None, form=None, actor_id=None

@@ -2,9 +2,7 @@
 
 import json
 
-from ..storage import (_cancel_state, _decode_sqlite_run_state, _encode_sqlite_trigger_response,
-                       _interrupt_state, _upsert_sqlite_state)
-from ..triggers import trigger_request_fingerprint, trigger_response
+from ..storage import (_cancel_state, _decode_sqlite_run_state, _interrupt_state, _upsert_sqlite_state)
 from .checkpoints import child_ids, replayable
 
 
@@ -54,32 +52,3 @@ def recover_expired(db, epoch):
         error = {"status_code": 409, "message": "execution interrupted; review the run before retrying"}
         db.execute("update worker_jobs set owner=null,lease_until=null,status=?,request_json=?,error_json=? where job_id=?",
                    (status, json.dumps(request), json.dumps(error) if status == "uncertain" else None, key))
-
-
-def repair_trigger(control, state, payload):
-    original = payload["trigger"]
-    trigger = {**original, "idempotency_version": original["version"], "version": payload["pinned_version"]}
-    response = trigger_response(trigger, state)
-    if not trigger["idempotency_key"]:
-        return response
-    fingerprint = trigger_request_fingerprint(trigger)
-    with control.executor.store._connection() as runs:
-        bound = runs.execute("select run_id from trigger_run_bindings where request_fingerprint=?", (fingerprint,)).fetchone()
-        if not bound or bound[0] != state["run_id"]:
-            raise ValueError("recovered trigger lost its original run binding")
-    with control.store._connection() as db:
-        db.execute("begin immediate")
-        guard = control.executor._current_execution_guard()
-        if guard:
-            guard()
-        params = (trigger["workflow_id"], original["version"], trigger["idempotency_key"], fingerprint)
-        row = db.execute("select status,response_json from trigger_idempotency where workflow_id=? and workflow_version=? "
-                         "and idempotency_key=? and request_fingerprint=?", params).fetchone()
-        if row is None:
-            raise ValueError("recovered trigger lost its idempotency claim")
-        if row[0] == "completed":
-            return json.loads(row[1])
-        db.execute("update trigger_idempotency set status='completed',response_json=?,updated_at=datetime('now') "
-                   "where workflow_id=? and workflow_version=? and idempotency_key=? and request_fingerprint=?",
-                   (_encode_sqlite_trigger_response(response), *params))
-    return response

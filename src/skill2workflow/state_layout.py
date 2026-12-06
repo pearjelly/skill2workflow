@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 import os
 import stat
-import tempfile
 from pathlib import Path
 from typing import Dict, Literal, get_args
 from pydantic import TypeAdapter, ValidationError
 
+from ._atomic_publish import publish_new_file, staged_file
 from ._json_values import unique_json_object
 from .domain.api import RequestFields
 from .security.safe_io import read_stable_regular_file
@@ -148,24 +148,11 @@ def write_state_layout_marker(
 
 def _publish_marker(path, marker, *, replace):
     payload = (json.dumps(marker, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary = Path(temporary_name)
-    try:
-        try:
-            with open(descriptor, "wb", closefd=False) as handle:
-                os.fchmod(descriptor, 0o600)
-                handle.write(payload)
-                handle.flush()
-                os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+    with staged_file(path, payload, mode=0o600) as temporary:
         if replace:
             os.replace(temporary, path)
         else:
-            from ._atomic_publish import publish_new_file
             publish_new_file(temporary, path, prefer_rename=True)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def mark_service_state_initialized(state_dir: Path) -> Dict[str, object]:

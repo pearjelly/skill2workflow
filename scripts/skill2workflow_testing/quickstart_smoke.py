@@ -7,7 +7,6 @@ import json
 import os
 import selectors
 import signal
-import socketserver
 import subprocess
 import sys
 import time
@@ -15,8 +14,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Dict, List
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import Thread
+from http.server import BaseHTTPRequestHandler
 
 from scripts.skill2workflow_testing.service import (
     available_port as _available_port,
@@ -25,6 +23,7 @@ from scripts.skill2workflow_testing.service import (
 from scripts.skill2workflow_testing._smoke_workspace import prepare_smoke_workspace, smoke_workspace_session
 from scripts import _wheel_build
 from scripts.quickstart_input_smoke import require_input_checks
+from scripts.smoke_http_fixture import LoopbackPeer
 
 
 # Wheel qualification builds an isolated virtual environment. On a busy CI
@@ -555,16 +554,8 @@ def _qualify_input_quickstart(console: Path, isolated: Path, environment: Dict[s
         def log_message(self, *args):
             pass
 
-    class ReceiverServer(HTTPServer):
-        def server_bind(self):
-            socketserver.TCPServer.server_bind(self)
-            self.server_name, self.server_port = self.server_address[:2]
-
-    server = ReceiverServer(('127.0.0.1', 0), Receiver)
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        origin = 'http://127.0.0.1:' + str(server.server_port)
+    with LoopbackPeer(Receiver) as peer:
+        origin = peer.url()
         schema = {'type': 'object', 'properties': {'customer_id': {'type': 'string', 'minLength': 1},
                   'count': {'type': 'integer', 'minimum': 1}},
                   'required': ['customer_id', 'count'], 'additionalProperties': False}
@@ -704,10 +695,6 @@ def _qualify_input_quickstart(console: Path, isolated: Path, environment: Dict[s
         if not all(checks.values()):
             raise RuntimeError('installed input-aware quickstart qualification failed: ' + ', '.join(key for key, ok in checks.items() if not ok))
         return checks
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
 
 
 def main(argv=None) -> int:

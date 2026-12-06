@@ -11,6 +11,11 @@ class Argument:
     names: tuple
     options: dict
 
+    @property
+    def destination(self):
+        name = next((name for name in self.names if name.startswith("--")), self.names[0])
+        return self.options.get("dest", name.lstrip("-").replace("-", "_"))
+
     def install(self, parser):
         parser.add_argument(*self.names, **self.options)
 
@@ -284,6 +289,11 @@ WORKFLOW_VERSION = arg('--workflow-version', default='')
 REMOTE = (SERVICE_URL, AUTH_TOKEN_FILE)
 LOCAL = (STATE_DIR, STORAGE)
 
+
+def service_query(name, fetch, help, *operands, options=(), json_files=(), renderer=None):
+    """Bind ordered SDK operands once and append the service origin and query flags."""
+    operation = remote("fetch_" + fetch, *(arg.destination for arg in operands), json_files=json_files, renderer=renderer)
+    return command("service-" + name, help, *operands, *REMOTE, *options, operation=operation)
 
 
 def release_commands():
@@ -769,75 +779,55 @@ DECLARATIONS = (
         arg('--expected-waiting-sequence', required=True, type=_expected_waiting_sequence_arg), WAIT_MS),
     command('service-resume-from-checkpoint', 'Submit a durable restart for an interrupted run', RUN_ID, *REMOTE, WAIT_MS,
         operation=local('sdk', 'resume_from_checkpoint', 'run_id', optional=('wait_ms',))),
-    command('service-runs', 'List bounded redacted run summaries through the authenticated service', *REMOTE,
-        operation=remote('fetch_run_list')),
-    command('service-run-page', 'List filtered cursor-paged redacted runs through the authenticated service',
-        *REMOTE, arg('--status', default=''), FILTER_WORKFLOW_ID, CURSOR, MAX_ITEMS,
-        operation=remote('fetch_run_page')),
-    command('service-recurring-schedules', 'List bounded recurring schedules through the authenticated service',
-        *REMOTE,
-        operation=remote('fetch_recurring_schedule_list')),
-    command('service-recurring-schedule-get', 'Read one redacted recurring schedule and its edit revision',
-        SCHEDULE_ID, *REMOTE,
-        operation=remote('fetch_recurring_schedule_edit_state', 'schedule_id')),
-    command('service-recurring-schedule-update-receipt', 'Read a recent schedule update outcome without writing',
-        arg('operation_id'), *REMOTE,
-        operation=remote('fetch_recurring_schedule_update_receipt', 'operation_id')),
+    service_query('runs', 'run_list',
+                  'List bounded redacted run summaries through the authenticated service'),
+    service_query('run-page', 'run_page',
+                  'List filtered cursor-paged redacted runs through the authenticated service',
+                  options=(arg('--status', default=''), FILTER_WORKFLOW_ID, CURSOR, MAX_ITEMS)),
+    service_query('recurring-schedules', 'recurring_schedule_list',
+                  'List bounded recurring schedules through the authenticated service'),
+    service_query('recurring-schedule-get', 'recurring_schedule_edit_state',
+                  'Read one redacted recurring schedule and its edit revision', SCHEDULE_ID),
+    service_query('recurring-schedule-update-receipt', 'recurring_schedule_update_receipt',
+                  'Read a recent schedule update outcome without writing', arg('operation_id')),
     command(
         'service-recurring-dispatches',
         'List bounded recurring dispatch evidence through the authenticated service', *REMOTE, FILTER_SCHEDULE_ID,
         operation=remote('fetch_recurring_schedule_dispatches', 'schedule_id'),
     ),
-    command(
-        'service-recurring-dispatch-page', 'Page recurring dispatch evidence through the authenticated service',
-        *REMOTE, FILTER_SCHEDULE_ID, CURSOR, MAX_ITEMS,
-        operation=remote('fetch_recurring_schedule_dispatch_page'),
-    ),
+    service_query('recurring-dispatch-page', 'recurring_schedule_dispatch_page',
+                  'Page recurring dispatch evidence through the authenticated service',
+                  options=(FILTER_SCHEDULE_ID, CURSOR, MAX_ITEMS)),
     command(
         'service-recurring-dispatch-review',
         'Record an explicit review of one uncertain recurring dispatch through the authenticated service',
         DISPATCH_ID, EXPECTED_COMPLETED_AT, OUTCOME, *REMOTE,
         operation=remote('post_recurring_schedule_dispatch_review', 'dispatch_id'),
     ),
-    command(
-        'service-recurring-dispatch-review-get',
-        'Read one persisted uncertain recurring dispatch review through the authenticated service', DISPATCH_ID,
-        *REMOTE,
-        operation=remote('fetch_recurring_schedule_dispatch_review', 'dispatch_id'),
-    ),
-    command('service-recurring-dispatch-find-run', 'Find an existing recurring dispatch run without retrying',
-        DISPATCH_ID, *REMOTE,
-        format_arg('Show JSON (default) or read-only recovery guidance'),
-        operation=remote('fetch_recurring_dispatch_run_review', 'dispatch_id', renderer=('triggers', 'render_recurring_dispatch_run_review_text'))),
-    command(
-        'service-workflow-artifacts',
-        'Inspect bounded workflow artifact consistency through the authenticated service', *REMOTE,
-        operation=remote('fetch_workflow_artifact_report'),
-    ),
-    command(
-        'service-backup-readiness', 'Check offline SQLite backup readiness through the authenticated service',
-        *REMOTE,
-        operation=remote('fetch_backup_readiness'),
-    ),
-    command(
-        'service-backup-inventory', 'List bounded redacted offline backups through the authenticated service',
-        *REMOTE, MAX_ITEMS,
-        operation=remote('fetch_backup_inventory'),
-    ),
-    command('service-backup-inventory-page', 'Page redacted offline backups through the authenticated service',
-        *REMOTE, CURSOR, MAX_ITEMS,
-        operation=remote('fetch_backup_inventory_page')),
-    command('service-retention-readiness', 'Check retention policy readiness through the authenticated service',
-        POLICY, *REMOTE,
-        operation=remote('fetch_retention_readiness', 'policy', json_files=('policy',))),
-    command('service-backup-retention-plan', 'Plan bounded remote backup expiration without deleting backups',
-        POLICY, *REMOTE,
-        operation=remote('fetch_backup_retention_plan', 'policy', json_files=('policy',))),
-    command(
-        'service-operational-readiness', 'Show aggregate operational readiness through the authenticated service',
-        *REMOTE,
-        operation=remote('fetch_operational_readiness'),
-    ),
+    service_query('recurring-dispatch-review-get', 'recurring_schedule_dispatch_review',
+                  'Read one persisted uncertain recurring dispatch review through the authenticated service', DISPATCH_ID),
+    service_query('recurring-dispatch-find-run', 'recurring_dispatch_run_review',
+                  'Find an existing recurring dispatch run without retrying', DISPATCH_ID,
+                  options=(format_arg('Show JSON (default) or read-only recovery guidance'),),
+                  renderer=('triggers', 'render_recurring_dispatch_run_review_text')),
+    service_query('workflow-artifacts', 'workflow_artifact_report',
+                  'Inspect bounded workflow artifact consistency through the authenticated service'),
+    service_query('backup-readiness', 'backup_readiness',
+                  'Check offline SQLite backup readiness through the authenticated service'),
+    service_query('backup-inventory', 'backup_inventory',
+                  'List bounded redacted offline backups through the authenticated service',
+                  options=(MAX_ITEMS,)),
+    service_query('backup-inventory-page', 'backup_inventory_page',
+                  'Page redacted offline backups through the authenticated service',
+                  options=(CURSOR, MAX_ITEMS)),
+    service_query('retention-readiness', 'retention_readiness',
+                  'Check retention policy readiness through the authenticated service', POLICY,
+                  json_files=('policy',)),
+    service_query('backup-retention-plan', 'backup_retention_plan',
+                  'Plan bounded remote backup expiration without deleting backups', POLICY,
+                  json_files=('policy',)),
+    service_query('operational-readiness', 'operational_readiness',
+                  'Show aggregate operational readiness through the authenticated service'),
     command('service-probe', 'Probe service health and readiness for deployment automation', SERVICE_URL),
     command('service-wait', 'Wait for service readiness for deployment cutover',
         exclusive(
@@ -854,29 +844,16 @@ DECLARATIONS = (
             help='Delay between probes (greater than 0 through 10 seconds; default: 1)',
         ),
     ),
-    command('service-audit-integrity', 'Verify the SQLite audit chain through the authenticated service',
-        *REMOTE,
-        operation=remote('fetch_audit_integrity')),
-    command(
-        'service-runtime-info',
-        'Show runtime version and compatibility metadata through the authenticated service', *REMOTE,
-        operation=remote('fetch_runtime_info'),
-    ),
-    command(
-        'service-workflows', 'List bounded published Workflow DSL versions through the authenticated service',
-        *REMOTE,
-        operation=remote('fetch_workflow_inventory'),
-    ),
-    command(
-        'service-workflow-diff', 'Compare two published Workflow DSL versions through the authenticated service',
-        WORKFLOW_ID, FROM_VERSION, TO_VERSION, *REMOTE,
-        operation=remote('fetch_workflow_diff', 'workflow_id', 'from_version', 'to_version'),
-    ),
-    command(
-        'service-workflow-explain', 'Show a bounded, value-free execution plan through the authenticated service',
-        WORKFLOW_ID, VERSION, *REMOTE,
-        operation=remote('fetch_workflow_explanation', 'workflow_id', 'version'),
-    ),
+    service_query('audit-integrity', 'audit_integrity',
+                  'Verify the SQLite audit chain through the authenticated service'),
+    service_query('runtime-info', 'runtime_info',
+                  'Show runtime version and compatibility metadata through the authenticated service'),
+    service_query('workflows', 'workflow_inventory',
+                  'List bounded published Workflow DSL versions through the authenticated service'),
+    service_query('workflow-diff', 'workflow_diff',
+                  'Compare two published Workflow DSL versions through the authenticated service', WORKFLOW_ID, FROM_VERSION, TO_VERSION),
+    service_query('workflow-explain', 'workflow_explanation',
+                  'Show a bounded, value-free execution plan through the authenticated service', WORKFLOW_ID, VERSION),
     command('service-workflow-preflight', 'Check trigger input and mappings through the authenticated service',
         WORKFLOW_ID, VERSION, INPUT_FILE, JSON_FORMAT,
         exclusive(
@@ -991,9 +968,9 @@ DECLARATIONS = (
         arg('--cursor', help='Continue a page with its returned next_cursor'),
         MAX_PAGES,
     ),
-    command('service-audit-events', 'List bounded redacted audit events through the authenticated service',
-        *REMOTE, MAX_ITEMS, CURSOR, FILTER_WORKFLOW_ID, WORKFLOW_VERSION, FILTER_RUN_ID, EVENT_TYPE,
-        operation=remote('fetch_audit_events')),
+    service_query('audit-events', 'audit_events',
+                  'List bounded redacted audit events through the authenticated service',
+                  options=(MAX_ITEMS, CURSOR, FILTER_WORKFLOW_ID, WORKFLOW_VERSION, FILTER_RUN_ID, EVENT_TYPE)),
     command('control-runs', 'List control-plane run summaries', *LOCAL, RUN_LIMIT,
         operation=local('control', 'list_runs')),
     command('control-run-page', 'Page redacted run summaries from existing read-only SQLite state',

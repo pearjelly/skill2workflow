@@ -16,11 +16,10 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from skill2workflow.control_plane import LocalControlPlane
-from skill2workflow.service import SERVICE_SCHEMA_VERSION
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.skill2workflow_testing.service import (
-    request_json as _request_json, linear_workflow,
+    request_json as _request_json, linear_workflow, service_credentials, write_config,
     available_port as _available_port,
     start_service,
     stop_service as _stop_service,
@@ -56,35 +55,10 @@ def run_soak(
 
 def _run_soak_in_workspace(work_dir: Path, *, cycles: int, triggers_per_cycle: int) -> Dict[str, object]:
     state_dir = work_dir / "state"
-    config_path = work_dir / "service.json"
-    token_file = work_dir / "ingress.token"
-    credential_dir = work_dir / "credentials"
+    token_file, credential_dir = service_credentials(work_dir, AUTH_TOKEN)
     evidence_path = work_dir / "service-soak-smoke.json"
     port = _available_port()
-    token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-    token_file.chmod(0o600)
-    credential_dir.mkdir(mode=0o700)
-    credential_dir.chmod(0o700)
-    config_path.write_text(
-        json.dumps(
-            {
-                "schema_version": SERVICE_SCHEMA_VERSION,
-                "service": {"host": "127.0.0.1", "port": port},
-                "runtime": {"state_dir": str(state_dir), "storage": "sqlite"},
-                "auth": {
-                    "provider": "bearer_token_file",
-                    "token_file": str(token_file),
-                },
-                "credentials": {
-                    "provider": "directory",
-                    "directory": str(credential_dir),
-                },
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    config_path = write_config(work_dir / "service.json", state_dir, token_file, credential_dir, port)
 
     LocalControlPlane(state_dir, storage="sqlite").publish_workflow(_workflow())
     graceful_shutdowns = 0

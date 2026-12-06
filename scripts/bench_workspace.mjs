@@ -6,8 +6,10 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "../web/node_modules/playwright/index.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+const reopen = process.argv.includes("--topology-reopen");
 const titleEdit = process.argv.includes("--topology-title");
-const baseline = process.argv.slice(2).find(arg => !arg.startsWith("--")) || (titleEdit ? "29d2741" : "2a432eb");
+const topology = titleEdit || reopen;
+const baseline = process.argv.slice(2).find(arg => !arg.startsWith("--")) || (reopen ? "19a9ba8" : titleEdit ? "29d2741" : "2a432eb");
 const observeDom = process.argv.includes("--observe-dom");
 const runs = 400;
 const fixture = JSON.parse(readFileSync(new URL("../examples/control-plane-snapshot.json", import.meta.url)));
@@ -19,7 +21,7 @@ fixture.summary.run_status_counts = { completed: runs / 2, failed: runs / 2 };
 const upload = { name: "bench.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(fixture)) };
 const query = fixture.runs[42].run_id;
 const browser = await chromium.launch({ channel: "chrome", headless: true });
-const versions = titleEdit ? ["baseline", "candidate"].map(name => ({ name, page: "index.html" })) : [
+const versions = topology ? ["baseline", "candidate"].map(name => ({ name, page: "index.html" })) : [
   { name: "baseline", page: "control.html", filter: "#filter-input", rows: "#run-rows" },
   { name: "candidate", page: "index.html?view=control", filter: "[aria-label='Filter records']", rows: ".studio-table tbody" },
 ];
@@ -52,7 +54,7 @@ async function open(version) {
     return route.fulfill({ contentType: mime[path.split(".").pop()], body });
   });
   await page.goto("http://workspace.test/web/" + version.page);
-  if (titleEdit) {
+  if (topology) {
     const title = page.getByLabel("Title", {exact:true});
     await title.waitFor();
     await page.getByLabel("Open DSL or SKILL.md").setInputFiles(editingFixture());
@@ -178,6 +180,28 @@ async function measureTitle({page, title}, i) {
   });
 }
 
+async function measureReopen({ page }) {
+  const tab = name => page.getByRole("button", {name, exact: true});
+  await tab("Source").click();
+  await page.getByLabel("Workflow DSL source").waitFor();
+  await tab("Topology").evaluate(button => {
+    window.reopened = null;
+    button.addEventListener("click", () => {
+      const start = performance.now();
+      function frame() {
+        const nodes = document.querySelectorAll(".studio-graph svg .studio-node");
+        if (nodes.length === 100 && nodes[0].getAttribute("aria-label") === "Start (start)")
+          window.reopened = performance.now() - start;
+        else requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+    }, { once: true, capture: true });
+  });
+  await tab("Topology").click();
+  await page.waitForFunction(() => window.reopened !== null);
+  return {click_to_graph_frame_ms: await page.evaluate(() => window.reopened)};
+}
+
 try {
   const opened = [];
   for (const version of versions) opened.push(await open(version));
@@ -186,7 +210,7 @@ try {
     // Alternate order and discard two warmups to reduce startup and ordering bias.
     for (const surface of iteration % 2 ? [...opened].reverse() : opened) {
       await surface.page.bringToFront();
-      const measurement = titleEdit ? await measureTitle(surface, iteration) : await measure(surface);
+      const measurement = reopen ? await measureReopen(surface) : titleEdit ? await measureTitle(surface, iteration) : await measure(surface);
       if (iteration >= 2) samples[surface.name].push(measurement);
     }
   }
@@ -196,7 +220,7 @@ try {
     ])),
   ]));
   assert.equal(samples.baseline.length, 7);
-  console.log(JSON.stringify({ chromium: browser.version(), baseline, ...(titleEdit ? {fixture_nodes: 100, operation: "edit selected title",
+  console.log(JSON.stringify({ chromium: browser.version(), baseline, ...(topology ? {fixture_nodes: 100, operation: reopen ? "reopen topology from source" : "edit selected title",
       fixture_bytes: editingFixture().buffer.length} : {fixture_runs: runs, fixture_bytes: upload.buffer.length, query}), repetitions: 7, medians, samples }, null, 2));
 } finally {
   await browser.close();

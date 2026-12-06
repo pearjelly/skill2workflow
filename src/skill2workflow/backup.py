@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import time
 from collections import OrderedDict
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from threading import Lock
@@ -24,7 +24,7 @@ from .domain.backup import (
 )
 from .domain.inventory import BackupInventory, BackupPage
 from .domain.operations import BackupPlanCounts, BackupRetentionPlan
-from .persistence.windows import validate_limit
+from .persistence.windows import read_snapshot, validate_limit
 from .persistence import schema
 from .security.safe_io import (existing_directory, file_identity, new_output_path, path_has_symlink_component,
                                read_stable_regular_file, regular_file_info, require_private_directory, stable_descriptor)
@@ -39,11 +39,9 @@ from .state_layout import (
     STATE_LAYOUT_MARKER,
     inspect_state_layout,
     database_names,
-    runtime_database,
     read_state_layout_marker_bytes,
     UNIFIED_DATABASE,
     VERSIONED_LAYOUTS,
-    validate_current_state_marker,
 )
 from .storage import _verify_audit_integrity_connection
 
@@ -122,15 +120,8 @@ def inspect_state_backup_readiness(
 
     source, layout, source_databases = _backup_source(state_dir)
     scheduler_synthesized = source_databases.get("scheduler.sqlite3", False) is None
-    for database in source_databases:
-        if database == "scheduler.sqlite3" and scheduler_synthesized:
-            continue
-        _validate_database(source / database, database)
-    active_lease = False
-    if not scheduler_synthesized:
-        with sqlite_connection(runtime_database(source, "scheduler.sqlite3"), mode="ro") as scheduler:
-            active_lease = _active_backup_lease(scheduler, now_epoch, require_stopped=require_stopped)
-    with sqlite_connection(runtime_database(source, "control.sqlite3"), mode="ro") as control:
+    with _checked_state_databases(source, layout, source_databases) as (control, scheduler):
+        active_lease = scheduler is not None and _active_backup_lease(scheduler, now_epoch, require_stopped=require_stopped)
         artifact_count = _verify_registered_workflows(source, control)
     return {
         "schema_version": BACKUP_SCHEMA_VERSION,
@@ -867,15 +858,10 @@ def _validate_runtime_state(
     actual_layout = inspect_state_layout(root)
     if actual_layout != expected_layout:
         raise ValueError("backup state layout marker does not match manifest")
-    if actual_layout in VERSIONED_LAYOUTS:
-        validate_current_state_marker(root)
-    for database in database_names(actual_layout):
-        _validate_database(root / database, database)
-    with sqlite_connection(runtime_database(root, "scheduler.sqlite3"), mode="ro") as connection:
-        leases = connection.execute("select count(*) from scheduler_leases").fetchone()
-        if leases and int(leases[0]) != 0:
+    files = _require_database_files(root, layout=actual_layout)
+    with _checked_state_databases(root, actual_layout, files) as (connection, scheduler):
+        if scheduler.execute("select 1 from scheduler_leases limit 1").fetchone():
             raise ValueError("backup scheduler lease table must be empty")
-    with sqlite_connection(runtime_database(root, "control.sqlite3"), mode="ro") as connection:
         if actual_layout == CURRENT_STATE_LAYOUT_VERSION and schema.has_table(connection, "run_checkpoint_changes"):
             invalid = connection.execute("""with heads as (
                 select run_id,min(revision) as first,max(revision) as last,count(*) as revisions
@@ -891,10 +877,37 @@ def _validate_runtime_state(
         _verify_registered_workflows(root, connection, expected_artifacts)
 
 
-def _validate_database(path: Path, name: str) -> None:
+@contextmanager
+def _checked_state_databases(root, layout, files):
+    """Pin each physical database once throughout catalog, lease and structural checks."""
+    with ExitStack() as opened:
+        # Match the mode-admission order used by retention and audit scans.
+        names = (UNIFIED_DATABASE,) if UNIFIED_DATABASE in files else ("runs.sqlite3", "control.sqlite3", "scheduler.sqlite3")
+        readers = {name: opened.enter_context(sqlite_connection(root / name, mode="ro"))
+                   for name in names if files[name] is not None}
+        # A split workspace has no single WAL snapshot. Require a quiet interval across every database.
+        def versions():
+            return tuple(db.execute("pragma data_version").fetchone()[0] for db in readers.values())
+
+        before = versions() if len(readers) > 1 else ()
+        with ExitStack() as snapshots:
+            for name, identity in files.items():
+                if identity is not None:
+                    _require_source_database_identity(root / name, identity)
+                    snapshots.enter_context(read_snapshot(readers[name]))
+                    _validate_database(root / name, name, connection=readers[name])
+            unified = readers.get(UNIFIED_DATABASE)
+            yield (unified or readers["control.sqlite3"], unified or readers.get("scheduler.sqlite3"))
+        if (before and versions() != before) or inspect_state_layout(root) != layout:
+            raise ValueError("SQLite state changed during backup validation")
+        if any(_source_database_identity(root / name) != identity for name, identity in files.items()):
+            raise sqlite3.OperationalError("SQLite database changed during validation")
+
+
+def _validate_database(path: Path, name: str, *, connection=None) -> None:
     _require_regular_no_symlink(path, "SQLite database")
     try:
-        with sqlite_connection(path, mode="ro") as connection:
+        with (nullcontext(connection) if connection is not None else sqlite_connection(path, mode="ro")) as connection:
             integrity = connection.execute("pragma integrity_check").fetchone()
             if not integrity or str(integrity[0]).lower() != "ok":
                 raise ValueError(f"SQLite integrity check failed: {name}")

@@ -80,6 +80,12 @@ class TriggerReceipt(APIModel):
         return self
 
 
+class StoredTriggerReceipt(TriggerReceipt):
+    """Local archives can contain caller-assigned trigger IDs and historical status names."""
+    trigger_id: str
+    run_status: str
+
+
 class ResumeReceipt(APIModel):
     run_id: str
     status: Annotated[str, Field(min_length=1)]

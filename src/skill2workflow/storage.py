@@ -374,18 +374,22 @@ class SqliteRunStore(_SQLiteStore):
     def lookup_trigger_run(self, fingerprint: str, workflow_id: str) -> Optional[RunState]:
         """Read one bound run by exact request fingerprint, without reading its document."""
         with self._read_connection() as connection:
-            row = connection.execute(
-                """
-                select r.run_id, r.workflow_id, r.workflow_version, r.status
-                from trigger_run_bindings b join runs r on r.run_id = b.run_id
-                where b.request_fingerprint = ? and b.workflow_id = ?
-                  and r.workflow_id = b.workflow_id and r.workflow_version = b.workflow_version
-                  and length(cast(r.run_id as blob)) <= 128
-                  and length(cast(r.workflow_version as blob)) <= 512
-                  and length(cast(r.status as blob)) <= 16
-                """,
-                (fingerprint, workflow_id),
-            ).fetchone()
+            return self._bound_trigger_run(connection, fingerprint, workflow_id)
+
+    @staticmethod
+    def _bound_trigger_run(connection, fingerprint, workflow_id):
+        row = connection.execute(
+            """
+            select r.run_id, r.workflow_id, r.workflow_version, r.status
+            from trigger_run_bindings b join runs r on r.run_id = b.run_id
+            where b.request_fingerprint = ? and b.workflow_id = ?
+              and r.workflow_id = b.workflow_id and r.workflow_version = b.workflow_version
+              and length(cast(r.run_id as blob)) <= 128
+              and length(cast(r.workflow_version as blob)) <= 512
+              and length(cast(r.status as blob)) <= 16
+            """,
+            (fingerprint, workflow_id),
+        ).fetchone()
         if row is None:
             return None
         return dict(zip(("run_id", "workflow_id", "workflow_version", "run_status"), row, strict=True))
@@ -1299,9 +1303,15 @@ class SqliteControlStore(_SQLiteStore):
         self._write_audit_batch(events)
 
     def append_audit_batch_if_missing(
-        self, events: List[AuditEvent], *, write_guard: Optional[Callable[[], None]] = None,
+        self, events: List[AuditEvent], *, write_guard: Optional[Callable[[], None]] = None, single_terminal=False,
     ) -> None:
-        self._write_audit_batch(events, present=_audit_exists, write_guard=write_guard)
+        def present(db, event):
+            # Legacy writers used wall time for the one durable terminal outcome.
+            if single_terminal and event["type"] in ("run_completed", "run_failed", "run_cancelled"):
+                return _lifecycle_recorded(db, event)
+            return _audit_exists(db, event)
+
+        self._write_audit_batch(events, present=present, write_guard=write_guard)
 
     def append_lifecycle_if_missing(self, events, *, write_guard=None):
         """Repair one lifecycle occurrence per run and type, regardless of historical writer timestamp."""
@@ -1374,12 +1384,35 @@ class SqliteControlStore(_SQLiteStore):
                 return {"status": "claimed", "request_fingerprint": request_fingerprint, "response_json": ""}
             return _trigger_idempotency_row(_select_trigger_idempotency_row(connection, *key))
 
+    @contextmanager
+    def recovering_trigger(self, run_store, key, fingerprint, run_id, version, guard):
+        """Fence the receipt against the original run, using one writer on unified workspaces."""
+        # Split workers check their lease on a runtime-mode connection to the run file.
+        # Join that admission mode, then prohibit writes on the independent evidence reader.
+        separate = sqlite_connection(run_store.db_path, mode="rw") if run_store.db_path != self.db_path else nullcontext()
+        with separate as reader, self._writer(guard) as db, self.join_checkpoint(db):
+            if reader is not None:
+                reader.execute("pragma query_only=on")
+                reader.execute("begin")
+            runs = reader or db
+            claim = None
+            if fingerprint:
+                binding = run_store._bound_trigger_run(runs, fingerprint, key[0])
+                if not binding or (binding["run_id"], binding["workflow_version"]) != (run_id, version):
+                    raise ValueError("recovered trigger lost its original run binding")
+                row = _select_trigger_idempotency_row(db, *key)
+                if row is None or row[0] != fingerprint:
+                    raise ValueError("recovered trigger lost its idempotency claim")
+                claim = _trigger_idempotency_row(row)
+            state = None if claim and claim["status"] == "completed" else _read_checkpoint(runs, run_id)
+            yield state, claim
+
     def complete_trigger_idempotency(
-        self, workflow_id: str, workflow_version: str, idempotency_key: str,
-        request_fingerprint: str, response: Dict[str, object],
+        self, workflow_id: str, workflow_version: str, idempotency_key: str, request_fingerprint: str,
+        response: Dict[str, object], *, recovery=False,
     ) -> None:
         key = (workflow_id, workflow_version, idempotency_key, request_fingerprint)
-        if not self._settle_trigger(key, "completed", _encode_sqlite_trigger_response(response)):
+        if not self._settle_trigger(key, "completed", _encode_sqlite_trigger_response(response), recovery=recovery):
             raise ValueError("trigger idempotency claim is no longer pending")
 
     def mark_trigger_idempotency_unresolved(
@@ -1387,15 +1420,12 @@ class SqliteControlStore(_SQLiteStore):
     ) -> None:
         self._settle_trigger((workflow_id, workflow_version, idempotency_key, request_fingerprint), "unresolved", None)
 
-    def _settle_trigger(self, key, status, response):
-        """Exactly one pending claim may change, including when called inside a run checkpoint."""
-        with self._connection() as connection:
-            return connection.execute(
-                """update trigger_idempotency set status = ?, response_json = coalesce(?, response_json), updated_at = ?
-                   where workflow_id = ? and workflow_version = ? and idempotency_key = ?
-                         and request_fingerprint = ? and status = 'pending'""",
-                (status, response, _utc_now(), *key),
-            ).rowcount
+    def _settle_trigger(self, key, status, response, *, recovery=False):
+        eligible = "in ('pending','unresolved')" if recovery else "= 'pending'"
+        with self._connection() as db:
+            return db.execute(f"""update trigger_idempotency set status=?,response_json=coalesce(?,response_json),updated_at=?
+                where workflow_id=? and workflow_version=? and idempotency_key=? and request_fingerprint=? and status {eligible}""",
+                              (status, response, _utc_now(), *key)).rowcount
 
     def list_audit_events(
         self,
@@ -2230,6 +2260,9 @@ def _select_trigger_idempotency_row(connection, workflow_id, workflow_version, i
 
 
 def _trigger_idempotency_row(row) -> Dict[str, object]:
+    # Only a successful INSERT may return "claimed". Persisted rows describe previous work.
+    if row[1] not in ("pending", "unresolved", "completed"):
+        raise ValueError("trigger idempotency status is invalid")
     if row[3]:
         raise ValueError(
             f"SQLite trigger response exceeds {MAX_SQLITE_TRIGGER_RESPONSE_BYTES} bytes"

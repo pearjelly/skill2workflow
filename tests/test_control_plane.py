@@ -50,7 +50,38 @@ def _control_trigger(version, key, **fields):
     return {"workflow_id": "workflow_control", "version": version, "idempotency_key": key, **fields}
 
 
+def check_racing_trigger_claim(test, control, request):
+    from skill2workflow.triggers import normalize_trigger_request, trigger_request_fingerprint
+
+    fingerprint = trigger_request_fingerprint(normalize_trigger_request(request))
+    validate = control._validate_trigger_input
+
+    def competing_row(*args):
+        validate(*args)
+        with control.store._connection() as db:
+            db.execute("insert into trigger_idempotency values (?,?,?,?,'claimed','','now','now')",
+                       (request["workflow_id"], request["version"], request["idempotency_key"], fingerprint))
+
+    before = control.list_runs(), control.list_audit_events()
+    with patch.object(control, "_validate_trigger_input", side_effect=competing_row):
+        with test.assertRaises(TriggerIdempotencyError) as refused:
+            control.trigger_workflow(request)
+    test.assertEqual(refused.exception.reason, "unresolved")
+    test.assertEqual((control.list_runs(), control.list_audit_events()), before)
+
+
 class ControlPlaneTests(StateWorkspaceTestCase):
+    def test_unkeyed_execution_checks_its_published_artifact_once_before_starting(self):
+        control = published_control(self.root, _workflow("1.0.0"))
+        with patch.object(control, "_read_recorded_workflow", wraps=control._read_recorded_workflow) as reads:
+            receipt = control.trigger_workflow({"workflow_id": "workflow_control", "version": "1.0.0"})
+        self.assertEqual(receipt["run_status"], "completed")
+        self.assertEqual(reads.call_count, 1)
+
+    def test_existing_row_cannot_grant_a_new_reservation_at_claim_time(self):
+        control = published_control(self.root, _workflow("1.0.0"))
+        check_racing_trigger_claim(self, control, _control_trigger("1.0.0", "contended"))
+
     def test_unavailable_alias_does_not_replay_completed_receipt(self):
         control = published_control(self.root, _workflow('1.0.0'))
         control.promote_workflow('workflow_control', '1.0.0', alias='production')

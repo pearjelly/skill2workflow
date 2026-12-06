@@ -11,36 +11,17 @@ import urllib.error
 import urllib.request
 
 from tests.http_fixtures import HTTPServer
+from scripts.smoke_http_fixture import LoopbackPeer
 
 
 GATEWAY_TOKEN = "ui-test-token-012345678901234567890123456789"
 
 
-class LoopbackServer:
+class LoopbackServer(LoopbackPeer):
     """Run an owned HTTP fixture until the caller has inspected every request."""
     def __init__(self, handler, **attributes):
-        self.server = HTTPServer(("127.0.0.1", 0), handler)
-        self.requests = self.server.requests = []
-        for name, value in attributes.items():
-            setattr(self.server, name, value)
-        self.thread = Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-
-    def url(self, path=""):
-        return f"http://127.0.0.1:{self.server.server_port}{path}"
-
-    def close(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(2)
-        if self.thread.is_alive():
-            raise TimeoutError("loopback server did not stop")
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
+        self.requests = []
+        super().__init__(handler, **{"requests": self.requests, **attributes})
 
 
 class BlockingConnectorPeer(LoopbackServer):

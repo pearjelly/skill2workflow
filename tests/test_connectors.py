@@ -100,7 +100,7 @@ class ConnectorTests(TestCase):
 
     def test_json_body_mapping_matches_legacy_across_seeded_cases(self):
         import copy
-        from skill2workflow.connectors import _mapped_http_request, _json_pointer_set_body
+        from skill2workflow.connectors import _encode_http_request_body, _mapped_http_request, _json_pointer_set_body
         rng = random.Random(418)
         leaves = [None, False, 0, 1, 'x', [], [1], {}, {'a': 1}, {'b': {'a': 3}}, {'a': None}]
         for case in range(5000):
@@ -123,7 +123,7 @@ class ConnectorTests(TestCase):
                 _, actual, _ = _mapped_http_request(
                     {'url': 'http://example.invalid/', 'body': static, 'input_mapping': mappings},
                     {'input': values})
-                current = ('ok', json.dumps(actual, ensure_ascii=False))
+                current = ('ok', _encode_http_request_body(actual).decode('utf-8'))
             except ConnectorExecutionError as error:
                 current = ('error', str(error))
             self.assertEqual(current, legacy, f'case {case}')
@@ -220,6 +220,47 @@ class ConnectorTests(TestCase):
             'b': {'nested': {'original': True}}})
         self.assertEqual(supplied, {'data': {'nested': {'original': True}}, 'value': 7})
 
+    def test_mapped_request_reuses_checked_wire_bytes_without_copying_input(self):
+        import copy
+        from skill2workflow.connectors import _open_http_request
+
+        supplied = {'record': {'display': '一行\n二行', 'flags': [False, None, 2]}}
+        expected = {'original': '值', 'mapped': supplied['record']}
+        wire = json.dumps(expected, ensure_ascii=False, allow_nan=False).encode('utf-8')
+        original_deepcopy = copy.deepcopy
+        copied_inputs = []
+
+        def track(value, *args, **kwargs):
+            if value is supplied['record']:
+                copied_inputs.append(value)
+            return original_deepcopy(value, *args, **kwargs)
+
+        with LoopbackServer(_ConnectorRequestHandler) as server, \
+                patch('skill2workflow.connectors.copy.deepcopy', side_effect=track), \
+                patch('skill2workflow.connectors._open_http_request', wraps=_open_http_request) as request:
+            node = _http_node(server.url('/collect'), method='POST', body={'original': '值'},
+                              input_mapping=[{'from': '/input/record', 'to': '/body/mapped'}])
+            self.assertEqual(execute_connector(node, context={'input': supplied})['status'], 'completed')
+            self.assertEqual(server.requests[0]['body'], expected)
+            self.assertEqual(request.call_args.kwargs['body'], wire)
+        self.assertEqual(copied_inputs, [])
+
+    def test_nonfinite_mapped_body_preserves_origin_error_order_and_never_resolves_credentials(self):
+        node = _credential_http_node('http://127.0.0.1:9/path')
+        request = node['connector']['request']
+        request['input_mapping'] = [{'from': '/input/value', 'to': '/body/mapped'}]
+        provider = Mock()
+        for allowed, error in (
+            (['http://127.0.0.1:9'], 'request.body must be JSON serializable'),
+            (['http://127.0.0.1:10'], 'request URL is not in allowed_origins'),
+        ):
+            request['allowed_origins'] = allowed
+            with self.subTest(allowed=allowed), patch('skill2workflow.connectors._open_http_request') as send:
+                with self.assertRaisesRegex(ConnectorExecutionError, error):
+                    execute_connector(node, credential_provider=provider, context={'input': {'value': [float('nan')]}})
+                provider.resolve.assert_not_called()
+                send.assert_not_called()
+
     def test_mapped_body_accepts_exact_limit_and_rejects_one_more_byte(self):
         node = _http_node('http://127.0.0.1:9/', method='POST', body={},
                           input_mapping=[{'from': '/input/v', 'to': '/body/out'}])
@@ -238,7 +279,7 @@ class ConnectorTests(TestCase):
                     self.assertEqual(len(transport.call_args.kwargs['body']), MAX_HTTP_PAYLOAD_BYTES)
 
     def test_bounded_body_mapping_matches_legacy_output_and_error_order(self):
-        from skill2workflow.connectors import _mapped_http_request, _json_pointer_set_body
+        from skill2workflow.connectors import _encode_http_request_body, _mapped_http_request, _json_pointer_set_body
         cases = [
             ({'first': {'a': 1}, 'last': True}, {'v': {'k': '界\n'}, 'n': None}, [
                 {'from': '/input/v', 'to': '/body/first/new~1key'},
@@ -272,7 +313,7 @@ class ConnectorTests(TestCase):
                     self.assertEqual(str(actual.exception), failure)
                 else:
                     _, actual, _ = _mapped_http_request(request, {'input': values})
-                    self.assertEqual(json.dumps(actual, ensure_ascii=False), json.dumps(expected, ensure_ascii=False))
+                    self.assertEqual(_encode_http_request_body(actual), json.dumps(expected, ensure_ascii=False).encode('utf-8'))
 
     def test_raw_tab_in_url_is_rejected_before_query_normalization_or_credentials(self):
         for target, mappings in [('/private-canary\tpath', []),

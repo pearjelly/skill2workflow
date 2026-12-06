@@ -30,8 +30,7 @@ if mode=='release-error':
     globals_['smoke_workspace_session']=failing_release
     globals_['_run_recovery_smoke']=lambda work: {'status':'passed','checks':{}}
 class Finished(Exception): pass
-def stop_before_provider(self):
-    self.server.server_close()
+def stop_before_provider():
     if mode=='hold':
         (work/'ingress.token').write_text('private-token-canary')
         (work/'service.json').write_text('private-config-canary')
@@ -40,7 +39,7 @@ def stop_before_provider(self):
         while not pathlib.Path(sys.argv[5]).exists() and time.monotonic()<deadline: time.sleep(.01)
         if not pathlib.Path(sys.argv[5]).exists(): raise AssertionError('synthetic holder timed out')
     raise Finished()
-namespace['_Provider'].start=stop_before_provider
+namespace['main'].__globals__['_Provider']=stop_before_provider
 try:
     if mode=='forbidden':
         with patch.object(pathlib.Path,'mkdir',side_effect=AssertionError('must not create directories')):

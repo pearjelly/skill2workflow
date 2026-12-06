@@ -37,6 +37,16 @@ async (page, {origin, directory, url, bundleDsl}) => {
   await preflight("missing_url");
   await save("Save DSL","original.dsl.json");
   await save("Save graph","original.graph.json");
+  const geometry = () => page.locator(".studio-graph svg").evaluate(svg => ({
+    nodes: [...svg.querySelectorAll("g.studio-node")].map(n => [n.getAttribute("aria-label"), n.getAttribute("transform")]),
+    edges: [...svg.querySelectorAll("polyline")].map(e => e.getAttribute("points")),
+  }));
+  const originalGeometry = await geometry();
+  await button("Source").click();
+  await page.getByLabel("Workflow DSL source").waitFor();
+  await button("Topology").click();
+  if (JSON.stringify(await geometry()) !== JSON.stringify(originalGeometry))
+    throw Error("reopening an unchanged workflow changed its layout");
   await button("Source").click();
   const source = page.getByLabel("Workflow DSL source");
   const draft = JSON.parse(await source.inputValue());
@@ -64,6 +74,8 @@ async (page, {origin, directory, url, bundleDsl}) => {
   await button("Topology").click();
   await button("Add node").click();
   await page.getByText(/validation issue/).first().waitFor();
+  if ((await geometry()).nodes.length !== originalGeometry.nodes.length + 1)
+    throw Error("adding an unconnected node did not update the canvas");
   await button("Delete node").click();
   await page.getByText("Valid DSL",{exact:true}).waitFor();
   const start = draft.nodes.find(node=>node.id===draft.entry);

@@ -362,37 +362,30 @@ def _purge_retained_copy(
     with closing(sqlite3.connect(control_database)) as connection:
         connection.execute("pragma secure_delete = on")
         connection.execute("vacuum")
-    with closing(sqlite3.connect(run_database)) as connection:
-        connection.execute("pragma foreign_keys = on")
-        connection.execute("pragma secure_delete = on")
-        marks = ",".join("?" for _ in run_statuses)
-        select_runs = f"select run_id from runs where status in ({marks}) and julianday(updated_at)<julianday(?)"
-        params = (*run_statuses, cutoff)
-        tables = schema.table_names(connection)
-        deleted = {}
-        for table in ("run_cancellations", "run_executions", "run_summaries", "run_deadline_index",
-                      "trigger_run_bindings", "run_events"):
-            if table in tables:
-                deleted[table] = connection.execute(f"delete from {table} where run_id in ({select_runs})", params).rowcount
-        deleted_runs = connection.execute(f"delete from runs where run_id in ({select_runs})", params).rowcount
-        connection.commit()
-        connection.execute("vacuum")
-    with closing(sqlite3.connect(scheduler_database)) as connection:
-        connection.execute("pragma foreign_keys = on")
-        connection.execute("pragma secure_delete = on")
-        marks = ",".join("?" for _ in dispatch_statuses)
-        select_dispatches = (f"select dispatch_id from schedule_dispatches where status in ({marks}) "
-                             "and julianday(scheduled_for)<julianday(?)")
-        params = (*dispatch_statuses, cutoff)
-        if schema.has_table(connection, "dispatch_trigger_bindings"):
-            connection.execute(f"delete from dispatch_trigger_bindings where dispatch_id in ({select_dispatches})", params)
-        deleted_dispatches = connection.execute(f"delete from schedule_dispatches where dispatch_id in ({select_dispatches})",
-                                                params).rowcount
-        connection.commit()
-        connection.execute("vacuum")
+    run_targets = ("run_cancellations", "run_executions", "run_summaries", "run_deadline_index",
+                   "trigger_run_bindings", "run_events")
+    runs = _purge_copy_ledger(run_database, "runs", "run_id", "updated_at", run_statuses, cutoff, run_targets)
+    dispatches = _purge_copy_ledger(scheduler_database, "schedule_dispatches", "dispatch_id", "scheduled_for",
+                                     dispatch_statuses, cutoff, ("dispatch_trigger_bindings",))
     return {
-        "deleted_terminal_runs": deleted_runs, "deleted_run_events": deleted["run_events"],
-        "deleted_run_cancellations": deleted.get("run_cancellations", 0),
-        "deleted_run_executions": deleted.get("run_executions", 0),
-        "deleted_run_audit_events": deleted_audit, "deleted_terminal_dispatches": deleted_dispatches,
+        "deleted_terminal_runs": runs["runs"], "deleted_run_events": runs["run_events"],
+        "deleted_run_cancellations": runs.get("run_cancellations", 0), "deleted_run_executions": runs.get("run_executions", 0),
+        "deleted_run_audit_events": deleted_audit, "deleted_terminal_dispatches": dispatches["schedule_dispatches"],
     }
+
+
+def _purge_copy_ledger(database, ledger, key, timestamp, statuses, cutoff, children):
+    """Erase eligible rows and their available historical projections only on a disposable copy."""
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("pragma foreign_keys=on")
+        db.execute("pragma secure_delete=on")
+        marks = ",".join("?" for _ in statuses)
+        eligible = f"select {key} from {ledger} where status in ({marks}) and julianday({timestamp})<julianday(?)"
+        available = set(schema.table_names(db))
+        counts = {}
+        for table in (*children, ledger):
+            if table == ledger or table in available:
+                counts[table] = db.execute(f"delete from {table} where {key} in ({eligible})", (*statuses, cutoff)).rowcount
+        db.commit()
+        db.execute("vacuum")
+        return counts

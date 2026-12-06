@@ -5,6 +5,12 @@ import { ports, type Workflow, type WorkflowNode } from "./topology";
 
 const width = 196;
 const height = 68;
+// Editing a label and temporarily leaving the canvas both preserve its topology.
+// A workflow releases its layout when its immutable edge array is collected.
+const layouts = new WeakMap<Workflow["edges"] | PublishedTopology["edges"], {
+  ids: string[];
+  diagram: Graph;
+}>();
 export function WorkflowGraph({
   workflow,
   selected,
@@ -18,9 +24,10 @@ export function WorkflowGraph({
   onWire?(source: string, port: string, target: string): void;
   active?: string;
 }) {
-  // Layout uses fixed node sizes. A title or configuration edit only changes the labels.
-  const nodeIds = useMemo(() => JSON.stringify(workflow.nodes.map(n => n.id)), [workflow.nodes]);
   const diagram = useMemo(() => {
+    const previous = layouts.get(workflow.edges);
+    if (previous && previous.ids.length === workflow.nodes.length &&
+        previous.ids.every((id, i) => workflow.nodes[i].id === id)) return previous.diagram;
     const graph = new Graph({ multigraph: true });
     graph.setGraph({
       rankdir: "LR",
@@ -29,16 +36,16 @@ export function WorkflowGraph({
       marginx: 32,
       marginy: 32,
     });
-    const ids = new Set(workflow.nodes.map((n) => n.id));
-    for (const node of workflow.nodes)
-      graph.setNode("n:" + node.id, { width, height });
+    const ids = workflow.nodes.map(n => n.id);
+    for (const id of ids) graph.setNode("n:" + id, { width, height });
     workflow.edges.forEach((edge, i) => {
-      if (ids.has(edge.from) && ids.has(edge.to))
+      if (graph.hasNode("n:" + edge.from) && graph.hasNode("n:" + edge.to))
         graph.setEdge("n:" + edge.from, "n:" + edge.to, {}, String(i));
     });
     layout(graph);
+    layouts.set(workflow.edges, { ids, diagram: graph });
     return graph;
-  }, [nodeIds, workflow.edges]);
+  }, [workflow.nodes, workflow.edges]);
   const arrows = useMemo(() => diagram.edges().map(edge => (
     <polyline key={edge.name} marker-end="url(#flow-arrow)"
       points={diagram.edge(edge).points.map((p: { x: number; y: number }) => p.x + "," + p.y).join(" ")} />

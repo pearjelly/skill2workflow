@@ -8,13 +8,12 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
 from http.server import BaseHTTPRequestHandler
 
 try:
-    from .smoke_http_fixture import HTTPServer
+    from .smoke_http_fixture import LoopbackPeer
 except ImportError:
-    from smoke_http_fixture import HTTPServer
+    from smoke_http_fixture import LoopbackPeer
 
 
 CASES = (
@@ -89,16 +88,13 @@ def main():
     else:
         command = [sys.executable, '-m', 'skill2workflow.cli']
         environment['PYTHONPATH'] = str(Path(__file__).resolve().parents[1] / 'src')
-    server = HTTPServer(('127.0.0.1', 0), Handler)
-    server.request_count = 0
     # Literal response tokens must reach the client without server-side rounding.
-    server.responses = {
+    responses = {
         '/' + name: ('{"' + field + '":' + literal + ',"private":"response-canary"}').encode()
         for name, field, expected, literal, matches in CASES
     }
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with LoopbackPeer(Handler, request_count=0, responses=responses) as peer:
+        server = peer.server
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             for name, field, expected, _literal, matches in CASES:
@@ -155,10 +151,6 @@ def main():
                         or source.read_bytes() != b'existing-output-canary'
                         or server.request_count != initial_requests):
                     raise RuntimeError('Skill numeric precision refusal qualification failed')
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
     print(json.dumps({'ok': True, 'installed': bool(args.executable), 'cases_verified': len(CASES),
                       'precision_refusals_verified': len(PRECISION_REFUSALS)}))
     return 0

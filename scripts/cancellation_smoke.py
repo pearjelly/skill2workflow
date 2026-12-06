@@ -14,9 +14,9 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 try:
-    from .smoke_http_fixture import HTTPServer
+    from .smoke_http_fixture import LoopbackPeer
 except ImportError:
-    from smoke_http_fixture import HTTPServer
+    from smoke_http_fixture import LoopbackPeer
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,24 +60,16 @@ def _run_in_workspace(work_dir: Path) -> dict:
 
     provider_started = threading.Event()
     provider_release = threading.Event()
-    provider = HTTPServer(
-        ("127.0.0.1", 0),
-        _provider_handler(provider_started, provider_release),
-    )
-    provider_thread = threading.Thread(target=provider.serve_forever, daemon=True)
-    provider_thread.start()
-    provider_port = int(provider.server_address[1])
-
-    control = LocalControlPlane(state_dir, storage="sqlite")
-    control.publish_workflow(_connector_workflow(provider_port))
-    control.publish_workflow(_waiting_workflow())
-    service_port = _available_port()
-    write_config(config_path, state_dir, token_file, credential_dir, service_port)
-
-    process = _start_service(config_path)
+    provider = LoopbackPeer(_provider_handler(provider_started, provider_release))
     trigger_result = {}
-    trigger_thread = None
+    process = trigger_thread = None
     try:
+        control = LocalControlPlane(state_dir, storage="sqlite")
+        control.publish_workflow(_connector_workflow(provider.server.server_port))
+        control.publish_workflow(_waiting_workflow())
+        service_port = _available_port()
+        write_config(config_path, state_dir, token_file, credential_dir, service_port)
+        process = _start_service(config_path)
         _wait_until_ready(service_port, process)
         trigger_thread = threading.Thread(
             target=lambda: trigger_result.update(
@@ -135,10 +127,11 @@ def _run_in_workspace(work_dir: Path) -> dict:
         )
     finally:
         provider_release.set()
-        _stop_service(process)
-        provider.shutdown()
-        provider.server_close()
-        provider_thread.join(timeout=3)
+        try:
+            if process is not None:
+                _stop_service(process)
+        finally:
+            provider.close()
 
     restarted = _start_service(config_path)
     try:

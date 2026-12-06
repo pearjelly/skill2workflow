@@ -14,6 +14,26 @@ from skill2workflow.triggers import TriggerIdempotencyError
 
 @skipUnless(os.environ.get("HALFBEAK_TEST_POSTGRES_DSN"), "requires a disposable PostgreSQL database")
 class PostgresJobsTests(TestCase):
+    def test_recovered_trigger_replays_only_its_bound_receipt(self):
+        import asyncio
+        from contextlib import closing
+        from skill2workflow.engine.worker_pool import WorkerPool
+        from tests.test_worker_pool import check_recovered_trigger
+
+        async def exercise(root, backend):
+            control = LocalControlPlane(root, storage=backend)
+            pool = WorkerPool(control, workers=1)
+            try:
+                await check_recovered_trigger(self, control, pool)
+                from tests.test_control_plane import check_racing_trigger_claim
+                check_racing_trigger_claim(self, control, {"workflow_id": "workflow_service", "version": "0.1.0",
+                                                           "idempotency_key": "contended"})
+            finally:
+                await pool.close()
+
+        with TemporaryDirectory() as tmp, closing(PostgresBackend(os.environ["HALFBEAK_TEST_POSTGRES_DSN"], workspace=uuid.uuid4().hex)) as backend:
+            asyncio.run(exercise(Path(tmp), backend))
+
     def test_go_live_audit_reads_the_proven_postgres_workspace_and_rejects_an_unrelated_local_store(self):
         import json
         from contextlib import closing

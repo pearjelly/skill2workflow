@@ -69,30 +69,31 @@ from ..schedules import (
     _validate_dispatch_review_outcome, normalize_recurring_schedule_definition, validate_recurring_key_prefix,
     validate_recurring_schedule_update_operation_id,
 )
-from ..webhooks import MAX_REQUEST_BODY_BYTES
+from ..webhooks import MAX_REQUEST_BODY_BYTES as MAX_REQUEST_BODY_BYTES
 
 
-MAX_RUN_PAGE_RESPONSE_BYTES = 64 * 1024
-MAX_AUDIT_EVENT_LIST_RESPONSE_BYTES = 64 * 1024
-MAX_SUPPORT_BUNDLE_RESPONSE_BYTES = 128 * 1024
-MAX_AUDIT_CONSISTENCY_RESPONSE_BYTES = 64 * 1024
-MAX_RECURRING_SCHEDULE_LIST_RESPONSE_BYTES = 64 * 1024
-MAX_RECURRING_SCHEDULE_DISPATCH_LIST_RESPONSE_BYTES = 64 * 1024
-MAX_RECURRING_SCHEDULE_DISPATCH_PAGE_RESPONSE_BYTES = 64 * 1024
-MAX_RECURRING_SCHEDULE_DISPATCH_REVIEW_REQUEST_BYTES = MAX_REQUEST_BODY_BYTES
-MAX_RECURRING_SCHEDULE_CREATE_REQUEST_BYTES = MAX_REQUEST_BODY_BYTES
-MAX_RECURRING_SCHEDULE_UPDATE_REQUEST_BYTES = MAX_REQUEST_BODY_BYTES
-MAX_RECURRING_SCHEDULE_PATCH_REQUEST_BYTES = MAX_REQUEST_BODY_BYTES
-MAX_RECURRING_SCHEDULE_DELETE_REQUEST_BYTES = MAX_REQUEST_BODY_BYTES
-MAX_WORKFLOW_ARTIFACT_REPORT_RESPONSE_BYTES = 64 * 1024
-MAX_BACKUP_READINESS_RESPONSE_BYTES = 16 * 1024
-MAX_REMOTE_BACKUP_INVENTORY_RESPONSE_BYTES = 64 * 1024
-MAX_REMOTE_BACKUP_INVENTORY_PAGE_RESPONSE_BYTES = 64 * 1024
-MAX_REMOTE_BACKUP_RETENTION_PLAN_REQUEST_BYTES = MAX_REQUEST_BODY_BYTES
-MAX_REMOTE_BACKUP_RETENTION_PLAN_RESPONSE_BYTES = 16 * 1024
-MAX_RETENTION_READINESS_REQUEST_BYTES = 64 * 1024
-MAX_RETENTION_READINESS_RESPONSE_BYTES = 16 * 1024
-MAX_OPERATIONAL_READINESS_RESPONSE_BYTES = 16 * 1024
+# Historical client limits remain importable from the same HTTP contracts used for requests.
+MAX_RUN_PAGE_RESPONSE_BYTES = resources.RUN_PAGE.byte_limit
+MAX_AUDIT_EVENT_LIST_RESPONSE_BYTES = resources.AUDIT_EVENTS.byte_limit
+MAX_SUPPORT_BUNDLE_RESPONSE_BYTES = resources.SUPPORT.byte_limit
+MAX_AUDIT_CONSISTENCY_RESPONSE_BYTES = OPERATIONS["all_audit_consistency"].byte_limit
+MAX_RECURRING_SCHEDULE_LIST_RESPONSE_BYTES = resources.SCHEDULES.byte_limit
+MAX_RECURRING_SCHEDULE_DISPATCH_LIST_RESPONSE_BYTES = resources.DISPATCHES.byte_limit
+MAX_RECURRING_SCHEDULE_DISPATCH_PAGE_RESPONSE_BYTES = resources.DISPATCH_PAGE.byte_limit
+MAX_RECURRING_SCHEDULE_DISPATCH_REVIEW_REQUEST_BYTES = OPERATIONS["record_dispatch_review"].request_limit
+MAX_RECURRING_SCHEDULE_CREATE_REQUEST_BYTES = OPERATIONS["recurring_schedule_create"].request_limit
+MAX_RECURRING_SCHEDULE_UPDATE_REQUEST_BYTES = OPERATIONS["recurring_schedule_update"].request_limit
+MAX_RECURRING_SCHEDULE_PATCH_REQUEST_BYTES = OPERATIONS["recurring_schedule_patch"].request_limit
+MAX_RECURRING_SCHEDULE_DELETE_REQUEST_BYTES = OPERATIONS["recurring_schedule_delete"].request_limit
+MAX_WORKFLOW_ARTIFACT_REPORT_RESPONSE_BYTES = resources.ARTIFACTS.byte_limit
+MAX_BACKUP_READINESS_RESPONSE_BYTES = resources.BACKUP_READINESS.byte_limit
+MAX_REMOTE_BACKUP_INVENTORY_RESPONSE_BYTES = resources.BACKUPS.byte_limit
+MAX_REMOTE_BACKUP_INVENTORY_PAGE_RESPONSE_BYTES = resources.BACKUP_PAGE.byte_limit
+MAX_REMOTE_BACKUP_RETENTION_PLAN_REQUEST_BYTES = OPERATIONS["backup_retention_plan"].request_limit
+MAX_REMOTE_BACKUP_RETENTION_PLAN_RESPONSE_BYTES = OPERATIONS["backup_retention_plan"].byte_limit
+MAX_RETENTION_READINESS_REQUEST_BYTES = OPERATIONS["retention_readiness"].request_limit
+MAX_RETENTION_READINESS_RESPONSE_BYTES = OPERATIONS["retention_readiness"].byte_limit
+MAX_OPERATIONAL_READINESS_RESPONSE_BYTES = resources.READINESS.byte_limit
 SERVICE_PROBE_SCHEMA_VERSION = "skill2workflow-service-probe-0.1.0"
 MAX_SERVICE_PROBE_RESPONSE_BYTES = 8 * 1024
 SERVICE_PROBE_TIMEOUT_SECONDS = 5
@@ -100,22 +101,22 @@ SERVICE_WAIT_DEFAULT_TIMEOUT_SECONDS = 60.0
 SERVICE_WAIT_MAX_TIMEOUT_SECONDS = 300.0
 SERVICE_WAIT_DEFAULT_POLL_INTERVAL_SECONDS = 1.0
 SERVICE_WAIT_MAX_POLL_INTERVAL_SECONDS = 10.0
-MAX_AUDIT_INTEGRITY_RESPONSE_BYTES = 16 * 1024
-MAX_RUNTIME_INFO_RESPONSE_BYTES = 16 * 1024
-MAX_REMOTE_TRIGGER_REQUEST_BYTES = MAX_REQUEST_BODY_BYTES
-MAX_REMOTE_WORKFLOW_RELEASE_REQUEST_BYTES = MAX_REQUEST_BODY_BYTES
-MAX_REMOTE_WORKFLOW_RELEASE_RESPONSE_BYTES = 16 * 1024
-MAX_REMOTE_WORKFLOW_RELEASE_PREFLIGHT_REQUEST_BYTES = MAX_REQUEST_BODY_BYTES
-MAX_REMOTE_WORKFLOW_RELEASE_PREFLIGHT_RESPONSE_BYTES = 64 * 1024
-MAX_REMOTE_WORKFLOW_PROMOTION_REQUEST_BYTES = MAX_REQUEST_BODY_BYTES
-MAX_REMOTE_WORKFLOW_PROMOTION_RESPONSE_BYTES = 16 * 1024
-MAX_REMOTE_WORKFLOW_DIFF_RESPONSE_BYTES = 64 * 1024
-MAX_REMOTE_WORKFLOW_DEPRECATION_REQUEST_BYTES = MAX_REQUEST_BODY_BYTES
-MAX_REMOTE_WORKFLOW_DEPRECATION_RESPONSE_BYTES = 16 * 1024
-MAX_REMOTE_WORKFLOW_INVENTORY_RESPONSE_BYTES = 64 * 1024
-MAX_REMOTE_WORKFLOW_EXPLANATION_RESPONSE_BYTES = 64 * 1024
-MAX_REMOTE_WORKFLOW_PREFLIGHT_REQUEST_BYTES = MAX_REQUEST_BODY_BYTES
-MAX_REMOTE_WORKFLOW_PREFLIGHT_RESPONSE_BYTES = 64 * 1024
+MAX_AUDIT_INTEGRITY_RESPONSE_BYTES = resources.AUDIT_INTEGRITY.byte_limit
+MAX_RUNTIME_INFO_RESPONSE_BYTES = resources.RUNTIME_INFO.byte_limit
+MAX_REMOTE_TRIGGER_REQUEST_BYTES = OPERATIONS["workflow_trigger"].request_limit
+MAX_REMOTE_WORKFLOW_RELEASE_REQUEST_BYTES = OPERATIONS["workflow_release"].request_limit
+MAX_REMOTE_WORKFLOW_RELEASE_RESPONSE_BYTES = OPERATIONS["workflow_release"].byte_limit
+MAX_REMOTE_WORKFLOW_RELEASE_PREFLIGHT_REQUEST_BYTES = OPERATIONS["workflow_release_preflight"].request_limit
+MAX_REMOTE_WORKFLOW_RELEASE_PREFLIGHT_RESPONSE_BYTES = OPERATIONS["workflow_release_preflight"].byte_limit
+MAX_REMOTE_WORKFLOW_PROMOTION_REQUEST_BYTES = OPERATIONS["workflow_promotion"].request_limit
+MAX_REMOTE_WORKFLOW_PROMOTION_RESPONSE_BYTES = OPERATIONS["workflow_promotion"].byte_limit
+MAX_REMOTE_WORKFLOW_DIFF_RESPONSE_BYTES = OPERATIONS["workflow_diff"].byte_limit
+MAX_REMOTE_WORKFLOW_DEPRECATION_REQUEST_BYTES = OPERATIONS["workflow_deprecation"].request_limit
+MAX_REMOTE_WORKFLOW_DEPRECATION_RESPONSE_BYTES = OPERATIONS["workflow_deprecation"].byte_limit
+MAX_REMOTE_WORKFLOW_INVENTORY_RESPONSE_BYTES = resources.WORKFLOWS.byte_limit
+MAX_REMOTE_WORKFLOW_EXPLANATION_RESPONSE_BYTES = OPERATIONS["workflow_explanation"].byte_limit
+MAX_REMOTE_WORKFLOW_PREFLIGHT_REQUEST_BYTES = OPERATIONS["workflow_preflight"].request_limit
+MAX_REMOTE_WORKFLOW_PREFLIGHT_RESPONSE_BYTES = OPERATIONS["workflow_preflight"].byte_limit
 
 
 def validated_response(payload, model, **identity):
@@ -134,7 +135,7 @@ Arguments = ParamSpec("Arguments")
 
 def read_resource(resource, service_url, token_file, options=None):
     """Bind each discovery response to the requested resource, filters and window."""
-    from ..service_routes.pagination import PAGED_ROUTES
+    from ..service_routes.pagination import PAGED_ROUTES, PageQuery
     options = dict(options or {})
     route = ENDPOINTS[resource.operation]
     path_fields = {key: options.pop(key) for key in route.fields if key in options}
@@ -145,8 +146,8 @@ def read_resource(resource, service_url, token_file, options=None):
     if "dispatch_id" in path_fields:
         path_fields["dispatch_id"] = schedule_identifier(path_fields["dispatch_id"], "dispatch_id")
     path = url_for(resource.operation, **path_fields)
+    paging = PAGED_ROUTES.get(resource.operation)
     if options:
-        paging = PAGED_ROUTES.get(resource.operation)
         if paging is None:
             raise ValueError("this discovery resource does not accept query parameters")
         if resource is resources.AUDIT_EVENTS:
@@ -160,13 +161,11 @@ def read_resource(resource, service_url, token_file, options=None):
                 raise ValueError("event_type must be at most 64 characters")
         options = paging.client_parameters(options)
         path += "?" + urlencode(options)
-    payload = _get_json(service_url, token_file, path, conflict_message=resource.label + " unavailable",
-                        not_found_message=resource.not_found, max_response_bytes=resource.byte_limit,
-                        reject_duplicate_keys=resource.reject_duplicate_keys)
+    payload = _get_json(service_url, token_file, path, **_projection_limits(resource))
     if resource in (resources.DISPATCHES, resources.DISPATCH_PAGE):
         path_fields["schedule_id"] = ""
     result = validated_response(payload, resource.model, **path_fields)
-    if options and result.window.max_items != options["max_items"]:
+    if isinstance(paging, PageQuery) and result.window.max_items != options.get("max_items", paging.max_items):
         raise ServiceActionError("service returned a different page size")
     if resource is resources.RUN_PAGE and not options.get("cursor"):
         if result.window.has_more != (result.window.returned < result.window.total):
@@ -528,18 +527,23 @@ fetch_workflow_artifact_report = resources.ARTIFACTS.document
 fetch_workflow_inventory = resources.WORKFLOWS.document
 
 
+def _projection_limits(contract, conflict=None, response_limit=None, reject_duplicate_keys=False):
+    """Use the registered response bounds and safe errors for every synchronous projection."""
+    return {
+        "max_response_bytes": contract.byte_limit if response_limit is None else response_limit,
+        "conflict_message": conflict or contract.label + " unavailable",
+        "not_found_message": contract.not_found,
+        "reject_duplicate_keys": reject_duplicate_keys or contract.reject_duplicate_keys,
+    }
+
+
 def _exchange(service_url, token_file, operation, body=None, *, query=None, response_limit=None,
               reject_duplicate_keys=False, conflict=None, **path_fields):
     contract = OPERATIONS[operation]
     path = url_for(operation, **path_fields)
     if query:
         path += "?" + urlencode(query)
-    options = {
-        "max_response_bytes": contract.byte_limit if response_limit is None else response_limit,
-        "conflict_message": conflict or contract.conflict or contract.label + " unavailable",
-        "not_found_message": contract.not_found,
-        "reject_duplicate_keys": reject_duplicate_keys or contract.reject_duplicate_keys,
-    }
+    options = _projection_limits(contract, conflict or contract.conflict, response_limit, reject_duplicate_keys)
     if contract.request is None:
         return _get_json(service_url, token_file, path, **options)
     method = ENDPOINTS[operation].method
@@ -648,30 +652,21 @@ def fetch_backup_inventory_page(
     return resources.BACKUP_PAGE.document(service_url, token_file, {"max_items": max_items, "cursor": cursor})
 
 
-def fetch_retention_readiness(
-    service_url: str,
-    token_file: Path,
-    policy: Dict[str, object],
-) -> Dict[str, object]:
+def _policy_report(service_url, token_file, operation, policy, label):
+    if not isinstance(policy, dict):
+        raise ValueError(f"{label} policy must be a JSON object")
+    payload = _exchange(service_url, token_file, operation, {"policy": policy})
+    return _checked_response(payload, OPERATIONS[operation].responses[0])
+
+
+def fetch_retention_readiness(service_url: str, token_file: Path, policy: Dict[str, object]) -> Dict[str, object]:
     """Fetch a policy-bound, authenticated retention preflight."""
-
-    if not isinstance(policy, dict):
-        raise ValueError("retention policy must be a JSON object")
-    payload = _exchange(service_url, token_file, "retention_readiness", {"policy": policy})
-    return _checked_response(payload, operations.RetentionReadiness)
+    return _policy_report(service_url, token_file, "retention_readiness", policy, "retention")
 
 
-def fetch_backup_retention_plan(
-    service_url: str,
-    token_file: Path,
-    policy: Dict[str, object],
-) -> Dict[str, object]:
+def fetch_backup_retention_plan(service_url: str, token_file: Path, policy: Dict[str, object]) -> Dict[str, object]:
     """Fetch a redacted, policy-bound backup expiration plan."""
-
-    if not isinstance(policy, dict):
-        raise ValueError("backup retention policy must be a JSON object")
-    payload = _exchange(service_url, token_file, "backup_retention_plan", {"policy": policy})
-    return _checked_response(payload, operations.BackupRetentionPlan)
+    return _policy_report(service_url, token_file, "backup_retention_plan", policy, "backup retention")
 
 
 fetch_operational_readiness = resources.READINESS.document
@@ -1328,39 +1323,20 @@ def _encode_request_body(payload: Dict[str, object], max_bytes: int) -> bytes:
     return body
 
 
-def _get_json(
-    service_url: str,
-    token_file: Path,
-    path: str,
-    conflict_message: str,
-    max_response_bytes: int = MAX_SERVICE_ACTION_RESPONSE_BYTES,
-    not_found_message: str = "run not found",
-    *,
-    reject_duplicate_keys: bool = False,
-) -> Dict[str, object]:
-    return _request_json(
-        service_url,
-        token_file,
-        path,
-        method="GET",
-        body=None,
-        conflict_message=conflict_message,
-        not_found_message=not_found_message,
-        max_response_bytes=max_response_bytes,
-        reject_duplicate_keys=reject_duplicate_keys,
-    )
+def _get_json(service_url: str, token_file: Path, path: str, *policy, **options) -> Dict[str, object]:
+    return _request_json(service_url, token_file, path, *policy, method="GET", body=None, **options)
 
 
 def _request_json(
     service_url: str,
     token_file: Path,
     path: str,
-    *,
-    method: str,
-    body: Optional[bytes],
     conflict_message: str,
     max_response_bytes: int = MAX_SERVICE_ACTION_RESPONSE_BYTES,
     not_found_message: str = "run not found",
+    *,
+    method: str,
+    body: Optional[bytes],
     reject_duplicate_keys: bool = False,
     accepted_statuses=(200,),
     include_status=False,

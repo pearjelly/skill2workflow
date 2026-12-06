@@ -1,4 +1,4 @@
-from tests.support.sqlite import StreamingConnection, durable_files
+from tests.support.sqlite import StreamingConnection, before_query, durable_files
 import errno
 import hashlib
 import json
@@ -224,6 +224,31 @@ class StateBackupTests(StateWorkspaceTestCase):
                 self.assertEqual(files[db.name], identity)
                 backup_module._lock_databases(state, stack, files)
             self.assertEqual((db.read_bytes(), wal.read_bytes()), before)
+
+    def test_readiness_never_combines_an_old_lease_with_a_new_workflow_count(self):
+        from skill2workflow.sqlite_lock_probe import _wal_writer
+        state = self.root / "state"
+        with closing(LocalControlPlane(state)) as control:
+            control.publish_workflow(_workflow())
+            RecurringScheduleStore(state)
+            database = control.store.db_path
+        with _wal_writer(database, _replace_readiness_state) as commit:
+            opening = before_query(backup_module.sqlite_connection, "select artifact, checksum", commit)
+            with patch.object(backup_module, "sqlite_connection", opening):
+                observed = inspect_state_backup_readiness(state, now_epoch=1, require_stopped=False)
+            self.assertEqual((observed["active_scheduler_lease"], observed["workflow_artifact_count"]), (False, 1))
+        current = inspect_state_backup_readiness(state, now_epoch=1, require_stopped=False)
+        self.assertEqual((current["active_scheduler_lease"], current["workflow_artifact_count"]), (True, 0))
+
+    def test_split_readiness_refuses_a_scheduler_commit_during_registry_validation(self):
+        from skill2workflow.sqlite_lock_probe import _wal_writer
+        state = self.root / "state"
+        _populate_state(state)
+        with _wal_writer(state / "scheduler.sqlite3", _start_readiness_lease) as commit:
+            opening = before_query(backup_module.sqlite_connection, "select artifact, checksum", commit)
+            with patch.object(backup_module, "sqlite_connection", opening), self.assertRaisesRegex(ValueError, "changed"):
+                inspect_state_backup_readiness(state, now_epoch=1, require_stopped=False)
+        self.assertTrue(inspect_state_backup_readiness(state, now_epoch=1, require_stopped=False)["active_scheduler_lease"])
 
     def test_local_backup_readiness_reports_lease_and_preserves_state_in_both_formats(self):
         state = self.root / "private-state-canary"
@@ -1427,11 +1452,21 @@ class StateBackupTests(StateWorkspaceTestCase):
 
 
 def _remove_after_schema_check(target):
-    def remove(path, name):
-        _validate_database(path, name)
+    def remove(path, name, **kwargs):
+        _validate_database(path, name, **kwargs)
         if name == "scheduler.sqlite3":
             target.unlink()
     return patch.object(backup_module, "_validate_database", side_effect=remove)
+
+
+def _start_readiness_lease(db):
+    db.execute("insert or replace into scheduler_leases values ('dispatch', 'new-owner', 100)")
+
+
+def _replace_readiness_state(db):
+    db.execute("pragma foreign_keys=on")
+    _start_readiness_lease(db)
+    db.execute("delete from workflow_versions")
 
 
 def _fixture_backup(root):

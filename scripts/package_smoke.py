@@ -8,7 +8,6 @@ import json
 import os
 import re
 import shutil
-import socketserver
 import subprocess
 import sys
 import tempfile
@@ -19,17 +18,19 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from pathlib import PurePosixPath
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Callable, Dict, List, Optional
 
 
 if __package__:
     from . import _wheel_build as wheel_build
     from .quickstart_input_smoke import require_input_checks
+    from .smoke_http_fixture import HTTPServer
     from .workspace_smoke import command_environment, running_workspace, workspace_response
 else:  # Direct checkout script.
     import _wheel_build as wheel_build
     from quickstart_input_smoke import require_input_checks
+    from smoke_http_fixture import HTTPServer
     from workspace_smoke import command_environment, running_workspace, workspace_response
 
 _run = wheel_build.run_command
@@ -923,12 +924,7 @@ def _qualify_live_snapshot(
         def log_message(self, *_args):
             return
 
-    class SnapshotServer(HTTPServer):
-        def server_bind(self):
-            socketserver.TCPServer.server_bind(self)
-            self.server_name, self.server_port = self.server_address[:2]
-
-    server = SnapshotServer(("127.0.0.1", 0), SnapshotHandler)
+    server = HTTPServer(("127.0.0.1", 0), SnapshotHandler)
     server.timeout = 2
     thread = threading.Thread(target=server.handle_request, daemon=True)
     output = isolated_dir / "installed-live-snapshot.json"

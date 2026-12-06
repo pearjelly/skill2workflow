@@ -11,13 +11,12 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
 try:
-    from .smoke_http_fixture import HTTPServer
+    from .smoke_http_fixture import LoopbackPeer
 except ImportError:
-    from smoke_http_fixture import HTTPServer
+    from smoke_http_fixture import LoopbackPeer
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -60,11 +59,8 @@ def main():
     else:
         command = [sys.executable, '-m', 'skill2workflow.cli']
         environment['PYTHONPATH'] = str(Path(__file__).resolve().parents[1] / 'src')
-    server = HTTPServer(('127.0.0.1', 0), Handler)
-    server.events, server.records = [], {}
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with LoopbackPeer(Handler, events=[], records={}) as peer:
+        server = peer.server
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             def invoke(*arguments):
@@ -165,10 +161,6 @@ def main():
                 durable_evidence = json.dumps({'state': state, 'audit': run('audit', *common)})
                 if any(value in durable_evidence for value in ('qualification-credential', 'response-body-canary', 'response-header-canary')):
                     raise RuntimeError('HTTP action retained credential or response values')
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
     print(json.dumps({'ok': True, 'installed': bool(args.executable), 'cases_verified': 9}))
     return 0
 

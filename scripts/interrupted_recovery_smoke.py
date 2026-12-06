@@ -18,9 +18,9 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 try:
-    from .smoke_http_fixture import ThreadingHTTPServer
+    from .smoke_http_fixture import LoopbackPeer
 except ImportError:
-    from smoke_http_fixture import ThreadingHTTPServer
+    from smoke_http_fixture import LoopbackPeer
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -100,7 +100,6 @@ def _run_recovery_smoke(work_dir: Path) -> dict:
     ]
     active = replacement = client = None
     provider = _Provider()
-    provider.start()
     try:
         control = LocalControlPlane(state_dir, storage="sqlite")
         control.publish_workflow(_crash_workflow(provider.url))
@@ -639,28 +638,20 @@ class _Provider:
             def log_message(self, format, *args):
                 return
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.server.daemon_threads = True
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.committed = threading.Event()
         self.scheduled_committed = threading.Event()
         self.release = threading.Event()
         self.primary_calls = 0
         self.scheduled_primary_calls = 0
         self.successor_calls = 0
+        self.peer = LoopbackPeer(Handler, threaded=True)
 
     @property
     def url(self) -> str:
-        host, port = self.server.server_address
-        return f"http://{host}:{port}"
-
-    def start(self):
-        self.thread.start()
+        return self.peer.url()
 
     def stop(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)
+        self.peer.close()
 
 
 def _crash_workflow(provider_url: str, *, scheduled=False):

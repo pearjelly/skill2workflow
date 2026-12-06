@@ -216,7 +216,7 @@ class QuickstartPreviewTests(QuickstartCase):
             self.assertEqual(len(supplied['large']), 900000)
 
     def test_body_overlay_json_matches_runtime_serialization(self):
-        from skill2workflow.connectors import _BodyMappingOverlay, _body_overlay_json_chunks, _mapped_http_request
+        from skill2workflow.connectors import _BodyMappingOverlay, _body_overlay_json_chunks, _encode_http_request_body, _mapped_http_request
         body = {'first': {'unchanged': '值\n'}, 'existing': 0, 'last': [1, True, None]}
         mappings = [{'from': '/input/a', 'to': '/body/first/new~1key'},
                     {'from': '/input/b', 'to': '/body/existing'},
@@ -229,19 +229,21 @@ class QuickstartPreviewTests(QuickstartCase):
         for mapping in mappings:
             tokens = [part.replace('~1', '/').replace('~0', '~') for part in mapping['to'].split('/')[2:]]
             self.assertTrue(overlay.set(tokens, values[mapping['from'].split('/')[-1]]))
-        self.assertEqual(''.join(_body_overlay_json_chunks(overlay)),
-                         json.dumps(runtime_body, ensure_ascii=False))
+        self.assertEqual(''.join(_body_overlay_json_chunks(overlay)).encode('utf-8'),
+                         _encode_http_request_body(runtime_body))
         self.assertEqual(values['c'], {'prior': None})
         self.assertEqual(body['existing'], 0)
 
     def test_review_checks_size_without_materializing_a_sendable_request_body(self):
+        from skill2workflow.connectors import _bounded_overlay_bytes
         from skill2workflow.preflight import _http_mapping_failure
         from skill2workflow.quickstart import _require_http_mapping_values
         request = {"url": "https://example.invalid", "input_mapping": [{"from": "/input/x", "to": "/body/x"}]}
         workflow = {"nodes": [{"connector": {"id": "http", "request": request}}]}
-        with patch("skill2workflow.connectors._materialize_body_overlay", side_effect=AssertionError):
+        with patch("skill2workflow.connectors._bounded_overlay_bytes", wraps=_bounded_overlay_bytes) as encode:
             self.assertEqual(_http_mapping_failure(request, {"x": [1, 2]}), (None, None))
             _require_http_mapping_values(workflow, {"x": [1, 2]})
+        self.assertEqual([call.kwargs for call in encode.call_args_list], [{"keep": False}, {"keep": False}])
 
     def test_oversized_body_size_check_stops_before_serializing_all_repeated_values(self):
         from skill2workflow.quickstart import _require_http_mapping_values

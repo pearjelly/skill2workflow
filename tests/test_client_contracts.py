@@ -94,6 +94,18 @@ class ClientContractTests(TestCase):
             self.assertEqual(last.window.total, 2)
             self.assertIsNone(last.window.next_cursor)
 
+    def test_discovery_default_page_binds_the_window_without_changing_the_url(self):
+        from skill2workflow.domain.resources import DISPATCH_PAGE
+        from tests.support.service_reports import dispatch_page
+        sdk = WorkflowClient("http://127.0.0.1", Path("unused"))
+        body = dispatch_page()
+        with patch("skill2workflow.client.operations._get_json", return_value=body) as get:
+            with self.assertRaisesRegex(ServiceActionError, "different page size"):
+                sdk.read(DISPATCH_PAGE)
+            self.assertEqual(get.call_args.args[2], "/api/v1/recurring-schedule-dispatch-pages")
+            body["window"]["max_items"] = 100
+            self.assertEqual(sdk.read(DISPATCH_PAGE).window.max_items, 100)
+
     def test_dispatch_page_is_bound_to_requested_window_and_schedule(self):
         from skill2workflow.service_client import fetch_recurring_schedule_dispatch_page
         from tests.support.service_reports import dispatch_page
