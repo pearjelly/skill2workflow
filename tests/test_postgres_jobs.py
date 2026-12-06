@@ -57,6 +57,26 @@ class PostgresJobsTests(TestCase):
         with TemporaryDirectory() as tmp, _dispatcher(Path(tmp), uuid.uuid4().hex, cleanup=True) as owner:
             check_deadline_sweep_without_idle_writer(self, owner.control_plane)
 
+    def test_registry_iterator_streams_one_server_cursor_and_preserves_its_transaction(self):
+        from contextlib import closing
+        from tests.test_cron_replace_failover import _dispatcher
+        from tests.test_dashboard import _workflow
+
+        with TemporaryDirectory() as tmp, _dispatcher(Path(tmp), uuid.uuid4().hex, cleanup=True) as owner:
+            control = owner.control_plane
+            control.publish_workflow(_workflow("1.0.0", "Start"))
+            store = control.store
+            with store._connection() as db:
+                def open_cursors():
+                    return db.db.execute("select count(*) from pg_cursors where name like 's2w_%'").fetchone()[0]
+
+                with closing(store.iter_workflow_records()) as records:
+                    self.assertEqual(next(records)[1]["version"], "1.0.0")
+                    self.assertEqual(open_cursors(), 1)
+                    with store._snapshot() as nested:
+                        self.assertIs(nested, db)
+                self.assertEqual(open_cursors(), 0)
+
     def test_bounded_operator_snapshots_match_sqlite_and_own_their_overlays(self):
         import json
         import psycopg

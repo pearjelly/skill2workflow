@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import json
 import sqlite3
-from contextlib import closing, ExitStack
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import pairwise
@@ -17,7 +17,7 @@ from ._cursors import decode_cursor, encode_cursor
 from ._json_values import is_sha256
 from .models import ExecutionStatus
 from .scheduler import DISPATCH_ID_FIELDS, DISPATCH_RESULT_FIELDS, DISPATCH_STATUSES, calendar_fields
-from .persistence.windows import inventory_metadata, public_window, status_inventory
+from .persistence.windows import inventory_metadata, public_window, status_inventory, validate_limit
 from ._visit_limit import recorded_visit_limit
 from .control_plane import (
     LocalControlPlane,
@@ -160,48 +160,31 @@ def build_control_snapshot_from_control(
 ) -> Dict[str, object]:
     """Build a snapshot from an existing control plane with an optional tail window."""
 
-    if max_items is not None and (
-        isinstance(max_items, bool)
-        or not isinstance(max_items, int)
-        or max_items <= 0
-        or max_items > MAX_OFFLINE_SNAPSHOT_ITEMS
-    ):
-        raise ValueError("max_items must be an integer from 1 through 1000")
+    if max_items is not None:
+        validate_limit(max_items, MAX_OFFLINE_SNAPSHOT_ITEMS, "max_items")
 
-    with ExitStack() as reading:
-        connection, clean_changes = reading.enter_context(control.store.dashboard_snapshot()) if control._unified else (None, None)
-        if max_items is not None:
-            control_window = control.store.snapshot_window(max_items)
-            workflows = control_window["workflows"]
-            audit_events = control_window["audit_events"]
-            workflow_total = int(control_window["workflow_total"])
-            audit_total = int(control_window["audit_total"])
-            workflow_status_counts = control_window["workflow_status_counts"]
-        else:
-            workflows = control.list_workflows()
-            audit_events = control.list_audit_events()
-            workflow_total = len(workflows)
-            audit_total = len(audit_events)
-            workflow_status_counts = _status_counts(workflows)
+    with control.store.dashboard_snapshot() as (connection, clean_changes):
+        registry = control.store.snapshot_window(max_items)
+        workflows, audit_events = registry["workflows"], registry["audit_events"]
+        if not control._unified:
+            connection = clean_changes = None
         window = control.executor.store.snapshot_runs(max_items, connection=connection, clean_changes=clean_changes)
         all_connectors = control.list_connectors()
         all_version_comparisons = _version_comparisons(control, workflows)
 
     runs = window["items"]
-    run_total = window["total"]
-    run_status_counts = window["status_counts"]
     connectors = _tail(all_connectors, max_items)
     version_comparisons = _tail(all_version_comparisons, max_items)
 
     snapshot = {
         "schema_version": SNAPSHOT_SCHEMA_VERSION,
         "summary": {
-            "workflow_count": workflow_total,
-            "run_count": run_total,
-            "audit_event_count": audit_total,
+            "workflow_count": registry["workflow_total"],
+            "run_count": window["total"],
+            "audit_event_count": registry["audit_total"],
             "connector_count": len(all_connectors),
-            "status_counts": workflow_status_counts,
-            "run_status_counts": run_status_counts,
+            "status_counts": registry["workflow_status_counts"],
+            "run_status_counts": window["status_counts"],
         },
         "workflows": workflows,
         "runs": runs,
@@ -213,9 +196,9 @@ def build_control_snapshot_from_control(
     if max_items is not None:
         snapshot["window"] = {
             "max_items": max_items,
-            "workflows": _window(workflow_total, len(workflows)),
-            "runs": _window(run_total, len(runs)),
-            "audit_events": _window(audit_total, len(audit_events)),
+            "workflows": _window(registry["workflow_total"], len(workflows)),
+            "runs": _window(window["total"], len(runs)),
+            "audit_events": _window(registry["audit_total"], len(audit_events)),
             "connectors": _window(len(all_connectors), len(connectors)),
             "version_comparisons": _window(
                 len(all_version_comparisons), len(version_comparisons)
@@ -918,14 +901,6 @@ def _window(total: int, returned: int) -> Dict[str, object]:
         "returned": returned,
         "truncated": returned < total,
     }
-
-
-def _status_counts(workflows: List[Dict[str, object]]) -> Dict[str, int]:
-    counts: Dict[str, int] = {}
-    for record in workflows:
-        status = str(record.get("status", "unknown"))
-        counts[status] = counts.get(status, 0) + 1
-    return dict(sorted(counts.items()))
 
 
 def _version_comparisons(

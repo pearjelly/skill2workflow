@@ -669,54 +669,37 @@ class SqliteRunStore(_SQLiteStore):
                 select {_run_summary_columns("s")}, s.detail_projection_json, s.snapshot_errors_json
                 from runs r join run_summaries s using (run_id) {order_by}
             """, params).fetchall()
-            if limit is None:
-                counts = dict(Counter(row[3] for row in rows))
-            else:
+            if limit is not None:
                 counts = dict(db.execute("select status, count(*) from runs group by status"))
-                rows.reverse()
+        if limit is not None:
+            return self._shape_snapshot(_inline_shapes(reversed(rows)), counts, stamp, repeated, catalog=False)
+        counts = dict(Counter(row[3] for row in rows))
         items = []
-        # Adjacent runs following the same path commonly have identical overlay
-        # projections. Reuse their decoding within this read, while giving each
-        # caller a private, mutable overlay for its own audit counts.
-        last_projection = None
-        # Retain at most one compact bounded page per run store. Returned rows always own their overlays.
-        budget = 1024 * 1024 if repeated else 0
-        for row in rows:
-            projection = row[7:]
-            if projection != last_projection:
-                template = _snapshot_overlay(*projection)
-                clone = _overlay_copier(template)
-                last_projection = projection
-                if budget > 0:
-                    budget -= 1024 * len(template) + 4 * (len(row[7]) + len(row[8]))
-                    if clone is deepcopy:
-                        budget = 0
-            item = _run_summary_from_row(row)
-            if budget > 0:
-                budget -= 512 + 4 * sum(len(item[field]) for field in _RUN_HEADER)
-            overlays = template if repeated and clone is not deepcopy else clone(template)
-            item.update(node_overlays=overlays, created_at="", updated_at="")
-            items.append(item)
-        if repeated:
-            if budget > 0:
-                self._dashboard_run_window = stamp, items, counts
-            return _copy_snapshot_runs(items, counts)
+        for offset in range(0, len(rows), 128):
+            page = _inline_shapes(rows[offset:offset + 128])
+            items.extend(self._shape_snapshot(page, counts, None, False, catalog=False)["items"])
         return {"total": sum(counts.values()), "status_counts": counts, "items": items}
 
-    def _shape_snapshot(self, page, counts, stamp, repeated):
+    def _shape_snapshot(self, page, counts, stamp, repeated, *, catalog=True):
         rows, definitions = page
         templates = {}
         cached = getattr(self, "_dashboard_shape", None)
         budget = 1024 * 1024 if repeated else 0
+        previous = (None, None, None)
         for raw in definitions:
-            if cached and raw == cached[0]:
+            if catalog and cached and raw == cached[0]:
                 item, clone = cached[1], _copy_run_overlays
             else:
-                overlay = _snapshot_overlay(*raw[-2:])
-                clone = _overlay_copier(overlay)
+                projection = raw[-2:]
+                if projection != previous[0]:
+                    overlay = _snapshot_overlay(*projection)
+                    previous = projection, overlay, _overlay_copier(overlay)
+                _, overlay, clone = previous
                 item = _run_summary_from_row(raw)
+                if not catalog:
+                    item["node_overlays"] = overlay  # Preserve the serialized order of inline projections.
                 item.update(created_at="", updated_at="", node_overlays=overlay)
-                if clone is not deepcopy and 1024 * len(overlay) < 256 * 1024:
+                if catalog and clone is not deepcopy and len(overlay) < 256:
                     self._dashboard_shape = raw, item
             templates[raw[0]] = item, clone
             if budget > 0:
@@ -1059,13 +1042,10 @@ class SqliteControlStore(_SQLiteStore):
 
     def iter_workflow_records(self):
         """Stream published registry records in stable key order."""
-
-        with self._connection() as connection:
-            rows = connection.execute(
-                "select record_key, record_json from workflow_versions order by record_key"
-            )
-            for record_key, record_json in rows:
-                yield str(record_key), _decode_sqlite_workflow_record(record_json)
+        query = "select record_key, record_json from workflow_versions order by record_key"
+        with self._connection() as connection, read_rows(connection, query) as rows:
+            for record_key, raw in rows:
+                yield str(record_key), _decode_sqlite_workflow_record(raw)
 
     def count_referenced_artifacts(self) -> int:
         """Count distinct safe-looking artifact references in SQLite."""
@@ -1477,17 +1457,25 @@ class SqliteControlStore(_SQLiteStore):
     def _audit_event_type_counts(connection, run_ids: List[str]) -> Dict[str, Dict[str, int]]:
         return _group_event_counts(connection, run_ids, "audit_events", "event_type")
 
-    def snapshot_window(self, limit: int, *, include_audit=True) -> Dict[str, object]:
-        """Read the selected registry and optional audit window in one SQL snapshot."""
+    def snapshot_window(self, limit: Optional[int], *, include_audit=True) -> Dict[str, object]:
+        """Read registry documents and audit events in the same SQL snapshot."""
         with self._snapshot() as db:
-            counts = status_counts(db, "workflow_versions")
-            workflows = _recent_documents(db, "select record_json from workflow_versions order by published_at desc, record_key desc",
-                                          limit, _decode_sqlite_workflow_record)
+            if limit is None:
+                with self.join_checkpoint(db):
+                    workflows = ordered_workflows(self)
+                    events = self.list_audit_events() if include_audit else []
+                counts = dict(sorted(Counter(str(record.get("status", "unknown")) for record in workflows).items()))
+                audit_total = len(events)
+            else:
+                counts = status_counts(db, "workflow_versions")
+                workflows = _recent_documents(db, "select record_json from workflow_versions order by published_at desc, record_key desc",
+                                              limit, _decode_sqlite_workflow_record)
+                if include_audit:
+                    audit_total = db.execute("select count(*) from audit_events").fetchone()[0]
+                    events = _recent_documents(db, "select payload_json from audit_events order by sequence desc", limit, _decode_audit_event)
             window = {"workflow_total": sum(counts.values()), "workflow_status_counts": counts, "workflows": workflows}
             if include_audit:
-                window["audit_total"] = db.execute("select count(*) from audit_events").fetchone()[0]
-                window["audit_events"] = _recent_documents(db, "select payload_json from audit_events order by sequence desc",
-                                                           limit, _decode_audit_event)
+                window.update(audit_total=audit_total, audit_events=events)
             return window
 
     def _initialize(self, workspace=None) -> None:
@@ -1523,6 +1511,11 @@ class SqliteControlStore(_SQLiteStore):
 
     def _existing_connection(self):
         return sqlite_connection(self.db_path, mode="rw")
+
+
+def ordered_workflows(store):
+    """Keep the original key normalization and decoded workflow/version ordering on full reads."""
+    return sorted(store.load_index().values(), key=lambda record: (str(record["workflow_id"]), str(record["version"])))
 
 
 def create_control_store(state_dir: Path, storage: str):
@@ -2668,6 +2661,17 @@ def _encode_detail_projection(projection):
             pass
     # Keep the historical encoding of user-defined gate fields and invalid Unicode.
     return json.dumps(projection, ensure_ascii=False, separators=(",", ":"))
+
+
+def _inline_shapes(rows):
+    """Represent ordinary SQL rows in the same window format as the SQLite directory."""
+    shapes = {}
+    members = []
+    for row in rows:
+        key = shapes.setdefault(row[1:], len(shapes))
+        members.append((row[0], key))
+    members.reverse()  # Match the directory order after registering definitions oldest first.
+    return members, ((key, *fields) for fields, key in shapes.items())
 
 
 def _snapshot_overlay(projection, raw_errors):

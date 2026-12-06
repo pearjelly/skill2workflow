@@ -181,6 +181,30 @@ class DashboardTests(TestCase):
                         self.assertEqual(summary["node_result_count"], len(run["node_results"]))
                         self.assertNotIn("context", summary)
 
+    def test_full_snapshot_keeps_registry_and_audit_in_one_split_store_read(self):
+        from tests.support.sqlite import before_query
+        from tests.support.storage_layout import split_layout
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            split_layout(root)
+            with closing(LocalControlPlane(root)) as reader, closing(LocalControlPlane(root)) as writer:
+                def publish(version):
+                    writer.publish_workflow(_workflow(version=version, node_title="Start"))
+
+                publish("1.0.0")
+                committed = []
+                def between():
+                    publish("2.0.0")
+                    committed.append(True)
+                traced = before_query(reader.store._connection, "select payload_json from audit_events", between)
+                with patch.object(reader.store, "_connection", traced):
+                    page = build_control_snapshot_from_control(reader)
+                self.assertEqual(committed, [True])
+                self.assertEqual([r["version"] for r in page["workflows"]], ["1.0.0"])
+                self.assertEqual([e["workflow_version"] for e in page["audit_events"]], ["1.0.0"])
+                self.assertEqual(build_control_snapshot_from_control(reader)["summary"]["audit_event_count"], 2)
+
     def test_bounded_snapshot_does_not_call_unbounded_list_paths(self):
         for storage in ("sqlite", "json"):
             with self.subTest(storage=storage), TemporaryDirectory() as tmp:

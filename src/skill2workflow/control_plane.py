@@ -40,7 +40,7 @@ from .executor import (
 )
 from .input_schema import InputSchemaValidationError, validate_trigger_input
 from .service_routes import INGRESS_AUDIT_LABELS
-from .storage import _workflow_record_key as _record_key
+from .storage import _workflow_record_key as _record_key, ordered_workflows
 from .storage import SqliteControlStore, SqliteRunStore, workflow_record_aliases, ExecutionFencedError, MAX_EXPECTED_WAITING_SEQUENCE, MAX_INTERRUPTED_RECOVERY_BATCH, open_control_workspace, logical_audit_event, observe_run_checkpoints, runtime_audit_event_type
 from .triggers import (
     TRIGGER_RUN_REVIEW_SCHEMA_VERSION,
@@ -303,8 +303,7 @@ class LocalControlPlane:
         )
 
     def list_workflows(self) -> List[WorkflowRecord]:
-        records = list(self._load_index().values())
-        return sorted(records, key=lambda record: (str(record["workflow_id"]), str(record["version"])))
+        return ordered_workflows(self.store)
 
     def check_workflow_registry(self) -> int:
         """Check registry readability without materializing SQLite records."""
@@ -1189,12 +1188,6 @@ class LocalControlPlane:
 
     def _artifact_path(self, workflow_id: str, version: str) -> Path:
         return self.workflows_dir / _safe_name(workflow_id) / f"{_safe_name(version)}.json"
-
-    def _load_index(self) -> Dict[str, WorkflowRecord]:
-        return self.store.load_index()
-
-    def _save_index(self, index: Dict[str, WorkflowRecord]) -> None:
-        self.store.save_index(index)
 
     def _append_audit(self, event: AuditEvent) -> None:
         self.store.append_audit(event)

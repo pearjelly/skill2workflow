@@ -81,6 +81,7 @@ class _Transaction:
         with self.db.cursor(name="s2w_" + uuid4().hex) as cursor:
             cursor.itersize = 64
             cursor.execute(_sql(query), parameters)
+            self.in_transaction = True
             yield cursor
 
     def executemany(self, query, parameters):

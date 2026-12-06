@@ -64,6 +64,30 @@ class SnapshotShapeTests(TestCase):
             self.db.execute("delete from runs where run_id=?", (second,))
         self.assertEqual(self.db.execute("select count(*) from run_snapshot_shapes").fetchone(), (0,))
 
+    def test_inline_window_decodes_each_repeated_definition_once(self):
+        from skill2workflow import storage
+        ids = [self.run_id(f"run_{i}") for i in range(8)]
+        with self.db:
+            self.db.executemany("update run_summaries set snapshot_errors_json=? where run_id=?",
+                                [(json.dumps({"start": str(i % 2)}), run_id) for i, run_id in enumerate(ids)])
+            self.db.execute("update runs set updated_at='2026-12-01'")
+        with patch.object(storage, "_snapshot_overlay", wraps=storage._snapshot_overlay) as decode:
+            items = self.store.snapshot_runs(8)["items"]
+        self.assertEqual([(item["run_id"], item["node_overlays"]["start"]["error"]) for item in items],
+                         [(run_id, str(i % 2)) for i, run_id in enumerate(ids)])
+        self.assertEqual(decode.call_count, 2)
+
+    def test_inline_window_reports_the_first_invalid_projection_in_output_order(self):
+        ids = [self.run_id(key) for key in ("run_first", "run_second")]
+        with self.db:
+            self.db.executemany("update run_summaries set snapshot_errors_json=? where run_id=?",
+                                [("[", ids[0]), ("[1,", ids[1])])
+            self.db.execute("update runs set updated_at='2026-12-01'")
+        for limit in (None, 2):
+            with self.subTest(limit=limit), self.assertRaises(json.JSONDecodeError) as caught:
+                self.store.snapshot_runs(limit)
+            self.assertEqual(caught.exception.pos, 1)
+
     def test_normalized_projection_preserves_original_utf8_and_number_encoding(self):
         from skill2workflow.storage import _upsert_sqlite_summary
 

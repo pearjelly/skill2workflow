@@ -291,8 +291,8 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         control = published_control(self.root, _workflow("1.0.0"), _workflow("2.0.0"))
         control.promote_workflow("workflow_control", "1.0.0", alias="production")
         with patch.object(
-            control,
-            "_load_index",
+            control.store,
+            "load_index",
             side_effect=AssertionError("trigger resolution loaded the global registry"),
         ):
             resolved = control.resolve_workflow_version(
@@ -920,8 +920,8 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         control = published_control(state_dir, _workflow("3.0.0"))
 
         with patch.object(
-            control,
-            "_load_index",
+            control.store,
+            "load_index",
             side_effect=AssertionError("unbounded workflow registry read"),
         ):
             report = control.inspect_workflow_artifacts()
@@ -1193,7 +1193,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
     def test_sqlite_promotion_does_not_load_the_global_registry(self):
         control = published_control(self.root, _workflow("1.0.0"), _workflow("2.0.0"))
         control.promote_workflow("workflow_control", "1.0.0", alias="production")
-        control._load_index = lambda: (_ for _ in ()).throw(
+        control.store.load_index = lambda: (_ for _ in ()).throw(
             AssertionError("sqlite promotion loaded the global registry")
         )
 
