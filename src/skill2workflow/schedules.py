@@ -290,7 +290,10 @@ class LocalScheduleRunner:
                 # Fence the file publication against the same writer that admits lease takeovers.
                 with dispatcher.store._writer() as connection:
                     lease_keeper.ensure_owned(connection)
-                    self.store.save({**schedule, "schedule": meta})
+                    _require_one_shot_key(schedule["trigger"]["idempotency_key"])
+                    for field in ("last_run_id", "last_trigger_id"):
+                        meta[field] = _optional_text(meta, field)
+                    self.store._save_normalized({**schedule, "schedule": meta})
                 one_shot.append({**response, "schedule_id": str(meta["id"])})
 
             processed = len(one_shot)
@@ -457,16 +460,21 @@ def normalize_schedule_definition(definition: object, *, persisted: bool = False
     key = _optional_text(trigger, "idempotency_key") if persisted else trigger.get("idempotency_key")
     if key is None or key == "":
         key = f"{schedule_id}:{run_at}"
-    if not persisted and not valid_trigger_idempotency_key(key):
-        raise ScheduleTriggerKeyError(
-            f"trigger.idempotency_key must use 1-{MAX_IDEMPOTENCY_KEY_BYTES} ASCII letters, digits, "
-            "_, ., :, +, or -; set an explicit key if the schedule ID cannot be used"
-        )
+    if not persisted:
+        _require_one_shot_key(key)
     inputs = normalize_trigger_input(trigger_input, "schedule trigger input")
     for field in ("last_run_at", "last_run_id", "last_trigger_id"):
         state[field] = _optional_text(schedule, field)
     source = _schedule_source(schedule_id, _optional_text(trigger, "source"))
     return _dispatch_definition(schema_version, state, source, key, inputs)
+
+
+def _require_one_shot_key(key):
+    if not valid_trigger_idempotency_key(key):
+        raise ScheduleTriggerKeyError(
+            f"trigger.idempotency_key must use 1-{MAX_IDEMPOTENCY_KEY_BYTES} ASCII letters, digits, "
+            "_, ., :, +, or -; set an explicit key if the schedule ID cannot be used"
+        )
 
 
 def _validate_local_window(value: object, label: str) -> None:
@@ -790,7 +798,7 @@ class RecurringScheduleStore(SQLWorkspaceStore):
                 # Creation compares author-controlled fields. An admitted
                 # dispatch may already have advanced the cursor before retry.
                 _retain_dispatch_progress(normalized, existing)
-                if _json_text(existing) == _json_text(normalized):
+                if _same_schedule_definition(existing, normalized):
                     return existing, False
                 raise ValueError(f"recurring schedule already exists: {schedule_id}")
             one_shot_path = self.state_dir / "schedules" / f"{_safe_schedule_id(schedule_id)}.json"
@@ -877,7 +885,9 @@ class RecurringScheduleStore(SQLWorkspaceStore):
             meta = {**existing["schedule"], **patch}
             if "enabled" in patch:
                 meta["status"] = "active" if meta["enabled"] else "disabled"
-            effective = normalize_recurring_schedule_definition({**existing, "schedule": meta}, persisted=True)
+            # _stored_schedule has already admitted this trigger in the same transaction.
+            effective = _recurring_fields({**existing, "schedule": meta}, persisted=True)
+            effective["trigger"] = existing["trigger"]
             if effective["schedule"]["enabled"]:
                 validate_recurring_key_prefix(effective["trigger"]["idempotency_key_prefix"])
             return _changed_schedule_definition(existing, effective)
@@ -1741,8 +1751,15 @@ def validate_recurring_key_prefix(prefix: object) -> None:
 
 
 def normalize_recurring_schedule_definition(definition: object, persisted: bool = False) -> Schedule:
-    """Validate a durable interval schedule and its explicit missed-run policy."""
+    """Admit a schedule definition and take an independent, bounded copy of its trigger input."""
+    result = _recurring_fields(definition, persisted)
+    trigger = result["trigger"]
+    trigger["input"] = normalize_trigger_input(trigger["input"], "recurring schedule trigger input")
+    return result
 
+
+def _recurring_fields(definition, persisted):
+    """Normalize schedule and trigger metadata, retaining the supplied input object."""
     if not isinstance(definition, dict):
         raise ValueError("recurring schedule definition must be a JSON object")
     if definition.keys() != recurring.IntervalDefinition.__required_keys__:
@@ -1816,24 +1833,28 @@ def normalize_recurring_schedule_definition(definition: object, persisted: bool 
         "next_run_at": next_run_at, "last_scheduled_for": last_scheduled_for,
         **{field: str(schedule.get(field) or "") for field in ("last_run_id", "last_trigger_id")},
     }
-    inputs = normalize_trigger_input(input_value, "recurring schedule trigger input")
-    return _dispatch_definition(schema_version, state, derived_source, prefix, inputs)
+    return _dispatch_definition(schema_version, state, derived_source, prefix, input_value)
+
+
+def _same_schedule_definition(existing, candidate):
+    # Compare metadata first. A redacted patch retains the exact admitted trigger.
+    # Canonical JSON distinguishes booleans, integers and floats in full replacements.
+    for key in ("schema_version", "schedule", "trigger"):
+        left, right = existing[key], candidate[key]
+        if left is not right and _json_text(left) != _json_text(right):
+            return False
+    return True
 
 
 def _changed_schedule_definition(existing, candidate):
-    _update_cursor_jitter(existing, candidate)
-    # JSON booleans and numeric trigger inputs compare equal in Python but represent different requests.
-    return candidate, _json_text(existing) != _json_text(candidate)
-
-
-def _update_cursor_jitter(existing: Schedule, effective: Schedule) -> None:
-    old, new = existing["schedule"], effective["schedule"]
+    old, new = existing["schedule"], candidate["schedule"]
     if old.get("jitter_seconds", 0) != new.get("jitter_seconds", 0):
         from .scheduler.cron import jitter_offset
 
         new["next_run_at"] = _format_timestamp(
             _parse_timestamp(old["next_run_at"]) - jitter_offset(old) + jitter_offset(new)
         )
+    return candidate, not _same_schedule_definition(existing, candidate)
 
 
 def _iter_stale_claim_rows(connection, now_epoch: float, *, after_acquire: bool = False):

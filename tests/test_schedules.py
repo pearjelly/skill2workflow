@@ -28,6 +28,20 @@ from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES, TriggerIdempotencyE
 
 
 class ScheduleTests(TestCase):
+    def test_one_shot_completion_reuses_its_admitted_input_under_the_writer(self):
+        from skill2workflow import schedules
+
+        with published_schedule_runner(_workflow("1.0.0")) as (_, runner):
+            saved = runner.add_schedule(_schedule_definition(input_value={"non_ascii": ["é", True, 1, 1.0]}))
+            with patch.object(schedules, "normalize_trigger_input", wraps=schedules.normalize_trigger_input) as admit:
+                run, = runner.run_due("2026-07-06T00:00:00Z")["runs"]
+            self.assertEqual(admit.call_count, 1)
+            expected = {**saved, "schedule": {**saved["schedule"], "status": "completed",
+                        "last_run_at": "2026-07-06T00:00:00+00:00", "last_run_id": run["run_id"],
+                        "last_trigger_id": run["trigger_id"]}}
+            document = runner.store._schedule_path(run["schedule_id"]).read_bytes()
+            self.assertEqual(document, json.dumps(expected, ensure_ascii=False, indent=2).encode())
+
     def test_local_and_http_dispatch_fields_keep_distinct_historical_disclosure(self):
         from skill2workflow.dashboard import (
             build_recurring_schedule_dispatch_list_from_store,
@@ -587,7 +601,7 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
             with self.subTest(storage=storage), ConnectorPeer() as server:
                 workflow = _mapped_connector_workflow(version="1.0.0", url=server.endpoint)
                 with published_schedule_runner(workflow, _schedule_definition(), storage=storage) as (control, runner):
-                    with patch.object(runner.store, 'save', side_effect=OSError('synthetic-save-failure')):
+                    with patch.object(runner.store, '_save_normalized', side_effect=OSError('synthetic-save-failure')):
                         with self.assertRaisesRegex(OSError, 'synthetic-save-failure'):
                             runner.run_due('2026-07-06T00:00:00Z')
                     before = control.list_runs()
@@ -760,7 +774,7 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
             publishing = threading.Event()
             attempted = threading.Event()
             release = threading.Event()
-            save = runner.store.save
+            save = runner.store._save_normalized
 
             def slow_publish(schedule):
                 publishing.set()
@@ -772,7 +786,7 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
                 attempted.set()
                 return contender.try_acquire(now_epoch=2000)
 
-            with patch.object(runner.store, "save", side_effect=slow_publish):
+            with patch.object(runner.store, "_save_normalized", side_effect=slow_publish):
                 run = workers.submit(runner.run_due, "2026-07-06T00:00:00Z", lease_now_epoch=1000, max_items=1)
                 try:
                     self.assertTrue(publishing.wait(5))

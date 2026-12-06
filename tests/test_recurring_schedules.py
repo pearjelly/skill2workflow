@@ -267,6 +267,41 @@ class RecurringSchedulePersistenceTests(TestCase):
                     expected_next_run_at="2026-08-11T00:00:00+00:00",
                 )
 
+    def test_metadata_patch_admits_private_input_once_and_preserves_numeric_identity(self):
+        from skill2workflow import schedules
+
+        with recurring_store() as store:
+            payload = {"items": [True, 1, 1.0, -0.0, {"非": "é"}]}
+            original = store.add(_recurring_definition(input_value=payload))
+            meta = original["schedule"]
+            for interval, expected in ((120, True), (120, False)):
+                with patch.object(schedules, "normalize_trigger_input", wraps=schedules.normalize_trigger_input) as admit:
+                    updated, changed = store.patch_with_result(meta["id"], {"interval_seconds": interval},
+                                                              expected_next_run_at=meta["next_run_at"])
+                self.assertIs(changed, expected)
+                self.assertEqual(json.dumps(updated["trigger"]["input"]), json.dumps(payload, sort_keys=True))
+                self.assertEqual(admit.call_count, 1)
+            authored = _recurring_definition(interval_seconds=120, input_value={"items": [1, 1, 1, 0.0, {"非": "é"}]},
+                                             extra_schedule={"enabled": True})
+            updated, changed = store.update_with_result(meta["id"], authored, expected_next_run_at=meta["next_run_at"])
+            self.assertTrue(changed)
+            self.assertEqual(json.dumps(updated["trigger"]["input"]), json.dumps(authored["trigger"]["input"], sort_keys=True))
+
+    def test_metadata_patch_rejects_invalid_persisted_input_before_editing(self):
+        with recurring_store() as store:
+            definition = store.add(_recurring_definition())
+            key = definition["schedule"]["id"]
+            before = store.get_edit_state(key)
+            definition["trigger"]["input"]["number"] = float("nan")
+            raw = json.dumps(definition)
+            with store._writer() as db:
+                db.execute("update recurring_schedules set definition_json=? where schedule_id=?", (raw, key))
+            with self.assertRaisesRegex(ValueError, "^recurring schedule trigger input must be JSON serializable$"):
+                store.patch_with_result(key, {"enabled": False}, expected_next_run_at=before["next_run_at"])
+            self.assertEqual(store.get_edit_state(key), before)
+            with store._connection() as db:
+                self.assertEqual(db.execute("select definition_json from recurring_schedules").fetchone(), (raw,))
+
     def test_patch_with_result_preserves_trigger_and_progress_and_rejects_unsafe_fields(self):
         with recurring_store(_recurring_definition(input_value={'private': 'trigger-secret'})) as store:
             dispatcher = acquire_dispatcher(self, store.state_dir, "patch-owner")
