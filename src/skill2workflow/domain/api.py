@@ -5,6 +5,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_valida
 from typing_extensions import TypedDict
 
 from .dsl import Quorum
+from ..frontmatter import DiagnosticVersion
 from ..models import ExecutionStatus
 
 
@@ -117,7 +118,7 @@ class Job(APIModel):
 class SkillCompile(APIModel):
     skill_markdown: str
     diagnostics: bool = False
-    diagnostic_version: Literal["0.2.0", "0.3.0", "0.4.0", "0.5.0", "0.6.0"] | None = None
+    diagnostic_version: DiagnosticVersion | None = None
 
 
 class WorkflowReview(APIModel):

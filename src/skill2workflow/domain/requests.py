@@ -14,6 +14,7 @@ from .retention import BackupPolicy, RunRetentionPolicy
 from ..webhooks import MAX_REQUEST_BODY_BYTES
 from ..artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from .._skill_source import MAX_SKILL_FILE_BYTES
+from ..frontmatter import DiagnosticVersion
 from ..explain import MAX_WORKFLOW_EXPLANATION_BYTES
 from ..preflight import MAX_WORKFLOW_PREFLIGHT_BYTES, MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS
 from ..triggers import MAX_IDEMPOTENCY_KEY_BYTES, MAX_TRIGGER_INPUT_BYTES, MAX_TRIGGER_RUN_REVIEW_BYTES, _IDEMPOTENCY_KEY_PATTERN
@@ -114,7 +115,7 @@ class SkillSource(RequestFields):
 class SkillDiagnostics(RequestFields):
     skill_markdown: str
     diagnostics: Yes
-    diagnostic_version: Literal["0.2.0", "0.3.0", "0.4.0", "0.5.0", "0.6.0"]
+    diagnostic_version: DiagnosticVersion
 
 
 class WorkflowToValidate(RequestFields):

@@ -1,18 +1,25 @@
 import type { ComponentChildren } from "preact";
-import { useMemo, useRef, useState } from "preact/hooks";
-import { indexRows, type Row } from "./record-index";
+import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { indexRows, text, type Row } from "./record-index";
 export { text, type Row } from "./record-index";
 
 export const runColumns = ["run_id", "workflow_id", "status", "current_node"] as const;
 export const workflowColumns = ["workflow_id", "version", "status"] as const;
 export const auditColumns = ["type", "workflow_id", "run_id", "timestamp"] as const;
 
-export function RecordTabs<K extends string>({ views, value, change }: {
-  views: Record<K, { title?: string; columns: readonly string[] }>; value: K; change: (key: K) => void;
-}) {
-  return <>{(Object.keys(views) as K[]).map(key => (
-    <button key={key} aria-pressed={key === value} onClick={() => change(key)}>{views[key].title ?? key}</button>
-  ))}</>;
+/** Clear the previous selection at commit, before a new table can accept a click. */
+export function useRecordView<K extends string>(views: Record<K, { title?: string; columns: readonly string[] }>,
+  initial: NoInfer<K>, revision: unknown, openRun?: (id: string) => void) {
+  const [view, change] = useState(initial), [selected, select] = useState<Row | null>(null);
+  useLayoutEffect(() => select(null), [view, revision]);
+  const tabs = (Object.keys(views) as K[]).map(key => (
+    <button key={key} aria-pressed={key === view} onClick={() => change(key)}>{views[key].title ?? key}</button>
+  ));
+  function choose(row: Row) {
+    if (view === "runs" && openRun) openRun(text(row, "run_id"));
+    else select(row);
+  }
+  return {view, tabs, selected, choose};
 }
 export function Json({ data }: { data: unknown }) {
   return <pre class="studio-json">{JSON.stringify(data, null, 2)}</pre>;

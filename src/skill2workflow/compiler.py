@@ -21,7 +21,7 @@ from .skill_input import skill_input_schema_contract
 from .skill_version import skill_workflow_version
 from .inference import infer_legacy_step, infer_step
 from .decisions import decision_errors
-from .domain.graph import child_routes, decision_routes as _decision_targets, declared_routes
+from .domain.graph import TRANSITION_FIELDS, child_entries, decision_routes as _decision_targets, declared_routes
 from .domain.pointers import from_tokens, tokens
 from .domain.expr import expression_atoms, guard_errors, OPERATORS
 from .agent_protocol import agent_node_errors, compile_agent_binding, skill_agent_config
@@ -29,7 +29,6 @@ from .workflow_shapes import dag_diagnostics, legacy_shape_diagnostics, validate
 
 from .models import SkillIR, Workflow
 ValidationError = Dict[str, Any]
-_TRANSITION_KEYS = ("on_success", "on_failure", "on_fallback")
 SKILL_COMPILE_REVIEW_SCHEMA_VERSION = "skill2workflow-skill-compile-review-0.1.0"
 _SKILL_COMPILE_REVIEW_NOTICE_CODES = (
     "checklist_not_found",
@@ -374,7 +373,7 @@ def _validate_workflow_document(workflow: object, legacy_diagnostics: bool) -> L
             errors.extend(decision_errors(node, index, node_map, workflow.get("schema_version")))
             continue
         if node_type in {"end", "failure"}:
-            for key in _TRANSITION_KEYS:
+            for key in TRANSITION_FIELDS:
                 if node.get(key):
                     errors.append(
                         _validation_error(
@@ -414,7 +413,7 @@ def _validate_workflow_document(workflow: object, legacy_diagnostics: bool) -> L
             errors.extend(agent_node_errors(node, index, workflow.get("schema_version")))
         elif node_type == "tool_call" and workflow.get("schema_version") == "0.3.0" and "output_schema" in node:
             errors.extend(validate_input_schema_contract(node["output_schema"], ["nodes", index, "output_schema"]))
-        for key in _TRANSITION_KEYS:
+        for key in TRANSITION_FIELDS:
             target = node.get(key)
             if target is not None and target not in node_map:
                 errors.append(
@@ -425,8 +424,12 @@ def _validate_workflow_document(workflow: object, legacy_diagnostics: bool) -> L
                     )
                 )
 
-    successors = {key: _transition_targets(node) for key, node in node_map.items()}
     decisions = {key: dict(_decision_targets(node)) for key, node in node_map.items() if node.get("type") == "decision"}
+    successors = {
+        key: {node[field] for field in TRANSITION_FIELDS if node.get(field) is not None}.union(
+            decisions.get(key, {}).values(), child_entries(node))
+        for key, node in node_map.items()
+    }
     pairs, labelled = _validate_edges(edges, node_map, successors, decisions, errors)
     _validate_transition_edges(node_map, pairs, labelled, decisions, node_index_map, errors)
     if workflow.get("schema_version") == "0.3.0" and not errors:
@@ -520,7 +523,7 @@ def _validate_transition_edges(node_map, edge_pairs, labelled, decisions, node_i
     for node_id, node in node_map.items():
         if node.get("type") in {"end", "failure"}:
             continue
-        for key in _TRANSITION_KEYS:
+        for key in TRANSITION_FIELDS:
             target = node.get(key)
             if target is None or target not in node_map:
                 continue
@@ -709,13 +712,6 @@ def _validation_error(code: str, message: str, path: List[object]) -> Validation
         "path": path,
         "severity": "error",
     }
-
-
-def _transition_targets(node: Dict[str, Any]) -> Set[object]:
-    targets = {node[key] for key in _TRANSITION_KEYS if node.get(key) is not None}
-    targets.update(target for _, target in _decision_targets(node))
-    targets.update(target for _, target in child_routes(node))
-    return targets
 
 
 def _step_resolver(steps, step_ids):

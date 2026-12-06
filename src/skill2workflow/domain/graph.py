@@ -1,5 +1,8 @@
 """Named DSL transitions shared by the compiler, editor and execution engine."""
 
+_NAMED_TRANSITIONS = (("next", "on_success"), ("failure", "on_failure"), ("fallback", "on_fallback"))
+TRANSITION_FIELDS = tuple(field for _, field in _NAMED_TRANSITIONS)
+
 
 def decision_routes(node):
     if node.get("type") != "decision":
@@ -63,8 +66,7 @@ def branch_findings(node, nodes, successors, edges):
 def declared_routes(node):
     if node.get("type") == "decision":
         return decision_routes(node)
-    return [(label, node[field]) for label, field in (("next", "on_success"), ("failure", "on_failure"),
-                                                      ("fallback", "on_fallback")) if node.get(field)] + child_routes(node)
+    return [(label, node[field]) for label, field in _NAMED_TRANSITIONS if node.get(field)] + child_routes(node)
 
 
 def is_route_label(label):

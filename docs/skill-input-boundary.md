@@ -138,7 +138,7 @@ malformed character. It includes no source text, keys, values, paths, or raw
 exception messages. This is repair evidence, not full YAML validation or a new
 Workflow DSL/execution contract.
 
-To opt into the [extended diagnostic schema](../schemas/skill-compile-diagnostic-0.2.0.schema.json),
+To opt into the [extended diagnostic schema](reference.md#standalone-json-schemas "skill-compile-diagnostic-0.2.0.schema.json"),
 send both `diagnostics: true` and `diagnostic_version: "0.2.0"`. It retains the
 existing reasons and adds `unclosed_fence`, with the opening line. Without this
 explicit version, an unclosed fence remains generic `skill_invalid` with a null
@@ -147,7 +147,7 @@ refusal, requests the extended format. An older helper that does not support it
 keeps the original generic guidance. Neither response includes source content.
 
 An additional opt-in `diagnostic_version: "0.3.0"` uses the
-[HTTP-aware diagnostic schema](../schemas/skill-compile-diagnostic-0.3.0.schema.json).
+[HTTP-aware diagnostic schema](reference.md#standalone-json-schemas "skill-compile-diagnostic-0.3.0.schema.json").
 It preserves the earlier reasons and adds `http_scheme_case` for an explicit
 HTTP action or assertion whose URL starts with an uppercase or mixed-case
 scheme. The one-based line identifies the declaration, not the URL or other
@@ -155,14 +155,14 @@ source text. The editor requests it only after a generic `0.2.0` refusal; an
 older helper or invalid evidence leaves the existing generic guidance intact.
 The CLI also reports the line and recommends lowercase `http://` or `https://`.
 The opt-in `diagnostic_version: "0.4.0"` uses the
-[HTTP-target diagnostic schema](../schemas/skill-compile-diagnostic-0.4.0.schema.json).
+[HTTP-target diagnostic schema](reference.md#standalone-json-schemas "skill-compile-diagnostic-0.4.0.schema.json").
 It preserves all earlier reasons and adds `http_target_unescaped` for an
 explicit HTTP declaration with an unescaped request target or a raw tab before
 the URL fragment. The editor requests it only after a generic `0.3.0` refusal; older
 helpers retain generic guidance. CLI and editor give a source-free line and
 correction hint without echoing the URL. Versions 0.1–0.3 remain unchanged.
 The opt-in `diagnostic_version: "0.5.0"` uses the
-[comment diagnostic schema](../schemas/skill-compile-diagnostic-0.5.0.schema.json).
+[comment diagnostic schema](reference.md#standalone-json-schemas "skill-compile-diagnostic-0.5.0.schema.json").
 It retains the prior reasons and adds `unclosed_html_comment` and
 `ambiguous_html_comment`, with the opening or ambiguous closing line. The
 editor requests it after a generic `0.4.0` refusal and gives fixed guidance to
@@ -170,7 +170,7 @@ close the comment or move content to a separate line. Older helpers retain
 generic guidance; versions 0.1–0.4 and successful responses are unchanged.
 
 Clients can opt into `diagnostic_version: "0.6.0"` with `diagnostics: true` to
-use the [number diagnostic schema](../schemas/skill-compile-diagnostic-0.6.0.schema.json).
+use the [number diagnostic schema](reference.md#standalone-json-schemas "skill-compile-diagnostic-0.6.0.schema.json").
 It retains the earlier reasons and adds `number_precision_loss` with the
 one-based declaration line for a Skill JSON number that cannot be preserved
 without changing its value. This covers HTTP actions, HTTP assertions and

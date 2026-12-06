@@ -14,6 +14,7 @@ from skill2workflow.domain.config import ServiceDocument
 from skill2workflow.domain.recurring import IntervalDefinition, CalendarDefinition
 from skill2workflow.domain.backup import BackupManifest, WorkspaceBackupManifest
 from skill2workflow.example_skills import EXAMPLE_WORKFLOW_NAMES
+from skill2workflow.frontmatter import MAX_DIAGNOSTIC_LINE, compile_diagnostic_profiles
 from skill2workflow.state_layout import MARKER
 from skill2workflow.domain.retention import BackupPolicy, LegacyPolicy, CancellationPolicy, CurrentPolicy
 from pydantic import TypeAdapter
@@ -116,9 +117,30 @@ def schema_bytes(document):
     return (json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
+def diagnostic_files():
+    """Extend the original diagnostic template without changing its published byte format."""
+    stem = "skill-compile-diagnostic-"
+    template = (SCHEMA_DIRECTORY / (stem + "0.1.0.schema.json")).read_bytes().decode("utf-8")
+    base = json.loads(template)
+    fields = base["properties"]
+    titles = (
+        base["title"],
+        "Extended source-free Skill compile failure diagnostic",
+        *(base["title"] + f" with {kind} guidance" for kind in ("HTTP scheme", "HTTP target", "HTML comment", "numeric precision")),
+    )
+    for (schema, reasons), title in zip(compile_diagnostic_profiles(), titles, strict=True):
+        version = schema.rsplit("-", 1)[1]
+        payload = (template.replace(stem + "0.1.0", stem + version)
+                   .replace(json.dumps(base["title"]), json.dumps(title), 1)
+                   .replace(json.dumps(fields["code"]["enum"]), json.dumps(reasons), 1)
+                   .replace(f'"maximum": {fields["line"]["maximum"]}', f'"maximum": {MAX_DIAGNOSTIC_LINE}', 1))
+        yield stem + version + ".schema.json", payload.encode("utf-8")
+
+
 def standalone_files(projected, response_schemas):
     files = {path.name: path.read_bytes() for path in SCHEMA_DIRECTORY.glob("*.schema.json")}
     files.update({name: schema_bytes(schema) for name, schema in response_schemas.items()})
+    files.update(diagnostic_files())
     files.update(projected)
     return files
 

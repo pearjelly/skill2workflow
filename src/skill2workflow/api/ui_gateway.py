@@ -9,7 +9,7 @@ from ..adapters.http import DiscardCookies
 from ..artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from ..service_routes import ENDPOINTS
 from ..credentials import read_service_bearer_token
-from ..webhooks import MAX_REQUEST_BODY_BYTES
+from ..webhooks import BoundedBody, MAX_REQUEST_BODY_BYTES, WebhookError
 from ..domain.requests import OPERATIONS
 from ..domain.resources import DISCOVERY
 from ..client.transport import MAX_SERVICE_ACTION_RESPONSE_BYTES, service_endpoint
@@ -143,11 +143,9 @@ def forward_resource(handler):
                     handler.wfile.flush()
             else:
                 limit = _RESPONSE_LIMITS.get(operation, MAX_SERVICE_ACTION_RESPONSE_BYTES)
-                body = bytearray()
+                body = BoundedBody(limit)
                 for block in upstream.iter_raw():
-                    if len(body) + len(block) > limit:
-                        raise ValueError("oversized service response")
-                    body.extend(block)
+                    body.append(block)
                 metadata = {}
                 location = upstream.headers.get("Location", "")
                 if upstream.status_code == 202 and gateway_operation("GET", location) == "job_detail":
@@ -157,8 +155,8 @@ def forward_resource(handler):
                 retry = upstream.headers.get("Retry-After", "")
                 if re.fullmatch(r"[0-9]{1,10}", retry):
                     metadata["Retry-After"] = retry
-                handler._write_json(upstream.status_code, bytes(body), content_type=expected, headers=metadata)
-    except (httpx.HTTPError, OSError, ValueError):
+                handler._write_json(upstream.status_code, body.value(complete=False), content_type=expected, headers=metadata)
+    except (httpx.HTTPError, OSError, ValueError, WebhookError):
         if not committed:
             handler._write_json(502, {"error": "service response unavailable"})
     return True

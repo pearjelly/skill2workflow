@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Dict, Tuple
+from typing import Dict, Literal, Tuple
 
 
 ERROR = "Invalid SKILL.md frontmatter"
@@ -13,7 +13,9 @@ HTTP_DIAGNOSTIC_VERSION = 'skill2workflow-skill-compile-diagnostic-0.3.0'
 TARGET_DIAGNOSTIC_VERSION = 'skill2workflow-skill-compile-diagnostic-0.4.0'
 COMMENT_DIAGNOSTIC_VERSION = 'skill2workflow-skill-compile-diagnostic-0.5.0'
 NUMBER_DIAGNOSTIC_VERSION = 'skill2workflow-skill-compile-diagnostic-0.6.0'
-_DIAGNOSTIC_CODES = frozenset({'frontmatter_duplicate_key', 'frontmatter_invalid', 'frontmatter_unsupported'})
+DiagnosticVersion = Literal["0.2.0", "0.3.0", "0.4.0", "0.5.0", "0.6.0"]
+MAX_DIAGNOSTIC_LINE = 2 * 1024 * 1024 + 1
+_DIAGNOSTIC_CODES = ('frontmatter_duplicate_key', 'frontmatter_invalid', 'frontmatter_unsupported')
 
 
 class FrontmatterError(ValueError):
@@ -73,14 +75,23 @@ _PROFILES = (
     (EXTENDED_DIAGNOSTIC_VERSION, SkillFenceError, 'unclosed_fence'),
     (HTTP_DIAGNOSTIC_VERSION, SkillHttpSchemeError, 'http_scheme_case'),
     (TARGET_DIAGNOSTIC_VERSION, SkillHttpTargetError, 'http_target_unescaped'),
-    (COMMENT_DIAGNOSTIC_VERSION, SkillCommentError, {'unclosed_html_comment', 'ambiguous_html_comment'}),
+    (COMMENT_DIAGNOSTIC_VERSION, SkillCommentError, ('unclosed_html_comment', 'ambiguous_html_comment')),
     (NUMBER_DIAGNOSTIC_VERSION, SkillNumberPrecisionError, 'number_precision_loss'),
 )
 _PROFILE_BY_VERSION = {schema.rsplit('-', 1)[1]: index for index, (schema, _, _) in enumerate(_PROFILES)}
 
 
+def compile_diagnostic_profiles():
+    """Yield cumulative reason codes in the published standalone order."""
+    codes = [*_DIAGNOSTIC_CODES, 'skill_invalid']
+    yield DIAGNOSTIC_VERSION, codes.copy()
+    for schema, _, reasons in _PROFILES[1:]:
+        codes.extend((reasons,) if isinstance(reasons, str) else reasons)
+        yield schema, codes.copy()
+
+
 def _valid_line(line):
-    return type(line) is int and 1 <= line <= 2 * 1024 * 1024 + 1
+    return type(line) is int and 1 <= line <= MAX_DIAGNOSTIC_LINE
 
 
 def skill_compile_diagnostic(error: Exception, *, extended: bool = False, http_extended: bool = False,

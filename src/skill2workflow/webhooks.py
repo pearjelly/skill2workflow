@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+from io import BytesIO
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Callable, Dict
 from urllib.parse import unquote, urlsplit
@@ -138,44 +139,58 @@ def _parse_json_body(body: bytes) -> Dict[str, object]:
     return payload
 
 
-def _content_length(handler: BaseHTTPRequestHandler) -> int:
+class BoundedBody:
+    """Keep the first immutable chunk and collect further bytes only within the declared length."""
+
+    def __init__(self, size):
+        self.remaining = size
+        self.first = b""
+        self.stream = None
+
+    def append(self, chunk):
+        if len(chunk) > self.remaining:
+            raise WebhookError("request body exceeds declared length")
+        self.remaining -= len(chunk)
+        if not self.first:
+            self.first = bytes(chunk)
+        elif chunk:
+            if self.stream is None:
+                self.stream = BytesIO(self.first)
+                self.stream.seek(0, 2)
+            self.stream.write(chunk)
+
+    def value(self, *, complete=True):
+        if complete and self.remaining:
+            raise WebhookError("request body incomplete")
+        return self.stream.getvalue() if self.stream is not None else self.first
+
+
+def _content_length(handler: BaseHTTPRequestHandler, *, required=False, limit=None) -> int:
     if handler.headers.get("Transfer-Encoding"):
-        raise WebhookError("transfer encoding is not supported", status_code=400)
-    content_lengths = handler.headers.get_all("Content-Length", [])
-    if len(content_lengths) > 1:
-        raise WebhookError("multiple content lengths are not supported", status_code=400)
-    raw_value = content_lengths[0] if content_lengths else "0"
+        raise WebhookError("transfer encoding is not supported")
+    lengths = handler.headers.get_all("Content-Length", [])
+    if len(lengths) > 1:
+        raise WebhookError("multiple content lengths are not supported")
+    if required and not lengths:
+        raise WebhookError("content length is required")
     try:
-        value = int(raw_value)
+        size = int(lengths[0]) if lengths else 0
+        if size < 0:
+            raise ValueError
     except ValueError:
-        raise WebhookError(
-            "content length must be a non-negative integer",
-            status_code=400,
-        ) from None
-    if value < 0:
-        raise WebhookError(
-            "content length must be a non-negative integer",
-            status_code=400,
-        )
-    if value > MAX_REQUEST_BODY_BYTES:
-        raise WebhookError(
-            f"request body exceeds {MAX_REQUEST_BODY_BYTES} bytes",
-            status_code=413,
-        )
-    return value
+        raise WebhookError("content length must be a non-negative integer") from None
+    limit = MAX_REQUEST_BODY_BYTES if limit is None else limit
+    if size > limit:
+        raise WebhookError(f"request body exceeds {limit} bytes", 413)
+    return size
 
 
 def read_request_body(handler: BaseHTTPRequestHandler) -> bytes:
     """Read one complete bounded body and classify stalls or early EOFs."""
-
     try:
-        content_length = _content_length(handler)
-        body = bytearray()
-        while len(body) < content_length:
-            chunk = handler.rfile.read(content_length - len(body))
-            if not chunk:
-                raise WebhookError("request body incomplete", status_code=400)
-            body.extend(chunk)
-        return bytes(body)
+        body = BoundedBody(_content_length(handler))
+        while body.remaining and (chunk := handler.rfile.read(body.remaining)):
+            body.append(chunk)
+        return body.value()
     except socket.timeout as error:
         raise WebhookError("request timed out", status_code=408) from error

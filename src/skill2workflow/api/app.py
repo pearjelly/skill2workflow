@@ -2,12 +2,12 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager, AsyncExitStack
-from email.message import Message
 from functools import wraps
 from urllib.parse import urlsplit
 
 import anyio
 from fastapi import FastAPI, Path, Request
+from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect
 from starlette.responses import PlainTextResponse, Response
 
@@ -25,31 +25,37 @@ from .sse import events_response
 from ..engine.worker_pool import WorkerPool
 from .authoring import AuthoringRoutes
 from ..ui import workspace_asset
+from ..webhooks import BoundedBody
 
 
 class RequestBody:
     """Read on demand so authentication and size checks precede body consumption."""
     def __init__(self, request):
-        self.stream = request.stream()
+        self.request = request
         self.finished = False
 
     def read(self, count):
+        return anyio.from_thread.run(self.read_async, count)
+
+    async def read_async(self, count, *, complete=False):
         if self.finished:
             return b""
         self.finished = True
-        return anyio.from_thread.run(self._consume, count)
-
-    async def _consume(self, count):
-        chunks = bytearray()
+        body = BoundedBody(count)
         with anyio.fail_after(service.REQUEST_SOCKET_TIMEOUT_SECONDS):
             try:
-                async for chunk in self.stream:
-                    if len(chunk) + len(chunks) > count:
-                        raise service.WebhookError("request body exceeds declared length")
-                    chunks.extend(chunk)
+                async for chunk in self.request.stream():
+                    body.append(chunk)
             except ClientDisconnect:
                 raise service.WebhookError("request body incomplete", status_code=400) from None
-        return bytes(chunks)
+        return body.value(complete=complete)
+
+
+class RequestHeaders(Headers):
+    """Expose duplicate values to the shared socket handlers."""
+
+    def get_all(self, name, default=None):
+        return self.getlist(name) or default
 
 
 class Resources(ResourceTransport, AuthoringRoutes, ResourceHandlers):
@@ -62,9 +68,7 @@ class Resources(ResourceTransport, AuthoringRoutes, ResourceHandlers):
         path = request.scope["raw_path"].decode("ascii")
         query = request.scope["query_string"].decode("ascii")
         self.path = path + ("?" + query if query else "")
-        self.headers = Message()
-        for key, value in request.scope["headers"]:
-            self.headers[key.decode("ascii")] = value.decode("latin1")
+        self.headers = RequestHeaders(raw=[(key.lower(), value) for key, value in request.scope["headers"]])
         self.rfile = RequestBody(request)
 
     def _cancel_queued(self, run_id):

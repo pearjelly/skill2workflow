@@ -3,6 +3,7 @@
 import copy
 
 from .domain.expr import condition_matches, expression_atoms
+from .domain.graph import TRANSITION_FIELDS
 from .domain.pointers import MISSING, tokens
 from .http_assertions import load_assertion_json
 
@@ -49,7 +50,7 @@ def decision_errors(node, index, node_ids, schema_version):
         errors.append({"code": code, "message": message, "path": ["nodes", index] + path, "severity": "error"})
     if schema_version not in ("0.2.0", "0.3.0"):
         error("decision_schema_version", "decision requires Workflow DSL 0.2.0", ["type"])
-    if any(key in node for key in ("on_success", "on_failure", "on_fallback", "connector")):
+    if any(key in node for key in (*TRANSITION_FIELDS, "connector")):
         error("decision_transition_invalid", "decision uses branches/default only", [])
     branches = node.get("branches")
     if not isinstance(branches, list) or not branches:

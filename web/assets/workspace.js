@@ -866,12 +866,23 @@ var q = [
 	"run_id",
 	"timestamp"
 ];
-function J({ views: e, value: t, change: n }) {
-	return /* @__PURE__ */ c(r, { children: Object.keys(e).map((r) => /* @__PURE__ */ c("button", {
-		"aria-pressed": r === t,
-		onClick: () => n(r),
-		children: e[r].title ?? r
-	}, r)) });
+function J(e, t, n, r) {
+	let [i, o] = s(t), [l, u] = s(null);
+	a(() => u(null), [i, n]);
+	let d = Object.keys(e).map((t) => /* @__PURE__ */ c("button", {
+		"aria-pressed": t === i,
+		onClick: () => o(t),
+		children: e[t].title ?? t
+	}, t));
+	function f(e) {
+		i === "runs" && r ? r(G(e, "run_id")) : u(e);
+	}
+	return {
+		view: i,
+		tabs: d,
+		selected: l,
+		choose: f
+	};
 }
 function Y({ data: e }) {
 	return /* @__PURE__ */ c("pre", {
@@ -999,27 +1010,17 @@ function pe(e, t) {
 	};
 }
 function me({ openRun: e, role: n }) {
-	let [r, i] = s("versions"), [a, o] = s(null), [l, u] = s(0), d = de[r], { page: p, rows: m, busy: h, error: g, setError: _, older: v, reset: y } = pe(d.path, d.field), S = p?.window, C = S?.truncated || S?.has_more;
-	t(() => {
-		o(null), y();
-	}, [r, l]);
-	function w(t) {
-		r === "runs" ? e(G(t, "run_id")) : o(t);
-	}
-	return /* @__PURE__ */ c("section", {
+	let [r, i] = s(0), { view: a, tabs: o, selected: l, choose: u } = J(de, "versions", r, e), d = de[a], { page: p, rows: m, busy: h, error: g, setError: _, older: v, reset: y } = pe(d.path, d.field), S = p?.window, C = S?.truncated || S?.has_more;
+	return t(y, [a, r]), /* @__PURE__ */ c("section", {
 		class: "studio-table",
 		children: [
 			/* @__PURE__ */ c("div", {
 				class: "studio-viewbar",
 				children: [
-					/* @__PURE__ */ c(J, {
-						views: de,
-						value: r,
-						change: i
-					}),
+					o,
 					/* @__PURE__ */ c("button", {
 						disabled: h,
-						onClick: () => u((e) => e + 1),
+						onClick: () => i((e) => e + 1),
 						children: "Reload"
 					}),
 					/* @__PURE__ */ c("button", {
@@ -1037,7 +1038,7 @@ function me({ openRun: e, role: n }) {
 			/* @__PURE__ */ c(X, {
 				rows: m,
 				columns: d.columns,
-				choose: w,
+				choose: u,
 				filter: "Filter service records",
 				children: [
 					/* @__PURE__ */ c(I, { error: g }),
@@ -1047,7 +1048,7 @@ function me({ openRun: e, role: n }) {
 						S.total,
 						C && " · bounded window"
 					] }),
-					r === "readiness" && /* @__PURE__ */ c("div", { children: [
+					a === "readiness" && /* @__PURE__ */ c("div", { children: [
 						/* @__PURE__ */ c(Q, {
 							path: "/healthz",
 							title: "Service health"
@@ -1057,7 +1058,7 @@ function me({ openRun: e, role: n }) {
 							title: "Service readiness"
 						}),
 						p && /* @__PURE__ */ c(Y, { data: p })
-					] }, l)
+					] }, r)
 				]
 			}),
 			v && /* @__PURE__ */ c("button", {
@@ -1065,19 +1066,19 @@ function me({ openRun: e, role: n }) {
 				onClick: v,
 				children: "Load older records"
 			}),
-			p && a && r === "versions" && /* @__PURE__ */ c($, {
+			p && l && a === "versions" && /* @__PURE__ */ c($, {
 				role: n,
-				row: a,
+				row: l,
 				complete: !C,
 				versions: m,
 				openRun: e,
-				refresh: () => u((e) => e + 1)
-			}, G(a, "workflow_id") + ":" + G(a, "version")),
-			p && a && r === "schedules" && /* @__PURE__ */ c(he, {
+				refresh: () => i((e) => e + 1)
+			}, G(l, "workflow_id") + ":" + G(l, "version")),
+			p && l && a === "schedules" && /* @__PURE__ */ c(he, {
 				mayReview: n === "admin",
-				schedule: G(a, "schedule_id")
-			}, G(a, "schedule_id")),
-			p && a && r === "audit" && /* @__PURE__ */ c(Y, { data: a })
+				schedule: G(l, "schedule_id")
+			}, G(l, "schedule_id")),
+			p && l && a === "audit" && /* @__PURE__ */ c(Y, { data: l })
 		]
 	});
 }
@@ -1319,10 +1320,8 @@ function ye(e) {
 	}) || !t.operator_insights || !Object.keys(ge).every((e) => d(t[e]))) throw Error("Unrecognized control-plane snapshot.");
 	return t;
 }
-function be({ snapshot: e, openRun: r }) {
-	let [i, a] = s("runs"), [o, l] = s(null);
-	t(() => l(null), [e, i]);
-	let { columns: u } = ge[i], d = e[i], f = e.window?.[i], p = n(() => JSON.stringify({
+function be({ snapshot: e, openRun: t }) {
+	let { view: r, tabs: i, selected: a, choose: o } = J(ge, "runs", e, t), { columns: s } = ge[r], l = e[r], u = e.window?.[r], d = n(() => JSON.stringify({
 		summary: e.summary,
 		insights: e.operator_insights
 	}, null, 2), [e]);
@@ -1332,26 +1331,22 @@ function be({ snapshot: e, openRun: r }) {
 			children: ve.map((t) => /* @__PURE__ */ c("div", { children: [/* @__PURE__ */ c("dt", { children: _e[t] }), /* @__PURE__ */ c("dd", { children: e.summary[t] })] }, t))
 		}),
 		/* @__PURE__ */ c(X, {
-			rows: d,
-			columns: u,
+			rows: l,
+			columns: s,
 			filter: "Filter records",
 			scroll: !0,
-			toolbar: /* @__PURE__ */ c(J, {
-				views: ge,
-				value: i,
-				change: a
-			}),
-			choose: (e) => i === "runs" && r ? r(G(e, "run_id")) : l(e),
+			toolbar: i,
+			choose: o,
 			children: [/* @__PURE__ */ c("details", { children: [/* @__PURE__ */ c("summary", { children: "Summary and operator insights" }), /* @__PURE__ */ c("pre", {
 				class: "studio-json",
-				children: p
-			})] }), f && /* @__PURE__ */ c("p", { children: [
-				f.returned,
+				children: d
+			})] }), u && /* @__PURE__ */ c("p", { children: [
+				u.returned,
 				" shown of ",
-				f.total
+				u.total
 			] })]
 		}),
-		o && /* @__PURE__ */ c(Y, { data: o })
+		a && /* @__PURE__ */ c(Y, { data: a })
 	] });
 }
 // src/monitor.tsx

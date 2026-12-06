@@ -6,6 +6,26 @@ from skill2workflow.visualizer import apply_litegraph_edits_to_workflow, run_ove
 
 
 class VisualizerTests(TestCase):
+    def test_fanout_ports_are_projected_once_with_or_without_explicit_edges(self):
+        from unittest.mock import patch
+        from skill2workflow.visualizer import _output_ports
+
+        workflow = _approval_workflow()
+        workflow["schema_version"] = "0.3.0"
+        root = workflow["nodes"][0]
+        root.update(type="parallel", branches=[f"child_{index}" for index in range(64)])
+        workflow["nodes"].extend({"id": child, "type": "step", "on_success": "end"} for child in root["branches"])
+        explicit = [{"from": root["id"], "to": child, "label": f"parallel_{index}"}
+                    for index, child in enumerate(root["branches"])]
+        for edges in (explicit, []):
+            with self.subTest(derived=not edges), patch("skill2workflow.visualizer._output_ports", wraps=_output_ports) as ports:
+                workflow["edges"] = edges
+                graph = workflow_to_litegraph(workflow)
+                self.assertEqual([output["name"] for output in graph["nodes"][0]["outputs"]],
+                                 ["success"] + [f"parallel_{index}" for index in range(64)])
+                self.assertTrue(all(output["links"] for output in graph["nodes"][0]["outputs"][1:]))
+                self.assertEqual(ports.call_count, len(workflow["nodes"]))
+
     def test_http_repair_preserves_literal_title_and_unedited_action_fields(self):
         workflow = _authoring_workflow()
         node = workflow["nodes"][2]

@@ -4,10 +4,7 @@
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 
@@ -20,13 +17,12 @@ from skill2workflow.control_plane import LocalControlPlane
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.skill2workflow_testing.service import (
-    linear_workflow,
+    collect_service_output, linear_workflow, service_credentials, write_config, request_text, request_bytes,
     available_port as _available_port,
     start_service,
     wait_until_ready as _wait_until_ready,
 )
 from scripts.skill2workflow_testing._smoke_workspace import run_evidence_drill
-from skill2workflow.service import SERVICE_SCHEMA_VERSION
 from skill2workflow.telemetry import TELEMETRY_EVENT_SCHEMA_VERSION
 
 
@@ -41,47 +37,25 @@ def main(argv=None) -> int:
 
 def _run_in_workspace(work_dir: Path) -> dict:
     state_dir = work_dir / "state"
-    credential_dir = work_dir / "credentials"
-    credential_dir.mkdir(exist_ok=True)
-    credential_dir.chmod(0o700)
-    token_file = work_dir / "ingress.token"
-    token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-    token_file.chmod(0o600)
+    token_file, credential_dir = service_credentials(work_dir, AUTH_TOKEN, exist_ok=True)
     port = _available_port()
-    config_path = work_dir / "service.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "schema_version": SERVICE_SCHEMA_VERSION,
-                "service": {"host": "127.0.0.1", "port": port},
-                "runtime": {"state_dir": str(state_dir), "storage": "sqlite"},
-                "auth": {"provider": "bearer_token_file", "token_file": str(token_file)},
-                "credentials": {"provider": "directory", "directory": str(credential_dir)},
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    config_path = write_config(work_dir / "service.json", state_dir, token_file, credential_dir, port, owner_only=False)
     LocalControlPlane(state_dir, storage="sqlite").publish_workflow(_workflow())
 
-    process = _start_service(config_path)
-    stdout = ""
-    stderr = ""
+    process = start_service(config_path, capture_stdout=True)
     try:
         _wait_until_ready(port, process)
-        denied_status, _ = _metrics(port)
-        first_status, first_metrics = _metrics(port, token=AUTH_TOKEN)
-        trigger_status = _trigger(port)
-        second_status, second_metrics = _metrics(port, token=AUTH_TOKEN)
+        base = f"http://127.0.0.1:{port}"
+        metrics_url = base + "/metrics"
+        denied_status, _ = request_text(metrics_url)
+        first_status, first_metrics = request_text(metrics_url, token=AUTH_TOKEN)
+        trigger_status, _ = request_bytes(
+            f"{base}/webhooks/{PRIVATE_WORKFLOW_ID}/0.1.0", "POST",
+            {"idempotency_key": "observability-smoke-run", "input": {"customer": PRIVATE_INPUT}}, AUTH_TOKEN,
+        )
+        second_status, second_metrics = request_text(metrics_url, token=AUTH_TOKEN)
     finally:
-        if process.poll() is None:
-            process.terminate()
-        try:
-            stdout, stderr = process.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            stdout, stderr = process.communicate(timeout=5)
-            raise RuntimeError("service did not stop after SIGTERM") from None
+        stdout, stderr = collect_service_output(process)
 
     try:
         events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
@@ -138,52 +112,6 @@ def _run_in_workspace(work_dir: Path) -> dict:
         "metric_label_key_count": len(label_keys),
         "operational_event_count": len(events),
     }
-
-
-def _start_service(config_path: Path):
-    return start_service(config_path, capture_stdout=True)
-
-
-def _metrics(port: int, token=None):
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{port}/metrics", headers=headers, method="GET"
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            return response.status, response.read().decode("utf-8")
-    except urllib.error.HTTPError as error:
-        try:
-            return error.code, error.read().decode("utf-8")
-        finally:
-            error.close()
-
-
-def _trigger(port: int) -> int:
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{port}/webhooks/{PRIVATE_WORKFLOW_ID}/0.1.0",
-        data=json.dumps(
-            {
-                "idempotency_key": "observability-smoke-run",
-                "input": {"customer": PRIVATE_INPUT},
-            }
-        ).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {AUTH_TOKEN}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            response.read()
-            return response.status
-    except urllib.error.HTTPError as error:
-        try:
-            error.read()
-            return error.code
-        finally:
-            error.close()
 
 
 def _metric_label_keys(metrics: str):

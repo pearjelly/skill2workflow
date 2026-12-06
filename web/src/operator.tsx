@@ -3,7 +3,7 @@ import { useAction } from "./use-action";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { downloadJson, inputRequest, message, request, reviewedJob, type WorkspaceRole } from "./client";
 
-import { auditColumns, Json, RecordTabs, Records, runColumns, text, workflowColumns, type Row } from "./records";
+import { auditColumns, Json, Records, runColumns, text, useRecordView, workflowColumns, type Row } from "./records";
 import { useResource } from "./use-reads";
 import { Select, TextField } from "./select";
 
@@ -48,7 +48,6 @@ const views = {
   },
   readiness: { path: "/api/v1/operational-readiness", field: "", columns: [] },
 } as const;
-type View = keyof typeof views;
 const dispatchColumns = ["dispatch_id", "status", "completed_at", "run_id"] as const;
 function ServiceProbe({ path, title }: { path: string; title: string }) {
   const [status, setStatus] = useState("Checking…");
@@ -87,24 +86,16 @@ function usePages(path: string, field: string) {
 }
 
 export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id: string) => void }) {
-  const [view, setView] = useState<View>("versions"),
-    [selected, setSelected] = useState<Row | null>(null);
   const [refresh, setRefresh] = useState(0);
+  const {view, tabs, selected, choose} = useRecordView(views, "versions", refresh, openRun);
   const spec = views[view];
   const { page: data, rows, busy, error, setError, older, reset } = usePages(spec.path, spec.field);
   const bounds = data?.window, bounded = bounds?.truncated || bounds?.has_more;
-  useEffect(() => {
-    setSelected(null);
-    reset();
-  }, [view, refresh]);
-  function choose(row: Row) {
-    if (view === "runs") openRun(text(row, "run_id"));
-    else setSelected(row);
-  }
+  useEffect(reset, [view, refresh]);
   return (
     <section class="studio-table">
       <div class="studio-viewbar">
-        <RecordTabs views={views} value={view} change={setView} />
+        {tabs}
         <button disabled={busy} onClick={() => setRefresh((v) => v + 1)}>
           Reload
         </button>

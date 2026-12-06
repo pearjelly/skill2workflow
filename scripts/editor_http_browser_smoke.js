@@ -28,6 +28,28 @@ async (page, {origin, directory, url, bundleDsl}) => {
   await page.goto(origin + "/web/control.html");
   await page.getByLabel("Snapshot source").selectOption("sample");
   await page.locator("tbody tr").first().waitFor();
+  const filter = page.getByLabel("Filter records");
+  const runRows = page.locator("tbody tr");
+  const ids = await runRows.getByRole("button").allTextContents();
+  if (ids.length < 2) throw Error("expected two sample runs");
+  await filter.fill(ids[1]);
+  await runRows.filter({hasText:ids[0]}).waitFor({state:"detached"});
+  await filter.fill("");
+  await button(ids[0]).press("Enter");
+  const detail = page.locator(".studio-monitor pre.studio-json:visible");
+  if (JSON.parse(await detail.innerText()).run_id !== ids[0]) throw Error("restored row opened another record");
+  await button("Registry").click();
+  await page.getByRole("columnheader", {name:"version",exact:true}).waitFor();
+  // Activate a restored row in the same task as the new table's first commit.
+  await button("Runs").evaluate(async (tab, id) => {
+    tab.click();
+    await Promise.resolve();
+    const row = [...document.querySelectorAll("tbody button")].find(button => button.textContent === id);
+    if (!row) throw Error("runs did not reappear after the table switch");
+    row.click();
+  }, ids[1]);
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 0)))));
+  if (JSON.parse(await detail.innerText({timeout:2000})).run_id !== ids[1]) throw Error("table switch cleared the new selection");
   if (authoringReads.length) throw Error("control review fetched an authoring workflow");
   await button("Topology").click();
   page.off("request", recordAuthoring);

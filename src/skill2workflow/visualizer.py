@@ -47,14 +47,15 @@ def workflow_to_litegraph(
     overlay_by_node = {}
     if isinstance(run_state, dict):
         overlay_by_node = run_overlay_for_nodes((str(node["id"]) for node in nodes), run_state, audit_events)
+    node_ports = [_output_ports(node) for node in nodes]
     graph_nodes = [
-        _litegraph_node(node, node_id_map[str(node["id"])], overlay_by_node.get(str(node["id"])))
-        for node in nodes
+        _litegraph_node(node, node_id_map[str(node["id"])], ports, overlay_by_node.get(str(node["id"])))
+        for node, ports in zip(nodes, node_ports, strict=True)
     ]
 
     links = []
     incoming_counts = [0] * len(nodes)
-    for source, target, source_slot, _branch in _projected_connections(workflow, nodes):
+    for source, target, source_slot, _branch in _projected_connections(workflow, nodes, node_ports):
         if source not in node_id_map or target not in node_id_map:
             continue
         link_id = len(links) + 1
@@ -468,19 +469,6 @@ def _graph_nodes(graph: LiteGraph) -> List[Dict[str, object]]:
     return [node for node in nodes if isinstance(node, dict)]
 
 
-def _workflow_edges(workflow: Workflow, nodes: List[Dict[str, object]]) -> List[Dict[str, object]]:
-    edges = workflow.get("edges", [])
-    if isinstance(edges, list) and edges:
-        return [
-            edge
-            for edge in edges
-            if isinstance(edge, dict) and edge.get("from") is not None and edge.get("to") is not None
-        ]
-
-    return [{"id": f"derived_{node['id']}_{name}", "from": node["id"], "to": target, "label": name}
-            for node in nodes for name, target in _output_ports(node) if target]
-
-
 def _index_graph_nodes(workflow_nodes, graph_nodes):
     source_types = {str(node["id"]): str(node.get("type") or "step") for node in workflow_nodes}
     indexed = {}
@@ -506,22 +494,40 @@ def _index_graph_nodes(workflow_nodes, graph_nodes):
     return indexed
 
 
-def _projected_connections(workflow, nodes):
-    ports_by_node = {}
-    for node in nodes:
+def _projected_connections(workflow, nodes, node_ports=None):
+    if node_ports is None:
+        node_ports = [_output_ports(node) for node in nodes]
+    ports_by_node, fanout_slots = {}, {}
+    for node, ports in zip(nodes, node_ports, strict=True):
         # Old unvalidated graphs use the first literal source ID for port selection.
         if isinstance(node["id"], str) and node["id"] not in ports_by_node:
-            ports_by_node[node["id"]] = _output_ports(node)
-    for edge in _workflow_edges(workflow, nodes):
+            ports_by_node[node["id"]] = ports
+            if len(ports) > 3:
+                labels = {name: index for index, (name, _) in enumerate(ports)}
+                targets = ({target: index for index, (_, target) in enumerate(ports)}
+                           if all(type(target) is str for _, target in ports) else None)
+                fanout_slots[node["id"]] = labels, targets
+    edges = workflow.get("edges")
+    if not isinstance(edges, list) or not edges:
+        edges = ({"from": node["id"], "to": target, "label": name}
+                 for node, ports in zip(nodes, node_ports, strict=True) for name, target in ports if target)
+    v3 = workflow.get("schema_version") == "0.3.0"
+    for edge in edges:
+        if not isinstance(edge, dict) or edge.get("from") is None or edge.get("to") is None:
+            continue
         source, target = str(edge["from"]), str(edge["to"])
         ports = ports_by_node.get(source, ())
         label = str(edge.get("label") or "").lower()
-        if label == "next" and workflow.get("schema_version") == "0.3.0":
+        if label == "next" and v3:
             label = "success"
-        slot = next((i for i, (name, _) in enumerate(ports) if name == label), None)
+        slots = fanout_slots.get(source)
+        slot = slots[0].get(label) if slots else next((i for i, (name, _) in enumerate(ports) if name == label), None)
         if slot is None:
-            # Historical links are resolved by target, preferring fallback to failure and success.
-            slot = next((i for i in reversed(range(len(ports))) if ports[i][1] == edge["to"]), 0)
+            # Historical links are resolved by target, preferring the last matching port.
+            if slots and slots[1] is not None and type(edge["to"]) is str:
+                slot = slots[1].get(edge["to"], 0)
+            else:
+                slot = next((i for i in reversed(range(len(ports))) if ports[i][1] == edge["to"]), 0)
         yield source, target, slot, ports[slot][0] if ports else "success"
 
 
@@ -586,6 +592,7 @@ def _normalize_graph_link(link: object) -> Optional[Tuple[object, int, object]]:
 def _litegraph_node(
     node: Dict[str, object],
     graph_id: int,
+    ports: List[Tuple[str, str]],
     run_overlay: Optional[Dict[str, object]] = None,
 ) -> Dict[str, object]:
     node_id = str(node["id"])
@@ -623,7 +630,7 @@ def _litegraph_node(
         "mode": 0,
         "title": str(node.get("title") or node_id),
         "inputs": [] if node_type == "start" else [{"name": "in", "type": "flow", "link": None}],
-        "outputs": [{"name": name, "type": "flow", "links": []} for name, _ in _output_ports(node)],
+        "outputs": [{"name": name, "type": "flow", "links": []} for name, _ in ports],
         "properties": properties,
     }
 

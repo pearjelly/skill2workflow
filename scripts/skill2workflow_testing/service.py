@@ -53,9 +53,9 @@ class SmokeCLI:
                 child.stderr.close()
 
 
-def run_source_cli(*args):
+def run_source_cli(*args, timeout=10):
     cli = SmokeCLI([sys.executable, "-m", "skill2workflow.cli"], ROOT, source_environment())
-    return cli.run(*args)
+    return cli.run(*args, timeout=timeout)
 
 
 def start_service(config_path, *, capture_stdout=False, capture_stderr=True):
@@ -96,11 +96,12 @@ def _timeout_state(process):
     return f"child={child} kernel_wait={wait} stderr_writer={writer} queued_stderr_bytes={queued}"
 
 
-def stop_service(process):
+def collect_service_output(process):
+    """Drain both output streams while the service handles SIGTERM."""
     if process.poll() is None:
         process.terminate()
     try:
-        _, stderr = process.communicate(timeout=5)
+        return process.communicate(timeout=5)
     except subprocess.TimeoutExpired:
         # The five-second deadline already expired. Never read or log the service payload.
         try:
@@ -110,6 +111,10 @@ def stop_service(process):
         process.kill()
         process.communicate(timeout=5)
         raise RuntimeError("service did not stop after SIGTERM") from None
+
+
+def stop_service(process):
+    _, stderr = collect_service_output(process)
     return process.returncode, stderr or ""
 
 
@@ -225,7 +230,7 @@ def service_credentials(work_dir, token, *, exist_ok=False):
     return token_file, directory
 
 
-def write_config(path, state_dir, token_file, credential_dir, port, *, hold_dispatch=False):
+def write_config(path, state_dir, token_file, credential_dir, port, *, hold_dispatch=False, owner_only=True):
     from skill2workflow.service import SERVICE_SCHEMA_VERSION
     runtime = {"state_dir": str(state_dir), "storage": "sqlite"}
     if hold_dispatch:
@@ -234,30 +239,31 @@ def write_config(path, state_dir, token_file, credential_dir, port, *, hold_disp
               "runtime": runtime, "auth": {"provider": "bearer_token_file", "token_file": str(token_file)},
               "credentials": {"provider": "directory", "directory": str(credential_dir)}}
     path.write_text(json.dumps(config, indent=2), encoding="utf-8")
-    path.chmod(0o600)
+    if owner_only:
+        path.chmod(0o600)
     return path
 
 
-def _response_bytes(request, timeout):
+def request_bytes(url, method="GET", payload=None, token=None, *, timeout=2):
     import urllib.error
     import urllib.request
     try:
-        response = urllib.request.urlopen(request, timeout=timeout)
+        response = urllib.request.urlopen(_request(url, method, payload, token), timeout=timeout)
     except urllib.error.HTTPError as error:
         response = error
     with response:
         return response.status, response.read()
 
 
-def open_json(request, *, timeout=2):
-    status, data = _response_bytes(request, timeout)
-    return status, json.loads(data.decode("utf-8"))
+def request_text(url, token=None, *, timeout=2):
+    status, data = request_bytes(url, token=token, timeout=timeout)
+    return status, data.decode("utf-8")
 
 
 def post_webhook(port, workflow_id, key, token):
     """Return the status and body so each cutover drill checks its own contract."""
     url = f"http://127.0.0.1:{port}/webhooks/{workflow_id}/0.1.0"
-    return _response_bytes(_request(url, "POST", {"idempotency_key": key}, token), 2)
+    return request_bytes(url, "POST", {"idempotency_key": key}, token)
 
 
 def seed_trigger(workflow_id, key, *, source="", inputs=None):
@@ -278,4 +284,5 @@ def _request(url, method, payload, token):
 
 
 def request_json(url, method="GET", payload=None, token=None, *, timeout=2):
-    return open_json(_request(url, method, payload, token), timeout=timeout)
+    status, data = request_bytes(url, method, payload, token, timeout=timeout)
+    return status, json.loads(data.decode("utf-8"))

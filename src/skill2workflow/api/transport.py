@@ -145,13 +145,13 @@ class ResourceTransport:
         return self._send_bytes(status_code, payload.encode("utf-8"), "text/plain; version=0.0.4; charset=utf-8")
 
 
-def encode_json(payload, *, compact=False):
+def encode_json(payload, *, compact=False, allow_nan=True):
     options = {"separators": (",", ":")} if compact else {"indent": 2}
-    return json.dumps(payload, ensure_ascii=False, **options).encode("utf-8")
+    return json.dumps(payload, ensure_ascii=False, allow_nan=allow_nan, **options).encode("utf-8")
 
 
-def bounded_json(payload, limit, message, *, compact=False):
-    data = encode_json(payload, compact=compact)
+def bounded_json(payload, limit, message, *, compact=False, allow_nan=True):
+    data = encode_json(payload, compact=compact, allow_nan=allow_nan)
     if len(data) > limit:
         raise ValueError(message)
     return data

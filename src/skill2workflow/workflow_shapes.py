@@ -4,7 +4,7 @@ from pydantic import ValidationError
 
 from .domain.dsl import Quorum, model_for
 from .domain.expr import valid_data_pointer
-from .domain.graph import branch_findings
+from .domain.graph import TRANSITION_FIELDS, branch_findings
 from .input_schema import validate_input_schema_contract
 
 
@@ -52,8 +52,7 @@ def _shape_code(workflow, path):
     key = path[2]
     if key in ("id", "type", "title"):
         return f"node_{key}_invalid"
-    if key in ("description", "metadata", "action", "guard", "on_success", "on_failure",
-               "on_fallback", "requires", "produces"):
+    if key in ("description", "metadata", "action", "guard", "requires", "produces", *TRANSITION_FIELDS):
         # Absent transitions have a distinct graph-level error.
         return "workflow_field_invalid" if key in workflow["nodes"][path[1]] else None
     if key != "connector" or len(path) < 4:
@@ -203,7 +202,7 @@ def legacy_shape_diagnostics(workflow, findings):
         elif path[:1] == ["nodes"] and len(path) == 3:
             if field in ("id", "type") and (not isinstance(value, str) or not value):
                 code, message = f"node_{field}_invalid", f"node {field} must be a non-empty string"
-            if field in ("on_success", "on_failure", "on_fallback") and value is not None and not isinstance(value, str):
+            if field in TRANSITION_FIELDS and value is not None and not isinstance(value, str):
                 code, message = "node_transition_target_invalid", f"{field} must be a string or null"
         elif path[:1] == ["nodes"] and path[2:] == ["connector", "id"] and value is not None and not isinstance(value, str):
             code, message = "connector_id_invalid", "connector.id must be a string"

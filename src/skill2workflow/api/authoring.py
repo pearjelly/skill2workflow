@@ -11,9 +11,9 @@ from ..frontmatter import skill_compile_diagnostic
 from ..parser import parse_skill_text
 from ..service_routes import AUTHORING_ROUTES as AUTHORING_ROUTES
 from ..preflight import MAX_WORKFLOW_PREFLIGHT_BYTES, build_workflow_preflight
+from ..webhooks import WebhookError, _content_length
 from .transport import bounded_json
 
-_SKILL_COMPILE_MAX_RESPONSE_BYTES = MAX_WORKFLOW_ARTIFACT_BYTES
 _LOCAL_WORKFLOW_VALIDATION_SCHEMA_VERSION = "skill2workflow-local-workflow-validation-0.1.0"
 _LOCAL_WORKFLOW_VALIDATION_MAX_RESPONSE_BYTES = 32 * 1024
 _LOCAL_WORKFLOW_VALIDATION_MAX_ERRORS = 100
@@ -55,15 +55,11 @@ def authoring_request(operation, malformed, too_large):
     def decorate(project):
         @wraps(project)
         def handle(resource):
-            lengths = resource.headers.get_all("Content-Length", [])
             try:
-                if resource.headers.get("Transfer-Encoding") or len(lengths) != 1:
-                    raise ValueError
-                size = int(lengths[0])
-                if size < 0:
-                    raise ValueError
-                if size > contract.byte_limit:
-                    return resource._write_json(413, {"error": too_large})
+                size = _content_length(resource, required=True, limit=contract.byte_limit)
+            except WebhookError as error:
+                return resource._write_json(error.status_code, {"error": too_large if error.status_code == 413 else malformed})
+            try:
                 body = resource.rfile.read(size)
                 if len(body) != size:
                     raise ValueError
@@ -89,9 +85,7 @@ class AuthoringRoutes:
                 raise ValueError
             result = ({"graph": workflow_to_litegraph(workflow)} if exporting else
                       {"workflow": import_editor_graph(payload.graph, workflow)})
-            body = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
-            if len(body) > MAX_GRAPH_DOCUMENT_BYTES:
-                raise ValueError
+            body = bounded_json(result, MAX_GRAPH_DOCUMENT_BYTES, "graph document too large", compact=True, allow_nan=False)
         except (TypeError, ValueError, KeyError, IndexError, RecursionError, OverflowError, AttributeError):
             return self._write_json(400, {"error": "graph document rejected"})
         return self._write_json(200, body)
@@ -110,7 +104,7 @@ class AuthoringRoutes:
             ir = parse_skill_text(payload["skill_markdown"], source_path="SKILL.md")
             workflow = compile_checked_ir(ir)
             response_body = bounded_json({"workflow": workflow, "review": summarize_skill_compile(ir, workflow)},
-                                         _SKILL_COMPILE_MAX_RESPONSE_BYTES, "compiled workflow is too large", compact=True)
+                                         MAX_WORKFLOW_ARTIFACT_BYTES, "compiled workflow is too large", compact=True)
         except (TypeError, ValueError, UnicodeEncodeError) as error:
             rejected = {"error": "skill compile rejected"}
             if payload.get('diagnostics') is True:
@@ -123,18 +117,14 @@ class AuthoringRoutes:
     def _serve_draft_input_preflight(self, payload):
         try:
             workflow = payload['workflow']
-            encoded = json.dumps(workflow, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
-            if len(encoded) > MAX_WORKFLOW_ARTIFACT_BYTES:
-                raise ValueError("workflow too large")
+            bounded_json(workflow, MAX_WORKFLOW_ARTIFACT_BYTES, "workflow too large", compact=True, allow_nan=False)
             accepts = (part.strip().lower() for value in self.headers.get_all('Accept', []) for part in value.split(','))
             indices = [] if 'report_version' in payload and _DRAFT_MAPPING_MEDIA in accepts else None
             report = build_workflow_preflight(workflow, payload.get('input'), input_present='input' in payload,
                                               http_mapping_checks=payload.get('report_version') == '0.2.0',
                                               http_request_checks=payload.get('report_version') == '0.3.0',
                                               mapping_indices=indices)
-            response = json.dumps(report, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
-            if len(response) > MAX_WORKFLOW_PREFLIGHT_BYTES:
-                raise ValueError("report too large")
+            response = bounded_json(report, MAX_WORKFLOW_PREFLIGHT_BYTES, "report too large", compact=True, allow_nan=False)
             if indices is not None:
                 # At most 64 integers (0..1999) or null, plus fixed JSON framing.
                 response = b'{"report":' + response + b',"mapping_indices":' + json.dumps(

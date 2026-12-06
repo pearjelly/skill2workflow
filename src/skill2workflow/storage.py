@@ -1914,7 +1914,7 @@ def _append_audit_connection(connection, event: AuditEvent, previous_digest=None
     return sequence, digest
 
 
-def _ensure_audit_integrity_schema(connection) -> None:
+def _ensure_audit_integrity_schema(connection, *, rebuild=False) -> None:
     columns = set(schema.column_names(connection, "audit_events"))
     if columns == _LEGACY_AUDIT_COLUMNS:
         connection.execute(
@@ -1923,20 +1923,23 @@ def _ensure_audit_integrity_schema(connection) -> None:
         connection.execute(
             "alter table audit_events add column digest text not null default ''"
         )
-        _rebuild_audit_integrity_connection(connection)
-        return
-    if columns != _CURRENT_AUDIT_COLUMNS:
+        rebuild = True
+    elif columns != _CURRENT_AUDIT_COLUMNS:
         raise ValueError("SQLite table has an incompatible audit_events layout")
+    if rebuild:
+        _rebuild_audit_integrity_connection(connection)
 
 
 def _rebuild_audit_integrity_connection(connection) -> None:
     if _retention_links.exists(connection) and connection.execute("select 1 from audit_retention_links limit 1").fetchone():
         raise ValueError("audit history contains sealed retention links")
+    if not connection.execute("select 1 from audit_events limit 1").fetchone():
+        return
     previous_digest = _AUDIT_GENESIS_DIGEST
     rows = connection.execute(
-        "select sequence, payload_json from audit_events order by sequence"
+        "select sequence, payload_json, prev_digest, digest from audit_events order by sequence"
     )
-    for sequence, payload_json in rows:
+    for sequence, payload_json, stored_previous, stored_digest in rows:
         try:
             payload = _decode_audit_event(payload_json)
         except (TypeError, ValueError, json.JSONDecodeError) as error:
@@ -1944,10 +1947,11 @@ def _rebuild_audit_integrity_connection(connection) -> None:
         if not isinstance(payload, dict):
             raise ValueError("audit event payload is invalid")
         digest = _audit_digest(int(sequence), previous_digest, payload)
-        connection.execute(
-            "update audit_events set prev_digest = ?, digest = ? where sequence = ?",
-            (previous_digest, digest, int(sequence)),
-        )
+        if stored_previous != previous_digest or stored_digest != digest:
+            connection.execute(
+                "update audit_events set prev_digest = ?, digest = ? where sequence = ?",
+                (previous_digest, digest, int(sequence)),
+            )
         previous_digest = digest
 
 

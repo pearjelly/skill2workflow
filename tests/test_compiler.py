@@ -70,13 +70,18 @@ class CompilerTests(TestCase):
         self.assertEqual(validate_workflow_structured(workflow), [])
 
     def test_decision_requires_each_label_even_when_two_ports_share_a_destination(self):
+        from unittest.mock import patch
+        from skill2workflow.domain.graph import decision_routes
+
         workflow = {"schema_version": "0.2.0", "entry": "choose",
                     "workflow": {"id": "shared", "name": "Shared", "version": "1", "status": "draft"},
                     "nodes": [{"id": "choose", "title": "Choose", "type": "decision", "default": "end",
                                "branches": [{"when": {"path": "/input/ok", "exists": True}, "to": "end"}]},
                               {"id": "end", "type": "end", "title": "Done"}],
                     "edges": [{"id": "fallback", "from": "choose", "to": "end", "label": "default"}]}
-        missing = [row["path"] for row in validate_workflow_structured(workflow) if row["code"] == "transition_edge_missing"]
+        with patch("skill2workflow.compiler._decision_targets", wraps=decision_routes) as routes:
+            missing = [row["path"] for row in validate_workflow_structured(workflow) if row["code"] == "transition_edge_missing"]
+        routes.assert_called_once_with(workflow["nodes"][0])
         self.assertEqual(missing, [["nodes", 0, "branch_0"]])
         workflow["edges"].append({"id": "first", "from": "choose", "to": "end", "label": "branch_0"})
         self.assertEqual(validate_workflow_structured(workflow), [])

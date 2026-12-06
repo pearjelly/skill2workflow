@@ -34,10 +34,7 @@ def install_jobs(app, resources, read):
             wait_ms = int(waits[0]) if waits else 0
             if wait_ms > MAX_WAIT_MS:
                 raise ValueError(f"wait_ms must be between 0 and {MAX_WAIT_MS}")
-            size = _content_length(resource)
-            body = await resource.rfile._consume(size)
-            if len(body) != size:
-                raise service.WebhookError("request body incomplete", status_code=400)
+            body = await resource.rfile.read_async(_content_length(resource), complete=True)
             if operation == "trigger":
                 trigger = parse_webhook_request("POST", url_for("workflow_trigger", workflow_id=workflow_id, version=version), body)
                 keys = request.headers.getlist("idempotency-key")

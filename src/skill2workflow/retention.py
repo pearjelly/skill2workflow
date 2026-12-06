@@ -30,7 +30,7 @@ from .backup import (
     restore_state_backup,
 )
 from .state_layout import CURRENT_STATE_LAYOUT_VERSION, UNIFIED_DATABASE, VERSIONED_LAYOUTS, inspect_state_layout, runtime_database
-from .storage import _append_audit_connection, _audit_digest, _decode_audit_event, rebuild_audit_integrity, verify_audit_integrity
+from .storage import _append_audit_connection, _audit_digest, _decode_audit_event, _ensure_audit_integrity_schema, verify_audit_integrity
 
 
 RETENTION_EVIDENCE_SCHEMA_VERSION = "skill2workflow-state-retention-0.3.0"
@@ -75,7 +75,10 @@ def _retention_plan(source, normalized, now_epoch):
     }
 
 
-_ELIGIBLE = ("terminal_runs", "run_events", "run_cancellations", "run_executions", "run_audit_events", "terminal_dispatches")
+_ELIGIBLE = {
+    "terminal_runs": "runs", "run_events": "run_events", "run_cancellations": "run_cancellations",
+    "run_executions": "run_executions", "run_audit_events": "audit_events", "terminal_dispatches": "schedule_dispatches",
+}
 _PRESERVED = ("nonterminal_runs", "claimed_dispatches")
 
 
@@ -260,8 +263,7 @@ def _purge_live(database, cutoff, run_statuses, dispatch_statuses, policy_digest
     pool = database if postgres else SQLiteRuntimeConnections(database)
     ordinal = "retention_sequence" if postgres else "rowid"
     timestamp = "retention_timestamp" if postgres else "julianday"
-    counts = dict.fromkeys(("deleted_terminal_runs", "deleted_run_events", "deleted_run_cancellations",
-                            "deleted_run_executions", "deleted_run_audit_events", "deleted_terminal_dispatches"), 0)
+    counts = dict.fromkeys(_ELIGIBLE.values(), 0)
     run_marks = ",".join("?" for _ in run_statuses)
     dispatch_marks = ",".join("?" for _ in dispatch_statuses)
     with pool.connection() as db:
@@ -277,20 +279,21 @@ def _purge_live(database, cutoff, run_statuses, dispatch_statuses, policy_digest
                        order by r.run_id limit 500""", (upper_run, *run_statuses, cutoff))]
             if run_ids:
                 marks = ",".join("?" for _ in run_ids)
-                counts["deleted_run_audit_events"] += _prune_run_audit(db, marks, run_ids, policy_digest)
-                for table, key in (("run_events", "deleted_run_events"), ("run_cancellations", "deleted_run_cancellations"),
-                                   ("run_executions", "deleted_run_executions")):
-                    counts[key] += db.execute(f"delete from {table} where run_id in ({marks})", run_ids).rowcount
-                counts["deleted_terminal_runs"] += db.execute(
-                    f"delete from runs where run_id in ({marks})", run_ids).rowcount
+                counts["audit_events"] += _prune_run_audit(db, marks, run_ids, policy_digest)
+                for table in ("run_events", "run_cancellations", "run_executions", "runs"):
+                    counts[table] += db.execute(f"delete from {table} where run_id in ({marks})", run_ids).rowcount
             deleted = db.execute(f"""delete from schedule_dispatches where dispatch_id in (
                                  select dispatch_id from schedule_dispatches where {ordinal}<=? and status in ({dispatch_marks})
                                  and {timestamp}(scheduled_for)<{timestamp}(?) order by dispatch_id limit 500)""",
                                  (upper_dispatch, *dispatch_statuses, cutoff)).rowcount
-            counts["deleted_terminal_dispatches"] += deleted
+            counts["schedule_dispatches"] += deleted
             if not run_ids and not deleted:
                 break
-    return counts
+    return _deleted_counts(counts)
+
+
+def _deleted_counts(counts):
+    return {"deleted_" + name: counts[table] for name, table in _ELIGIBLE.items()}
 
 
 def _prune_run_audit(db, marks, run_ids, policy_digest):
@@ -333,59 +336,41 @@ def _purge_retained_copy(
             with sqlite_connection(run_database, mode="rw") as db:
                 db.execute("vacuum")
             return counts
-    # ATTACH inherits URI handling from the parent connection. Request it
-    # explicitly rather than relying on SQLite's build-time USE_URI default.
-    with closing(sqlite3.connect(control_database, uri=True)) as connection:
-        connection.execute("pragma secure_delete = on")
-        run_catalog = "main"
-        if control_database != run_database:
-            connection.execute("attach database ? as run_state", (run_database.resolve().as_uri() + "?mode=ro",))
-            run_catalog = "run_state"
-        placeholders = ",".join("?" for _ in run_statuses)
-        cursor = connection.execute(
-            f"""
-            delete from audit_events
-            where exists (
-                select 1 from {run_catalog}.runs
-                where {run_catalog}.runs.run_id = audit_events.run_id
-                  and {run_catalog}.runs.status in ({placeholders})
-                  and julianday({run_catalog}.runs.updated_at) < julianday(?)
-            )
-            """,
-            (*run_statuses, cutoff),
-        )
-        deleted_audit = int(cursor.rowcount)
-        connection.commit()
-        if run_catalog != "main":
-            connection.execute("detach database run_state")
-    rebuild_audit_integrity(control_database)
-    with closing(sqlite3.connect(control_database)) as connection:
-        connection.execute("pragma secure_delete = on")
-        connection.execute("vacuum")
-    run_targets = ("run_cancellations", "run_executions", "run_summaries", "run_deadline_index",
-                   "trigger_run_bindings", "run_events")
-    runs = _purge_copy_ledger(run_database, "runs", "run_id", "updated_at", run_statuses, cutoff, run_targets)
-    dispatches = _purge_copy_ledger(scheduler_database, "schedule_dispatches", "dispatch_id", "scheduled_for",
-                                     dispatch_statuses, cutoff, ("dispatch_trigger_bindings",))
-    return {
-        "deleted_terminal_runs": runs["runs"], "deleted_run_events": runs["run_events"],
-        "deleted_run_cancellations": runs.get("run_cancellations", 0), "deleted_run_executions": runs.get("run_executions", 0),
-        "deleted_run_audit_events": deleted_audit, "deleted_terminal_dispatches": dispatches["schedule_dispatches"],
-    }
+    counts = {"run_cancellations": 0, "run_executions": 0}  # Optional on older stores.
+    for path in dict.fromkeys((control_database, run_database, scheduler_database)):
+        # URI mode is required for the read-only cross-file join on historical layouts.
+        with closing(sqlite3.connect(path, uri=True)) as db:
+            db.execute("pragma foreign_keys=on")
+            db.execute("pragma secure_delete=on")
+            db.execute("begin immediate")
+            available = set(schema.table_names(db))
+            if path in (control_database, run_database):
+                run_table = "runs"
+                if path != run_database:
+                    db.execute("attach database ? as run_state", (run_database.resolve().as_uri() + "?mode=ro",))
+                    run_table = "run_state.runs"
+                ledgers = ["audit_events"] if path == control_database else []
+                if path == run_database:
+                    ledgers.extend(("run_cancellations", "run_executions", "run_summaries", "run_deadline_index",
+                                    "trigger_run_bindings", "run_events", "runs"))
+                counts.update(_purge_copy_ledger(db, available, run_table, "run_id", "updated_at",
+                                                 run_statuses, cutoff, ledgers))
+                if path == control_database:
+                    _ensure_audit_integrity_schema(db, rebuild=True)
+            if path == scheduler_database:
+                counts.update(_purge_copy_ledger(db, available, "schedule_dispatches", "dispatch_id", "scheduled_for",
+                                                 dispatch_statuses, cutoff, ("dispatch_trigger_bindings", "schedule_dispatches")))
+            db.commit()
+            db.execute("vacuum")
+    return _deleted_counts(counts)
 
 
-def _purge_copy_ledger(database, ledger, key, timestamp, statuses, cutoff, children):
-    """Erase eligible rows and their available historical projections only on a disposable copy."""
-    with closing(sqlite3.connect(database)) as db:
-        db.execute("pragma foreign_keys=on")
-        db.execute("pragma secure_delete=on")
-        marks = ",".join("?" for _ in statuses)
-        eligible = f"select {key} from {ledger} where status in ({marks}) and julianday({timestamp})<julianday(?)"
-        available = set(schema.table_names(db))
-        counts = {}
-        for table in (*children, ledger):
-            if table == ledger or table in available:
-                counts[table] = db.execute(f"delete from {table} where {key} in ({eligible})", (*statuses, cutoff)).rowcount
-        db.commit()
-        db.execute("vacuum")
-        return counts
+def _purge_copy_ledger(db, available, source, key, timestamp, statuses, cutoff, ledgers):
+    """Select each eligible identity once for all of its historical child tables."""
+    marks = ",".join("?" for _ in statuses)
+    ids = "temp.eligible_" + key
+    db.execute(f"create temp table {ids}(id primary key) without rowid")
+    db.execute(f"insert or ignore into {ids} select {key} from {source} "
+               f"where status in ({marks}) and julianday({timestamp})<julianday(?)", (*statuses, cutoff))
+    return {table: db.execute(f"delete from {table} where {key} in (select id from {ids})").rowcount
+            for table in ledgers if table in available}

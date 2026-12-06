@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from "preact/hooks";
+import { useMemo } from "preact/hooks";
 import { isRecord, rows } from "./json-records";
 import type { Snapshot } from "./client";
 
-import { auditColumns, Json, RecordTabs, Records, runColumns, text, workflowColumns, type Row } from "./records";
+import { auditColumns, Json, Records, runColumns, useRecordView, workflowColumns, type Row } from "./records";
 const views = {
   runs: { title: "Runs", columns: runColumns },
   workflows: { title: "Registry", columns: workflowColumns },
@@ -16,7 +16,6 @@ const stats = {
   workflow_count: "Workflow versions", run_count: "Runs", audit_event_count: "Audit events", connector_count: "Connectors",
 };
 const countFields = Object.keys(stats) as (keyof typeof stats)[];
-type Tab = keyof typeof views;
 export function readSnapshot(value: unknown): Snapshot {
   if (!value || typeof value !== "object") throw Error("Choose a control-plane snapshot.");
   const data = value as Row, summary = data.summary;
@@ -35,9 +34,7 @@ export function SnapshotRecords({
   snapshot: Snapshot;
   openRun?: (id: string) => void;
 }) {
-  const [tab, setTab] = useState<Tab>("runs");
-  const [selected, setSelected] = useState<Row | null>(null);
-  useEffect(() => setSelected(null), [snapshot, tab]);
+  const {view: tab, tabs, selected, choose} = useRecordView(views, "runs", snapshot, openRun);
   const {columns} = views[tab],
     records = snapshot[tab],
     bounds = snapshot.window?.[tab];
@@ -55,8 +52,8 @@ export function SnapshotRecords({
         ))}
       </dl>
       <Records rows={records} columns={columns} filter="Filter records" scroll
-        toolbar={<RecordTabs views={views} value={tab} change={setTab} />}
-        choose={row => tab === "runs" && openRun ? openRun(text(row, "run_id")) : setSelected(row)}>
+        toolbar={tabs}
+        choose={choose}>
         <details>
           <summary>Summary and operator insights</summary>
           <pre class="studio-json">{summary}</pre>

@@ -21,9 +21,11 @@ DUPLICATE = '---\nname: reviewed\ndescription: Synthetic example.\nname: private
 
 class SkillCompileDiagnosticTests(TestCase):
     def assert_schema_extension(self, previous, version, *new_codes):
-        root = Path(__file__).resolve().parents[1] / 'schemas'
+        from scripts.export_contracts import diagnostic_files
+        files = dict(diagnostic_files())
+
         def schema(v):
-            return json.loads((root / f'skill-compile-diagnostic-{v}.schema.json').read_text())
+            return json.loads(files[f'skill-compile-diagnostic-{v}.schema.json'])
         old, new = schema(previous), schema(version)
         self.assertEqual(new['properties']['schema_version']['const'], 'skill2workflow-skill-compile-diagnostic-' + version)
         self.assertEqual(set(new['properties']['code']['enum']), set(old['properties']['code']['enum']) | set(new_codes))

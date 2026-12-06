@@ -2,7 +2,7 @@ import json
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tests.support.sqlite import state_database
 from tests.support.state import StateWorkspaceTestCase, cancellation_workflow
@@ -21,13 +21,90 @@ from skill2workflow.retention import (
     _purge_retained_copy,
 )
 from skill2workflow.schedules import RecurringScheduleStore
-from skill2workflow.storage import rebuild_audit_integrity
+from skill2workflow.storage import rebuild_audit_integrity, verify_audit_integrity
 
 
 from skill2workflow.state_layout import database_names, inspect_state_layout, runtime_database, SPLIT_STATE_LAYOUT_VERSION, write_state_layout_marker
 
 
+@contextmanager
+def _record_sql(prefix):
+    statements = []
+    connect = sqlite3.connect
+    def traced(path, *args, **kwargs):
+        db = connect(path, *args, **kwargs)
+        def observe(sql):
+            if sql.lower().startswith(prefix):
+                statements.append((Path(path).name, sql))
+        db.set_trace_callback(observe)
+        return db
+    with patch.object(sqlite3, "connect", side_effect=traced):
+        yield statements
+
+
 class StateRetentionTests(StateWorkspaceTestCase):
+    def test_copy_purge_compacts_each_physical_database_once(self):
+        for split in (False, True):
+            with self.subTest(split=split):
+                source, retained = self.root / f"source-{split}", self.root / f"retained-{split}"
+                if split:
+                    write_state_layout_marker(source, layout=SPLIT_STATE_LAYOUT_VERSION)
+                before = _populate_retention_state(source)
+                with _record_sql("vacuum") as vacuums:
+                    result = apply_state_retention(source, retained, _policy())
+                self.assertCountEqual([path for path, _ in vacuums], database_names(inspect_state_layout(source)))
+                self.assertEqual(result["deleted_run_audit_events"], 1)
+                self.assertEqual(_database_bytes(source), before)
+                self.assertNotIn(b"private-old-customer-value", b"".join(_database_bytes(retained).values()))
+
+    def test_retention_preserves_the_audit_prefix_and_relinks_the_surviving_suffix(self):
+        source, output = self.root / "source", self.root / "retained"
+        _populate_retention_state(source)
+        path = runtime_database(source, "control.sqlite3")
+        with closing(sqlite3.connect(path)) as db, db:
+            # Only sequence 3's run will be old enough; sequence 4 survives it.
+            db.execute("update runs set updated_at='2028-01-01' where status='completed'")
+            db.execute("update runs set updated_at='2024-01-01' where status='failed'")
+            db.execute("""insert into audit_events(event_type,workflow_id,workflow_version,run_id,timestamp,payload_json)
+                          values ('system_event','','','','2025-01-01','{}')""")
+        rebuild_audit_integrity(path)
+
+        def links(database):
+            with closing(sqlite3.connect(database)) as db:
+                return db.execute("select sequence,prev_digest,digest from audit_events order by sequence").fetchall()
+
+        before = links(path)
+        with _record_sql("update audit_events set") as updates:
+            apply_state_retention(source, output, _policy())
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(links(path), before)
+        after = links(output / path.name)
+        self.assertEqual(after[:2], before[:2])
+        self.assertEqual(after[2][:2], (4, after[1][2]))
+        self.assertNotEqual(after[2][2], before[3][2])
+        self.assertEqual(verify_audit_integrity(output / path.name)["status"], "valid")
+
+    def test_copy_retention_seals_surviving_audits_from_the_pre_chain_split_layout(self):
+        source, output = self.root / "pre-chain", self.root / "output"
+        write_state_layout_marker(source, layout=SPLIT_STATE_LAYOUT_VERSION)
+        _populate_retention_state(source)
+        path = source / "control.sqlite3"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("alter table audit_events rename to original_audits")
+            db.execute("""create table audit_events (
+                sequence integer primary key autoincrement, event_type text not null,
+                workflow_id text not null, workflow_version text not null, run_id text not null,
+                timestamp text not null, payload_json text not null)""")
+            db.execute("""insert into audit_events select sequence,event_type,workflow_id,workflow_version,
+                          run_id,timestamp,payload_json from original_audits""")
+            db.execute("drop table original_audits")
+        before = _database_bytes(source)
+        self.assertEqual(verify_audit_integrity(path)["status"], "legacy_unsealed")
+        self.assertEqual(apply_state_retention(source, output, _policy())["deleted_run_audit_events"], 1)
+        sealed = verify_audit_integrity(output / "control.sqlite3")
+        self.assertEqual((sealed["status"], sealed["event_count"]), ("valid", 2))
+        self.assertEqual(_database_bytes(source), before)
+
     def test_copy_preserves_pending_one_shot_and_explicit_empty_connector_inventory(self):
         from skill2workflow.schedules import LocalScheduleRunner
         for split in (False, True):
