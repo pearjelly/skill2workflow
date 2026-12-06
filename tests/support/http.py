@@ -48,10 +48,12 @@ def recorded_action_posts(*, status=200):
 
 class BlockingConnectorPeer(LoopbackServer):
     """Hold a real GET or POST until the test releases the in-flight connector request."""
-    def __init__(self, response=b'{"ok":true}', *, threaded=False, method="GET"):
+    def __init__(self, response=b'{"ok":true}', *, threaded=False, method="GET",
+                 hold_seconds=8, reply_on_timeout=False, raw_response=False):
         self.entered, self.release = Event(), Event()
         handler = {"GET": _BlockedGET, "POST": _BlockedPOST}[method]
-        super().__init__(handler, entered=self.entered, release=self.release, response=response, threaded=threaded)
+        super().__init__(handler, entered=self.entered, release=self.release, response=response, threaded=threaded,
+                         hold_seconds=hold_seconds, reply_on_timeout=reply_on_timeout, raw_response=raw_response)
 
     def close(self):
         self.release.set()
@@ -62,12 +64,23 @@ class _BlockedRequest(BaseHTTPRequestHandler):
     def wait_for_release(self):
         self.server.requests.append(self.path)
         self.server.entered.set()
-        if self.server.release.wait(timeout=8):
-            data = self.server.response
+        if not self.server.release.wait(self.server.hold_seconds) and not self.server.reply_on_timeout:
+            return
+        data = self.server.response
+        try:
+            if self.server.raw_response:
+                self.close_connection = True
+                self.connection.sendall(data)
+                return
             self.send_response(200)
-            self.send_header("Content-Length", str(len(data)))
+            if data is not None:
+                self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            if data is not None:
+                self.wfile.write(data)
+        except (ConnectionResetError, BrokenPipeError):
+            # The connector may already have closed on cancellation.
+            pass
 
     def log_message(self, *_):
         pass

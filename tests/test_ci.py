@@ -81,6 +81,11 @@ class ContinuousIntegrationContractTests(TestCase):
             self.assertEqual(first.result(), (1, 0, ""))
             self.assertEqual(second, (0, 0, "9 exited with code 9"))
 
+        spawn = test_suite.multiprocessing.get_context("spawn")
+        with patch.object(test_suite, "_child", _report_then_exit):
+            self.assertEqual(test_suite.isolated_module("0", 1, None, spawn), (1, 0, ""))
+            self.assertEqual(test_suite.isolated_module("9", 1, None, spawn), (0, 0, "9 exited with code 9"))
+
         # A slow phase remains a diagnostic, and its original result stays readable.
         for phase in ("test result", "process exit"):
             with self.subTest(phase=phase):
@@ -111,7 +116,11 @@ class ContinuousIntegrationContractTests(TestCase):
         steps = commands(job)
         self.assertEqual(matrix["shard"], [1, 2])
         self.assertEqual([(row["python-version"], row["shard"]) for row in matrix["include"] if "shard" in row],
-                         [("3.14", 3)])
+                         [("3.10", 2), ("3.14", 3)])
+        self.assertEqual([row for row in matrix["include"] if "start_method_arg" in row], [
+            {"python-version": "3.10", "shard": 2, "os": "ubuntu-24.04", "start_method_arg": "--start-method=spawn"},
+        ])
+        self.assertIn('--shard ${{ matrix.shard }} 2 ${{ matrix.start_method_arg }}', steps)
         for name in ("test_suite.py", "--shard", "compileall -q src/skill2workflow", "--require-hashes",
                      "secret_hygiene.py", "observability_rules_smoke.py", "observability_dashboard_smoke.py"):
             self.assertIn(name, steps)

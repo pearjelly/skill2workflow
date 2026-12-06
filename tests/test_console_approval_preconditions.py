@@ -1,30 +1,24 @@
 import json
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from tests.support.http import send_json, workspace_gateway
+from tests.support.http import json_peer, workspace_gateway
 from tests.test_approval_preconditions import _service, _sequence
 from tests.test_http_json_admission import _post
 from tests.test_service import _service_config
 
 
 def _upstream(status, observed):
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            raw = self.rfile.read(int(self.headers['Content-Length']))
-            observed.append((self.path, self.headers.get('Authorization'), raw))
-            request = json.loads(raw)
-            payload = ({'run_id': 'run_console', 'approved': request['approved'], 'status': 'waiting'}
-                       if status == 200 else {'error': 'guard conflict'})
-            send_json(self, status, payload)
+    def reply(_path):
+        if status != 200:
+            return {"error": "guard conflict"}
+        approved = json.loads(observed[-1]["body"])["approved"]
+        return {"run_id": "run_console", "approved": approved, "status": "waiting"}
 
-        def log_message(self, *_args):
-            pass
-
-    return Handler
+    return json_peer("POST", reply, status=status, observed=observed, raw_body=True,
+                     fields=("path", "authorization", "body"))
 
 
 @contextmanager
@@ -44,10 +38,10 @@ class ConsoleApprovalPreconditionTests(TestCase):
                     self.assertEqual(status, 200)
                     self.assertEqual(payload['approved'], json.loads(body)['approved'])
                     self.assertNotIn('token', json.dumps(payload))
-            self.assertEqual([entry[2] for entry in observed], [
+            self.assertEqual([entry["body"] for entry in observed], [
                 b'{"approved":true}', b'{"approved":false,"expected_waiting_sequence":7}'])
-            self.assertTrue(all(entry[0] == '/runs/run_console/resume' for entry in observed))
-            self.assertTrue(all(entry[1].startswith('Bearer ') for entry in observed))
+            self.assertTrue(all(entry["path"] == '/runs/run_console/resume' for entry in observed))
+            self.assertTrue(all(entry["authorization"].startswith('Bearer ') for entry in observed))
 
     def test_service_refuses_invalid_and_ambiguous_guards_via_the_workspace(self):
         with TemporaryDirectory() as directory, _service(Path(directory)) as (service, runtime, waiting, config):
@@ -73,7 +67,7 @@ class ConsoleApprovalPreconditionTests(TestCase):
                                         '{"approved":true,"expected_waiting_sequence":7}')
                 self.assertEqual((status, payload), (400, {'error': 'guard conflict'}))
             self.assertEqual(len(observed), 1)
-            self.assertEqual(json.loads(observed[0][2]), {'approved': True, 'expected_waiting_sequence': 7})
+            self.assertEqual(json.loads(observed[0]["body"]), {'approved': True, 'expected_waiting_sequence': 7})
             self.assertNotIn('private-', json.dumps(payload))
 
     def test_real_proxy_rejects_stale_view_without_consuming_later_gate(self):

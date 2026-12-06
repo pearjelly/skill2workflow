@@ -458,17 +458,12 @@ class ServiceClientTests(TestCase):
             with self.subTest(blocked=blocked):
                 seen, release = [], threading.Event()
 
-                class Handler(BaseHTTPRequestHandler):
-                    def do_GET(self, blocked=blocked, release=release, seen=seen):
-                        seen.append(self.path)
-                        if self.path == blocked:
-                            release.wait(2.5)
-                        _send_json(self, 200, replies[self.path])
+                def answer(path, blocked=blocked, release=release):
+                    if path == blocked:
+                        release.wait(2.5)
+                    return replies[path]
 
-                    def log_message(self, *_args):
-                        pass
-
-                with LoopbackServer(Handler) as server:
+                with LoopbackServer(json_peer("GET", answer, observed=seen, fields=("path",))) as server:
                     try:
                         start = time.monotonic()
                         report = wait_for_service_ready(server.url(), timeout_seconds=0.3)
@@ -477,7 +472,8 @@ class ServiceClientTests(TestCase):
                         release.set()
                 self.assertLess(elapsed, 1.5)
                 self.assertEqual(report["status"], "unavailable")
-                self.assertEqual(seen, ["/healthz"] if blocked == "/healthz" else ["/healthz", "/readyz"])
+                self.assertEqual([entry["path"] for entry in seen],
+                                 ["/healthz"] if blocked == "/healthz" else ["/healthz", "/readyz"])
                 self.assertFalse(server.thread.is_alive())
 
     def test_service_wait_zero_budget_is_one_ordinary_probe(self):

@@ -119,10 +119,10 @@ def _await_module(handle, module, pid, phase):
         wait([handle])
 
 
-def isolated_module(module, count, coverage_file):
+def isolated_module(module, count, coverage_file, context=CONTEXT):
     """Give each module its own interpreter, SQLite handles and event loop."""
-    receiver, sender = CONTEXT.Pipe(duplex=False)
-    child = CONTEXT.Process(target=_child, args=(sender, module, count, coverage_file))
+    receiver, sender = context.Pipe(duplex=False)
+    child = context.Process(target=_child, args=(sender, module, count, coverage_file))
     try:
         with _PROCESS_LIFECYCLE:
             child.start()
@@ -154,14 +154,18 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--shard", nargs=2, type=int, metavar=("INDEX", "TOTAL"),
                         help="Run one deterministic partition of the discovered modules")
+    parser.add_argument("--start-method", choices=[m for m in ("forkserver", "spawn")
+                                                  if m in multiprocessing.get_all_start_methods()],
+                        default=CONTEXT.get_start_method(), help="How to launch each isolated test module")
     parser.add_argument("--coverage-file", help="Save parallel branch data for coverage combine")
     args = parser.parse_args()
     if not 1 <= args.workers <= 32:
         parser.error("workers must be between 1 and 32")
     # Children share imported third-party libraries while application code,
     # coverage, database connections and event loops start independently.
-    if CONTEXT.get_start_method() == "forkserver":
-        CONTEXT.set_forkserver_preload(["pydantic", "fastapi", "httpx", "jsonschema", "yaml", "markdown_it"])
+    context = multiprocessing.get_context(args.start_method)
+    if args.start_method == "forkserver":
+        context.set_forkserver_preload(["pydantic", "fastapi", "httpx", "jsonschema", "yaml", "markdown_it"])
     started = time.monotonic()
     modules = discovered_modules()
     if args.shard:
@@ -172,7 +176,7 @@ def main():
     passed = True
     executed = skipped = 0
     with ThreadPoolExecutor(max_workers=args.workers) as workers:
-        jobs = [workers.submit(isolated_module, name, modules[name], args.coverage_file)
+        jobs = [workers.submit(isolated_module, name, modules[name], args.coverage_file, context)
                 for name in _ranked_modules(modules)]
         for future in as_completed(jobs):
             count, skips, error = future.result()
