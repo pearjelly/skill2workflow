@@ -1,3 +1,4 @@
+import { ErrorNotice } from "./feedback";
 import { useAction } from "./use-action";
 import { useRef, useState } from "preact/hooks";
 import { downloadJson, request, ServiceReplyError } from "./client";
@@ -185,7 +186,7 @@ export function Documents({
           Save graph
         </button>
       </div>
-      {error && <p role="alert">{error}</p>}
+      <ErrorNotice error={error} />
       {candidate && (
         <div class="studio-viewbar">
           <span>{candidate.reason}</span>

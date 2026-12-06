@@ -4,7 +4,7 @@ import socket
 import threading
 from contextlib import closing
 from tests.support.service_reports import audit_page, dispatch_page, schedule_list
-from tests.support.http import GATEWAY_TOKEN, json_peer, workspace_gateway, workspace_request
+from tests.support.http import GATEWAY_TOKEN, json_peer, serving_listener, workspace_gateway, workspace_request
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -66,40 +66,13 @@ class UiTests(TestCase):
             self.skipTest('IPv6 loopback unavailable')
 
         for once in (True, False):
-            with self.subTest(once=once):
-                ready = threading.Event()
-                observed = {}
-
-                def on_ready(server, observed=observed, ready=ready):
-                    observed['server'] = server
-                    server.timeout = 2
-                    ready.set()
-
-                def run(observed=observed, once=once, ready=ready):
-                    try:
-                        serve_ui(host='::1', port=0, once=once, ready_callback=on_ready)
-                    except Exception as error:
-                        observed['error'] = error
-                        ready.set()
-
-                with patch('socket.getfqdn', side_effect=AssertionError('unexpected reverse DNS')):
-                    thread = threading.Thread(target=run, daemon=True)
-                    thread.start()
-                    self.assertTrue(ready.wait(3))
-                    self.assertNotIn('error', observed)
-                    server = observed['server']
-                    try:
-                        with closing(http.client.HTTPConnection('::1', server.server_port, timeout=3)) as connection:
-                            connection.request('GET', '/web/index.html')
-                            response = connection.getresponse()
-                            self.assertEqual(response.status, 200)
-                            self.assertIn(b'skill2workflow Workspace', response.read())
-                    finally:
-                        if not once:
-                            server.shutdown()
-                        thread.join(timeout=3)
-                    self.assertFalse(thread.is_alive())
-                    self.assertNotIn('error', observed)
+            with self.subTest(once=once), patch('socket.getfqdn', side_effect=AssertionError('unexpected reverse DNS')), \
+                 serving_listener(serve_ui, host='::1', once=once, accept_timeout=2) as server:
+                with closing(http.client.HTTPConnection('::1', server.server_port, timeout=3)) as connection:
+                    connection.request('GET', '/web/index.html')
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertIn(b'skill2workflow Workspace', response.read())
 
     def test_ui_binds_both_server_modes_without_reverse_dns(self):
         class Ready(Exception):

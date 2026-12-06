@@ -1,6 +1,7 @@
+import { ErrorNotice } from "./feedback";
 import { useAction } from "./use-action";
 import { useRef, useState } from "preact/hooks";
-import { message, objectRequest, request, ServiceReplyError, type GateVote, type Job, type PublishedTopology } from "./client";
+import { message, objectRequest, request, reviewedJob, ServiceReplyError, type GateVote, type Job, type PublishedTopology } from "./client";
 import { useReads } from "./use-reads";
 import { Select } from "./select";
 
@@ -27,7 +28,7 @@ export function Approval({
   const schema = node.form_schema as Schema | undefined;
   // The browser owns caret and keystrokes. null identifies the raw JSON editor, never a schema key.
   const fields = useRef(new Map<string | null, string>());
-  const { busy, error, setError, perform } = useAction();
+  const { busy, error, setError, perform, read } = useAction();
   const [job, setJob] = useState<Job | null>(null);
   const [attempted, setAttempted] = useState(false);
   const [raw, setRaw] = useState<string | null>(null);
@@ -82,12 +83,7 @@ export function Approval({
   }
   function checkJob() {
     if (!job) return;
-    return perform(async () => {
-      const next = await request<Job>(
-        "/api/v1/jobs/" + encodeURIComponent(job.job_id),
-      );
-      if (next.job_id !== job.job_id || next.run_id !== runId)
-        throw new Error("Unexpected job receipt.");
+    return read(signal => reviewedJob(job.job_id, "resume", signal, runId), next => {
       if (next.status === "succeeded") onDecided();
       else {
         setJob(next);
@@ -101,7 +97,7 @@ export function Approval({
       : ballot.recorded_approved !== null ? (ballot.recorded_approved ? "Your approval is recorded." : "Your rejection is recorded.")
       : "This gate is assigned to other approvers.";
     return <section class="studio-approval"><h3>{node.title}</h3>{progress}
-      {error ? <p role="alert">{error} <button onClick={onDecided}>Refresh run</button></p> : <p>{notice}</p>}
+      {error ? <ErrorNotice error={error} review={onDecided} /> : <p>{notice}</p>}
     </section>;
   }
   function rememberInput(event: Event) {
@@ -156,16 +152,7 @@ export function Approval({
           </button>
         </p>
       )}
-      {error && (
-        <p role="alert">
-          {error}{" "}
-          {attempted && (
-            <button type="button" onClick={onDecided}>
-              Review current run
-            </button>
-          )}
-        </p>
-      )}
+      <ErrorNotice error={error} review={attempted ? onDecided : undefined} label="Review current run" />
     </form>
   );
 }

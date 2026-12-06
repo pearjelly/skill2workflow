@@ -21,6 +21,7 @@ from .control_plane import (
     LocalControlPlane,
     WORKFLOW_ARTIFACT_REPORT_SCHEMA_VERSION,
 )
+from .persistence.schema import RUN_HEADER
 from .storage import SqliteControlStore, SqliteRunStore, _OVERLAY_DEFAULTS
 
 
@@ -623,21 +624,18 @@ def build_support_bundle_from_control(
 _RUN_STATUS_VALUES = (*get_args(ExecutionStatus), "other")
 
 
+def _safe_run_header(run):
+    return {field: _safe_string(run.get(field, "")) for field in RUN_HEADER}
+
+
 def _safe_run_summary(run: Dict[str, object]) -> Dict[str, object]:
     """Normalize one executor summary and discard every unlisted field."""
-
-    status = _safe_string(run.get("status", ""))
-    if status not in _RUN_STATUS_VALUES[:-1]:
-        status = "other"
-    return {
-        "run_id": _safe_string(run.get("run_id", "")),
-        "workflow_id": _safe_string(run.get("workflow_id", "")),
-        "workflow_version": _safe_string(run.get("workflow_version", "")),
-        "status": status,
-        "current_node": _safe_string(run.get("current_node", "")),
-        "event_count": _safe_non_negative_int(run.get("event_count", 0)),
-        "node_result_count": _safe_non_negative_int(run.get("node_result_count", 0)),
-    }
+    summary = _safe_run_header(run)
+    if summary["status"] not in _RUN_STATUS_VALUES[:-1]:
+        summary["status"] = "other"
+    summary["event_count"] = _safe_non_negative_int(run.get("event_count", 0))
+    summary["node_result_count"] = _safe_non_negative_int(run.get("node_result_count", 0))
+    return summary
 
 
 def _fixed_status_counts(items, buckets, normalize):
@@ -735,7 +733,8 @@ def build_run_detail_from_control(
     state = control.executor.get_run_detail_projection(str(run_id), max_events)
     events = state["events"]
     total_event_count = state["event_count"]
-    current_node = _safe_string(state.get("current_node", ""))
+    header = _safe_run_header(state)
+    current_node = header["current_node"]
     node_ids = [node_id for node_id in state["node_ids"] if isinstance(node_id, str) and node_id]
     if current_node and current_node not in node_ids:
         node_ids.append(current_node)
@@ -772,11 +771,7 @@ def build_run_detail_from_control(
     return {
         "schema_version": "skill2workflow-run-detail-" + detail_version,
         "run": {
-            "run_id": _safe_string(state.get("run_id", "")),
-            "workflow_id": _safe_string(state.get("workflow_id", "")),
-            "workflow_version": _safe_string(state.get("workflow_version", "")),
-            "status": _safe_string(state.get("status", "")),
-            "current_node": current_node,
+            **header,
             "event_count": total_event_count,
             "node_result_count": _safe_non_negative_int(state.get("node_result_count")),
             **({"approval_waiting_sequence": state["approval_waiting_sequence"]}

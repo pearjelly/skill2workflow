@@ -14,7 +14,7 @@ from ._operator_text import operator_text
 from ._quickstart_preview import PREVIEW_VERSION, preview_checksum, validate_preview_checksum
 from ._skill_source import source_field_hint
 from .approval_review import local_approval_decision_argv, local_run_inspection_argv
-from .compiler import compile_ir_to_workflow, validate_workflow
+from .compiler import compile_checked_ir
 from .connectors import MAX_HTTP_PAYLOAD_BYTES, MAX_HTTP_URL_BYTES
 from .control_plane import LocalControlPlane, _current_waiting_sequence, normalize_expected_waiting_sequence
 from .example_skills import read_example_skill
@@ -23,10 +23,10 @@ from .service_bootstrap import (
     _provision_service_workspace, validate_service_workspace_location,
 )
 from .schedules import RecurringScheduleStore
-from .input_schema import validate_trigger_input
 from .explain import MAX_WORKFLOW_EXPLANATION_BYTES, render_workflow_execution_notes
 from .preflight import (
-    HTTP_REQUEST_PREFLIGHT_ISSUES, _bounded_preflight_inputs, _http_mapping_failure, _http_request_status, _preflight_report,
+    HTTP_REQUEST_PREFLIGHT_ISSUES, _bounded_preflight_inputs, _http_mapping_failure, _http_request_status,
+    _input_report, _preflight_report,
     render_workflow_preflight_text,
 )
 from .triggers import MAX_TRIGGER_INPUT_BYTES, normalize_trigger_input_with_size
@@ -241,13 +241,10 @@ def _prepare_quickstart(root, *, host, port, skill_path, example_name, trigger_i
         skill_text = read_example_skill(example_name)
     elif skill_path is not None:
         skill_text = read_skill_text(Path(skill_path))
-    workflow = compile_ir_to_workflow(
-        parse_skill_text(skill_text, source_path="SKILL.md")
-    )
-    if validate_workflow(workflow) or not any(node["type"] == "human_gate" for node in workflow["nodes"]):
-        raise ValueError(
-            "quickstart SKILL must compile to a valid workflow with a human gate"
-        )
+    invalid = "quickstart SKILL must compile to a valid workflow with a human gate"
+    workflow = compile_checked_ir(parse_skill_text(skill_text, source_path="SKILL.md"), invalid=invalid)
+    if not any(node["type"] == "human_gate" for node in workflow["nodes"]):
+        raise ValueError(invalid)
     _require_pre_effect_gate(workflow)
     _require_configured_http_actions(workflow)
     try:
@@ -256,12 +253,14 @@ def _prepare_quickstart(root, *, host, port, skill_path, example_name, trigger_i
         raise ValueError(
             f"quickstart input must be a finite JSON object of at most {MAX_TRIGGER_INPUT_BYTES} UTF-8 bytes"
         ) from error
-    if not dry_run:
-        # Preserve existing value-free contract diagnostics for real admission.
-        validate_trigger_input(workflow.get('input_schema'), normalized_input)
     input_present = trigger_input is not None
+    # Real admission reports input contract errors before checking the preview's
+    # size limits, and carries the resulting value-free report into preflight.
+    input_report = (None if dry_run else
+                    _input_report(workflow.get("input_schema"), normalized_input, input_present, require_valid=True))
     nodes, effective_input = _bounded_preflight_inputs(workflow, normalized_input, input_present)
-    readiness = _preflight_report(workflow, nodes, effective_input, input_present=input_present, input_bytes=input_bytes)
+    readiness = _preflight_report(workflow, nodes, effective_input, input_present=input_present,
+                                  input_bytes=input_bytes, input_report=input_report)
     if readiness['ready']:
         _require_static_http_request_readiness(workflow)
         _require_http_mapping_values(workflow, normalized_input)

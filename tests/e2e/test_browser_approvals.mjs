@@ -159,9 +159,17 @@ try {
   for (const [page, mayPublish] of [[observer, false], [administrator, true]]) {
     await page.getByRole("button", { name: "Topology", exact: true }).click();
     await page.getByText("Valid DSL", { exact: true }).waitFor();
+    const reviewReads = [];
+    const record = req => {
+      const name = new URL(req.url()).pathname.split("/").at(-1);
+      if (["workflow-release-preflights", "workflow-release-target-reviews"].includes(name)) reviewReads.push(name);
+    };
+    page.on("request", record);
     const target = page.waitForResponse(r => r.url().endsWith("/api/v1/workflow-release-target-reviews"));
     await page.getByRole("button", { name: "Review publication" }).click();
     const review = await (await target).json();
+    page.off("request", record);
+    assert.deepEqual(reviewReads, ["workflow-release-target-reviews"], "one review must validate and inspect the target");
     await page.getByText(review.candidate_checksum, { exact: true }).waitFor();
     const publication = page.getByRole("button", { name: "Publish this version" });
     if (mayPublish) {
@@ -169,6 +177,19 @@ try {
       await publication.click();
       assert.equal((await (await receipt).json()).checksum, review.candidate_checksum);
       await page.getByText("Published workflow_approval_flow@0.1.0").waitFor();
+      await page.getByRole("button", {name:"Source", exact:true}).click();
+      const source = page.getByLabel("Workflow DSL source");
+      const conflict = JSON.parse(await source.inputValue());
+      conflict.workflow.name += " revised";
+      await source.fill(JSON.stringify(conflict));
+      await page.getByRole("button", {name:"Apply source", exact:true}).click();
+      await page.getByRole("button", {name:"Topology", exact:true}).click();
+      await page.getByText("Valid DSL", {exact:true}).waitFor();
+      const refusal = page.waitForResponse(r => r.url().endsWith("/api/v1/workflow-release-target-reviews"));
+      await page.getByRole("button", {name:"Review publication", exact:true}).click();
+      assert.equal((await (await refusal).json()).target.state, "conflict");
+      await page.getByRole("alert").filter({hasText:"This version cannot be published"}).waitFor();
+      assert.equal(await publication.count(), 0);
     } else {
       assert.equal(await publication.count(), 0);
     }

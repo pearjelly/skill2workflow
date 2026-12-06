@@ -20,6 +20,24 @@ from tests.support.cli import invoke_cli
 
 
 class WorkflowPreflightTests(unittest.TestCase):
+    def test_preflight_validates_the_input_schema_once_and_reports_value_errors(self):
+        from unittest.mock import Mock, patch
+        from skill2workflow import input_schema
+
+        self.workflow["input_schema"] = {
+            "type": "object", "properties": {"order_id": {"type": "integer"}}, "required": ["order_id"],
+        }
+        for mode in ({}, {"http_mapping_checks": True}, {"http_request_checks": True}):
+            with self.subTest(mode=mode):
+                check = Mock(wraps=input_schema.validate_input_schema_contract)
+                with (patch.object(input_schema, "validate_input_schema_contract", check),
+                      patch("skill2workflow.compiler.validate_input_schema_contract", check)):
+                    report = build_workflow_preflight(self.workflow, {"order_id": "private"}, input_present=True, **mode)
+                self.assertEqual(report["input"]["error_code"], "input_type")
+                self.assertEqual(report["input"]["error_path"], ["input", "order_id"])
+                self.assertFalse(report["ready"])
+                check.assert_called_once()
+
     def test_local_mapping_hints_use_declared_fields_and_do_not_echo_unverified_sources(self):
         from skill2workflow.preflight import render_workflow_preflight_text
 

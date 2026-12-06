@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-import { inputRequest, objectRequest, request } from "./client.ts";
+import { inputRequest, objectRequest, request, reviewedJob } from "./client.ts";
 
 const context = { window: {} };
 vm.runInNewContext(
@@ -56,4 +56,16 @@ test("compile failures display a source-free diagnostic and line only", async (t
   await assert.rejects(request("/api/v1/skill-compiles", {}), {
     message: "frontmatter duplicate key on line 4.",
   });
+});
+
+test("a polled job must belong to the submitted operation, job and approval run", async t => {
+  const job = {job_id: "job_a", run_id: "run_b", operation: "resume", status: "succeeded"};
+  t.mock.method(globalThis, "fetch", async () => Response.json(job));
+  const signal = new AbortController().signal;
+  assert.deepEqual(await reviewedJob("job_a", "resume", signal, "run_b"), job);
+  await assert.rejects(reviewedJob("job_a", "resume", signal, "run_c"), /Unexpected job receipt/);
+  await assert.rejects(reviewedJob("job_c", "resume", signal, "run_b"), /Unexpected job receipt/);
+  await assert.rejects(reviewedJob("job_a", "trigger", signal), /Unexpected trigger job/);
+  job.operation = "trigger";
+  assert.deepEqual(await reviewedJob("job_a", "trigger", signal), job);
 });

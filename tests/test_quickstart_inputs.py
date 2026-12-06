@@ -58,6 +58,24 @@ class QuickstartInputTests(QuickstartCase):
         self.assertEqual(check_graph.call_count, 1)
         self.assertEqual(encode_input.call_count, 1)
 
+    def test_advanced_quickstart_preview_checks_the_compiled_graph_once(self):
+        from skill2workflow import compiler
+
+        skill = self.root / "advanced.md"
+        skill.write_text(
+            "## Steps\n"
+            "1. Review order <!-- skill2workflow: human_gate -->\n"
+            '2. Wait for completion <!-- skill2workflow: timer {"delay_ms":500} -->\n',
+            encoding="utf-8",
+        )
+        destination = self.root / "advanced-workspace"
+        with patch.object(compiler, "validate_workflow_structured", wraps=compiler.validate_workflow_structured) as check:
+            result = initialize_quickstart_workspace(destination, skill_path=skill, dry_run=True)
+
+        self.assertTrue(result["ready"])
+        self.assertFalse(destination.exists())
+        check.assert_called_once()
+
     def test_initial_dag_paths_must_reach_approval_before_an_external_action(self):
         branch = 'Inspect <!-- skill2workflow: http {"request":{"url":"https://example.invalid"}} -->'
         flows = [

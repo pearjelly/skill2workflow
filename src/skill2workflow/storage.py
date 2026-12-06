@@ -137,21 +137,31 @@ def observe_run_checkpoints(run_id, callback, *, descendants=None):
 
 
 class _SQLiteStore(SQLWorkspaceStore):
-    def __init__(self, state_dir: Path, *, read_only: bool = False):
+    def __init__(self, state_dir: Path, *, read_only: bool = False, _runtime=None):
         self.state_dir = Path(state_dir)
         self.read_only = read_only
-        self.db_path = runtime_database(self.state_dir, self.split_name, initialize=not read_only)
-        self._runtime = SQLiteRuntimeConnections(self.db_path)
+        self.db_path = _runtime.path if _runtime is not None else runtime_database(self.state_dir, self.split_name, initialize=not read_only)
+        self._runtime = _runtime or SQLiteRuntimeConnections(self.db_path)
         if read_only:
             _validate_read_only_database(self.state_dir, self.db_path)
-        else:
+        elif _runtime is None:
             self._initialize()
+
+    def _schema_writer(self, connection):
+        return self._writer() if connection is None else nullcontext(connection)
 
     def _read_connection(self):
         return _sqlite_connection(self.db_path, read_only=True)
 
     def _connection(self):
         return self._read_connection() if self.read_only else self._runtime.connection()
+
+    def _selected_event_counts(self, run_ids, read_counts):
+        selected = [str(run_id) for run_id in run_ids if str(run_id)]
+        if not selected:
+            return {}
+        with self._connection() as connection:
+            return read_counts(connection, selected)
 
     @contextmanager
     def _snapshot(self, *, read_only=False):
@@ -165,8 +175,8 @@ class SqliteRunStore(_SQLiteStore):
 
     split_name = "runs.sqlite3"
 
-    def __init__(self, state_dir: Path, *, read_only: bool = False):
-        super().__init__(state_dir, read_only=read_only)
+    def __init__(self, state_dir: Path, *, read_only: bool = False, _runtime=None):
+        super().__init__(state_dir, read_only=read_only, _runtime=_runtime)
         self._begin_write = self._runtime.begin_write
 
     def save(self, state: RunState, *, append_events: bool = False) -> None:
@@ -567,11 +577,7 @@ class SqliteRunStore(_SQLiteStore):
     def run_event_type_counts(self, run_ids: List[str]) -> Dict[str, Dict[str, int]]:
         """Count compact event rows for selected runs without loading state JSON."""
 
-        selected = [str(run_id) for run_id in run_ids if str(run_id)]
-        if not selected:
-            return {}
-        with self._connection() as connection:
-            return self._run_event_counts(connection, selected)
+        return self._selected_event_counts(run_ids, self._run_event_counts)
 
     @staticmethod
     def _run_event_counts(connection, run_ids):
@@ -782,9 +788,9 @@ class SqliteRunStore(_SQLiteStore):
                 filters=(("run_summaries.status", status), ("run_summaries.workflow_id", workflow_id)),
             )
 
-    def enable_atomic_timeout_audits(self):
+    def enable_atomic_timeout_audits(self, connection=None):
         """Track the unacknowledged subset of timeout rows, including imported failures."""
-        with self._writer() as db:
+        with self._schema_writer(connection) as db:
             if schema.has_table(db, "pending_timeout_audits"):
                 return
             schema.install(db, schema.TIMEOUT_AUDITS)
@@ -956,12 +962,12 @@ class SqliteRunStore(_SQLiteStore):
         with self._connection() as connection:
             _apply_cancellation(connection, run_id)
 
-    def _initialize(self) -> None:
-        with self._writer() as connection:
+    def _initialize(self, workspace=None) -> None:
+        with self._schema_writer(workspace) as connection:
             schema.install(connection, schema.RUNS)
             if self.db_path.name == UNIFIED_DATABASE:
                 had_journal = schema.has_table(connection, "run_checkpoint_changes")
-                _initialize_workflow_versions(connection)
+                schema.install(connection, schema.WORKFLOWS)
                 _run_checkpoint.initialize_documents(connection)
                 if not had_journal:
                     upgrade_run_checkpoints(connection)
@@ -1023,10 +1029,10 @@ class SqliteControlStore(_SQLiteStore):
 
     split_name = "control.sqlite3"
 
-    def __init__(self, state_dir: Path, *, read_only: bool = False):
+    def __init__(self, state_dir: Path, *, read_only: bool = False, _runtime=None):
         self._checkpoint_transaction = ContextVar("control_checkpoint_connection", default=None)
         self.workflows_dir = Path(state_dir) / "workflows"
-        super().__init__(state_dir, read_only=read_only)
+        super().__init__(state_dir, read_only=read_only, _runtime=_runtime)
 
     def load_index(self) -> Dict[str, WorkflowRecord]:
         return dict(self.iter_workflow_records())
@@ -1507,11 +1513,7 @@ class SqliteControlStore(_SQLiteStore):
     def audit_event_type_counts(self, run_ids: List[str]) -> Dict[str, Dict[str, int]]:
         """Count audit event types for selected runs without loading payloads."""
 
-        selected = [str(run_id) for run_id in run_ids if str(run_id)]
-        if not selected:
-            return {}
-        with self._connection() as connection:
-            return self._audit_event_type_counts(connection, selected)
+        return self._selected_event_counts(run_ids, self._audit_event_type_counts)
 
     @staticmethod
     def _audit_event_type_counts(connection, run_ids: List[str]) -> Dict[str, Dict[str, int]]:
@@ -1529,10 +1531,12 @@ class SqliteControlStore(_SQLiteStore):
         return {"workflow_total": sum(counts.values()), "workflow_status_counts": counts,
                 "workflows": workflows, "audit_total": audit_total, "audit_events": audit}
 
-    def _initialize(self) -> None:
+    def _initialize(self, workspace=None) -> None:
         self.workflows_dir.mkdir(parents=True, exist_ok=True)
-        with self._writer() as connection:
-            _initialize_workflow_versions(connection)
+        with self._schema_writer(workspace) as connection:
+            # A paired workspace installs the registry with the run checkpoint schema.
+            if workspace is None:
+                schema.install(connection, schema.WORKFLOWS)
             schema.install(connection, schema.AUDIT)
             _ensure_audit_integrity_schema(connection)
             _initialize_workflow_alias_index(connection)
@@ -1566,6 +1570,29 @@ def create_control_store(state_dir: Path, storage: str):
     return create_store(state_dir, storage, "control")
 
 
+def open_control_workspace(state_dir, storage):
+    """Open both domains. A unified SQLite workspace installs its schema in a single transaction."""
+    if storage == "sqlite":
+        path = runtime_database(state_dir, SqliteRunStore.split_name, initialize=True)
+        if path.name == UNIFIED_DATABASE:
+            pool = SQLiteRuntimeConnections(path)
+            try:
+                runs = SqliteRunStore(state_dir, _runtime=pool)
+                control = SqliteControlStore(state_dir, _runtime=pool)
+                with runs._writer() as db:
+                    runs._initialize(db)
+                    control._initialize(db)
+                    runs.enable_atomic_timeout_audits(db)
+                return runs, control
+            except BaseException:
+                pool.close()
+                raise
+    runs, control = create_run_store(state_dir, storage), create_control_store(state_dir, storage)
+    if runs.db_path == control.db_path:
+        runs.enable_atomic_timeout_audits()
+    return runs, control
+
+
 def rebuild_audit_integrity(database: Path) -> Dict[str, object]:
     """Recompute the SQLite audit chain after an intentional row cutover."""
 
@@ -1593,10 +1620,6 @@ def _validate_read_only_database(state_dir: Path, db_path: Path) -> None:
     validate_current_state_marker(state_dir)
     if not stat.S_ISREG(db_path.lstat().st_mode):
         raise ValueError("read-only SQLite database must be a regular file")
-
-
-def _initialize_workflow_versions(connection):
-    schema.install(connection, schema.WORKFLOWS)
 
 
 def _sqlite_connection(db_path: Path, *, read_only: bool = False):

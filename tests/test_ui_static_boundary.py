@@ -5,13 +5,13 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
-import threading
 from unittest import TestCase
 from unittest.mock import patch
 from tests.http_fixtures import ThreadingHTTPServer
 
 from scripts.release_manifest import PACKAGED_UI_DATA_FILES
 from skill2workflow import ui
+from tests.support.http import serving_listener
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,25 +22,10 @@ REFUSAL = b'{"error":"UI asset is not available"}'
 
 @contextlib.contextmanager
 def server(root):
-    ready = threading.Event()
-    state = {}
-    def callback(value):
-        state['server'] = value
-        ready.set()
     with patch('skill2workflow.ui.find_ui_root', return_value=root), \
-         patch('skill2workflow.ui.ThreadingHTTPServer', ThreadingHTTPServer):
-        thread = threading.Thread(target=ui.serve_ui, kwargs={
-            'port': 0, 'ready_callback': callback}, daemon=True)
-        thread.start()
-        if not ready.wait(3):
-            raise AssertionError('UI did not start')
-        try:
-            yield state['server'].server_port
-        finally:
-            state['server'].shutdown()
-            thread.join(3)
-            if thread.is_alive():
-                raise AssertionError('UI did not close')
+         patch('skill2workflow.ui.ThreadingHTTPServer', ThreadingHTTPServer), \
+         serving_listener(ui.serve_ui, once=False) as listener:
+        yield listener.server_port
 
 
 def request(port, path, method='GET', **headers):

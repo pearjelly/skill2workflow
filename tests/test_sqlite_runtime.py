@@ -11,12 +11,58 @@ from unittest.mock import patch
 
 from skill2workflow._sqlite_access import _needs_mode_isolation
 from skill2workflow.compiler import compile_ir_to_workflow
+from skill2workflow.control_plane import LocalControlPlane
+from skill2workflow.state_layout import SPLIT_STATE_LAYOUT_VERSION, write_state_layout_marker
 from skill2workflow.executor import LocalExecutor
 from skill2workflow.parser import parse_skill_text
 from skill2workflow.storage import SqliteRunStore
 
 
 class SQLiteRuntimeTests(TestCase):
+    def test_unified_control_and_runs_share_idle_handles_but_isolate_borrowed_transactions(self):
+        for mixed in ((True,) if _needs_mode_isolation() else (False, True)):
+            with self.subTest(mixed=mixed), patch("skill2workflow._sqlite_access._needs_mode_isolation", return_value=mixed):
+                with TemporaryDirectory() as directory:
+                    control = LocalControlPlane(Path(directory))
+                    runs = control.executor.store
+                    self.assertIs(control.store._runtime, runs._runtime)
+                    with runs._writer() as writer:
+                        writer.execute("create table pending_publication(value)")
+                        with control.store._connection() as independent:
+                            self.assertIsNot(independent, writer)
+                            self.assertIsNone(independent.execute("select 1 from sqlite_master where name='pending_publication'").fetchone())
+                        with control.store.join_checkpoint(writer), control.store._connection() as joined:
+                            self.assertIs(joined, writer)
+                    with control.store._connection() as borrowed:
+                        if not mixed:
+                            self.assertIs(borrowed, writer)
+                        control.close()
+                        self.assertEqual(borrowed.execute("select count(*) from pending_publication").fetchone(), (0,))
+                    with self.assertRaises(sqlite3.ProgrammingError):
+                        borrowed.execute("select 1")
+
+    def test_failed_unified_schema_install_rolls_back_both_domains(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_state_layout_marker(root)
+            with closing(sqlite3.connect(root / "state.sqlite3")) as external:
+                external.execute("create table audit_events(legacy_marker text)")
+                external.execute("insert into audit_events values('keep')")
+                external.commit()
+                with self.assertRaises(sqlite3.OperationalError):
+                    LocalControlPlane(root)
+                self.assertEqual(external.execute("select name from sqlite_master").fetchall(), [("audit_events",)])
+                self.assertEqual(external.execute("select * from audit_events").fetchall(), [("keep",)])
+
+    def test_split_control_and_runs_keep_separate_files_and_connections(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_state_layout_marker(root, layout=SPLIT_STATE_LAYOUT_VERSION)
+            with closing(LocalControlPlane(root)) as control:
+                with control.store._connection() as registry, control.executor.store._connection() as runs:
+                    for connection, own, other in ((registry, "audit_events", "runs"), (runs, "runs", "audit_events")):
+                        self.assertEqual(connection.execute("select name from sqlite_master where name in (?,?)", (own, other)).fetchall(), [(own,)])
+
     def test_run_writers_wait_before_sqlite_and_recheck_ownership_after_commit(self):
         with TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as worker:
             store = SqliteRunStore(Path(directory))

@@ -1,4 +1,5 @@
 """Loopback peers for checking the SDK's actual HTTP wire contract."""
+from concurrent.futures import Future
 from contextlib import closing, contextmanager, ExitStack
 from http.client import HTTPConnection
 from functools import partial
@@ -191,6 +192,43 @@ def request_peer(handler, *next_handlers):
 
 
 @contextmanager
+def serving_listener(serve, *, once=True, timeout=3, join_timeout=None, accept_timeout=None, **options):
+    """Run a public port-zero listener, propagate worker errors and check that it exits."""
+    bound = Future()
+    errors = []
+
+    def ready(server):
+        if accept_timeout is not None:
+            server.timeout = accept_timeout
+        bound.set_result(server)
+
+    def run():
+        try:
+            serve(port=0, once=once, ready_callback=ready, **options)
+        except BaseException as error:
+            if not bound.done():
+                bound.set_exception(error)
+            else:
+                errors.append(error)
+
+    worker = Thread(target=run, daemon=True)
+    worker.start()
+    try:
+        server = bound.result(timeout)
+        try:
+            yield server
+        finally:
+            if not once and worker.is_alive():
+                server.shutdown()
+    finally:
+        worker.join(timeout if join_timeout is None else join_timeout)
+        if worker.is_alive():
+            raise TimeoutError(f"{serve.__name__} did not stop")
+        if errors:
+            raise errors[0]
+
+
+@contextmanager
 def workspace_gateway(peer=None, *, service_url=None, token_file=None, once=True):
     """Serve browser requests against an owned upstream, closing both on exit."""
     from skill2workflow.ui import serve_ui
@@ -207,27 +245,9 @@ def workspace_gateway(peer=None, *, service_url=None, token_file=None, once=True
         if service_url is not None:
             options = {"service_url": service_url, "auth_token_file": token_file}
 
-        ready = Event()
-        servers = []
+        with serving_listener(serve_ui, once=once, accept_timeout=3, join_timeout=4, **options) as server:
+            yield server.server_port
 
-        def bound(server):
-            server.timeout = 3
-            servers.append(server)
-            ready.set()
-
-        gateway = Thread(target=serve_ui, kwargs={"port": 0, "once": once, "ready_callback": bound, **options},
-                         daemon=True)
-        gateway.start()
-        try:
-            if not ready.wait(3):
-                raise TimeoutError("workspace gateway did not bind")
-            yield servers[0].server_port
-        finally:
-            if servers and not once:
-                servers[0].shutdown()
-            gateway.join(4)
-            if gateway.is_alive():
-                raise TimeoutError("workspace gateway did not finish its request")
 
 def workspace_request(port, method, path, *, body=None, headers=None):
     """Read a complete browser response, preserving explicitly repeated headers."""

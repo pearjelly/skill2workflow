@@ -143,11 +143,12 @@ class LocalExecutor:
         clock: Optional[Callable[[], str]] = None,
         sleeper: Optional[Callable[[float], None]] = None,
         execution_guard: Optional[Callable[[], None]] = None,
+        *, _run_store=None,
     ):
         from .persistence import runtime_backend
         storage = runtime_backend(storage, state_dir)
         self.state_dir = Path(state_dir)
-        self.store = create_run_store(self.state_dir, storage)
+        self.store = _run_store if _run_store is not None else create_run_store(self.state_dir, storage)
         self._storage = storage
         self.credential_provider = credential_provider
         self.connector_runtime = connector_runtime or ConnectorRuntime()
@@ -1137,22 +1138,17 @@ def _connector_event_evidence(result):
 
 
 def _summarize_run(state: RunState) -> RunState:
-    if "events" not in state and "event_count" in state:
-        return {
-            "run_id": state["run_id"],
-            "workflow_id": state["workflow_id"],
-            "workflow_version": state["workflow_version"],
-            "status": state["status"],
-            "current_node": state["current_node"],
-            "event_count": max(0, int(state.get("event_count", 0))),
-            "node_result_count": max(0, int(state.get("node_result_count", 0))),
-        }
-    return {
+    summary: RunState = {
         "run_id": state["run_id"],
         "workflow_id": state["workflow_id"],
         "workflow_version": state["workflow_version"],
         "status": state["status"],
         "current_node": state["current_node"],
-        "event_count": len(state.get("events", [])),
-        "node_result_count": len(state.get("node_results", {})),
     }
+    if "events" not in state and "event_count" in state:
+        summary["event_count"] = max(0, int(state.get("event_count", 0)))
+        summary["node_result_count"] = max(0, int(state.get("node_result_count", 0)))
+    else:
+        summary["event_count"] = len(state.get("events", []))
+        summary["node_result_count"] = len(state.get("node_results", {}))
+    return summary

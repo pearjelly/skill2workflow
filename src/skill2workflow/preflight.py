@@ -28,7 +28,7 @@ from .connectors import (
     _validate_http_destination, _validate_http_request_metadata,
 )
 from .domain.pointers import from_tokens
-from .input_schema import InputSchemaValidationError, object_fields, validate_trigger_input
+from .input_schema import InputSchemaValidationError, _check_input, object_fields
 from .triggers import MAX_TRIGGER_INPUT_BYTES, normalize_trigger_input_with_size
 
 
@@ -207,13 +207,14 @@ def _bounded_preflight_inputs(workflow, input_value, input_present):
 
 def _preflight_report(
     workflow, raw_nodes, effective_input, *, input_present, input_bytes,
-    http_mapping_checks=False, request_status=None, mapping_hints=None, mapping_indices=None,
+    http_mapping_checks=False, request_status=None, mapping_hints=None, mapping_indices=None, input_report=None,
 ):
     """Project an already validated graph and canonical input without reading them again."""
     http_request_checks = request_status is not None
     detailed_checks = http_mapping_checks or http_request_checks
-    input_report = _input_report(workflow.get("input_schema"), effective_input, input_present,
-                                 redact_unknown_property=detailed_checks)
+    if input_report is None:
+        input_report = _input_report(workflow.get("input_schema"), effective_input, input_present,
+                                     redact_unknown_property=detailed_checks)
     issues: List[Dict[str, object]] = []
     hints = {} if detailed_checks and mapping_hints is not None else None
     indices = {} if mapping_indices is not None else None
@@ -900,7 +901,8 @@ def _local_mapping_correction(
 
 
 def _input_report(schema: object, value: Dict[str, object], provided: bool, *,
-                  redact_unknown_property: bool = False) -> Dict[str, object]:
+                  redact_unknown_property: bool = False, require_valid: bool = False) -> Dict[str, object]:
+    """Check values against the input schema already validated with the workflow."""
     properties, required, additional = object_fields(schema)
     required = [name for name in required if isinstance(name, str)]
     status = "valid"
@@ -908,8 +910,10 @@ def _input_report(schema: object, value: Dict[str, object], provided: bool, *,
     error_path = None
     if schema is not None:
         try:
-            validate_trigger_input(schema, value)
+            _check_input(schema, value, ["input"])
         except InputSchemaValidationError as error:
+            if require_valid:
+                raise
             status = "invalid"
             error_code = str(error.code)
             path = error.path

@@ -10,7 +10,6 @@ import re
 import uuid
 from collections import Counter
 from contextlib import ExitStack, contextmanager
-from functools import partial
 from datetime import datetime, timezone
 from pathlib import Path
 from pathlib import PurePosixPath
@@ -39,7 +38,7 @@ from .executor import (
 )
 from .input_schema import InputSchemaValidationError, validate_trigger_input
 from .service_routes import INGRESS_AUDIT_LABELS
-from .storage import SqliteControlStore, SqliteRunStore, workflow_record_aliases, ExecutionFencedError, MAX_EXPECTED_WAITING_SEQUENCE, MAX_INTERRUPTED_RECOVERY_BATCH, create_control_store, logical_audit_event, observe_run_checkpoints, runtime_audit_event_type
+from .storage import SqliteControlStore, SqliteRunStore, workflow_record_aliases, ExecutionFencedError, MAX_EXPECTED_WAITING_SEQUENCE, MAX_INTERRUPTED_RECOVERY_BATCH, open_control_workspace, logical_audit_event, observe_run_checkpoints, runtime_audit_event_type
 from .triggers import (
     TRIGGER_RUN_REVIEW_SCHEMA_VERSION,
     TriggerIdempotencyError,
@@ -173,18 +172,16 @@ class LocalControlPlane:
         self.workflows_dir = self.state_dir / "workflows"
         self.connectors_path = self.state_dir / "connectors.json"
         self.connector_runtime = connector_runtime
+        runs, self.store = open_control_workspace(self.state_dir, storage)
         self.executor = LocalExecutor(
             self.state_dir,
-            storage=storage,
+            storage=storage, _run_store=runs,
             credential_provider=credential_provider,
             connector_runtime=connector_runtime,
             execution_owner=execution_owner,
             **({"execution_guard": execution_guard} if execution_guard is not None else {}),
         )
-        self.store = create_control_store(self.state_dir, storage=storage)
         self._unified = self.store.db_path == self.executor.store.db_path
-        if self._unified:
-            self.executor.store.enable_atomic_timeout_audits()
         self.workflows_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.mkdir(parents=True, exist_ok=True)
 
@@ -192,7 +189,8 @@ class LocalControlPlane:
         """Release local pooled connections. The owner of an injected PostgreSQL backend closes its pool."""
         if self.storage == "sqlite":
             self.store._runtime.close()
-            self.executor.store._runtime.close()
+            if self.executor.store._runtime is not self.store._runtime:
+                self.executor.store._runtime.close()
 
     def publish_workflow(
         self, workflow: Workflow, *, expected_candidate_checksum: Optional[str] = None,
@@ -417,8 +415,7 @@ class LocalControlPlane:
                 total_runs, summaries = SqliteRunStore._read_audit_window(runs, MAX_RUN_AUDIT_REPORT_RUNS)
             event_counts = SqliteRunStore._run_event_counts(runs, [row["run_id"] for row in summaries])
             counts, reports = self._compare_run_audit(
-                summaries, event_counts, read_audit_counts=partial(SqliteControlStore._audit_event_type_counts, control),
-                include_details=not summary_only,
+                control, summaries, event_counts, include_details=not summary_only,
             )
         truncated = total_runs > MAX_RUN_AUDIT_REPORT_RUNS
         result = {
@@ -443,24 +440,19 @@ class LocalControlPlane:
             yield runs, control
 
     @staticmethod
-    def _compare_run_audit(summaries, event_counts_by_run, *, read_audit_counts, include_details,
-                           detail_budget=None):
+    def _compare_run_audit(control, summaries, event_counts_by_run, *, include_details, detail_budget=None):
         run_ids = [str(summary.get("run_id", "")) for summary in summaries]
-        audit_by_run = read_audit_counts(run_ids)
+        audit_by_run = SqliteControlStore._audit_event_type_counts(control, run_ids)
         reports = []
         counts = dict.fromkeys(("checked_runs", "attention_runs", "missing_events", "duplicate_events", "unexpected_events"), 0)
         for summary in summaries:
             current_run_id = str(summary.get("run_id", ""))
             expected = _expected_run_audit_counts_from_summary(summary, event_counts_by_run.get(current_run_id, {}))
             observed = Counter(audit_by_run.get(current_run_id, {}))
-            missing = expected - observed
-            excess = observed - expected
-            missing_total = sum(missing.values())
-            duplicate_total = sum(
-                count for event_type, count in excess.items() if event_type in expected
-            )
-            unexpected_total = sum(excess.values()) - duplicate_total
-            has_attention = bool(missing or excess)
+            differences = {"missing": expected - observed, "duplicate": {}, "unexpected": {}}
+            for kind, count in (observed - expected).items():
+                differences["duplicate" if kind in expected else "unexpected"][kind] = count
+            has_attention = any(differences.values())
             if include_details:
                 report = {
                     "run_id": current_run_id,
@@ -470,9 +462,7 @@ class LocalControlPlane:
                     "status": "attention" if has_attention else "clean",
                     "expected_event_count": sum(expected.values()),
                     "observed_event_count": sum(observed.values()),
-                    "missing": _run_audit_differences(missing.items()),
-                    "duplicate": _run_audit_differences((kind, count) for kind, count in excess.items() if kind in expected),
-                    "unexpected": _run_audit_differences((kind, count) for kind, count in excess.items() if kind not in expected),
+                    **{category: _run_audit_differences(entries.items()) for category, entries in differences.items()},
                 }
                 if detail_budget is not None:
                     detail_budget -= len(json.dumps(report, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
@@ -483,9 +473,8 @@ class LocalControlPlane:
                 reports.append(report)
             counts["checked_runs"] += 1
             counts["attention_runs"] += int(has_attention)
-            counts["missing_events"] += missing_total
-            counts["duplicate_events"] += duplicate_total
-            counts["unexpected_events"] += unexpected_total
+            for category, entries in differences.items():
+                counts[category + "_events"] += sum(entries.values())
         return counts, reports
 
     def diff_workflow_versions(
@@ -1532,23 +1521,38 @@ def _promote_runtime_event(event_type: str) -> bool:
 def build_run_audit_page(runs, control, *, max_items: int, cursor: str = "") -> Dict[str, object]:
     """Build the same bounded page from service reads or pinned offline snapshots."""
     after_run_id = run_audit_page_position(max_items, cursor)
-    summaries, event_counts, has_more = SqliteRunStore._read_run_audit_page(runs, max_items, after_run_id=after_run_id)
-    if any(not _RUN_AUDIT_ID.fullmatch(row["run_id"]) for row in summaries):
-        raise ValueError("run audit page projection is invalid")
-    counts, reports = LocalControlPlane._compare_run_audit(
-        summaries, event_counts, read_audit_counts=partial(SqliteControlStore._audit_event_type_counts, control), include_details=True,
-        # The remaining fixed envelope (counts and one bounded cursor) fits in 2 KiB.
-        detail_budget=MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES - 2048,
-    )
-    has_more = has_more or len(reports) < len(summaries)
+    counts, reports, next_id = _reconcile_audit_page(runs, control, max_items, after_run_id, details=True)
     return {
         "schema_version": RUN_AUDIT_PAGE_SCHEMA_VERSION,
         "status": "attention" if counts["attention_runs"] else "clean",
         "summary": counts,
         "runs": reports,
-        "window": {"max_items": max_items, "has_more": has_more,
-                   "next_cursor": run_audit_page_cursor(reports[-1]["run_id"]) if has_more else None},
+        "window": {"max_items": max_items, "has_more": next_id is not None,
+                   "next_cursor": run_audit_page_cursor(next_id) if next_id else None},
     }
+
+
+def _reconcile_audit_page(runs, control, limit, after_run_id, *, details):
+    """Read one keyset window from the caller's pinned stores for reports or full-coverage scans."""
+    summaries, events, more = SqliteRunStore._read_run_audit_page(runs, limit, after_run_id=after_run_id)
+    if more and not summaries:
+        raise ValueError("run audit coverage did not advance")
+    previous = after_run_id
+    for row in summaries:
+        run_id = row["run_id"]
+        if not _RUN_AUDIT_ID.fullmatch(run_id):
+            raise ValueError("run audit page projection is invalid" if details else "run audit page position is invalid")
+        if not details and run_id <= previous:
+            raise ValueError("run audit coverage did not advance")
+        previous = run_id
+    counts, reports = LocalControlPlane._compare_run_audit(
+        control, summaries, events, include_details=details,
+        # The remaining fixed envelope (counts and one bounded cursor) fits in 2 KiB.
+        detail_budget=MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES - 2048 if details else None,
+    )
+    if details and len(reports) < len(summaries):
+        return counts, reports, reports[-1]["run_id"]
+    return counts, reports, previous if more else None
 
 
 def _run_audit_differences(items):

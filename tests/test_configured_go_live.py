@@ -287,7 +287,7 @@ class ConfiguredGoLiveTests(TestCase):
                 self.assertEqual((code, errors), (1, ""))
                 self.assertEqual(json.loads(output)["run_audit"]["status"], "not_checked")
                 scan.assert_not_called()
-                with patch("skill2workflow.run_audit_scan.SqliteRunStore._read_run_audit_page", side_effect=KeyboardInterrupt):
+                with patch("skill2workflow.storage.SqliteRunStore._read_run_audit_page", side_effect=KeyboardInterrupt):
                     code, output, errors = _invoke(args)
                 self.assertEqual((code, output, errors), (130, "", "go-live check interrupted\n"))
 

@@ -214,7 +214,7 @@ class DashboardTests(TestCase):
 
             with patch.object(run_store, "snapshot_runs", side_effect=commit_during_snapshot), \
                     patch.object(control.store._runtime, "connection", wraps=control.store._runtime.connection) as control_open, \
-                    patch.object(run_store._runtime, "connection", wraps=run_store._runtime.connection) as run_open:
+                    patch.object(run_store, "_connection", wraps=run_store._connection) as run_open:
                 during = build_control_snapshot_from_control(control, max_items=20)
 
             self.assertEqual(during, previous)

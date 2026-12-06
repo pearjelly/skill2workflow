@@ -16,6 +16,7 @@ import { Documents, FilePicker, nodeTypes, loadExample, readFile, renderableWork
 import { JsonDraft } from "./source";
 import {
   inputRequest,
+  matchesWorkflow,
   message,
   request,
   type ReleaseReview,
@@ -26,7 +27,7 @@ import {
 import "./workspace.css";
 
 import { useReads } from "./use-reads";
-import { Select } from "./select";
+import { Select, TextField } from "./select";
 
 function Workspace() {
   const [tab, setTab] = useState(() => {
@@ -43,7 +44,7 @@ function Workspace() {
   const [edited, setEdited] = useState(false),
     [draft, setDraft] = useState<string | null>(null);
   const [feedback, setFeedback] = useState("");
-  const { busy: acting, error, setError, perform } = useAction();
+  const { busy: acting, error, setError, perform, read } = useAction();
   const [validation, setValidation] = useState<Validation | null>(null);
   const [review, setReview] = useState<ReleaseReview | null>(null);
   const [input, setInput] = useState("{}"),
@@ -63,7 +64,8 @@ function Workspace() {
   }
   const [checkMode, setCheckMode] = useState("0.1.0");
   const node = workflow?.nodes.find((n) => n.id === selected);
-  const targets = useMemo(() => workflow?.nodes.map(n => [n.id, n.title + " · " + n.id] as const) ?? [], [workflow?.nodes]);
+  const entries = useMemo(() => workflow?.nodes.map(n => [n.id, n.title] as const) ?? [], [workflow?.nodes]);
+  const targets = useMemo(() => entries.map(([id, title]) => [id, title + " · " + id] as const), [entries]);
   const authoring = tab !== "Control plane";
   useReads([authoring, workflow], setError, (signal, receive) => {
     if (!authoring || workflow) return;
@@ -133,53 +135,31 @@ function Workspace() {
       { workflow, ...(checkMode === "0.1.0" ? {} : { report_version: checkMode }) }, input, signal),
     report => setPreview({report}), e => setPreview({error: message(e)}));
   }
-  function operate(mode: "review" | "publish") {
+  function release() {
     if (!workflow || draft !== null) return;
     const rev = generation.current;
-    return perform(async () => {
-      setError("");
-      setFeedback("");
-      if (mode === "review") {
-        const result = await request<{ document_valid: boolean }>(
-          "/api/v1/workflow-release-preflights",
-          { workflow },
-        );
-        if (!result.document_valid)
-          throw new Error("Release preflight rejected this draft.");
-        const target = await request<ReleaseReview>(
-          "/api/v1/workflow-release-target-reviews",
-          { workflow },
-        );
-        if (rev === generation.current) {
-          if (
-            target.workflow?.id !== workflow.workflow.id ||
-            target.workflow.version !== workflow.workflow.version ||
-            !target.publication_ready ||
-            !/^[a-f0-9]{64}$/.test(target.candidate_checksum)
-          )
-            throw new Error(
-              "This version cannot be published to the selected target.",
-            );
-          setReview(target);
-        }
-      } else if (review && rev === generation.current) {
+    setError("");
+    setFeedback("");
+    const reject = (e: unknown) => { if (rev === generation.current) setError(message(e)); };
+    if (review) {
+      return perform(async () => {
         setReview(null);
-        const result = await request<{ status: string; checksum: string }>(
-          "/api/v1/workflow-releases",
-          { workflow, expected_candidate_checksum: review.candidate_checksum },
-        );
-        if (
-          result.status !== "published" ||
-          result.checksum !== review.candidate_checksum
-        )
-          throw new Error(
-            "Publication outcome could not be confirmed. Refresh the registry before retrying.",
-          );
-        setFeedback(
-          "Published " + workflow.workflow.id + "@" + workflow.workflow.version,
-        );
-      }
-    }, e => { if (rev === generation.current) setError(message(e)); });
+        const receipt = await request<{ status: string; checksum: string }>("/api/v1/workflow-releases",
+          { workflow, expected_candidate_checksum: review.candidate_checksum });
+        if (receipt.status !== "published" || receipt.checksum !== review.candidate_checksum)
+          throw Error("Publication outcome could not be confirmed. Refresh the registry before retrying.");
+        setFeedback("Published " + workflow.workflow.id + "@" + workflow.workflow.version);
+      }, reject);
+    }
+    // The target review validates the candidate before looking up its immutable target.
+    return read(signal => request<ReleaseReview>("/api/v1/workflow-release-target-reviews", {workflow}, signal), target => {
+      if (rev !== generation.current) return;
+      if (!matchesWorkflow(target.workflow, workflow.workflow) || target.publication_ready !== true ||
+          !["new", "idempotent"].includes(target.target?.state) ||
+          typeof target.candidate_checksum !== "string" || !/^[a-f0-9]{64}$/.test(target.candidate_checksum))
+        throw Error("This version cannot be published to the selected target.");
+      setReview(target);
+    }, reject);
   }
   function select(id: string) {
     if (draft !== null) {
@@ -255,14 +235,11 @@ function Workspace() {
           <div class="studio-workspace">
             <section class="studio-canvas">
               <div class="studio-viewbar">
-                <label>
-                  DSL version
-                  <Select value={workflow.schema_version} disabled={busy || draft !== null}
+                <Select label="DSL version" value={workflow.schema_version} disabled={busy || draft !== null}
                       options={Object.keys(nodeTypes)} change={schema_version => {
                         edit({ ...workflow, schema_version });
                         setKind("step");
                       }} />
-                </label>
                 <Select aria-label="New node type" value={kind} change={setKind}
                     options={nodeTypes[workflow.schema_version] ?? []} />
                 <button
@@ -279,12 +256,8 @@ function Workspace() {
                 >
                   Add node
                 </button>
-                <label>
-                  Entry{" "}
-                  <Select value={workflow.entry} disabled={busy || draft !== null} placeholder="Select entry"
-                      options={workflow.nodes.map(n => [n.id, n.title])}
-                      change={entry => edit({ ...workflow, entry })} />
-                </label>
+                <Select label="Entry" value={workflow.entry} disabled={busy || draft !== null} placeholder="Select entry"
+                    options={entries} change={entry => edit({ ...workflow, entry })} />
               </div>
               <WorkflowGraph
                 workflow={workflow}
@@ -311,27 +284,11 @@ function Workspace() {
                     <h2>{node.title}</h2>
                     <code>{node.type}</code>
                   </header>
-                  <label>
-                    Title
-                    <input
-                      disabled={busy || draft !== null}
-                      value={node.title}
-                      onInput={(e) =>
-                        edit(
-                          replaceNode(workflow, {
-                            ...node,
-                            title: e.currentTarget.value,
-                          }),
-                        )
-                      }
-                    />
-                  </label>
+                  <TextField label="Title" value={node.title} disabled={busy || draft !== null}
+                    change={title => edit(replaceNode(workflow, {...node, title}))} />
                   {ports(node).map(([port, to]) => (
-                    <label key={port}>
-                      {port}
-                      <Select aria-label={port + " target"} value={to} disabled={busy || draft !== null}
-                          placeholder="Disconnected" options={targets} change={target => connect(node.id, port, target)} />
-                    </label>
+                    <Select key={port} label={port} aria-label={port + " target"} value={to} disabled={busy || draft !== null}
+                      placeholder="Disconnected" options={targets} change={target => connect(node.id, port, target)} />
                   ))}
                   <details>
                     <summary>Node configuration</summary>
@@ -356,19 +313,10 @@ function Workspace() {
                     {JSON.stringify(workflow.input_schema || {}, null, 2)}
                   </pre>
                 </details>
-                <label>
-                  Check scope
-                  <Select value={checkMode}
-                      options={[["0.1.0", "Input contract"], ["0.2.0", "HTTP mappings"], ["0.3.0", "HTTP requests"]]}
-                      change={value => { setCheckMode(value); invalidatePreflight(); }} />
-                </label>
-                <label>
-                  Test input
-                  <textarea
-                    value={input}
-                    onInput={e => changeInput(e.currentTarget.value)}
-                  />
-                </label>
+                <Select label="Check scope" value={checkMode}
+                  options={[["0.1.0", "Input contract"], ["0.2.0", "HTTP mappings"], ["0.3.0", "HTTP requests"]]}
+                  change={value => { setCheckMode(value); invalidatePreflight(); }} />
+                <TextField label="Test input" value={input} change={changeInput} multiline />
                 <FilePicker label="Open input JSON" disabled={busy}
                   open={file => {
                     inputFile.clear();
@@ -393,14 +341,14 @@ function Workspace() {
                       {review.target.state}
                     </p>
                     <code>{review.candidate_checksum}</code>
-                    {role === "admin" && <button disabled={busy} onClick={() => operate("publish")}>
+                    {role === "admin" && <button disabled={busy} onClick={release}>
                       Publish this version
                     </button>}
                   </>
                 ) : (
                   <button
                     disabled={busy || draft !== null || !validation?.valid}
-                    onClick={() => operate("review")}
+                    onClick={release}
                   >
                     Review publication
                   </button>

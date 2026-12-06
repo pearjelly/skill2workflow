@@ -2,7 +2,6 @@
 
 import copy
 import json
-import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -13,7 +12,7 @@ from unittest.mock import patch
 from skill2workflow.compiler import validate_workflow_notices, validate_workflow_structured
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.preflight import build_workflow_preflight
-from skill2workflow.ui import serve_ui
+from tests.support.http import workspace_gateway
 from tests.support.cli import invoke_cli
 
 
@@ -193,21 +192,9 @@ class WorkflowStructureTests(TestCase):
         workflow = workflow_fixture()
         for path, _, _ in FIELDS:
             set_field(workflow, path, {"private-graph-canary": []})
-        observed, ready = {}, threading.Event()
-
-        def on_ready(server):
-            server.timeout = 3
-            observed["port"] = server.server_port
-            ready.set()
-
-        thread = threading.Thread(target=serve_ui, kwargs={
-            "host": "127.0.0.1", "port": 0, "once": True, "ready_callback": on_ready,
-        }, daemon=True)
-        thread.start()
-        try:
-            self.assertTrue(ready.wait(3), "local validation listener did not become ready")
+        with workspace_gateway() as port:
             request = urllib.request.Request(
-                "http://127.0.0.1:" + str(observed["port"]) + "/api/v1/workflow-validations",
+                "http://127.0.0.1:" + str(port) + "/api/v1/workflow-validations",
                 data=json.dumps({"workflow": workflow}).encode("utf-8"),
                 headers={"Content-Type": "application/json"}, method="POST",
             )
@@ -231,6 +218,3 @@ class WorkflowStructureTests(TestCase):
                 "valid": False, "error_count": len(expected), "errors": expected, "truncated": False,
             })
             self.assertNotIn(b"private-graph-canary", body)
-        finally:
-            thread.join(timeout=4)
-            self.assertFalse(thread.is_alive(), "local validation listener did not stop")

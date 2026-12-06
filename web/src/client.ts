@@ -39,6 +39,19 @@ export async function request<T>(
   );
 }
 
+type WorkflowRef = { id: string; version: string };
+
+export function matchesWorkflow(actual: Partial<WorkflowRef> | undefined, wanted: WorkflowRef) {
+  return !!actual && actual.id === wanted.id && actual.version === wanted.version;
+}
+
+export async function reviewedJob(id: string, operation: "resume" | "trigger", signal: AbortSignal, runId?: string) {
+  const reply = await request<Job>("/api/v1/jobs/" + encodeURIComponent(id), undefined, signal);
+  if (reply.job_id !== id || reply.operation !== operation || (runId !== undefined && reply.run_id !== runId))
+    throw Error(operation === "trigger" ? "Unexpected trigger job." : "Unexpected job receipt.");
+  return reply;
+}
+
 export function objectInput(text: string, label = "Trigger input"): string {
   const input = window.skill2workflowEditorJson.parseUniqueJson(
     text,

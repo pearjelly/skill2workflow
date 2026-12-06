@@ -1,11 +1,12 @@
+import { ErrorNotice } from "./feedback";
 import { useAction } from "./use-action";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { downloadJson, inputRequest, message, request, type WorkspaceRole } from "./client";
+import { downloadJson, inputRequest, message, request, reviewedJob, type WorkspaceRole } from "./client";
 
 import { auditColumns, Json, RecordFilter, RecordTabs, Rows, runColumns, text, useRecordFilter, workflowColumns, type Row } from "./records";
 import { indexRows } from "./record-index";
 import { useReads } from "./use-reads";
-import { Select } from "./select";
+import { Select, TextField } from "./select";
 
 type Page = {
   window?: {
@@ -83,7 +84,9 @@ function usePages(path: string, field: string) {
     setResult(null);
     load();
   }
-  return { page: current?.page, rows: current?.rows ?? emptyRows, busy, error, setError, run, load, reset };
+  const cursor = current?.page.window?.next_cursor;
+  return { page: current?.page, rows: current?.rows ?? emptyRows, busy, error, setError, run, load, reset,
+    older: cursor ? () => load(cursor) : undefined };
 }
 
 export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id: string) => void }) {
@@ -91,7 +94,8 @@ export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id:
     [selected, setSelected] = useState<Row | null>(null);
   const [refresh, setRefresh] = useState(0);
   const spec = views[view];
-  const { page: data, rows, busy, error, setError, load, reset } = usePages(spec.path, spec.field);
+  const { page: data, rows, busy, error, setError, older, reset } = usePages(spec.path, spec.field);
+  const bounds = data?.window, bounded = bounds?.truncated || bounds?.has_more;
   const { entries, change } = useRecordFilter(rows, spec.columns);
   useEffect(() => {
     setSelected(null);
@@ -124,15 +128,8 @@ export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id:
         </button>
       </div>
       <RecordFilter label="Filter service records" change={change} />
-      {error && <p role="alert">{error}</p>}
-      {data?.window && (
-        <p>
-          {rows.length} loaded of {data.window.total}
-          {data.window.truncated || data.window.has_more
-            ? " · bounded window"
-            : ""}
-        </p>
-      )}
+      <ErrorNotice error={error} />
+      {bounds && <p>{rows.length} loaded of {bounds.total}{bounded && " · bounded window"}</p>}
       {view === "readiness" ? (
         <div key={refresh}>
           <ServiceProbe path="/healthz" title="Service health" />
@@ -146,16 +143,12 @@ export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id:
           choose={choose}
         />
       )}
-      {data?.window?.next_cursor && (
-        <button disabled={busy} onClick={() => load(data.window!.next_cursor!)}>
-          Load older records
-        </button>
-      )}
+      {older && <button disabled={busy} onClick={older}>Load older records</button>}
       {data && selected && view === "versions" && (
         <Version role={role}
           key={text(selected, "workflow_id") + ":" + text(selected, "version")}
           row={selected}
-          complete={!data?.window?.truncated && !data?.window?.has_more}
+          complete={!bounded}
           versions={rows}
           openRun={openRun}
           refresh={() => setRefresh((v) => v + 1)}
@@ -171,6 +164,8 @@ export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id:
     </section>
   );
 }
+type RegistryAction = "trigger" | "promote" | "deprecate";
+
 function Version({
   role, row,
   versions,
@@ -191,87 +186,51 @@ function Version({
   const [input, setInput] = useState("{}"),
     [target, setTarget] = useState(""),
     [data, setData] = useState<unknown>(null);
-  const { busy, error, setError, perform } = useAction();
+  const { busy, error, setError, read } = useAction();
   const [ready, setReady] = useState(false),
-    [pending, setPending] = useState("");
+    [pending, setPending] = useState<RegistryAction | "">("");
   const [run, setRun] = useState("");
   const key = useRef(crypto.randomUUID());
   const [job, setJob] = useState("");
-  function act(action: string) {
-    return perform(async signal => {
-      setError("");
-      setPending("");
-      let response;
-      const post = (path: string, body?: unknown) =>
-        request<Row>(path, body, signal);
-      if (action === "explain")
-        response = await post("/api/v1/workflow-explanations/" + ref);
-      if (action === "compare")
-        response = await post(
-          "/api/v1/workflow-diffs/" + ref + "/" + encodeURIComponent(target),
-        );
-      if (action === "check") {
-        response = await inputRequest<Row>(
-          "/api/v1/workflow-preflights/" + ref,
-          {},
-          input,
-          signal,
-        );
-        if (!signal.aborted) setReady(response.ready === true);
+  function inspect<T>(load: (signal: AbortSignal) => Promise<T>, accept?: (reply: T) => void) {
+    setError("");
+    setPending("");
+    return read(load, reply => { setData(reply); accept?.(reply); });
+  }
+  function inspectPath(path: string) {
+    return inspect(signal => request(path, undefined, signal));
+  }
+  function preflight() {
+    return inspect(signal => inputRequest<Row>("/api/v1/workflow-preflights/" + ref, {}, input, signal),
+      reply => setReady(reply.ready === true));
+  }
+  function checkJob() {
+    return inspect(signal => reviewedJob(job, "trigger", signal), reply => {
+      if (reply.status === "succeeded") {
+        setRun(String(reply.run_id));
+        setJob("");
       }
-      if (action === "trigger") {
-        response = await inputRequest<Row>(
-          "/api/v1/triggers/" + ref + "?wait_ms=3000",
-          { source: "live-ui", idempotency_key: key.current },
-          input,
-          signal,
-        );
-        if (!signal.aborted) {
-          if (typeof response.job_id === "string") setJob(response.job_id);
-          else if (typeof response.run_id === "string") setRun(response.run_id);
-          setReady(false);
-        }
-      }
-      if (action === "job") {
-        response = await post("/api/v1/jobs/" + encodeURIComponent(job));
-        if (response.job_id !== job || response.operation !== "trigger")
-          throw Error("Unexpected trigger job.");
-        if (!signal.aborted && response.status === "succeeded") {
-          setRun(String(response.run_id));
-          setJob("");
-        }
-      }
-      if (action === "promote" || action === "deprecate") {
-        const production = versions.find(
-          (v) =>
-            v.workflow_id === id &&
-            Array.isArray(v.aliases) &&
-            v.aliases.includes("production"),
-        );
-        if (action === "promote" && !production && !complete)
-          throw Error(
-            "Refresh a complete registry before changing the production alias.",
-          );
-        const path =
-          "/api/v1/workflow-" +
-          (action === "promote" ? "promotions" : "deprecations");
-        await post(path, {
-          workflow_id: id,
-          version,
-          ...(action === "promote"
-            ? {
-                alias: "production",
-                expected_current_version: production?.version || "",
-              }
-            : {
-                expected_checksum: row.checksum,
-                expected_aliases: row.aliases,
-              }),
-        });
-        if (!signal.aborted) refresh();
-      }
-      if (!signal.aborted) setData(response);
     });
+  }
+  function confirm(action: RegistryAction) {
+    if (action === "trigger")
+      return inspect(signal => inputRequest<Row>("/api/v1/triggers/" + ref + "?wait_ms=3000",
+        {source: "live-ui", idempotency_key: key.current}, input, signal), reply => {
+        if (typeof reply.job_id === "string") setJob(reply.job_id);
+        else if (typeof reply.run_id === "string") setRun(reply.run_id);
+        setReady(false);
+      });
+    setError("");
+    setPending("");
+    return read(signal => {
+      if (action === "deprecate")
+        return request("/api/v1/workflow-deprecations", {workflow_id: id, version,
+          expected_checksum: row.checksum, expected_aliases: row.aliases}, signal);
+      const production = versions.find(v => v.workflow_id === id && Array.isArray(v.aliases) && v.aliases.includes("production"));
+      if (!production && !complete) throw Error("Refresh a complete registry before changing the production alias.");
+      return request("/api/v1/workflow-promotions", {workflow_id: id, version,
+        alias: "production", expected_current_version: production?.version || ""}, signal);
+    }, () => { setData(null); refresh(); });
   }
   return (
     <article class="studio-operator">
@@ -279,35 +238,26 @@ function Version({
         {id} · {version}
       </h3>
       <fieldset disabled={busy}>
-        <button onClick={() => act("explain")}>Review workflow plan</button>
-        <label>
-          Compare to
-          <Select value={target} change={setTarget} placeholder="Select version"
+        <button onClick={() => inspectPath("/api/v1/workflow-explanations/" + ref)}>Review workflow plan</button>
+        <Select label="Compare to" value={target} change={setTarget} placeholder="Select version"
             options={versions.filter(v => v.workflow_id === id && v.version !== version).map(v => text(v, "version"))} />
-        </label>
-        <button disabled={!target} onClick={() => act("compare")}>
+        <button disabled={!target} onClick={() => inspectPath("/api/v1/workflow-diffs/" + ref + "/" + encodeURIComponent(target))}>
           Compare versions
         </button>
-        <label>
-          Trigger input JSON
-          <textarea
-            value={input}
-            onInput={(e) => {
-              setInput(e.currentTarget.value);
-              setReady(false);
-              setPending("");
-              setRun("");
-              setJob("");
-              setData(null);
-              key.current = crypto.randomUUID();
-            }}
-          />
-        </label>
-        <button onClick={() => act("check")}>Check trigger input</button>
+        <TextField label="Trigger input JSON" value={input} multiline change={value => {
+          setInput(value);
+          setReady(false);
+          setPending("");
+          setRun("");
+          setJob("");
+          setData(null);
+          key.current = crypto.randomUUID();
+        }} />
+        <button onClick={preflight}>Check trigger input</button>
         {(role === "admin" || role === "operator") && <button disabled={!ready} onClick={() => setPending("trigger")}>
           Start run
         </button>}
-        {job && <button onClick={() => act("job")}>Check trigger job</button>}
+        {job && <button onClick={checkJob}>Check trigger job</button>}
         {run && (
           <button onClick={() => openRun(run)}>Review started run</button>
         )}
@@ -326,12 +276,12 @@ function Version({
             <p>
               {pending} · {id}@{version}
             </p>
-            <button onClick={() => act(pending)}>Confirm {pending}</button>
+            <button onClick={() => confirm(pending)}>Confirm {pending}</button>
             <button onClick={() => setPending("")}>Keep existing state</button>
           </div>
         )}
       </fieldset>
-      {error && <p role="alert">{error}</p>}
+      <ErrorNotice error={error} />
       {data != null && <Json data={data} />}
     </article>
   );
@@ -339,7 +289,7 @@ function Version({
 function Dispatches({ schedule, mayReview }: { schedule: string; mayReview: boolean }) {
   const [selected, setSelected] = useState<Row | null>(null);
   const [outcome, setOutcome] = useState("no_conclusion"), [confirm, setConfirm] = useState(false);
-  const { page, rows, busy, error, load, run } = usePages(
+  const { page, rows, busy, error, load, older, run } = usePages(
     "/api/v1/recurring-schedules/" + encodeURIComponent(schedule) + "/dispatch-pages?max_items=100", "dispatches",
   );
   function record() {
@@ -370,21 +320,14 @@ function Dispatches({ schedule, mayReview }: { schedule: string; mayReview: bool
           }}
         />
       )}
-      {page?.window?.next_cursor && (
-        <button disabled={busy} onClick={() => load(page.window!.next_cursor!)}>
-          Load older dispatches
-        </button>
-      )}
+      {older && <button disabled={busy} onClick={older}>Load older dispatches</button>}
       {selected && (
         <>
           <Json data={selected} />
           {mayReview && selected.status === "uncertain" && (
             <fieldset disabled={busy}>
-              <label>
-                Review outcome
-                <Select value={outcome} options={["no_conclusion", "effect_confirmed", "effect_not_observed"]}
+              <Select label="Review outcome" value={outcome} options={["no_conclusion", "effect_confirmed", "effect_not_observed"]}
                    change={value => { setOutcome(value); setConfirm(false); }} />
-              </label>
               <button onClick={() => setConfirm(true)}>Record review</button>
               {confirm && (
                 <button onClick={record}>
@@ -395,7 +338,7 @@ function Dispatches({ schedule, mayReview }: { schedule: string; mayReview: bool
           )}
         </>
       )}
-      {error && <p role="alert">{error}</p>}
+      <ErrorNotice error={error} />
     </article>
   );
 }

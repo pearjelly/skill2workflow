@@ -85,7 +85,7 @@ class QuickstartExecutionNotesTests(TestCase):
             original = source.read_text(encoding="utf-8")
             root, data = parent / "workspace", parent / "private-input-canary.json"
             read = quickstart.read_skill_text
-            compile_skill = quickstart.compile_ir_to_workflow
+            compile_skill = quickstart.compile_checked_ir
 
             def accepted_read(path):
                 accepted = read(path)
@@ -102,7 +102,7 @@ class QuickstartExecutionNotesTests(TestCase):
             for supplied, expected, correction in cases:
                 with self.subTest(ready=not expected), \
                         patch("skill2workflow.quickstart.read_skill_text", side_effect=accepted_read) as reading, \
-                        patch("skill2workflow.quickstart.compile_ir_to_workflow", wraps=compile_skill) as compiling, \
+                        patch("skill2workflow.quickstart.compile_checked_ir", wraps=compile_skill) as compiling, \
                         patch("skill2workflow.quickstart._provision_service_workspace") as provision, \
                         patch("skill2workflow.connectors._open_http_request") as request, \
                         patch("skill2workflow.connectors._apply_http_credentials") as credentials:

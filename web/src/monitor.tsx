@@ -1,7 +1,8 @@
+import { ErrorNotice } from "./feedback";
 import { useAction } from "./use-action";
 import { useState, useMemo } from "preact/hooks";
 import {
-  request,
+  request, matchesWorkflow,
   type Snapshot,
   type RunDetail,
   type EventRecord,
@@ -70,7 +71,7 @@ export function Monitor({ role }: { role: WorkspaceRole }) {
           </button>
         )}
       </header>
-      {error && <p role="alert">{error}</p>}
+      <ErrorNotice error={error} />
       {live && operator ? (
         <Operator role={role}
           openRun={(target) => {
@@ -130,11 +131,12 @@ function RunInspector({ id, role, refresh, reload, fail }: {
     });
   });
   useReads([run?.workflow_id, run?.workflow_version, fresh], fail, (signal, receive) => {
-    if (!fresh || !run || (topology?.workflow.id === run.workflow_id && topology.workflow.version === run.workflow_version)) return;
-    receive(request<PublishedTopology>("/api/v1/workflow-definitions/" + encodeURIComponent(run.workflow_id)
-      + "/" + encodeURIComponent(run.workflow_version), undefined, signal), reply => {
-      if (reply.workflow.id !== run.workflow_id || reply.workflow.version !== run.workflow_version)
-        throw Error("Topology belongs to another workflow version.");
+    if (!fresh || !run) return;
+    const target = {id: run.workflow_id, version: run.workflow_version};
+    if (matchesWorkflow(topology?.workflow, target)) return;
+    receive(request<PublishedTopology>("/api/v1/workflow-definitions/" + encodeURIComponent(target.id)
+      + "/" + encodeURIComponent(target.version), undefined, signal), reply => {
+      if (!matchesWorkflow(reply.workflow, target)) throw Error("Topology belongs to another workflow version.");
       setTopology(reply);
     });
   });
@@ -208,11 +210,7 @@ function CancelRun({ id, onReview }: { id: string; onReview: () => void }) {
           </button>
         </>
       )}
-      {error && (
-        <p role="alert">
-          {error} <button onClick={onReview}>Refresh run</button>
-        </p>
-      )}
+      <ErrorNotice error={error} review={onReview} />
     </section>
   );
 }

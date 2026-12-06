@@ -2,14 +2,13 @@ import io
 import http.client
 import json
 import socket
-import threading
 import urllib.error
 import urllib.request
 from scripts.skill2workflow_testing.service import linear_workflow
 from email.message import Message
 from contextlib import closing
 from tests.support.workflows import mapped_customer_workflow
-from tests.support.http import ConnectorPeer
+from tests.support.http import ConnectorPeer, serving_listener
 from tests.support.http import recv_http_response as _recv_http_response
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -79,39 +78,17 @@ class WebhookTests(TestCase):
         for host in hosts:
             for once in (True, False):
                 with self.subTest(host=host, once=once):
-                    ready, observed, control = threading.Event(), {}, Control()
-
-                    def on_ready(server, observed=observed, ready=ready):
-                        observed['server'] = server
-                        server.timeout = 2
-                        ready.set()
-
-                    def run(control=control, host=host, observed=observed, once=once, ready=ready):
-                        try:
-                            serve_webhook_requests(host, 0, control, once, on_ready)
-                        except Exception as error:
-                            observed['error'] = error
-                            ready.set()
-
-                    with patch('socket.getfqdn', side_effect=AssertionError('unexpected reverse DNS')):
-                        thread = threading.Thread(target=run, daemon=True)
-                        thread.start()
-                        self.assertTrue(ready.wait(3))
-                        self.assertNotIn('error', observed)
-                        server = observed['server']
-                        try:
-                            with closing(http.client.HTTPConnection(host, server.server_port, timeout=3)) as connection:
-                                connection.request('POST', '/webhooks/workflow_demo/1.0.0',
-                                                   body='{"input":{"ticket_id":"demo"}}',
-                                                   headers={'Content-Type': 'application/json'})
-                                response = connection.getresponse()
-                                self.assertEqual((response.status, json.loads(response.read())), (200, {'accepted': True}))
-                        finally:
-                            if not once:
-                                server.shutdown()
-                            thread.join(3)
-                        self.assertFalse(thread.is_alive())
-                        self.assertEqual(control.requests[0]['input'], {'ticket_id': 'demo'})
+                    control = Control()
+                    with patch('socket.getfqdn', side_effect=AssertionError('unexpected reverse DNS')), \
+                         serving_listener(serve_webhook_requests, control_plane=control, host=host, once=once,
+                                          accept_timeout=2) as server:
+                        with closing(http.client.HTTPConnection(host, server.server_port, timeout=3)) as connection:
+                            connection.request('POST', '/webhooks/workflow_demo/1.0.0',
+                                               body='{"input":{"ticket_id":"demo"}}',
+                                               headers={'Content-Type': 'application/json'})
+                            response = connection.getresponse()
+                            self.assertEqual((response.status, json.loads(response.read())), (200, {'accepted': True}))
+                    self.assertEqual(control.requests[0]['input'], {'ticket_id': 'demo'})
 
     def test_read_request_body_rejects_early_eof_without_returning_partial_bytes(self):
         headers = Message()
@@ -128,29 +105,9 @@ class WebhookTests(TestCase):
         with TemporaryDirectory() as tmp:
             control = LocalControlPlane(Path(tmp))
             control.publish_workflow(_workflow("3.2.0"))
-            ready = threading.Event()
-            address = {}
-            with patch(
-                "skill2workflow.webhooks.REQUEST_SOCKET_TIMEOUT_SECONDS",
-                0.05,
-            ):
-                thread = threading.Thread(
-                    target=serve_webhook_requests,
-                    kwargs={
-                        "host": "127.0.0.1",
-                        "port": 0,
-                        "control_plane": control,
-                        "once": True,
-                        "ready_callback": lambda server: (
-                            address.update({"server": server.server_address}),
-                            ready.set(),
-                        ),
-                    },
-                    daemon=True,
-                )
-                thread.start()
-                self.assertTrue(ready.wait(timeout=2))
-                host, port = address["server"]
+            with patch("skill2workflow.webhooks.REQUEST_SOCKET_TIMEOUT_SECONDS", 0.05), \
+                 serving_listener(serve_webhook_requests, host="127.0.0.1", control_plane=control, timeout=2) as server:
+                host, port = server.server_address
                 with socket.create_connection((host, port), timeout=2) as connection:
                     connection.sendall(
                         (
@@ -163,13 +120,11 @@ class WebhookTests(TestCase):
                     )
                     connection.settimeout(2)
                     response = _recv_http_response(connection)
-                thread.join(timeout=2)
             runs = control.list_runs()
 
         self.assertIn(b"408 Request Timeout", response)
         self.assertIn(b'"error": "request timed out"', response)
         self.assertEqual(runs, [])
-        self.assertFalse(thread.is_alive())
 
     def test_serve_webhook_requests_rejects_non_loopback_binding(self):
         with TemporaryDirectory() as tmp:
@@ -359,83 +314,47 @@ class WebhookTests(TestCase):
         with TemporaryDirectory() as tmp:
             control = LocalControlPlane(Path(tmp))
             control.publish_workflow(_workflow("3.0.0"))
-            ready = threading.Event()
-            address = {}
+            with serving_listener(serve_webhook_requests, host="127.0.0.1", control_plane=control, timeout=2) as server:
+                host, port = server.server_address
+                payload = json.dumps({"input": {"ticket_id": "ticket_123"}}).encode("utf-8")
+                request = urllib.request.Request(
+                    f"http://{host}:{port}/webhooks/workflow_webhook/3.0.0",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
 
-            thread = threading.Thread(
-                target=serve_webhook_requests,
-                kwargs={
-                    "host": "127.0.0.1",
-                    "port": 0,
-                    "control_plane": control,
-                    "once": True,
-                    "ready_callback": lambda server: (address.update({"server": server.server_address}), ready.set()),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = address["server"]
-            payload = json.dumps({"input": {"ticket_id": "ticket_123"}}).encode("utf-8")
-            request = urllib.request.Request(
-                f"http://{host}:{port}/webhooks/workflow_webhook/3.0.0",
-                data=payload,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-
-            with urllib.request.urlopen(request, timeout=2) as response:
-                status = response.status
-                body = json.loads(response.read().decode("utf-8"))
-            thread.join(timeout=2)
+                with urllib.request.urlopen(request, timeout=2) as response:
+                    status = response.status
+                    body = json.loads(response.read().decode("utf-8"))
 
         self.assertEqual(status, 200)
         self.assertEqual(body["workflow_id"], "workflow_webhook")
         self.assertEqual(body["workflow_version"], "3.0.0")
         self.assertEqual(body["run_status"], "completed")
         self.assertEqual(body["input_keys"], ["ticket_id"])
-        self.assertFalse(thread.is_alive())
 
     def test_serve_webhook_requests_rejects_oversized_body_without_triggering(self):
         with TemporaryDirectory() as tmp:
             control = LocalControlPlane(Path(tmp))
             control.publish_workflow(_workflow("3.1.0"))
-            ready = threading.Event()
-            address = {}
+            with serving_listener(serve_webhook_requests, host="127.0.0.1", control_plane=control, timeout=2) as server:
+                host, port = server.server_address
+                request = urllib.request.Request(
+                    f"http://{host}:{port}/webhooks/workflow_webhook/3.1.0",
+                    headers={
+                        "Content-Type": "application/json",
+                        "Content-Length": str(MAX_REQUEST_BODY_BYTES + 1),
+                    },
+                    method="POST",
+                )
 
-            thread = threading.Thread(
-                target=serve_webhook_requests,
-                kwargs={
-                    "host": "127.0.0.1",
-                    "port": 0,
-                    "control_plane": control,
-                    "once": True,
-                    "ready_callback": lambda server: (
-                        address.update({"server": server.server_address}),
-                        ready.set(),
-                    ),
-                },
-                daemon=True,
-            )
-            thread.start()
-            self.assertTrue(ready.wait(timeout=2))
-            host, port = address["server"]
-            request = urllib.request.Request(
-                f"http://{host}:{port}/webhooks/workflow_webhook/3.1.0",
-                headers={
-                    "Content-Type": "application/json",
-                    "Content-Length": str(MAX_REQUEST_BODY_BYTES + 1),
-                },
-                method="POST",
-            )
-
-            with self.assertRaises(urllib.error.HTTPError) as raised:
-                urllib.request.urlopen(request, timeout=2)
-            response = raised.exception
-            status = response.status
-            body = json.loads(response.read().decode("utf-8"))
-            response.close()
-            thread.join(timeout=2)
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    urllib.request.urlopen(request, timeout=2)
+                response = raised.exception
+                status = response.status
+                body = json.loads(response.read().decode("utf-8"))
+                response.close()
             runs = control.list_runs()
 
         self.assertEqual(status, 413)
@@ -444,7 +363,6 @@ class WebhookTests(TestCase):
             {"error": f"request body exceeds {MAX_REQUEST_BODY_BYTES} bytes"},
         )
         self.assertEqual(runs, [])
-        self.assertFalse(thread.is_alive())
 
 
 

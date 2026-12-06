@@ -11,10 +11,10 @@ import time
 from .state_layout import runtime_database
 from ._sqlite_access import sqlite_connection
 from .control_plane import (
-    LocalControlPlane, MAX_RUN_AUDIT_PAGE_ITEMS, build_run_audit_page, run_audit_page_cursor, run_audit_page_position,
+    _reconcile_audit_page, MAX_RUN_AUDIT_PAGE_ITEMS, build_run_audit_page, run_audit_page_position,
 )
 from .state_layout import STATE_LAYOUT_MARKER, validate_current_state_marker
-from .storage import SqliteControlStore, SqliteRunStore, _sqlite_read_snapshot
+from .storage import _sqlite_read_snapshot
 
 
 RUN_AUDIT_SCAN_SCHEMA_VERSION = "skill2workflow-run-audit-scan-0.1.0"
@@ -87,24 +87,11 @@ def scan_offline_run_audit(state_dir: Path, *, max_items=MAX_RUN_AUDIT_PAGE_ITEM
 def _audit_coverage_batches(runs, control):
     after_run_id = ""
     while True:
-        summaries, events, has_more = SqliteRunStore._read_run_audit_page(
-            runs, MAX_RUN_AUDIT_PAGE_ITEMS, after_run_id=after_run_id,
-        )
-        if has_more and not summaries:
-            raise ValueError("run audit coverage did not advance")
-        for row in summaries:
-            run_id = row["run_id"]
-            run_audit_page_cursor(run_id)
-            if run_id <= after_run_id:
-                raise ValueError("run audit coverage did not advance")
-            after_run_id = run_id
-        counts, _ = LocalControlPlane._compare_run_audit(
-            summaries, events, include_details=False,
-            read_audit_counts=lambda ids: SqliteControlStore._audit_event_type_counts(control, ids),
-        )
-        yield counts, has_more
-        if not has_more:
+        counts, _, next_id = _reconcile_audit_page(runs, control, MAX_RUN_AUDIT_PAGE_ITEMS, after_run_id, details=False)
+        yield counts, next_id is not None
+        if next_id is None:
             return
+        after_run_id = next_id
 
 
 def check_clean_offline_run_audit(state_dir: Path) -> bool:
