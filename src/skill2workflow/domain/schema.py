@@ -1,6 +1,7 @@
 """Publish the typed Workflow DSL with the versioned conditional JSON grammar."""
 from ..input_schema import INPUT_KEYWORD_GROUPS, INPUT_SCHEMA_MAX_ENUM_ITEMS, INPUT_SCHEMA_MAX_PROPERTIES
 from .dsl import model_for
+from .expr import operand_rules
 from .node_types import workflow_node_types
 
 
@@ -72,13 +73,7 @@ def input_definitions():
 def condition_schema(extended):
     path = {"type": "string", "maxLength": 1024, "pattern": "^(/input(?:/.*)?|/nodes/[^/]+/output(?:/.*)?)$",
             "not": {"pattern": "~(?![01])"}}
-    scalar = {"type": ["string", "number", "boolean", "null"]}
-    operands = {"equals": scalar, "in": {"type": "array", "minItems": 1, "items": scalar},
-                "exists": {"type": "boolean"}, "gt": {"type": "number"}, "lt": {"type": "number"}}
-    if extended:
-        operands.update(contains=scalar, matches={"type": "string", "minLength": 1, "maxLength": 256},
-                        len={"type": "integer", "minimum": 0})
-    variants = [shape(**{"path": path, operator: operand}) for operator, operand in operands.items()]
+    variants = [shape(**{"path": path, operator: operand}) for operator, (operand, _) in operand_rules(extended).items()]
     if extended:
         child = ref("decision_condition")
         variants.append(shape(**{"not": child}))

@@ -7,8 +7,6 @@ from .graph import declared_routes, is_route_label
 from .pointers import lookup as json_pointer_value, MISSING, tokens
 from ..http_assertions import json_scalar_equal
 
-OPERATORS = {"equals", "in", "exists", "gt", "lt"}
-
 
 def valid_data_pointer(path):
     if not isinstance(path, str):
@@ -17,41 +15,6 @@ def valid_data_pointer(path):
         return False
     return bool(path == "/input" or path.startswith("/input/")
                 or re.fullmatch(r"/nodes/[^/]+/output(?:/.*)?", path))
-
-
-def _valid_atom(condition):
-    if not isinstance(condition, dict) or not valid_data_pointer(condition.get("path")):
-        return False
-    operators = set(condition) - {"path"}
-    if len(operators) != 1 or not operators <= OPERATORS:
-        return False
-    operator = next(iter(operators))
-    value = condition[operator]
-    if operator == "exists":
-        return type(value) is bool
-    if operator in {"gt", "lt"}:
-        return type(value) in (int, float) and (not isinstance(value, float) or math.isfinite(value))
-    values = value if operator == "in" else [value]
-    return (isinstance(values, list) and bool(values)
-            and all(type(item) in (str, int, float, bool, type(None))
-                    and (not isinstance(item, float) or math.isfinite(item)) for item in values))
-
-
-def _match_atom(condition, context):
-    actual = json_pointer_value(context, condition["path"])
-    if "exists" in condition:
-        return (actual is not MISSING) == condition["exists"]
-    if actual is MISSING:
-        return False
-    if "equals" in condition:
-        return json_scalar_equal(actual, condition["equals"])
-    if "in" in condition:
-        return any(json_scalar_equal(actual, value) for value in condition["in"])
-    if type(actual) not in (int, float):
-        return False
-    if "gt" in condition:
-        return actual > condition["gt"]
-    return actual < condition["lt"]
 
 
 @lru_cache(maxsize=128)
@@ -64,6 +27,39 @@ def _matcher(pattern):
         return SchemaValidator(core_schema.str_schema(pattern=pattern))
     except SchemaError:
         return None
+
+
+def _number(value):
+    return type(value) is int or type(value) is float and math.isfinite(value)
+
+
+def _scalar(value):
+    return value is None or type(value) in (bool, str) or _number(value)
+
+
+def operand_rules(extended):
+    """Describe each version's published operand and its stricter runtime admission."""
+    scalar = {"type": ["string", "number", "boolean", "null"]}
+    rules = {
+        "equals": (scalar, _scalar),
+        "in": ({"type": "array", "minItems": 1, "items": scalar},
+               lambda value: isinstance(value, list) and bool(value) and all(map(_scalar, value))),
+        "exists": ({"type": "boolean"}, lambda value: type(value) is bool),
+        "gt": ({"type": "number"}, _number),
+        "lt": ({"type": "number"}, _number),
+    }
+    if extended:
+        rules.update({
+            "contains": (scalar, _scalar),
+            "matches": ({"type": "string", "minLength": 1, "maxLength": 256},
+                        lambda value: isinstance(value, str) and 0 < len(value.encode()) <= 256 and _matcher(value) is not None),
+            "len": ({"type": "integer", "minimum": 0}, lambda value: type(value) is int and value >= 0),
+        })
+    return rules
+
+
+OPERATORS = set(operand_rules(False))
+_VALIDATORS = {name: validate for name, (_, validate) in operand_rules(True).items()}
 
 
 def expression_atoms(condition, *, extended=True, depth=0, budget=None):
@@ -82,18 +78,10 @@ def expression_atoms(condition, *, extended=True, depth=0, budget=None):
         for child in children:
             yield from expression_atoms(child, depth=depth + 1, budget=budget)
         return
-    if _valid_atom(condition):
-        yield condition
-        return
-    if extended and len(condition) == 2 and valid_data_pointer(condition.get("path")):
-        if "contains" in condition and _valid_atom({"path": condition["path"], "equals": condition["contains"]}):
-            yield condition
-            return
-        if "len" in condition and type(condition["len"]) is int and condition["len"] >= 0:
-            yield condition
-            return
-        pattern = condition.get("matches")
-        if isinstance(pattern, str) and 0 < len(pattern.encode()) <= 256 and _matcher(pattern) is not None:
+    if valid_data_pointer(condition.get("path")) and len(condition) == 2:
+        operator, = condition.keys() - {"path"}
+        validate = _VALIDATORS.get(operator)
+        if validate and (extended or operator in OPERATORS) and validate(condition[operator]):
             yield condition
             return
     raise ValueError("decision condition is invalid")
@@ -106,17 +94,27 @@ def condition_matches(condition, context):
         return any(condition_matches(child, context) for child in condition["or"])
     if "not" in condition:
         return not condition_matches(condition["not"], context)
-    if "contains" in condition or "matches" in condition or "len" in condition:
-        value = json_pointer_value(context, condition["path"])
-        if "contains" in condition:
-            item = condition["contains"]
-            if isinstance(value, list):
-                return any(json_scalar_equal(member, item) for member in value)
-            return isinstance(value, (dict, str)) and isinstance(item, str) and item in value
-        if "matches" in condition:
-            return isinstance(value, str) and _matcher(condition["matches"]).isinstance_python(value)
+    value = json_pointer_value(context, condition["path"])
+    if "contains" in condition:
+        item = condition["contains"]
+        if isinstance(value, list):
+            return any(json_scalar_equal(member, item) for member in value)
+        return isinstance(value, (dict, str)) and isinstance(item, str) and item in value
+    if "matches" in condition:
+        return isinstance(value, str) and _matcher(condition["matches"]).isinstance_python(value)
+    if "len" in condition:
         return isinstance(value, (str, list, dict)) and len(value) == condition["len"]
-    return _match_atom(condition, context)
+    if "exists" in condition:
+        return (value is not MISSING) == condition["exists"]
+    if value is MISSING:
+        return False
+    if "equals" in condition:
+        return json_scalar_equal(value, condition["equals"])
+    if "in" in condition:
+        return any(json_scalar_equal(value, item) for item in condition["in"])
+    if type(value) not in (int, float):
+        return False
+    return value > condition["gt"] if "gt" in condition else value < condition["lt"]
 
 
 def guard_errors(workflow, node_ids, *, decision_routes=None):
