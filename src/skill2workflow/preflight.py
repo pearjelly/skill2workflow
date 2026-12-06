@@ -28,7 +28,7 @@ from .connectors import (
     _validate_http_destination, _validate_http_request_metadata,
 )
 from .domain.pointers import from_tokens
-from .input_schema import InputSchemaValidationError, validate_trigger_input
+from .input_schema import InputSchemaValidationError, object_fields, validate_trigger_input
 from .triggers import MAX_TRIGGER_INPUT_BYTES, normalize_trigger_input_with_size
 
 
@@ -887,20 +887,8 @@ def _local_mapping_correction(
 
 def _input_report(schema: object, value: Dict[str, object], provided: bool, *,
                   redact_unknown_property: bool = False) -> Dict[str, object]:
-    properties: Dict[str, object] = {}
-    required: List[str] = []
-    additional_properties = True
-    if isinstance(schema, dict):
-        raw_properties = schema.get("properties")
-        if isinstance(raw_properties, dict):
-            properties = raw_properties
-        raw_required = schema.get("required")
-        if isinstance(raw_required, list):
-            required = [name for name in raw_required if isinstance(name, str)]
-        if isinstance(schema.get("additionalProperties"), bool):
-            additional_properties = bool(schema["additionalProperties"])
-    missing = sorted(name for name in required if name not in value)
-    unknown = sorted(set(value) - set(properties)) if not additional_properties else []
+    properties, required, additional = object_fields(schema)
+    required = [name for name in required if isinstance(name, str)]
     status = "valid"
     error_code = None
     error_path = None
@@ -920,8 +908,8 @@ def _input_report(schema: object, value: Dict[str, object], provided: bool, *,
         "provided_property_count": len(value),
         "declared_property_count": len(properties),
         "required_property_count": len(required),
-        "missing_required_count": len(missing),
-        "unknown_property_count": len(unknown),
+        "missing_required_count": sum(name not in value for name in required),
+        "unknown_property_count": len(value.keys() - properties.keys()) if additional is False else 0,
         "error_code": error_code,
         "error_path": error_path,
     }

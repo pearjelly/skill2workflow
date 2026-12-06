@@ -6,11 +6,17 @@ from typing import Optional
 MAX_SKILL_FILE_BYTES = 2 * 1024 * 1024
 
 
-def recorded_skill_line(node: dict) -> Optional[int]:
-    """Return recorded provenance, not a verified position in a current file."""
+def node_source(node: dict) -> dict:
+    """Read recorded source metadata, including fields from older DSL producers."""
     metadata = node.get("metadata")
     source = metadata.get("source") if isinstance(metadata, dict) else None
-    if not isinstance(source, dict) or source.get("kind") != "ordered_step":
+    return source if isinstance(source, dict) else {}
+
+
+def recorded_skill_line(node: dict) -> Optional[int]:
+    """Return recorded provenance, not a verified position in a current file."""
+    source = node_source(node)
+    if source.get("kind") != "ordered_step":
         return None
     line = source.get("line")
     return line if type(line) is int and 1 <= line <= MAX_SKILL_FILE_BYTES else None

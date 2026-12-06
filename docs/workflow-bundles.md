@@ -575,7 +575,7 @@ the original gate occurrence, even after later decisions or repeat visits to
 the same node. It doesn't take the decision lock, load credentials or connector
 fixtures, execute a branch, or repair state. An unreadable or mismatched Bundle
 identity fails without an outcome report. Existing JSON and SQLite runs need
-no migration. The output uses the [approval outcome schema](../schemas/approval-outcome-0.1.0.schema.json).
+no migration. The output uses the [approval outcome schema](reference.md#standalone-json-schemas "approval-outcome-0.1.0.schema.json").
 
 Use `show --bundle-summary` to inspect **where the run is now**. Neither the
 current status nor a recorded gate decision proves which operator submitted a
@@ -634,12 +634,12 @@ source-control or release process rather than smuggling them into a workflow
 artifact.
 
 The manifest contract is versioned at
-[`schemas/workflow-bundle-0.1.0.schema.json`](../schemas/workflow-bundle-0.1.0.schema.json).
+[`schemas/workflow-bundle-0.1.0.schema.json`](reference.md#standalone-json-schemas "workflow-bundle-0.1.0.schema.json").
 The value-free diff contract is versioned at
 [`schemas/workflow-bundle-diff-0.1.0.schema.json`](../schemas/workflow-bundle-diff-0.1.0.schema.json).
 The structured side-effect refusal contract is versioned at
 [`schemas/workflow-bundle-run-0.1.0.schema.json`](../schemas/workflow-bundle-run-0.1.0.schema.json).
 The value-free successful-run summary contract is versioned at
-[`schemas/workflow-bundle-summary-0.1.0.schema.json`](../schemas/workflow-bundle-summary-0.1.0.schema.json).
+[`schemas/workflow-bundle-summary-0.1.0.schema.json`](reference.md#standalone-json-schemas "workflow-bundle-summary-0.1.0.schema.json").
 The capability is local-only in this loop; it does not add remote upload,
 marketplace discovery, hosted signing, or migration of published service state.

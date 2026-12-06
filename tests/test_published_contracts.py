@@ -8,12 +8,9 @@ from unittest import TestCase
 from unittest.mock import patch
 import json
 import re
+from tests.support.schemas import load_schema
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def load_schema(name):
-    return json.loads((ROOT / "schemas" / name).read_bytes())
 
 
 class PublishedSchemaIdentityTests(TestCase):
@@ -131,9 +128,7 @@ class BackupContractTests(TestCase):
         self.assertFalse(schema["additionalProperties"])
 
     def test_inventory_schema_matches_bounded_value_free_contract(self):
-        from scripts.response_schemas import responses
         schema = load_schema("state-backup-list-0.1.0.schema.json")
-        self.assertEqual(schema, responses()["state-backup-list-0.1.0.schema.json"])
         self.assertEqual(schema["properties"]["backups"]["maxItems"], 1000)
         self.assertEqual(schema["$defs"]["window"]["properties"]["max_items"]["maximum"], 1000)
         self.assertEqual(
@@ -143,10 +138,8 @@ class BackupContractTests(TestCase):
         self.assertNotIn("path", schema["$defs"]["backup"]["properties"])
 
     def test_retention_policy_and_plan_schemas_match_fail_closed_contract(self):
-        from scripts.response_schemas import responses
         policy = load_schema("backup-retention-policy-0.1.0.schema.json")
         plan = load_schema("backup-retention-plan-0.1.0.schema.json")
-        self.assertEqual(plan, responses()["backup-retention-plan-0.1.0.schema.json"])
         self.assertEqual(
             policy["properties"]["retention"]["properties"]["minimum_keep"]["maximum"],
             1000,
@@ -332,20 +325,12 @@ class RetentionContractTests(TestCase):
         )
 
     def test_remote_readiness_guide_and_schema_define_quiesced_contract(self):
-        schema = json.loads(
-            (ROOT / "schemas/retention-readiness-0.1.0.schema.json").read_text(
-                encoding="utf-8"
-            )
-        )
+        schema = load_schema("retention-readiness-0.1.0.schema.json")
         self.assertIn("eligible", schema["required"])
         self.assertIn("preserved", schema["required"])
 
     def test_operational_readiness_guide_and_schema_define_fixed_aggregate_contract(self):
-        schema = json.loads(
-            (ROOT / "schemas/operational-readiness-0.1.0.schema.json").read_text(
-                encoding="utf-8"
-            )
-        )
+        schema = load_schema("operational-readiness-0.1.0.schema.json")
         self.assertIn("checks", schema["required"])
 
 
@@ -520,7 +505,7 @@ class WorkflowExplanationContractTests(TestCase):
         from skill2workflow.explanation_page import PAGE_SIZE, MAX_PAGE_GRAPH_EDGES, MAX_PAGE_GRAPH_NODES, build_explanation_page
         from tests.test_explain import _workflow
         name = "workflow-explanation-page-0.1.0.schema.json"
-        schema = json.loads((ROOT / "schemas" / name).read_text())
+        schema = load_schema(name)
         report = build_explanation_page(_workflow(), 1)
         self.assertEqual(schema["properties"]["schema_version"]["const"], report["schema_version"])
         self.assertEqual(set(schema["required"]), set(report))
@@ -541,8 +526,7 @@ class WorkflowExplanationContractTests(TestCase):
 class WorkflowPreflightContractTests(TestCase):
     def test_request_profile_schema_and_release_scope_are_documented(self):
         from skill2workflow.preflight import HTTP_REQUEST_PREFLIGHT_ISSUES
-        schema_path = ROOT / 'schemas' / 'workflow-preflight-0.3.0.schema.json'
-        schema = json.loads(schema_path.read_text(encoding='utf-8'))
+        schema = load_schema('workflow-preflight-0.3.0.schema.json')
         from jsonschema import Draft202012Validator
         validator = Draft202012Validator(schema)
         properties = schema["properties"]
@@ -561,13 +545,7 @@ class WorkflowPreflightContractTests(TestCase):
 
 class WorkflowReleaseContractTests(TestCase):
     def test_review_contract_and_cas_boundary_are_published(self):
-        dispatch_page_schema = json.loads(
-            (
-                ROOT
-                / "schemas"
-                / "recurring-schedule-dispatch-page-0.1.0.schema.json"
-            ).read_text(encoding="utf-8")
-        )
+        dispatch_page_schema = load_schema("recurring-schedule-dispatch-page-0.1.0.schema.json")
         create_schema = load_schema("recurring-schedule-create-0.1.0.schema.json")
         update_schema = load_schema("recurring-schedule-update-0.1.0.schema.json")
         self.assertFalse(update_schema["additionalProperties"])

@@ -15,6 +15,7 @@ from skill2workflow.preflight import (
     build_workflow_preflight,
     build_workflow_release_target_review,
 )
+from tests.support.schemas import load_schema
 
 
 class WorkflowPreflightTests(unittest.TestCase):
@@ -418,9 +419,8 @@ class WorkflowPreflightTests(unittest.TestCase):
             self.assertEqual(stderr.getvalue(), '')
 
     def test_http_preflight_schema_preserves_legacy_shape_and_codes(self):
-        root = Path(__file__).resolve().parents[1] / 'schemas'
-        legacy = json.loads((root / 'workflow-preflight-0.1.0.schema.json').read_text())
-        detailed = json.loads((root / 'workflow-preflight-0.2.0.schema.json').read_text())
+        legacy = load_schema('workflow-preflight-0.1.0.schema.json')
+        detailed = load_schema('workflow-preflight-0.2.0.schema.json')
         self.assertEqual(detailed['properties']['schema_version']['const'], 'skill2workflow-workflow-preflight-0.2.0')
         self.assertEqual(detailed['required'], legacy['required'])
         self.assertFalse(detailed['additionalProperties'])
@@ -674,11 +674,7 @@ for module in (connectors, preflight):
         self.assertNotIn("private candidate name", json.dumps(conflict))
 
     def test_release_target_review_schema_locks_the_value_free_contract(self):
-        schema = json.loads(
-            Path("schemas/workflow-release-target-review-0.1.0.schema.json").read_text(
-                encoding="utf-8"
-            )
-        )
+        schema = load_schema("workflow-release-target-review-0.1.0.schema.json")
 
         self.assertTrue(schema["additionalProperties"] is False)
         self.assertEqual(

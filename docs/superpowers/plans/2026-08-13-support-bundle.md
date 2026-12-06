@@ -29,4 +29,4 @@ The exit gate is the focused service/client/CLI contract test, the full test
 suite, wheel smoke with the installed command, secret hygiene, and `git diff
 --check`. The public guide is [`docs/support-bundle.md`](../../support-bundle.md)
 and the machine-readable contract is
-[`schemas/support-bundle-0.1.0.schema.json`](../../../schemas/support-bundle-0.1.0.schema.json).
+[`schemas/support-bundle-0.1.0.schema.json`](../../reference.md#standalone-json-schemas "support-bundle-0.1.0.schema.json").

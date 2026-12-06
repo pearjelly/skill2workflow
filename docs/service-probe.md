@@ -59,7 +59,7 @@ prevents either from making a late response count as ready.
 ## Fixed contract
 
 The command first reads `GET /healthz`, then `GET /readyz`. Its JSON output is
-defined by [`schemas/service-probe-0.1.0.schema.json`](../schemas/service-probe-0.1.0.schema.json):
+defined by [`schemas/service-probe-0.1.0.schema.json`](reference.md#standalone-json-schemas "service-probe-0.1.0.schema.json"):
 
 ```json
 {

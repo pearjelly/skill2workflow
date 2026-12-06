@@ -113,12 +113,17 @@ jobs:
       - run: ruff check src scripts tests
       - run: mypy
       - run: python scripts/export_contracts.py --check
-      - name: Export the standalone OpenAPI document
-        run: python scripts/export_contracts.py --openapi "${{ runner.temp }}/openapi.json"
+      - name: Export the versioned standalone contracts
+        run: python scripts/export_contracts.py --output-directory "${{ runner.temp }}/public-contracts"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: skill2workflow-openapi
-          path: ${{ runner.temp }}/openapi.json
+          path: ${{ runner.temp }}/public-contracts/openapi.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: skill2workflow-contracts
+          path: ${{ runner.temp }}/public-contracts/
           if-no-files-found: error
       - run: PYTHONPATH=src python -m unittest tests.test_schema_conformance -v
 

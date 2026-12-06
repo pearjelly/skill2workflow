@@ -192,6 +192,16 @@ python -m skill2workflow.api > openapi.json
 
 CI publishes the same standalone document as the `skill2workflow-openapi` artifact. Its SHA-256 is recorded in `schemas/openapi.sha256`.
 
+### Standalone JSON Schemas
+
+Download `skill2workflow-contracts` from the [CI run for your checkout](https://github.com/pearjelly/skill2workflow/actions/workflows/ci.yml), or export the complete set locally after installing the locked runtime dependencies.
+
+```sh
+python scripts/export_contracts.py --output-directory /tmp/skill2workflow-contracts
+```
+
+Each standalone contract retains its versioned `*.schema.json` filename, `$id`, and local definitions. Response schemas come from the same models used by the runtime. `schemas/standalone.sha256` records the digest of the sorted filename and SHA-256 inventory checked by `python scripts/export_contracts.py --check`. The Workflow DSL, service configuration, and offline snapshot still have checked-in schema files.
+
 The frontend build, type check, test and development commands regenerate TypeScript types from the exported OpenAPI document. Run `npm run dev --prefix web` alongside the local UI to rebuild the served assets as you edit. The wheel includes the application, its independently cached Preact/Dagre module and local dependency licenses.
 
 The Python client takes the service origin and owner-only bearer file. Durable

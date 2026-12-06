@@ -1,11 +1,38 @@
+from hashlib import sha256
 import json
+import subprocess
+import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from skill2workflow.api.app import create_app
 
 
 class ExportedContractTests(TestCase):
+    def test_standalone_contracts_export_to_an_independent_directory(self):
+        from skill2workflow.api.__main__ import openapi_bytes
+        from scripts.response_schemas import responses
+
+        root = Path(__file__).resolve().parents[1]
+        with TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "contracts"
+            result = subprocess.run([sys.executable, str(root / "scripts/export_contracts.py"),
+                                     "--output-directory", str(destination)],
+                                    cwd=temporary, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((destination / "openapi.json").read_bytes(), openapi_bytes())
+            for name, contract in responses().items():
+                with self.subTest(name=name):
+                    self.assertEqual(json.loads((destination / name).read_bytes()), contract)
+            for name in ("workflow.schema.json", "service-config-0.2.0.schema.json", "skill-compile-diagnostic-0.1.0.schema.json"):
+                self.assertEqual((destination / name).read_bytes(), (root / "schemas" / name).read_bytes())
+            inventory = "".join(f"{sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+                                for path in sorted(destination.glob("*.schema.json")))
+            expected = sha256(inventory.encode("utf-8")).hexdigest() + "\n"
+            self.assertEqual((destination / "standalone.sha256").read_text(), expected)
+            self.assertEqual((root / "schemas/standalone.sha256").read_text(), expected)
+
     def test_retention_policy_versions_publish_and_enforce_the_same_terminal_sets(self):
         from skill2workflow.domain.requests import RETENTION_POLICY
         from skill2workflow.retention import normalize_retention_policy

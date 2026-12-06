@@ -61,7 +61,7 @@ From a source checkout, prefix the command with
 
 The output contract is
 `skill2workflow-workflow-diff-0.1.0`, published at
-[`schemas/workflow-diff-0.1.0.schema.json`](../schemas/workflow-diff-0.1.0.schema.json).
+[`schemas/workflow-diff-0.1.0.schema.json`](reference.md#standalone-json-schemas "workflow-diff-0.1.0.schema.json").
 It contains the two immutable version records (status, checksum, and aliases),
 the changed sections, and added/removed/changed node and edge identifiers. It
 contains no node titles, descriptions, connector URLs, request bodies,

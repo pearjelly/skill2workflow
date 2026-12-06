@@ -21,10 +21,12 @@ from typing import Dict, Optional, Tuple
 from ._atomic_publish import publish_new_file, staged_file
 from .ops.bundle import BUNDLE_SCHEMA_VERSION, BundleManifest, BundledWorkflow, bundle_manifest, file_manifest, parse_member, workflow_manifest
 from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
-from ._json_values import is_sha256, json_equal
+from ._json_values import encode_finite_json, is_sha256, json_equal
+from ._skill_source import node_source
 from .compiler import validate_workflow_structured
 from .secret_hygiene import scan_json_value
-from .workflow_diff import render_bundle_diff_text, workflow_diff_changes
+from .workflow_diff import WorkflowComparison, render_bundle_diff_text
+from .workflow_diff import workflow_diff_changes as workflow_diff_changes
 
 
 BUNDLE_VERIFICATION_SCHEMA_VERSION = "skill2workflow-workflow-bundle-verification-0.1.0"
@@ -250,23 +252,13 @@ def _compare_verified_bundles(from_bundle, to_bundle, expected_from_bundle_sha25
     workflow_id = str(from_meta.get("id") or "")
     if not workflow_id or workflow_id != str(to_meta.get("id") or ""):
         raise ValueError("workflow bundle IDs must match")
-    changes = workflow_diff_changes(from_workflow, to_workflow)
-    result = {
-        "schema_version": BUNDLE_ARCHIVE_DIFF_SCHEMA_VERSION if include_archive_digests else BUNDLE_DIFF_SCHEMA_VERSION,
-        "workflow_id": workflow_id,
-        "from": {
-            "version": str(from_meta.get("version") or ""),
-            "status": str(from_meta.get("status") or ""),
-            "sha256": str(from_meta.get("sha256") or ""),
-        },
-        "to": {
-            "version": str(to_meta.get("version") or ""),
-            "status": str(to_meta.get("status") or ""),
-            "sha256": str(to_meta.get("sha256") or ""),
-        },
-        "changed": bool(changes["sections"]),
-        "changes": changes,
-    }
+    comparison = WorkflowComparison(from_workflow, to_workflow)
+
+    def record(meta):
+        return {key: str(meta.get(key) or "") for key in ("version", "status", "sha256")}
+
+    schema = BUNDLE_ARCHIVE_DIFF_SCHEMA_VERSION if include_archive_digests else BUNDLE_DIFF_SCHEMA_VERSION
+    result = comparison.report(schema, workflow_id, record(from_meta), record(to_meta))
     if include_archive_digests:
         result["from"]["bundle_sha256"] = from_report["bundle_sha256"]
         result["to"]["bundle_sha256"] = to_report["bundle_sha256"]
@@ -363,17 +355,8 @@ def _validate_bundle_workflow(workflow: object) -> None:
 
 def _canonical_json_bytes(value: object, label: str) -> bytes:
     try:
-        raw = (
-            json.dumps(
-                value,
-                ensure_ascii=False,
-                sort_keys=True,
-                indent=2,
-                allow_nan=False,
-            )
-            + "\n"
-        ).encode("utf-8")
-    except (TypeError, ValueError, OverflowError, RecursionError) as error:
+        raw = encode_finite_json(value, label=label, indent=2, compact=False) + b"\n"
+    except ValueError as error:
         raise ValueError(f"{label} must be finite JSON") from error
     limit = MAX_WORKFLOW_ARTIFACT_BYTES if label == "workflow artifact" else MAX_BUNDLE_MEMBER_BYTES
     if len(raw) > limit:
@@ -461,19 +444,8 @@ def _workflow_has_absolute_local_source_path(workflow: Dict[str, object]) -> boo
     nodes = workflow.get("nodes")
     if not isinstance(nodes, list):
         return False
-    for node in nodes:
-        if not isinstance(node, dict):
-            continue
-        metadata = node.get("metadata")
-        if not isinstance(metadata, dict):
-            continue
-        source = metadata.get("source")
-        if not isinstance(source, dict):
-            continue
-        reference = source.get("file")
-        if isinstance(reference, str) and _is_absolute_local_source_path(reference):
-            return True
-    return False
+    references = (node_source(node).get("file") for node in nodes if isinstance(node, dict))
+    return any(isinstance(ref, str) and _is_absolute_local_source_path(ref) for ref in references)
 
 
 def _is_absolute_local_source_path(reference: str) -> bool:

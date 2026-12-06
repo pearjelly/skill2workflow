@@ -1,15 +1,10 @@
 import json
-import threading
-from contextlib import redirect_stdout
-from http.server import BaseHTTPRequestHandler
-from tests.http_fixtures import HTTPServer
-from io import StringIO
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from skill2workflow.cli import main
+from tests.support.cli import invoke_cli
+from tests.support.http import authenticated_peer, json_peer
 from skill2workflow.service_client import (
     ServiceActionError,
     fetch_workflow_explanation,
@@ -20,177 +15,60 @@ from skill2workflow.service_client import (
 AUTH_TOKEN = "explain-client-test-token-0123456789abcdef"
 
 
+def _workflow_command(command):
+    return invoke_cli(
+        command, "workflow_private", "--version", "0.1.0",
+        "--service-url", "https://service.example", "--auth-token-file", "/private/token",
+    )
+
+
 class WorkflowExplanationClientTests(TestCase):
     def test_cli_service_workflow_explain_uses_versioned_remote_read(self):
-        stdout = StringIO()
         expected = _explanation()
-        with patch(
-            "skill2workflow.cli.fetch_workflow_explanation",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-workflow-explain",
-                        "workflow_private",
-                        "--version",
-                        "0.1.0",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        "/private/token",
-                    ]
-                )
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
+        with patch("skill2workflow.cli.fetch_workflow_explanation", return_value=expected) as fetch:
+            result = _workflow_command("service-workflow-explain")
+        self.assertEqual((result.status, result.stderr), (0, ""))
+        self.assertEqual(json.loads(result.stdout), expected)
         fetch.assert_called_once_with(
-            "https://service.example",
-            Path("/private/token"),
-            "workflow_private",
-            "0.1.0",
+            "https://service.example", Path("/private/token"), "workflow_private", "0.1.0",
         )
 
     def test_fetch_workflow_explanation_uses_authenticated_value_free_route(self):
-        observed = {}
-        expected = _explanation()
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                observed["path"] = self.path
-                observed["authorization"] = self.headers.get("Authorization")
-                observed["content_length"] = self.headers.get("Content-Length", "0")
-                payload = json.dumps(expected).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            result = fetch_workflow_explanation(
-                f"http://127.0.0.1:{server.server_port}",
-                token_file,
-                "workflow_private",
-                "0.1.0",
-            )
-            thread.join(timeout=2)
-            server.server_close()
-
+        observed, expected = {}, _explanation()
+        fields = ("path", "authorization", "content_length")
+        with authenticated_peer(json_peer("GET", expected, observed=observed, fields=fields), AUTH_TOKEN) as (url, token):
+            result = fetch_workflow_explanation(url, token, "workflow_private", "0.1.0")
         self.assertEqual(result, expected)
-        self.assertEqual(
-            observed["path"],
-            "/api/v1/workflow-explanations/workflow_private/0.1.0",
-        )
+        self.assertEqual(observed["path"], "/api/v1/workflow-explanations/workflow_private/0.1.0")
         self.assertEqual(observed["authorization"], f"Bearer {AUTH_TOKEN}")
-        self.assertEqual(observed["content_length"], "0")
+        self.assertIn(observed["content_length"], (None, "0"))
 
     def test_fetch_workflow_explanation_rejects_unexpected_contract(self):
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                payload = json.dumps({"schema_version": "wrong"}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        with authenticated_peer(json_peer("GET", {"schema_version": "wrong"}), AUTH_TOKEN) as (url, token):
             with self.assertRaises(ServiceActionError):
-                fetch_workflow_explanation(
-                    f"http://127.0.0.1:{server.server_port}",
-                    token_file,
-                    "workflow_private",
-                    "0.1.0",
-                )
-            thread.join(timeout=2)
-            server.server_close()
+                fetch_workflow_explanation(url, token, "workflow_private", "0.1.0")
 
     def test_fetch_workflow_preflight_posts_value_free_input_envelope(self):
-        observed = {}
-        expected = _preflight()
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                observed["path"] = self.path
-                observed["authorization"] = self.headers.get("Authorization")
-                observed["body"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                payload = json.dumps(expected).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def log_message(self, *_args):
-                return
-
-        with TemporaryDirectory() as tmp:
-            token_file = Path(tmp) / "token"
-            token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-            token_file.chmod(0o600)
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
+        observed, expected = {}, _preflight()
+        fields = ("path", "authorization", "body")
+        with authenticated_peer(json_peer("POST", expected, observed=observed, fields=fields), AUTH_TOKEN) as (url, token):
             result = fetch_workflow_preflight(
-                f"http://127.0.0.1:{server.server_port}",
-                token_file,
-                "workflow_private",
-                "0.1.0",
-                input_value={"customer_id": "secret"},
-                input_present=True,
+                url, token, "workflow_private", "0.1.0", input_value={"customer_id": "secret"}, input_present=True,
             )
-            thread.join(timeout=2)
-            server.server_close()
-
         self.assertEqual(result, expected)
         self.assertEqual(observed["path"], "/api/v1/workflow-preflights/workflow_private/0.1.0")
         self.assertEqual(observed["authorization"], f"Bearer {AUTH_TOKEN}")
         self.assertEqual(observed["body"], {"input": {"customer_id": "secret"}})
 
     def test_cli_service_workflow_preflight_uses_optional_input(self):
-        stdout = StringIO()
         expected = _preflight()
         with patch("skill2workflow.cli.fetch_workflow_preflight", return_value=expected) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main([
-                    "service-workflow-preflight",
-                    "workflow_private",
-                    "--version",
-                    "0.1.0",
-                    "--service-url",
-                    "https://service.example",
-                    "--auth-token-file",
-                    "/private/token",
-                ])
-        self.assertEqual(exit_code, 0)
+            result = _workflow_command("service-workflow-preflight")
+        self.assertEqual((result.status, result.stderr), (0, ""))
+        self.assertEqual(json.loads(result.stdout), expected)
         fetch.assert_called_once_with(
-            "https://service.example",
-            Path("/private/token"),
-            "workflow_private",
-            "0.1.0",
-            input_value=None,
-            input_present=False,
+            "https://service.example", Path("/private/token"), "workflow_private", "0.1.0",
+            input_value=None, input_present=False,
         )
 
 

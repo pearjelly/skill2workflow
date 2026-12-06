@@ -779,7 +779,7 @@ and copy-on-write retention rebuilds the retained chain after intentional row
 deletion.
 
 **Evidence:** [`docs/audit-integrity.md`](../audit-integrity.md) and
-[`schemas/audit-integrity-0.1.0.schema.json`](../../schemas/audit-integrity-0.1.0.schema.json)
+[`schemas/audit-integrity-0.1.0.schema.json`](../reference.md#standalone-json-schemas "audit-integrity-0.1.0.schema.json")
 define the result contract, operator boundary, and exclusions. Storage,
 backup, retention, CLI, documentation, and full-suite tests cover valid chains,
 tampering, legacy upgrade, backup/restore preservation, and compact failure
@@ -1031,7 +1031,7 @@ is explicitly completed and reviewed.
   missing, or ambiguous alias target fails before registry or audit mutation.
 
 **Evidence:** [`docs/workflow-releases.md`](../workflow-releases.md) and
-  [`schemas/workflow-diff-0.1.0.schema.json`](../../schemas/workflow-diff-0.1.0.schema.json)
+  [`schemas/workflow-diff-0.1.0.schema.json`](../reference.md#standalone-json-schemas "workflow-diff-0.1.0.schema.json")
   define the machine-readable review contract. Control-plane and CLI tests
   cover structural redaction, checksum-guarded reads, successful CAS
   promotion, stale-precondition rejection, and alias preservation.
@@ -1196,7 +1196,7 @@ control audit counts and reports missing, duplicate, or unexpected event types
 without workflow or business values.
 
 **Evidence:** [`docs/run-audit-consistency.md`](../run-audit-consistency.md)
-and [`schemas/run-audit-report-0.1.0.schema.json`](../../schemas/run-audit-report-0.1.0.schema.json)
+and [`schemas/run-audit-report-0.1.0.schema.json`](../reference.md#standalone-json-schemas "run-audit-report-0.1.0.schema.json")
 define the report, 256-run/64-type bounds, and explicit cross-database
 diagnostic boundary. Control-plane, CLI, schema, documentation, package, and
 full-suite tests cover all-or-nothing audit emission, missing/duplicate
@@ -2957,7 +2957,7 @@ details.
 **Evidence:** Backup and CLI tests cover newest-set ordering, invalid-set
 reporting, fixed limit validation, owner-only boundaries, and the JSON contract.
 The operator guide, stability contract, README, changelog, package smoke, and
-[`schemas/state-backup-list-0.1.0.schema.json`](../../schemas/state-backup-list-0.1.0.schema.json)
+[`schemas/state-backup-list-0.1.0.schema.json`](../reference.md#standalone-json-schemas "state-backup-list-0.1.0.schema.json")
 record the same 1-1000 boundary and no-mutation semantics.
 
 **Safety boundary:** This is a local read-only inventory. It does not delete,
@@ -4716,7 +4716,7 @@ mapping status. It never invokes a connector, resolves a credential, writes
 state, or copies trigger values.
 
 **Evidence:** [`docs/workflow-preflight.md`](../workflow-preflight.md) and
-[`schemas/workflow-preflight-0.1.0.schema.json`](../../schemas/workflow-preflight-0.1.0.schema.json)
+[`schemas/workflow-preflight-0.1.0.schema.json`](../reference.md#standalone-json-schemas "workflow-preflight-0.1.0.schema.json")
 define the local/remote request and response contracts. Builder, CLI, service,
 client, telemetry, package-smoke, documentation, and full-suite tests cover
 determinism, missing mappings, input-schema errors, authentication, bounds,

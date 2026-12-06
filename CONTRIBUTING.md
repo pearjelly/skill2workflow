@@ -401,6 +401,9 @@ npm run build --prefix web
 The release artifact job checks for generated-file drift and qualifies the
 installed workspace. For the browser and CLI export round trip, see the
 [installed workspace guide](docs/installed-ui.md).
+Use the [standalone contract export](docs/reference.md#standalone-json-schemas)
+to inspect versioned response schemas. Run `python scripts/export_contracts.py`
+to refresh the tracked contract fingerprints after an intentional model change.
 
 Documentation tests protect the product/safety boundary and real, bounded
 navigation paths, not one exact README phrase or the position of community

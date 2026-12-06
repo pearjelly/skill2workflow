@@ -24,7 +24,7 @@ skill2workflow audit-consistency \
 ```
 
 The command prints the `skill2workflow-run-audit-report-0.1.0` contract from
-[`schemas/run-audit-report-0.1.0.schema.json`](../schemas/run-audit-report-0.1.0.schema.json).
+[`schemas/run-audit-report-0.1.0.schema.json`](reference.md#standalone-json-schemas "run-audit-report-0.1.0.schema.json").
 It is bounded to 256 runs and 64 event-type counters per run. Global inspection
 counts the durable run rows/files and reads only the newest 256 summaries; it
 does not load the complete run history into memory. A `--run-id` inspection

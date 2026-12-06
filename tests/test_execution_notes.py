@@ -13,6 +13,7 @@ from skill2workflow.cli import main
 from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.executor import LocalExecutor
 from skill2workflow.parser import parse_skill_text
+from tests.support.schemas import load_schema
 from tests.test_explain import _workflow
 
 
@@ -33,7 +34,7 @@ Never deliver before approval.
 
 class ExecutionNotesTests(TestCase):
     def test_control_nodes_have_executable_notes_and_schema_valid_behavior(self):
-        schema = json.loads((Path(__file__).resolve().parents[1] / "schemas/workflow-explanation-page-0.1.0.schema.json").read_bytes())
+        schema = load_schema("workflow-explanation-page-0.1.0.schema.json")
         behavior_schema = schema["$defs"]["node"]["properties"]["behavior"]
         self.assertEqual(set(behavior_schema) - {"type", "title"}, {"enum"})
         self.assertEqual(behavior_schema.get("type", "string"), "string")

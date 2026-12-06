@@ -14,7 +14,7 @@ Accept: application/json
 ```
 
 The response follows
-[`schemas/support-bundle-0.1.0.schema.json`](../schemas/support-bundle-0.1.0.schema.json)
+[`schemas/support-bundle-0.1.0.schema.json`](reference.md#standalone-json-schemas "support-bundle-0.1.0.schema.json")
 and is versioned as `skill2workflow-support-bundle-0.1.0`. It contains only:
 
 - service lifecycle, storage backend (`sqlite` or `postgres`), readiness and scheduler lease ownership;

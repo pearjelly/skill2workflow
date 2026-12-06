@@ -10,7 +10,7 @@ import json
 from typing import Collection, Dict, List
 
 from ._json_values import encode_finite_json
-from ._skill_source import recorded_skill_line
+from ._skill_source import node_source, recorded_skill_line
 
 
 Workflow = Dict[str, object]
@@ -28,64 +28,53 @@ def workflow_diff_changes(
 ) -> Dict[str, object]:
     """Return bounded structural changes without copying workflow values."""
 
-    from_meta = from_workflow.get("workflow", {})
-    to_meta = to_workflow.get("workflow", {})
-    workflow_changed = _canonical_without(
-        from_meta, {"id", "version", "status"}
-    ) != _canonical_without(to_meta, {"id", "version", "status"})
-    entry_changed = from_workflow.get("entry") != to_workflow.get("entry")
-    input_schema_changed = _field_changed(from_workflow, to_workflow, "input_schema")
-    policies_changed = _field_changed(from_workflow, to_workflow, "policies")
-    excluded = {
-        "schema_version",
-        "workflow",
-        "entry",
-        "nodes",
-        "edges",
-        "input_schema",
-        "policies",
-    }
-    other_changed = _canonical_without(from_workflow, excluded) != _canonical_without(
-        to_workflow, excluded
-    )
-    node_changes = _named_item_changes(from_workflow.get("nodes"), to_workflow.get("nodes"))
-    edge_changes = _named_item_changes(from_workflow.get("edges"), to_workflow.get("edges"))
-    sections = []
-    for name, changed in (
-        ("workflow", workflow_changed),
-        ("entry", entry_changed),
-        ("input_schema", input_schema_changed),
-        ("policies", policies_changed),
-        ("nodes", bool(node_changes["added"] or node_changes["removed"] or node_changes["changed"])),
-        ("edges", bool(edge_changes["added"] or edge_changes["removed"] or edge_changes["changed"])),
-        ("other", other_changed),
-    ):
-        if changed:
-            sections.append(name)
+    return WorkflowComparison(from_workflow, to_workflow).changes
+
+
+class WorkflowComparison:
+    """Compare structure once, then attach the evidence for each kind of revision."""
+
+    def __init__(self, before: Workflow, after: Workflow):
+        flags = {
+            "workflow": _other_changed(before.get("workflow", {}), after.get("workflow", {}), {"id", "version", "status"}),
+            "entry": before.get("entry") != after.get("entry"),
+            "input_schema": _field_changed(before, after, "input_schema"),
+            "policies": _field_changed(before, after, "policies"),
+        }
+        other = _other_changed(before, after, {"schema_version", "nodes", "edges", *flags})
+        self.nodes = _item_indexes(before, after, "nodes")
+        items = {"nodes": _named_item_changes(*self.nodes),
+                 "edges": _named_item_changes(*_item_indexes(before, after, "edges"))}
+        sections = [section for section, changed in flags.items() if changed]
+        sections.extend(section for section, changes in items.items() if any(changes.values()))
+        if other:
+            sections.append("other")
+        self.changes = {"sections": sections, **{f"{key}_changed": value for key, value in flags.items()},
+                        "other_changed": other, **items}
+
+    def report(self, schema_version, workflow_id, from_record, to_record):
+        return {"schema_version": schema_version, "workflow_id": workflow_id, "from": from_record, "to": to_record,
+                "changed": bool(self.changes["sections"]), "changes": self.changes}
+
+
+def _item_indexes(before, after, field):
+    return _named_item_map(before.get(field)), _named_item_map(after.get(field))
+
+
+def _named_item_changes(before, after):
+    common = before.keys() & after.keys()
     return {
-        "sections": sections,
-        "workflow_changed": workflow_changed,
-        "entry_changed": entry_changed,
-        "input_schema_changed": input_schema_changed,
-        "policies_changed": policies_changed,
-        "other_changed": other_changed,
-        "nodes": node_changes,
-        "edges": edge_changes,
+        "added": sorted(after.keys() - before.keys()),
+        "removed": sorted(before.keys() - after.keys()),
+        "changed": sorted(key for key in common if _other_changed(before[key], after[key], {"id"})),
     }
 
 
-def _named_item_changes(from_value: object, to_value: object) -> Dict[str, List[str]]:
-    from_items = _named_item_map(from_value)
-    to_items = _named_item_map(to_value)
-    added = sorted(set(to_items) - set(from_items))
-    removed = sorted(set(from_items) - set(to_items))
-    changed = sorted(
-        key
-        for key in set(from_items) & set(to_items)
-        if _canonical_without(from_items[key], {"id"})
-        != _canonical_without(to_items[key], {"id"})
-    )
-    return {"added": added, "removed": removed, "changed": changed}
+def _changed_field_names(before, after, known):
+    fields = [key for key in known if _field_changed(before, after, key)]
+    if _other_changed(before, after, known):
+        fields.append("other")
+    return fields
 
 
 def _changed_node_fields(before: dict, after: dict) -> List[str]:
@@ -93,13 +82,10 @@ def _changed_node_fields(before: dict, after: dict) -> List[str]:
     fields = [key for key in _NODE_FIELDS if _field_changed(before, after, key)]
     a, b = before.get("connector"), after.get("connector")
     if isinstance(a, dict) and isinstance(b, dict):
-        fields.extend("connector." + key for key in _CONNECTOR_FIELDS if _field_changed(a, b, key))
-        if _canonical_without(a, _CONNECTOR_FIELDS) != _canonical_without(b, _CONNECTOR_FIELDS):
-            fields.append("connector.other")
+        fields.extend("connector." + key for key in _changed_field_names(a, b, _CONNECTOR_FIELDS))
     elif _field_changed(before, after, "connector"):
         fields.append("connector")
-    known = {"id", "connector", *_NODE_FIELDS}
-    if _canonical_without(before, known) != _canonical_without(after, known):
+    if _other_changed(before, after, {"id", "connector", *_NODE_FIELDS}):
         fields.append("other")
     return fields
 
@@ -115,19 +101,15 @@ def build_draft_diff(before: Workflow, after: Workflow) -> dict:
     workflow_id = before["workflow"]["id"]
     if workflow_id != after["workflow"]["id"]:
         raise ValueError("draft workflow IDs must match")
-    changes = workflow_diff_changes(before, after)
-    old, new = _named_item_map(before["nodes"]), _named_item_map(after["nodes"])
+    comparison = WorkflowComparison(before, after)
 
     def record(draft):
         return {"version": draft["workflow"]["version"], "status": draft["workflow"]["status"],
                 "candidate_checksum": publication_candidate_checksum(draft)}
 
-    report = {
-        "schema_version": DRAFT_DIFF_SCHEMA_VERSION, "workflow_id": workflow_id,
-        "from": record(before), "to": record(after), "changed": bool(changes["sections"]), "changes": changes,
-        "changed_node_fields": [{"id": key, "fields": _changed_node_fields(old[key], new[key])}
-                                for key in changes["nodes"]["changed"]],
-    }
+    report = comparison.report(DRAFT_DIFF_SCHEMA_VERSION, workflow_id, record(before), record(after))
+    report["changed_node_fields"] = [{"id": key, "fields": fields}
+                                     for key, fields in _node_field_rows(comparison.changes, *comparison.nodes)]
     _bounded_diff(_draft_diff_json(report))
     return report
 
@@ -161,9 +143,7 @@ def _http_request_note(old: dict, new: dict) -> str:
     before, after = a.get("request", {}), b.get("request", {})
     fields = []
     if isinstance(before, dict) and isinstance(after, dict):
-        fields = [key for key in _HTTP_REQUEST_FIELDS if _field_changed(before, after, key)]
-        if _canonical_without(before, _HTTP_REQUEST_FIELDS) != _canonical_without(after, _HTTP_REQUEST_FIELDS):
-            fields.append("other")
+        fields = _changed_field_names(before, after, _HTTP_REQUEST_FIELDS)
     return "  HTTP request " + action + (": " + ", ".join(fields) if fields else "")
 
 
@@ -173,16 +153,13 @@ def render_bundle_diff_text(report: dict, before: Workflow, after: Workflow) -> 
 
 def _only_source_location_changed(old: dict, new: dict) -> bool:
     """Both nodes are freshly compiled. Do not hide other metadata changes."""
-    a, b = old.get("metadata"), new.get("metadata")
-    if not isinstance(a, dict) or not isinstance(b, dict):
-        return False
-    x, y = a.get("source"), b.get("source")
+    x, y = node_source(old), node_source(new)
     location = {"file", "line", "section", "index"}
-    return (isinstance(x, dict) and isinstance(y, dict) and x.get("kind") == y.get("kind") == "ordered_step"
+    return (x.get("kind") == y.get("kind") == "ordered_step"
             # A generated fallback and an authored step can have the same ID.
             and (recorded_skill_line(old) is None) == (recorded_skill_line(new) is None)
-            and _canonical_without(a, {"source"}) == _canonical_without(b, {"source"})
-            and _canonical_without(x, location) == _canonical_without(y, location))
+            and not _other_changed(old["metadata"], new["metadata"], {"source"})
+            and not _other_changed(x, y, location))
 
 
 def _skill_line_note(node, workflow, side):
@@ -234,45 +211,35 @@ def _render_diff_text(report: dict, operands, *, bundle: bool, skill_step_counts
         lines.append("Archive bytes: " + ("different" if report["archive_changed"] else "identical"))
     if not bundle and not report["changed"] and report["from"]["candidate_checksum"] != report["to"]["candidate_checksum"]:
         lines.append("Candidate checksums differ: version and node/edge order also count toward publication.")
-    old, new = {}, {}
-    if operands is not None:
-        old, new = (_named_item_map(doc["nodes"]) for doc in operands)
+    old, new = (_named_item_map(doc["nodes"]) for doc in operands) if operands is not None else ({}, {})
     source_review = skill_step_counts is not None
     if source_review:
         for side, count in zip(("Before", "After"), skill_step_counts, strict=False):
             if count == 0:
                 lines.append(f"{side}: no supported ordered steps; compared the generated review step.")
-    if bundle:
-        rows = ((node, _changed_node_fields(old[node], new[node])) for node in changes["nodes"]["changed"])
-    else:
-        rows = ((row["id"], row["fields"]) for row in report["changed_node_fields"])
+    rows = (_node_field_rows(changes, old, new) if bundle else
+            ((row["id"], row["fields"]) for row in report["changed_node_fields"]))
+    for kind, index, side, nodes in (("added", 1, "After", new), ("removed", 0, "Before", old)):
+        for node in changes["nodes"][kind]:
+            lines.append(f"{kind.title()} node {quote(node)}")
+            if source_review and (note := _skill_line_note(nodes[node], operands[index], side)):
+                lines.append(note)
+
     location_only = 0
-    for key, label in (("nodes", "node"), ("edges", "edge")):
-        for kind in ("added", "removed", "changed"):
-            if key == "nodes" and kind == "changed":
-                for node, fields in rows:
-                    if source_review and "metadata" in fields and _only_source_location_changed(old[node], new[node]):
-                        if fields == ["metadata"]:
-                            location_only += 1
-                            continue
-                        fields = ["source location" if field == "metadata" else field for field in fields]
-                    lines.append(f"Changed node {quote(node)}: {', '.join(fields)}")
-                    if source_review:
-                        lines.extend(filter(None, (_skill_line_note(old[node], operands[0], "Before"),
-                                                   _skill_line_note(new[node], operands[1], "After"))))
-                    if operands is not None and "connector.request" in fields:
-                        note = _http_request_note(old[node], new[node])
-                        if note:
-                            lines.append(note)
-            elif source_review and key == "nodes":
-                for node in changes[key][kind]:
-                    lines.append(f"{kind.title()} node {quote(node)}")
-                    note = (_skill_line_note(new[node], operands[1], "After") if kind == "added"
-                            else _skill_line_note(old[node], operands[0], "Before"))
-                    if note:
-                        lines.append(note)
-            else:
-                lines.extend(f"{kind.title()} {label} {quote(item)}" for item in changes[key][kind])
+    for node, fields in rows:
+        if source_review and "metadata" in fields and _only_source_location_changed(old[node], new[node]):
+            if fields == ["metadata"]:
+                location_only += 1
+                continue
+            fields = ["source location" if field == "metadata" else field for field in fields]
+        lines.append(f"Changed node {quote(node)}: {', '.join(fields)}")
+        if source_review:
+            lines.extend(filter(None, (_skill_line_note(old[node], operands[0], "Before"),
+                                       _skill_line_note(new[node], operands[1], "After"))))
+        if operands is not None and "connector.request" in fields and (note := _http_request_note(old[node], new[node])):
+            lines.append(note)
+    for kind in ("added", "removed", "changed"):
+        lines.extend(f"{kind.title()} edge {quote(edge)}" for edge in changes["edges"][kind])
     if location_only:
         lines.append(f"Source-location-only nodes: {location_only} (included in the JSON diff and candidate checksums).")
         if (changes["sections"] == ["nodes"] and not changes["nodes"]["added"] and not changes["nodes"]["removed"]
@@ -281,15 +248,14 @@ def _render_diff_text(report: dict, operands, *, bundle: bool, skill_step_counts
     return _bounded_diff("\n".join(lines) + "\n", "bundle diff text" if bundle else "draft diff")
 
 
+def _node_field_rows(changes, old, new):
+    return ((key, _changed_node_fields(old[key], new[key])) for key in changes["nodes"]["changed"])
+
+
 def _named_item_map(value: object) -> Dict[str, Dict[str, object]]:
     if not isinstance(value, list):
         return {}
-    result: Dict[str, Dict[str, object]] = {}
-    for item in value:
-        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
-            continue
-        result[str(item["id"])] = item
-    return result
+    return {item["id"]: item for item in value if isinstance(item, dict) and isinstance(item.get("id"), str)}
 
 
 def _field_changed(
@@ -300,10 +266,11 @@ def _field_changed(
     return _canonical(from_value[key]) != _canonical(to_value[key])
 
 
-def _canonical_without(value: object, excluded: Collection[str]) -> bytes:
-    if isinstance(value, dict):
-        value = {key: item for key, item in value.items() if key not in excluded}
-    return _canonical(value)
+def _other_changed(before, after, excluded: Collection[str]) -> bool:
+    def remainder(value):
+        return {key: item for key, item in value.items() if key not in excluded} if isinstance(value, dict) else value
+
+    return _canonical(remainder(before)) != _canonical(remainder(after))
 
 
 def _canonical(value: object) -> bytes:

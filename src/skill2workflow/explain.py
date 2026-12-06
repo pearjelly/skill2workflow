@@ -14,6 +14,7 @@ from ._http_target_review import http_review_document
 from ._operator_text import operator_text as _operator_text
 from ._skill_source import recorded_skill_line
 from .compiler import validate_workflow_structured
+from .input_schema import object_fields
 from .review_ir import NodeReview, bound_report, connector_counts, review_safety, workflow_identity
 from .retry_policy import effective_retry_policy
 
@@ -297,49 +298,19 @@ def _edge_explanation(edge: Dict[str, object]) -> Dict[str, object]:
 
 
 def _input_contract(schema: object) -> Dict[str, object]:
-    if not isinstance(schema, dict):
-        return {
-            "present": False,
-            "type": "object",
-            "required": [],
-            "properties": [],
-            "additional_properties": True,
-        }
-    properties = schema.get("properties")
-    if not isinstance(properties, dict):
-        properties = {}
+    properties, required, additional = object_fields(schema)
     if len(properties) > MAX_WORKFLOW_EXPLANATION_INPUT_PROPERTIES:
-        raise ValueError(
-            "workflow explanation supports at most "
-            f"{MAX_WORKFLOW_EXPLANATION_INPUT_PROPERTIES} input properties"
-        )
-    required = schema.get("required")
-    if not isinstance(required, list):
-        required = []
-    required_set = {str(name) for name in required}
+        raise ValueError(f"workflow explanation supports at most {MAX_WORKFLOW_EXPLANATION_INPUT_PROPERTIES} input properties")
+    required = {str(name) for name in required}
     summarized = []
-    for name in sorted(properties):
-        child = properties[name]
-        child_type = child.get("type", "") if isinstance(child, dict) else ""
-        nested = bool(
-            isinstance(child, dict)
-            and (
-                isinstance(child.get("properties"), dict)
-                or isinstance(child.get("items"), dict)
-            )
-        )
-        summarized.append({
-            "name": str(name),
-            "type": str(child_type),
-            "required": str(name) in required_set,
-            "nested": nested,
-        })
+    for name, child in sorted(properties.items()):
+        child = child if isinstance(child, dict) else {}
+        summarized.append({"name": str(name), "type": str(child.get("type", "")), "required": str(name) in required,
+                           "nested": isinstance(child.get("properties"), dict) or isinstance(child.get("items"), dict)})
+    present = isinstance(schema, dict)
     return {
-        "present": True,
-        "type": str(schema.get("type", "object")),
-        "required": sorted(required_set),
-        "properties": summarized,
-        "additional_properties": bool(schema.get("additionalProperties", True)),
+        "present": present, "type": str(schema.get("type", "object")) if present else "object",
+        "required": sorted(required), "properties": summarized, "additional_properties": bool(additional),
     }
 
 

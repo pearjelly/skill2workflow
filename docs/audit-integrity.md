@@ -43,7 +43,7 @@ database is opened by this version; opening it adds the integrity columns and
 seals its existing valid JSON rows in sequence.
 
 The machine-readable contract is
-[`schemas/audit-integrity-0.1.0.schema.json`](../schemas/audit-integrity-0.1.0.schema.json).
+[`schemas/audit-integrity-0.1.0.schema.json`](reference.md#standalone-json-schemas "audit-integrity-0.1.0.schema.json").
 
 ## Backup And Retention
 

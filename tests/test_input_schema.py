@@ -18,6 +18,34 @@ from skill2workflow.input_schema import (
 
 
 class InputSchemaTests(TestCase):
+    def test_nested_contract_errors_keep_diagnostic_order_and_caller_root(self):
+        schema = {"type": "object", "unknown": None, "properties": {
+            "size": {"type": "string", "maxLength": -1, "minLength": 3},
+            "items": {"type": "array", "items": {"type": "integer", "minimum": True}},
+        }, "required": ["absent"], "additionalProperties": 1}
+        root = ["nodes", 2, "form_schema"]
+        errors = validate_input_schema_contract(schema, path=root)
+        self.assertEqual([(issue["code"], issue["path"][len(root):]) for issue in errors], [
+            ("input_schema_keyword_unsupported", ["unknown"]),
+            ("input_schema_keyword_invalid", ["properties", "size", "maxLength"]),
+            ("input_schema_length_range_invalid", ["properties", "size"]),
+            ("input_schema_keyword_invalid", ["properties", "items", "items", "minimum"]),
+            ("input_schema_required_unknown", ["required"]),
+            ("input_schema_additional_properties_invalid", ["additionalProperties"]),
+        ])
+        self.assertTrue(all(issue["path"][:len(root)] == root for issue in errors))
+
+    def test_nested_input_failure_uses_required_then_closed_properties_then_value_order(self):
+        child = {"type": "object", "properties": {"x/y": {"type": "string", "minLength": 2}},
+                 "required": ["x/y"], "additionalProperties": False}
+        schema = {"type": "object", "properties": {"items": {"type": "array", "items": child}}}
+        for value, code, key in (({"z": 1}, "input_required", "x/y"), ({"x/y": 0, "z": 1}, "input_unknown_property", "z"),
+                                 ({"x/y": "a"}, "input_string_too_short", "x/y")):
+            with self.subTest(code=code), self.assertRaises(InputSchemaValidationError) as refused:
+                validate_trigger_input(schema, {"items": [value, {"x/y": False}]})
+            self.assertEqual((refused.exception.code, refused.exception.path), (code, ["input", "items", 0, key]))
+            self.assertIn("/input/items/0/" + key.replace("/", "~1"), str(refused.exception))
+
     def test_nested_form_enum_distinguishes_booleans_from_numbers(self):
         expected = {"checks": [1, {"approved": False}]}
         schema = {"type": "object", "enum": [expected]}

@@ -249,11 +249,11 @@ passing report. Without the option, the command and report are unchanged.
 The same interruption behavior applies to `--require-recurring-dispatch-held`.
 
 The mode confirmation extends only the opt-in matched-workspace response to
-[`skill2workflow-workspace-readiness-0.2.0`](../schemas/workspace-readiness-0.2.0.schema.json).
+[`skill2workflow-workspace-readiness-0.2.0`](reference.md#standalone-json-schemas "workspace-readiness-0.2.0.schema.json").
 It retains the challenge, directory match and operational report, and adds the
 fixed loaded mode. Workspace-only requests retain their `0.1.0` response; the
 ordinary readiness GET is unchanged. The opt-in PostgreSQL audit proof uses
-[workspace readiness 0.3.0](../schemas/workspace-readiness-0.3.0.schema.json)
+[workspace readiness 0.3.0](reference.md#standalone-json-schemas "workspace-readiness-0.3.0.schema.json")
 and includes the checked counts and loaded dispatch mode. Requests still fit the 256-byte bound
 and responses the 16 KiB bound. A successful observation does not freeze a
 process or its supervisor: recheck after every restart, and apply the hold to

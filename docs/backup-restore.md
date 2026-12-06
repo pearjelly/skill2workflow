@@ -70,7 +70,7 @@ JSON remains the default; `--format json` selects it explicitly. Both formats
 use one report and retain the same exit statuses below. Formatting does not
 reread state or change the remote service API.
 
-The local command reuses the [backup-readiness report](../schemas/backup-readiness-0.1.0.schema.json)
+The local command reuses the [backup-readiness report](reference.md#standalone-json-schemas "backup-readiness-0.1.0.schema.json")
 and needs no service URL, token, or network access. Exit `0` with `ready`
 means the preflight checks passed and no current lease was observed. Exit `1`
 with `blocked` and `active_scheduler_lease` means wait for the lease to expire
@@ -130,7 +130,7 @@ entry reports a fixed integrity status, creation time, layout identity, file
 count, workflow-artifact count, and total bytes; it never returns absolute paths,
 workflow contents, credentials, or manifest error details. The command
 is read-only and does not delete, upload, or rewrite backups. Its contract is
-[`schemas/state-backup-list-0.1.0.schema.json`](../schemas/state-backup-list-0.1.0.schema.json).
+[`schemas/state-backup-list-0.1.0.schema.json`](reference.md#standalone-json-schemas "state-backup-list-0.1.0.schema.json").
 
 Before any manual expiration, produce a read-only retention plan. The policy
 requires an explicit UTC cutoff and the minimum number of newest valid backups
@@ -163,7 +163,7 @@ contains no deletion candidates. The output includes a policy digest, fixed
 counts/byte totals, set names, reasons, and no absolute paths or backup
 contents. This command never deletes, renames, uploads, or rewrites a backup.
 Its contracts are [`schemas/backup-retention-policy-0.1.0.schema.json`](../schemas/backup-retention-policy-0.1.0.schema.json)
-and [`schemas/backup-retention-plan-0.1.0.schema.json`](../schemas/backup-retention-plan-0.1.0.schema.json).
+and [`schemas/backup-retention-plan-0.1.0.schema.json`](reference.md#standalone-json-schemas "backup-retention-plan-0.1.0.schema.json").
 
 From a source checkout, prefix each command with `PYTHONPATH=src python3 -m skill2workflow.cli`.
 

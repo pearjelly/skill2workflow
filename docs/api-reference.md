@@ -94,7 +94,7 @@ skill2workflow service-audit-consistency --summary \
 ```
 
 This sends one authenticated, body-free `GET /api/v1/audit-consistency?summary=1`.
-It returns the [run-audit summary](../schemas/run-audit-summary-0.1.0.schema.json)
+It returns the [run-audit summary](reference.md#standalone-json-schemas "run-audit-summary-0.1.0.schema.json")
 within 2 KiB: total and checked runs, runs with differences, and the missing,
 duplicate, and unexpected event counts. It includes no run or workflow IDs.
 `truncated: true` means runs outside the newest 256 were not checked; it makes
@@ -133,7 +133,7 @@ window produces an unavailable response rather than being skipped.
 
 The authenticated request is `GET /api/v1/audit-consistency?page=1`, with
 optional `max_items` (1–32) and `cursor`, and an empty body. It returns the
-[run-audit page](../schemas/run-audit-page-0.1.0.schema.json) contract. This mode
+[run-audit page](reference.md#standalone-json-schemas "run-audit-page-0.1.0.schema.json") contract. This mode
 cannot be combined with `--summary` or `--run-id`, and the client does not fall
 back to an older report. Each request opens a fresh snapshot for its page.
 On historical split SQLite workspaces, the two files have independent snapshots. For complete coverage,
@@ -232,7 +232,7 @@ Authorization: Bearer <token>
 
 The request must have an empty body. `max_items` is 1 through 100. The optional
 filters are exact matches and may occur only once. The response uses
-[`schemas/audit-event-list-0.1.0.schema.json`](../schemas/audit-event-list-0.1.0.schema.json)
+[`schemas/audit-event-list-0.1.0.schema.json`](reference.md#standalone-json-schemas "audit-event-list-0.1.0.schema.json")
 and is capped at 64 KiB. Events are returned in sequence order within each
 page. When `window.truncated` is true, pass the opaque `window.next_cursor`
 back as `cursor` to read the preceding page. The total is the count for the
@@ -328,7 +328,7 @@ skill2workflow service-audit-integrity \
 
 The response reuses
 `skill2workflow-audit-integrity-0.1.0`, defined by
-[`schemas/audit-integrity-0.1.0.schema.json`](../schemas/audit-integrity-0.1.0.schema.json).
+[`schemas/audit-integrity-0.1.0.schema.json`](reference.md#standalone-json-schemas "audit-integrity-0.1.0.schema.json").
 It contains only the status, algorithm, event count, chain head digest, first
 affected sequence, and a fixed reason. It never includes an audit event,
 workflow identifier, run identifier, input, connector response, credential, or
@@ -409,7 +409,7 @@ entries.
 
 Responses use
 `skill2workflow-remote-backup-inventory-page-0.1.0`, defined by
-[`schemas/remote-backup-inventory-page-0.1.0.schema.json`](../schemas/remote-backup-inventory-page-0.1.0.schema.json).
+[`schemas/remote-backup-inventory-page-0.1.0.schema.json`](reference.md#standalone-json-schemas "remote-backup-inventory-page-0.1.0.schema.json").
 Each entry contains only verification status, creation time, state layout,
 workflow-artifact count, file count, and total bytes. Backup names, paths,
 manifest contents, workflow values, credentials, and database rows are never
@@ -487,7 +487,7 @@ standby.
 
 Responses use
 `skill2workflow-remote-backup-inventory-0.1.0`, defined by
-[`schemas/remote-backup-inventory-0.1.0.schema.json`](../schemas/remote-backup-inventory-0.1.0.schema.json).
+[`schemas/remote-backup-inventory-0.1.0.schema.json`](reference.md#standalone-json-schemas "remote-backup-inventory-0.1.0.schema.json").
 Each returned entry contains only:
 
 - `status`: `valid` or `invalid` after manifest, checksum, SQLite, and artifact
@@ -578,7 +578,7 @@ skill2workflow service-backup-readiness \
 
 Responses use
 `skill2workflow-backup-readiness-0.1.0`, defined by
-[`schemas/backup-readiness-0.1.0.schema.json`](../schemas/backup-readiness-0.1.0.schema.json).
+[`schemas/backup-readiness-0.1.0.schema.json`](reference.md#standalone-json-schemas "backup-readiness-0.1.0.schema.json").
 The report contains only:
 
 - current/legacy SQLite layout identity and the fixed database count;
@@ -657,7 +657,7 @@ skill2workflow service-backup-retention-plan \
 ### Fixed contract
 
 Responses use `skill2workflow-remote-backup-retention-plan-0.1.0`, defined by
-[`schemas/remote-backup-retention-plan-0.1.0.schema.json`](../schemas/remote-backup-retention-plan-0.1.0.schema.json).
+[`schemas/remote-backup-retention-plan-0.1.0.schema.json`](reference.md#standalone-json-schemas "remote-backup-retention-plan-0.1.0.schema.json").
 The policy is normalized by the same implementation used by local
 `backup-retention-plan`; its SHA-256 digest, cutoff, and minimum-valid-backup
 floor are returned so an approval record can bind to the exact policy.
@@ -733,7 +733,7 @@ skill2workflow service-operational-readiness \
 ### Fixed contract
 
 Responses use `skill2workflow-operational-readiness-0.1.0`, defined by
-[`schemas/operational-readiness-0.1.0.schema.json`](../schemas/operational-readiness-0.1.0.schema.json).
+[`schemas/operational-readiness-0.1.0.schema.json`](reference.md#standalone-json-schemas "operational-readiness-0.1.0.schema.json").
 The report contains only:
 
 - service lifecycle, readiness, SQLite layout, and lease ownership;
@@ -827,7 +827,7 @@ skill2workflow service-retention-readiness \
 ### Fixed contract
 
 Responses use `skill2workflow-retention-readiness-0.1.0`, defined by
-[`schemas/retention-readiness-0.1.0.schema.json`](../schemas/retention-readiness-0.1.0.schema.json).
+[`schemas/retention-readiness-0.1.0.schema.json`](reference.md#standalone-json-schemas "retention-readiness-0.1.0.schema.json").
 The policy is normalized by the same implementation used by local
 `state-retention-plan`; its SHA-256 digest and normalized UTC cutoff are
 returned so an approval record can bind to the exact policy.
@@ -904,7 +904,7 @@ skill2workflow service-runtime-info \
 ### Fixed contract
 
 Responses use `skill2workflow-runtime-info-0.1.0`, defined by
-[`schemas/runtime-info-0.1.0.schema.json`](../schemas/runtime-info-0.1.0.schema.json).
+[`schemas/runtime-info-0.1.0.schema.json`](reference.md#standalone-json-schemas "runtime-info-0.1.0.schema.json").
 The report contains only:
 
 - package, service-config, Workflow DSL, and compatibility-line versions;
@@ -993,7 +993,7 @@ receipt. The identifier does not change the action response.
 
 `schedule_id` is limited to 128 letters, numbers, `_`, `-`, and `.`. The
 service must be ready before a mutation is accepted. The response is the
-fixed [`recurring-schedule-action-0.1.0`](../schemas/recurring-schedule-action-0.1.0.schema.json)
+fixed [`recurring-schedule-action-0.1.0`](reference.md#standalone-json-schemas "recurring-schedule-action-0.1.0.schema.json")
 contract:
 
 ```json
@@ -1122,7 +1122,7 @@ POST /api/v1/recurring-schedules
 ```
 
 The response is the fixed redacted
-[`recurring-schedule-create-0.1.0`](../schemas/recurring-schedule-create-0.1.0.schema.json)
+[`recurring-schedule-create-0.1.0`](reference.md#standalone-json-schemas "recurring-schedule-create-0.1.0.schema.json")
 contract. It returns scheduling metadata and a `created` flag, but never
 returns trigger input, the source, or the idempotency-key prefix:
 
@@ -1233,7 +1233,7 @@ A stale revision prevents retirement even if the cursor has not moved; a
 tombstone still makes a retry a no-op after retirement.
 
 The successful response is the fixed redacted
-[`recurring-schedule-delete-0.1.0`](../schemas/recurring-schedule-delete-0.1.0.schema.json)
+[`recurring-schedule-delete-0.1.0`](reference.md#standalone-json-schemas "recurring-schedule-delete-0.1.0.schema.json")
 contract:
 
 ```json
@@ -1330,7 +1330,7 @@ cursor.
 
 Responses use
 `skill2workflow-recurring-schedule-dispatch-page-0.1.0`, defined by
-[`schemas/recurring-schedule-dispatch-page-0.1.0.schema.json`](../schemas/recurring-schedule-dispatch-page-0.1.0.schema.json).
+[`schemas/recurring-schedule-dispatch-page-0.1.0.schema.json`](reference.md#standalone-json-schemas "recurring-schedule-dispatch-page-0.1.0.schema.json").
 Each response contains the same redacted dispatch fields as the compatibility
 tail, aggregate status counts, and a fixed `max_items`/`has_more`/`next_cursor`
 window. `max_items` is bounded from 1 through 100 and the response is capped
@@ -1421,7 +1421,7 @@ skill2workflow service-recurring-dispatch-review-get \
 ### Contract and safety boundary
 
 Responses use
-[`recurring-schedule-dispatch-review-0.1.0.schema.json`](../schemas/recurring-schedule-dispatch-review-0.1.0.schema.json).
+[`recurring-schedule-dispatch-review-0.1.0.schema.json`](reference.md#standalone-json-schemas "recurring-schedule-dispatch-review-0.1.0.schema.json").
 They expose only dispatch/schedule identifiers, scheduling timestamps, the
 fixed uncertain status, the supplied outcome, the review timestamp, and an
 idempotency `changed` flag. Raw trigger input, connector payloads, credentials,
@@ -1453,7 +1453,7 @@ skill2workflow service-recurring-dispatch-find-run dispatch_0123456789abcdef \
 
 The client sends only authenticated
 `GET /api/v1/recurring-schedule-dispatches/{dispatch_id}/run` with no body or
-query. The [run review](../schemas/recurring-dispatch-run-review-0.1.0.schema.json)
+query. The [run review](reference.md#standalone-json-schemas "recurring-dispatch-run-review-0.1.0.schema.json")
 contains the dispatch ID and the exact bound run's ID, workflow and current
 persisted status. No input, idempotency key, fingerprint, or provider data is
 returned. The lookup uses the request recorded at claim time, not the current
@@ -1527,7 +1527,7 @@ skill2workflow service-recurring-dispatches \
 
 Successful responses use
 `skill2workflow-recurring-schedule-dispatch-list-0.1.0`, defined by
-[`schemas/recurring-schedule-dispatch-list-0.1.0.schema.json`](../schemas/recurring-schedule-dispatch-list-0.1.0.schema.json).
+[`schemas/recurring-schedule-dispatch-list-0.1.0.schema.json`](reference.md#standalone-json-schemas "recurring-schedule-dispatch-list-0.1.0.schema.json").
 The projection contains fixed status counts, a chronological bounded window,
 and compact dispatch metadata: dispatch ID, schedule ID, scheduled time,
 status, coalesced occurrence count, run/trigger IDs, a sanitized error type,
@@ -1587,7 +1587,7 @@ Authorization: Bearer <service-ingress-token>
 ```
 
 The response follows
-[`schemas/recurring-schedule-list-0.1.0.schema.json`](../schemas/recurring-schedule-list-0.1.0.schema.json)
+[`schemas/recurring-schedule-list-0.1.0.schema.json`](reference.md#standalone-json-schemas "recurring-schedule-list-0.1.0.schema.json")
 and is versioned as `skill2workflow-recurring-schedule-list-0.1.0`. It contains
 at most the latest 100 recurring definitions, fixed active/disabled counts,
 workflow references, interval and missed-run policy, next scheduled time, and
@@ -1673,7 +1673,7 @@ patch, but an ordinary patch leaving the schedule enabled returns `400`.
 
 The response is the fixed redacted contract
 `skill2workflow-recurring-schedule-patch-0.1.0`, described by
-[`schemas/recurring-schedule-patch-0.1.0.schema.json`](../schemas/recurring-schedule-patch-0.1.0.schema.json).
+[`schemas/recurring-schedule-patch-0.1.0.schema.json`](reference.md#standalone-json-schemas "recurring-schedule-patch-0.1.0.schema.json").
 It never includes trigger input, idempotency prefixes, or audit payloads.
 
 For an ordinary patch, the installed CLI accepts a JSON object containing only
@@ -1749,7 +1749,7 @@ skill2workflow service-recurring-schedule-get schedule_hourly_report \
 
 This is an authenticated, read-only `GET /api/v1/recurring-schedules/{schedule_id}`.
 It accepts no body or query parameters and returns a
-[bounded edit-state report](../schemas/recurring-schedule-edit-state-0.1.0.schema.json)
+[bounded edit-state report](reference.md#standalone-json-schemas "recurring-schedule-edit-state-0.1.0.schema.json")
 of at most 16 KiB from one SQLite snapshot, with `Cache-Control: no-store`.
 It does not require the scheduler lease, append audit events, or return
 trigger input or the key prefix. A missing or retired schedule returns `404`.
@@ -1821,7 +1821,7 @@ include `schedule.enabled` explicitly to avoid accidentally re-enabling a
 disabled schedule.
 
 The response is the fixed redacted
-[`recurring-schedule-update-0.1.0`](../schemas/recurring-schedule-update-0.1.0.schema.json)
+[`recurring-schedule-update-0.1.0`](reference.md#standalone-json-schemas "recurring-schedule-update-0.1.0.schema.json")
 contract. It returns scheduling metadata and `changed`, but never trigger
 input, the derived source, or the idempotency-key prefix. A matching request
 that leaves the definition unchanged returns `200` with `changed: false`.
@@ -1899,7 +1899,7 @@ skill2workflow service-recurring-schedule-update-receipt "$operation_id" \
 
 The authenticated `GET /api/v1/recurring-schedule-update-receipts/{operation_id}`
 requires an empty request (no body or query) and returns the
-[fixed receipt](../schemas/recurring-schedule-update-receipt-0.1.0.schema.json)
+[fixed receipt](reference.md#standalone-json-schemas "recurring-schedule-update-receipt-0.1.0.schema.json")
 with a 4 KiB limit and `Cache-Control: no-store`. It reads no definitions,
 adds no audit event, and does not require the scheduler lease. The receipt
 records the schedule ID, previous and resulting revisions, `changed`, and a
@@ -2078,7 +2078,7 @@ skill2workflow service-trigger workflow_approval_flow \
 
 The authenticated `POST /api/v1/trigger-run-reviews/<workflow_id>/<version-or-alias>`
 accepts the same bounded request body as receipt lookup. A successful response
-is a [run review](../schemas/trigger-run-review-0.1.0.schema.json): the run ID,
+is a [run review](reference.md#standalone-json-schemas "trigger-run-review-0.1.0.schema.json"): the run ID,
 resolved workflow identity, and its **current persisted status**. This is
 evidence that the exact request has a saved run, not a reconstructed receipt
 or proof that a connector or business action succeeded. Use the run ID to
@@ -2400,7 +2400,7 @@ unavailable or unverifiable artifacts return `503`.
 The response is exactly the existing
 `skill2workflow-workflow-diff-0.1.0` contract documented in
 [`workflow-releases.md`](workflow-releases.md) and
-[`schemas/workflow-diff-0.1.0.schema.json`](../schemas/workflow-diff-0.1.0.schema.json).
+[`schemas/workflow-diff-0.1.0.schema.json`](reference.md#standalone-json-schemas "workflow-diff-0.1.0.schema.json").
 It contains no titles, descriptions, connector requests, input values,
 credentials, artifact paths, or arbitrary field values.
 
@@ -2709,7 +2709,7 @@ command exits nonzero if blocked; it neither publishes nor starts a run.
 On the same endpoint, the opt-in request has exactly `workflow`,
 `"report_version": "0.2.0"` and optional `input` (a JSON object). The original
 envelope and report remain the default. The new
-[`skill2workflow-workflow-release-preflight-0.2.0` schema](../schemas/workflow-release-preflight-0.2.0.schema.json)
+[`skill2workflow-workflow-release-preflight-0.2.0` schema](reference.md#standalone-json-schemas "workflow-release-preflight-0.2.0.schema.json")
 contains `candidate_checksum` and a nested 0.3.0 request preflight. Its
 `workflow.status` is always `draft`: it describes submitted data, not a
 registry record. The checksum covers the Workflow DSL normalized to published

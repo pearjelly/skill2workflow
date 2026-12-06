@@ -1,4 +1,4 @@
-"""Export the same OpenAPI document served by the installed runtime."""
+"""Export versioned JSON Schemas and the installed runtime's OpenAPI document."""
 import argparse
 import hashlib
 import json
@@ -19,6 +19,9 @@ from skill2workflow.domain.retention import BackupPolicy, LegacyPolicy, Cancella
 from pydantic import TypeAdapter
 
 WORKFLOW_VERSIONS = ("0.1.0", "0.2.0", "0.3.0")
+SCHEMA_DIRECTORY = ROOT / "schemas"
+# Retain the stable repository path used by offline snapshot consumers.
+SNAPSHOT_SCHEMA = "control-snapshot-0.1.0.schema.json"
 
 
 def standalone(schema, filename, title):
@@ -90,19 +93,8 @@ def workspace_catalog():
     return {"examples": EXAMPLE_WORKFLOW_NAMES, "nodeTypes": node_types}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true")
-    parser.add_argument("--openapi", metavar="PATH", type=Path, help="Write just the current OpenAPI document")
-    parser.add_argument("--workspace-catalog", action="store_true", help="Print the browser's versioned node types and examples")
-    args = parser.parse_args()
-    if args.workspace_catalog:
-        print(json.dumps(workspace_catalog()))
-        return 0
-    if args.openapi is not None:
-        args.openapi.write_bytes(openapi_bytes())
-        return 0
-    schemas = responses()
+def checkout_projections(response_schemas):
+    schemas = {SNAPSHOT_SCHEMA: response_schemas[SNAPSHOT_SCHEMA]}
     schemas.update(retention_schemas())
     schemas.update(recurring_schedule_schemas())
     schemas["state-backup-manifest-0.1.0.schema.json"] = backup_schema()
@@ -112,23 +104,55 @@ def main():
     for version in WORKFLOW_VERSIONS:
         name = "workflow.schema.json" if version == "0.1.0" else f"workflow-{version}.schema.json"
         schemas[name] = workflow_schema(version)
-    def write_or_check(filename, schema):
-        path = ROOT / "schemas" / filename
-        content = json.dumps(schema, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-        if args.check:
-            return path.is_file() and path.read_text(encoding="utf-8") == content
-        path.write_text(content, encoding="utf-8")
-        return True
+    return schemas
 
-    if not all(write_or_check(name, value) for name, value in schemas.items()):
-        return 1
+
+def schema_bytes(document):
+    return (json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def standalone_files(projected, response_schemas):
+    files = {path.name: path.read_bytes() for path in SCHEMA_DIRECTORY.glob("*.schema.json")}
+    files.update({name: schema_bytes(schema) for name, schema in response_schemas.items()})
+    files.update(projected)
+    return files
+
+
+def digest(payload):
+    return (hashlib.sha256(payload).hexdigest() + "\n").encode("ascii")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--openapi", metavar="PATH", type=Path, help="Write just the current OpenAPI document")
+    parser.add_argument("--workspace-catalog", action="store_true", help="Print the browser's versioned node types and examples")
+    parser.add_argument("--output-directory", type=Path, help="Export all standalone contracts and OpenAPI to this directory")
+    args = parser.parse_args()
+    if args.workspace_catalog:
+        print(json.dumps(workspace_catalog()))
+        return 0
+    if args.openapi is not None:
+        args.openapi.write_bytes(openapi_bytes())
+        return 0
+    response_schemas = responses()
+    checkout = {name: schema_bytes(schema) for name, schema in checkout_projections(response_schemas).items()}
+    files = standalone_files(checkout, response_schemas)
+    inventory = "".join(f"{hashlib.sha256(payload).hexdigest()}  {name}\n" for name, payload in sorted(files.items()))
     wire = openapi_bytes()
-    digest = hashlib.sha256(wire).hexdigest() + "\n"
-    fingerprint = ROOT / "schemas/openapi.sha256"
+    metadata = {"openapi.sha256": digest(wire), "standalone.sha256": digest(inventory.encode("utf-8"))}
     if args.check:
-        return 0 if fingerprint.is_file() and fingerprint.read_text(encoding="ascii") == digest else 1
-    fingerprint.write_text(digest, encoding="ascii")
-    (ROOT / "schemas/openapi.json").write_bytes(wire)
+        for name, payload in sorted((checkout | metadata).items()):
+            path = SCHEMA_DIRECTORY / name
+            if not path.is_file() or path.read_bytes() != payload:
+                print(f"contract export is out of date: {path.relative_to(ROOT)}", file=sys.stderr)
+                return 1
+        return 0
+    directory = args.output_directory or SCHEMA_DIRECTORY
+    directory.mkdir(parents=True, exist_ok=True)
+    selected = files if args.output_directory is not None else checkout
+    for name, payload in (selected | metadata | {"openapi.json": wire}).items():
+        (directory / name).write_bytes(payload)
     return 0
 
 

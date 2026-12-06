@@ -279,7 +279,7 @@ skill2workflow service-resume run_example \
 The lookup requires the waiting sequence and performs one authenticated,
 read-only run-detail request. It never submits a decision, repairs audit
 records, or executes a node. The fixed
-[approval outcome report](../schemas/approval-outcome-0.1.0.schema.json) contains
+[approval outcome report](reference.md#standalone-json-schemas "approval-outcome-0.1.0.schema.json") contains
 only the run ID, event ordinals, and the recorded decision if found:
 
 - `recorded` (exit `0`): the exact waiting event is followed by the requested decision.

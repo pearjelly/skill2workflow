@@ -48,7 +48,8 @@ from .triggers import (
     trigger_run_context,
     valid_trigger_run_review,
 )
-from .workflow_diff import workflow_diff_changes
+from .workflow_diff import WorkflowComparison
+from .workflow_diff import workflow_diff_changes as workflow_diff_changes
 
 
 Workflow = Dict[str, object]
@@ -502,15 +503,9 @@ class LocalControlPlane:
         to_record = self._workflow_record(workflow_id, to_version)
         from_workflow = self._read_recorded_workflow(from_record, workflow_id, from_version)
         to_workflow = self._read_recorded_workflow(to_record, workflow_id, to_version)
-        changes = workflow_diff_changes(from_workflow, to_workflow)
-        return {
-            "schema_version": WORKFLOW_DIFF_SCHEMA_VERSION,
-            "workflow_id": str(workflow_id),
-            "from": _workflow_diff_record(from_record),
-            "to": _workflow_diff_record(to_record),
-            "changed": bool(changes["sections"]),
-            "changes": changes,
-        }
+        comparison = WorkflowComparison(from_workflow, to_workflow)
+        return comparison.report(WORKFLOW_DIFF_SCHEMA_VERSION, str(workflow_id),
+                                 _workflow_diff_record(from_record), _workflow_diff_record(to_record))
 
     def get_workflow(self, workflow_id: str, version: str) -> Workflow:
         record = self._workflow_record(workflow_id, version)

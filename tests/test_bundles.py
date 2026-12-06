@@ -16,6 +16,7 @@ from skill2workflow.bundles import (
     load_verified_workflow_bundle_with_report,
     verify_workflow_bundle,
 )
+from tests.support.schemas import load_schema
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,7 +50,7 @@ class WorkflowBundleTests(TestCase):
     def test_published_manifest_accepts_each_supported_workflow_dsl(self):
         from jsonschema import Draft202012Validator
         from tests.test_dag_runner import dag
-        validator = Draft202012Validator(json.loads((ROOT / "schemas/workflow-bundle-0.1.0.schema.json").read_bytes()))
+        validator = Draft202012Validator(load_schema("workflow-bundle-0.1.0.schema.json"))
         with TemporaryDirectory() as temporary:
             for version in ("0.1.0", "0.2.0", "0.3.0"):
                 with self.subTest(version=version):

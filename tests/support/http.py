@@ -114,11 +114,11 @@ def json_peer(method, payload, *, status=200, observed=None, raw_body=False, fie
 def send_json(handler, status, value, *, headers=None):
     data = value if isinstance(value, bytes) else json.dumps(value).encode()
     handler.send_response(status)
-    handler.send_header("Content-Type", "application/json")
-    handler.send_header("Cache-Control", "no-store")
-    handler.send_header("Content-Length", str(len(data)))
-    for name, header in (headers or {}).items():
-        handler.send_header(name, header)
+    outgoing = {"Content-Type": "application/json", "Cache-Control": "no-store", "Content-Length": str(len(data))}
+    outgoing.update(headers or {})
+    for name, value in outgoing.items():
+        if value is not None:
+            handler.send_header(name, value)
     handler.end_headers()
     try:
         handler.wfile.write(data)

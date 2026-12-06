@@ -1,14 +1,12 @@
 import json
 import shlex
-import threading
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.dashboard import build_run_detail_from_control
-from tests.http_fixtures import HTTPServer
+from tests.support.http import LoopbackServer, bearer_file, json_peer
 from tests.test_approval_preconditions import _control, _sequence, _service
 from tests.test_approval_review import _invoke
 from tests.test_service import AUTH_TOKEN
@@ -130,45 +128,24 @@ class ServiceApprovalReviewTests(TestCase):
 
     def test_service_detail_rejects_duplicate_json_over_authenticated_get(self):
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            control, _, waiting = _control(root)
-            token = root / "token"
-            token.write_text(AUTH_TOKEN, encoding="utf-8")
-            token.chmod(0o600)
-            valid = json.dumps(build_run_detail_from_control(control, waiting["run_id"])).encode("utf-8")
+            control, _, waiting = _control(Path(tmp))
+            run_id = waiting["run_id"]
+            valid = json.dumps(build_run_detail_from_control(control, run_id)).encode("utf-8")
             ambiguous = b'{"window":{},' + valid[1:]  # A last-wins parser would accept this.
             requests = []
 
-            class Handler(BaseHTTPRequestHandler):
-                def do_GET(self):
-                    requests.append((self.command, self.path, self.headers.get("Authorization")))
-                    body = valid if len(requests) == 1 else ambiguous
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+            def reply(_path):
+                return valid if len(requests) == 1 else ambiguous
 
-                def log_message(self, *args):
-                    pass
-
-            server = HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                url = f"http://127.0.0.1:{server.server_port}"
-                args = _review(waiting["run_id"], url, token, "--format", "json")
+            handler = json_peer("GET", reply, observed=requests, fields=("method", "path", "authorization"))
+            with LoopbackServer(handler) as peer, bearer_file(AUTH_TOKEN) as token:
+                args = _review(run_id, peer.url(), token, "--format", "json")
                 status, output, errors = _invoke(args)
                 self.assertEqual((status, errors), (0, ""))
                 self.assertEqual(json.loads(output)["status"], "ready_for_review")
                 self.assertEqual(_invoke(args), (1, "", "service action unavailable\n"))
-                self.assertEqual(requests, [("GET", f"/runs/{waiting['run_id']}", f"Bearer {AUTH_TOKEN}")] * 2)
-            finally:
-                server.shutdown()
-                server.server_close()
-                thread.join(timeout=5)
-                self.assertFalse(thread.is_alive())
+            expected = {"method": "GET", "path": f"/runs/{run_id}", "authorization": f"Bearer {AUTH_TOKEN}"}
+            self.assertEqual(requests, [expected, expected])
 
     def test_refused_origin_cannot_read_credentials_or_print_embedded_values(self):
         for url in ("https://private-user:private-password@service.example", "http://service.example", "https://service.example/\n"):

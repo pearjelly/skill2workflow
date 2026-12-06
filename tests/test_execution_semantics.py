@@ -1,4 +1,3 @@
-import json
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -10,6 +9,7 @@ from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.dashboard import build_run_detail_from_control
 from skill2workflow.executor import LocalExecutor
+from tests.support.schemas import load_schema
 from tests.support.sqlite import install_run_fixture
 from skill2workflow.parser import parse_skill_text
 from skill2workflow.client.operations import _checked_detail, ServiceActionError
@@ -96,8 +96,7 @@ class ExecutionSemanticsTests(TestCase):
                 self.assertTrue(all(event.get("execution") == "enforced" for event in resumed["events"] if event["node_id"] == gate))
 
     def test_remote_schema_versions_preserve_the_legacy_closed_contract(self):
-        root = Path(__file__).resolve().parents[1] / "schemas"
-        old = json.loads((root / "run-detail-0.1.0.schema.json").read_text())
-        new = json.loads((root / "run-detail-0.2.0.schema.json").read_text())
+        old = load_schema("run-detail-0.1.0.schema.json")
+        new = load_schema("run-detail-0.2.0.schema.json")
         self.assertNotIn("execution", old["$defs"]["overlay"]["properties"])
         self.assertIn("execution", new["$defs"]["overlay"]["properties"])
