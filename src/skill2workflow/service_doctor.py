@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import sqlite3
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Dict, List
 
@@ -12,7 +11,7 @@ from .operational_readiness import _workspace_directory_identity
 from .service import (
     FileBearerTokenAuthenticator,
     ServiceConfig,
-    _http_server,
+    _RuntimeListener,
     _require_private_directory,
     load_service_config,
     validate_service_state_environment,
@@ -156,7 +155,7 @@ def _bind_check(config: ServiceConfig) -> Dict[str, str]:
     try:
         # Use the actual bind and listen behavior, including loopback alias
         # handling and socket reuse, without serving or creating runtime state.
-        with _http_server(config.host, config.port, BaseHTTPRequestHandler):
+        with _RuntimeListener(config.host, config.port).socket:
             pass
     except OSError:
         return _check("bind", "failed", "address_unavailable")

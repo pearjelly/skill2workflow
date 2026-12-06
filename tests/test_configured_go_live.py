@@ -403,7 +403,7 @@ class ConfiguredGoLiveTests(TestCase):
                 state.mkdir(mode=0o700)
 
             with patch('skill2workflow.service.mark_service_state_initialized', side_effect=replace_on_initialization), \
-                    patch('skill2workflow.service._http_server') as listener:
+                    patch('skill2workflow.service.socket.create_server') as listener:
                 with self.assertRaisesRegex(ValueError, '^service state directory changed during startup$'):
                     RuntimeService(config)
             listener.assert_not_called()

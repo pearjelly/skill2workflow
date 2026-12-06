@@ -14,7 +14,7 @@ import sqlite3
 import stat
 import threading
 import time
-from collections import deque
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -74,6 +74,8 @@ ScheduleRunResult = Dict[str, object]
 _SCHEDULE_FIELDS = ("workflow_id", "workflow_version", "status", "enabled", "starts_at", "next_run_at",
                     "interval_seconds", "missed_run_policy", "last_activity_at", "last_scheduled_for",
                     "last_run_id", "last_trigger_id")
+_SCHEDULE_STATUSES = ("active", "pending", "completed", "disabled", "other")
+_DISPATCH_FIELDS = ("dispatch_id", "schedule_id", "scheduled_for", "status", "run_id", "trigger_id", "error_type", "completed_at")
 _CALENDAR_FIELDS = ("cron", "timezone", "jitter_seconds", "concurrency_policy")
 _SCHEDULE_UPSERT = schema.projection_upsert("recurring_schedule_summaries", "schedule_id", (*_SCHEDULE_FIELDS, "updated_at"))
 _CALENDAR_UPSERT = schema.projection_upsert("schedule_calendars", "schedule_id", _CALENDAR_FIELDS)
@@ -147,23 +149,16 @@ class LocalScheduleStore:
         """Stream one-shot schedules into a bounded value-free projection."""
 
         _validate_local_window(max_items, "schedule list limit")
-        selected = []
-        total = 0
-        status_counts = _empty_schedule_status_counts()
-        for schedule in self.definitions():
-            total += 1
-            compact, sort_key = _compact_schedule(schedule, "one_shot")
-            status_counts[_schedule_status_bucket(compact["status"])] += 1
-            item = (sort_key, compact["schedule_id"], "one_shot", compact)
-            if len(selected) < max_items:
-                heapq.heappush(selected, item)
-            elif item[:3] > selected[0][:3]:
-                heapq.heapreplace(selected, item)
-        return {
-            "items": [item[3] for item in sorted(selected, key=lambda value: value[:3])],
-            "total": total,
-            "status_counts": status_counts,
-        }
+        counts = Counter(dict.fromkeys(_SCHEDULE_STATUSES, 0))
+
+        def summaries():
+            for definition in self.definitions():
+                row = _compact_schedule(definition, "one_shot")
+                counts[row["status"] if row["status"] in _SCHEDULE_STATUSES else "other"] += 1
+                yield row
+
+        newest = heapq.nlargest(max_items, summaries(), key=_activity_order)
+        return {"items": newest[::-1], "total": sum(counts.values()), "status_counts": dict(counts)}
 
     def _schedule_path(self, schedule_id: str) -> Path:
         return self.schedules_dir / f"{_safe_schedule_id(schedule_id)}.json"
@@ -217,16 +212,13 @@ class LocalScheduleRunner:
 
         _validate_local_window(max_items, "schedule list limit")
         inventories = [store.list_compact_bounded(max_items) for store in (self.store, self.recurring_store)]
-        items = [item for inventory in inventories for item in inventory["items"]]
-        items.sort(key=lambda item: (str(item["last_activity_at"]), str(item["schedule_id"]), str(item["kind"])))
-        selected = items[-max_items:]
-        total = sum(int(inventory["total"]) for inventory in inventories)
-        status_counts = _empty_schedule_status_counts()
+        rows = (row for inventory in inventories for row in inventory["items"])
+        selected = heapq.nlargest(max_items, rows, key=_activity_order)[::-1]
+        counts = Counter()
         for inventory in inventories:
-            for status, count in inventory["status_counts"].items():
-                status_counts[status] += int(count)
+            counts.update(inventory["status_counts"])
         return status_inventory(LOCAL_SCHEDULE_LIST_SCHEMA_VERSION, "schedules", selected,
-                                total=total, counts=status_counts, limit=max_items)
+                                total=sum(counts.values()), counts=dict(counts), limit=max_items)
 
     def list_dispatches(self, schedule_id: str = "") -> List[Dict[str, object]]:
         return self.recurring_store.list_dispatches(schedule_id=schedule_id)
@@ -292,8 +284,7 @@ class LocalScheduleRunner:
         )
         if not dispatcher.try_acquire(now_epoch=lease_now_epoch):
             raise SchedulerLeaseError("scheduler lease is held by another dispatcher")
-        runs = []
-        skipped = failures = processed = 0
+        one_shot = []
         lease_keeper = _ManualSchedulerLease(dispatcher, lease_now_epoch)
         try:
             lease_keeper.start()
@@ -301,54 +292,35 @@ class LocalScheduleRunner:
             lease_keeper.ensure_owned()
             for schedule in self.list_due_schedules(now_at, max_items=max_items):
                 lease_keeper.ensure_owned()
-                trigger = _trigger_request(schedule)
-                response = self.control_plane.trigger_workflow(trigger)
-                lease_keeper.ensure_owned()
-                updated = copy.deepcopy(schedule)
-                updated_schedule = updated["schedule"]
-                updated_schedule["status"] = "completed"
-                updated_schedule["last_run_at"] = now_at
-                updated_schedule["last_run_id"] = response["run_id"]
-                updated_schedule["last_trigger_id"] = response["trigger_id"]
-                self.store.save(updated)
+                response = self.control_plane.trigger_workflow(_trigger_request(schedule))
+                meta = {**schedule["schedule"], "status": "completed", "last_run_at": now_at,
+                        "last_run_id": response["run_id"], "last_trigger_id": response["trigger_id"]}
+                # Fence the file publication against the same writer that admits lease takeovers.
+                with dispatcher.store._writer() as connection:
+                    lease_keeper.ensure_owned(connection)
+                    self.store.save({**schedule, "schedule": meta})
+                one_shot.append({**response, "schedule_id": str(meta["id"])})
 
-                run = dict(response)
-                run["schedule_id"] = str(schedule["schedule"]["id"])
-                runs.append(run)
-                processed += 1
-
-            remaining = None if max_items is None else max_items - processed
-            if remaining is None or remaining > 0:
+            remaining = None if max_items is None else max_items - len(one_shot)
+            result = _dispatch_result(now_at, [])
+            if remaining != 0:
                 lease_keeper.ensure_owned()
-                recurring_result = dispatcher.dispatch_due(
-                    now_at,
-                    now_epoch=lease_keeper.transaction_epoch(),
-                    max_items=remaining,
-                    admit_trigger=lease_keeper.admit_trigger,
-                )
+                result = dispatcher.dispatch_due(now_at, now_epoch=lease_keeper.transaction_epoch(),
+                                                max_items=remaining, admit_trigger=lease_keeper.admit_trigger)
                 lease_keeper.ensure_owned()
-                runs.extend(recurring_result["runs"])
-                skipped = int(recurring_result["skipped"])
-                failures = int(recurring_result["failures"])
-                processed += int(recurring_result.get("processed", len(recurring_result["runs"])))
+            processed = len(one_shot) + result.pop("processed", len(result["runs"]))
+            result["runs"] = one_shot + result["runs"]
+            result["count"] = len(result["runs"])
+            if max_items is not None:
+                result["window"] = {"max_items": max_items, "processed": processed, "budget_exhausted": processed >= max_items}
+            return result
         finally:
             lease_keeper.stop()
             dispatcher.release()
 
-        result = {
-            "now": now_at,
-            "count": len(runs),
-            "skipped": skipped,
-            "failures": failures,
-            "runs": runs,
-        }
-        if max_items is not None:
-            result["window"] = {
-                "max_items": max_items,
-                "processed": processed,
-                "budget_exhausted": processed >= max_items,
-            }
-        return result
+
+def _dispatch_result(now, runs, skipped=0, failures=0):
+    return {"now": now, "count": len(runs), "skipped": skipped, "failures": failures, "runs": runs}
 
 
 class _ManualSchedulerLease:
@@ -389,9 +361,13 @@ class _ManualSchedulerLease:
                 self._lost.set()
                 return
 
-    def ensure_owned(self):
+    def ensure_owned(self, connection=None):
         try:
-            owned = not self._lost.is_set() and self.dispatcher.has_lease(now_epoch=self.transaction_epoch())
+            epoch = self.transaction_epoch()
+            owned = not self._lost.is_set() and (
+                self.dispatcher.has_lease(now_epoch=epoch) if connection is None
+                else self.dispatcher._owns_lease(connection, epoch)
+            )
         except Exception:
             owned = False
         if not owned or self._lost.is_set():
@@ -532,19 +508,8 @@ def _validate_dispatch_limit(value: object) -> None:
     validate_limit(value, MAX_SCHEDULE_RUN_DUE_ITEMS, "schedule run limit")
 
 
-def _empty_schedule_status_counts() -> Dict[str, int]:
-    return {
-        "active": 0,
-        "pending": 0,
-        "completed": 0,
-        "disabled": 0,
-        "other": 0,
-    }
-
-
-def _schedule_status_bucket(status: object) -> str:
-    value = str(status)
-    return value if value in {"active", "pending", "completed", "disabled"} else "other"
+def _activity_order(row):
+    return row["last_activity_at"], row["schedule_id"], row["kind"]
 
 
 def _non_negative_int(value: object) -> int:
@@ -561,38 +526,17 @@ def _compact_schedule(schedule: Schedule, kind: str):
     meta = schedule.get("schedule")
     if not isinstance(meta, dict):
         raise ValueError("schedule metadata must be an object")
-    last_run_at = _optional_text(meta, "last_run_at")
-    last_scheduled_for = _optional_text(meta, "last_scheduled_for")
-    next_run_at = _optional_text(meta, "next_run_at")
-    run_at = _optional_text(meta, "run_at")
-    starts_at = _optional_text(meta, "starts_at")
-    last_activity_at = (
-        last_run_at
-        or last_scheduled_for
-        or next_run_at
-        or run_at
-        or starts_at
-    )
-    compact = {
-        "kind": kind,
+    times = ("last_run_at", "last_scheduled_for", "next_run_at", "run_at", "starts_at")
+    fields = ("workflow_id", "status", "missed_run_policy", "last_run_id", "last_trigger_id", *times)
+    row = {key: _optional_text(meta, key) for key in fields}
+    return {
+        **row, **calendar_fields(meta), "kind": kind,
         "schedule_id": _optional_text(meta, "id"),
-        "workflow_id": _optional_text(meta, "workflow_id"),
         "workflow_version": _optional_text(meta, "version"),
-        "status": _optional_text(meta, "status"),
+        "last_activity_at": next((row[key] for key in times if row[key]), ""),
         "enabled": bool(meta.get("enabled", False)),
-        "run_at": run_at,
-        "starts_at": starts_at,
-        "next_run_at": next_run_at,
         "interval_seconds": _non_negative_int(meta.get("interval_seconds", 0)),
-        **calendar_fields(meta),
-        "missed_run_policy": _optional_text(meta, "missed_run_policy"),
-        "last_activity_at": last_activity_at,
-        "last_run_at": last_run_at,
-        "last_scheduled_for": last_scheduled_for,
-        "last_run_id": _optional_text(meta, "last_run_id"),
-        "last_trigger_id": _optional_text(meta, "last_trigger_id"),
     }
-    return compact, (last_activity_at, compact["schedule_id"])
 
 
 def _compact_recurring_summary(row) -> Dict[str, object]:
@@ -614,19 +558,8 @@ def _calendar_projection(row):
 def _compact_dispatch(record: object) -> Dict[str, object]:
     if not isinstance(record, dict):
         raise ValueError("schedule dispatch record must be an object")
-    return {
-        "dispatch_id": _optional_text(record, "dispatch_id"),
-        "schedule_id": _optional_text(record, "schedule_id"),
-        "scheduled_for": _optional_text(record, "scheduled_for"),
-        "status": _optional_text(record, "status"),
-        "coalesced_occurrences": _non_negative_int(
-            record.get("coalesced_occurrences", 0)
-        ),
-        "run_id": _optional_text(record, "run_id"),
-        "trigger_id": _optional_text(record, "trigger_id"),
-        "error_type": _optional_text(record, "error_type"),
-        "completed_at": _optional_text(record, "completed_at"),
-    }
+    fields = {key: _optional_text(record, key) for key in _DISPATCH_FIELDS}
+    return {**fields, "coalesced_occurrences": _non_negative_int(record.get("coalesced_occurrences", 0))}
 
 
 def _trigger_request(schedule: Schedule, scheduled_for: Optional[str] = None) -> Dict[str, object]:
@@ -643,38 +576,36 @@ def _trigger_request(schedule: Schedule, scheduled_for: Optional[str] = None) ->
 
 
 def _is_due(schedule: Schedule, now_at: str) -> bool:
-    schedule_meta = schedule["schedule"]
-    if not bool(schedule_meta.get("enabled", True)):
-        return False
-    if str(schedule_meta.get("status", "")) == "completed":
-        return False
-    if str(schedule_meta.get("last_run_id", "")):
-        return False
-    return _parse_timestamp(str(schedule_meta["run_at"])) <= _parse_timestamp(now_at)
+    meta = schedule["schedule"]
+    # File admission normalizes run_at to the same fixed-width UTC key as the due index.
+    return meta["enabled"] and meta["status"] != "completed" and not meta["last_run_id"] and meta["run_at"] <= now_at
 
 
 _WHOLE_UTC_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:Z|\+00:00)")
 
 
-def _normalize_timestamp(value: str, field: str) -> str:
+def _normalize_timestamp(value: str, field: str, *, require_zone=False) -> str:
     try:
         text = str(value)
-        parsed = _parse_timestamp(text)
+        if _WHOLE_UTC_TIMESTAMP.fullmatch(text):
+            # The shape is canonical; still validate the Gregorian calendar date.
+            datetime.fromisoformat(text[:19])
+            return text[:19] + "+00:00" if text.endswith("Z") else text
+        parsed = _parse_timestamp(text, assume_utc=not require_zone)
     except ValueError as error:
         raise ValueError(f"{field} must be an ISO-8601 timestamp: {error}") from error
-    # Already validated whole-second UTC values need only the index's offset spelling.
-    if _WHOLE_UTC_TIMESTAMP.fullmatch(text):
-        return text[:19] + "+00:00" if text.endswith("Z") else text
+    if parsed.tzinfo is None:
+        raise ValueError(f"{field} must include a timezone")
     return parsed.isoformat("T", "seconds")
 
 
-def _parse_timestamp(value: str) -> datetime:
-    if str(value).strip() == "":
+def _parse_timestamp(value: str, *, assume_utc=True) -> datetime:
+    text = str(value)
+    if assume_utc and not text.strip():
         raise ValueError("empty timestamp")
-    normalized = str(value).replace("Z", "+00:00")
-    parsed = datetime.fromisoformat(normalized)
+    parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.replace(tzinfo=timezone.utc) if assume_utc else parsed
     return parsed.astimezone(timezone.utc)
 
 
@@ -1089,43 +1020,28 @@ class RecurringScheduleStore(SQLWorkspaceStore):
         return [_load_recurring_definition(*row) for row in rows]
 
     def list_bounded(self, max_items: int) -> Dict[str, object]:
-        """Stream definitions and retain only a bounded tail for read-only projections."""
-
+        """Return the selected full definitions, with counts for the complete population."""
         if isinstance(max_items, bool) or not isinstance(max_items, int) or max_items <= 0:
             raise ValueError("max_items must be a positive integer")
-        selected = deque(maxlen=max_items)
-        total = 0
-        status_counts = {"active": 0, "disabled": 0, "other": 0}
-        with self._connection() as connection:
-            rows = connection.execute(
-                "select definition_json, schedule_id from recurring_schedules order by schedule_id"
-            )
-            for row in rows:
-                definition = _load_recurring_definition(*row)
-                total += 1
-                status = str(definition["schedule"].get("status", ""))
-                status_counts[status if status in {"active", "disabled"} else "other"] += 1
-                selected.append(definition)
-        return {
-            "items": list(selected),
-            "total": total,
-            "status_counts": status_counts,
-        }
+        return self._inventory(max_items, ("active", "disabled", "other"),
+                               "select definition_json, schedule_id from recurring_schedules order by schedule_id desc",
+                               lambda row: _load_recurring_definition(*row))
 
     def list_compact_bounded(self, max_items: int) -> Dict[str, object]:
         """Read a bounded value-free projection without parsing trigger input."""
-
         _validate_local_window(max_items, "schedule list limit")
-        with self._connection() as connection, read_snapshot(connection):
-            counts = count_statuses(connection, "recurring_schedule_summaries", buckets=_empty_schedule_status_counts())
-            recent = connection.execute(
-                f"select schedule_id, {', '.join((*_SCHEDULE_FIELDS, *_CALENDAR_FIELDS))} "
-                "from recurring_schedule_summaries left join schedule_calendars using (schedule_id) "
-                "order by last_activity_at desc, schedule_id desc limit ?",
-                (max_items,),
-            ).fetchall()
+        columns = ", ".join((*_SCHEDULE_FIELDS, *_CALENDAR_FIELDS))
+        return self._inventory(max_items, _SCHEDULE_STATUSES,
+                               f"select schedule_id, {columns} from recurring_schedule_summaries "
+                               "left join schedule_calendars using (schedule_id) order by last_activity_at desc, schedule_id desc",
+                               _compact_recurring_summary)
+
+    def _inventory(self, limit, buckets, query, decode):
+        with self._connection() as db, read_snapshot(db):
+            counts = count_statuses(db, "recurring_schedule_summaries", buckets=buckets)
+            rows = db.execute(query + " limit ?", (limit,)).fetchall()
         return {
-            "items": [_compact_recurring_summary(row) for row in reversed(recent)],
+            "items": [decode(row) for row in reversed(rows)],
             "total": sum(counts.values()),
             "status_counts": counts,
         }
@@ -1513,15 +1429,15 @@ class RecurringScheduleDispatcher(_SchedulerLease):
     def claim_due(
         self, now: str, now_epoch: Optional[float] = None, max_items: int = None,
     ) -> List[Dict[str, object]]:
-        return [record for record, _, _ in self._claim_due_with_bindings(now, now_epoch, max_items=max_items)]
-
-    def _claim_due_with_bindings(
-        self, now: str, now_epoch: Optional[float], max_items: int = None, *,
-        claim_guard: Optional[Callable[[], None]] = None,
-    ) -> List[Tuple[Dict[str, object], str, str]]:
         now_at = _normalize_timestamp(now, "now")
         if max_items is not None:
             _validate_dispatch_limit(max_items)
+        return [record for record, _, _ in self._claim_due_with_bindings(now_at, now_epoch, max_items=max_items)]
+
+    def _claim_due_with_bindings(
+        self, now_at: str, now_epoch: Optional[float], max_items: int = None, *,
+        claim_guard: Optional[Callable[[], None]] = None,
+    ) -> List[Tuple[Dict[str, object], str, str]]:
         with self.store._connection() as connection:
             probe = connection.execute(_DUE_PROBE, (now_at, self.LEASE_NAME)).fetchone()
             if probe is None or not probe[2]:
@@ -1582,22 +1498,12 @@ class RecurringScheduleDispatcher(_SchedulerLease):
                     "completed_at": _utc_now() if status == "skipped" else "",
                 }
                 inserted = connection.execute(
-                        """
-                        insert into schedule_dispatches (
-                            dispatch_id, schedule_id, scheduled_for, status,
-                            owner_id, claim_expires_at, record_json
-                        ) values (?, ?, ?, ?, ?, ?, ?) on conflict(schedule_id,scheduled_for) do nothing
-                        """,
-                        (
-                            record["dispatch_id"],
-                            record["schedule_id"],
-                            record["scheduled_for"],
-                            record["status"],
-                            record["owner_id"],
-                            record["claim_expires_at"],
-                            _json_text(record),
-                        ),
-                    )
+                    "insert into schedule_dispatches(dispatch_id, schedule_id, scheduled_for, status, "
+                    "owner_id, claim_expires_at, record_json) values (?, ?, ?, ?, ?, ?, ?) "
+                    "on conflict(schedule_id,scheduled_for) do nothing",
+                    (record["dispatch_id"], schedule_id, scheduled_for, status,
+                     self.owner_id, record["claim_expires_at"], _json_text(record)),
+                )
                 if not inserted.rowcount:
                     continue
                 fingerprint = ""
@@ -1630,8 +1536,9 @@ class RecurringScheduleDispatcher(_SchedulerLease):
     ) -> ScheduleRunResult:
         if max_items is not None:
             _validate_dispatch_limit(max_items)
+        now_at = _normalize_timestamp(now, "now")
         claims = self._claim_due_with_bindings(
-            now, now_epoch, max_items=max_items, claim_guard=claim_guard,
+            now_at, now_epoch, max_items=max_items, claim_guard=claim_guard,
         )
         runs = []
         skipped = 0
@@ -1676,23 +1583,9 @@ class RecurringScheduleDispatcher(_SchedulerLease):
                 run_id=str(response["run_id"]),
                 trigger_id=str(response["trigger_id"]),
             )
-            result = dict(response)
-            result.update(
-                {
-                    "schedule_id": claim["schedule_id"],
-                    "scheduled_for": claim["scheduled_for"],
-                    "coalesced_occurrences": claim["coalesced_occurrences"],
-                    "dispatch_id": claim["dispatch_id"],
-                }
-            )
-            runs.append(result)
-        result = {
-            "now": _normalize_timestamp(now, "now"),
-            "count": len(runs),
-            "skipped": skipped,
-            "failures": failures,
-            "runs": runs,
-        }
+            identity = ("schedule_id", "scheduled_for", "coalesced_occurrences", "dispatch_id")
+            runs.append({**response, **{key: claim[key] for key in identity}})
+        result = _dispatch_result(now_at, runs, skipped, failures)
         if max_items is not None:
             result["processed"] = len(claims)
         return result
@@ -1976,18 +1869,11 @@ def _load_recurring_definition(value: object, schedule_id: str) -> Schedule:
 
 
 def _normalize_aware_timestamp(value: str, field: str) -> str:
-    normalized = str(value).replace("Z", "+00:00")
-    try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError as error:
-        raise ValueError(f"{field} must be an ISO-8601 timestamp: {error}") from error
-    if parsed.tzinfo is None:
-        raise ValueError(f"{field} must include a timezone")
-    return _format_timestamp(parsed)
+    return _normalize_timestamp(value, field, require_zone=True)
 
 
 def _format_timestamp(value: datetime) -> str:
-    return value.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+    return value.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
 def _dispatch_id(schedule_id: str, scheduled_for: str) -> str:
@@ -2115,7 +2001,7 @@ def _upsert_recurring_schedule_summary(connection, definition: Schedule) -> None
         )
     else:
         connection.execute("delete from schedule_calendars where schedule_id = ?", (meta["id"],))
-    summary, _ = _compact_schedule(definition, "recurring")
+    summary = _compact_schedule(definition, "recurring")
     summary["enabled"] = int(summary["enabled"])
     connection.execute(_SCHEDULE_UPSERT, (meta["id"], *(summary[field] for field in _SCHEDULE_FIELDS), _utc_now()))
 

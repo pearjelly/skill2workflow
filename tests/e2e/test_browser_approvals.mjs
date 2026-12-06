@@ -121,6 +121,28 @@ try {
   }
 
   await controller.getByRole("button", { name: "Operator tools" }).click();
+  // Request one row per page from the real service to exercise cursors on this small fixture.
+  const pages = "**/api/v1/runs?*";
+  await controller.route(pages, route => {
+    const url = new URL(route.request().url());
+    url.searchParams.set("max_items", "1");
+    return route.continue({url: url.href});
+  });
+  const tools = controller.locator("section.studio-table");
+  await tools.getByRole("button", { name: "runs", exact: true }).click();
+  const first = tools.locator("tbody tr").first().getByRole("button");
+  const firstId = await first.innerText();
+  const secondReply = controller.waitForResponse(r => new URL(r.url()).searchParams.has("cursor"));
+  await tools.getByRole("button", { name: "Load older records" }).click();
+  const second = (await (await secondReply).json()).runs[0].run_id;
+  assert.notEqual(firstId, second);
+  await tools.getByRole("button", {name: second, exact: true}).waitFor();
+  assert.equal(await first.innerText(), firstId);
+  await tools.getByRole("button", {name: "Reload", exact: true}).click();
+  await tools.getByRole("button", {name: second, exact: true}).waitFor({state:"detached"});
+  await tools.getByRole("button", {name: firstId, exact: true}).waitFor();
+  await controller.unroute(pages);
+  await tools.getByRole("button", { name: "versions", exact: true }).click();
   await controller.getByRole("button", { name: "workflow_approval_flow", exact: true }).click();
   await controller.getByRole("button", { name: "Check trigger input" }).click();
   await controller.getByRole("button", { name: "Start run", exact: true }).click();

@@ -146,7 +146,6 @@ ROUTES = [
     Route("POST", "/api/v1/trigger-receipts/{workflow_id}/{version}", "trigger_receipt", "trigger_lookup", mode="trigger_lookup"),
     Route("POST", "/api/v1/trigger-run-reviews/{workflow_id}/{version}", "trigger_run_review", "trigger_lookup", mode="trigger_lookup"),
 ]
-_EXACT = {(r.method, r.path): r for r in ROUTES if "{" not in r.path}
 _DYNAMIC = [(r, r.pattern) for r in ROUTES if r.fields]
 JOB_ROUTES = {
     "trigger": Route("POST", "/api/v1/triggers/{workflow_id}/{version}", "workflow_trigger", key="submit_trigger"),
@@ -163,15 +162,17 @@ NATIVE_READ_PATHS = {
     "job_detail": "/api/v1/jobs/{job_id}",
 }
 _AUTHORING = (
-    Route("POST", "/api/v1/graph-exports", "graph_export", "_export_graph"),
-    Route("POST", "/api/v1/graph-imports", "graph_import", "_import_graph"),
-    Route("POST", "/api/v1/skill-compiles", "skill_compile", "_serve_local_skill_compile"),
-    Route("POST", "/api/v1/draft-input-preflights", "draft_input_preflight", "_serve_draft_input_preflight"),
-    Route("POST", "/api/v1/workflow-validations", "workflow_validation", "_serve_local_workflow_validation"),
+    Route("POST", "/api/v1/graph-exports", "graph_export", "_export_graph", mode="authoring"),
+    Route("POST", "/api/v1/graph-imports", "graph_import", "_import_graph", mode="authoring"),
+    Route("POST", "/api/v1/skill-compiles", "skill_compile", "_serve_local_skill_compile", mode="authoring"),
+    Route("POST", "/api/v1/draft-input-preflights", "draft_input_preflight", "_serve_draft_input_preflight", mode="authoring"),
+    Route("POST", "/api/v1/workflow-validations", "workflow_validation", "_serve_local_workflow_validation", mode="authoring"),
 )
 DISPATCH_ROUTES = (*ROUTES, *_AUTHORING)
+_EXACT = {(route.method, route.path): route for route in DISPATCH_ROUTES if not route.fields}
+_NATIVE_ROUTES = (*JOB_ROUTES.values(), *(Route("GET", path, name) for name, path in NATIVE_READ_PATHS.items()))
 ENDPOINTS = {route.operation: route for route in (
-    *DISPATCH_ROUTES, *JOB_ROUTES.values(), *(Route("GET", path, name) for name, path in NATIVE_READ_PATHS.items()),
+    *DISPATCH_ROUTES, *_NATIVE_ROUTES,
 )}
 
 
@@ -184,12 +185,10 @@ def url_for(operation, /, **parameters):
 
 
 AUTHORING_ROUTES = {route.path: route.handler for route in _AUTHORING}
-_AUTHORING_NAMES = {route.path: route.name for route in _AUTHORING}
-HTTP_ROUTE_LABELS = tuple(sorted({route.name for route in (*ROUTES, *JOB_ROUTES.values(), *_AUTHORING)}
-                                 | NATIVE_READ_PATHS.keys() | {"unknown"}))
+HTTP_ROUTE_LABELS = tuple(sorted({route.name for route in ENDPOINTS.values()} | {"unknown"}))
 _NATIVE_PATTERNS = {
-    method: [(name, re.compile(re.sub(r"\{\w+\}", "[^/]+", path))) for name, path in paths]
-    for method, paths in (("GET", NATIVE_READ_PATHS.items()), ("POST", [(r.name, r.path) for r in JOB_ROUTES.values()]))
+    method: [(route.name, route.pattern) for route in _NATIVE_ROUTES if route.method == method]
+    for method in ("GET", "POST")
 }
 
 
@@ -208,22 +207,28 @@ def resolve(method, path):
     return None, None
 
 
-def route_name(method, path):
-    if method == "POST" and path in _AUTHORING_NAMES:
-        return _AUTHORING_NAMES[path]
+def _match_route(method, path):
     if path.startswith("/api/v1/"):
         for name, pattern in _NATIVE_PATTERNS.get(method, ()):
             if pattern.fullmatch(path):
-                return name
+                return name, None, None
     route, arguments = resolve(method, path)
     if route and route.method == method and (route.mode != "trigger_lookup" or arguments[0][0] is not None):
-        return route.name
-    return "workflow_trigger" if path.startswith("/webhooks/") else "unknown"
+        return route.name, route, arguments
+    name = "workflow_trigger" if path.startswith("/webhooks/") else "unknown"
+    return name, route, arguments
 
 
-def dispatch(handler, method, path):
-    route, arguments = resolve(method, path)
-    if route is None:
-        return handler._handle_webhook()
-    args, kwargs = arguments
-    return getattr(handler, "_handle_" + (route.handler or route.name))(*args, **kwargs)
+def route_name(method, path):
+    return _match_route(method, path)[0]
+
+
+def request_route(scope, path=None):
+    """Share one lookup for equal request paths. Encoded paths retain their own binding."""
+    decoded = scope["path"]
+    if path is not None and path != decoded:
+        return _match_route(scope["method"], path)
+    match = scope.get("skill2workflow_route")
+    if match is None:
+        match = scope["skill2workflow_route"] = _match_route(scope["method"], decoded)
+    return match

@@ -33,12 +33,13 @@ from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.run_audit_scan import RUN_AUDIT_SCAN_SCHEMA_VERSION
 from skill2workflow.schedules import RECURRING_DISPATCH_RUN_REVIEW_SCHEMA_VERSION, RecurringScheduleStore
 from skill2workflow.state_layout import UNIFIED_DATABASE
-from skill2workflow.service import SERVICE_SCHEMA_VERSION
 from skill2workflow.service_client import ServiceActionError, post_workflow_trigger
 from skill2workflow.triggers import TRIGGER_RUN_REVIEW_SCHEMA_VERSION
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.skill2workflow_testing.service import (
+    service_credentials, write_config,
+    recovery_gate, recovery_workflow,
     available_port as _available_port,
     source_environment as _cli_environment,
     start_service,
@@ -83,37 +84,13 @@ def main(argv=None) -> int:
 
 def _run_recovery_smoke(work_dir: Path) -> dict:
     state_dir = work_dir / "state"
-    token_file = work_dir / "ingress.token"
+    token_file, credential_dir = service_credentials(work_dir, AUTH_TOKEN, exist_ok=True)
     input_file = work_dir / "trigger-input.json"
-    credential_dir = work_dir / "credentials"
     config_path = work_dir / "service.json"
-    token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-    token_file.chmod(0o600)
     input_file.write_text(json.dumps(CRASH_INPUT), encoding="utf-8")
     input_file.chmod(0o600)
-    credential_dir.mkdir(exist_ok=True)
-    credential_dir.chmod(0o700)
     service_port = _available_port()
-    config_path.write_text(
-        json.dumps(
-            {
-                "schema_version": SERVICE_SCHEMA_VERSION,
-                "service": {"host": "127.0.0.1", "port": service_port},
-                "runtime": {"state_dir": str(state_dir), "storage": "sqlite"},
-                "auth": {
-                    "provider": "bearer_token_file",
-                    "token_file": str(token_file),
-                },
-                "credentials": {
-                    "provider": "directory",
-                    "directory": str(credential_dir),
-                },
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    write_config(config_path, state_dir, token_file, credential_dir, service_port)
 
     service_url = f"http://127.0.0.1:{service_port}"
     trigger_args = [
@@ -687,88 +664,19 @@ class _Provider:
 
 
 def _crash_workflow(provider_url: str, *, scheduled=False):
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": SCHEDULED_WORKFLOW if scheduled else CRASH_WORKFLOW,
-            "name": "Crash recovery",
-            "version": CRASH_VERSION,
-            "status": "draft",
-        },
-        "entry": "primary",
-        "nodes": [
-            {
-                "id": "primary",
-                "type": "tool_call",
-                "title": "Primary side effect",
-                "connector": {
-                    "id": "http",
-                    "kind": "http",
-                    "request": {
-                        "method": "POST",
-                        "url": provider_url + ("/scheduled-primary" if scheduled else "/primary"),
-                        "body": {"operation": "primary"},
-                        "timeout_ms": 30000,
-                    },
-                },
-                "on_success": "successor",
-                "on_failure": "failure",
-            },
-            {
-                "id": "successor",
-                "type": "tool_call",
-                "title": "Successor",
-                "connector": {
-                    "id": "http",
-                    "kind": "http",
-                    "request": {
-                        "method": "POST",
-                        "url": provider_url + "/successor",
-                        "body": {"operation": "successor"},
-                        "timeout_ms": 2000,
-                    },
-                },
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "end", "type": "end", "title": "Done"},
-            {"id": "failure", "type": "failure", "title": "Failed"},
-        ],
-        "edges": [
-            {"id": "edge_primary_successor", "from": "primary", "to": "successor", "label": "next"},
-            {"id": "edge_primary_failure", "from": "primary", "to": "failure", "label": "failure"},
-            {"id": "edge_successor_end", "from": "successor", "to": "end", "label": "next"},
-            {"id": "edge_successor_failure", "from": "successor", "to": "failure", "label": "failure"},
-        ],
-    }
+    primary_path = "/scheduled-primary" if scheduled else "/primary"
+    steps = []
+    for node, title, path, timeout in (("primary", "Primary side effect", primary_path, 30000),
+                                       ("successor", "Successor", "/successor", 2000)):
+        request = {"method": "POST", "url": provider_url + path, "body": {"operation": node}, "timeout_ms": timeout}
+        steps.append({"id": node, "type": "tool_call", "title": title,
+                      "connector": {"id": "http", "kind": "http", "request": request}})
+    return recovery_workflow(SCHEDULED_WORKFLOW if scheduled else CRASH_WORKFLOW, "Crash recovery", steps,
+                             version=CRASH_VERSION)
 
 
 def _waiting_workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_crash_waiting",
-            "name": "Preserved waiting run",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "review",
-        "nodes": [
-            {
-                "id": "review",
-                "type": "human_gate",
-                "title": "Review",
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "end", "type": "end", "title": "Done"},
-            {"id": "failure", "type": "failure", "title": "Failed"},
-        ],
-        "edges": [
-            {"id": "edge_review_end", "from": "review", "to": "end", "label": "next"},
-            {"id": "edge_review_failure", "from": "review", "to": "failure", "label": "failure"},
-        ],
-    }
+    return recovery_gate("workflow_crash_waiting", "Preserved waiting run")
 
 
 if __name__ == "__main__":

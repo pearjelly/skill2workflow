@@ -44,7 +44,6 @@ from skill2workflow.service import (
     RuntimeService,
     ServiceScheduleLoop,
     ServiceConfig,
-    _http_server,
     load_service_config,
     serve_runtime_service,
 )
@@ -73,54 +72,30 @@ AUTH_TOKEN = "loop42-test-bearer-token-0123456789abcdef"
 
 
 class ServiceConfigTests(StateWorkspaceTestCase):
-    def test_runtime_localhost_binds_numeric_loopback_without_name_resolution(self):
-        real_bind, observed = socket.socket.bind, []
+    def test_runtime_serves_numeric_loopback_without_reverse_dns(self):
+        from dataclasses import replace
 
-        def bind(sock, address):
-            observed.append(address)
-            return real_bind(sock, address)
-
-        with patch.object(socket.socket, 'bind', new=bind):
-            with _http_server('localhost', 0, BaseHTTPRequestHandler):
-                pass
-        self.assertEqual(observed[0][0], '127.0.0.1')
-
-    def test_runtime_http_server_serves_loopback_without_reverse_dns(self):
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header('Content-Length', '2')
-                self.end_headers()
-                self.wfile.write(b'ok')
-
-            def log_message(self, *_args):
-                pass
-
-        hosts = ['127.0.0.1']
+        hosts = [("localhost", "127.0.0.1")]
         if socket.has_ipv6:
             try:
-                with closing(socket.socket(socket.AF_INET6, socket.SOCK_STREAM)) as probe:
-                    probe.bind(('::1', 0))
+                with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+                    probe.bind(("::1", 0))
             except OSError:
                 pass
             else:
-                hosts.append('::1')
-        for host in hosts:
-            with self.subTest(host=host), patch('socket.getfqdn', side_effect=AssertionError('unexpected reverse DNS')):
-                with _http_server(host, 0, Handler) as server:
-                    self.assertEqual(server.server_name, host)
-                    self.assertFalse(server.daemon_threads)
-                    self.assertTrue(server.block_on_close)
-                    thread = threading.Thread(target=server.handle_request)
-                    thread.start()
-                    try:
-                        with closing(http.client.HTTPConnection(host, server.server_port, timeout=3)) as connection:
-                            connection.request('GET', '/')
-                            response = connection.getresponse()
-                            self.assertEqual((response.status, response.read()), (200, b'ok'))
-                    finally:
-                        thread.join(timeout=3)
-                    self.assertFalse(thread.is_alive())
+                hosts.append(("::1", "::1"))
+
+        for configured, expected in hosts:
+            config = replace(_service_config(self.root), host=configured)
+            with self.subTest(host=configured), patch.object(socket, "getfqdn", side_effect=AssertionError("unexpected DNS")):
+                with serving(config) as runtime:
+                    host, port, *_ = runtime.server_address
+                    self.assertEqual(host, expected)
+                    with closing(http.client.HTTPConnection(host, port, timeout=3)) as connection:
+                        connection.request("GET", "/healthz")
+                        response = connection.getresponse()
+                        self.assertEqual((response.status, json.loads(response.read())),
+                                         (200, {"service": "skill2workflow", "status": "ok"}))
 
     def test_runtime_service_derives_lark_token_and_observes_secret_rotation(self):
         with TemporaryDirectory() as temporary:

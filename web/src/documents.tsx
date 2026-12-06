@@ -4,6 +4,22 @@ import type { Workflow } from "./topology";
 
 declare const __WORKSPACE_CATALOG__: {examples: string[]; nodeTypes: Record<string, string[]>};
 export const {examples, nodeTypes} = __WORKSPACE_CATALOG__;
+export function FilePicker({ label, accept = ".json", disabled, open }: {
+  label: string; accept?: string; disabled?: boolean; open: (file: File) => void;
+}) {
+  return <label class="studio-file">{label}
+    <input type="file" accept={accept} disabled={disabled} onChange={e => {
+      const file = e.currentTarget.files?.[0];
+      e.currentTarget.value = "";
+      if (file) open(file);
+    }} />
+  </label>;
+}
+export async function readFile(file: File, sizeMiB: number, name: string) {
+  if (file.size > sizeMiB * 1024 * 1024)
+    throw Error(`Choose a ${name} of at most ${sizeMiB} MiB.`);
+  return new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
+}
 export function parseDocument(text: string) {
   return window.skill2workflowEditorJson.parseDraftJson(text);
 }
@@ -102,11 +118,7 @@ export function Documents({
       if (!file) {
         draft = await loadExample(sample);
       } else {
-        if (file.size > 8 * 1024 * 1024)
-          throw new Error("Choose a document of at most 8 MiB.");
-        const source = new TextDecoder("utf-8", { fatal: true }).decode(
-          await file.arrayBuffer(),
-        );
+        const source = await readFile(file, 8, "document");
         if (/\.md$/i.test(file.name)) {
           const compiled = await request<{
             workflow: unknown;
@@ -195,19 +207,7 @@ export function Documents({
         <button disabled={busy || disabled} onClick={() => open()}>
           Load example
         </button>
-        <label class="studio-file">
-          Open DSL or SKILL.md
-          <input
-            type="file"
-            accept=".json,.md"
-            disabled={busy || disabled}
-            onChange={(e) => {
-              const file = e.currentTarget.files?.[0];
-              e.currentTarget.value = "";
-              if (file) open(file);
-            }}
-          />
-        </label>
+        <FilePicker label="Open DSL or SKILL.md" accept=".json,.md" disabled={busy || disabled} open={open} />
         <button disabled={!workflow || disabled || busy} onClick={() => save()}>
           Save DSL
         </button>

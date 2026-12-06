@@ -69,48 +69,54 @@ function ServiceProbe({ path, title }: { path: string; title: string }) {
   );
 }
 
-export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id: string) => void }) {
-  const [view, setView] = useState<View>("versions"),
-    [selected, setSelected] = useState<Row | null>(null);
-  const [data, setData] = useState<Page | null>(null),
-    [rows, setRows] = useState<Row[]>([]),
-    [refresh, setRefresh] = useState(0);
-  const { entries, change } = useRecordFilter(rows, views[view].columns);
-  const [error, setError] = useState(""),
-    [busy, setBusy] = useState(false);
-  const abort = useRef<AbortController | null>(null);
-  async function load(cursor = "") {
-    abort.current?.abort();
+const emptyRows: Row[] = [];
+function usePages(path: string, field: string) {
+  const [result, setResult] = useState<{ path: string; page: Page; rows: Row[] } | null>(null);
+  const current = result?.path === path ? result : null;
+  const [busy, setBusy] = useState(false), [error, setError] = useState("");
+  const active = useRef<AbortController | null>(null);
+  useEffect(() => () => active.current?.abort(), []);
+
+  async function run<T>(fetch: (signal: AbortSignal) => Promise<T>, apply: (value: T) => void) {
+    active.current?.abort();
     const controller = new AbortController();
-    abort.current = controller;
-    const spec = views[view];
+    active.current = controller;
     setBusy(true);
     setError("");
     try {
-      const page = await request<Page>(
-        spec.path + (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""),
-        undefined,
-        controller.signal,
-      );
-      const next = spec.field ? page[spec.field] : [];
-      if (!Array.isArray(next))
-        throw new Error("Unexpected service projection.");
-      if (!controller.signal.aborted) {
-        setRows((old) => (cursor ? [...old, ...next] : next));
-        setData(page);
-      }
+      const result = await fetch(controller.signal);
+      if (!controller.signal.aborted) apply(result);
     } catch (e) {
       if (!controller.signal.aborted) setError(message(e));
     } finally {
       if (!controller.signal.aborted) setBusy(false);
     }
   }
+  function load(cursor = "") {
+    const suffix = cursor ? (path.includes("?") ? "&" : "?") + "cursor=" + encodeURIComponent(cursor) : "";
+    return run(signal => request<Page>(path + suffix, undefined, signal), next => {
+      const items = field ? next[field] : [];
+      if (!Array.isArray(items)) throw Error("Unexpected service projection.");
+      setResult(old => ({ path, page: next, rows: cursor && old?.path === path ? [...old.rows, ...items] : items }));
+    });
+  }
+  function reset() {
+    setResult(null);
+    load();
+  }
+  return { page: current?.page, rows: current?.rows ?? emptyRows, busy, error, setError, run, load, reset };
+}
+
+export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id: string) => void }) {
+  const [view, setView] = useState<View>("versions"),
+    [selected, setSelected] = useState<Row | null>(null);
+  const [refresh, setRefresh] = useState(0);
+  const spec = views[view];
+  const { page: data, rows, busy, error, setError, load, reset } = usePages(spec.path, spec.field);
+  const { entries, change } = useRecordFilter(rows, spec.columns);
   useEffect(() => {
     setSelected(null);
-    setData(null);
-    setRows([]);
-    load();
-    return () => abort.current?.abort();
+    reset();
   }, [view, refresh]);
   function choose(row: Row) {
     if (view === "runs") openRun(text(row, "run_id"));
@@ -170,7 +176,7 @@ export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id:
           Load older records
         </button>
       )}
-      {selected && view === "versions" && (
+      {data && selected && view === "versions" && (
         <Version role={role}
           key={text(selected, "workflow_id") + ":" + text(selected, "version")}
           row={selected}
@@ -180,13 +186,13 @@ export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id:
           refresh={() => setRefresh((v) => v + 1)}
         />
       )}
-      {selected && view === "schedules" && (
+      {data && selected && view === "schedules" && (
         <Dispatches mayReview={role === "admin"}
           key={text(selected, "schedule_id")}
           schedule={text(selected, "schedule_id")}
         />
       )}
-      {selected && view === "audit" && <Json data={selected} />}
+      {data && selected && view === "audit" && <Json data={selected} />}
     </section>
   );
 }
@@ -374,61 +380,21 @@ function Version({
   );
 }
 function Dispatches({ schedule, mayReview }: { schedule: string; mayReview: boolean }) {
-  const [page, setPage] = useState<Page | null>(null),
-    [rows, setRows] = useState<Row[]>([]),
-    [selected, setSelected] = useState<Row | null>(null);
-  const [outcome, setOutcome] = useState("no_conclusion"),
-    [confirm, setConfirm] = useState(false),
-    [error, setError] = useState(""),
-    [busy, setBusy] = useState(false);
-  const abort = useRef(new AbortController());
-  useEffect(() => () => abort.current.abort(), []);
-  async function load(cursor = "") {
-    setBusy(true);
-    setError("");
-    try {
-      const next = await request<Page>(
-        "/api/v1/recurring-schedules/" +
-          encodeURIComponent(schedule) +
-          "/dispatch-pages?max_items=100" +
-          (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""),
-        undefined,
-        abort.current.signal,
-      );
-      if (!abort.current.signal.aborted) {
-        setPage(next);
-        setRows((old) => [
-          ...(cursor ? old : []),
-          ...(next.dispatches as Row[]),
-        ]);
-      }
-    } catch (e) {
-      if (!abort.current.signal.aborted) setError(message(e));
-    } finally {
-      if (!abort.current.signal.aborted) setBusy(false);
-    }
-  }
-  async function record() {
+  const [selected, setSelected] = useState<Row | null>(null);
+  const [outcome, setOutcome] = useState("no_conclusion"), [confirm, setConfirm] = useState(false);
+  const { page, rows, busy, error, load, run } = usePages(
+    "/api/v1/recurring-schedules/" + encodeURIComponent(schedule) + "/dispatch-pages?max_items=100", "dispatches",
+  );
+  function record() {
     if (!selected) return;
     setConfirm(false);
-    setBusy(true);
-    try {
-      await request(
-        "/api/v1/recurring-schedule-dispatches/" +
-          encodeURIComponent(text(selected, "dispatch_id")) +
-          "/review",
-        { expected_completed_at: selected.completed_at, outcome },
-        abort.current.signal,
-      );
-      if (!abort.current.signal.aborted) {
-        setSelected(null);
-        await load();
-      }
-    } catch (e) {
-      if (!abort.current.signal.aborted) setError(message(e));
-    } finally {
-      if (!abort.current.signal.aborted) setBusy(false);
-    }
+    run(signal => request(
+      "/api/v1/recurring-schedule-dispatches/" + encodeURIComponent(text(selected, "dispatch_id")) + "/review",
+      { expected_completed_at: selected.completed_at, outcome }, signal,
+    ), () => {
+      setSelected(null);
+      load();
+    });
   }
   const entries = useMemo(() => indexRows(rows, dispatchColumns)(""), [rows]);
   return (

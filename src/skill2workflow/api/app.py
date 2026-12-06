@@ -14,7 +14,7 @@ from starlette.responses import PlainTextResponse, Response
 from .contracts import published_contracts
 from .transport import ResourceTransport
 from .. import service
-from ..service_routes import DISPATCH_ROUTES, ENDPOINTS, NATIVE_READ_PATHS, dispatch
+from ..service_routes import DISPATCH_ROUTES, ENDPOINTS, NATIVE_READ_PATHS, request_route
 from ..service_routes.handlers import ResourceHandlers
 from ..domain.api import HTTP_RESPONSES, PublishedTopology, WorkspaceAccess
 from .notifications import notifications
@@ -23,7 +23,7 @@ from .auth import AccessRegistry
 from .jobs import install_jobs
 from .sse import events_response
 from ..engine.worker_pool import WorkerPool
-from .authoring import AUTHORING_ROUTES, AuthoringRoutes
+from .authoring import AuthoringRoutes
 from ..ui import UI_STATIC_FILES, _read_ui_asset, find_ui_root, static_cache_headers
 
 
@@ -80,14 +80,15 @@ class Resources(ResourceTransport, AuthoringRoutes, ResourceHandlers):
         data = json.dumps(payload, separators=(",", ":")).encode() if isinstance(payload, dict) else payload
         self._send_bytes(status, data, content_type)
 
-    def handle(self):
-        path = urlsplit(self.path).path
-        author = AUTHORING_ROUTES.get(path)
-        if author and self.command == "POST":
+    def handle(self, label, route, arguments):
+        if route is None or route.name == "workflow_trigger":
+            self._handle_webhook(label)
+        elif route.mode == "authoring":
             if self._authenticate():
-                getattr(self, author)()
+                getattr(self, route.handler)()
         else:
-            dispatch(self, self.command, path)
+            args, kwargs = arguments
+            getattr(self, "_handle_" + (route.handler or route.name))(*args, **kwargs)
         return self.response
 
 
@@ -200,20 +201,21 @@ def create_app(runtime=None):
 
     async def route_request(request: Request):
         resource = Resources(request)
-        route = service._request_route(request.method, urlsplit(resource.path).path)
+        label, route, arguments = request_route(request.scope, urlsplit(resource.path).path)
         try:
-            if request.app.state.runtime.rejects_during_drain(request.method, request.url.path):
+            drain_route, _, _ = request_route(request.scope, request.url.path)
+            if request.app.state.runtime.rejects_during_drain(request.method, drain_route):
                 resource._send_json(503, {"error": "service is draining"}, headers={"Retry-After": "1"})
                 return resource.response
             preferences = (item.strip().lower() for header in request.headers.getlist("prefer") for item in header.split(","))
             use_queue = "wait_ms" in request.query_params or "respond-async" in preferences
-            if use_queue and route in {"workflow_trigger", "run_resume"} and request.path_params:
-                operation = "trigger" if route == "workflow_trigger" else "resume"
+            execution = label in {"workflow_trigger", "run_resume"}
+            if use_queue and execution and request.path_params:
+                operation = "trigger" if label == "workflow_trigger" else "resume"
                 resource.response = await admit(request, operation, **request.path_params)
                 return resource.response
-            lane = execution_lane if route in {"workflow_trigger", "run_resume"} else read_lane
-            response = await anyio.to_thread.run_sync(resource.handle, limiter=lane)
-            return response
+            return await anyio.to_thread.run_sync(resource.handle, label, route, arguments,
+                                                  limiter=execution_lane if execution else read_lane)
         except (TimeoutError, service.WebhookError) as error:
             resource._send_json(getattr(error, "status_code", 408), {"error": str(error) or "request timed out"})
             return resource.response

@@ -12,7 +12,7 @@ from starlette.responses import JSONResponse
 
 from .identity import bound_identity
 from ..domain.api import WorkspaceRole
-from ..service_routes import ENDPOINTS
+from ..service_routes import ENDPOINTS, request_route
 from .._json_values import request_json_object
 from ..security.safe_io import read_secret_file
 
@@ -202,7 +202,7 @@ async def request_identity(scope):
     if path in ("/healthz", "/readyz", "/openapi.json") or path.startswith(("/web/", "/examples/")):
         yield None
         return
-    if app.state.runtime.rejects_during_drain(scope["method"], path):
+    if app.state.runtime.rejects_during_drain(scope["method"], request_route(scope)[0]):
         yield JSONResponse({"error": "service is draining"}, 503, headers={"Retry-After": "1"})
         return
     headers = scope["headers"]

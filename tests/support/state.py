@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from scripts.skill2workflow_testing.service import approval_workflow
+from scripts.skill2workflow_testing.service import cancellation_workflow as cancellation_workflow
 
 
 class StateWorkspaceTestCase(TestCase):
@@ -13,16 +13,6 @@ class StateWorkspaceTestCase(TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         return Path(directory.name)
-
-
-def cancellation_workflow(workflow_id, name):
-    workflow = approval_workflow(workflow_id, name)
-    for node in workflow["nodes"]:
-        node["title"] = node["id"]
-    workflow["nodes"][1]["connector"] = {"id": "manual", "kind": "manual"}
-    workflow["edges"][1]["label"] = "approved"
-    workflow["edges"][2]["label"] = "rejected"
-    return workflow
 
 
 def published_control(root, *workflows):

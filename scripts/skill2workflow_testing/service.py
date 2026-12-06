@@ -110,19 +110,75 @@ def linear_workflow(workflow_id, name, version="0.1.0", *, start_title="Start"):
     }
 
 
-def approval_workflow(workflow_id, name, version="0.1.0"):
+def _action_workflow(workflow_id, name, version, action, edge_name):
+    node_id = action["id"]
     flow = linear_workflow(workflow_id, name, version)
-    flow["nodes"][0]["on_success"] = "review"
+    flow["nodes"][0]["on_success"] = node_id
     flow["nodes"][1:1] = [
-        {"id": "review", "type": "human_gate", "title": "Review", "on_success": "end", "on_failure": "failure"},
+        {**action, "on_success": "end", "on_failure": "failure"},
         {"id": "failure", "type": "failure", "title": "Failure"},
     ]
     flow["edges"] = [
-        {"id": "edge_start_review", "from": "start", "to": "review", "label": "next"},
-        {"id": "edge_review_end", "from": "review", "to": "end", "label": "next"},
-        {"id": "edge_review_failure", "from": "review", "to": "failure", "label": "failure"},
+        {"id": f"edge_start_{edge_name}", "from": "start", "to": node_id, "label": "next"},
+        {"id": f"edge_{edge_name}_end", "from": node_id, "to": "end", "label": "next"},
+        {"id": f"edge_{edge_name}_failure", "from": node_id, "to": "failure", "label": "failure"},
     ]
     return flow
+
+
+def approval_workflow(workflow_id, name, version="0.1.0"):
+    gate = {"id": "review", "type": "human_gate", "title": "Review"}
+    return _action_workflow(workflow_id, name, version, gate, "review")
+
+
+def tool_workflow(version, workflow_id, name, node_id, title, connector):
+    action = {"id": node_id, "type": "tool_call", "title": title, "connector": connector}
+    return _action_workflow(workflow_id, name, version, action, "call")
+
+
+def cancellation_workflow(workflow_id, name, *, connector=None):
+    if connector is None:
+        flow = approval_workflow(workflow_id, name)
+        flow["nodes"][1]["connector"] = {"id": "manual", "kind": "manual"}
+        flow["edges"][1]["label"] = "approved"
+        flow["edges"][2]["label"] = "rejected"
+    else:
+        flow = tool_workflow("0.1.0", workflow_id, name, "call", "call", connector)
+        flow["edges"][1]["label"] = "success"
+    for node in flow["nodes"]:
+        node["title"] = node["id"]
+    return flow
+
+
+def recovery_workflow(workflow_id, name, steps, *, version="0.1.0", end_title="Done", failure_title="Failed"):
+    """Start at the interrupted action and give each action a failure exit."""
+    nodes, edges = [], []
+    for index, step in enumerate(steps):
+        successor = steps[index + 1]["id"] if index + 1 < len(steps) else "end"
+        nodes.append({**step, "on_success": successor, "on_failure": "failure"})
+        for target, label in ((successor, "next"), ("failure", "failure")):
+            edges.append({"id": f"edge_{step['id']}_{target}", "from": step["id"], "to": target, "label": label})
+    nodes.extend([{"id": "end", "type": "end", "title": end_title},
+                  {"id": "failure", "type": "failure", "title": failure_title}])
+    return {
+        "schema_version": "0.1.0",
+        "workflow": {"id": workflow_id, "name": name, "version": version, "status": "draft"},
+        "entry": steps[0]["id"], "nodes": nodes, "edges": edges,
+    }
+
+
+def recovery_gate(workflow_id, name):
+    return recovery_workflow(workflow_id, name, [{"id": "review", "type": "human_gate", "title": "Review"}])
+
+
+def service_credentials(work_dir, token, *, exist_ok=False):
+    directory = work_dir / "credentials"
+    directory.mkdir(parents=True, exist_ok=exist_ok)
+    directory.chmod(0o700)
+    token_file = work_dir / "ingress.token"
+    token_file.write_text(token, encoding="utf-8")
+    token_file.chmod(0o600)
+    return token_file, directory
 
 
 def write_config(path, state_dir, token_file, credential_dir, port, *, hold_dispatch=False):

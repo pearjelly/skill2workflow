@@ -2,14 +2,13 @@ import json
 import subprocess
 import sys
 import threading
-import urllib.error
-import urllib.request
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
-from tests.support.state import cancellation_workflow
+from scripts.skill2workflow_testing.service import cancellation_workflow, request_json
+from tests.support.smoke import check_workspace_smoke
 from tests.http_fixtures import HTTPServer
 
 from skill2workflow.control_plane import LocalControlPlane
@@ -124,29 +123,10 @@ class CancellationTests(TestCase):
                     process.kill.assert_called_once_with()
 
     def test_real_process_smoke_proves_concurrent_and_durable_cancellation(self):
-        with TemporaryDirectory() as tmp:
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "scripts/cancellation_smoke.py",
-                    "--work-dir",
-                    str(Path(tmp) / "smoke"),
-                ],
-                cwd=str(Path(__file__).resolve().parents[1]),
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        evidence = json.loads(result.stdout)
-        self.assertEqual(evidence["status"], "passed")
-        self.assertTrue(evidence["checks"]["concurrent_request_persisted"])
-        self.assertTrue(evidence["checks"]["external_attempt_recorded"])
-        self.assertTrue(evidence["checks"]["successor_suppressed"])
-        self.assertTrue(evidence["checks"]["waiting_cancel_immediate"])
-        self.assertTrue(evidence["checks"]["compact_audit"])
+        check_workspace_smoke(self, "cancellation_smoke.py", timeout=20, required=(
+            "concurrent_request_persisted", "external_attempt_recorded", "successor_suppressed",
+            "waiting_cancel_immediate", "compact_audit",
+        ))
 
     def test_waiting_run_cancellation_is_terminal_idempotent_and_not_resumable(self):
         for storage in ("json", "sqlite"):
@@ -419,23 +399,7 @@ class _CancelOnFirstAttemptRuntime:
 
 
 def _post(url, token="", payload=None):
-    body = {} if payload is None else payload
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        method="POST",
-    )
-    request.add_header("Content-Type", "application/json")
-    if token:
-        request.add_header("Authorization", f"Bearer {token}")
-    try:
-        with urllib.request.urlopen(request, timeout=3) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        try:
-            return error.code, json.loads(error.read().decode("utf-8"))
-        finally:
-            error.close()
+    return request_json(url, "POST", {} if payload is None else payload, token or None, timeout=3)
 
 
 def _waiting_workflow():
@@ -458,31 +422,8 @@ def _completed_workflow():
 
 
 def _connector_workflow(retries=0):
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_connector_cancel",
-            "name": "Connector cancellation",
-            "version": "0.1.0",
-            "status": "published",
-            "policies": {"default_retry": {"max_attempts": retries}},
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "title": "start", "type": "start", "on_success": "call"},
-            {
-                "id": "call", "title": "call",
-                "type": "tool_call",
-                "connector": {"id": "synthetic", "kind": "synthetic"},
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "title": "failure", "type": "failure"},
-            {"id": "end", "title": "end", "type": "end"},
-        ],
-        "edges": [
-            {"id": "edge_start_call", "from": "start", "to": "call", "label": "next"},
-            {"id": "edge_call_end", "from": "call", "to": "end", "label": "success"},
-            {"id": "edge_call_failure", "from": "call", "to": "failure", "label": "failure"},
-        ],
-    }
+    workflow = cancellation_workflow(
+        "workflow_connector_cancel", "Connector cancellation", connector={"id": "synthetic", "kind": "synthetic"}
+    )
+    workflow["workflow"].update(status="published", policies={"default_retry": {"max_attempts": retries}})
+    return workflow

@@ -20,12 +20,12 @@ from skill2workflow.control_plane import LocalControlPlane
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.skill2workflow_testing.service import (
+    service_credentials, write_config,
     linear_workflow, start_service, stop_service,
     available_port as _available_port,
     wait_until_ready as _wait_until_ready,
 )
 from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
-from skill2workflow.service import SERVICE_SCHEMA_VERSION
 
 
 AUTH_TOKEN = "service-boundary-smoke-token-0123456789abcdef"
@@ -43,33 +43,9 @@ def _run_in_workspace(work_dir: Path) -> dict:
     state_dir = work_dir / "state"
     config_path = work_dir / "service.json"
     evidence_path = work_dir / "service-boundary-smoke.json"
-    token_file = work_dir / "ingress.token"
-    credential_dir = work_dir / "credentials"
-    token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-    token_file.chmod(0o600)
-    credential_dir.mkdir(exist_ok=True)
-    credential_dir.chmod(0o700)
+    token_file, credential_dir = service_credentials(work_dir, AUTH_TOKEN, exist_ok=True)
     port = _available_port()
-    config_path.write_text(
-        json.dumps(
-            {
-                "schema_version": SERVICE_SCHEMA_VERSION,
-                "service": {"host": "127.0.0.1", "port": port},
-                "runtime": {"state_dir": str(state_dir), "storage": "sqlite"},
-                "auth": {
-                    "provider": "bearer_token_file",
-                    "token_file": str(token_file),
-                },
-                "credentials": {
-                    "provider": "directory",
-                    "directory": str(credential_dir),
-                },
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    write_config(config_path, state_dir, token_file, credential_dir, port)
 
     control = LocalControlPlane(state_dir, storage="sqlite")
     control.publish_workflow(_workflow())

@@ -23,6 +23,7 @@ from skill2workflow.control_plane import LocalControlPlane
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.skill2workflow_testing.service import (
+    service_credentials,
     write_config as _write_config,
     available_port as _available_port,
     start_service as _start_service,
@@ -50,12 +51,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
     retained = work_dir / "retained-state"
     blocked_output = work_dir / "blocked-output"
     policy_path = work_dir / "retention-policy.json"
-    token_file = work_dir / "ingress.token"
-    credential_dir = work_dir / "credentials"
-    credential_dir.mkdir(exist_ok=True)
-    credential_dir.chmod(0o700)
-    token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-    token_file.chmod(0o600)
+    token_file, credential_dir = service_credentials(work_dir, AUTH_TOKEN, exist_ok=True)
     policy_path.write_text(json.dumps(_policy(), indent=2), encoding="utf-8")
     _populate(source)
 

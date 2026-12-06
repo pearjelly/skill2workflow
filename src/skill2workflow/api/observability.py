@@ -4,7 +4,7 @@ from contextlib import nullcontext, suppress
 
 from starlette.datastructures import MutableHeaders
 
-from .. import service
+from ..service_routes import request_route
 from .auth import request_identity
 
 try:
@@ -21,7 +21,7 @@ class RequestMetrics:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        route = service._request_route(scope["method"], scope["path"])
+        route, _, _ = request_route(scope)
         started = time.monotonic()
         status = 500
 

@@ -10,6 +10,7 @@ import {
 } from "./client";
 import { WorkflowGraph } from "./graph";
 import { followRun } from "./events";
+import { FilePicker, readFile } from "./documents";
 import { Approval } from "./approval";
 import { Operator } from "./operator";
 
@@ -148,13 +149,7 @@ export function Monitor({ role }: { role: import("./client").WorkspaceRole }) {
     setLocal(null);
     const rev = upload.current;
     try {
-      if (file.size > 8 * 1024 * 1024)
-        throw Error("Choose a snapshot of at most 8 MiB.");
-      const value = JSON.parse(
-        new TextDecoder("utf-8", { fatal: true }).decode(
-          await file.arrayBuffer(),
-        ),
-      );
+      const value = JSON.parse(await readFile(file, 8, "snapshot"));
       if (rev === upload.current) setLocal(readSnapshot(value));
     } catch (e) {
       if (rev === upload.current) setError(message(e));
@@ -182,18 +177,7 @@ export function Monitor({ role }: { role: import("./client").WorkspaceRole }) {
           <option value="file">Local file</option>
         </select>
         {source === "file" ? (
-          <label class="studio-file">
-            Open snapshot
-            <input
-              type="file"
-              accept=".json"
-              onChange={(e) => {
-                const file = e.currentTarget.files?.[0];
-                e.currentTarget.value = "";
-                if (file) loadFile(file);
-              }}
-            />
-          </label>
+          <FilePicker label="Open snapshot" open={loadFile} />
         ) : (
           <button onClick={() => setRefresh((n) => n + 1)}>Refresh</button>
         )}

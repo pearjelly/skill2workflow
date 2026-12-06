@@ -9,14 +9,12 @@ import os as os
 import re
 import signal
 import socket
-import socketserver
 import sqlite3
 import threading
 import time
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
@@ -122,7 +120,7 @@ from .state_layout import (
 )
 from .telemetry import RuntimeTelemetry
 from .storage import ExecutionFencedError as ExecutionFencedError
-from .service_routes import pagination, route_name as _request_route
+from .service_routes import pagination
 from .triggers import TriggerIdempotencyError as TriggerIdempotencyError
 from .webhooks import (
     _content_length as _content_length,
@@ -433,10 +431,8 @@ class RuntimeService:
             _workspace_proof_for_identity(current, challenge), expected,
         )
 
-    def rejects_during_drain(self, method, path):
-        if self.status != "draining" or method == "GET":
-            return False
-        return _request_route(method, path) in _MUTATING_REQUEST_ROUTES
+    def rejects_during_drain(self, method, route):
+        return self.status == "draining" and method != "GET" and route in _MUTATING_REQUEST_ROUTES
 
     def readiness(self):
         if self.status != "ready":
@@ -976,33 +972,6 @@ class _RuntimeListener:
 
     def server_close(self):
         self.socket.close()
-
-
-def _http_server(host: str, port: int, handler):
-    if host == "localhost":
-        host = "127.0.0.1"
-
-    class RuntimeHTTPServer(ThreadingHTTPServer):
-        daemon_threads = False
-        block_on_close = True
-
-        def server_bind(self):
-            # Only the bound address is used; reverse DNS must not gate startup.
-            socketserver.TCPServer.server_bind(self)
-            self.server_name, self.server_port = self.server_address[:2]
-
-    if host == "::1":
-        class IPv6HTTPServer(RuntimeHTTPServer):
-            address_family = socket.AF_INET6
-
-        return IPv6HTTPServer((host, port), handler)
-    return RuntimeHTTPServer((host, port), handler)
-
-
-def _recurring_schedule_update(path: str):
-    from .service_routes import resolve
-    route, arguments = resolve("PUT", path)
-    return arguments[0][0] if route and route.name == "recurring_schedule_update" else ""
 
 
 def _approval_outcome_query(request_path: str) -> Optional[int]:

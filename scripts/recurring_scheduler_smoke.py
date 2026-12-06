@@ -20,6 +20,7 @@ from skill2workflow.control_plane import LocalControlPlane
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.skill2workflow_testing.service import (
+    service_credentials,
     write_config as _write_config, request_json, linear_workflow,
     available_port as _available_port,
     start_service as _start_service,
@@ -44,12 +45,7 @@ def main(argv=None) -> int:
 
 def _run_in_workspace(work_dir: Path) -> dict:
     state_dir = work_dir / "state"
-    credential_dir = work_dir / "credentials"
-    credential_dir.mkdir(parents=True)
-    credential_dir.chmod(0o700)
-    token_file = work_dir / "ingress.token"
-    token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-    token_file.chmod(0o600)
+    token_file, credential_dir = service_credentials(work_dir, AUTH_TOKEN)
 
     first_port = _available_port()
     standby_port = _available_port()

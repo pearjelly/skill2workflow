@@ -1,50 +1,32 @@
-import { useState } from "preact/hooks";
-import { parseDocument, renderableWorkflow } from "./documents";
+import { useMemo } from "preact/hooks";
+import { parseDocument } from "./documents";
 import { message } from "./client";
-import type { Workflow } from "./topology";
-export function Source({
-  workflow,
-  onEdit,
-  onPending,
-}: {
-  workflow: Workflow;
-  onEdit: (value: Workflow) => void;
-  onPending: (pending: boolean) => void;
+
+export function JsonDraft({ value, draft, change, apply, report, source, busy }: {
+  value: unknown;
+  draft: string | null;
+  change: (text: string | null) => void;
+  apply: (parsed: unknown) => void;
+  report: (error: string) => void;
+  source?: boolean;
+  busy?: boolean;
 }) {
-  const [source, setSource] = useState<string | null>(null),
-    [error, setError] = useState("");
-  function update(value: string | null) {
-    setSource(value);
-    setError("");
-    onPending(value !== null);
-  }
-  function apply() {
-    try {
-      const next = renderableWorkflow(parseDocument(source!));
-      onEdit(next);
-      update(null);
-    } catch (e) {
-      setError(message(e));
-    }
-  }
-  return (
-    <section class="studio-source">
-      <h2>Workflow DSL</h2>
-      <textarea
-        aria-label="Workflow DSL source"
-        spellcheck={false}
-        value={source ?? JSON.stringify(workflow, null, 2)}
-        onInput={(e) => update(e.currentTarget.value)}
-      />
-      <div class="studio-viewbar">
-        <button disabled={source === null} onClick={apply}>
-          Apply source
-        </button>
-        <button disabled={source === null} onClick={() => update(null)}>
-          Discard source edits
-        </button>
-      </div>
-      {error && <p role="alert">{error}</p>}
-    </section>
-  );
+  const saved = useMemo(() => JSON.stringify(value, null, 2), [value]);
+  const locked = draft === null || busy;
+  return <>
+    <textarea aria-label={source ? "Workflow DSL source" : "Node JSON"}
+      spellcheck={source ? false : undefined} disabled={busy}
+      value={draft ?? saved} onInput={e => { change(e.currentTarget.value); report(""); }} />
+    <div class="studio-viewbar">
+      <button disabled={locked} onClick={() => {
+        try {
+          apply(parseDocument(draft!));
+          change(null);
+        } catch (e) { report(message(e)); }
+      }}>{source ? "Apply source" : "Apply"}</button>
+      <button disabled={locked} onClick={() => { change(null); report(""); }}>
+        {source ? "Discard source edits" : "Discard"}
+      </button>
+    </div>
+  </>;
 }

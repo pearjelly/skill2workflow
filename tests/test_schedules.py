@@ -804,6 +804,65 @@ for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:0
             with self.assertRaisesRegex(ValueError, "schedule list limit"):
                 LocalScheduleRunner(state_dir).list_schedules_bounded(limit)
 
+    def test_takeover_waits_for_one_shot_completion_file_to_be_published(self):
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+
+        with TemporaryDirectory() as tmp, ThreadPoolExecutor(2) as workers:
+            root = Path(tmp)
+            runner = LocalScheduleRunner(root)
+            contender = RecurringScheduleDispatcher(root, owner_id="replacement", lease_seconds=60)
+            runner.control_plane.publish_workflow(_workflow("1.0.0"))
+            runner.add_schedule(_schedule_definition())
+            publishing = threading.Event()
+            attempted = threading.Event()
+            release = threading.Event()
+            save = runner.store.save
+
+            def slow_publish(schedule):
+                publishing.set()
+                if not release.wait(5):
+                    raise TimeoutError("completion writer did not resume")
+                return save(schedule)
+
+            def takeover():
+                attempted.set()
+                return contender.try_acquire(now_epoch=2000)
+
+            with patch.object(runner.store, "save", side_effect=slow_publish):
+                run = workers.submit(runner.run_due, "2026-07-06T00:00:00Z", lease_now_epoch=1000, max_items=1)
+                try:
+                    self.assertTrue(publishing.wait(5))
+                    replacement = workers.submit(takeover)
+                    self.assertTrue(attempted.wait(5))
+                    with self.assertRaises(FutureTimeout):
+                        replacement.result(timeout=0.1)
+                finally:
+                    release.set()
+            self.assertEqual(run.result(timeout=5)["count"], 1)
+            self.assertTrue(replacement.result(timeout=5))
+            self.assertEqual(runner.get_schedule("schedule_daily_report")["schedule"]["status"], "completed")
+            self.assertTrue(contender.has_lease(now_epoch=2001))
+
+    def test_manual_window_prioritizes_one_shot_and_counts_a_coalesced_skip_once(self):
+        with TemporaryDirectory() as tmp:
+            runner = LocalScheduleRunner(Path(tmp))
+            runner.control_plane.publish_workflow(_workflow("1.0.0"))
+            runner.add_schedule(_schedule_definition(schedule_id="z_local", run_at="2026-07-06T08:00:00+08:00"))
+            runner.add_schedule({
+                "schema_version": "skill2workflow-schedule-0.2.0",
+                "schedule": {"id": "a_recurring", "workflow_id": "workflow_control", "version": "1.0.0",
+                             "starts_at": "2026-07-06T00:00:00Z", "interval_seconds": 60, "missed_run_policy": "skip"},
+                "trigger": {},
+            })
+            now = "2026-07-06T00:02:00Z"
+            first = runner.run_due(now, max_items=1)
+            self.assertEqual([row["schedule_id"] for row in first["runs"]], ["z_local"])
+            self.assertEqual((first["window"]["processed"], first["skipped"]), (1, 0))
+            self.assertEqual(runner.list_dispatches(), [])
+            second = runner.run_due(now, max_items=2)
+            self.assertEqual((second["count"], second["skipped"], second["failures"]), (0, 3, 0))
+            self.assertEqual(second["window"], {"max_items": 2, "processed": 1, "budget_exhausted": False})
+
     def test_runner_selects_due_schedules_without_wall_clock_waiting(self):
         with TemporaryDirectory() as tmp:
             runner = LocalScheduleRunner(Path(tmp))

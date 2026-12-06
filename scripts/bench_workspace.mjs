@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "../web/node_modules/playwright/index.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const baseline = process.argv.slice(2).find(arg => arg !== "--observe-dom") || "2a432eb";
+const titleEdit = process.argv.includes("--topology-title");
+const baseline = process.argv.slice(2).find(arg => !arg.startsWith("--")) || (titleEdit ? "29d2741" : "2a432eb");
 const observeDom = process.argv.includes("--observe-dom");
 const runs = 400;
 const fixture = JSON.parse(readFileSync(new URL("../examples/control-plane-snapshot.json", import.meta.url)));
@@ -18,10 +19,24 @@ fixture.summary.run_status_counts = { completed: runs / 2, failed: runs / 2 };
 const upload = { name: "bench.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(fixture)) };
 const query = fixture.runs[42].run_id;
 const browser = await chromium.launch({ channel: "chrome", headless: true });
-const versions = [
+const versions = titleEdit ? ["baseline", "candidate"].map(name => ({ name, page: "index.html" })) : [
   { name: "baseline", page: "control.html", filter: "#filter-input", rows: "#run-rows" },
   { name: "candidate", page: "index.html?view=control", filter: "[aria-label='Filter records']", rows: ".studio-table tbody" },
 ];
+
+function editingFixture() {
+  const workflow = JSON.parse(readFileSync(root + "examples/workflows/approval-flow.workflow.json"));
+  const step = workflow.nodes.find(n => n.type === "step");
+  const steps = Array.from({length: 98}, (_, i) => {
+    const { on_failure, ...node } = step;
+    return {...node, id: "step_" + i, title: "Step " + i, produces: [], on_success: i === 97 ? "end" : "step_" + (i + 1)};
+  });
+  workflow.nodes = [{...workflow.nodes[0], on_success: steps[0].id}, ...steps, workflow.nodes.at(-1)];
+  workflow.edges = workflow.nodes.slice(0, -1).map((node, i) => ({
+    ...workflow.edges[0], id: "edge_" + i, from: node.id, to: node.on_success,
+  }));
+  return {name: "hundred-nodes.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(workflow))};
+}
 
 async function open(version) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -37,6 +52,13 @@ async function open(version) {
     return route.fulfill({ contentType: mime[path.split(".").pop()], body });
   });
   await page.goto("http://workspace.test/web/" + version.page);
+  if (titleEdit) {
+    const title = page.getByLabel("Title", {exact:true});
+    await title.waitFor();
+    await page.getByLabel("Open DSL or SKILL.md").setInputFiles(editingFixture());
+    await page.waitForFunction(() => document.querySelectorAll("svg .studio-node").length === 100);
+    return {...version, page, title};
+  }
   if (version.name === "candidate") {
     await page.getByLabel("Snapshot source").selectOption("file");
   }
@@ -123,6 +145,39 @@ async function measure({ page, cdp, filter, rows }) {
            script_ms: 1000 * (end.ScriptDuration - start.ScriptDuration) };
 }
 
+async function measureTitle({page, title}, i) {
+  const value = "Flow " + i;
+  await title.focus();
+  await title.press("ControlOrMeta+a");
+  await title.evaluate((input, value) => {
+    window.titleTrial = {frames: []};
+    const observe = event => {
+      if (event.target !== input) return;
+      const start = performance.now(), trial = window.titleTrial;
+      const finalInput = event.target.value === value;
+      trial.first ??= start;
+      requestAnimationFrame(() => {
+        const now = performance.now();
+        trial.frames.push(now - start);
+        if (finalInput && !trial.result &&
+            document.querySelector("g[aria-pressed=true]")?.getAttribute("aria-label") === value + " (start)") {
+          trial.result = now;
+        }
+      });
+      trial.last = start;
+      if (finalInput) document.removeEventListener("input", observe, true);
+    };
+    document.addEventListener("input", observe, true);
+  }, value);
+  await page.keyboard.type(value, {delay: 8});
+  await page.waitForFunction(() => window.titleTrial.result);
+  return page.evaluate(() => {
+    const {first, last, frames, result} = window.titleTrial;
+    return {first_input_to_matching_frame_ms: result - first, last_input_to_matching_frame_ms: result - last,
+      input_to_frame_median_ms: frames.sort((a,b) => a-b)[Math.floor(frames.length / 2)]};
+  });
+}
+
 try {
   const opened = [];
   for (const version of versions) opened.push(await open(version));
@@ -131,7 +186,7 @@ try {
     // Alternate order and discard two warmups to reduce startup and ordering bias.
     for (const surface of iteration % 2 ? [...opened].reverse() : opened) {
       await surface.page.bringToFront();
-      const measurement = await measure(surface);
+      const measurement = titleEdit ? await measureTitle(surface, iteration) : await measure(surface);
       if (iteration >= 2) samples[surface.name].push(measurement);
     }
   }
@@ -141,8 +196,8 @@ try {
     ])),
   ]));
   assert.equal(samples.baseline.length, 7);
-  console.log(JSON.stringify({ chromium: browser.version(), baseline, fixture_runs: runs,
-    fixture_bytes: upload.buffer.length, query, repetitions: 7, medians, samples }, null, 2));
+  console.log(JSON.stringify({ chromium: browser.version(), baseline, ...(titleEdit ? {fixture_nodes: 100, operation: "edit selected title",
+      fixture_bytes: editingFixture().buffer.length} : {fixture_runs: runs, fixture_bytes: upload.buffer.length, query}), repetitions: 7, medians, samples }, null, 2));
 } finally {
   await browser.close();
 }

@@ -548,6 +548,21 @@ class RecurringSchedulePersistenceTests(TestCase):
         self.assertEqual(len(inventory["items"]), 1)
         self.assertEqual(inventory["items"][0]["schedule"]["id"], "schedule_second")
 
+    def test_bounded_definition_inventory_decodes_only_selected_private_inputs(self):
+        from skill2workflow import schedules
+
+        with TemporaryDirectory() as tmp:
+            store = RecurringScheduleStore(Path(tmp))
+            for name in ("a", "b", "c"):
+                store.add(_recurring_definition(extra_schedule={"id": name, "enabled": name != "a"},
+                                                input_value={"private": name}))
+            with patch.object(schedules, "_load_recurring_definition", wraps=schedules._load_recurring_definition) as load:
+                inventory = store.list_bounded(2)
+            self.assertCountEqual([call.args[1] for call in load.call_args_list], ["b", "c"])
+            self.assertEqual([item["trigger"]["input"] for item in inventory["items"]], [{"private": "b"}, {"private": "c"}])
+            self.assertEqual(inventory["status_counts"], {"active": 2, "disabled": 1, "other": 0})
+            self.assertEqual(inventory["total"], 3)
+
     def test_sqlite_compact_schedule_inventory_uses_summary_projection(self):
         with TemporaryDirectory() as tmp:
             state_dir = Path(tmp)

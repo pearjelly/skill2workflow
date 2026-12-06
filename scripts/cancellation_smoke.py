@@ -28,7 +28,8 @@ from skill2workflow.control_plane import LocalControlPlane
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.skill2workflow_testing.service import (
-    request_json,
+    service_credentials, write_config,
+    cancellation_workflow, request_json,
     available_port as _available_port,
     start_service as _start_service,
     stop_service,
@@ -37,7 +38,6 @@ from scripts.skill2workflow_testing.service import (
 from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
 from skill2workflow.retention import apply_state_retention
 from skill2workflow.state_layout import UNIFIED_DATABASE
-from skill2workflow.service import SERVICE_SCHEMA_VERSION
 
 
 AUTH_TOKEN = "cancellation-smoke-bearer-token-0123456789abcdef"
@@ -54,14 +54,9 @@ def main(argv=None) -> int:
 
 def _run_in_workspace(work_dir: Path) -> dict:
     state_dir = work_dir / "state"
-    token_file = work_dir / "ingress.token"
-    credential_dir = work_dir / "credentials"
+    token_file, credential_dir = service_credentials(work_dir, AUTH_TOKEN, exist_ok=True)
     config_path = work_dir / "service.json"
     evidence_path = work_dir / "cancellation-smoke.json"
-    token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-    token_file.chmod(0o600)
-    credential_dir.mkdir(exist_ok=True)
-    credential_dir.chmod(0o700)
 
     provider_started = threading.Event()
     provider_release = threading.Event()
@@ -77,25 +72,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
     control.publish_workflow(_connector_workflow(provider_port))
     control.publish_workflow(_waiting_workflow())
     service_port = _available_port()
-    config_path.write_text(
-        json.dumps(
-            {
-                "schema_version": SERVICE_SCHEMA_VERSION,
-                "service": {"host": "127.0.0.1", "port": service_port},
-                "runtime": {"state_dir": str(state_dir), "storage": "sqlite"},
-                "auth": {
-                    "provider": "bearer_token_file",
-                    "token_file": str(token_file),
-                },
-                "credentials": {
-                    "provider": "directory",
-                    "directory": str(credential_dir),
-                },
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    write_config(config_path, state_dir, token_file, credential_dir, service_port)
 
     process = _start_service(config_path)
     trigger_result = {}
@@ -321,72 +298,15 @@ def _provider_handler(started, release):
 
 
 def _connector_workflow(provider_port: int):
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_cancel_running",
-            "name": "Running cancellation smoke",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "title": "start", "type": "start", "on_success": "call"},
-            {
-                "id": "call", "title": "call",
-                "type": "tool_call",
-                "connector": {
-                    "id": "http",
-                    "kind": "http",
-                    "request": {
-                        "method": "POST",
-                        "url": f"http://127.0.0.1:{provider_port}/slow",
-                        "body": {"private": PRIVATE_SENTINEL},
-                        "timeout_ms": 5000,
-                    },
-                },
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "title": "failure", "type": "failure"},
-            {"id": "end", "title": "end", "type": "end"},
-        ],
-        "edges": [
-            {"id": "edge_start_call", "from": "start", "to": "call", "label": "next"},
-            {"id": "edge_call_end", "from": "call", "to": "end", "label": "success"},
-            {"id": "edge_call_failure", "from": "call", "to": "failure", "label": "failure"},
-        ],
-    }
+    return cancellation_workflow("workflow_cancel_running", "Running cancellation smoke", connector={
+        "id": "http", "kind": "http",
+        "request": {"method": "POST", "url": f"http://127.0.0.1:{provider_port}/slow",
+                    "body": {"private": PRIVATE_SENTINEL}, "timeout_ms": 5000},
+    })
 
 
 def _waiting_workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_cancel_waiting",
-            "name": "Waiting cancellation smoke",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "title": "start", "type": "start", "on_success": "review"},
-            {
-                "id": "review", "title": "review",
-                "type": "human_gate",
-                "connector": {"id": "manual", "kind": "manual"},
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "title": "failure", "type": "failure"},
-            {"id": "end", "title": "end", "type": "end"},
-        ],
-        "edges": [
-            {"id": "edge_start_review", "from": "start", "to": "review", "label": "next"},
-            {"id": "edge_review_end", "from": "review", "to": "end", "label": "approved"},
-            {"id": "edge_review_failure", "from": "review", "to": "failure", "label": "rejected"},
-        ],
-    }
+    return cancellation_workflow("workflow_cancel_waiting", "Waiting cancellation smoke")
 
 
 if __name__ == "__main__":

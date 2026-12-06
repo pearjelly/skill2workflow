@@ -1,7 +1,6 @@
 import json
 import socket
 from contextlib import redirect_stderr, redirect_stdout
-from http.server import BaseHTTPRequestHandler
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +9,7 @@ from unittest.mock import patch
 
 from tests.support.smoke import check_workspace_smoke
 from skill2workflow.cli import main
-from skill2workflow.service import RuntimeService, _http_server, load_service_config
+from skill2workflow.service import RuntimeService, _RuntimeListener, load_service_config
 from skill2workflow.service_bootstrap import initialize_service_workspace
 from skill2workflow.service_doctor import diagnose_service
 
@@ -156,14 +155,14 @@ class ServiceDoctorTests(TestCase):
     def test_bind_check_agrees_with_runtime_on_a_recently_closed_listener(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / "runtime"
-            with _http_server("localhost", 0, BaseHTTPRequestHandler) as server:
-                host, port = server.server_address
+            with _RuntimeListener("localhost", 0).socket as server:
+                host, port = server.getsockname()
                 initialized = initialize_service_workspace(root, host="localhost", port=port)
                 config_file = Path(initialized["config_file"])
                 active = diagnose_service(config_file)
                 self.assertEqual(active["checks"][-1]["code"], "address_unavailable")
                 with socket.create_connection((host, port), timeout=2) as client:
-                    accepted, _ = server.get_request()
+                    accepted, _ = server.accept()
                     with accepted:
                         # Put the server side into TIME_WAIT, not the client.
                         accepted.settimeout(2)
@@ -174,8 +173,8 @@ class ServiceDoctorTests(TestCase):
 
             before = _workspace_snapshot(root)
             report = diagnose_service(config_file)
-            with _http_server("localhost", port, BaseHTTPRequestHandler) as restarted:
-                self.assertEqual(restarted.server_address, (host, port))
+            with _RuntimeListener("localhost", port).socket as restarted:
+                self.assertEqual(restarted.getsockname(), (host, port))
             self.assertEqual(report["checks"][-1], {
                 "id": "bind", "status": "passed", "code": "address_available",
             })
@@ -186,13 +185,15 @@ class ServiceDoctorTests(TestCase):
             initialized = initialize_service_workspace(Path(temporary) / "runtime", host="localhost", port=0)
             bound = []
 
-            def fail_to_listen(server):
-                self.assertEqual(server.server_address[0], "127.0.0.1")
-                bound.append(server.socket)
+            def fail_to_listen(listener, *_):
+                self.assertEqual(listener.getsockname()[0], "127.0.0.1")
+                bound.append(listener)
                 raise OSError("private listener failure")
 
-            with patch("socketserver.TCPServer.server_activate", autospec=True, side_effect=fail_to_listen):
+            with patch.object(socket.socket, "listen", new=fail_to_listen), \
+                    patch.object(socket, "create_server", wraps=socket.create_server) as create:
                 report = diagnose_service(Path(initialized["config_file"]))
+            create.assert_called_once_with(("127.0.0.1", 0), family=socket.AF_INET)
             self.assertEqual(report["checks"][-1], {
                 "id": "bind", "status": "failed", "code": "address_unavailable",
             })

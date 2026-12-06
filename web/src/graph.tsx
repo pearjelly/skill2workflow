@@ -18,6 +18,8 @@ export function WorkflowGraph({
   onWire?(source: string, port: string, target: string): void;
   active?: string;
 }) {
+  // Layout uses fixed node sizes. A title or configuration edit only changes the labels.
+  const nodeIds = useMemo(() => JSON.stringify(workflow.nodes.map(n => n.id)), [workflow.nodes]);
   const diagram = useMemo(() => {
     const graph = new Graph({ multigraph: true });
     graph.setGraph({
@@ -36,8 +38,12 @@ export function WorkflowGraph({
     });
     layout(graph);
     return graph;
-  }, [workflow]);
-  const [drag, setDrag] = useState<{ id: string; port: string } | null>(null);
+  }, [nodeIds, workflow.edges]);
+  const arrows = useMemo(() => diagram.edges().map(edge => (
+    <polyline key={edge.name} marker-end="url(#flow-arrow)"
+      points={diagram.edge(edge).points.map((p: { x: number; y: number }) => p.x + "," + p.y).join(" ")} />
+  )), [diagram]);
+  const drag = useRef<{ id: string; port: string } | null>(null);
   const dim = diagram.graph();
   const [zoom, setZoom] = useState(1);
   const viewport = useRef<HTMLDivElement>(null);
@@ -79,8 +85,8 @@ export function WorkflowGraph({
           height={graphHeight * zoom}
           role="group"
           aria-label="Workflow nodes and connections"
-          onPointerUp={() => setDrag(null)}
-          onPointerCancel={() => setDrag(null)}
+          onPointerUp={() => { drag.current = null; }}
+          onPointerCancel={() => { drag.current = null; }}
         >
           <defs>
             <marker
@@ -95,16 +101,7 @@ export function WorkflowGraph({
               <path d="M0,0 L8,4 L0,8" fill="#7995a8" />
             </marker>
           </defs>
-          {diagram.edges().map((edge) => (
-            <polyline
-              key={edge.name}
-              marker-end="url(#flow-arrow)"
-              points={diagram
-                .edge(edge)
-                .points.map((p: { x: number; y: number }) => p.x + "," + p.y)
-                .join(" ")}
-            />
-          ))}
+          {arrows}
           {workflow.nodes.map((node) => {
             const point = diagram.node("n:" + node.id),
               outputs = onWire ? ports(node as WorkflowNode) : [];
@@ -129,8 +126,8 @@ export function WorkflowGraph({
                   }
                 }}
                 onPointerUp={() => {
-                  if (drag) onWire?.(drag.id, drag.port, node.id);
-                  setDrag(null);
+                  if (drag.current) onWire?.(drag.current.id, drag.current.port, node.id);
+                  drag.current = null;
                 }}
               >
                 <title>
@@ -158,7 +155,7 @@ export function WorkflowGraph({
                         e.stopPropagation();
                         if (e.currentTarget.hasPointerCapture(e.pointerId))
                           e.currentTarget.releasePointerCapture(e.pointerId);
-                        setDrag({ id: node.id, port });
+                        drag.current = { id: node.id, port };
                       }}
                     >
                       <title>{"Drag " + port + " to a node"}</title>

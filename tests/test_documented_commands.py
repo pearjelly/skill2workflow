@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest import TestCase
 
 from skill2workflow.cli import _command_parser
-from skill2workflow.service import _request_route
+from skill2workflow.service_routes import route_name
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,4 +27,4 @@ class DocumentedCommandsTests(TestCase):
         for method, template in examples:
             path = re.sub(r"[<{][^>}]+[>}]", "example", template)
             with self.subTest(method=method, path=path):
-                self.assertNotEqual(_request_route(method, path), "unknown")
+                self.assertNotEqual(route_name(method, path), "unknown")

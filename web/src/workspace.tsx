@@ -11,8 +11,8 @@ import {
 } from "./topology";
 import { WorkflowGraph } from "./graph";
 import { Monitor } from "./monitor";
-import { Documents, nodeTypes, loadExample, parseDocument } from "./documents";
-import { Source } from "./source";
+import { Documents, FilePicker, nodeTypes, loadExample, readFile, renderableWorkflow } from "./documents";
+import { JsonDraft } from "./source";
 import {
   inputRequest,
   message,
@@ -37,7 +37,7 @@ function Workspace() {
   const [selected, setSelected] = useState(""),
     [kind, setKind] = useState("step");
   const [edited, setEdited] = useState(false),
-    [config, setConfig] = useState<string | null>(null);
+    [draft, setDraft] = useState<string | null>(null);
   const [feedback, setFeedback] = useState(""),
     [error, setError] = useState("");
   const [validation, setValidation] = useState<Validation | null>(null);
@@ -56,7 +56,6 @@ function Workspace() {
     return () => abort.abort();
   }, [needsAccess]);
   const generation = useRef(0);
-  const [sourcePending, setSourcePending] = useState(false);
   const [checkMode, setCheckMode] = useState("0.1.0");
   const node = workflow?.nodes.find((n) => n.id === selected);
   const authoring = tab !== "Control plane";
@@ -80,7 +79,7 @@ function Workspace() {
     edit(draft);
     setEdited(false);
     setSelected(draft.entry);
-    setConfig(null);
+    setDraft(null);
     setInput("{}");
   }
   function edit(next: Workflow) {
@@ -95,7 +94,7 @@ function Workspace() {
   }
   function navigate(next: string) {
     if (busy || tab === next) return;
-    if (config !== null || sourcePending) {
+    if (draft !== null) {
       setError("Apply or discard the pending edits first.");
       return;
     }
@@ -104,18 +103,15 @@ function Workspace() {
     setFeedback("");
   }
   useEffect(() => {
-    const previous = () => {
-      if (edited || config !== null || sourcePending) return true;
-    };
     const guard = (event: BeforeUnloadEvent) => {
-      if (previous()) {
+      if (edited || draft !== null) {
         event.preventDefault();
         event.returnValue = "";
       }
     };
     window.addEventListener("beforeunload", guard);
     return () => window.removeEventListener("beforeunload", guard);
-  }, [edited, config, sourcePending]);
+  }, [edited, draft]);
   useEffect(() => {
     if (tab !== "Topology" || !workflow) return;
     const abort = new AbortController();
@@ -138,7 +134,7 @@ function Workspace() {
     };
   }, [tab, workflow]);
   async function operate(mode: "preview" | "review" | "publish") {
-    if (!workflow || busy || config !== null) return;
+    if (!workflow || busy || draft !== null) return;
     const rev = generation.current;
     setBusy(true);
     setError("");
@@ -201,14 +197,14 @@ function Workspace() {
     }
   }
   function select(id: string) {
-    if (config !== null) {
+    if (draft !== null) {
       setError("Apply or discard the pending node configuration.");
       return;
     }
     setSelected(id);
   }
   function connect(id: string, port: string, to: string) {
-    if (workflow && config === null && !busy) {
+    if (workflow && draft === null && !busy) {
       try {
         edit(setTransition(workflow, id, port, to));
       } catch (e) {
@@ -216,25 +212,13 @@ function Workspace() {
       }
     }
   }
-  function applyConfig() {
-    if (!workflow || !node || config === null) return;
-    try {
-      const next = parseDocument(config) as WorkflowNode;
-      if (
-        !next ||
-        next.id !== node.id ||
-        typeof next.title !== "string" ||
-        typeof next.type !== "string"
-      )
-        throw new Error(
-          "Keep the current node ID and provide a title and type.",
-        );
-      edit(replaceNode(workflow, next));
-      setConfig(null);
-    } catch (e) {
-      setError(message(e));
-    }
+  function applyConfig(value: unknown) {
+    const next = value as WorkflowNode;
+    if (!next || next.id !== node?.id || typeof next.title !== "string" || typeof next.type !== "string")
+      throw new Error("Keep the current node ID and provide a title and type.");
+    edit(replaceNode(workflow!, next));
   }
+  const draftField = { draft, change: setDraft, report: setError, busy };
   return (
     <>
       <nav class="studio-nav" aria-label="Workflow workspace">
@@ -256,17 +240,16 @@ function Workspace() {
       )}
       {tab === "Control plane" && <Monitor role={role} />}
       {tab === "Source" && workflow && (
-        <Source
-          workflow={workflow}
-          onEdit={edit}
-          onPending={setSourcePending}
-        />
+        <section class="studio-source">
+          <h2>Workflow DSL</h2>
+          <JsonDraft {...draftField} source value={workflow} apply={value => edit(renderableWorkflow(value))} />
+        </section>
       )}
       {tab === "Topology" && (
         <Documents
           workflow={workflow}
           dirty={edited}
-          disabled={busy || config !== null}
+          disabled={busy || draft !== null}
           onLoad={load}
           onSave={() => setEdited(false)}
         />
@@ -291,7 +274,7 @@ function Workspace() {
                   DSL version
                   <select
                     value={workflow.schema_version}
-                    disabled={busy || config !== null}
+                    disabled={busy || draft !== null}
                     onChange={(e) => {
                       edit({
                         ...workflow,
@@ -315,7 +298,7 @@ function Workspace() {
                   ))}
                 </select>
                 <button
-                  disabled={busy || config !== null}
+                  disabled={busy || draft !== null}
                   onClick={() => {
                     if (workflow.nodes.length >= 1000) {
                       setError("The canvas supports up to 1,000 nodes.");
@@ -331,7 +314,7 @@ function Workspace() {
                 <label>
                   Entry{" "}
                   <select
-                    disabled={busy || config !== null}
+                    disabled={busy || draft !== null}
                     value={workflow.entry}
                     onChange={(e) =>
                       edit({ ...workflow, entry: e.currentTarget.value })
@@ -372,7 +355,7 @@ function Workspace() {
                   <label>
                     Title
                     <input
-                      disabled={busy || config !== null}
+                      disabled={busy || draft !== null}
                       value={node.title}
                       onInput={(e) =>
                         edit(
@@ -390,7 +373,7 @@ function Workspace() {
                       <select
                         aria-label={port+" target"}
                         value={to}
-                        disabled={busy || config !== null}
+                        disabled={busy || draft !== null}
                         onChange={(e) =>
                           connect(node.id, port, e.currentTarget.value)
                         }
@@ -406,27 +389,10 @@ function Workspace() {
                   ))}
                   <details>
                     <summary>Node configuration</summary>
-                    <textarea
-                      aria-label="Node JSON"
-                      value={config ?? JSON.stringify(node, null, 2)}
-                      disabled={busy}
-                      onInput={(e) => setConfig(e.currentTarget.value)}
-                    />
-                    <button
-                      disabled={config === null || busy}
-                      onClick={applyConfig}
-                    >
-                      Apply
-                    </button>
-                    <button
-                      disabled={config === null || busy}
-                      onClick={() => setConfig(null)}
-                    >
-                      Discard
-                    </button>
+                    <JsonDraft {...draftField} value={node} apply={applyConfig} />
                   </details>
                   <button
-                    disabled={busy || config !== null}
+                    disabled={busy || draft !== null}
                     onClick={() => {
                       edit(removeNode(workflow, node.id));
                       setSelected("");
@@ -468,37 +434,20 @@ function Workspace() {
                     }}
                   />
                 </label>
-                <label class="studio-file">
-                  Open input JSON
-                  <input
-                    type="file"
-                    accept=".json"
-                    disabled={busy}
-                    onChange={async (e) => {
-                      const file = e.currentTarget.files?.[0];
-                      e.currentTarget.value = "";
-                      if (!file) return;
-                      const rev = generation.current;
-                      try {
-                        if (file.size > 1024 * 1024)
-                          throw new Error(
-                            "Choose a JSON input of at most 1 MiB.",
-                          );
-                        const source = new TextDecoder("utf-8", {
-                          fatal: true,
-                        }).decode(await file.arrayBuffer());
-                        if (rev === generation.current) {
-                          setInput(source);
-                          setPreview(null);
-                        }
-                      } catch (e) {
-                        setError(message(e));
-                      }
-                    }}
-                  />
-                </label>
+                <FilePicker label="Open input JSON" disabled={busy} open={async file => {
+                  const rev = generation.current;
+                  try {
+                    const source = await readFile(file, 1, "JSON input");
+                    if (rev === generation.current) {
+                      setInput(source);
+                      setPreview(null);
+                    }
+                  } catch (e) {
+                    if (rev === generation.current) setError(message(e));
+                  }
+                }} />
                 <button
-                  disabled={busy || !validation?.valid || config !== null}
+                  disabled={busy || !validation?.valid || draft !== null}
                   onClick={() => operate("preview")}
                 >
                   Check input
@@ -522,7 +471,7 @@ function Workspace() {
                   </>
                 ) : (
                   <button
-                    disabled={busy || config !== null || !validation?.valid}
+                    disabled={busy || draft !== null || !validation?.valid}
                     onClick={() => operate("review")}
                   >
                     Review publication

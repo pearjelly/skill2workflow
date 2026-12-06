@@ -247,6 +247,25 @@ class ASGICompatibilityTests(TestCase):
             gc.collect()
             self.assertIsNone(reference(), "the ASGI handler registry retained the stopped runtime")
 
+    def test_dispatch_and_telemetry_share_the_request_lookup(self):
+        from unittest.mock import patch
+        from skill2workflow import service_routes
+        from tests.support.runtime import asgi_client
+
+        with TemporaryDirectory() as tmp:
+            runtime = RuntimeService(_service_config(Path(tmp)))
+            with asgi_client(runtime, ready=True) as client, patch.object(service_routes, "resolve", wraps=service_routes.resolve) as lookup:
+                headers = {"Authorization": "Bearer " + AUTH_TOKEN}
+                path = "/api/v1/workflows"
+                self.assertEqual(client.get(path, headers=headers).status_code, 200)
+                lookup.assert_called_once_with("GET", path)
+                lookup.reset_mock()
+
+                raw = "/api/v1/%77orkflows"
+                result = client.get(raw, headers=headers)
+                self.assertEqual((result.status_code, result.json()), (405, {"error": "webhook requests must use POST"}))
+                self.assertEqual([entry.args for entry in lookup.call_args_list], [("GET", path), ("GET", raw)])
+
     def test_same_origin_authoring_and_registered_routes(self):
         with TemporaryDirectory() as tmp:
             runtime = RuntimeService(_service_config(Path(tmp)))

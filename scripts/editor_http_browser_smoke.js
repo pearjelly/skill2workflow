@@ -42,6 +42,10 @@ async (page, {origin, directory, url, bundleDsl}) => {
   const draft = JSON.parse(await source.inputValue());
   draft.nodes.find(node => node.connector?.id === "http").connector.request.url = url;
   await source.fill(JSON.stringify(draft));
+  await button("Topology").click();
+  await page.getByText("Apply or discard the pending edits first.").waitFor();
+  if (JSON.parse(await source.inputValue()).nodes.length !== draft.nodes.length)
+    throw Error("tab change lost the pending source");
   await button("Apply source").click();
   await button("Topology").click();
   await page.getByText("Valid DSL",{exact:true}).waitFor();
@@ -62,8 +66,19 @@ async (page, {origin, directory, url, bundleDsl}) => {
   await page.getByText(/validation issue/).first().waitFor();
   await button("Delete node").click();
   await page.getByText("Valid DSL",{exact:true}).waitFor();
-  // Insert a node between start and its former destination, using visible ports.
   const start = draft.nodes.find(node=>node.id===draft.entry);
+  await button(start.title + " (" + start.type + ")").click();
+  await page.getByText("Node configuration", {exact:true}).click();
+  const config = page.getByLabel("Node JSON");
+  const originalNode = await config.inputValue();
+  await config.fill("{");
+  await button("Apply").click();
+  await page.getByRole("alert").waitFor();
+  await button("Source").click();
+  if (await config.inputValue() !== "{") throw Error("tab change lost the incomplete configuration");
+  await button("Discard").click();
+  if (await config.inputValue() !== originalNode) throw Error("discard changed the selected node");
+  // Insert a node between start and its former destination, using visible ports.
   await button("Add node").click();
   await page.getByRole("combobox",{name:/^next\b/i}).selectOption(start.on_success);
   await page.getByRole("button",{name:start.title+" ("+start.type+")",exact:true}).click();

@@ -75,12 +75,11 @@ class RunRoutes:
             self.runtime_service.control_plane, **service_module._run_page_query(self.path),
         )
 
-    def _handle_webhook(self):
+    def _handle_webhook(self, route):
         readiness_status, _ = self.runtime_service.readiness()
         if readiness_status != 200:
             self._send_json(503, {"error": "service is not ready"})
             return
-        route = service_module._request_route(self.command, service_module.urlsplit(self.path).path)
         if not self._authenticate(route):
             return
         try:

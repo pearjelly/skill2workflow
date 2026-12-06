@@ -178,9 +178,11 @@ class ScheduleTriggerKeyAdmissionTests(TestCase):
                 self.assertEqual(store.get(schedule_id)['trigger']['idempotency_key_prefix'], 'portable-prefix')
 
     def test_decoded_schedule_route_still_requires_one_safe_component(self):
-        from skill2workflow.service import _recurring_schedule_update
+        from skill2workflow.service_routes import resolve
 
         base = '/api/v1/recurring-schedules/'
-        self.assertEqual(_recurring_schedule_update(base + '%E6%8A%A5%E8%A1%A8'), '报表')
+        route, arguments = resolve('PUT', base + '%E6%8A%A5%E8%A1%A8')
+        self.assertEqual(route.name, 'recurring_schedule_update')
+        self.assertEqual(arguments, (('报表',), {}))
         for suffix in ('bad%2Fid', 'bad%00id', '%FF', 'bad%252Fid', 'bad%3Fid'):
-            self.assertEqual(_recurring_schedule_update(base + suffix), '')
+            self.assertEqual(resolve('PUT', base + suffix), (None, None))
