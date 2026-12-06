@@ -38,35 +38,31 @@ class Transport:
         with anyio.fail_after(timeout):
             response = await self.client.send(request, stream=True, follow_redirects=False)
             try:
-                if sse_id is not None and response.headers.get("content-type", "").split(";")[0] == "text/event-stream":
-                    # Stop at the matching JSON-RPC reply even when the server keeps the session open.
-                    lines = []
-                    total = 0
-                    buffer = bytearray()
-                    async for chunk in response.aiter_raw():
-                        total += len(chunk)
-                        if total > limit:
-                            raise ResponseTooLarge()
-                        buffer.extend(chunk)
-                        while b"\n" in buffer:
-                            line, _, tail = buffer.partition(b"\n")
-                            buffer = tail
-                            line = line.rstrip(b"\r")
-                            if line.startswith(b"data:"):
-                                lines.append(bytes(line[5:]).lstrip(b" "))
-                            elif not line and lines:
-                                raw = b"\n".join(lines)
-                                lines.clear()
-                                message = json.loads(raw)
-                                if message.get("id") == sse_id and ("result" in message or "error" in message):
-                                    return response.status_code, dict(response.headers), raw
-                    raise ValueError("MCP stream ended before the reply")
-                data = bytearray()
+                sse = sse_id is not None and response.headers.get("content-type", "").split(";")[0] == "text/event-stream"
+                buffer = bytearray()
+                lines = []
                 async for chunk in response.aiter_raw():
-                    if len(data) + len(chunk) > limit:
+                    if response.num_bytes_downloaded > limit:
                         raise ResponseTooLarge()
-                    data.extend(chunk)
-                return response.status_code, {k.decode("ascii"): v.decode("latin1") for k, v in response.headers.raw}, bytes(data)
+                    buffer.extend(chunk)
+                    if not sse:
+                        continue
+                    start = 0
+                    while (end := buffer.find(b"\n", start)) != -1:
+                        line = buffer[start:end].rstrip(b"\r")
+                        start = end + 1
+                        if line.startswith(b"data:"):
+                            lines.append(bytes(line[5:]).lstrip(b" "))
+                        elif not line and lines:
+                            raw = b"\n".join(lines)
+                            lines.clear()
+                            message = json.loads(raw)
+                            if message.get("id") == sse_id and ("result" in message or "error" in message):
+                                return response.status_code, dict(response.headers), raw
+                    del buffer[:start]
+                if sse:
+                    raise ValueError("MCP stream ended before the reply")
+                return response.status_code, {k.decode("ascii"): v.decode("latin1") for k, v in response.headers.raw}, bytes(buffer)
             finally:
                 await response.aclose()
 

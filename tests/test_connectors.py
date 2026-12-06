@@ -1327,6 +1327,65 @@ class ConnectorTests(TestCase):
         finally:
             server.close()
 
+    def test_mapped_destination_shares_review_and_execution_origin_checks(self):
+        from urllib.parse import urlsplit
+        from skill2workflow.preflight import _http_request_status
+        with LoopbackServer(_ConnectorRequestHandler) as server:
+            origin = server.url()
+            runtime = ConnectorRuntime(http_allowed_origins=[origin])
+            self.assertIs(type(runtime.http_allowed_origins), tuple)
+            url = server.url("/read")
+            node = _http_node(url)
+            request = node["connector"]["request"]
+            request.update(
+                allowed_origins=[origin + "/"],
+                input_mapping=[{"from": "/input/v", "to": "/query/q"}],
+            )
+            calls = []
+
+            def parse(value, *args, **kwargs):
+                calls.append(value)
+                return urlsplit(value, *args, **kwargs)
+
+            with patch("skill2workflow.connectors.urlsplit", side_effect=parse), \
+                    patch("skill2workflow.http_assertions.urlsplit", side_effect=parse):
+                self.assertEqual(_http_request_status(node["connector"], runtime.http_allowed_origins), "configured")
+                result = runtime.execute_connector(node, context={"input": {"v": "example"}})
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual([r["path"] for r in server.requests], ["/read?q=example"])
+            self.assertEqual(calls.count(origin), 2, "both entry points must validate the raw service policy")
+            self.assertEqual(calls.count(origin + "/"), 2, "both entry points must validate the raw workflow policy")
+            self.assertEqual(calls.count(url), 2, "each entry point should parse the fixed target once")
+            self.assertEqual(calls.count(url + "?q=example"), 1, "execution should check the final mapped target once")
+
+            for bad_policy, expected in (
+                ([origin, origin + "/config"], "http connector request.allowed_origins[1] must not contain a path, query, or fragment"),
+                (["http://localhost"], "http connector request URL is not in allowed_origins"),
+            ):
+                with self.subTest(policy=bad_policy):
+                    request["allowed_origins"] = bad_policy
+                    self.assertEqual(_http_request_status(node["connector"], runtime.http_allowed_origins), "workflow_origin_blocked")
+                    with self.assertRaises(ConnectorExecutionError) as raised:
+                        runtime.execute_connector(node, context={"input": {"v": "example"}})
+                    self.assertEqual(str(raised.exception), expected)
+            # Replacing the operator policy through the SDK still validates raw
+            # tuples completely and takes precedence over the invalid workflow policy.
+            runtime.http_allowed_origins = (origin, origin + "/config")
+            self.assertEqual(_http_request_status(node["connector"], runtime.http_allowed_origins), "service_origin_blocked")
+            with self.assertRaises(ConnectorExecutionError) as raised:
+                runtime.execute_connector(node, context={"input": {"v": "example"}})
+            self.assertEqual(str(raised.exception), "service runtime.http_allowed_origins[1] must not contain a path, query, or fragment")
+            self.assertEqual(len(server.requests), 1)
+
+    def test_runtime_preserves_use_time_limit_for_expanding_canonical_origin(self):
+        # A configuration entry fits the input limit but Unicode lowercase
+        # expands its canonical spelling. Report the original use-site error.
+        origin = "http://" + "İ" * ((MAX_HTTP_ORIGIN_BYTES - 7) // 2)
+        runtime = ConnectorRuntime(http_allowed_origins=[origin])
+        with self.assertRaises(ConnectorExecutionError) as raised:
+            runtime.execute_connector(_http_node("http://127.0.0.1/read"))
+        self.assertEqual(str(raised.exception), f"service runtime.http_allowed_origins[0] exceeds {MAX_HTTP_ORIGIN_BYTES} bytes")
+
     def test_origin_allowlists_admit_long_targets_without_relaxing_either_boundary(self):
         with LoopbackServer(_ConnectorRequestHandler) as server:
             origin = server.url()

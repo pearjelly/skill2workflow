@@ -54,7 +54,7 @@ def _action_binding(config, request):
     if not isinstance(url, str) or not isinstance(method, str):
         raise ValueError()
     headers = _skill_headers(request)
-    connectors._validate_http_request_metadata(url, method, headers)
+    parsed = connectors._validate_http_request_metadata(url, method, headers)
     _check_timeout(request)
     if request.get("response_mode", "metadata") not in connectors.HTTP_RESPONSE_MODES:
         raise ValueError()
@@ -69,7 +69,7 @@ def _action_binding(config, request):
     ):
         raise ValueError()
     targets = {mapping["target_kind"] for mapping in connectors._normalize_input_mapping(mappings)}
-    _validate_skill_http_url(url, include_query="query" not in targets)
+    _validate_skill_http_url(url, parsed=parsed, include_query="query" not in targets)
     body = request.get("body")
     if body is not None and not isinstance(body, dict) and "body" in targets:
         raise ValueError()
@@ -95,8 +95,8 @@ def _assertion_binding(config, request):
         if url.lower().startswith(("http://", "https://")):
             raise SkillHttpSchemeError()
         raise ValueError()
-    connectors._validate_http_url(url)
-    _validate_skill_http_url(url, include_query=not request.get("input_mapping"))
+    parsed = connectors._validate_http_url(url)
+    _validate_skill_http_url(url, parsed=parsed, include_query=not request.get("input_mapping"))
     _check_timeout(request)
     connectors._validate_http_headers(_skill_headers(request))
     _credential_headers(config)

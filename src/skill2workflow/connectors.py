@@ -8,11 +8,11 @@ import json
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple, Iterable, cast
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .domain.pointers import MISSING as _MISSING, mapping_value as _json_pointer_get, tokens as _json_pointer_tokens
 from .credentials import CredentialResolutionError
-from .http_assertions import _request_target_is_wire_safe, evaluate_http_assertions, validate_http_assertion_binding
+from .http_assertions import _wire_safe_http_target, evaluate_http_assertions, validate_http_assertion_binding
 from .agent_protocol import AGENT_PROTOCOL_VERSION, MCP_PROTOCOL, agent_node_errors, agent_request
 from .input_schema import InputSchemaValidationError, validate_trigger_input
 
@@ -269,6 +269,7 @@ class ConnectorExecutionError(Exception):
     """Raised when a connector binding cannot be executed."""
 
     mapping_index: Optional[int] = None  # Only failures inside a single HTTP mapping have an ordinal.
+    origin_policy_status: str  # Set by destination checks for the credential-free preflight report.
 
 
 
@@ -678,21 +679,18 @@ def _execute_http_connector(
     method = str(request_spec.get("method") or "GET").upper()
     response_mode = _http_response_mode(request_spec.get("response_mode"))
     headers = _string_map(request_spec.get("headers"))
-    _validate_http_request_metadata(url, method, headers)
-    if not _request_target_is_wire_safe(url, include_query=False):
+    parsed = _validate_http_request_metadata(url, method, headers)
+    if not _wire_safe_http_target(url, parsed=parsed, include_query=False):
         raise ConnectorExecutionError("http connector request metadata is invalid")
     request_host = _validated_http_request_host(url)
-    url, body, mapping_summary = _mapped_http_request(request_spec, context)
+    mapped_url, body, mapping_summary = _mapped_http_request(request_spec, context, target=(url, parsed))
     # Mapping preserves the admitted origin. Its query encoder enforces the final URL byte limit.
-    if not _request_target_is_wire_safe(url):
+    destination = _wire_safe_http_target(mapped_url, parsed=parsed if mapped_url == url else None)
+    if destination is None:
         raise ConnectorExecutionError("http connector request metadata is invalid")
     _validate_http_destination(
-        url,
-        service_allowed_origins,
-        label="service runtime.http_allowed_origins",
-        mismatch_error="http connector request URL is not in service http_allowed_origins",
+        mapped_url, request_spec.get("allowed_origins"), service_origins=service_allowed_origins, parsed=destination,
     )
-    _validate_http_destination(url, request_spec.get("allowed_origins"))
     data = _encode_http_request_body(body)
     _apply_http_credentials(binding.get("credentials", []), headers, credential_provider, request_host=request_host)
     if data is not None and not any(key.lower() == "content-type" for key in headers):
@@ -702,7 +700,7 @@ def _execute_http_connector(
         raise ConnectorExecutionError("http connector request metadata is invalid")
 
     status, response_headers, raw = _open_http_request(
-        method=method, url=url.partition("#")[0], headers=_http_wire_headers(headers), body=data,
+        method=method, url=mapped_url.partition("#")[0], headers=_http_wire_headers(headers), body=data,
         timeout=_timeout_seconds(request_spec.get("timeout_ms", 5000)),
     )
     if status in (301, 302, 303, 307, 308) and any(name.lower() == "location" for name in response_headers):
@@ -771,7 +769,7 @@ def _http_response_mode(value: object) -> str:
     )
 
 
-def _validate_http_url(url: str) -> None:
+def _validate_http_url(url: str) -> SplitResult:
     try:
         url_bytes = url.encode("utf-8")
     except UnicodeError as error:
@@ -782,21 +780,34 @@ def _validate_http_url(url: str) -> None:
         )
     if any(character in url for character in "\r\n\x00"):
         raise ConnectorExecutionError("http connector request.url is invalid")
+    parsed, _, _ = _http_authority(url, "http connector request.url")
+    return parsed
+
+
+def _http_authority(value, label, *, parsed=None, bound_origin=False):
     try:
-        parsed_url = urlsplit(url)
-        hostname = parsed_url.hostname
-        _ = parsed_url.port
-    except ValueError as error:
-        raise ConnectorExecutionError("http connector request.url is invalid") from error
-    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc or not hostname:
-        raise ConnectorExecutionError("http connector request.url is invalid")
-    if parsed_url.username is not None or parsed_url.password is not None:
-        raise ConnectorExecutionError("http connector request.url must not contain userinfo")
+        if parsed is None:
+            parsed = urlsplit(value)
+        if bound_origin and len(f"{parsed.scheme}://{parsed.netloc}".encode("utf-8")) > MAX_HTTP_ORIGIN_BYTES:
+            raise ConnectorExecutionError(f"{label} origin exceeds {MAX_HTTP_ORIGIN_BYTES} bytes")
+        hostname, port = parsed.hostname, parsed.port
+    except (UnicodeError, ValueError) as error:
+        raise ConnectorExecutionError(f"{label} is invalid") from error
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not hostname:
+        raise ConnectorExecutionError(f"{label} is invalid")
+    if parsed.username is not None or parsed.password is not None:
+        raise ConnectorExecutionError(f"{label} must not contain userinfo")
+    return parsed, hostname, port
 
 
-def _validate_http_request_metadata(url: str, method: str, headers: Dict[str, str]) -> None:
+def _validate_http_request_metadata(url: str, method: str, headers: Dict[str, str]) -> SplitResult:
     """Reject oversized or malformed request metadata before credential/network use."""
-    _validate_http_url(url)
+    parsed = _validate_http_url(url)
+    _validate_http_method_headers(method, headers)
+    return parsed
+
+
+def _validate_http_method_headers(method: str, headers: Dict[str, str]) -> None:
     try:
         method_bytes = method.encode("ascii")
     except UnicodeEncodeError as error:
@@ -857,37 +868,37 @@ def normalize_http_allowed_origins(
     return tuple(normalized)
 
 
-def _validate_http_destination(
-    url: str, allowed_origins: object, *, label: str = "http connector request.allowed_origins",
-    mismatch_error: str = "http connector request URL is not in allowed_origins",
-) -> None:
-    """Check every configured entry before permitting the destination."""
-    if allowed_origins is not None:
-        entries = _origin_entries(allowed_origins, label)
-        origin = _normalize_http_origin(url, "http connector request.url")
-        if origin not in tuple(entries):
-            raise ConnectorExecutionError(mismatch_error)
+def _validate_http_destination(url, allowed_origins, *, service_origins=None, parsed=None):
+    """Enforce service then workflow policy on the same immutable authority."""
+    origin = None
+    for entries, scope, label, mismatch in (
+        (service_origins, "service_origin_blocked", "service runtime.http_allowed_origins", "service http_allowed_origins"),
+        (allowed_origins, "workflow_origin_blocked", "http connector request.allowed_origins", "allowed_origins"),
+    ):
+        if entries is None:
+            continue
+        try:
+            # Validate list bounds before the request origin and each raw entry
+            # before testing membership, even when the first entry matches.
+            entries = _origin_entries(entries, label)
+            if origin is None:
+                origin = _normalize_http_origin(url, "http connector request.url", parsed=parsed)
+            if origin not in tuple(entries):
+                raise ConnectorExecutionError(f"http connector request URL is not in {mismatch}")
+        except ConnectorExecutionError as error:
+            error.origin_policy_status = scope
+            raise
 
 
-def _normalize_http_origin(value: str, label: str, require_origin: bool = False) -> str:
+def _normalize_http_origin(value: str, label: str, require_origin: bool = False, *, parsed=None) -> str:
     if require_origin and not isinstance(value, str):
         raise ConnectorExecutionError(f"{label} must be an origin string")
     try:
         if require_origin and len(value.encode("utf-8")) > MAX_HTTP_ORIGIN_BYTES:
             raise ConnectorExecutionError(f"{label} exceeds {MAX_HTTP_ORIGIN_BYTES} bytes")
-        parsed = urlsplit(value)
-        # A request's path and query are not part of its origin. The complete
-        # URL has its own runtime byte bound, before and after input mapping.
-        if not require_origin and len(f"{parsed.scheme}://{parsed.netloc}".encode("utf-8")) > MAX_HTTP_ORIGIN_BYTES:
-            raise ConnectorExecutionError(f"{label} origin exceeds {MAX_HTTP_ORIGIN_BYTES} bytes")
-        hostname = parsed.hostname
-        port = parsed.port
-    except (UnicodeError, ValueError) as error:
+    except UnicodeError as error:
         raise ConnectorExecutionError(f"{label} is invalid") from error
-    if parsed.scheme not in ("http", "https") or not parsed.netloc or not hostname:
-        raise ConnectorExecutionError(f"{label} is invalid")
-    if parsed.username is not None or parsed.password is not None:
-        raise ConnectorExecutionError(f"{label} must not contain userinfo")
+    parsed, hostname, port = _http_authority(value, label, parsed=parsed, bound_origin=not require_origin)
     if require_origin and (parsed.path not in ("", "/") or parsed.query or parsed.fragment):
         raise ConnectorExecutionError(f"{label} must not contain a path, query, or fragment")
     default_port = 80 if parsed.scheme == "http" else 443
@@ -920,7 +931,7 @@ def _apply_http_credentials(
         headers[name] = f"{prefix}{value}"
 
 
-def _mapped_http_request(request_spec: Dict[str, Any], context: object, *, check_only=False):
+def _mapped_http_request(request_spec: Dict[str, Any], context: object, *, check_only=False, target=None):
     input_mapping = request_spec.get("input_mapping", [])
     if input_mapping in (None, []):
         return str(request_spec.get("url") or ""), request_spec.get("body"), {}
@@ -950,7 +961,7 @@ def _mapped_http_request(request_spec: Dict[str, Any], context: object, *, check
     query_url = None
     if any(mapping["target_kind"] == "query" for mapping in mappings):
         try:
-            query_url = urlsplit(url)
+            query_url = target[1] if target is not None and url == target[0] else urlsplit(url)
         except ValueError as error:
             raise ConnectorExecutionError("http connector request.url is invalid") from error
         query_parts = parse_qsl(query_url.query, keep_blank_values=True)

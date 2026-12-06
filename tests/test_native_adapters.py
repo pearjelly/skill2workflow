@@ -6,6 +6,51 @@ from skill2workflow.connectors import ConnectorExecutionError, ConnectorRuntime
 
 
 class NativeModelAdapterTests(TestCase):
+    def test_http_wire_limit_and_fragmented_mcp_reply(self):
+        from http.server import BaseHTTPRequestHandler
+        from threading import Event
+        from tests.support.http import LoopbackServer
+        from skill2workflow.adapters.http import ResponseTooLarge, request_bytes
+
+        reply = b'{"id":2,\n"result":{}}'
+        frames = (b': comment\r', b'\ndata: {"id":1,"result":{}}\r\n\r\n',
+                  b'data: {"id":2,\r\ndata: ', b'"result":{}}\r\n\r', b'\n')
+        release = Event()
+
+        class Peer(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                if self.path == '/plain':
+                    self.send_header('Content-Length', '4')
+                    self.end_headers()
+                    self.wfile.write(b'body')
+                    return
+                self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+                self.send_header('Transfer-Encoding', 'chunked')
+                self.end_headers()
+                try:
+                    for frame in frames:
+                        self.wfile.write(f'{len(frame):x}\r\n'.encode() + frame + b'\r\n')
+                    release.wait(3)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, *_):
+                pass
+
+        with LoopbackServer(Peer, threaded=True) as peer:
+            try:
+                total = sum(map(len, frames))
+                self.assertEqual(request_bytes('GET', peer.url('/plain'), {}, None, 2, 4)[2], b'body')
+                with self.assertRaises(ResponseTooLarge):
+                    request_bytes('GET', peer.url('/plain'), {}, None, 2, 3)
+                reply_response = request_bytes('GET', peer.url('/mcp'), {}, None, 2, total, sse_id=2)
+                self.assertEqual(reply_response[2], reply)
+                with self.assertRaises(ResponseTooLarge):
+                    request_bytes('GET', peer.url('/mcp'), {}, None, 2, total - 1, sse_id=2)
+            finally:
+                release.set()
+
     def test_structured_responses_are_validated_and_only_declared_inputs_are_transmitted(self):
         for provider in ("openai", "anthropic", "openai_compatible"):
             profile = dict(provider=provider, model="test-model", endpoint="https://provider.example/api",

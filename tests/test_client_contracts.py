@@ -8,6 +8,23 @@ from skill2workflow.service_client import ServiceActionError
 
 
 class ClientContractTests(TestCase):
+    def test_loopback_http_requests_do_not_initialize_https(self):
+        from urllib.request import HTTPSHandler
+        from skill2workflow.service_client import fetch_service_probe
+        from tests.support.http import GATEWAY_TOKEN, LoopbackServer, bearer_file, json_peer
+        from tests.test_service_client import PROBE_HEALTH, PROBE_READY
+
+        payloads = {"/healthz": PROBE_HEALTH, "/readyz": PROBE_READY, "/api/v1/workspace-access": {"role": "admin"}}
+        requests = []
+        with LoopbackServer(json_peer("GET", payloads.get, observed=requests)) as peer, bearer_file(GATEWAY_TOKEN) as token:
+            with patch.object(HTTPSHandler, "__init__", side_effect=AssertionError("unexpected TLS setup")):
+                self.assertEqual(fetch_service_probe(peer.url())["status"], "ready")
+                self.assertEqual(WorkflowClient(peer.url(), token).access().role, "admin")
+        self.assertEqual(requests, [
+            {"path": "/healthz", "authorization": None}, {"path": "/readyz", "authorization": None},
+            {"path": "/api/v1/workspace-access", "authorization": f"Bearer {GATEWAY_TOKEN}"},
+        ])
+
     def test_interrupt_while_http_response_initializes_preserves_clean_stderr(self):
         import gc
         import http.client

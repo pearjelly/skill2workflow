@@ -102,25 +102,26 @@ def evaluate_http_assertions(payload, checks):
     return None
 
 
-def _request_target_is_wire_safe(url, *, include_query=True):
-    """Match the ASCII request-target restrictions of Python's HTTP client."""
+def _wire_safe_http_target(url, *, include_query=True, parsed=None):
+    """Return the parsed target when its wire path and query contain visible ASCII."""
     # urlsplit silently removes tabs, including from host/path/query. Reject
     # them before parsing so query normalization cannot alter the destination.
     # A fragment is never sent and does not participate in request routing.
     if '\t' in url.partition('#')[0]:
-        return False
+        return None
     try:
-        parsed = urlsplit(url)
+        if parsed is None:
+            parsed = urlsplit(url)
     except ValueError:
-        return False
+        return None
     target = parsed.path + (('?' + parsed.query) if include_query and parsed.query else '')
-    return all(33 <= ord(character) <= 126 for character in target)
+    return parsed if all(33 <= ord(character) <= 126 for character in target) else None
 
 
-def _validate_skill_http_url(url, *, include_query):
+def _validate_skill_http_url(url, *, include_query, parsed=None):
     if not url.startswith(('http://', 'https://')):
         if url[:8].lower().startswith(('http://', 'https://')):
             raise SkillHttpSchemeError()
         raise ValueError('Invalid Skill step annotation')
-    if not _request_target_is_wire_safe(url, include_query=include_query):
+    if not _wire_safe_http_target(url, include_query=include_query, parsed=parsed):
         raise SkillHttpTargetError()

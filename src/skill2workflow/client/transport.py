@@ -32,6 +32,14 @@ class _ServiceResponse(HTTPResponse):
 
 
 class _ServiceHTTPHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    def __init__(self, scheme):
+        # This single-request opener refuses redirects. Register both handlers to
+        # displace urllib's defaults, but load the trust store only for HTTPS.
+        if scheme == "https":
+            urllib.request.HTTPSHandler.__init__(self)
+        else:
+            urllib.request.HTTPHandler.__init__(self)
+
     def do_open(self, connection_type, request, **options):
         def connect(host, **kwargs):
             connection = connection_type(host, **kwargs)
@@ -84,7 +92,7 @@ def open_response(endpoint, *, method, timeout, body=None, token=None):
     if body is not None:
         headers.update({"Content-Type": "application/json", "Content-Length": str(len(body))})
     request = urllib.request.Request(endpoint, data=body, headers=headers, method=method)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _ServiceHTTPHandler)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _ServiceHTTPHandler(request.type))
     try:
         response = opener.open(request, timeout=timeout)
     except urllib.error.HTTPError as error:

@@ -27,7 +27,7 @@ from .connectors import (
     ConnectorExecutionError, _HttpRequestBodyTooLarge,
     _encode_http_request_body, _http_wire_header_error, _json_pointer_tokens, _mapped_http_request,
     _normalize_http_credentials, _plain_unaliased_json_tree, _string_map,
-    _validate_http_destination, _validate_http_request_metadata,
+    _validate_http_destination, _validate_http_method_headers,
 )
 from .domain.pointers import from_tokens
 from .input_schema import InputSchemaValidationError, _check_input, object_fields
@@ -316,26 +316,12 @@ def _preflight_report(
     return result
 
 
-def _http_origin_policy_status(
-    url: str, request: Dict[str, object], service_http_allowed_origins: Optional[Tuple[str, ...]],
-) -> str:
-    for origins, status in (
-        (service_http_allowed_origins, "service_origin_blocked"),
-        (request.get("allowed_origins"), "workflow_origin_blocked"),
-    ):
-        try:
-            _validate_http_destination(url, origins)
-        except ConnectorExecutionError:
-            return status
-    return "configured"
-
-
 def _http_request_status(
     binding: Dict[str, object], service_http_allowed_origins: Optional[Tuple[str, ...]],
 ) -> str:
     """Check fixed request metadata without resolving credentials or sending it."""
     request = binding.get("request")
-    issue, request_host = review_http_target(request)
+    issue, request_host, parsed = review_http_target(request)
     if issue is not None:
         return issue
     if ("method" in request and not isinstance(request["method"], str)
@@ -349,7 +335,7 @@ def _http_request_status(
             return "invalid_metadata"
         method = str(request.get("method") or "GET").upper()
         headers = _string_map(headers)
-        _validate_http_request_metadata(url, method, headers)
+        _validate_http_method_headers(method, headers)
         field = _http_wire_header_error(headers, request_host)
         if field is not None:
             # A syntactically valid credential binding may replace a static
@@ -368,9 +354,10 @@ def _http_request_status(
         return "invalid_metadata"
     # Mappings never change the origin. Keep this check independent of input;
     # the detailed mapping pass checks the length of the final URL separately.
-    policy_status = _http_origin_policy_status(url, request, service_http_allowed_origins)
-    if policy_status != "configured":
-        return policy_status
+    try:
+        _validate_http_destination(url, request.get("allowed_origins"), service_origins=service_http_allowed_origins, parsed=parsed)
+    except ConnectorExecutionError as error:
+        return error.origin_policy_status
     # A body mapping may overwrite a large draft value. The detailed mapping
     # pass already checks the final body against the same limit in that case.
     if not any(mapping["to"].startswith("/body/") for mapping in mappings):

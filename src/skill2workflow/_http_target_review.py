@@ -1,13 +1,13 @@
 """Static target review shared by execution notes and HTTP preflight."""
 
 from typing import Optional, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from .connectors import (
-    ConnectorExecutionError, MAX_HTTP_URL_BYTES, _validate_http_request_metadata,
+    ConnectorExecutionError, MAX_HTTP_URL_BYTES, _validate_http_url,
     _validated_http_request_host,
 )
-from .http_assertions import _request_target_is_wire_safe
+from .http_assertions import _wire_safe_http_target
 
 
 def local_url_correction(request: object) -> Optional[str]:
@@ -41,11 +41,11 @@ def local_url_correction(request: object) -> Optional[str]:
     authority = address.partition("://")[2].partition("/")[0]
     if "\t" in authority:
         return None
-    if not _request_target_is_wire_safe(address):
+    if not _wire_safe_http_target(address):
         return "Percent-encode spaces, controls and non-ASCII characters in the URL path."
     if "\t" in query:
         return "Replace the literal tab in the query string with %09."
-    if not _maps_query(request) and not _request_target_is_wire_safe(url):
+    if not _maps_query(request) and not _wire_safe_http_target(url):
         return "Percent-encode spaces, controls and non-ASCII characters in the query string."
     return None
 
@@ -54,29 +54,29 @@ def _maps_query(request: dict) -> bool:
     return any(m["to"].startswith("/query/") for m in request.get("input_mapping", []))
 
 
-def review_http_target(request: object) -> Tuple[Optional[str], str]:
-    """Return a fixed issue or the host for subsequent local header checks.
+def review_http_target(request: object) -> Tuple[Optional[str], str, Optional[SplitResult]]:
+    """Return a fixed issue, or the wire host and parsed URL for subsequent checks.
 
     Call after structural DSL validation. Never resolve the host or credentials.
     The host is internal to review and must not be included in reports.
     """
     if not isinstance(request, dict):
-        return "missing_request", ""
+        return "missing_request", "", None
     url = request.get("url")
     if url is None or (isinstance(url, str) and not url):
-        return "missing_url", ""
+        return "missing_url", "", None
     if not isinstance(url, str) or not url.startswith(("http://", "https://")) or len(url) > MAX_HTTP_URL_BYTES:
-        return "invalid_url", ""
+        return "invalid_url", "", None
     # A query mapping rebuilds the query, even if the optional input is absent.
     # The path stays literal and the fragment is not part of the wire target.
     maps_query = _maps_query(request)
     try:
-        _validate_http_request_metadata(url, "GET", {})
-        if not _request_target_is_wire_safe(url, include_query=not maps_query):
-            return "invalid_url", ""
-        return None, _validated_http_request_host(url)
+        parsed = _validate_http_url(url)
+        if not _wire_safe_http_target(url, parsed=parsed, include_query=not maps_query):
+            return "invalid_url", "", None
+        return None, _validated_http_request_host(url), parsed
     except ConnectorExecutionError:
-        return "invalid_url", ""
+        return "invalid_url", "", None
 
 
 def http_review_document(workflow: dict, *, omitted_only=False) -> dict:
