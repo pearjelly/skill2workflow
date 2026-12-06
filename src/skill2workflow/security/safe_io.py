@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, suppress
 from pathlib import Path
 
 
@@ -48,6 +48,36 @@ def regular_file_info(path, label, *, owner_only, dir_fd=None):
     if owner_only and stat.S_IMODE(info.st_mode) & 0o077:
         raise ValueError(f"{label} must not be accessible by group or others")
     return info
+
+
+@contextmanager
+def staged_private_file(dir_fd, name, write, *, encoding=None):
+    """Stage one owner-only file and retain its descriptor through the named commit."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb" if encoding is None else "w", encoding=encoding, closefd=False) as handle:
+            write(handle)
+            handle.flush()
+        expected = file_identity(os.fstat(fd))
+        os.fsync(fd)
+
+        def verify(changed):
+            try:
+                named = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                raise ValueError(changed) from None
+            if file_identity(named) != expected or file_identity(os.fstat(fd)) != expected:
+                raise ValueError(changed)
+            return directory_identity(named)
+
+        yield verify
+    finally:
+        with suppress(OSError):
+            if os.path.samestat(os.stat(name, dir_fd=dir_fd, follow_symlinks=False), os.fstat(fd)):
+                os.unlink(name, dir_fd=dir_fd)
+        os.close(fd)
 
 
 @contextmanager

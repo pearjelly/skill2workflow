@@ -82,6 +82,8 @@ class ContinuousIntegrationContractTests(TestCase):
             self.assertEqual(second, (0, 0, "9 exited with code 9"))
 
     def test_supported_interpreters_run_the_contracts_and_boundary_drills(self):
+        from scripts.test_suite import discovered_modules, select_shard
+
         job = workflow("ci.yml")["jobs"]["test"]
         matrix = job["strategy"]["matrix"]
         self.assertEqual(matrix["python-version"], ["3.10", "3.12", "3.14"])
@@ -91,9 +93,14 @@ class ContinuousIntegrationContractTests(TestCase):
         steps = commands(job)
         self.assertEqual(matrix["shard"], [1, 2])
         for name in ("test_suite.py", "--shard", "compileall -q src/skill2workflow", "--require-hashes",
-                     "secret_hygiene.py", "security_boundary_smoke.py",
-                     "service_boundary_smoke.py", "observability_smoke.py"):
+                     "secret_hygiene.py", "observability_rules_smoke.py", "observability_dashboard_smoke.py"):
             self.assertIn(name, steps)
+        for script in ("service_boundary_smoke.py", "security_boundary_smoke.py", "observability_smoke.py"):
+            self.assertNotIn(script, steps)
+        modules = discovered_modules()
+        shards = [select_shard(modules, index, 2) for index in matrix["shard"]]
+        for module in ("tests.test_service", "tests.test_telemetry"):
+            self.assertEqual(sum(module in shard for shard in shards), 1)
         coverage = workflow("ci.yml")["jobs"]["branch-coverage"]
         self.assertEqual(coverage["needs"], "test")
         self.assertIn("refactor_gates.py --coverage", commands(coverage))

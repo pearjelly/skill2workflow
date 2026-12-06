@@ -15,7 +15,10 @@ from typing import Callable, Dict, Optional, Tuple
 from .ops.bootstrap import write_new_file as _write_private_file
 from .connectors import normalize_http_allowed_origins
 from .credentials import validate_lark_tenant_access_token_config
-from .security.safe_io import directory_identity as _rotation_inode, file_identity as _rotation_file_identity, open_directory_fd, regular_file_info, require_private_directory as _require_private_directory
+from .security.safe_io import (
+    directory_identity as _rotation_inode, file_identity as _rotation_file_identity, open_directory_fd,
+    regular_file_info, require_private_directory as _require_private_directory, staged_private_file,
+)
 from .service import MAX_AUTH_TOKEN_BYTES, SERVICE_SCHEMA_VERSION, read_service_bearer_token
 
 
@@ -351,23 +354,13 @@ def _publish_rotated_token(
     path: Path, directory_fd: int, identity: tuple, original: os.stat_result, payload: bytes,
 ) -> None:
     temporary = f".{path.name}.rotate-{secrets.token_hex(8)}"
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd)
-    published = False
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb", closefd=False) as staged:
-            staged.write(payload)
-        os.fsync(fd)
+    with staged_private_file(directory_fd, temporary, lambda staged: staged.write(payload)) as verify:
         _require_rotation_directory(path.parent, directory_fd, identity)
         current = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
         if _rotation_file_identity(current) != _rotation_file_identity(original):
             raise ValueError("service auth token file changed while being rotated")
-        if _rotation_file_identity(os.stat(temporary, dir_fd=directory_fd, follow_symlinks=False)) != (
-            _rotation_file_identity(os.fstat(fd))
-        ):
-            raise ValueError("staged service auth token changed while being rotated")
+        verify("staged service auth token changed while being rotated")
         os.replace(temporary, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-        published = True
         try:
             os.fsync(directory_fd)
         except OSError:
@@ -380,15 +373,3 @@ def _publish_rotated_token(
             raise ValueError(
                 "service auth token was replaced in the original directory but its path changed; inspect before retrying"
             ) from None
-    finally:
-        try:
-            if not published:
-                current = os.stat(temporary, dir_fd=directory_fd, follow_symlinks=False)
-                if _rotation_inode(current)[:2] == _rotation_inode(os.fstat(fd))[:2]:
-                    os.unlink(temporary, dir_fd=directory_fd)
-        except OSError:
-            # Preserve the original failure. An unconfirmed temporary file
-            # remains private and is never used as the ingress token.
-            pass
-        finally:
-            os.close(fd)

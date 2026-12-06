@@ -1,7 +1,9 @@
 """Run the checkout's contract cases in an isolated installed interpreter."""
 from configparser import ConfigParser
+from contextlib import redirect_stdout
 from fnmatch import fnmatchcase
 from importlib import import_module
+from io import StringIO
 import os
 from pathlib import Path
 import shutil
@@ -47,10 +49,34 @@ def qualify(group, partition=None):
     return result.wasSuccessful() and not result.skipped and result.testsRun == count
 
 
+def console_help(entry_point, commands):
+    """Exercise the installed console's argv path for every read-only help invocation."""
+    previous = sys.argv
+    try:
+        for command in commands:
+            sys.argv = ["skill2workflow", command, "--help"]
+            output = StringIO()
+            with redirect_stdout(output):
+                try:
+                    status = entry_point()
+                except SystemExit as error:
+                    status = error.code
+            if status or "usage:" not in output.getvalue():
+                raise ValueError(f"installed skill2workflow {command} --help did not exit successfully with usage text")
+    finally:
+        sys.argv = previous
+
+
 if __name__ == "__main__":
     # Resolve the wheel before making checkout test data and fixtures importable.
     import skill2workflow
     if not sys.flags.isolated or Path(skill2workflow.__file__).resolve().is_relative_to(ROOT / "src"):
         sys.exit("qualification requires the isolated installed interpreter")
+    if sys.argv[1] == "cli-help":
+        from importlib.metadata import distribution
+
+        entry, = distribution("skill2workflow").entry_points.select(group="console_scripts", name="skill2workflow")
+        console_help(entry.load(), sys.argv[2:])
+        sys.exit(0)
     sys.path.insert(0, str(ROOT))
     sys.exit(0 if qualify(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else None) else 1)

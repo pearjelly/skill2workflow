@@ -39,6 +39,38 @@ def _tamper_wal_audit(connection):
 
 
 class AuditEvidenceExportTests(TestCase):
+    @skipUnless(hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd,
+                "requires directory-relative file operations")
+    def test_anchored_evidence_publishes_only_the_staged_inode_it_wrote(self):
+        from stat import S_ISREG
+
+        from skill2workflow.private_json import write_private_json_anchored
+
+        real_sync = os.fsync
+        for require_missing in (True, False):
+            with self.subTest(require_missing=require_missing), TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                output = root / "audit.json"
+                replacement = root / "alternate.json"
+                replacement.write_text('{"foreign":true}', encoding="utf-8")
+                if not require_missing:
+                    output.write_text('{"previous":true}', encoding="utf-8")
+
+                def exchange_after_sync(fd, root=root, replacement=replacement):
+                    real_sync(fd)
+                    if S_ISREG(os.fstat(fd).st_mode):
+                        staged, = root.glob(".evidence-*")
+                        replacement.replace(staged)
+
+                with patch.object(os, "fsync", exchange_after_sync), self.assertRaisesRegex(ValueError, "staged private JSON changed"):
+                    write_private_json_anchored(output, {"approved": True}, require_missing=require_missing)
+                if require_missing:
+                    self.assertFalse(output.exists())
+                else:
+                    self.assertEqual(output.read_text(), '{"previous":true}')
+                foreign, = root.glob(".evidence-*")
+                self.assertEqual(foreign.read_text(), '{"foreign":true}')
+
     @skipUnless(hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd,
                 "requires directory-relative file operations")
     def test_anchored_evidence_read_holds_a_fixed_number_of_directory_descriptors(self):

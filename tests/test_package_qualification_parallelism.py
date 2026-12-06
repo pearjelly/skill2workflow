@@ -238,52 +238,38 @@ class PackageQualificationParallelismTests(TestCase):
         message = 'child failed' if isinstance(failure, Exception) else 'batch failed'
         self.assertEqual(errors, [(message, True)])
 
-    def test_help_checks_remain_real_commands_with_four_bounded_workers(self):
-        commands = tuple('command_' + str(index) for index in range(9))
-        barrier, lock = threading.Barrier(4), threading.Lock()
-        observed, active, peak = [], 0, 0
-
-        def run(command, cwd):
-            nonlocal active, peak
-            with lock:
-                observed.append((command, cwd))
-                active += 1
-                peak = max(peak, active)
-            try:
-                if command[1] != commands[-1]:
-                    barrier.wait(timeout=5)
-                return 'usage: skill2workflow\n'
-            finally:
-                with lock:
-                    active -= 1
-
-        executable, isolated = Path('/installed/skill2workflow'), Path('/isolated')
+    def test_help_checks_use_one_isolated_installed_interpreter(self):
+        commands = ('workflows', 'compile', 'run')
+        root, python, isolated = map(Path, ('/repo', '/installed/python', '/isolated'))
         with patch.object(package_smoke, 'REQUIRED_CONSOLE_COMMANDS', commands), \
-             patch.object(package_smoke, '_run', side_effect=run):
-            self.assertTrue(package_smoke._qualify_installed_command_help(executable, isolated))
-        self.assertEqual(peak, 4)
-        self.assertEqual(active, 0)
-        self.assertEqual(sorted(command for command, cwd in observed),
-                         sorted([str(executable), name, '--help'] for name in commands))
-        self.assertTrue(all(cwd == isolated for command, cwd in observed))
+             patch.object(package_smoke, '_run') as run:
+            self.assertTrue(package_smoke._qualify_installed_command_help(root, python, isolated))
+        run.assert_called_once_with([str(python), '-I', str(root / 'tests/compat/installed.py'),
+                                    'cli-help', *commands], cwd=isolated)
 
-    def test_help_failure_drains_current_batch_without_admitting_later_commands(self):
-        commands = tuple('command_' + str(index) for index in range(8))
+    def test_installed_console_help_preserves_process_arguments_and_requires_success(self):
+        import sys
+        from tests.compat.installed import console_help
+
+        initial = sys.argv
         observed = []
 
-        def run(command, cwd):
-            observed.append(command[1])
-            return 'invalid response' if command[1] == commands[0] else 'usage: skill2workflow\n'
+        def entry_point():
+            observed.append(sys.argv[:])
+            if sys.argv[1] != 'no-usage':
+                print('usage: skill2workflow')
+            raise SystemExit(3 if sys.argv[1] == 'bad-status' else 0)
 
-        with patch.object(package_smoke, 'REQUIRED_CONSOLE_COMMANDS', commands), \
-             patch.object(package_smoke, '_run', side_effect=run):
-            with self.assertRaisesRegex(RuntimeError, 'command_0 --help did not print usage text'):
-                package_smoke._qualify_installed_command_help(Path('/installed/cli'), Path('/isolated'))
-        self.assertEqual(set(observed), set(commands[:4]))
-        self.assertEqual(len(observed), 4)
+        console_help(entry_point, ['first', 'second'])
+        self.assertEqual(observed, [['skill2workflow', name, '--help'] for name in ('first', 'second')])
+        for invalid in ('no-usage', 'bad-status'):
+            with self.subTest(command=invalid), self.assertRaisesRegex(ValueError, f'{invalid} --help'):
+                console_help(entry_point, [invalid, 'unreachable'])
+        self.assertNotIn(['skill2workflow', 'unreachable', '--help'], observed)
+        self.assertIs(sys.argv, initial)
 
     def test_failed_help_process_remains_a_failure(self):
         with patch.object(package_smoke, 'REQUIRED_CONSOLE_COMMANDS', ('first',)), \
              patch.object(package_smoke, '_run', side_effect=RuntimeError('child failed')):
             with self.assertRaisesRegex(RuntimeError, '^child failed$'):
-                package_smoke._qualify_installed_command_help(Path('/installed/cli'), Path('/isolated'))
+                package_smoke._qualify_installed_command_help(Path('/repo'), Path('/installed/python'), Path('/isolated'))

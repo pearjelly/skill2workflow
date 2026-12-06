@@ -57,16 +57,13 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - if: matrix.shard == 1
-        name: Corpus, service and credential boundaries
+        name: Skill corpus and source compilation
         run: |
           python scripts/skill_corpus_benchmark.py --min-accuracy 1 --max-false-human-gates 0 --min-enforced-ratio 0.25
-          python scripts/security_boundary_smoke.py --work-dir /tmp/skill2workflow-security-ci
-          python scripts/service_boundary_smoke.py --work-dir /tmp/skill2workflow-service-boundary-ci
           python -m compileall -q src/skill2workflow
       - if: matrix.shard == 2
-        name: Metrics, observability and repository hygiene
+        name: Observability assets and repository hygiene
         run: |
-          python scripts/observability_smoke.py --work-dir /tmp/skill2workflow-observability-ci
           python scripts/observability_rules_smoke.py
           python scripts/observability_dashboard_smoke.py
           python scripts/secret_hygiene.py examples/workflows

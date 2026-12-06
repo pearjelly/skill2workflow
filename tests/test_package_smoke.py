@@ -4,7 +4,7 @@ import http.client
 import os
 import unittest
 import zipfile
-from contextlib import ExitStack, closing, redirect_stderr
+from contextlib import ExitStack, closing, contextmanager, redirect_stderr
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,7 +16,7 @@ from unittest.mock import patch
 from scripts import package_smoke
 from scripts.quickstart_input_smoke import INPUT_CHECKS
 from tests.support.cli import invoke_cli
-from tests.support.http import workspace_gateway, workspace_request
+from tests.support.http import workspace_gateway
 from tests.wheel_source_fixtures import seed_wheel_sources
 from scripts.package_smoke import (
     REQUIRED_CONSOLE_COMMANDS,
@@ -401,7 +401,7 @@ class PackageSmokeTests(TestCase):
         self.assertCountEqual(isolated_suites, [
             (prefix + args, (work / "isolated").resolve())
             for args in (["audit"], ["readers"], ["comments"], ["ui"], ["runtime", "0"],
-                         ["runtime", "1"], ["triggers"], ["release"])
+                         ["runtime", "1"], ["triggers"], ["release"], ["cli-help", *REQUIRED_CONSOLE_COMMANDS])
         ])
 
     def run_compile_command(self, command):
@@ -410,10 +410,10 @@ class PackageSmokeTests(TestCase):
         return json.loads(reply.stdout)
 
     def test_installed_skill_compiles_cover_cli_ui_and_ambiguity(self):
-        with TemporaryDirectory() as temporary, workspace_gateway(once=False) as port:
+        with TemporaryDirectory() as temporary:
             isolated = Path(temporary)
             console = isolated / "bin" / "skill2workflow"
-            commands, requests = [], []
+            commands, sessions = [], []
 
             def run(command, cwd):
                 self.assertEqual((command[0], cwd), (str(console), isolated))
@@ -429,17 +429,31 @@ class PackageSmokeTests(TestCase):
                     self.assertEqual(command[1], "validate")
                 return json.dumps(self.run_compile_command(command))
 
-            def post(binary, cwd, path, payload):
-                self.assertEqual((binary, cwd, path), (console, isolated, "/api/v1/skill-compiles"))
-                requests.append(payload["skill_markdown"])
-                return _compile_request(port, path, payload)
+            @contextmanager
+            def workspace(cmd, env, cwd, *, once=False):
+                self.assertEqual((cmd, cwd), ([str(console)], isolated))
+                self.assertNotIn("PYTHONPATH", env)
+                self.assertEqual(env["PYTHONNOUSERSITE"], "1")
+                with workspace_gateway(once=once) as port:
+                    sessions.append((once, []))
+                    yield port
 
-            with patch.object(package_smoke, "_run", side_effect=run), patch.object(
-                package_smoke, "_installed_ui_json_request", side_effect=post,
+            original = package_smoke.workspace_response
+            def response(port, method, path, body):
+                self.assertEqual((method, path), ("POST", "/api/v1/skill-compiles"))
+                sessions[-1][1].append(json.loads(body)["skill_markdown"])
+                return original(port, method, path, body)
+
+            with patch.dict(os.environ, {"PYTHONPATH": "/source/leak"}), patch.object(
+                package_smoke, "_run", side_effect=run
+            ), patch.object(package_smoke, "running_workspace", side_effect=workspace), patch.object(
+                package_smoke, "workspace_response", side_effect=response
             ):
                 self.assertTrue(package_smoke._qualify_installed_skill_compiles(console, isolated))
 
-        self.assertEqual((commands.count("compile"), commands.count("validate"), len(requests)), (3, 6, 4))
+        self.assertEqual((commands.count("compile"), commands.count("validate")), (3, 6))
+        self.assertEqual([(once, len(inputs)) for once, inputs in sessions], [(False, 3), (True, 1)])
+        self.assertIn("Private ambiguous source step", sessions[1][1][0])
 
     def test_installed_skill_compiles_reject_fallback_missing_gates_and_bad_sources(self):
         cases = {
@@ -465,37 +479,42 @@ class PackageSmokeTests(TestCase):
                         target[path[-1]] = value
                     return json.dumps(report)
                 with patch.object(package_smoke, "_run", side_effect=run), patch.object(
-                    package_smoke, "_installed_ui_json_request"
+                    package_smoke, "running_workspace"
                 ) as ui_request, self.assertRaisesRegex(RuntimeError, "Skill compile"):
                     package_smoke._qualify_installed_skill_compiles(Path("installed-cli"), Path(temporary))
                 ui_request.assert_not_called()
 
     def test_installed_skill_compiles_reject_invalid_dsl_and_unsafe_ambiguity_results(self):
-        with workspace_gateway(once=False) as port:
-            for defect in ("invalid_dsl", "accepted_ambiguity", "echoed_source"):
-                with self.subTest(defect=defect), TemporaryDirectory() as temporary:
-                    def run(command, cwd, defect=defect):
-                        document = self.run_compile_command(command)
-                        if command[1] == "validate" and defect == "invalid_dsl":
-                            document["valid"] = False
-                        return json.dumps(document)
+        original = package_smoke.workspace_response
+        for defect in ("invalid_dsl", "accepted_ambiguity", "echoed_source", "cacheable_success", "cacheable_refusal"):
+            with self.subTest(defect=defect), TemporaryDirectory() as temporary:
+                def run(command, cwd, defect=defect):
+                    document = self.run_compile_command(command)
+                    if command[1] == "validate" and defect == "invalid_dsl":
+                        document["valid"] = False
+                    return json.dumps(document)
 
-                    def post(_console, _cwd, path, payload, defect=defect):
-                        status, report = _compile_request(port, path, payload)
-                        if status == 400:
-                            if defect == "accepted_ambiguity":
-                                return _compile_request(port, path, {"skill_markdown": "## Workflow\n\n1. Prepare output"})
-                            return 400, {"error": payload["skill_markdown"]}
-                        return status, report
+                accepted = []
+                def response(port, method, path, body, defect=defect, accepted=accepted):
+                    status, headers, raw = original(port, method, path, body)
+                    if status == 200:
+                        accepted.append(raw)
+                    if (status, defect) in ((200, "cacheable_success"), (400, "cacheable_refusal")):
+                        return status, {**headers, "Cache-Control": "public"}, raw
+                    if status == 400 and defect == "accepted_ambiguity":
+                        return 200, headers, accepted[0]
+                    if status == 400 and defect == "echoed_source":
+                        return 400, headers, json.dumps({"error": json.loads(body)["skill_markdown"]}).encode()
+                    return status, headers, raw
 
-                    with patch.object(package_smoke, "_run", side_effect=run), patch.object(
-                        package_smoke, "_installed_ui_json_request", side_effect=post,
-                    ), self.assertRaisesRegex(RuntimeError, "Skill compile"):
-                        package_smoke._qualify_installed_skill_compiles(Path("installed-cli"), Path(temporary))
+                with patch.object(package_smoke, "_run", side_effect=run), patch.object(
+                    package_smoke, "running_workspace", side_effect=lambda *_args, once=False: workspace_gateway(once=once)
+                ), patch.object(package_smoke, "workspace_response", side_effect=response), self.assertRaisesRegex(
+                    RuntimeError, "cacheable" if defect.startswith("cacheable") else "Skill compile"
+                ):
+                    package_smoke._qualify_installed_skill_compiles(Path("installed-cli"), Path(temporary))
 
     def test_installed_ui_json_request_handles_rejection_once_and_isolates_python(self):
-        from contextlib import contextmanager
-
         captured = {}
         @contextmanager
         def workspace(cmd, env, cwd, *, once):
@@ -591,12 +610,6 @@ class PackageSmokeTests(TestCase):
 
             with self.assertRaisesRegex(RuntimeError, "license"):
                 _inspect_wheel(wheel)
-
-
-def _compile_request(port, path, payload):
-    status, _, raw = workspace_request(port, "POST", path, body=json.dumps(payload).encode(),
-                                       headers={"Content-Type": "application/json"})
-    return status, json.loads(raw)
 
 
 def _write_test_wheel(

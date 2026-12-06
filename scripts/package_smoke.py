@@ -61,7 +61,6 @@ except ImportError:  # pragma: no cover - exercised when imported as scripts.pac
 
 DEFAULT_WORK_DIR = Path("/tmp/skill2workflow-package-smoke")
 MATURITY_CLASSIFIER = "Development Status :: 4 - Beta"
-HELP_CHECK_WORKERS = 4
 APACHE_2_0_LICENSE_SHA256 = (
     "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
 )
@@ -387,7 +386,7 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
         raise RuntimeError(
             "installed skill2workflow --version did not match wheel metadata"
         )
-    required_help_status = _qualify_installed_command_help(console_script, isolated_dir)
+    required_help_status = _qualify_installed_command_help(repo_root, python_bin, isolated_dir)
     go_live_help = run_console("service-go-live-check", "--help")
     if "--verify-lark-tenant-credential" not in go_live_help:
         raise RuntimeError(
@@ -596,19 +595,8 @@ def main(argv=None) -> int:
     return 0
 
 
-def _qualify_installed_command_help(console_script: Path, isolated_dir: Path) -> bool:
-    """Run every actual read-only CLI command, admitting at most four at once."""
-    with ThreadPoolExecutor(max_workers=HELP_CHECK_WORKERS) as workers:
-        for start in range(0, len(REQUIRED_CONSOLE_COMMANDS), HELP_CHECK_WORKERS):
-            batch = REQUIRED_CONSOLE_COMMANDS[start:start + HELP_CHECK_WORKERS]
-            futures = [workers.submit(_run, [str(console_script), command, '--help'], cwd=isolated_dir)
-                       for command in batch]
-            # Input order keeps failures deterministic. No later batch is
-            # admitted after failure; the context drains already-started work.
-            for command, future in zip(batch, futures, strict=True):
-                if 'usage:' not in future.result():
-                    raise RuntimeError(f'installed skill2workflow {command} --help did not print usage text')
-    return True
+def _qualify_installed_command_help(repo_root: Path, python_bin: Path, isolated_dir: Path) -> bool:
+    return _run_installed_suite(repo_root, python_bin, isolated_dir, "cli-help", *REQUIRED_CONSOLE_COMMANDS)
 
 
 def _qualify_installed_sqlite_probe(console_script: Path, isolated_dir: Path) -> bool:
@@ -856,13 +844,17 @@ def _qualify_fixture_bundle(read_console_json, isolated_fixture):
 
 
 def _installed_suite(repo_root, python_bin, isolated_dir, group, partition=None):
-    script = repo_root / "tests" / "compat" / "installed.py"
-    command = [str(python_bin), "-I", str(script), group]
+    args = [group]
     if partition is not None:
         if type(partition) is not int or partition not in (0, 1):
             raise ValueError("invalid installed runtime test partition")
-        command.append(str(partition))
-    _run(command, cwd=isolated_dir)
+        args.append(str(partition))
+    return _run_installed_suite(repo_root, python_bin, isolated_dir, *args)
+
+
+def _run_installed_suite(repo_root, python_bin, isolated_dir, *args):
+    script = repo_root / "tests" / "compat" / "installed.py"
+    _run([str(python_bin), "-I", str(script), *args], cwd=isolated_dir)
     return True
 
 
@@ -1114,6 +1106,7 @@ def _qualify_installed_quickstart_inputs(console_script: Path, isolated_dir: Pat
 def _qualify_installed_skill_compiles(console_script: Path, isolated_dir: Path) -> bool:
     """Qualify process headings and fenced examples through installed CLI and UI."""
 
+    headings = []
     for section in ("Workflow", "Steps", "Checklist"):
         fixture_dir = isolated_dir / f"skill-compile-{section.lower()}"
         fixture_dir.mkdir(parents=True, exist_ok=True)
@@ -1149,16 +1142,16 @@ def _qualify_installed_skill_compiles(console_script: Path, isolated_dir: Path) 
             console_script, isolated_dir, compiled, fixture_dir / "cli.workflow.json"
         )
 
-        status, compiled = _installed_ui_json_request(
-            console_script, isolated_dir, "/api/v1/skill-compiles",
-            {"skill_markdown": markdown},
-        )
-        if status != 200:
-            raise RuntimeError("installed UI Skill compile did not accept a process section")
-        _require_installed_process_compile(compiled, section, "SKILL.md", source_offset=12)
-        _validate_installed_process_compile(
-            console_script, isolated_dir, compiled, fixture_dir / "ui.workflow.json"
-        )
+        headings.append((section, markdown, fixture_dir))
+
+    command, environment = command_environment(console_script)
+    with running_workspace(command, environment, isolated_dir) as port:
+        for section, markdown, fixture_dir in headings:
+            status, compiled = _post_workspace_json(port, "/api/v1/skill-compiles", {"skill_markdown": markdown})
+            if status != 200:
+                raise RuntimeError("installed UI Skill compile did not accept a process section")
+            _require_installed_process_compile(compiled, section, "SKILL.md", source_offset=12)
+            _validate_installed_process_compile(console_script, isolated_dir, compiled, fixture_dir / "ui.workflow.json")
 
     status, rejected = _installed_ui_json_request(
         console_script, isolated_dir, "/api/v1/skill-compiles",
@@ -1233,7 +1226,11 @@ def _installed_ui_json_request(
     """Qualify the single-request CLI path, including bounded error replies."""
     command, environment = command_environment(console_script)
     with running_workspace(command, environment, isolated_dir, once=True) as port:
-        status, headers, body = workspace_response(port, "POST", path, json.dumps(payload).encode())
+        return _post_workspace_json(port, path, payload)
+
+
+def _post_workspace_json(port, path, payload):
+    status, headers, body = workspace_response(port, "POST", path, json.dumps(payload).encode())
     if headers.get("Cache-Control") != "no-store":
         raise RuntimeError("installed UI JSON response was cacheable")
     return status, json.loads(body)
