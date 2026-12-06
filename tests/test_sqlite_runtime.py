@@ -277,6 +277,8 @@ class SQLiteRuntimeTests(TestCase):
             clear = handles.clear
 
             def pause_native_close(db):
+                if not connections or db is not connections[0]:
+                    return close(db)
                 attempts.append(threading.get_ident())
                 if len(attempts) == 1:
                     entering.set()
@@ -299,6 +301,11 @@ class SQLiteRuntimeTests(TestCase):
                 worker.start()
                 try:
                     self.assertTrue(entering.wait(3))
+                    # A different pool may be finalized while this handle is paused.
+                    unrelated = sqlite3.connect(Path(directory) / "unrelated.sqlite3", factory=_RuntimeConnection)
+                    unrelated.close()
+                    with self.assertRaises(sqlite3.ProgrammingError):
+                        unrelated.execute("select 1")
                     shutdown = closer.submit(pool.close)
                     self.assertTrue(scanned.wait(3))
                 finally:
