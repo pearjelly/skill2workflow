@@ -453,7 +453,7 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
         bootstrap_secret_path,
     )
     ui_status = _qualify_installed_ui(console_script, isolated_dir)
-    ui_cursor_boundary_status = _qualify_installed_ui_cursor_boundary(repo_root, python_bin, isolated_dir)
+    ui_cursor_boundary_status = _installed_suite(repo_root, python_bin, isolated_dir, "ui")
     mark("runtime-and-recovery")
     _qualify_installed_runtime_and_trigger_boundaries(repo_root, python_bin, console_script, isolated_dir)
     mark("authoring-and-input")
@@ -840,73 +840,23 @@ def _installed_suite(repo_root, python_bin, isolated_dir, group, partition=None)
     return True
 
 
-def _qualify_installed_trigger_recovery_boundary(repo_root: Path, python_bin: Path, isolated_dir: Path) -> bool:
-    """Qualify trigger admission and one-shot recovery in the wheel."""
-    return _installed_suite(repo_root, python_bin, isolated_dir, "triggers")
-
-
-def _qualify_installed_runtime_and_trigger_boundaries(
-    repo_root: Path, python_bin: Path, console_script: Path, isolated_dir: Path
-) -> bool:
-    """Keep independent process-local checks within one three-job budget.
-
-    Each check owns its temporary state and ports. Installed assets and source
-    fixtures are read-only. Drain all admitted jobs, including on failure,
-    before admitting later sequential UI/authoring stages.
-    """
-
-    # Admit the three longest subprocesses first. Both runtime partitions
-    # enumerate the same installed inventory but run disjoint tests.
+def _qualify_installed_runtime_and_trigger_boundaries(repo_root, python_bin, console_script, isolated_dir):
+    args = (repo_root, python_bin, isolated_dir)
+    console_args = (repo_root, console_script, isolated_dir)
+    # Start the longest independent subprocesses first. The runtime partitions
+    # read the same installed inventory and execute disjoint cases.
     jobs = (
-        (_qualify_installed_http_execution_boundary, python_bin, (1,)),
-        (_qualify_installed_trigger_recovery_boundary, python_bin, ()),
-        (_qualify_installed_http_execution_boundary, python_bin, (0,)),
-        (_qualify_installed_release_preflight, python_bin, ()),
-        (_qualify_installed_http_assertions, console_script, ()),
-        (_qualify_installed_skill_http_actions, console_script, ()),
+        (_installed_suite, (*args, "runtime", 1)), (_installed_suite, (*args, "triggers")),
+        (_installed_suite, (*args, "runtime", 0)), (_installed_suite, (*args, "release")),
+        (_qualify_installed_http_assertions, console_args), (_qualify_installed_skill_http_actions, console_args),
     )
-    with ThreadPoolExecutor(max_workers=3) as workers:
-        futures = [workers.submit(check, repo_root, executable, isolated_dir, *extra)
-                   for check, executable, extra in jobs]
-        for future in futures:
-            if future.result() is not True:
-                raise RuntimeError('installed runtime and trigger qualification failed')
-    return True
+    return _qualify_isolated_checks(jobs, "installed runtime and trigger qualification failed")
 
 
-def _qualify_installed_release_preflight(repo_root: Path, python_bin: Path, isolated_dir: Path) -> bool:
-    """Exercise partial and strict release verdicts against the installed wheel."""
-    return _installed_suite(repo_root, python_bin, isolated_dir, "release")
-
-
-def _qualify_installed_http_execution_boundary(repo_root: Path, python_bin: Path, isolated_dir: Path,
-                                                partition: Optional[int] = None) -> bool:
-    """Exercise HTTP mapping, transport and durable failure paths in the wheel."""
-    return _installed_suite(repo_root, python_bin, isolated_dir, "runtime", partition)
-
-
-def _qualify_installed_skill_comment_boundary(repo_root: Path, python_bin: Path, isolated_dir: Path) -> bool:
-    """Verify comment handling through the installed parser, CLI and local UI helper."""
-    return _installed_suite(repo_root, python_bin, isolated_dir, "comments")
-
-
-def _qualify_installed_skill_read_boundary(repo_root: Path, python_bin: Path, isolated_dir: Path) -> bool:
-    """Qualify POSIX FIFO replacement handling using the installed package."""
-    return _installed_suite(repo_root, python_bin, isolated_dir, "readers")
-
-
-def _qualify_installed_reader_boundaries(repo_root: Path, python_bin: Path, isolated_dir: Path) -> bool:
-    # Each subprocess owns its test files, patches and SQLite state. All three
-    # read the installed package; none needs the later service-bootstrap fixture.
-    checks = (_qualify_installed_audit_snapshot, _qualify_installed_skill_read_boundary,
-              _qualify_installed_skill_comment_boundary)
-    return _qualify_isolated_checks(((check, (repo_root, python_bin, isolated_dir)) for check in checks),
-                                    "installed reader qualification failed")
-
-
-def _qualify_installed_audit_snapshot(repo_root: Path, python_bin: Path, isolated_dir: Path) -> bool:
-    """Run named concurrency regressions against the installed package only."""
-    return _installed_suite(repo_root, python_bin, isolated_dir, "audit")
+def _qualify_installed_reader_boundaries(repo_root, python_bin, isolated_dir):
+    jobs = ((_installed_suite, (repo_root, python_bin, isolated_dir, group))
+            for group in ("audit", "readers", "comments"))
+    return _qualify_isolated_checks(jobs, "installed reader qualification failed")
 
 
 def _is_sha256(value: object) -> bool:
@@ -1145,11 +1095,6 @@ def _qualify_installed_quickstart_inputs(python_bin: Path, console_script: Path,
     if not _matches_evidence(result, expected):
         raise RuntimeError('installed input-aware quickstart qualification failed')
     return True
-
-
-def _qualify_installed_ui_cursor_boundary(repo_root: Path, python_bin: Path, isolated_dir: Path) -> bool:
-    """Exercise UI proxy cursor boundaries against the isolated installed package."""
-    return _installed_suite(repo_root, python_bin, isolated_dir, "ui")
 
 
 def _qualify_installed_skill_compiles(console_script: Path, isolated_dir: Path) -> bool:

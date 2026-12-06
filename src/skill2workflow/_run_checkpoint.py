@@ -128,7 +128,7 @@ def _diff(previous, current, path=()):
         yield [*path, key], []
     for key, value in current.items():
         prior = previous.get(key)
-        if (key in previous and isinstance(value, dict) and isinstance(prior, dict)
+        if (isinstance(value, dict) and value and isinstance(prior, dict) and prior
                 and all(isinstance(k, str) for k in value)):
             yield from _diff(prior, value, (*path, key))
         elif key not in previous or type(value) is not type(prior) or value != prior or (

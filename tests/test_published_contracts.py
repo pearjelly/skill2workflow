@@ -1,13 +1,11 @@
 """Published schema invariants and executable examples from the operator guides."""
 from pathlib import Path
-from scripts import package_smoke
 from scripts.package_smoke import _qualify_installed_skill_http_actions
 from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.parser import parse_skill_text
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import call, patch
-import ast
+from unittest.mock import patch
 import json
 import re
 
@@ -467,30 +465,12 @@ class ServiceProbeContractTests(TestCase):
 
 
 class SkillHttpActionContractTests(TestCase):
-    def test_committed_example_and_package_gate_cover_actual_actions(self):
+    def test_committed_example_places_http_actions_behind_approval(self):
         workflow = json.loads((ROOT / 'examples/workflows/http-action-flow.workflow.json').read_text(encoding='utf-8'))
         self.assertEqual([node['type'] for node in workflow['nodes'][1:5]], ['human_gate', 'tool_call', 'tool_call', 'step'])
         self.assertEqual(workflow['nodes'][2]['connector']['id'], 'http')
         self.assertEqual(workflow['nodes'][2]['connector']['request']['response_mode'], 'metadata')
         self.assertEqual(workflow['nodes'][3]['connector']['id'], 'http_assert')
-        package = (ROOT / 'scripts/package_smoke.py').read_text(encoding='utf-8')
-        calls = [node for node in ast.walk(ast.parse(package)) if isinstance(node, ast.Call)
-                 and isinstance(node.func, ast.Name) and node.func.id == '_qualify_installed_runtime_and_trigger_boundaries']
-        self.assertTrue(calls, 'package qualification must invoke both HTTP journey gates')
-        executable, python, isolated = Path('/installed/skill2workflow'), Path('/installed/python'), Path('/isolated')
-        with patch.object(package_smoke, '_qualify_installed_http_assertions', return_value=True) as assertions, \
-             patch.object(package_smoke, '_qualify_installed_skill_http_actions', return_value=True) as actions, \
-             patch.object(package_smoke, '_qualify_installed_trigger_recovery_boundary', return_value=True) as trigger, \
-             patch.object(package_smoke, '_qualify_installed_http_execution_boundary', return_value=True) as runtime, \
-             patch.object(package_smoke, '_qualify_installed_release_preflight', return_value=True) as release:
-            self.assertTrue(package_smoke._qualify_installed_runtime_and_trigger_boundaries(ROOT, python, executable, isolated))
-        assertions.assert_called_once_with(ROOT, executable, isolated)
-        actions.assert_called_once_with(ROOT, executable, isolated)
-        trigger.assert_called_once_with(ROOT, python, isolated)
-        self.assertCountEqual(runtime.call_args_list, [call(ROOT, python, isolated, 0), call(ROOT, python, isolated, 1)])
-        release.assert_called_once_with(ROOT, python, isolated)
-        self.assertIn('skill_http_action_smoke.py', package)
-
 
 class SkillInputSchemaContractTests(TestCase):
     def test_example_declares_required_typed_inputs_without_changing_http_authority(self):

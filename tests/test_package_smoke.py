@@ -55,7 +55,7 @@ class PackageSmokeTests(TestCase):
         root = Path(__file__).resolve().parents[1]
         python, isolated = Path("installed-python"), Path("/isolated")
         with patch.object(package_smoke, "_run") as run:
-            package_smoke._qualify_installed_http_execution_boundary(root, python, isolated, 1)
+            package_smoke._installed_suite(root, python, isolated, "runtime", 1)
             run.assert_called_once_with([str(python), "-I", str(root / "tests/compat/installed.py"),
                                          "runtime", "1"], cwd=isolated)
 
@@ -302,9 +302,7 @@ class PackageSmokeTests(TestCase):
                 return "ok\n"
 
             checks = (
-                "sqlite_probe", "backup_uri_paths", "audit_snapshot", "ui", "skill_compiles",
-                "skill_read_boundary", "ui_cursor_boundary", "http_execution_boundary", "release_preflight",
-                "skill_comment_boundary", "trigger_recovery_boundary", "http_assertions", "skill_http_actions",
+                "sqlite_probe", "backup_uri_paths", "ui", "skill_compiles", "http_assertions", "skill_http_actions",
                 "quickstart_inputs", "draft_input_ui", "ui_static", "skill_compile_recovery", "skill_versions",
                 "preflight_inputs",
             )
@@ -388,6 +386,13 @@ class PackageSmokeTests(TestCase):
         self.assertTrue(
             all(cwd == (work / "isolated").resolve() for cwd in runtime_cwds)
         )
+        isolated_suites = [(command, cwd) for command, cwd in commands if command[1:2] == ["-I"]]
+        prefix = [result["python"], "-I", str(repo.resolve() / "tests/compat/installed.py")]
+        self.assertCountEqual(isolated_suites, [
+            (prefix + args, (work / "isolated").resolve())
+            for args in (["audit"], ["readers"], ["comments"], ["ui"], ["runtime", "0"],
+                         ["runtime", "1"], ["triggers"], ["release"])
+        ])
 
     def run_compile_command(self, command):
         reply = invoke_cli(*command[1:])

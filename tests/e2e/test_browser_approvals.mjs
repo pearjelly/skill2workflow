@@ -165,16 +165,17 @@ try {
   assert.equal(await search.evaluate(input => document.activeElement === input), true);
   assert.equal(await observer.evaluate(() => scrollY), position);
   assert.equal(await row.evaluate(node => node === document.querySelectorAll("tbody tr")[42]), true);
-  await search.evaluate(input => {
-    input.dispatchEvent(new CompositionEvent("compositionstart", {bubbles: true}));
-    input.value = "no match";
-    input.dispatchEvent(new InputEvent("input", {bubbles: true, isComposing: true}));
-  });
+  await search.fill("");
+  const ime = await observer.context().newCDPSession(observer);
+  await ime.send("Input.imeSetComposition", { text: "审批", selectionStart: 2, selectionEnd: 2 });
+  assert.equal(await search.inputValue(), "审批");
   assert.equal(await observer.locator("tbody tr").count(), 400);
-  await search.evaluate(input => input.dispatchEvent(new CompositionEvent("compositionend", {bubbles: true})));
+  await ime.send("Input.insertText", { text: "审批" });
+  await ime.detach();
   await observer.waitForFunction(() => !document.querySelector("tbody tr"));
   await search.fill("run_42");
-  await observer.getByRole("button", { name: "run_42", exact: true }).click();
+  await observer.getByRole("button", { name: "run_42", exact: true }).focus();
+  await observer.keyboard.press("Enter");
   await observer.locator("pre").filter({hasText: '"run_id": "run_42"'}).waitFor();
 } finally {
   await browser.close();

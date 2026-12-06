@@ -67,36 +67,41 @@ class SkillCommentError(ValueError):
         self.line = line
 
 
+# Each profile adds one diagnostic family and inherits earlier ones.
+_PROFILES = (
+    (DIAGNOSTIC_VERSION, FrontmatterError, _DIAGNOSTIC_CODES),
+    (EXTENDED_DIAGNOSTIC_VERSION, SkillFenceError, 'unclosed_fence'),
+    (HTTP_DIAGNOSTIC_VERSION, SkillHttpSchemeError, 'http_scheme_case'),
+    (TARGET_DIAGNOSTIC_VERSION, SkillHttpTargetError, 'http_target_unescaped'),
+    (COMMENT_DIAGNOSTIC_VERSION, SkillCommentError, {'unclosed_html_comment', 'ambiguous_html_comment'}),
+    (NUMBER_DIAGNOSTIC_VERSION, SkillNumberPrecisionError, 'number_precision_loss'),
+)
+_PROFILE_BY_VERSION = {schema.rsplit('-', 1)[1]: index for index, (schema, _, _) in enumerate(_PROFILES)}
+
+
+def _valid_line(line):
+    return type(line) is int and 1 <= line <= 2 * 1024 * 1024 + 1
+
+
 def skill_compile_diagnostic(error: Exception, *, extended: bool = False, http_extended: bool = False,
                              target_extended: bool = False, comment_extended: bool = False,
-                             number_extended: bool = False) -> Dict[str, object]:
+                             number_extended: bool = False, version: str | None = None) -> Dict[str, object]:
+    if version is None:
+        flags = (True, extended, http_extended, target_extended, comment_extended, number_extended)
+        level = max(index for index, enabled in enumerate(flags) if enabled)
+    else:
+        level = _PROFILE_BY_VERSION[version]
     code, line = 'skill_invalid', None
-    if isinstance(error, FrontmatterError) and type(error.code) is str and error.code in _DIAGNOSTIC_CODES:
-        code = error.code
-        if type(error.line) is int and 1 <= error.line <= 2 * 1024 * 1024 + 1:
-            line = error.line
-    elif (extended or http_extended or target_extended or comment_extended or number_extended) and isinstance(error, SkillFenceError):
-        if type(error.line) is int and 1 <= error.line <= 2 * 1024 * 1024 + 1:
-            code, line = 'unclosed_fence', error.line
-    elif (http_extended or target_extended or comment_extended or number_extended) and isinstance(error, SkillHttpSchemeError):
-        if type(error.line) is int and 1 <= error.line <= 2 * 1024 * 1024 + 1:
-            code, line = 'http_scheme_case', error.line
-    elif (target_extended or comment_extended or number_extended) and isinstance(error, SkillHttpTargetError):
-        if type(error.line) is int and 1 <= error.line <= 2 * 1024 * 1024 + 1:
-            code, line = 'http_target_unescaped', error.line
-    elif (comment_extended or number_extended) and isinstance(error, SkillCommentError):
-        if (type(error.code) is str and error.code in {'unclosed_html_comment', 'ambiguous_html_comment'}
-                and type(error.line) is int and 1 <= error.line <= 2 * 1024 * 1024 + 1):
-            code, line = error.code, error.line
-    elif number_extended and isinstance(error, SkillNumberPrecisionError):
-        if type(error.line) is int and 1 <= error.line <= 2 * 1024 * 1024 + 1:
-            code, line = 'number_precision_loss', error.line
-    return {'schema_version': NUMBER_DIAGNOSTIC_VERSION if number_extended else COMMENT_DIAGNOSTIC_VERSION if comment_extended else TARGET_DIAGNOSTIC_VERSION if target_extended else HTTP_DIAGNOSTIC_VERSION if http_extended else EXTENDED_DIAGNOSTIC_VERSION if extended else DIAGNOSTIC_VERSION,
-            'code': code, 'line': line}
+    for _, kind, reasons in _PROFILES[:level + 1]:
+        if isinstance(error, kind) and _valid_line(error.line):
+            reason = reasons if isinstance(reasons, str) else error.code
+            if type(reason) is str and (isinstance(reasons, str) or reason in reasons):
+                code, line = reason, error.line
+    return {'schema_version': _PROFILES[level][0], 'code': code, 'line': line}
 
 
 def _line_location(line) -> str:
-    return ' near line ' + str(line) if type(line) is int and 1 <= line <= 2 * 1024 * 1024 + 1 else ''
+    return ' near line ' + str(line) if _valid_line(line) else ''
 
 
 def format_number_precision_error(error: SkillNumberPrecisionError) -> str:

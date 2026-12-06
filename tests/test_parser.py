@@ -11,6 +11,25 @@ from skill2workflow.parser import MAX_SKILL_FILE_BYTES, parse_skill_file, parse_
 
 
 class ParserTests(TestCase):
+    def test_adjacent_multiline_comments_keep_their_context_and_latest_source_line(self):
+        from skill2workflow.frontmatter import SkillCommentError
+
+        for prefix, description in (
+            ("", "SKILL.md standalone comment must not share a line with visible text or declarations"),
+            ("- ", "SKILL.md list comment closing line must not contain visible text"),
+            ("- Prepare ", "SKILL.md inline comment closing line must not contain visible text or declarations"),
+        ):
+            with self.subTest(prefix=prefix):
+                source = "## Checklist\n" + prefix + "<!-- first\n--> <!-- second\n"
+                for tail, code, line, message in (
+                    ("", "unclosed_html_comment", 3, "Unclosed SKILL.md HTML comment"),
+                    ("--> visible\n", "ambiguous_html_comment", 4, description),
+                ):
+                    with self.assertRaises(SkillCommentError) as error:
+                        parse_skill_text(source + tail)
+                    problem = error.exception
+                    self.assertEqual((problem.code, problem.line, str(problem)), (code, line, message))
+
     def test_commonmark_setext_process_and_indented_code_preserve_source_lines(self):
         source = ("---\nname: review\n---\nSteps\n-----\n"
                   "1. Review <!-- skill2workflow: human_gate -->\n2. Complete\n")

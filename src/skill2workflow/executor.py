@@ -8,6 +8,7 @@ import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Tuple, Optional, Mapping
 
@@ -539,10 +540,11 @@ class LocalExecutor:
             self._ensure_execution_active(state)
             self._start_node_window(state, node)
             # No new visit has started yet. Keep the result of a previous visit, if any.
-            unstarted = None if current_id in state["node_results"] else {"title": node.get("title", current_id)}
-            timed_out = self._fail_if_expired(state, ("node_timeout",), node_result=unstarted)
-            if timed_out is not None:
-                return timed_out
+            if state["execution"].get("node_deadline_at", "") != "":
+                unstarted = None if current_id in state["node_results"] else {"title": node.get("title", current_id)}
+                timed_out = self._fail_if_expired(state, ("node_timeout",), node_result=unstarted)
+                if timed_out is not None:
+                    return timed_out
 
             if workflow.get("schema_version") == "0.3.0" and node.get("guard") is not None:
                 guard = node["guard"]
@@ -1000,9 +1002,11 @@ class LocalExecutor:
         self.store.save(state, append_events=True)
 
     def _ensure_execution_active(self, state: RunState) -> None:
+        if not self.execution_owner:
+            return
         run_id = str(state.get("run_id", ""))
         execution_id = (self._execution_ids.get() or {}).get(run_id, "")
-        if self.execution_owner and execution_id:
+        if execution_id:
             self.store.ensure_execution_active(
                 run_id, self.execution_owner, execution_id
             )
@@ -1072,8 +1076,16 @@ def _connector_context(state: RunState, node: dict) -> Dict[str, Any]:
     return context
 
 
+@lru_cache(maxsize=2)
+def _utc_second(seconds: int) -> str:
+    return datetime.fromtimestamp(seconds, timezone.utc).replace(tzinfo=None).isoformat()
+
+
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    seconds, nanoseconds = divmod(time.time_ns(), 1_000_000_000)
+    microseconds = nanoseconds // 1000
+    second = _utc_second(seconds)
+    return f"{second}.{microseconds:06d}+00:00" if microseconds else second + "+00:00"
 
 
 def _execution_timeout_ms(workflow: object) -> int:

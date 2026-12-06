@@ -228,3 +228,7 @@ warmups. First key to verified result includes a fixed 8 ms gap between
 characters. Last key to result and input to next animation frame measure
 render timing separately. Chromium's main-thread and script counters report
 CPU work during the interaction. The command prints all trial results as JSON.
+For a separate diagnostic run, add `--observe-dom`. Its
+`last_key_to_matching_dom_ms` measures from the final keydown to observing
+the unique matching DOM row. The frame timings still use the next animation
+frame where the row can be drawn.

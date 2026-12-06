@@ -6,7 +6,7 @@ import re
 from array import array
 from bisect import bisect_right
 from pathlib import Path
-from typing import Any, Dict, List, Tuple, Optional, Iterator
+from typing import Any, Dict, List, Tuple, Optional, Iterator, cast
 
 from markdown_it import MarkdownIt
 
@@ -28,6 +28,20 @@ SkillLines = List[Tuple[int, str, bool]]
 
 
 _RESERVED_COMMENT = re.compile(r'<!--\s*skill2workflow\b', re.IGNORECASE)
+_STEP_ANNOTATION = re.compile(
+    r'[ \t]+<!-- skill2workflow: (human_gate|http|http_assert|decision|step|agent|'
+    r'parallel|for_each|sub_workflow|wait_signal|timer)(?: (\{.*\}))? -->[ \t]*$'
+)
+_COMMENT_START = re.compile(
+    r'^(?:(?P<list>[ \t]*(?:[-+*][ \t]+(?:\[[ xX]\][ \t]+)?|'
+    r'\[[ xX]\][ \t]+|\d+[.)][ \t]+))| {0,3})<!--(?!\s*skill2workflow\b)',
+    re.IGNORECASE,
+)
+_AMBIGUOUS_COMMENT = {
+    'list': 'SKILL.md list comment closing line must not contain visible text',
+    'inline': 'SKILL.md inline comment closing line must not contain visible text or declarations',
+    'standalone': 'SKILL.md standalone comment must not share a line with visible text or declarations',
+}
 
 
 def parse_skill_file(path: Path, *, require_ordered_steps: bool = False) -> SkillIR:
@@ -61,7 +75,7 @@ def parse_skill_text(text: str, *, source_path: str = "SKILL.md", require_ordere
     if text.startswith("\ufeff\ufeff"):
         raise ValueError("SKILL.md has multiple leading UTF-8 byte order marks; save with at most one")
     text = text.removeprefix("\ufeff")
-    metadata, body, body_start_line = _parse_frontmatter(text)
+    metadata, body, body_start_line = parse_frontmatter(text)
     lines = list(_fence_aware_lines(body, body_start_line))
     input_schema = _extract_input_schema_declaration(lines)
     workflow_version = _extract_workflow_version_declaration(lines)
@@ -74,7 +88,7 @@ def parse_skill_text(text: str, *, source_path: str = "SKILL.md", require_ordere
     }
     guidance_body = '\n'.join(
         '' if fenced else (
-            re.sub(r'[ \t]+<!-- skill2workflow: (?:human_gate|http|http_assert|decision|step|agent|parallel|for_each|sub_workflow|wait_signal|timer)(?: \{.*\})? -->[ \t]*$', '', line)
+            _STEP_ANNOTATION.sub('', line)
             if line_number in declaration_lines else line
         )
         for line_number, line, fenced in lines
@@ -82,7 +96,7 @@ def parse_skill_text(text: str, *, source_path: str = "SKILL.md", require_ordere
 
     ir: SkillIR = {
         "metadata": metadata,
-        "description": metadata.get("description", ""),
+        "description": cast(str, metadata.get("description", "")),
         "hard_gates": _extract_hard_gates(guidance_body),
         "ordered_steps": checklist,
         "ordered_step_details": checklist_details,
@@ -161,33 +175,26 @@ def _fence_aware_lines(body: str, start_line: int) -> Iterator[Tuple[int, str, b
     fence_char, fence_length = '', 0
     fence_quotes, fence_indent = (), 0
     fence_start = start_line
-    html_comment = False
-    list_comment = False
-    inline_comment = False
+    comment_mode = None
     comment_start = None
     for index, raw in enumerate(lines):
         line_number = index + start_line
         line = headings.get(index, raw)
         # A standalone reserved declaration still gets its precise misplaced
         # declaration diagnostic. Numbered examples in indented code stay inert.
-        if not html_comment and not fence_char and (
+        if not comment_mode and not fence_char and (
             index in html_lines or index in code_lines and not _RESERVED_COMMENT.match(raw.lstrip())
         ):
             yield line_number, raw, True
             continue
-        if html_comment:
-            html_comment, tail = _comment_tail(line, 0)
-            if html_comment and '-->' in line:
+        if comment_mode:
+            unclosed, tail = _comment_tail(line, 0)
+            if unclosed and '-->' in line:
                 comment_start = line_number
-            if not html_comment and tail < len(line):
-                if list_comment:
-                    raise SkillCommentError('SKILL.md list comment closing line must not contain visible text', 'ambiguous_html_comment', line_number)
-                if inline_comment:
-                    raise SkillCommentError('SKILL.md inline comment closing line must not contain visible text or declarations', 'ambiguous_html_comment', line_number)
-                raise SkillCommentError('SKILL.md standalone comment must not share a line with visible text or declarations', 'ambiguous_html_comment', line_number)
-            if not html_comment:
-                list_comment = False
-                inline_comment = False
+            if not unclosed:
+                if tail < len(line):
+                    raise SkillCommentError(_AMBIGUOUS_COMMENT[comment_mode], 'ambiguous_html_comment', line_number)
+                comment_mode = None
             yield line_number, line, True
             continue
         if fence_char:
@@ -200,30 +207,18 @@ def _fence_aware_lines(body: str, start_line: int) -> Iterator[Tuple[int, str, b
                 fence_char = ''
             yield line_number, line, True
             continue
-        if re.match(r'^ {0,3}<!--(?!\s*skill2workflow\b)', line, re.IGNORECASE):
-            html_comment, tail = _comment_tail(line, line.index('<!--') + 4)
-            if not html_comment and tail < len(line):
-                raise SkillCommentError('SKILL.md standalone comment must not share a line with visible text or declarations', 'ambiguous_html_comment', line_number)
-            if html_comment:
+        if beginning := _COMMENT_START.match(line):
+            prefix = beginning.group('list')
+            unclosed, tail = _comment_tail(line, beginning.end())
+            if unclosed:
+                comment_mode = 'list' if prefix else 'standalone'
                 comment_start = line_number
-            yield line_number, line, True
-            continue
-        list_start = re.match(
-            r'^(?P<prefix>[ \t]*(?:[-+*][ \t]+(?:\[[ xX]\][ \t]+)?|'
-            r'\[[ xX]\][ \t]+|\d+[.)][ \t]+))<!--(?!\s*skill2workflow\b)',
-            line, re.IGNORECASE,
-        )
-        if list_start:
-            html_comment, tail = _comment_tail(line, list_start.end())
-            if html_comment:
-                list_comment = True
-                comment_start = line_number
+            elif tail < len(line) and not prefix:
+                raise SkillCommentError(_AMBIGUOUS_COMMENT['standalone'], 'ambiguous_html_comment', line_number)
+            if unclosed or tail == len(line):
                 yield line_number, line, True
                 continue
-            if tail == len(line):
-                yield line_number, line, True
-                continue
-            line = list_start.group('prefix') + line[tail:]
+            line = prefix + line[tail:]
         content, quotes, indent, has_list = _fence_content(line, allow_list_marker=True)
         opening = re.match(r'^(`{3,}|~{3,})(.*)$', content)
         if opening and not (opening.group(1)[0] == '`' and '`' in opening.group(2)):
@@ -233,14 +228,14 @@ def _fence_aware_lines(body: str, start_line: int) -> Iterator[Tuple[int, str, b
             fence_start = line_number
             yield line_number, line, True
         else:
-            line, html_comment = _strip_inline_comments(line)
-            inline_comment = html_comment
-            if html_comment:
+            line, unclosed = _strip_inline_comments(line)
+            if unclosed:
+                comment_mode = 'inline'
                 comment_start = line_number
             yield line_number, line, False
     if fence_char:
         raise SkillFenceError(fence_start)
-    if html_comment:
+    if comment_mode:
         raise SkillCommentError('Unclosed SKILL.md HTML comment', 'unclosed_html_comment', comment_start)
 
 
@@ -351,10 +346,6 @@ def _read_skill_file(path: Path) -> str:
     return raw.decode("utf-8")
 
 
-def _parse_frontmatter(text: str) -> Tuple[Dict[str, Any], str, int]:
-    return parse_frontmatter(text)
-
-
 def _parse_sections(source: SkillLines) -> Dict[str, str]:
     sections: Dict[str, List[str]] = {}
     current = "_root"
@@ -407,10 +398,10 @@ def _apply_step_annotations(lines: SkillLines, steps: List[Dict[str, Any]]) -> N
     for line_number, line, fenced in lines:
         if fenced:
             continue
-        reserved = re.findall(r'<!--\s*skill2workflow\b', line, re.IGNORECASE)
+        reserved = _RESERVED_COMMENT.findall(line)
         if not reserved:
             continue
-        annotation = re.search(r'[ \t]+<!-- skill2workflow: (human_gate|http|http_assert|decision|step|agent|parallel|for_each|sub_workflow|wait_signal|timer)(?: (\{.*\}))? -->[ \t]*$', line)
+        annotation = _STEP_ANNOTATION.search(line)
         if len(reserved) != 1 or annotation is None or line_number not in selected:
             raise ValueError('Invalid Skill step annotation')
         content = re.sub(
@@ -471,9 +462,7 @@ def _apply_step_annotations(lines: SkillLines, steps: List[Dict[str, Any]]) -> N
             raise ValueError('Invalid Skill step annotation') from error
     # Never let an unrecognized reserved declaration fall through to inference.
     for step in steps:
-        if 'node_type' not in step and re.search(
-            r'<!--\s*skill2workflow\b', str(step['title']) + str(step['detail']), re.IGNORECASE
-        ):
+        if 'node_type' not in step and _RESERVED_COMMENT.search(str(step['title']) + str(step['detail'])):
             raise ValueError('Invalid Skill step annotation')
 
 

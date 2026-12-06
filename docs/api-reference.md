@@ -209,8 +209,7 @@ PYTHONPATH=src python3 -m unittest \
   tests.test_service_client.ServiceClientTests.test_audit_consistency_uses_authenticated_get_and_validates_contract \
   tests.test_service_client.ServiceClientTests.test_audit_consistency_can_target_one_safe_run_id \
   tests.test_service_client.ServiceClientTests.test_audit_consistency_rejects_unsafe_target_before_network_access \
-  tests.test_cli.CliTests.test_service_audit_consistency_command_prints_report \
-  tests.test_cli.CliTests.test_service_audit_consistency_command_accepts_one_run_id \
+  tests.test_cli.CliTests.test_authenticated_report_commands_preserve_wire_documents_filters_and_cursors \
   -v
 ```
 <!-- end: remote-audit-consistency -->
@@ -290,7 +289,7 @@ PYTHONPATH=src python3 -m unittest \
   tests.test_dashboard.DashboardTests.test_audit_event_page_is_cursor_paged_and_redacted \
   tests.test_service.RuntimeServiceTests.test_audit_event_page_is_authenticated_filtered_cursor_paged_and_redacted \
   tests.test_service_client.ServiceClientTests.test_audit_event_page_uses_authenticated_get_and_validates_contract \
-  tests.test_cli.CliTests.test_service_audit_events_command_prints_filtered_page \
+  tests.test_cli.CliTests.test_authenticated_report_commands_preserve_wire_documents_filters_and_cursors \
   -v
 ```
 <!-- end: remote-audit-events -->
@@ -367,7 +366,7 @@ database, or replace authenticated backups and access controls.
 PYTHONWARNINGS=ignore::ResourceWarning PYTHONPATH=src python3 -m unittest \
   tests.test_service.RuntimeServiceTests.test_audit_integrity_is_authenticated_payload_free_and_read_only \
   tests.test_service_client.ServiceClientTests.test_audit_integrity_uses_authenticated_get_and_validates_contract \
-  tests.test_cli.CliTests.test_service_audit_integrity_command_prints_report \
+  tests.test_cli.CliTests.test_authenticated_report_commands_preserve_wire_documents_filters_and_cursors \
   -v
 ```
 <!-- end: remote-audit-integrity -->
@@ -441,7 +440,7 @@ PYTHONPATH=src python3 -m unittest \
   tests.test_backup.StateBackupTests.test_remote_backup_inventory_page_redacts_names_and_pages \
   tests.test_service.RuntimeServiceTests.test_backup_inventory_page_is_authenticated_redacted_and_cursor_paged \
   tests.test_service_client.ServiceClientTests.test_backup_inventory_page_uses_authenticated_get_and_validates_contract \
-  tests.test_cli.CliTests.test_service_backup_inventory_page_command_prints_page \
+  tests.test_cli.CliTests.test_authenticated_report_commands_preserve_wire_documents_filters_and_cursors \
   -v
 ```
 <!-- end: remote-backup-inventory-pages -->
@@ -535,7 +534,7 @@ PYTHONPATH=src python3 -m unittest \
   tests.test_backup \
   tests.test_service.RuntimeServiceTests.test_backup_inventory_is_authenticated_redacted_and_bounded \
   tests.test_service_client.ServiceClientTests.test_backup_inventory_uses_authenticated_get_and_validates_contract \
-  tests.test_cli.CliTests.test_service_backup_inventory_command_prints_inventory \
+  tests.test_cli.CliTests.test_authenticated_report_commands_preserve_wire_documents_filters_and_cursors \
   -v
 ```
 
@@ -617,7 +616,7 @@ credentials, lease owner identities, or backup bytes.
 PYTHONWARNINGS=ignore::ResourceWarning PYTHONPATH=src python3 -m unittest \
   tests.test_service.RuntimeServiceTests.test_backup_readiness_is_authenticated_and_reports_active_lease \
   tests.test_service_client.ServiceClientTests.test_backup_readiness_uses_authenticated_get_and_validates_contract \
-  tests.test_cli.CliTests.test_service_backup_readiness_command_prints_report \
+  tests.test_cli.CliTests.test_authenticated_report_commands_preserve_wire_documents_filters_and_cursors \
   -v
 ```
 <!-- end: remote-backup-readiness -->
@@ -695,7 +694,7 @@ PYTHONPATH=src python3 -m unittest \
   tests.test_backup.StateBackupTests.test_remote_backup_retention_plan_is_aggregate_and_redacted \
   tests.test_service.RuntimeServiceTests.test_backup_retention_plan_is_authenticated_aggregate_and_redacted \
   tests.test_service_client.ServiceClientTests.test_backup_retention_plan_posts_authenticated_policy_and_validates_contract \
-  tests.test_cli.CliTests.test_service_backup_retention_plan_command_prints_plan \
+  tests.test_cli.CliTests.test_service_retention_commands_load_the_named_policy_and_print_blocked_reports \
   -v
 ```
 
@@ -866,7 +865,7 @@ PYTHONWARNINGS=ignore::ResourceWarning PYTHONPATH=src python3 -m unittest \
   tests.test_retention.StateRetentionTests.test_remote_readiness_returns_counts_only_when_state_is_quiesced \
   tests.test_service.RuntimeServiceTests.test_retention_readiness_is_authenticated_bounded_and_blocks_live_service \
   tests.test_service_client.ServiceClientTests.test_retention_readiness_posts_policy_and_validates_fixed_contract \
-  tests.test_cli.CliTests.test_service_retention_readiness_command_loads_policy_and_prints_report \
+  tests.test_cli.CliTests.test_service_retention_commands_load_the_named_policy_and_print_blocked_reports \
   -v
 ```
 <!-- end: remote-retention-readiness -->
@@ -941,7 +940,7 @@ Doctor and migration preflights.
 PYTHONWARNINGS=ignore::ResourceWarning PYTHONPATH=src python3 -m unittest \
   tests.test_service.RuntimeServiceTests.test_runtime_info_is_authenticated_bounded_and_reports_compatibility \
   tests.test_service_client.ServiceClientTests.test_runtime_info_uses_authenticated_get_and_validates_contract \
-  tests.test_cli.CliTests.test_service_runtime_info_command_prints_report \
+  tests.test_cli.CliTests.test_authenticated_report_commands_preserve_wire_documents_filters_and_cursors \
   -v
 ```
 <!-- end: remote-runtime-info -->
@@ -1359,7 +1358,7 @@ PYTHONWARNINGS=ignore::ResourceWarning PYTHONPATH=src python3 -m unittest \
   tests.test_dashboard.DashboardTests.test_recurring_dispatch_page_is_cursor_paged_and_redacted \
   tests.test_service.RuntimeServiceTests.test_recurring_schedule_dispatch_list_is_authenticated_bounded_and_redacted \
   tests.test_service_client.ServiceClientTests.test_recurring_dispatch_page_uses_cursor_and_validates_contract \
-  tests.test_cli.CliTests.test_service_recurring_dispatch_page_command_supports_cursor \
+  tests.test_cli.CliTests.test_authenticated_report_commands_preserve_wire_documents_filters_and_cursors \
   -v
 ```
 <!-- end: remote-schedule-dispatch-pages -->
@@ -1561,7 +1560,7 @@ PYTHONWARNINGS=ignore::ResourceWarning PYTHONPATH=src python3 -m unittest \
   tests.test_dashboard.DashboardTests.test_recurring_dispatch_list_is_bounded_and_excludes_lease_or_input_values \
   tests.test_service.RuntimeServiceTests.test_recurring_schedule_dispatch_list_is_authenticated_bounded_and_redacted \
   tests.test_service_client.ServiceClientTests.test_recurring_dispatch_list_uses_authenticated_global_and_targeted_paths \
-  tests.test_cli.CliTests.test_service_recurring_dispatches_command_supports_schedule_filter \
+  tests.test_cli.CliTests.test_authenticated_report_commands_preserve_wire_documents_filters_and_cursors \
   -v
 ```
 
@@ -1628,7 +1627,7 @@ PYTHONPATH=src python3 -m unittest \
   tests.test_service.RuntimeServiceTests.test_recurring_schedule_list_is_authenticated_redacted_and_available_before_readiness \
   tests.test_service_client.ServiceClientTests.test_recurring_schedule_list_uses_authenticated_get_and_validates_contract \
   tests.test_service_client.ServiceClientTests.test_recurring_schedule_list_rejects_oversized_response \
-  tests.test_cli.CliTests.test_service_recurring_schedules_command_prints_redacted_inventory \
+  tests.test_cli.CliTests.test_authenticated_report_commands_preserve_wire_documents_filters_and_cursors \
   -v
 ```
 <!-- end: remote-schedule-inventory -->
@@ -2242,7 +2241,7 @@ PYTHONWARNINGS=ignore::ResourceWarning PYTHONPATH=src python3 -m unittest \
   tests.test_dashboard.DashboardTests.test_remote_workflow_artifact_report_is_bounded_and_reuses_fixed_contract \
   tests.test_service.RuntimeServiceTests.test_workflow_artifact_report_is_authenticated_bounded_and_value_free \
   tests.test_service_client.ServiceClientTests.test_workflow_artifact_report_uses_authenticated_get_and_validates_contract \
-  tests.test_cli.CliTests.test_service_workflow_artifacts_command_prints_report \
+  tests.test_cli.CliTests.test_authenticated_report_commands_preserve_wire_documents_filters_and_cursors \
   -v
 ```
 <!-- end: remote-workflow-artifacts -->

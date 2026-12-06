@@ -93,7 +93,9 @@ def workflow_to_litegraph(
 
 _LIFECYCLE_EVENT_KEYS = frozenset({"type", "node_id", "execution", "timestamp"})
 _BASIC_RESULT_KEYS = frozenset({"status", "title", "execution", "timestamp"})
-_EMPTY_CONNECTOR_EVIDENCE = {
+OVERLAY_DEFAULTS = {
+    "status": "not_started", "current": False, "event_count": 0, "latest_event_type": "",
+    "result_status": "", "execution": "", "retry_count": 0, "recovered": False, "audit_event_count": 0,
     "attempts": 0, "max_attempts": 0, "backoff_ms": 0, "connector_id": "",
     "connector_kind": "", "connector_status": "", "error": "",
 }
@@ -111,7 +113,15 @@ def run_overlay_for_nodes(
     results = run_state.get("node_results", {})
     results = results if isinstance(results, dict) else {}
     current = run_state.get("current_node")
-    events_by_node = _events_by_node(run_state.get("events", []))
+    events = run_state.get("events", [])
+    if compact and not events and not results and not audit_events:
+        overlays = {str(node_id): {} for node_id in node_ids}
+        if isinstance(current, str) and current in overlays:
+            overlays[current] = {"current": True, "status": _node_status({}, True, run_state)}
+            if overlays[current]["status"] == "not_started":
+                del overlays[current]["status"]
+        return overlays
+    events_by_node = _events_by_node(events)
     audit_by_node = _events_by_node(audit_events or [])
     overlays: Dict[str, Dict[str, object]] = {}
     for node_id in map(str, node_ids):
@@ -119,37 +129,43 @@ def run_overlay_for_nodes(
         node_audit_events = audit_by_node.get(node_id, [])
         result = results.get(node_id)
         result = result if isinstance(result, dict) else {}
-        latest_event = node_events[-1] if node_events else {}
-        types = [event.get("type") for event in node_events]
-        overlay = {
-            "status": _node_status(result, current == node_id, run_state),
-            "current": current == node_id,
-            "event_count": len(node_events),
-            "latest_event_type": _overlay_string(latest_event.get("type", "")) if isinstance(latest_event, dict) else "",
-            "result_status": str(result.get("status", "")) if result else "",
-            "execution": _overlay_text(result, node_events, "execution"),
-            "retry_count": types.count("node_retrying"),
-            "recovered": "node_recovered" in types,
-            "audit_event_count": len(node_audit_events),
-        }
-        if result.keys() <= _BASIC_RESULT_KEYS and all(event.keys() <= _LIFECYCLE_EVENT_KEYS for event in node_events):
-            if not compact:
-                overlay.update(_EMPTY_CONNECTOR_EVIDENCE)
-        else:
-            overlay.update(
-                attempts=_overlay_int(result.get("attempts"), node_events, "attempt"),
-                max_attempts=_overlay_int(result.get("max_attempts"), node_events, "max_attempts"),
-                backoff_ms=_overlay_int(result.get("backoff_ms"), node_events, "backoff_ms"),
-                connector_id=_overlay_text(result, node_events, "connector_id"),
-                connector_kind=_overlay_text(result, node_events, "connector_kind"),
-                connector_status=_overlay_text(result, node_events, "connector_status"),
-                error=_overlay_error(result, node_events),
-            )
-        if compact:
-            overlays[node_id] = {key: value for key, value in overlay.items()
-                                 if (value != "not_started" if key == "status" else bool(value))}
-        else:
-            overlays[node_id] = {"node_id": node_id, **overlay}
+        overlay = {}
+        if current == node_id:
+            overlay["current"] = True
+        status = _node_status(result, current == node_id, run_state)
+        if status != "not_started":
+            overlay["status"] = status
+        if result and (result_status := str(result.get("status", ""))):
+            overlay["result_status"] = result_status
+        if execution := _overlay_text(result, node_events, "execution"):
+            overlay["execution"] = execution
+        if node_audit_events:
+            overlay["audit_event_count"] = len(node_audit_events)
+        basic = result.keys() <= _BASIC_RESULT_KEYS
+        if node_events:
+            overlay["event_count"] = len(node_events)
+            if latest := _overlay_string(node_events[-1].get("type")):
+                overlay["latest_event_type"] = latest
+            for event in node_events:
+                kind = event.get("type")
+                if kind == "node_retrying":
+                    overlay["retry_count"] = overlay.get("retry_count", 0) + 1
+                elif kind == "node_recovered":
+                    overlay["recovered"] = True
+                if basic and not event.keys() <= _LIFECYCLE_EVENT_KEYS:
+                    basic = False
+        if not basic:
+            evidence = {
+                "attempts": _overlay_int(result.get("attempts"), node_events, "attempt"),
+                "max_attempts": _overlay_int(result.get("max_attempts"), node_events, "max_attempts"),
+                "backoff_ms": _overlay_int(result.get("backoff_ms"), node_events, "backoff_ms"),
+                "connector_id": _overlay_text(result, node_events, "connector_id"),
+                "connector_kind": _overlay_text(result, node_events, "connector_kind"),
+                "connector_status": _overlay_text(result, node_events, "connector_status"),
+                "error": _overlay_error(result, node_events),
+            }
+            overlay.update((key, value) for key, value in evidence.items() if value)
+        overlays[node_id] = overlay if compact else {"node_id": node_id, **OVERLAY_DEFAULTS, **overlay}
     return overlays
 
 

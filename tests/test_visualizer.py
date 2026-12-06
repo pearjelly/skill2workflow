@@ -191,6 +191,32 @@ class VisualizerTests(TestCase):
         self.assertNotIn("output", nodes["call_api"]["properties"]["run_overlay"])
         self.assertNotIn("customer_123", str(nodes["call_api"]["properties"]["run_overlay"]))
 
+    def test_compact_and_full_overlays_keep_identical_lifecycle_and_provider_evidence(self):
+        ids = ["current", "retry", "recovered", "unvisited", "7"]
+        state = {"current_node": "current", "status": "waiting", "node_results": {
+            "current": {"status": ["historical"], "execution": "descriptive"},
+            "retry": {"last_error": "recoverable", "attempts": "invalid"},
+            "7": {"status": "completed"},
+        }, "events": [
+            {"type": "node_retrying", "node_id": "retry", "attempt": 4, "backoff_ms": 50},
+            {"type": "node_retrying", "node_id": "retry", "backoff_ms": "invalid"},
+            {"type": "node_recovered", "node_id": "recovered", "execution": "enforced"},
+            {"type": "node_completed", "node_id": 7, "execution": "z" * 300},
+        ]}
+        audit = [{"node_id": "retry"}, {"node_id": "retry"}]
+        full = run_overlay_for_nodes(ids, state, audit)
+        compact = run_overlay_for_nodes(ids, state, audit, compact=True)
+        self.assertEqual(compact, {node: {key: value for key, value in values.items() if key != "node_id"
+                                  and (value != "not_started" if key == "status" else bool(value))}
+                                  for node, values in full.items()})
+        self.assertEqual(compact["current"], {"current": True, "status": "", "result_status": "['historical']",
+                                               "execution": "descriptive"})
+        self.assertEqual(compact["retry"], {"event_count": 2, "latest_event_type": "node_retrying",
+                                            "retry_count": 2, "audit_event_count": 2, "error": "recoverable"})
+        self.assertEqual(compact["7"]["execution"], "z" * 256)
+        self.assertEqual(compact["recovered"]["recovered"], True)
+        self.assertEqual(compact["unvisited"], {})
+
     def test_run_overlay_for_nodes_marks_waiting_current_node(self):
         run_state = {
             "run_id": "run_waiting",

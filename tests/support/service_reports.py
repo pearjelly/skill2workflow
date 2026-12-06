@@ -199,3 +199,141 @@ def release_target_review(workflow_id, version, *, nodes, checksum, issues=0):
     return {"schema_version": "skill2workflow-workflow-release-target-review-0.1.0",
             "candidate_checksum": checksum, "target": {"state": "new", "published_checksum": None},
             "publication_ready": True, **_release_checks(workflow_id, version, nodes, issues)}
+
+
+def audit_consistency(run_id):
+    return {
+        "schema_version": "skill2workflow-run-audit-report-0.1.0",
+        "status": "clean",
+        "summary": {
+            "run_count": 1,
+            "checked_runs": 1,
+            "attention_runs": 0,
+            "missing_events": 0,
+            "duplicate_events": 0,
+            "unexpected_events": 0,
+            "truncated": False,
+        },
+        "runs": [
+            {
+                "run_id": run_id,
+                "workflow_id": "workflow_service",
+                "workflow_version": "0.1.0",
+                "run_status": "completed",
+                "status": "clean",
+                "expected_event_count": 2,
+                "observed_event_count": 2,
+                "missing": [],
+                "duplicate": [],
+                "unexpected": [],
+            }
+        ],
+    }
+
+
+def dispatch_review(changed=False):
+    return {
+        "schema_version": "skill2workflow-recurring-schedule-dispatch-review-0.1.0",
+        "dispatch_id": "dispatch_001",
+        "schedule_id": "schedule_hourly_report",
+        "scheduled_for": "2026-08-11T00:00:00+00:00",
+        "status": "uncertain",
+        "expected_completed_at": "2026-08-11T00:01:00+00:00",
+        "outcome": "effect_not_observed",
+        "reviewed_at": "2026-08-11T00:02:00+00:00",
+        "changed": changed,
+    }
+
+
+def artifact_report():
+    return {
+        "schema_version": "skill2workflow-workflow-artifact-report-0.1.0",
+        "status": "attention",
+        "summary": {
+            "registry_records": 2,
+            "referenced_artifacts": 2,
+            "filesystem_artifacts": 3,
+            "healthy": 1,
+            "issue_count": 1,
+            "missing": 0,
+            "unsafe_reference": 0,
+            "unsafe_artifact": 0,
+            "invalid_json": 0,
+            "oversized": 0,
+            "checksum_mismatch": 0,
+            "orphaned": 1,
+            "truncated": False,
+        },
+        "issues": [{"kind": "orphaned", "artifact": "workflows/orphan.json"}],
+    }
+
+
+def backup_inventory():
+    return {
+        "schema_version": "skill2workflow-remote-backup-inventory-0.1.0",
+        "status": "ok",
+        "total": 1,
+        "backups": [
+            {
+                "status": "valid",
+                "created_at": "2026-08-17T00:00:00+00:00",
+                "state_layout_version": "skill2workflow-sqlite-layout-0.1.0",
+                "workflow_artifact_count": 2,
+                "file_count": 6,
+                "total_bytes": 4096,
+            }
+        ],
+        "window": {"max_items": 7, "returned": 1, "truncated": False},
+    }
+
+
+def backup_page():
+    return {
+        "schema_version": "skill2workflow-remote-backup-inventory-page-0.1.0",
+        "status": "ok",
+        "total": 2,
+        "backups": backup_inventory()["backups"],
+        "window": {
+            "max_items": 7,
+            "total": 2,
+            "returned": 1,
+            "has_more": True,
+            "next_cursor": "cursor-next",
+        },
+    }
+
+
+def backup_plan():
+    return {
+        "schema_version": "skill2workflow-remote-backup-retention-plan-0.1.0",
+        "status": "ready",
+        "storage": "filesystem",
+        "policy_sha256": "a" * 64,
+        "expire_before": "2026-08-14T00:00:03+00:00",
+        "minimum_keep": 1,
+        "inventory": {"max_items": 1000, "returned": 2, "truncated": False},
+        "summary": {
+            "valid_backups": 2,
+            "invalid_backups": 0,
+            "eligible_backups": 1,
+            "eligible_bytes": 4096,
+            "preserved_backups": 1,
+            "preserved_bytes": 4096,
+        },
+        "blocking_reasons": [],
+    }
+
+
+def backup_readiness():
+    return {
+        "schema_version": "skill2workflow-backup-readiness-0.1.0",
+        "status": "blocked",
+        "storage": "sqlite",
+        "state_layout_version": "skill2workflow-sqlite-layout-0.1.0",
+        "database_count": 3,
+        "workflow_artifact_count": 2,
+        "active_scheduler_lease": True,
+        "scheduler_database_synthesized": False,
+        "backup_allowed": False,
+        "blocking_reasons": ["active_scheduler_lease"],
+    }

@@ -1,0 +1,218 @@
+{
+  "chromium": "158.0.8127.108",
+  "units": "milliseconds, rounded to 0.001",
+  "legacy": "2a432eb",
+  "released": "b961f08",
+  "fixture": {
+    "runs": 400,
+    "bytes": 865066,
+    "query": "run_bench_0042",
+    "keystroke_interval_ms": 8
+  },
+  "method": "Each browser alternates both pages for two warmup and seven retained pairs. DOM timing observes the matching row; frame timing samples requestAnimationFrame.",
+  "unchanged_benchmark": {
+    "fields": [
+      "first_key_to_result_ms",
+      "last_key_to_result_ms",
+      "input_to_frame_median_ms"
+    ],
+    "trials": [
+      {
+        "baseline": [
+          [370.8, 3.8, 20.35],
+          [372.4, 3.9, 20.45],
+          [371.5, 3.8, 20.2],
+          [385.7, 10.8, 20.7],
+          [370.7, 3.9, 20.45],
+          [358.4, 3.6, 19.8],
+          [366, 10.4, 19.55]
+        ],
+        "candidate": [
+          [155.6, 10.8, 7.4],
+          [159.7, 16.5, 6.5],
+          [144.6, 8.2, 8.2],
+          [152.1, 11.6, 8.1],
+          [153.3, 11.6, 8.4],
+          [145.8, 5, 9.1],
+          [157.9, 15.2, 10.2]
+        ]
+      }
+    ]
+  },
+  "dom_observation_command": "node scripts/bench_workspace.mjs 2a432eb --observe-dom",
+  "dom_observation": {
+    "fields": [
+      "first_key_to_result_ms",
+      "last_key_to_result_ms",
+      "input_to_frame_median_ms",
+      "last_key_to_matching_dom_ms"
+    ],
+    "trials": [
+      {
+        "baseline": [
+          [369.1, 3.9, 20.05, 3.5],
+          [378.8, 9.6, 20.5, 3.4],
+          [380.5, 11.3, 20.5, 3.4],
+          [369.8, 4, 20.3, 3.6],
+          [372.1, 4.1, 20.3, 3.7],
+          [378.6, 7.6, 20.4, 3.7],
+          [368.7, 3.9, 20.2, 3.5]
+        ],
+        "candidate": [
+          [133.7, 4.8, 6.35, 0.3],
+          [141.1, 3.2, 8.8, 0.3],
+          [146.7, 9.1, 8.2, 0.5],
+          [142.8, 3.2, 9.7, 0.4],
+          [149, 10.8, 7.5, 0.5],
+          [152.6, 10.2, 9.55, 0.3],
+          [142.3, 0.4, 9.45, 0.3]
+        ]
+      }
+    ]
+  },
+  "row_reuse_experiment": {
+    "change": "A local prototype reused native table rows by display-record identity, retained matching elements during filtering, and delegated button clicks. It kept all 400 records in the original table.",
+    "prototype_asset_sha256": "3462d46d5c0dee0d0a2519c58a71a2706efa0bcdb58b2922f57337c2ba93158b",
+    "gesture_comparison": "Released workspace vs. prototype, fill the unique run ID and clear it back to 400 rows. Both timers start at the trusted input event.",
+    "gestures": {
+      "fields": [
+        "narrow_dom",
+        "narrow_frame",
+        "clear_dom",
+        "clear_frame"
+      ],
+      "trials": [
+        {
+          "baseline": [
+            [1.3, 1.4, 2.4, 16.8],
+            [1.1, 1.2, 2.7, 8.4],
+            [1.2, 1.9, 2.5, 15.1],
+            [1.2, 1.2, 2.3, 7.9],
+            [1.1, 2, 2.4, 10.7],
+            [1, 1.1, 2.3, 7.8],
+            [1, 10.2, 2.4, 11.3]
+          ],
+          "candidate": [
+            [1.3, 1.5, 0.5, 18.8],
+            [1.2, 1.7, 0.4, 12.7],
+            [1.3, 1.4, 0.4, 6],
+            [1, 7.5, 0.3, 12.5],
+            [1.3, 1.4, 0.3, 6],
+            [1.1, 12, 0.2, 7.5],
+            [1.2, 1.3, 0.3, 5.8]
+          ]
+        },
+        {
+          "baseline": [
+            [1.1, 10.8, 2.6, 14.3],
+            [1.2, 1.3, 2.7, 11.1],
+            [1.1, 8.8, 2.7, 12.8],
+            [1.2, 1.3, 2.3, 11.7],
+            [1.1, 6.3, 2.4, 13],
+            [1.2, 1.2, 2.2, 13.3],
+            [1.1, 9.6, 2.2, 14.3]
+          ],
+          "candidate": [
+            [1.3, 1.5, 0.4, 10.8],
+            [1.1, 5.4, 0.4, 15.3],
+            [1.3, 1.4, 0.4, 15.6],
+            [1.2, 9.9, 0.3, 12],
+            [1.3, 1.4, 0.2, 14],
+            [1.2, 10.8, 0.3, 13.7],
+            [1.2, 1.3, 0.3, 8.9]
+          ]
+        },
+        {
+          "baseline": [
+            [1.2, 14.2, 2.8, 9.4],
+            [1.2, 1.3, 2.8, 16.5],
+            [1, 7.1, 2.4, 13.7],
+            [1.1, 1.2, 2.4, 15.5],
+            [1.1, 11, 2.4, 9.1],
+            [1.1, 1.1, 2.2, 21.8],
+            [1, 6.1, 2.4, 12.7]
+          ],
+          "candidate": [
+            [1.3, 1.5, 0.3, 19.8],
+            [1.2, 4, 0.3, 17.8],
+            [1.3, 1.4, 0.3, 6.1],
+            [1, 8.6, 0.3, 13.4],
+            [1.2, 1.3, 0.3, 5.8],
+            [1, 8.1, 0.2, 16.5],
+            [1.3, 1.4, 0.3, 6]
+          ]
+        }
+      ]
+    },
+    "typing_comparison": "Legacy workspace vs. prototype using the unchanged typing benchmark.",
+    "typing": {
+      "fields": [
+        "first_key_to_result_ms",
+        "last_key_to_result_ms",
+        "input_to_frame_median_ms"
+      ],
+      "trials": [
+        {
+          "baseline": [
+            [361.6, 6.1, 19],
+            [360.1, 4.2, 19.1],
+            [360.4, 10.9, 19],
+            [355.2, 4.1, 19.1],
+            [357.9, 6.4, 19.1],
+            [370.7, 14, 19.6],
+            [362.2, 4, 19.8]
+          ],
+          "candidate": [
+            [157.3, 13.5, 9.05],
+            [139.9, 0.4, 7.55],
+            [146.8, 4.8, 9.65],
+            [162.3, 16.7, 10.65],
+            [157.7, 10.9, 9.95],
+            [148.6, 6, 8.7],
+            [146.3, 5.4, 9.65]
+          ]
+        },
+        {
+          "baseline": [
+            [363.3, 12.2, 18.9],
+            [358.8, 3.7, 19.05],
+            [366.5, 14.1, 19.1],
+            [354, 3.7, 19.05],
+            [353.9, 3.6, 19.1],
+            [354.5, 3.6, 18.9],
+            [367.9, 12.8, 19.2]
+          ],
+          "candidate": [
+            [141.8, 0.9, 7.1],
+            [151.1, 6.6, 8.15],
+            [153.1, 11.8, 9.2],
+            [147.2, 7.5, 8.65],
+            [156.4, 11.1, 10.3],
+            [154.3, 9.9, 10.05],
+            [160.6, 19.8, 7.7]
+          ]
+        },
+        {
+          "baseline": [
+            [354.6, 3.9, 19],
+            [356.2, 3.7, 19.1],
+            [353.8, 3.7, 19.1],
+            [358.9, 3.8, 19.15],
+            [350.7, 3.7, 18.9],
+            [357.9, 5.2, 19.15],
+            [364, 12.4, 19]
+          ],
+          "candidate": [
+            [162.4, 17.9, 10.25],
+            [151.4, 9.6, 8.9],
+            [141.4, 0.4, 7.95],
+            [162.3, 19.1, 9.15],
+            [147.8, 10.5, 8.75],
+            [144.7, 0.8, 7.8],
+            [144.3, 5.6, 7]
+          ]
+        }
+      ]
+    }
+  }
+}

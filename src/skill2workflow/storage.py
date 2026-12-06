@@ -18,6 +18,7 @@ from .models import is_local_run_id
 from .persistence import SQLWorkspaceStore, create_store, schema
 from .persistence.windows import read_snapshot as _sqlite_read_snapshot, status_page, validate_limit
 from . import _retention_links, _run_checkpoint
+from .visualizer import OVERLAY_DEFAULTS, run_overlay_for_nodes
 from .api.identity import current_identity
 from ._json_values import encode_finite_json, unique_json_object
 from ._sqlite_access import SQLiteRuntimeConnections, sqlite_connection
@@ -2563,14 +2564,8 @@ def _save_waiting_terminal_state(connection, state: RunState) -> None:
     )
 
 
-# Fixed, value-free fields shared by the stored projection and public run detail.
-# Node identity is already present in the enclosing mapping.
-_OVERLAY_DEFAULTS = {
-    "status": "not_started", "current": False, "event_count": 0, "latest_event_type": "",
-    "result_status": "", "execution": "", "attempts": 0, "max_attempts": 0, "backoff_ms": 0,
-    "retry_count": 0, "recovered": False, "connector_id": "", "connector_kind": "",
-    "connector_status": "", "audit_event_count": 0, "has_error": False,
-}
+_OVERLAY_DEFAULTS = {key: value for key, value in OVERLAY_DEFAULTS.items() if key != "error"}
+_OVERLAY_DEFAULTS["has_error"] = False
 
 
 def _expand_overlays(stored):
@@ -2603,21 +2598,7 @@ def _upsert_sqlite_summary(connection, state: RunState) -> None:
         for node in nodes
         if isinstance(node, dict) and node.get("id")
     ]
-    # Reuse the visualizer's established overlay semantics while persisting
-    # only the allowlisted, value-free fields needed by run detail.  Importing
-    # lazily keeps storage's low-level module boundary intact.
-    from .visualizer import run_overlay_for_nodes
-
-    # An initial running checkpoint has no result or event evidence. The
-    # current node alone differs from the published overlay defaults.
-    if not events and not node_results:
-        current = state.get("current_node", "")
-        compact_overlays = dict.fromkeys(node_ids, {})
-        if current in compact_overlays:
-            status = state.get("status")
-            compact_overlays[current] = {"current": True, "status": status[:256] if isinstance(status, str) and status else "active"}
-    else:
-        compact_overlays = run_overlay_for_nodes(node_ids, state, compact=True)
+    compact_overlays = run_overlay_for_nodes(node_ids, state, compact=True)
     errors = {}
     for node_id, overlay in compact_overlays.items():
         error = overlay.pop("error", "")

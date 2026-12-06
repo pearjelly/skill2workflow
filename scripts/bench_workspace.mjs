@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "../web/node_modules/playwright/index.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const baseline = process.argv[2] || "2a432eb";
+const baseline = process.argv.slice(2).find(arg => arg !== "--observe-dom") || "2a432eb";
+const observeDom = process.argv.includes("--observe-dom");
 const runs = 400;
 const fixture = JSON.parse(readFileSync(new URL("../examples/control-plane-snapshot.json", import.meta.url)));
 fixture.runs = Array.from({ length: runs }, (_, index) => ({
@@ -43,7 +44,7 @@ async function open(version) {
   if (version.name === "baseline") await page.locator("[data-view=runs]").click();
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("Performance.enable");
-  await page.evaluate(([selector, rows, query]) => {
+  await page.evaluate(([selector, rows, query, observeDom]) => {
     document.addEventListener("keydown", (event) => {
       if (!event.target.matches(selector)) return;
       const trial = window.filterTrial;
@@ -58,15 +59,30 @@ async function open(version) {
       const start = performance.now();
       requestAnimationFrame(() => trial.frames.push(performance.now() - start));
       if (event.target.value === query) {
-        const checkResult = () => {
+        const hasMatch = () => {
           const matches = document.querySelector(rows)?.rows;
-          if (matches?.length === 1 && matches[0].textContent.includes(query)) trial.result = performance.now();
+          return matches?.length === 1 && matches[0].textContent.includes(query);
+        };
+        if (observeDom) {
+          if (hasMatch()) trial.dom = performance.now();
+          else {
+            const observer = new MutationObserver(() => {
+              if (hasMatch()) {
+                trial.dom = performance.now();
+                observer.disconnect();
+              }
+            });
+            observer.observe(document.body, { childList: true, characterData: true, subtree: true });
+          }
+        }
+        const checkResult = () => {
+          if (hasMatch()) trial.result = performance.now();
           else if (window.filterTrial === trial) requestAnimationFrame(checkResult);
         };
         requestAnimationFrame(checkResult);
       }
     }, true);
-  }, [version.filter, version.rows, query]);
+  }, [version.filter, version.rows, query, observeDom]);
   return { ...version, page, cdp };
 }
 
@@ -89,16 +105,18 @@ async function measure({ page, cdp, filter, rows }) {
   const timings = await page.evaluate(async () => {
     await new Promise(resolve => requestAnimationFrame(resolve));
     const now = performance.now();
-    const { firstKey, lastKey, frames, result } = window.filterTrial;
+    const { firstKey, lastKey, frames, result, dom } = window.filterTrial;
     return { settled_ms: now - firstKey, first_key_to_result_ms: result - firstKey,
-             last_key_to_result_ms: result - lastKey, frames };
+             last_key_to_result_ms: result - lastKey, dom_ms: dom === undefined ? null : dom - lastKey, frames };
   });
   assert.equal(timings.frames.length, query.length);
   assert.ok(Number.isFinite(timings.last_key_to_result_ms));
+  if (observeDom) assert.ok(Number.isFinite(timings.dom_ms));
   const frames = [...timings.frames].sort((a, b) => a - b);
   const end = await metric();
   return { settled_ms: timings.settled_ms, first_key_to_result_ms: timings.first_key_to_result_ms,
            last_key_to_result_ms: timings.last_key_to_result_ms,
+           ...(observeDom ? { last_key_to_matching_dom_ms: timings.dom_ms } : {}),
            input_to_frame_median_ms: (frames[(frames.length - 1) >> 1] + frames[frames.length >> 1]) / 2,
            input_to_frame_p95_ms: frames[Math.ceil(frames.length * .95) - 1],
            main_thread_ms: 1000 * (end.TaskDuration - start.TaskDuration),

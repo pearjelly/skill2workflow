@@ -15,6 +15,7 @@ from scripts.skill2workflow_testing.service import linear_workflow
 from tests.http_fixtures import HTTPServer
 from tests.support.http import authenticated_peer, bearer_file, json_peer, send_json as _send_json
 from tests.support.service_reports import (
+    artifact_report, audit_consistency, backup_inventory, backup_page, backup_plan, backup_readiness, dispatch_review,
     audit_integrity, audit_page, disabled_schedule, dispatch_list, dispatch_page,
     release_preflight, release_target_review, runtime_info, schedule_list, trigger_receipt,
 )
@@ -994,19 +995,19 @@ class ServiceClientTests(TestCase):
 
     def test_report_paths_and_response_size_limits(self):
         cases = (
-            (fetch_audit_consistency, _audit_consistency_payload(),
+            (fetch_audit_consistency, audit_consistency(RUN_ID),
              "/api/v1/audit-consistency", MAX_AUDIT_CONSISTENCY_RESPONSE_BYTES, {}),
             (fetch_support_bundle, _support_bundle_payload(),
              "/api/v1/support-bundle", MAX_SUPPORT_BUNDLE_RESPONSE_BYTES, {}),
             (fetch_recurring_schedule_list, schedule_list(),
              "/api/v1/recurring-schedules", MAX_RECURRING_SCHEDULE_LIST_RESPONSE_BYTES, {}),
-            (fetch_workflow_artifact_report, _workflow_artifact_report_payload(),
+            (fetch_workflow_artifact_report, artifact_report(),
              "/api/v1/workflow-artifacts", MAX_WORKFLOW_ARTIFACT_REPORT_RESPONSE_BYTES, {}),
-            (fetch_backup_readiness, _backup_readiness_payload(),
+            (fetch_backup_readiness, backup_readiness(),
              "/api/v1/backup-readiness", MAX_BACKUP_READINESS_RESPONSE_BYTES, {}),
-            (fetch_backup_inventory, _backup_inventory_payload(),
+            (fetch_backup_inventory, backup_inventory(),
              "/api/v1/backup-inventory?max_items=7", MAX_REMOTE_BACKUP_INVENTORY_RESPONSE_BYTES, {"max_items": 7}),
-            (fetch_backup_inventory_page, _backup_inventory_page_payload(),
+            (fetch_backup_inventory_page, backup_page(),
              "/api/v1/backup-inventory-pages?max_items=7&cursor=cursor-token", MAX_REMOTE_BACKUP_INVENTORY_PAGE_RESPONSE_BYTES, {"max_items": 7, "cursor": 'cursor-token'}),
             (fetch_operational_readiness, self._ready_operational_payload(),
              "/api/v1/operational-readiness", MAX_OPERATIONAL_READINESS_RESPONSE_BYTES, {}),
@@ -1023,7 +1024,7 @@ class ServiceClientTests(TestCase):
 
     def test_audit_consistency_can_target_one_safe_run_id(self):
         self.assert_wire(fetch_audit_consistency, "GET", f"/api/v1/audit-consistency/{RUN_ID}",
-                         _audit_consistency_payload(), run_id=RUN_ID)
+                         audit_consistency(RUN_ID), run_id=RUN_ID)
 
     def test_run_list_uses_authenticated_get_and_validates_contract(self):
         observed = []
@@ -1080,7 +1081,7 @@ class ServiceClientTests(TestCase):
         )
 
     def test_backup_retention_plan_posts_authenticated_policy_and_validates_contract(self):
-        payload = _backup_retention_plan_payload()
+        payload = backup_plan()
         policy = {"schema_version": "skill2workflow-backup-retention-policy-0.1.0"}
 
         self.assert_wire(
@@ -1265,8 +1266,8 @@ class ServiceClientTests(TestCase):
     def test_recurring_dispatch_review_posts_cas_payload_and_fetches_projection(self):
         path = "/api/v1/recurring-schedule-dispatches/dispatch_001/review"
         body = {"expected_completed_at": "2026-08-11T00:01:00+00:00", "outcome": "effect_not_observed"}
-        posted = _recurring_schedule_dispatch_review_payload(changed=True)
-        fetched = _recurring_schedule_dispatch_review_payload(changed=False)
+        posted = dispatch_review(changed=True)
+        fetched = dispatch_review(changed=False)
         with self.assert_peer(("POST", path, body, posted), ("GET", path, b"", fetched)) as (url, token):
             self.assertEqual(post_recurring_schedule_dispatch_review(url, token, "dispatch_001", **body), posted)
             self.assertEqual(fetch_recurring_schedule_dispatch_review(url, token, "dispatch_001"), fetched)
@@ -1465,146 +1466,6 @@ def _support_bundle_payload():
             "http_requests": {route: dict(zero_http) for route in routes},
         },
     }
-
-
-def _audit_consistency_payload():
-    return {
-        "schema_version": "skill2workflow-run-audit-report-0.1.0",
-        "status": "clean",
-        "summary": {
-            "run_count": 1,
-            "checked_runs": 1,
-            "attention_runs": 0,
-            "missing_events": 0,
-            "duplicate_events": 0,
-            "unexpected_events": 0,
-            "truncated": False,
-        },
-        "runs": [
-            {
-                "run_id": RUN_ID,
-                "workflow_id": "workflow_service",
-                "workflow_version": "0.1.0",
-                "run_status": "completed",
-                "status": "clean",
-                "expected_event_count": 2,
-                "observed_event_count": 2,
-                "missing": [],
-                "duplicate": [],
-                "unexpected": [],
-            }
-        ],
-    }
-
-
-def _recurring_schedule_dispatch_review_payload(changed=False):
-    return {
-        "schema_version": "skill2workflow-recurring-schedule-dispatch-review-0.1.0",
-        "dispatch_id": "dispatch_001",
-        "schedule_id": "schedule_hourly_report",
-        "scheduled_for": "2026-08-11T00:00:00+00:00",
-        "status": "uncertain",
-        "expected_completed_at": "2026-08-11T00:01:00+00:00",
-        "outcome": "effect_not_observed",
-        "reviewed_at": "2026-08-11T00:02:00+00:00",
-        "changed": changed,
-    }
-
-
-def _workflow_artifact_report_payload():
-    return {
-        "schema_version": "skill2workflow-workflow-artifact-report-0.1.0",
-        "status": "attention",
-        "summary": {
-            "registry_records": 2,
-            "referenced_artifacts": 2,
-            "filesystem_artifacts": 3,
-            "healthy": 1,
-            "issue_count": 1,
-            "missing": 0,
-            "unsafe_reference": 0,
-            "unsafe_artifact": 0,
-            "invalid_json": 0,
-            "oversized": 0,
-            "checksum_mismatch": 0,
-            "orphaned": 1,
-            "truncated": False,
-        },
-        "issues": [{"kind": "orphaned", "artifact": "workflows/orphan.json"}],
-    }
-
-
-def _backup_inventory_payload():
-    return {
-        "schema_version": "skill2workflow-remote-backup-inventory-0.1.0",
-        "status": "ok",
-        "total": 1,
-        "backups": [
-            {
-                "status": "valid",
-                "created_at": "2026-08-17T00:00:00+00:00",
-                "state_layout_version": "skill2workflow-sqlite-layout-0.1.0",
-                "workflow_artifact_count": 2,
-                "file_count": 6,
-                "total_bytes": 4096,
-            }
-        ],
-        "window": {"max_items": 7, "returned": 1, "truncated": False},
-    }
-
-
-def _backup_inventory_page_payload():
-    return {
-        "schema_version": "skill2workflow-remote-backup-inventory-page-0.1.0",
-        "status": "ok",
-        "total": 2,
-        "backups": _backup_inventory_payload()["backups"],
-        "window": {
-            "max_items": 7,
-            "total": 2,
-            "returned": 1,
-            "has_more": True,
-            "next_cursor": "cursor-next",
-        },
-    }
-
-
-def _backup_retention_plan_payload():
-    return {
-        "schema_version": "skill2workflow-remote-backup-retention-plan-0.1.0",
-        "status": "ready",
-        "storage": "filesystem",
-        "policy_sha256": "a" * 64,
-        "expire_before": "2026-08-14T00:00:03+00:00",
-        "minimum_keep": 1,
-        "inventory": {"max_items": 1000, "returned": 2, "truncated": False},
-        "summary": {
-            "valid_backups": 2,
-            "invalid_backups": 0,
-            "eligible_backups": 1,
-            "eligible_bytes": 4096,
-            "preserved_backups": 1,
-            "preserved_bytes": 4096,
-        },
-        "blocking_reasons": [],
-    }
-
-
-def _backup_readiness_payload():
-    return {
-        "schema_version": "skill2workflow-backup-readiness-0.1.0",
-        "status": "blocked",
-        "storage": "sqlite",
-        "state_layout_version": "skill2workflow-sqlite-layout-0.1.0",
-        "database_count": 3,
-        "workflow_artifact_count": 2,
-        "active_scheduler_lease": True,
-        "scheduler_database_synthesized": False,
-        "backup_allowed": False,
-        "blocking_reasons": ["active_scheduler_lease"],
-    }
-
-
 
 
 def _workflow_document():

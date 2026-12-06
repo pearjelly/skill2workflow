@@ -16,6 +16,17 @@ from skill2workflow.client.operations import _checked_detail, ServiceActionError
 
 
 class ExecutionSemanticsTests(TestCase):
+    def test_event_clock_preserves_utc_microseconds_across_second_and_clock_changes(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+        from skill2workflow.executor import _now
+
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        readings = (0, 1, 1000, 999_999_999, 1_000_000_000, -1, 1_709_251_200_123_456_789)
+        with patch("skill2workflow.executor.time.time_ns", side_effect=readings):
+            self.assertEqual([_now() for _ in readings],
+                             [(epoch + timedelta(microseconds=n // 1000)).isoformat() for n in readings])
+
     def test_legacy_unlabelled_completions_do_not_require_new_audit_events(self):
         workflow = compile_ir_to_workflow(parse_skill_text('## Steps\n1. Draft report\n'))
         for storage in ("json", "sqlite"):

@@ -19,6 +19,32 @@ DUPLICATE = '---\nname: reviewed\ndescription: Synthetic example.\nname: private
 
 
 class SkillCompileDiagnosticTests(TestCase):
+    def test_wire_and_legacy_python_profiles_select_the_same_diagnostic(self):
+        from skill2workflow.frontmatter import (
+            FrontmatterError, SkillCommentError, SkillFenceError, SkillHttpSchemeError,
+            SkillHttpTargetError, SkillNumberPrecisionError, skill_compile_diagnostic,
+        )
+
+        reasons = (
+            (FrontmatterError('frontmatter_invalid', 2), 'frontmatter_invalid'),
+            (SkillFenceError(2), 'unclosed_fence'),
+            (SkillHttpSchemeError(2), 'http_scheme_case'),
+            (SkillHttpTargetError(2), 'http_target_unescaped'),
+            (SkillCommentError('private detail', 'ambiguous_html_comment', 2), 'ambiguous_html_comment'),
+            (SkillNumberPrecisionError(2), 'number_precision_loss'),
+        )
+        flags = ('extended', 'http_extended', 'target_extended', 'comment_extended', 'number_extended')
+        for level in range(6):
+            for introduced, (error, code) in enumerate(reasons):
+                with self.subTest(level=level, code=code):
+                    existing = skill_compile_diagnostic(error, **dict.fromkeys(flags[:level], True))
+                    self.assertEqual(existing, {
+                        'schema_version': f'skill2workflow-skill-compile-diagnostic-0.{level + 1}.0',
+                        'code': code if introduced <= level else 'skill_invalid',
+                        'line': 2 if introduced <= level else None,
+                    })
+                    self.assertEqual(skill_compile_diagnostic(error, version=f'0.{level + 1}.0'), existing)
+
     def test_number_precision_diagnostic_is_opt_in_and_source_free(self):
         from tests.test_skill_number_precision import source
         for kind in ('http_assert', 'http', 'input_schema'):

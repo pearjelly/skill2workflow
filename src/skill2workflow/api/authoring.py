@@ -141,11 +141,7 @@ class AuthoringRoutes:
             rejected = {"error": "skill compile rejected"}
             if payload.get('diagnostics') is True:
                 rejected['diagnostic'] = skill_compile_diagnostic(
-                    error, extended=payload.get('diagnostic_version') == '0.2.0',
-                    http_extended=payload.get('diagnostic_version') == '0.3.0',
-                    target_extended=payload.get('diagnostic_version') == '0.4.0',
-                    comment_extended=payload.get('diagnostic_version') == '0.5.0',
-                    number_extended=payload.get('diagnostic_version') == '0.6.0')
+                    error, version=payload.get('diagnostic_version'))
             self._write_json(400, rejected)
             return
         self._write_json(200, response_body, content_type="application/json")

@@ -12,7 +12,7 @@ import time
 import traceback
 import urllib.error
 import urllib.request
-from scripts.skill2workflow_testing.service import linear_workflow
+from scripts.skill2workflow_testing.service import approval_workflow, linear_workflow
 from contextlib import closing, ExitStack
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler
@@ -464,11 +464,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
                                         'required': [field], 'additionalProperties': False}
             control.publish_workflow(workflow)
         control.promote_workflow('workflow_service', '1.0.0', alias='production')
-        ready = threading.Event()
-        thread = threading.Thread(target=service.serve, kwargs={'ready_callback': lambda _: ready.set()}, daemon=True)
-        thread.start()
-        try:
-            self.assertTrue(ready.wait(timeout=5))
+        with serving(service):
             host, port = service.server_address
             url = f'http://{host}:{port}/webhooks/workflow_service/production'
             body = {'source': 'partner', 'idempotency_key': 'alias-event', 'input': {'old': 'value'}}
@@ -487,20 +483,12 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             with closing(sqlite3.connect(config.state_dir / 'state.sqlite3')) as connection:
                 self.assertEqual(connection.execute('select count(*) from trigger_idempotency').fetchone()[0], 1)
             self.assertEqual(len(control.list_runs()), 1)
-        finally:
-            service.begin_shutdown()
-            thread.join(timeout=5)
-        self.assertFalse(thread.is_alive())
 
     def test_webhook_rejects_corrupt_idempotency_receipt_without_exposing_it(self):
         config = self.config
         service = RuntimeService(config)
         service.control_plane.publish_workflow(_workflow())
-        ready = threading.Event()
-        thread = threading.Thread(target=service.serve, kwargs={'ready_callback': lambda _: ready.set()}, daemon=True)
-        thread.start()
-        try:
-            self.assertTrue(ready.wait(timeout=5))
+        with serving(service):
             host, port = service.server_address
             url = f'http://{host}:{port}/webhooks/workflow_service/0.1.0'
             body = {'idempotency_key': 'receipt-001', 'source': 'partner', 'input': {'id': 'example'}}
@@ -514,10 +502,6 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             self.assertNotIn('private-canary', json.dumps(response))
             self.assertEqual(len(service.control_plane.list_runs()), 1)
             self.assertEqual(service.control_plane.list_runs()[0]['run_id'], first['run_id'])
-        finally:
-            service.begin_shutdown()
-            thread.join(timeout=5)
-        self.assertFalse(thread.is_alive())
 
     def test_remote_recurring_create_serializes_with_local_one_shot_write(self):
         from skill2workflow import schedules as schedule_module
@@ -527,59 +511,32 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         one_shot = {'schedule': {'id': 'shared', 'workflow_id': 'workflow_service', 'version': '0.1.0',
                                  'run_at': '2099-01-01T00:00:00Z'}, 'trigger': {'input': {}}}
         recurring = _recurring('shared', starts_at='2099-01-01T00:00:00Z')
-        ready, entered, release, remote_done = (threading.Event() for _ in range(4))
-        results = {}
-        original_write = schedule_module._write_schedule_document
+        from concurrent.futures import ThreadPoolExecutor, wait
+        entered, release = threading.Event(), threading.Event()
+        write = schedule_module._write_schedule_document
+
         def blocked_write(path, content):
             entered.set()
             if not release.wait(timeout=5):
-                raise RuntimeError('test did not release writer')
-            return original_write(path, content)
-        def save_local():
+                raise RuntimeError("test did not release local writer")
+            return write(path, content)
+
+        with serving(service), ThreadPoolExecutor(2) as workers, patch.object(
+            schedule_module, "_write_schedule_document", side_effect=blocked_write,
+        ):
+            host, port = service.server_address
+            local = workers.submit(runner.add_schedule, one_shot)
             try:
-                results['local'] = runner.add_schedule(one_shot)
-            except Exception as error:
-                results['local_error'] = error
-        def create_remote():
-            try:
-                host, port = service.server_address
-                results['remote'] = _post_json(f'http://{host}:{port}/api/v1/recurring-schedules',
-                                               {'schedule': recurring}, token=AUTH_TOKEN)
-            except Exception as error:
-                results['remote_error'] = error
+                self.assertTrue(entered.wait(3))
+                remote = workers.submit(_post_json, f"http://{host}:{port}/api/v1/recurring-schedules",
+                                        {"schedule": recurring}, token=AUTH_TOKEN)
+                self.assertFalse(wait([remote], timeout=0.3).done, "remote write escaped the local fence")
             finally:
-                remote_done.set()
-        server = threading.Thread(target=service.serve, kwargs={'ready_callback': lambda _: ready.set()}, daemon=True)
-        server.start()
-        local = threading.Thread(target=save_local, daemon=True)
-        remote = threading.Thread(target=create_remote, daemon=True)
-        try:
-            self.assertTrue(ready.wait(timeout=5))
-            with patch.object(schedule_module, '_write_schedule_document', side_effect=blocked_write):
-                try:
-                    local.start()
-                    self.assertTrue(entered.wait(timeout=3))
-                    remote.start()
-                    finished_early = remote_done.wait(timeout=0.3)
-                finally:
-                    release.set()
-                    local.join(timeout=5)
-                    if remote.ident is not None:
-                        remote.join(timeout=5)
-            self.assertFalse(finished_early)
-            self.assertFalse(local.is_alive())
-            self.assertFalse(remote.is_alive())
-            self.assertNotIn('local_error', results)
-            self.assertNotIn('remote_error', results)
-            self.assertEqual(results['local']['schedule']['id'], 'shared')
-            self.assertEqual(results['remote'], (409, {'error': 'recurring schedule already exists'}))
+                release.set()
+            self.assertEqual(local.result(timeout=5)["schedule"]["id"], "shared")
+            self.assertApiError(remote.result(timeout=5), 409, "recurring schedule already exists")
             with runner.recurring_store._connection() as connection:
                 self.assertIsNone(connection.execute("select 1 from recurring_schedules where schedule_id = 'shared'").fetchone())
-        finally:
-            release.set()
-            service.begin_shutdown()
-            server.join(timeout=5)
-        self.assertFalse(server.is_alive())
 
     def test_remote_recurring_create_rejects_corrupt_one_shot_name_collision(self):
         config = self.config
@@ -590,18 +547,10 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         payload = b'{"private-canary":'
         path.write_bytes(payload)
         definition = _recurring('shared', starts_at='2099-01-01T00:00:00Z')
-        ready = threading.Event()
-        thread = threading.Thread(target=service.serve, kwargs={'ready_callback': lambda _: ready.set()}, daemon=True)
-        thread.start()
-        try:
-            self.assertTrue(ready.wait(timeout=5))
+        with serving(service):
             host, port = service.server_address
             status, response = _post_json(f'http://{host}:{port}/api/v1/recurring-schedules',
                                           {'schedule': definition}, token=AUTH_TOKEN)
-        finally:
-            service.begin_shutdown()
-            thread.join(timeout=5)
-        self.assertFalse(thread.is_alive())
         self.assertEqual((status, response), (409, {'error': 'recurring schedule already exists'}))
         self.assertEqual(path.read_bytes(), payload)
         audit = service.control_plane.list_audit_events()
@@ -2702,68 +2651,31 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertFalse(ready_after_error)
         self.assertTrue(acquired)
 
+    def assert_scheduler_storage_outage(self, service, private_error):
+        deadline = time.monotonic() + 3
+        while not service.scheduler._last_error and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(service.scheduler._last_error, "OperationalError")
+        host, port = service.server_address
+        origin = f"http://{host}:{port}"
+        self.assertEqual(_get_json(origin + "/healthz"), (200, {"service": "skill2workflow", "status": "ok"}))
+        readiness = self.assertResponseStatus(_get_json(origin + "/readyz"), 503)
+        self.assertEqual(readiness, {"service": "skill2workflow", "status": "not_ready"})
+        self.assertNotIn(private_error, json.dumps(readiness))
+
     def test_dispatch_disk_io_failure_keeps_service_live_but_readiness_closed(self):
         service = RuntimeService(self.config)
-        ready = threading.Event()
-
-        def fail_dispatch(*_args, **_kwargs):
-            raise sqlite3.OperationalError("private-storage-detail")
-
-        service.scheduler.dispatcher.dispatch_due = fail_dispatch
-        thread = threading.Thread(
-            target=service.serve,
-            kwargs={"ready_callback": lambda _service: ready.set()},
-            daemon=True,
-        )
-        thread.start()
-        try:
-            self.assertTrue(ready.wait(timeout=2))
-            deadline = time.monotonic() + 2
-            while not service.scheduler._last_error and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self.assertEqual(service.scheduler._last_error, "OperationalError")
-            host, port = service.server_address
-            health = self.assertResponseStatus(_get_json(f'http://{host}:{port}/healthz'))
-            readiness = self.assertResponseStatus(_get_json(f'http://{host}:{port}/readyz'), 503)
-        finally:
-            service.begin_shutdown()
-            thread.join(timeout=3)
-
-        self.assertEqual(health, {"service": "skill2workflow", "status": "ok"})
-        self.assertEqual(readiness, {"service": "skill2workflow", "status": "not_ready"})
-        self.assertNotIn("private-storage-detail", json.dumps(readiness))
-        self.assertFalse(thread.is_alive())
+        message = "private-storage-detail"
+        with patch.object(service.scheduler.dispatcher, "dispatch_due", side_effect=sqlite3.OperationalError(message)), serving(service):
+            self.assert_scheduler_storage_outage(service, message)
 
     def test_deadline_sweep_storage_failure_keeps_readiness_closed(self):
         service = RuntimeService(self.config)
-        started = threading.Event()
-        thread = threading.Thread(
-            target=service.serve,
-            kwargs={"ready_callback": lambda _service: started.set()},
-            daemon=True,
-        )
-        thread.start()
-        try:
-            self.assertTrue(started.wait(timeout=2))
-
-            def fail_sweep(*_args, **_kwargs):
-                raise sqlite3.OperationalError("private-run-store-detail")
-
-            service.scheduler.dispatcher.control_plane.expire_workflow_deadlines = fail_sweep
+        message = "private-run-store-detail"
+        with serving(service), patch.object(service.scheduler.dispatcher.control_plane, "expire_workflow_deadlines",
+                                            side_effect=sqlite3.OperationalError(message)):
             service.scheduler._next_workflow_deadline_sweep = 0
-            deadline = time.monotonic() + 3
-            while not service.scheduler._last_error and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self.assertEqual(service.scheduler._last_error, "OperationalError")
-            host, port = service.server_address
-            readiness = self.assertResponseStatus(_get_json(f'http://{host}:{port}/readyz'), 503)
-        finally:
-            service.begin_shutdown()
-            thread.join(timeout=3)
-
-        self.assertEqual(readiness, {"service": "skill2workflow", "status": "not_ready"})
-        self.assertNotIn("private-run-store-detail", json.dumps(readiness))
-        self.assertFalse(thread.is_alive())
+            self.assert_scheduler_storage_outage(service, message)
 
     def test_service_dispatches_recurring_schedule_and_persists_record(self):
         config = self.config
@@ -2914,82 +2826,38 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertFalse(first_thread.is_alive())
         self.assertFalse(second_thread.is_alive())
 
-    def test_ready_callback_failure_still_closes_listener(self):
-        service = RuntimeService(
-            self.config
-        )
-        host, port = service.server_address
-
-        with self.assertRaisesRegex(RuntimeError, "callback failed"):
-            service.serve(
-                ready_callback=lambda _service: (_ for _ in ()).throw(
-                    RuntimeError("callback failed")
-                )
-            )
-
-        replacement = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            replacement.bind((host, port))
-        finally:
-            replacement.close()
-
+    def assert_failed_serve_releases_listener(self, service, message, *patches, ready_callback=None):
+        address = service.server_address
+        with ExitStack() as stack:
+            for context in patches:
+                stack.enter_context(context)
+            with self.assertRaisesRegex(RuntimeError, message):
+                service.serve(ready_callback=ready_callback)
         self.assertEqual(service.status, "stopped")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as replacement:
+            replacement.bind(address)
+
+    def test_ready_callback_failure_still_closes_listener(self):
+        def fail_callback(_):
+            raise RuntimeError("callback failed")
+        self.assert_failed_serve_releases_listener(RuntimeService(self.config), "callback failed", ready_callback=fail_callback)
 
     def test_scheduler_start_failure_closes_listener_and_marks_stopped(self):
         service = RuntimeService(self.config)
-        host, port = service.server_address
-
-        with patch.object(
-            service.scheduler,
-            "start",
-            side_effect=RuntimeError("scheduler startup failed"),
-        ), self.assertRaisesRegex(RuntimeError, "scheduler startup failed"):
-            service.serve()
-
-        replacement = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            replacement.bind((host, port))
-        finally:
-            replacement.close()
-
-        self.assertEqual(service.status, "stopped")
+        start = patch.object(service.scheduler, "start", side_effect=RuntimeError("scheduler startup failed"))
+        self.assert_failed_serve_releases_listener(service, "scheduler startup failed", start)
 
     def test_scheduler_cleanup_failure_does_not_mask_startup_failure(self):
         service = RuntimeService(self.config)
-
-        with patch.object(
-            service.scheduler,
-            "start",
-            side_effect=RuntimeError("scheduler startup failed"),
-        ), patch.object(
-            service.scheduler,
-            "stop",
-            side_effect=RuntimeError("scheduler shutdown failed"),
-        ), self.assertRaisesRegex(RuntimeError, "scheduler startup failed"):
-            service.serve()
-
-        self.assertEqual(service.status, "stopped")
+        start = patch.object(service.scheduler, "start", side_effect=RuntimeError("scheduler startup failed"))
+        stop = patch.object(service.scheduler, "stop", side_effect=RuntimeError("scheduler shutdown failed"))
+        self.assert_failed_serve_releases_listener(service, "scheduler startup failed", start, stop)
 
     def test_scheduler_stop_failure_still_closes_listener_and_marks_stopped(self):
         service = RuntimeService(self.config)
-        host, port = service.server_address
-
-        with patch.object(service.scheduler, "start"), patch.object(
-            service.scheduler,
-            "stop",
-            side_effect=RuntimeError("scheduler shutdown failed"),
-        ), self.assertRaisesRegex(RuntimeError, "scheduler shutdown failed"):
-            service.serve(
-                ready_callback=lambda running: running.begin_shutdown(),
-            )
-
-        replacement = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            replacement.bind((host, port))
-        finally:
-            replacement.close()
-
-        self.assertEqual(service.status, "stopped")
+        stop = patch.object(service.scheduler, "stop", side_effect=RuntimeError("scheduler shutdown failed"))
+        self.assert_failed_serve_releases_listener(service, "scheduler shutdown failed", patch.object(service.scheduler, "start"),
+                                                 stop, ready_callback=lambda running: running.begin_shutdown())
 
     def test_service_exposes_health_readiness_and_graceful_draining(self):
         root = self.root
@@ -3873,26 +3741,7 @@ def _workflow():
 
 
 def _approval_workflow():
-    workflow = _workflow()
-    workflow["workflow"]["id"] = "workflow_service_approval"
-    workflow["nodes"] = [
-        {"id": "start", "type": "start", "title": "Start", "on_success": "review"},
-        {
-            "id": "review",
-            "type": "human_gate",
-            "title": "Review",
-            "on_success": "end",
-            "on_failure": "failure",
-        },
-        {"id": "failure", "type": "failure", "title": "Failure"},
-        {"id": "end", "type": "end", "title": "End"},
-    ]
-    workflow["edges"] = [
-        {"id": "edge_start_review", "from": "start", "to": "review", "label": "next"},
-        {"id": "edge_review_end", "from": "review", "to": "end", "label": "next"},
-        {"id": "edge_review_failure", "from": "review", "to": "failure", "label": "failure"},
-    ]
-    return workflow
+    return approval_workflow("workflow_service_approval", "service continuity")
 
 
 def _credential_workflow(url: str):

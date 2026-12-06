@@ -15,6 +15,26 @@ from tests.test_backup import _populate_state
 
 
 class UnifiedStorageTests(TestCase):
+    def test_whole_empty_dictionary_transitions_replay_as_one_change(self):
+        from skill2workflow.storage import SqliteRunStore
+
+        with TemporaryDirectory() as root:
+            store = SqliteRunStore(Path(root))
+            initial = {"run_id": "maps", "events": [], "private": {"nested": {}}}
+            expanded = {**initial, "private": {"nested": {str(i): [False, i, {"é": None}] for i in range(50)}}}
+            for state in (initial, expanded, initial):
+                store.save(state)
+            with store._connection() as db:
+                deltas = [json.loads(row[0]) for row in db.execute(
+                    "select changes_json from run_checkpoint_changes where revision > 1 order by revision"
+                )]
+            self.assertEqual(deltas, [[[["private", "nested"], [value]]]
+                                      for value in (expanded["private"]["nested"], {})])
+            store._runtime.close()
+            reopened = SqliteRunStore(Path(root), read_only=True)
+            for revision, state in enumerate((initial, expanded, initial), 1):
+                self.assertEqual(reopened.replay_run("maps", revision=revision), state)
+
     def test_failed_event_batch_rolls_back_and_retries_with_the_same_index_and_json(self):
         from skill2workflow.storage import SqliteRunStore
 
