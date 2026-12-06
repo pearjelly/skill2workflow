@@ -1,5 +1,6 @@
 import json
 from contextlib import redirect_stderr, redirect_stdout
+from functools import cached_property
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,7 +18,7 @@ from tests.support.workflows import (
 )
 from tests.support.http import ConnectorPeer, authenticated_peer, json_peer
 from tests.support.backups import backup_retention_policy, state_retention_policy
-from tests.support.cli import invoke_cli
+from tests.support.cli import StateCommands, checked_cli, invoke_cli
 from tests.support.service_reports import (
     filtered_run_page, run_listing, schedule_deleted, schedule_write, workflow_diff, workflow_inventory, workflow_receipt,
     artifact_report, audit_consistency, backup_inventory, backup_page, backup_plan, backup_readiness, dispatch_review,
@@ -27,10 +28,25 @@ from tests.support.service_reports import (
 
 
 class CliTests(StateWorkspaceTestCase):
-    def assert_cli(self, *arguments, status=0):
-        reply = invoke_cli(*arguments)
-        self.assertEqual(reply.status, status, reply.stderr)
-        return reply
+    assert_cli = checked_cli
+
+    @cached_property
+    def default_cli(self):
+        return StateCommands(self, self.root / "state")
+
+    @cached_property
+    def sqlite_cli(self):
+        return StateCommands(self, self.root / "state", "sqlite")
+
+    def publish_versions(self, commands, *, title=None, files=("workflow-v1.json", "workflow-v2.json")):
+        first = self.write_workflow(name=files[0])
+        second = _workflow()
+        second["workflow"]["version"] = "0.2.0"
+        if title is not None:
+            second["nodes"][0]["title"] = title
+        second_path = self.write_workflow(second, name=files[1])
+        commands("publish", first)
+        commands("publish", second_path)
 
     def write_workflow(self, workflow=None, *, name="workflow.json"):
         path = self.root / name
@@ -1142,9 +1158,9 @@ name: authoring-publish
         workflow_path = self.write_workflow()
         state_dir = self.root / "state"
 
-        self.assert_cli("publish", workflow_path, "--state-dir", state_dir)
-        self.assert_cli("workflows", "--state-dir", state_dir)
-        self.assert_cli("run-published", "workflow_demo", "--version", "0.1.0", "--state-dir", state_dir)
+        self.default_cli("publish", workflow_path)
+        self.default_cli("workflows")
+        self.default_cli("run-published", "workflow_demo", "--version", "0.1.0")
 
         from skill2workflow.control_plane import LocalControlPlane
 
@@ -1157,18 +1173,9 @@ name: authoring-publish
         self.assertEqual(run_summary["workflow_version"], "0.1.0")
 
     def test_workflows_command_supports_bounded_redacted_inventory_window(self):
-        state_dir = self.root / "state"
-        first_path = self.write_workflow(name="workflow-v1.json")
-        second = _workflow()
-        second["workflow"]["version"] = "0.2.0"
-        second["nodes"][0]["title"] = "private workflow title"
-        second_path = self.root / "workflow-v2.json"
-        second_path.write_text(json.dumps(second), encoding="utf-8")
+        self.publish_versions(self.sqlite_cli, title="private workflow title")
 
-        self.assert_cli("publish", first_path, "--state-dir", state_dir, "--storage", "sqlite")
-        self.assert_cli("publish", second_path, "--state-dir", state_dir, "--storage", "sqlite")
-
-        reply = self.assert_cli("workflows", "--state-dir", state_dir, "--storage", "sqlite", "--limit", "1")
+        reply = self.sqlite_cli("workflows", "--limit", "1")
 
         inventory = json.loads(reply.stdout)
         self.assertEqual(
@@ -1190,7 +1197,7 @@ name: authoring-publish
         self.assertNotIn("private workflow title", reply.stdout)
 
     def test_workflows_command_rejects_invalid_bounded_inventory_limit(self):
-        reply = self.assert_cli("workflows", "--state-dir", self.root / "state", "--limit", "101", status=1)
+        reply = self.default_cli("workflows", "--limit", "101", status=1)
 
         self.assertEqual(reply.stderr.strip(), "max_items must be a positive bounded integer")
 
@@ -1200,17 +1207,15 @@ name: authoring-publish
         state_dir = self.root / "state"
         input_path.write_text(json.dumps({"customer_id": "customer_123"}), encoding="utf-8")
 
-        self.assert_cli("publish", workflow_path, "--state-dir", state_dir)
-        trigger_reply = self.assert_cli(
-            "trigger", "workflow_demo", "--version", "0.1.0", "--state-dir", state_dir,
-            "--source", "local-cli", "--idempotency-key", "demo-1", "--input", input_path,
+        self.default_cli("publish", workflow_path)
+        result = self.default_cli.document(
+            "trigger", "workflow_demo", "--version", "0.1.0", "--source", "local-cli", "--idempotency-key",
+            "demo-1", "--input", input_path,
         )
-        result = json.loads(trigger_reply.stdout)
-        detail_reply = self.assert_cli("control-run", result["run_id"], "--state-dir", state_dir)
+        detail = self.default_cli.document("control-run", result["run_id"])
 
         from skill2workflow.control_plane import LocalControlPlane
 
-        detail = json.loads(detail_reply.stdout)
         audit_events = LocalControlPlane(state_dir, storage="sqlite").list_audit_events(run_id=result["run_id"])
 
         self.assertTrue(result["trigger_id"].startswith("trigger_"))
@@ -1272,10 +1277,7 @@ name: authoring-publish
             json.dumps({"payload": "x" * MAX_TRIGGER_INPUT_BYTES}),
             encoding="utf-8",
         )
-        reply = self.assert_cli(
-            "trigger", "workflow_demo", "--version", "0.1.0", "--state-dir", state_dir,
-            "--input", input_path, status=1,
-        )
+        reply = self.default_cli("trigger", "workflow_demo", "--version", "0.1.0", "--input", input_path, status=1)
         self.assertFalse(state_dir.exists())
 
         self.assertIn("trigger input exceeds", reply.stderr)
@@ -1388,14 +1390,10 @@ name: authoring-publish
             schedule_path, "schedule_daily_report", "2026-07-06T00:00:00Z", {"customer_id": "customer_123"},
         )
 
-        self.assert_cli("publish", workflow_path, "--state-dir", state_dir)
-        self.assert_cli("schedule-add", schedule_path, "--state-dir", state_dir)
-        schedules_reply = self.assert_cli("schedules", "--state-dir", state_dir)
-        run_due_reply = self.assert_cli(
-            "schedule-run-due", "--state-dir", state_dir, "--now", "2026-07-06T00:00:00Z",
-        )
-        result = json.loads(run_due_reply.stdout)
-        schedules = json.loads(schedules_reply.stdout)
+        self.default_cli("publish", workflow_path)
+        self.default_cli("schedule-add", schedule_path)
+        schedules = self.default_cli.document("schedules")
+        result = self.default_cli.document("schedule-run-due", "--now", "2026-07-06T00:00:00Z")
 
         from skill2workflow.control_plane import LocalControlPlane
 
@@ -1412,7 +1410,6 @@ name: authoring-publish
         self.assertNotIn("input", audit_events[0])
 
     def test_schedule_list_command_supports_bounded_compact_window(self):
-        state_dir = self.root / "state"
         definitions = []
         for schedule_id, run_at in (
             ("schedule_old", "2026-07-06T00:00:00Z"),
@@ -1422,8 +1419,8 @@ name: authoring-publish
             self.write_one_shot(path, schedule_id, run_at, {"private": "not-in-bounded-output"})
             definitions.append(path)
         for definition in definitions:
-            self.assert_cli("schedule-add", definition, "--state-dir", state_dir)
-        reply = self.assert_cli("schedules", "--state-dir", state_dir, "--limit", "1")
+            self.default_cli("schedule-add", definition)
+        reply = self.default_cli("schedules", "--limit", "1")
 
         inventory = json.loads(reply.stdout)
         self.assertEqual(inventory["schema_version"], "skill2workflow-local-schedule-list-0.1.0")
@@ -1432,20 +1429,15 @@ name: authoring-publish
         self.assertNotIn("not-in-bounded-output", reply.stdout)
 
     def test_schedule_run_due_command_supports_bounded_batch_budget(self):
-        state_dir = self.root / "state"
         workflow_path = self.write_workflow()
-        self.assert_cli("publish", workflow_path, "--state-dir", state_dir)
+        self.default_cli("publish", workflow_path)
         for schedule_id in ("schedule_a", "schedule_b"):
             schedule_path = self.root / f"{schedule_id}.json"
             self.write_one_shot(schedule_path, schedule_id, "2026-07-06T00:00:00Z", {"private": schedule_id})
-            self.assert_cli("schedule-add", schedule_path, "--state-dir", state_dir)
+            self.default_cli("schedule-add", schedule_path)
 
-        reply = self.assert_cli(
-            "schedule-run-due", "--state-dir", state_dir, "--now", "2026-07-06T00:00:00Z",
-            "--max-items", "1",
-        )
+        result = self.default_cli.document("schedule-run-due", "--now", "2026-07-06T00:00:00Z", "--max-items", "1")
 
-        result = json.loads(reply.stdout)
         self.assertEqual(result["count"], 1)
         self.assertEqual(result["window"], {
             "max_items": 1,
@@ -1457,26 +1449,14 @@ name: authoring-publish
     def test_schedule_commands_support_sqlite_recurring_definitions_and_dispatch_records(self):
         workflow_path = self.write_workflow()
         schedule_path = self.root / "recurring.json"
-        state_dir = self.root / "state"
         self.write_recurring(schedule_path, "schedule_recurring_cli", interval_seconds=60)
-        self.assert_cli("publish", workflow_path, "--state-dir", state_dir, "--storage", "sqlite")
-        self.assert_cli("schedule-add", schedule_path, "--state-dir", state_dir, "--storage", "sqlite")
-        self.assert_cli(
-            "schedule-disable", "schedule_recurring_cli", "--state-dir", state_dir, "--storage", "sqlite",
-        )
-        self.assert_cli(
-            "schedule-enable", "schedule_recurring_cli", "--state-dir", state_dir, "--storage", "sqlite",
-        )
-        self.assert_cli(
-            "schedule-run-due", "--state-dir", state_dir, "--storage", "sqlite",
-            "--now", "2026-08-11T00:00:00Z",
-        )
-        dispatch_reply = self.assert_cli(
-            "schedule-dispatches", "--state-dir", state_dir, "--storage", "sqlite",
-            "--schedule-id", "schedule_recurring_cli",
-        )
+        self.sqlite_cli("publish", workflow_path)
+        self.sqlite_cli("schedule-add", schedule_path)
+        self.sqlite_cli("schedule-disable", "schedule_recurring_cli")
+        self.sqlite_cli("schedule-enable", "schedule_recurring_cli")
+        self.sqlite_cli("schedule-run-due", "--now", "2026-08-11T00:00:00Z")
+        dispatches = self.sqlite_cli.document("schedule-dispatches", "--schedule-id", "schedule_recurring_cli")
 
-        dispatches = json.loads(dispatch_reply.stdout)
         self.assertEqual(len(dispatches), 1)
         self.assertEqual(dispatches[0]["status"], "completed")
         self.assertNotIn("input", dispatches[0])
@@ -1506,12 +1486,9 @@ name: authoring-publish
         workflow_path = self.write_workflow()
         state_dir = self.root / "state"
 
-        self.assert_cli("publish", workflow_path, "--state-dir", state_dir)
-        self.assert_cli(
-            "run-published", "workflow_demo", "--version", "0.1.0",
-            "--state-dir", state_dir, "--storage", "sqlite",
-        )
-        self.assert_cli("runs", "--state-dir", state_dir, "--storage", "sqlite")
+        self.default_cli("publish", workflow_path)
+        self.sqlite_cli("run-published", "workflow_demo", "--version", "0.1.0")
+        self.sqlite_cli("runs")
 
         from skill2workflow.control_plane import LocalControlPlane
 
@@ -1525,21 +1502,12 @@ name: authoring-publish
         workflow_path = self.write_workflow()
         state_dir = self.root / "state"
 
-        self.assert_cli("publish", workflow_path, "--state-dir", state_dir, "--storage", "sqlite")
-        workflows_reply = self.assert_cli("workflows", "--state-dir", state_dir, "--storage", "sqlite")
-        workflow_reply = self.assert_cli(
-            "workflow", "workflow_demo", "--version", "0.1.0", "--state-dir", state_dir,
-            "--storage", "sqlite",
-        )
-        self.assert_cli(
-            "deprecate", "workflow_demo", "--version", "0.1.0", "--state-dir", state_dir,
-            "--storage", "sqlite",
-        )
-        audit_reply = self.assert_cli("audit", "--state-dir", state_dir, "--storage", "sqlite")
+        self.sqlite_cli("publish", workflow_path)
+        workflow_records = self.sqlite_cli.document("workflows")
+        workflow_detail = self.sqlite_cli.document("workflow", "workflow_demo", "--version", "0.1.0")
+        self.sqlite_cli("deprecate", "workflow_demo", "--version", "0.1.0")
+        audit_events = self.sqlite_cli.document("audit")
 
-        workflow_records = json.loads(workflows_reply.stdout)
-        workflow_detail = json.loads(workflow_reply.stdout)
-        audit_events = json.loads(audit_reply.stdout)
         control_db_exists = (state_dir / "state.sqlite3").exists()
 
         self.assertEqual(workflow_records[0]["workflow_id"], "workflow_demo")
@@ -1548,33 +1516,20 @@ name: authoring-publish
         self.assertTrue(control_db_exists)
 
     def test_promote_command_assigns_alias_and_trigger_resolves_it(self):
-        state_dir = self.root / "state"
-        first_path = self.write_workflow(name="workflow-v1.json")
-        second_path = self.root / "workflow-v2.json"
-        second = _workflow()
-        second["workflow"]["version"] = "0.2.0"
-        second_path.write_text(json.dumps(second), encoding="utf-8")
+        self.publish_versions(self.sqlite_cli)
 
-        self.assert_cli("publish", first_path, "--state-dir", state_dir, "--storage", "sqlite")
-        self.assert_cli("publish", second_path, "--state-dir", state_dir, "--storage", "sqlite")
-
-        promote_reply = self.assert_cli(
-            "promote", "workflow_demo", "--version", "0.1.0", "--alias", "production",
-            "--state-dir", state_dir, "--storage", "sqlite",
-        )
-        trigger_reply = self.assert_cli(
-            "trigger", "workflow_demo", "--version", "production",
-            "--idempotency-key", "cli-production-001", "--state-dir", state_dir, "--storage", "sqlite",
+        promote_reply = self.sqlite_cli("promote", "workflow_demo", "--version", "0.1.0", "--alias", "production")
+        trigger_reply = self.sqlite_cli(
+            "trigger", "workflow_demo", "--version", "production", "--idempotency-key", "cli-production-001",
         )
 
         self.assertEqual(json.loads(promote_reply.stdout)["aliases"], ["production"])
         self.assertEqual(json.loads(trigger_reply.stdout)["workflow_version"], "0.1.0")
 
     def test_workflow_artifacts_command_reports_bounded_consistency_without_values(self):
-        state_dir = self.root / "state"
         workflow_path = self.write_workflow()
-        self.assert_cli("publish", workflow_path, "--state-dir", state_dir, "--storage", "sqlite")
-        report_reply = self.assert_cli("workflow-artifacts", "--state-dir", state_dir, "--storage", "sqlite")
+        self.sqlite_cli("publish", workflow_path)
+        report_reply = self.sqlite_cli("workflow-artifacts")
 
         report = json.loads(report_reply.stdout)
         self.assertEqual(
@@ -1586,15 +1541,11 @@ name: authoring-publish
         self.assertNotIn("Sensitive", report_reply.stdout)
 
     def test_audit_consistency_command_reports_run_evidence_without_values(self):
-        state_dir = self.root / "state"
         workflow_path = self.write_workflow()
-        self.assert_cli("publish", workflow_path, "--state-dir", state_dir, "--storage", "sqlite")
-        self.assert_cli(
-            "run-published", "workflow_demo", "--version", "0.1.0", "--state-dir", state_dir,
-            "--storage", "sqlite",
-        )
+        self.sqlite_cli("publish", workflow_path)
+        self.sqlite_cli("run-published", "workflow_demo", "--version", "0.1.0")
 
-        reply = self.assert_cli("audit-consistency", "--state-dir", state_dir, "--storage", "sqlite")
+        reply = self.sqlite_cli("audit-consistency")
 
         report = json.loads(reply.stdout)
         self.assertEqual(
@@ -1605,32 +1556,13 @@ name: authoring-publish
         self.assertNotIn("Start", reply.stdout)
 
     def test_workflow_diff_and_expected_promotion_version_are_safe_cli_contracts(self):
-        state_dir = self.root / "state"
-        first_path = self.write_workflow(name="workflow-v1.json")
-        second_path = self.root / "workflow-v2.json"
-        second = _workflow()
-        second["workflow"]["version"] = "0.2.0"
-        second["nodes"][0]["title"] = "Sensitive customer instruction"
-        second_path.write_text(json.dumps(second), encoding="utf-8")
+        self.publish_versions(self.sqlite_cli, title="Sensitive customer instruction")
 
-        self.assert_cli("publish", first_path, "--state-dir", state_dir, "--storage", "sqlite")
-        self.assert_cli("publish", second_path, "--state-dir", state_dir, "--storage", "sqlite")
-
-        diff_reply = self.assert_cli(
-            "workflow-diff", "workflow_demo", "--from-version", "0.1.0", "--to-version", "0.2.0",
-            "--state-dir", state_dir, "--storage", "sqlite",
-        )
-        self.assert_cli(
-            "promote", "workflow_demo", "--version", "0.1.0",
-            "--state-dir", state_dir, "--storage", "sqlite",
-        )
-        self.assert_cli(
-            "promote", "workflow_demo", "--version", "0.2.0", "--expected-current-version", "0.1.0",
-            "--state-dir", state_dir, "--storage", "sqlite",
-        )
-        stale_reply = self.assert_cli(
-            "promote", "workflow_demo", "--version", "0.1.0", "--expected-current-version", "0.1.0",
-            "--state-dir", state_dir, "--storage", "sqlite", status=1,
+        diff_reply = self.sqlite_cli("workflow-diff", "workflow_demo", "--from-version", "0.1.0", "--to-version", "0.2.0")
+        self.sqlite_cli("promote", "workflow_demo", "--version", "0.1.0")
+        self.sqlite_cli("promote", "workflow_demo", "--version", "0.2.0", "--expected-current-version", "0.1.0")
+        stale_reply = self.sqlite_cli(
+            "promote", "workflow_demo", "--version", "0.1.0", "--expected-current-version", "0.1.0", status=1,
         )
 
         diff = json.loads(diff_reply.stdout)
@@ -1641,30 +1573,13 @@ name: authoring-publish
 
     def test_published_run_resume_detail_and_audit_filters(self):
         workflow_path = self.write_workflow(_approval_workflow(), name="approval-workflow.json")
-        state_dir = self.root / "state"
 
-        self.assert_cli("publish", workflow_path, "--state-dir", state_dir, "--storage", "sqlite")
-        run_reply = self.assert_cli(
-            "run-published", "workflow_demo", "--version", "0.1.0", "--state-dir", state_dir,
-            "--storage", "sqlite",
-        )
-        run_state = json.loads(run_reply.stdout)
-        resume_reply = self.assert_cli(
-            "resume-published", run_state["run_id"], "--state-dir", state_dir, "--storage", "sqlite",
-        )
-        runs_reply = self.assert_cli("control-runs", "--state-dir", state_dir, "--storage", "sqlite")
-        detail_reply = self.assert_cli(
-            "control-run", run_state["run_id"], "--state-dir", state_dir, "--storage", "sqlite",
-        )
-        audit_reply = self.assert_cli(
-            "audit", "--state-dir", state_dir, "--storage", "sqlite", "--run-id", run_state["run_id"],
-            "--event-type", "run_completed",
-        )
-
-        resumed = json.loads(resume_reply.stdout)
-        run_summaries = json.loads(runs_reply.stdout)
-        detail = json.loads(detail_reply.stdout)
-        audit_events = json.loads(audit_reply.stdout)
+        self.sqlite_cli("publish", workflow_path)
+        run_state = self.sqlite_cli.document("run-published", "workflow_demo", "--version", "0.1.0")
+        resumed = self.sqlite_cli.document("resume-published", run_state["run_id"])
+        run_summaries = self.sqlite_cli.document("control-runs")
+        detail = self.sqlite_cli.document("control-run", run_state["run_id"])
+        audit_events = self.sqlite_cli.document("audit", "--run-id", run_state["run_id"], "--event-type", "run_completed")
 
         self.assertEqual(run_state["status"], "waiting")
         self.assertEqual(resumed["status"], "completed")
@@ -1677,21 +1592,15 @@ name: authoring-publish
         workflow_path = self.write_workflow()
 
         for storage in ("json", "sqlite"):
-            state_dir = self.root / storage
-            self.assert_cli("run", workflow_path, "--state-dir", state_dir, "--storage", storage)
-            self.assert_cli("run", workflow_path, "--state-dir", state_dir, "--storage", storage)
-            runs_reply = self.assert_cli(
-                "runs", "--state-dir", state_dir, "--storage", storage, "--limit", "1",
-            )
-            control_runs_reply = self.assert_cli(
-                "control-runs", "--state-dir", state_dir, "--storage", storage, "--limit", "1",
-            )
-
-            self.assertEqual(len(json.loads(runs_reply.stdout)), 1)
-            self.assertEqual(len(json.loads(control_runs_reply.stdout)), 1)
+            with self.subTest(storage=storage):
+                command = StateCommands(self, self.root / storage, storage)
+                command("run", workflow_path)
+                command("run", workflow_path)
+                for operation in ("runs", "control-runs"):
+                    self.assertEqual(len(command.document(operation, "--limit", "1")), 1, operation)
 
     def test_local_run_commands_reject_invalid_limit_without_traceback(self):
-        reply = self.assert_cli("runs", "--state-dir", self.root / "state", "--limit", "0", status=1)
+        reply = self.default_cli("runs", "--limit", "0", status=1)
 
         self.assertEqual(reply.stderr, "run list limit must be an integer from 1 through 1000\n")
 
@@ -1712,10 +1621,7 @@ name: authoring-publish
                     "timestamp": f"2026-08-14T00:00:{index:02d}Z",
                 }
             )
-        reply = self.assert_cli(
-            "audit", "--state-dir", state_dir, "--storage", "sqlite", "--run-id", "run_audit",
-            "--limit", "2",
-        )
+        reply = self.sqlite_cli("audit", "--run-id", "run_audit", "--limit", "2")
 
         self.assertEqual(
             [event["type"] for event in json.loads(reply.stdout)],
@@ -1723,21 +1629,17 @@ name: authoring-publish
         )
 
     def test_audit_command_rejects_unbounded_limit_without_traceback(self):
-        state_dir = self.root / "state"
-        reply = self.assert_cli(
-            "audit", "--state-dir", state_dir, "--storage", "sqlite", "--limit", "1001", status=1,
-        )
+        reply = self.sqlite_cli("audit", "--limit", "1001", status=1)
 
         self.assertEqual(reply.stderr, "audit event limit must be an integer from 1 to 1000\n")
 
     def test_control_snapshot_command_writes_operator_snapshot(self):
         workflow_path = self.write_workflow()
-        state_dir = self.root / "state"
         output_path = self.root / "snapshot.json"
 
-        self.assert_cli("publish", workflow_path, "--state-dir", state_dir)
-        self.assert_cli("run-published", "workflow_demo", "--version", "0.1.0", "--state-dir", state_dir)
-        self.assert_cli("control-snapshot", "--state-dir", state_dir, "-o", output_path)
+        self.default_cli("publish", workflow_path)
+        self.default_cli("run-published", "workflow_demo", "--version", "0.1.0")
+        self.default_cli("control-snapshot", "-o", output_path)
 
         snapshot = json.loads(output_path.read_text(encoding="utf-8"))
         output_mode = output_path.stat().st_mode & 0o777
@@ -1751,17 +1653,9 @@ name: authoring-publish
         self.assertEqual(output_mode, 0o600)
 
     def test_control_snapshot_command_accepts_bounded_offline_window(self):
-        state_dir = self.root / "state"
-        first = self.write_workflow(name="first.json")
-        second = self.root / "second.json"
-        second_workflow = _workflow()
-        second_workflow["workflow"]["version"] = "0.2.0"
-        second.write_text(json.dumps(second_workflow), encoding="utf-8")
-        self.assert_cli("publish", first, "--state-dir", state_dir)
-        self.assert_cli("publish", second, "--state-dir", state_dir)
-        reply = self.assert_cli("control-snapshot", "--state-dir", state_dir, "--max-items", "1")
+        self.publish_versions(self.default_cli, files=("first.json", "second.json"))
+        snapshot = self.default_cli.document("control-snapshot", "--max-items", "1")
 
-        snapshot = json.loads(reply.stdout)
         self.assertEqual(snapshot["window"]["max_items"], 1)
         self.assertEqual(len(snapshot["workflows"]), 1)
         self.assertEqual(snapshot["window"]["workflows"]["truncated"], True)
@@ -1836,11 +1730,8 @@ name: authoring-publish
         workflow_path = self.write_workflow()
         state_dir = self.root / "state"
 
-        run_reply = self.assert_cli("run", workflow_path, "--state-dir", state_dir, "--storage", "sqlite")
-        runs_reply = self.assert_cli("runs", "--state-dir", state_dir, "--storage", "sqlite")
-
-        run_state = json.loads(run_reply.stdout)
-        run_summaries = json.loads(runs_reply.stdout)
+        run_state = self.sqlite_cli.document("run", workflow_path)
+        run_summaries = self.sqlite_cli.document("runs")
         db_exists = (state_dir / "state.sqlite3").exists()
 
         self.assertEqual(run_state["status"], "completed")
@@ -1920,11 +1811,8 @@ name: authoring-publish
         self.assertTrue(json.loads(verified_reply.stdout)["valid"])
 
     def test_bundle_publish_verifies_and_publishes_to_local_control_plane(self):
-        state_dir = self.root / "state"
         bundle_path = self.make_bundle(self.root, _approval_workflow())
-        published_reply = self.assert_cli(
-            "bundle-publish", bundle_path, "--state-dir", state_dir, "--storage", "sqlite",
-        )
+        published_reply = self.sqlite_cli("bundle-publish", bundle_path)
 
         result = json.loads(published_reply.stdout)
         self.assertEqual(result["workflow_id"], "workflow_demo")
@@ -1933,15 +1821,12 @@ name: authoring-publish
         self.assertNotIn("Review", published_reply.stdout)
 
     def test_bundle_publish_rejects_different_document_for_immutable_version(self):
-        state_dir = self.root / "state"
         changed = _approval_workflow()
         changed["nodes"][0]["title"] = "Changed"
         first_bundle = self.make_bundle(self.root, _approval_workflow(), name="first")
-        self.assert_cli("bundle-publish", first_bundle, "--state-dir", state_dir, "--storage", "sqlite")
+        self.sqlite_cli("bundle-publish", first_bundle)
         second_bundle = self.make_bundle(self.root, changed, name="second")
-        reply = self.assert_cli(
-            "bundle-publish", second_bundle, "--state-dir", state_dir, "--storage", "sqlite", status=1,
-        )
+        reply = self.sqlite_cli("bundle-publish", second_bundle, status=1)
 
         self.assertIn("immutable", reply.stderr)
 
@@ -1963,13 +1848,9 @@ name: authoring-publish
         state_dir = self.root / "state"
         input_path.write_text(json.dumps({"customer_id": "customer_123"}), encoding="utf-8")
         bundle_path = self.make_bundle(self.root, _workflow())
-        reply = self.assert_cli(
-            "bundle-run", bundle_path, "--state-dir", state_dir, "--storage", "sqlite",
-            "--input", input_path,
-        )
+        result = self.sqlite_cli.document("bundle-run", bundle_path, "--input", input_path)
         self.assertTrue((state_dir / "state.sqlite3").is_file())
 
-        result = json.loads(reply.stdout)
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["workflow_id"], "workflow_demo")
         self.assertEqual(result["context"]["input"], {"customer_id": "customer_123"})
@@ -1986,11 +1867,9 @@ name: authoring-publish
         )
 
     def test_bundle_run_summary_is_value_free_and_preserves_run_evidence(self):
-        state_dir = self.root / "state"
         bundle_path = self.make_bundle(self.root, _workflow())
-        reply = self.assert_cli("bundle-run", bundle_path, "--summary", "--state-dir", state_dir)
+        summary = self.default_cli.document("bundle-run", bundle_path, "--summary")
 
-        summary = json.loads(reply.stdout)
         self.assertEqual(
             set(summary),
             {
@@ -2034,9 +1913,7 @@ name: authoring-publish
         state_dir = self.root / "state"
         input_path.write_text(json.dumps({"other": "private-value"}), encoding="utf-8")
         bundle_path = self.make_bundle(self.root, _mapped_connector_workflow("https://example.com/task"))
-        reply = self.assert_cli(
-            "bundle-run", bundle_path, "--input", input_path, "--state-dir", state_dir, status=1,
-        )
+        reply = self.default_cli("bundle-run", bundle_path, "--input", input_path, status=1)
         self.assertFalse(state_dir.exists())
 
         report = json.loads(reply.stdout)
@@ -2048,9 +1925,7 @@ name: authoring-publish
         state_dir = self.root / "state"
         input_path.write_text(json.dumps({"customer_id": "customer_123"}), encoding="utf-8")
         bundle_path = self.make_bundle(self.root, _mapped_connector_workflow("http://127.0.0.1:9/task"))
-        reply = self.assert_cli(
-            "bundle-run", bundle_path, "--input", input_path, "--state-dir", state_dir, status=1,
-        )
+        reply = self.default_cli("bundle-run", bundle_path, "--input", input_path, status=1)
         self.assertFalse(state_dir.exists())
 
         self.assertIn("--allow-side-effects", reply.stderr)
@@ -2062,10 +1937,7 @@ name: authoring-publish
             json.dumps({"customer_id": "private-customer"}), encoding="utf-8"
         )
         bundle_path = self.make_bundle(self.root, _mapped_connector_workflow("http://127.0.0.1:9/task"))
-        reply = self.assert_cli(
-            "bundle-run", bundle_path, "--input", input_path, "--format", "json",
-            "--state-dir", state_dir, status=1,
-        )
+        reply = self.default_cli("bundle-run", bundle_path, "--input", input_path, "--format", "json", status=1)
         self.assertFalse(state_dir.exists())
 
         report = json.loads(reply.stdout)
@@ -2119,7 +1991,7 @@ name: authoring-publish
         bundle_path = self.root / "invalid.s2w"
         state_dir = self.root / "state"
         bundle_path.write_bytes(b"not a zip")
-        reply = self.assert_cli("bundle-run", bundle_path, "--state-dir", state_dir, status=1)
+        reply = self.default_cli("bundle-run", bundle_path, status=1)
         self.assertFalse(state_dir.exists())
 
         self.assertIn("verification failed", reply.stderr)

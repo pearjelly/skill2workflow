@@ -1,6 +1,7 @@
 """Capture a public CLI invocation with the same arguments a process would receive."""
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+import json
 import signal
 import subprocess
 import sys
@@ -37,6 +38,27 @@ def invoke_cli(*arguments, capture_usage=False):
                 raise
             status = usage.code
     return CliResult(status, out.getvalue(), err.getvalue())
+
+
+def checked_cli(case, *arguments, status=0):
+    reply = invoke_cli(*arguments)
+    case.assertEqual(reply.status, status, reply.stderr)
+    return reply
+
+
+class StateCommands:
+    """Run real CLI commands against one workspace, with its selected storage option."""
+    def __init__(self, case, directory, storage=None):
+        self.case = case
+        self.options = ["--state-dir", directory]
+        if storage is not None:
+            self.options.extend(["--storage", storage])
+
+    def __call__(self, *arguments, status=0):
+        return checked_cli(self.case, *arguments, *self.options, status=status)
+
+    def document(self, *arguments):
+        return json.loads(self(*arguments).stdout)
 
 
 def piped_cli(*arguments, raw=b"", tty=False, stream=None, capture_usage=False):

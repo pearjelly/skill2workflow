@@ -16,7 +16,7 @@ from skill2workflow.schedules import (
     LocalScheduleStore,
     RecurringScheduleDispatcher,
     RecurringScheduleStore,
-    _iter_stale_claim_rows,
+    _stale_claims,
     normalize_recurring_schedule_definition,
 )
 from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES
@@ -783,8 +783,8 @@ class RecurringSchedulePersistenceTests(TestCase):
 
             with closing(sqlite3.connect(runtime_database(state_dir, "scheduler.sqlite3"))) as raw:
                 connection = StreamingConnection(raw, "select dispatch_id, record_json from schedule_dispatches")
-                with raw:
-                    rows = list(_iter_stale_claim_rows(connection, 1007))
+                with raw, _stale_claims(connection, 1007, False, None) as cursor:
+                    rows = list(cursor)
 
         self.assertEqual(len(rows), 1)
 

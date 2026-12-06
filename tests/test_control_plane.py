@@ -1,3 +1,4 @@
+from functools import partial
 import json
 import os
 import sqlite3
@@ -13,7 +14,7 @@ from tests.support.connector_runtime import (
 from tests.support.http import ConnectorPeer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from tests.support.state import StateWorkspaceTestCase, published_control
+from tests.support.state import publish_changing_input_alias, StateWorkspaceTestCase, published_control
 from unittest.mock import patch
 
 from tests.support.sqlite import install_run_fixture
@@ -130,6 +131,18 @@ def check_artifact_report_snapshot(case, control, remove_record):
 
 
 class ControlPlaneTests(StateWorkspaceTestCase):
+    def published_production_alias(self, *versions):
+        control = published_control(self.root, *(_workflow(version) for version in versions))
+        promote = partial(control.promote_workflow, "workflow_control", alias="production")
+        promote("1.0.0")
+        return control, promote
+
+    def assert_trigger_refused(self, control, request, error):
+        with self.assertRaises(TriggerIdempotencyError) as raised:
+            control.trigger_workflow(request)
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(str(raised.exception), error)
+
     def test_unkeyed_execution_checks_its_published_artifact_once_before_starting(self):
         control = published_control(self.root, _workflow("1.0.0"))
         with patch.object(control, "_read_recorded_workflow", wraps=control._read_recorded_workflow) as reads:
@@ -153,15 +166,10 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_json_alias_trigger_still_validates_current_input_contract(self):
         control = LocalControlPlane(self.root, storage='json')
-        for version, field in (('1.0.0', 'old'), ('2.0.0', 'new')):
-            workflow = _workflow(version=version)
-            workflow['input_schema'] = {'type': 'object', 'properties': {field: {'type': 'string'}},
-                                        'required': [field], 'additionalProperties': False}
-            control.publish_workflow(workflow)
-        control.promote_workflow('workflow_control', '1.0.0', alias='production')
+        promote_next = publish_changing_input_alias(control, _workflow("1.0.0"), _workflow("2.0.0"))
         request = _control_trigger('production', 'key', input={'old': 'value'})
         original = control.trigger_workflow(request)
-        control.promote_workflow('workflow_control', '2.0.0', alias='production')
+        promote_next()
         self.assertEqual(control.trigger_workflow(request), original)
         with self.assertRaisesRegex(ValueError, 'required trigger input property is missing'):
             control.trigger_workflow({**request, 'idempotency_key': 'new'})
@@ -171,17 +179,13 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         with ConnectorPeer() as server:
             root = self.root
             control = LocalControlPlane(root, storage='sqlite')
-            first_workflow = _connector_workflow('1.0.0', server.endpoint)
-            second_workflow = _connector_workflow('2.0.0', server.endpoint)
-            for workflow, field in ((first_workflow, 'old'), (second_workflow, 'new')):
-                workflow['input_schema'] = {'type': 'object', 'properties': {field: {'type': 'string'}},
-                                            'required': [field], 'additionalProperties': False}
-                control.publish_workflow(workflow)
-            control.promote_workflow('workflow_connector', '1.0.0', alias='production')
+            promote_next = publish_changing_input_alias(
+                control, _connector_workflow("1.0.0", server.endpoint), _connector_workflow("2.0.0", server.endpoint),
+            )
             request = {'workflow_id': 'workflow_connector', 'version': 'production', 'source': 'partner',
                        'idempotency_key': 'alias-example', 'input': {'old': 'value'}}
             first = control.trigger_workflow(request)
-            control.promote_workflow('workflow_connector', '2.0.0', alias='production')
+            promote_next()
             audit_before = control.list_audit_events()
             self.assertEqual(control.trigger_workflow({**request, 'trigger_id': 'retry'}), first)
             self.assertEqual(len(server.requests), 1)
@@ -290,8 +294,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(count, 1)
 
     def test_sqlite_alias_resolution_does_not_load_global_registry(self):
-        control = published_control(self.root, _workflow("1.0.0"), _workflow("2.0.0"))
-        control.promote_workflow("workflow_control", "1.0.0", alias="production")
+        control, _ = self.published_production_alias("1.0.0", "2.0.0")
         with patch.object(
             control.store,
             "load_index",
@@ -324,13 +327,11 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(control.resolve_workflow_version("workflow_control", "production"), "12.0.0")
 
     def test_sqlite_alias_index_rolls_back_with_failed_promotion_audit(self):
-        control = published_control(self.root, _workflow("1.0.0"), _workflow("2.0.0"))
-        control.promote_workflow("workflow_control", "1.0.0", alias="production")
+        control, promote = self.published_production_alias("1.0.0", "2.0.0")
         before = control.list_audit_events()
         with patch("skill2workflow.storage._append_audit_connection", side_effect=OSError("unavailable")):
             with self.assertRaises(OSError):
-                control.promote_workflow("workflow_control", "2.0.0", alias="production",
-                                         expected_current_version="1.0.0")
+                promote("2.0.0", expected_current_version="1.0.0")
         self.assertEqual(control.resolve_workflow_version("workflow_control", "production"), "1.0.0")
         self.assertEqual(control.list_audit_events(), before)
         control.deprecate_workflow("workflow_control", "1.0.0")
@@ -1145,22 +1146,11 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertNotIn("Changed customer workflow", serialized)
 
     def test_promotion_expected_version_precondition_is_compare_and_swap(self):
-        control = published_control(self.root, _workflow("1.0.0"), _workflow("2.0.0"))
-        control.promote_workflow("workflow_control", "1.0.0", alias="production")
-        promoted = control.promote_workflow(
-            "workflow_control",
-            "2.0.0",
-            alias="production",
-            expected_current_version="1.0.0",
-        )
+        control, promote = self.published_production_alias("1.0.0", "2.0.0")
+        promoted = promote("2.0.0", expected_current_version="1.0.0")
 
         with self.assertRaisesRegex(ValueError, "workflow alias precondition failed"):
-            control.promote_workflow(
-                "workflow_control",
-                "1.0.0",
-                alias="production",
-                expected_current_version="1.0.0",
-            )
+            promote("1.0.0", expected_current_version="1.0.0")
 
         records = {record["version"]: record for record in control.list_workflows()}
         audit_types = [event["type"] for event in control.list_audit_events()]
@@ -1171,40 +1161,23 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(audit_types.count("workflow_promoted"), 2)
 
     def test_repeating_same_promotion_is_a_noop_without_duplicate_audit(self):
-        control = published_control(self.root, _workflow("1.0.0"))
-        control.promote_workflow("workflow_control", "1.0.0", alias="production")
+        control, promote = self.published_production_alias("1.0.0")
         first_audit_count = len(control.list_audit_events())
-        repeated = control.promote_workflow(
-            "workflow_control",
-            "1.0.0",
-            alias="production",
-            expected_current_version="1.0.0",
-        )
+        repeated = promote("1.0.0", expected_current_version="1.0.0")
         second_audit_count = len(control.list_audit_events())
         with self.assertRaisesRegex(ValueError, "workflow alias precondition failed"):
-            control.promote_workflow(
-                "workflow_control",
-                "1.0.0",
-                alias="production",
-                expected_current_version="0.9.0",
-            )
+            promote("1.0.0", expected_current_version="0.9.0")
 
         self.assertEqual(repeated["aliases"], ["production"])
         self.assertEqual(second_audit_count, first_audit_count)
 
     def test_sqlite_promotion_does_not_load_the_global_registry(self):
-        control = published_control(self.root, _workflow("1.0.0"), _workflow("2.0.0"))
-        control.promote_workflow("workflow_control", "1.0.0", alias="production")
+        control, promote = self.published_production_alias("1.0.0", "2.0.0")
         control.store.load_index = lambda: (_ for _ in ()).throw(
             AssertionError("sqlite promotion loaded the global registry")
         )
 
-        promoted = control.promote_workflow(
-            "workflow_control",
-            "2.0.0",
-            alias="production",
-            expected_current_version="1.0.0",
-        )
+        promoted = promote("2.0.0", expected_current_version="1.0.0")
 
         self.assertEqual(promoted["aliases"], ["production"])
 
@@ -1414,8 +1387,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertNotIn("aliases", deprecated)
 
     def test_exact_version_takes_precedence_over_same_named_alias(self):
-        control = published_control(self.root, _workflow("production"), _workflow("1.0.0"))
-        control.promote_workflow("workflow_control", "1.0.0", alias="production")
+        control, _ = self.published_production_alias("production", "1.0.0")
 
         result = control.trigger_workflow(
             _control_trigger("production", "exact-version-001")
@@ -1498,11 +1470,10 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         base = _control_trigger("10.2.0", "event-002", source="partner", input={"customer_id": "customer_123"})
         control.trigger_workflow(base)
 
-        with self.assertRaises(TriggerIdempotencyError) as raised:
-            control.trigger_workflow({**base, "input": {"customer_id": "customer_456"}})
-
-        self.assertEqual(raised.exception.status_code, 409)
-        self.assertEqual(str(raised.exception), "idempotency key conflicts with an existing request")
+        self.assert_trigger_refused(
+            control, {**base, "input": {"customer_id": "customer_456"}},
+            "idempotency key conflicts with an existing request",
+        )
 
     def test_sqlite_trigger_idempotency_keeps_unknown_outcome_fail_closed(self):
         control = published_control(self.root, _workflow("10.3.0"))
@@ -1510,12 +1481,10 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         with patch.object(control, "run_published_workflow", side_effect=RuntimeError("private failure")):
             with self.assertRaisesRegex(RuntimeError, "private failure"):
                 control.trigger_workflow(request)
-        with self.assertRaises(TriggerIdempotencyError) as raised:
-            control.trigger_workflow(request)
-
-        self.assertEqual(raised.exception.status_code, 409)
-        self.assertEqual(str(raised.exception),
-                         "idempotency key has an unresolved outcome; inspect existing run and audit evidence before retrying")
+        self.assert_trigger_refused(
+            control, request,
+            "idempotency key has an unresolved outcome; inspect existing run and audit evidence before retrying",
+        )
 
     def test_sqlite_trigger_idempotency_rejects_corrupt_replay_document_fail_closed(self):
         state_dir = self.root
@@ -1529,12 +1498,10 @@ class ControlPlaneTests(StateWorkspaceTestCase):
                 (oversized,),
             )
 
-        with self.assertRaises(TriggerIdempotencyError) as raised:
-            control.trigger_workflow(request)
-
-        self.assertEqual(raised.exception.status_code, 409)
-        self.assertEqual(str(raised.exception),
-                         "idempotency key has an unresolved outcome; inspect existing run and audit evidence before retrying")
+        self.assert_trigger_refused(
+            control, request,
+            "idempotency key has an unresolved outcome; inspect existing run and audit evidence before retrying",
+        )
 
     def test_sqlite_trigger_idempotency_rejects_concurrent_claim_without_duplicate_run(self):
         control = published_control(self.root, _workflow("10.4.0"))

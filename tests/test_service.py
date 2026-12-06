@@ -25,7 +25,7 @@ from tests.support.http import get_raw as _get_raw, request_json as _request_jso
 from functools import cached_property, partial
 from tests.support.runtime import api_request, asgi_client, poll_until, serving, serving_address, serving_entry, service_sdk
 from tempfile import TemporaryDirectory
-from tests.support.state import StateWorkspaceTestCase, published_control
+from tests.support.state import publish_changing_input_alias, StateWorkspaceTestCase, published_control
 from unittest import skipUnless
 from unittest.mock import ANY, patch
 from datetime import datetime, timedelta, timezone
@@ -494,19 +494,13 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         config = self.config
         service = RuntimeService(config)
         control = service.control_plane
-        for version, field in (('1.0.0', 'old'), ('2.0.0', 'new')):
-            workflow = _workflow()
-            workflow['workflow']['version'] = version
-            workflow['input_schema'] = {'type': 'object', 'properties': {field: {'type': 'string'}},
-                                        'required': [field], 'additionalProperties': False}
-            control.publish_workflow(workflow)
-        control.promote_workflow('workflow_service', '1.0.0', alias='production')
+        promote_next = publish_changing_input_alias(control, _workflow("1.0.0"), _workflow("2.0.0"))
         with serving(service):
             host, port = service.server_address
             url = f'http://{host}:{port}/webhooks/workflow_service/production'
             body = {'source': 'partner', 'idempotency_key': 'alias-event', 'input': {'old': 'value'}}
             first = self.assertResponseStatus(_post_json(url, body, token=AUTH_TOKEN))
-            control.promote_workflow('workflow_service', '2.0.0', alias='production')
+            promote_next()
             replay_status, replay = _post_json(url, body, token=AUTH_TOKEN)
             self.assertEqual((replay_status, replay), (200, first))
             self.assertApiError(
@@ -2537,33 +2531,12 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         config = self.config
         state_dir = config.state_dir
         published_control(state_dir, _workflow())
-        with serving_address(config) as (host, port):
-            service_url = f"http://{host}:{port}"
-            first = post_workflow_trigger(
-                service_url,
-                config.auth_token_file,
-                "workflow_service",
-                "0.1.0",
-                idempotency_key="client-event-001",
-                trigger_input={"customer_id": "private-customer-001"},
-            )
-            replay = post_workflow_trigger(
-                service_url,
-                config.auth_token_file,
-                "workflow_service",
-                "0.1.0",
-                idempotency_key="client-event-001",
-                trigger_input={"customer_id": "private-customer-001"},
-            )
+        with service_sdk(config) as (_, call):
+            trigger = partial(call, post_workflow_trigger, "workflow_service", "0.1.0", idempotency_key="client-event-001")
+            first = trigger(trigger_input={"customer_id": "private-customer-001"})
+            replay = trigger(trigger_input={"customer_id": "private-customer-001"})
             with self.assertRaises(ServiceActionError) as raised:
-                post_workflow_trigger(
-                    service_url,
-                    config.auth_token_file,
-                    "workflow_service",
-                    "0.1.0",
-                    idempotency_key="client-event-001",
-                    trigger_input={"customer_id": "private-customer-002"},
-                )
+                trigger(trigger_input={"customer_id": "private-customer-002"})
         runs = LocalControlPlane(state_dir, storage="sqlite").list_runs()
 
         self.assertEqual(first, replay)

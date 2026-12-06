@@ -21,7 +21,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from .persistence import SQLWorkspaceStore, schema
+from .persistence import SQLWorkspaceStore, read_rows, schema
 from .persistence.windows import read_snapshot, status_counts as count_statuses, status_inventory, status_page, validate_limit
 from .security.safe_io import read_stable_regular_file
 from .state_layout import runtime_database
@@ -1039,12 +1039,13 @@ class RecurringScheduleStore(SQLWorkspaceStore):
             raise ValueError("recurring schedule update receipt is invalid")
         return report
 
+    def _list_rows(self, query, parameters, decode):
+        with self._connection() as db, read_rows(db, query, parameters) as rows:
+            return [decode(*row) for row in rows]
+
     def list(self) -> List[Schedule]:
-        with self._connection() as connection:
-            rows = connection.execute(
-                "select definition_json, schedule_id from recurring_schedules order by schedule_id"
-            ).fetchall()
-        return [_load_recurring_definition(*row) for row in rows]
+        return self._list_rows("select definition_json, schedule_id from recurring_schedules order by schedule_id",
+                               (), _load_recurring_definition)
 
     def list_bounded(self, max_items: int) -> Dict[str, object]:
         """Return the selected full definitions, with counts for the complete population."""
@@ -1127,15 +1128,9 @@ class RecurringScheduleStore(SQLWorkspaceStore):
             return definition, changed
 
     def list_dispatches(self, schedule_id: str = "") -> List[Dict[str, object]]:
-        query = "select record_json from schedule_dispatches"
-        parameters = ()
-        if schedule_id:
-            query += " where schedule_id = ?"
-            parameters = (str(schedule_id),)
-        query += " order by scheduled_for, dispatch_id"
-        with self._connection() as connection:
-            rows = connection.execute(query, parameters).fetchall()
-        return [json.loads(str(row[0])) for row in rows]
+        scope = " where schedule_id = ?" if schedule_id else ""
+        return self._list_rows("select record_json from schedule_dispatches" + scope + " order by scheduled_for, dispatch_id",
+                               (str(schedule_id),) if schedule_id else (), lambda raw: json.loads(str(raw)))
 
     def list_dispatches_bounded(
         self, max_items: int, schedule_id: str = ""
@@ -1450,79 +1445,79 @@ class RecurringScheduleDispatcher(_SchedulerLease):
             now_value = _scheduler_epoch(now_epoch)
             if not self._owns_lease(connection, now_value):
                 raise SchedulerLeaseError("scheduler lease is not held by this dispatcher")
-            rows = connection.execute(_DUE_DEFINITIONS, (now_at,))
             current_at = _parse_timestamp(now_at)
             claimed = []
-            for schedule_id, raw_definition in rows:
-                definition = _load_recurring_definition(raw_definition, schedule_id)
-                schedule = definition["schedule"]
-                if not schedule["enabled"] or schedule["status"] != "active":
-                    continue
-                next_at = _parse_timestamp(str(schedule["next_run_at"]))
-                if next_at > current_at:
-                    continue
-                if "cron" in schedule:
-                    from .scheduler.cron import due_window, jitter_offset
+            with read_rows(connection, _DUE_DEFINITIONS, (now_at,), batch_size=max_items) as rows:
+                for schedule_id, raw_definition in rows:
+                    definition = _load_recurring_definition(raw_definition, schedule_id)
+                    schedule = definition["schedule"]
+                    if not schedule["enabled"] or schedule["status"] != "active":
+                        continue
+                    next_at = _parse_timestamp(str(schedule["next_run_at"]))
+                    if next_at > current_at:
+                        continue
+                    if "cron" in schedule:
+                        from .scheduler.cron import due_window, jitter_offset
 
-                    offset = jitter_offset(schedule)
-                    latest_at, future_at, due_count = due_window(
-                        schedule["cron"], schedule["timezone"], next_at - offset, current_at - offset,
+                        offset = jitter_offset(schedule)
+                        latest_at, future_at, due_count = due_window(
+                            schedule["cron"], schedule["timezone"], next_at - offset, current_at - offset,
+                        )
+                        latest_at += offset
+                        future_at += offset
+                    else:
+                        interval = int(schedule["interval_seconds"])
+                        due_count = int((current_at - next_at).total_seconds() // interval) + 1
+                        latest_at = next_at + timedelta(seconds=(due_count - 1) * interval)
+                        future_at = next_at + timedelta(seconds=due_count * interval)
+                    scheduled_for = _format_timestamp(latest_at)
+                    next_run_at = _format_timestamp(future_at)
+                    policy = str(schedule["missed_run_policy"])
+                    status = "skipped" if policy == "skip" and due_count > 1 else "claimed"
+                    coalesced = due_count if status == "skipped" else due_count - 1
+                    record = {
+                        "dispatch_id": _dispatch_id(str(schedule_id), scheduled_for),
+                        "schedule_id": str(schedule_id),
+                        "scheduled_for": scheduled_for,
+                        "status": status,
+                        "owner_id": self.owner_id,
+                        "claim_expires_at": now_value + self.lease_seconds,
+                        "coalesced_occurrences": coalesced,
+                        "run_id": "",
+                        "trigger_id": "",
+                        "error_type": "",
+                        "completed_at": _utc_now() if status == "skipped" else "",
+                    }
+                    inserted = connection.execute(
+                        "insert into schedule_dispatches(dispatch_id, schedule_id, scheduled_for, status, "
+                        "owner_id, claim_expires_at, record_json) values (?, ?, ?, ?, ?, ?, ?) "
+                        "on conflict(schedule_id,scheduled_for) do nothing",
+                        (record["dispatch_id"], schedule_id, scheduled_for, status,
+                         self.owner_id, record["claim_expires_at"], _json_text(record)),
                     )
-                    latest_at += offset
-                    future_at += offset
-                else:
-                    interval = int(schedule["interval_seconds"])
-                    due_count = int((current_at - next_at).total_seconds() // interval) + 1
-                    latest_at = next_at + timedelta(seconds=(due_count - 1) * interval)
-                    future_at = next_at + timedelta(seconds=due_count * interval)
-                scheduled_for = _format_timestamp(latest_at)
-                next_run_at = _format_timestamp(future_at)
-                policy = str(schedule["missed_run_policy"])
-                status = "skipped" if policy == "skip" and due_count > 1 else "claimed"
-                coalesced = due_count if status == "skipped" else due_count - 1
-                record = {
-                    "dispatch_id": _dispatch_id(str(schedule_id), scheduled_for),
-                    "schedule_id": str(schedule_id),
-                    "scheduled_for": scheduled_for,
-                    "status": status,
-                    "owner_id": self.owner_id,
-                    "claim_expires_at": now_value + self.lease_seconds,
-                    "coalesced_occurrences": coalesced,
-                    "run_id": "",
-                    "trigger_id": "",
-                    "error_type": "",
-                    "completed_at": _utc_now() if status == "skipped" else "",
-                }
-                inserted = connection.execute(
-                    "insert into schedule_dispatches(dispatch_id, schedule_id, scheduled_for, status, "
-                    "owner_id, claim_expires_at, record_json) values (?, ?, ?, ?, ?, ?, ?) "
-                    "on conflict(schedule_id,scheduled_for) do nothing",
-                    (record["dispatch_id"], schedule_id, scheduled_for, status,
-                     self.owner_id, record["claim_expires_at"], _json_text(record)),
-                )
-                if not inserted.rowcount:
-                    continue
-                fingerprint = ""
-                if status == "claimed":
-                    request = _trigger_request(definition, scheduled_for)
-                    fingerprint = trigger_request_fingerprint(request)
-                    connection.execute(
-                        """
-                        insert into dispatch_trigger_bindings (dispatch_id, workflow_id, request_fingerprint)
-                        values (?, ?, ?)
-                        """,
-                        (record["dispatch_id"], request["workflow_id"], fingerprint),
-                    )
-                    if enqueue:
-                        # The schedule cursor, fingerprint and queued job commit together, including in split layouts.
-                        connection.execute("insert into schedule_jobs(dispatch_id,concurrency_policy) values(?,?)",
-                                           (record["dispatch_id"], schedule.get("concurrency_policy", "allow")))
-                schedule["next_run_at"] = next_run_at
-                schedule["last_scheduled_for"] = scheduled_for
-                _update_recurring_definition(connection, definition)
-                claimed.append((record, fingerprint, schedule.get("concurrency_policy", "allow")))
-                if max_items is not None and len(claimed) >= max_items:
-                    break
+                    if not inserted.rowcount:
+                        continue
+                    fingerprint = ""
+                    if status == "claimed":
+                        request = _trigger_request(definition, scheduled_for)
+                        fingerprint = trigger_request_fingerprint(request)
+                        connection.execute(
+                            """
+                            insert into dispatch_trigger_bindings (dispatch_id, workflow_id, request_fingerprint)
+                            values (?, ?, ?)
+                            """,
+                            (record["dispatch_id"], request["workflow_id"], fingerprint),
+                        )
+                        if enqueue:
+                            # The schedule cursor, fingerprint and queued job commit together, including in split layouts.
+                            connection.execute("insert into schedule_jobs(dispatch_id,concurrency_policy) values(?,?)",
+                                               (record["dispatch_id"], schedule.get("concurrency_policy", "allow")))
+                    schedule["next_run_at"] = next_run_at
+                    schedule["last_scheduled_for"] = scheduled_for
+                    _update_recurring_definition(connection, definition)
+                    claimed.append((record, fingerprint, schedule.get("concurrency_policy", "allow")))
+                    if max_items is not None and len(claimed) >= max_items:
+                        break
             if claimed:
                 if now_epoch is None:
                     self.require_current_lease(connection)
@@ -1699,11 +1694,11 @@ class RecurringScheduleDispatcher(_SchedulerLease):
                 raise SchedulerLeaseError("scheduler lease is not held by this dispatcher")
             # Before activation, no claim can belong to the new generation.
             # The former owner's claim deadline can outlive its global lease.
-            rows = _iter_stale_claim_rows(connection, now_value, after_acquire=after_acquire)
             recovered = 0
-            for dispatch_id, raw_record in islice(rows, max_items):
-                _write_claim_result(connection, dispatch_id, json.loads(str(raw_record)), "uncertain", _utc_now())
-                recovered += 1
+            with _stale_claims(connection, now_value, after_acquire, max_items) as rows:
+                for dispatch_id, raw_record in islice(rows, max_items):
+                    _write_claim_result(connection, dispatch_id, json.loads(str(raw_record)), "uncertain", _utc_now())
+                    recovered += 1
             if recovered and now_epoch is None:
                 self.require_current_lease(connection)
         return recovered
@@ -1865,14 +1860,11 @@ def _changed_schedule_definition(existing, candidate):
     return candidate, not _same_schedule_definition(existing, candidate)
 
 
-def _iter_stale_claim_rows(connection, now_epoch: float, *, after_acquire: bool = False):
-    """Return a cursor for stale claims without materializing the result set."""
-
+def _stale_claims(connection, now_epoch, after_acquire, max_items):
     query = ("select dispatch_id, record_json from schedule_dispatches d where status = 'claimed' "
              "and not exists(select 1 from schedule_jobs j where j.dispatch_id=d.dispatch_id and j.started=0)")
-    if after_acquire:
-        return connection.execute(query)
-    return connection.execute(query + " and claim_expires_at <= ?", (float(now_epoch),))
+    return read_rows(connection, query if after_acquire else query + " and claim_expires_at <= ?",
+                     () if after_acquire else (now_epoch,), batch_size=max_items)
 
 
 def _load_recurring_definition(value: object, schedule_id: str) -> Schedule:

@@ -479,14 +479,14 @@ class LocalControlPlane:
         options = {"trigger_fingerprint": trigger_fingerprint} if trigger_fingerprint else {}
 
         def emit(state, first, *, started, settled):
+            scope = _run_audit_scope(state, workflow_id, version)
             events = []
             if not started:
-                scope = _run_audit_scope(state, workflow_id, version)
                 events.append({**scope, "type": "run_started", "timestamp": started_at,
                                **(trigger_audit_fields(trigger) if trigger else {})})
-            events.extend(self._runtime_audit_events(state, workflow_id, version, start_index=first))
+            events.extend(self._runtime_audit_events(scope, _event_segment(state, first)))
             if settled:
-                events.append(self._run_terminal_event(state, workflow_id, version))
+                events.append(self._run_terminal_event(state, scope))
             if settled and state.get("error_code") == "workflow_timeout":
                 self._append_missing_audit_events(events)
             else:
@@ -516,16 +516,16 @@ class LocalControlPlane:
         return state
 
     @staticmethod
-    def _run_terminal_event(state, workflow_id, version):
+    def _run_terminal_event(state, scope):
         if state.get("error_code") == "workflow_timeout":
-            return _workflow_timeout_audit_event(state, workflow_id, version)
+            return _workflow_timeout_audit_event(state, scope)
         if state.get("error_code") == VISIT_LIMIT_CODE or state.get("error_code") in DEADLINES:
             timestamp = _terminal_checkpoint_timestamp(state)
         elif state["workflow"].get("schema_version") == "0.3.0" and state["events"]:
             timestamp = state["events"][-1]["timestamp"]
         else:
             timestamp = _now()
-        return _terminal_audit_event(_run_audit_scope(state, workflow_id, version), state, timestamp)
+        return _terminal_audit_event(scope, state, timestamp)
 
     def lookup_trigger_receipt(self, request: Dict[str, object]) -> Optional[Dict[str, object]]:
         """Read a matching completed SQLite claim without admission or registry access."""
@@ -684,8 +684,7 @@ class LocalControlPlane:
     def _checkpoint_audit_events(self, state, first, *, child):
         scope = _run_audit_scope(state, state["workflow_id"], state["workflow_version"])
         fresh = state["events"][first:]
-        runtime = self._runtime_audit_events(state, scope["workflow_id"], scope["workflow_version"],
-                                             start_index=first, require_saved_time=not child)
+        runtime = self._runtime_audit_events(scope, fresh, require_saved_time=not child)
         decisions = [_resumed_audit_event(scope, event) for event in fresh if event.get("type") == "human_gate_resumed"]
         status = state["status"]
         if child and status == "created":
@@ -720,9 +719,8 @@ class LocalControlPlane:
 
     def audit_continuation(self, state):
         """Backfill durable execution evidence after a signal, timer, or checkpoint continuation."""
-        workflow, version = state["workflow_id"], state["workflow_version"]
-        batch = self._runtime_audit_events(state, workflow, version)
-        scope = _run_audit_scope(state, workflow, version)
+        scope = _run_audit_scope(state, state["workflow_id"], state["workflow_version"])
+        batch = self._runtime_audit_events(scope, _event_segment(state, 0))
         for event in state["events"]:
             kind = event["type"]
             if kind in _ASYNC_WAITS or kind == "run_interrupted":
@@ -764,19 +762,14 @@ class LocalControlPlane:
                     or latest_resumed is None or latest_resumed.get("approved") is not approved):
                 raise ValueError(f"run {run_id} is not waiting")
         if latest_resumed is not None:
-            recovery_events = self._resume_audit_events(
-                current,
-                workflow_id,
-                workflow_version,
-                start_index=resume_index,
-                approved=latest_resumed.get("approved"),
-            )
+            recovery_events = self._resume_audit_events(current, workflow_id, workflow_version, resume_index, latest_resumed.get("approved"))
             missing = self._missing_resume_audit_events(current, recovery_events)
             if missing:
                 # Repair a committed decision without replay. A legacy request
                 # or matching old-gate retry returns only that repair; an
                 # explicitly bound current-gate decision may continue below.
-                self._append_missing_audit_events(missing)
+                # The read-side reconciliation already selected missing rows. Recheck under the writer.
+                self.store.append_audit_batch_if_missing(missing)
                 if not bound_current:
                     return current
 
@@ -787,11 +780,7 @@ class LocalControlPlane:
         if status != "waiting":
             raise ValueError(f"run {run_id} is not waiting")
 
-        previous_event_count = (
-            len(current.get("events", []))
-            if isinstance(current.get("events"), list)
-            else 0
-        )
+        previous_event_count = len(current["events"]) if isinstance(current.get("events"), list) else 0
         options = {"form": form, "actor_id": actor_id} if form is not None or actor_id is not None else {}
         if self._unified:
             with observe_run_checkpoints(run_id, self._audit_gate_checkpoint, descendants=self._audit_child_checkpoint):
@@ -809,15 +798,8 @@ class LocalControlPlane:
             # A cancellation can win before a legacy ownerless resume saves.
             # Project only a decision actually present in this run segment.
             return state
-        self._append_missing_audit_events(
-            self._resume_audit_events(
-                state,
-                workflow_id,
-                workflow_version,
-                start_index=resumed_at,
-                approved=events[resumed_at]["approved"],
-            )
-        )
+        batch = self._resume_audit_events(state, workflow_id, workflow_version, resumed_at, events[resumed_at]["approved"])
+        self._append_missing_audit_events(batch)
         return state
 
     def _missing_resume_audit_events(self, state: RunState, batch: List[AuditEvent]) -> List[AuditEvent]:
@@ -867,14 +849,10 @@ class LocalControlPlane:
         raise WaitingAuditConflict("waiting run audit requires review")
 
     def _resume_audit_events(
-        self,
-        state: RunState,
-        workflow_id: str,
-        workflow_version: str,
-        start_index: int,
-        approved: bool,
+        self, state: RunState, workflow_id: str, workflow_version: str, start_index: int, approved: bool,
     ) -> List[AuditEvent]:
-        run_id = str(state.get("run_id", ""))
+        scope = _run_audit_scope(state, workflow_id, workflow_version)
+        run_id = scope["run_id"]
         resumed = state["events"][start_index]
         resumed_timestamp = resumed.get("timestamp") if isinstance(resumed, dict) else None
         if (not isinstance(resumed_timestamp, str) or not resumed_timestamp
@@ -891,8 +869,7 @@ class LocalControlPlane:
                 raise WaitingAuditConflict("waiting run audit requires review")
         else:
             terminal_timestamp = _terminal_checkpoint_timestamp(state)
-        scope = _run_audit_scope(state, workflow_id, workflow_version)
-        runtime = self._runtime_audit_events(state, workflow_id, workflow_version, start_index=start_index, require_saved_time=True)
+        runtime = self._runtime_audit_events(scope, state["events"][start_index:], require_saved_time=True)
         return [_resumed_audit_event(scope, resumed), *runtime, _terminal_audit_event(scope, state, terminal_timestamp)]
 
     def cancel_published_run(self, run_id: str) -> RunState:
@@ -905,14 +882,14 @@ class LocalControlPlane:
         if self._unified:
             def project(db, state):
                 with self.store.join_checkpoint(db):
-                    self._append_cancel_audit(state, run_id, workflow_id, workflow_version)
+                    self._append_cancel_audit(state, workflow_id, workflow_version)
             state, _newly_requested = self.executor.request_cancel(run_id, on_request=project)
             return state
         state, _newly_requested = self.executor.request_cancel(run_id)
-        self._append_cancel_audit(state, run_id, workflow_id, workflow_version)
+        self._append_cancel_audit(state, workflow_id, workflow_version)
         return state
 
-    def _append_cancel_audit(self, state, run_id, workflow_id, workflow_version):
+    def _append_cancel_audit(self, state, workflow_id, workflow_version):
         scope = _run_audit_scope(state, workflow_id, workflow_version)
         kinds = ["run_cancel_requested"]
         if state["status"] == "cancelled":
@@ -983,8 +960,8 @@ class LocalControlPlane:
         """Expire waiting deadlines and reconcile their terminal audit evidence."""
 
         def terminal(state):
-            return _workflow_timeout_audit_event(state, str(state.get("workflow_id", "workflow")),
-                                                 str(state.get("workflow_version", "0.1.0")))
+            return _workflow_timeout_audit_event(state, _run_audit_scope(
+                state, state.get("workflow_id", "workflow"), state.get("workflow_version", "0.1.0")))
 
         if self._unified:
             return self.executor.store.expire_and_audit(self.executor._now() if now is None else now,
@@ -1133,21 +1110,12 @@ class LocalControlPlane:
             return
         self.store.append_audit_batch_if_missing(missing, write_guard=write_guard)
 
-    def _runtime_audit_events(
-        self,
-        state: RunState,
-        workflow_id: str,
-        workflow_version: str,
-        start_index: int = 0,
-        *,
-        require_saved_time: bool = False,
-    ) -> List[AuditEvent]:
-        events = state.get("events", [])
+    @staticmethod
+    def _runtime_audit_events(scope: dict, events: object, *, require_saved_time: bool = False) -> List[AuditEvent]:
         projected = []
         if not isinstance(events, list):
             return projected
-        run_id = str(state.get("run_id", ""))
-        for event in events[start_index:]:
+        for event in events:
             if not isinstance(event, dict):
                 continue
             event_type = runtime_audit_event_type(event)
@@ -1155,12 +1123,10 @@ class LocalControlPlane:
                 continue
             timestamp = event.get("timestamp")
             if require_saved_time and (not isinstance(timestamp, str) or not timestamp):
-                raise ValueError(f"run {run_id} is not waiting; decision audit evidence unavailable")
+                raise ValueError(f"run {scope['run_id']} is not waiting; decision audit evidence unavailable")
             audit_event = {
                 "type": event_type,
-                "run_id": run_id,
-                "workflow_id": workflow_id,
-                "workflow_version": workflow_version,
+                **scope,
                 "node_id": event.get("node_id", ""),
                 "timestamp": timestamp if "timestamp" in event else _now(),
             }
@@ -1438,6 +1404,11 @@ _LIFECYCLE_AUDIT = {
 _SETTLED_GATE_EVENTS = _ASYNC_WAITS | {"human_gate_waiting", "run_completed", "run_failed", "run_cancelled", "run_interrupted"}
 
 
+def _event_segment(state, first):
+    events = state.get("events", [])
+    return events[first:] if isinstance(events, list) else events
+
+
 def _run_audit_scope(state, workflow_id, version):
     return {"run_id": str(state.get("run_id", "")), "workflow_id": workflow_id, "workflow_version": version}
 
@@ -1478,9 +1449,7 @@ def _last_run_event_timestamp(state: RunState, event_type: str) -> str:
     return str(marker["timestamp"]) if marker is not None else ""
 
 
-def _workflow_timeout_audit_event(
-    state: RunState, workflow_id: str, workflow_version: str
-) -> AuditEvent:
-    scope = _run_audit_scope(state, str(workflow_id), str(workflow_version))
+def _workflow_timeout_audit_event(state: RunState, scope: dict) -> AuditEvent:
+    scope = dict(scope, workflow_id=str(scope["workflow_id"]), workflow_version=str(scope["workflow_version"]))
     return {"type": "run_failed", **scope, "timestamp": _last_run_event_timestamp(state, "run_failed") or _now(),
             "error_code": "workflow_timeout"}

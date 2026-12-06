@@ -14,6 +14,38 @@ from skill2workflow.triggers import TriggerIdempotencyError
 
 @skipUnless(os.environ.get("HALFBEAK_TEST_POSTGRES_DSN"), "requires a disposable PostgreSQL database")
 class PostgresJobsTests(TestCase):
+    def test_claim_and_takeover_stream_only_their_requested_batch(self):
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        from skill2workflow.persistence.postgres import _Transaction
+        from tests.test_cron_replace_failover import _dispatcher
+        from tests.test_recurring_schedules import _recurring_definition
+
+        with TemporaryDirectory() as tmp, _dispatcher(Path(tmp), uuid.uuid4().hex, cleanup=True) as owner:
+            for name in ('one', 'three', 'two'):
+                owner.store.add(_recurring_definition(extra_schedule={'id': name}))
+            seen = []
+            original = _Transaction.read_rows
+
+            @contextmanager
+            def observed(transaction, statement, parameters, **options):
+                with original(transaction, statement, parameters, **options) as rows:
+                    active, = transaction.db.execute("select count(*) from pg_cursors where name=%s", (rows.name,)).fetchone()
+                    self.assertEqual(active, 1)
+                    yield rows
+                    seen.append(rows.itersize)
+                closed, = transaction.db.execute("select count(*) from pg_cursors where name=%s", (rows.name,)).fetchone()
+                self.assertEqual(closed, 0)
+
+            with patch.object(_Transaction, 'read_rows', observed):
+                self.assertTrue(owner.try_acquire(now_epoch=1000))
+                claimed = owner.claim_due('2026-08-11T00:00:00Z', now_epoch=1001, max_items=2)
+                self.assertEqual([row['schedule_id'] for row in claimed], ['one', 'three'])
+                self.assertEqual(owner.recover_stale_claims(now_epoch=1002, after_acquire=True, max_items=1), 1)
+            self.assertEqual(seen, [2, 1])
+            records = owner.store.list_dispatches()
+            self.assertCountEqual([row['status'] for row in records], ['uncertain', 'claimed'])
+
     def test_audit_retention_verification_releases_all_server_cursors(self):
         from tests.test_audit_integrity import _seal_batches
         from tests.test_cron_replace_failover import _dispatcher

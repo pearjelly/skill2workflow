@@ -32,6 +32,25 @@ def seed_second_gate(directory, storage, projection):
 
 
 class LegacyWaitingAuditTests(TestCase):
+    def test_repair_checks_the_read_snapshot_once_and_rechecks_inside_the_writer(self):
+        with TemporaryDirectory() as directory:
+            control, runtime, state = seed_second_gate(directory, "sqlite", lambda events: [])
+            self.addCleanup(control.close)
+            store = control.store
+            append = store.append_audit_batch_if_missing
+
+            def competing_writer(missing, **options):
+                append(missing[:1])
+                append(missing, **options)
+
+            with patch.object(store, "missing_audit_events", wraps=store.missing_audit_events) as reads, \
+                    patch.object(store, "append_audit_batch_if_missing", side_effect=competing_writer):
+                self.assertEqual(control.resume_published_run(state["run_id"]), state)
+            self.assertEqual(control.inspect_run_audit(state["run_id"])["status"], "clean")
+            self.assertEqual(control.verify_audit_integrity()["status"], "valid")
+            self.assertEqual(runtime.calls, ["effect_one"])
+            self.assertEqual(reads.call_count, 1)
+
     def test_third_visit_to_same_gate_can_match_the_last_old_writer_batch(self):
         with TemporaryDirectory() as directory:
             split_layout(directory)

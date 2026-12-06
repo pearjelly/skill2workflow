@@ -14,10 +14,14 @@ class StorageBackend(Protocol):
     def control_store(self, workspace: Path): ...
 
 
-def read_rows(connection, query, parameters=()):
+@contextmanager
+def read_rows(connection, query, parameters=(), *, batch_size=None):
     """Iterate a statement in the caller's transaction without buffering its full result."""
     stream = getattr(connection, "read_rows", None)
-    return stream(query, parameters) if stream is not None else closing(connection.execute(query, parameters))
+    with (stream(query, parameters) if stream is not None else closing(connection.execute(query, parameters))) as rows:
+        if batch_size is not None and getattr(rows, "itersize", 0) > batch_size:
+            rows.itersize = batch_size
+        yield rows
 
 
 def delegate_query(method, owner="store", *, normalize_external=None, trusted_store=None):
