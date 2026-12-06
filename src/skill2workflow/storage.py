@@ -11,6 +11,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from itertools import chain, islice
+from weakref import ref
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -21,7 +22,7 @@ from . import _retention_links, _run_checkpoint
 from .visualizer import OVERLAY_DEFAULTS, run_overlay_for_nodes
 from .api.identity import current_identity
 from ._json_values import encode_finite_json, unique_json_object
-from ._sqlite_access import SQLiteRuntimeConnections, sqlite_connection
+from ._sqlite_access import _RuntimeConnection, SQLiteRuntimeConnections, sqlite_connection
 from ._deadlines import DEADLINES
 from ._visit_limit import VISIT_LIMIT_CODE, recorded_visit_limit
 from .artifact_io import workflow_artifact_issue
@@ -693,7 +694,7 @@ class SqliteRunStore(_SQLiteStore):
             (limit,),
         ).fetchall()
 
-    def snapshot_runs(self, limit: Optional[int], *, connection=None) -> Dict[str, object]:
+    def snapshot_runs(self, limit: Optional[int], *, connection=None, clean_changes=None) -> Dict[str, object]:
         """Read the operator snapshot (including overlays) in one read transaction."""
         if limit is None:
             order_by = "order by s.run_id"
@@ -704,6 +705,20 @@ class SqliteRunStore(_SQLiteStore):
             params = (limit,)
         snapshot = self._snapshot() if connection is None else nullcontext(connection)
         with snapshot as db:
+            stamp = None
+            repeated = False
+            if clean_changes is not None and limit is not None and db.total_changes == clean_changes:
+                # data_version is scoped to one connection and to this pinned SQLite snapshot.
+                # total_changes and schema_version also cover this handle's own DML and DDL.
+                stamp = (ref(db), db.execute("pragma data_version").fetchone()[0],
+                         db.execute("pragma schema_version").fetchone()[0], clean_changes, limit)
+                cached = getattr(self, "_dashboard_run_window", None)
+                repeated = cached is not None and cached[0] == stamp
+                if repeated and cached[1] is not None:
+                    return _copy_snapshot_runs(*cached[1:])
+                if not repeated:
+                    # Keep only the version on a first read. Changing workspaces need no retained page.
+                    self._dashboard_run_window = stamp, None, None
             rows = db.execute(f"""
                 select {_run_summary_columns("s")}, s.detail_projection_json, s.snapshot_errors_json
                 from runs r join run_summaries s using (run_id) {order_by}
@@ -718,6 +733,8 @@ class SqliteRunStore(_SQLiteStore):
         # projections. Reuse their decoding within this read, while giving each
         # caller a private, mutable overlay for its own audit counts.
         last_projection = None
+        # Retain at most one compact bounded page per run store. Returned rows always own their overlays.
+        budget = 1024 * 1024 if repeated else 0
         for row in rows:
             projection = row[7:]
             if projection != last_projection:
@@ -727,8 +744,19 @@ class SqliteRunStore(_SQLiteStore):
                     overlay.pop("has_error", None)
                     overlay["error"] = errors.get(node_id, "")
                 last_projection = projection
-            overlays = {node_id: overlay.copy() for node_id, overlay in template.items()}
-            items.append(dict(_run_summary_from_row(row), node_overlays=overlays, created_at="", updated_at=""))
+                if budget > 0:
+                    budget -= 1024 * len(template) + 4 * (len(row[7]) + len(row[8]))
+                    if any(isinstance(v, (list, dict)) for overlay in template.values() for v in overlay.values()):
+                        budget = 0
+            item = _run_summary_from_row(row)
+            if budget > 0:
+                budget -= 512 + 4 * sum(len(item[field]) for field in _RUN_HEADER)
+            item.update(node_overlays=template if repeated else _copy_run_overlays(template), created_at="", updated_at="")
+            items.append(item)
+        if repeated:
+            if budget > 0:
+                self._dashboard_run_window = stamp, items, counts
+            return _copy_snapshot_runs(items, counts)
         return {"total": sum(counts.values()), "status_counts": counts, "items": items}
 
     def snapshot_window(self, limit: int) -> Dict[str, object]:
@@ -1511,6 +1539,14 @@ class SqliteControlStore(_SQLiteStore):
             schema.install(connection, schema.AUDIT)
             _ensure_audit_integrity_schema(connection)
             _initialize_workflow_alias_index(connection)
+
+    @contextmanager
+    def dashboard_snapshot(self):
+        """Pin control and run reads together. Only a fresh SQLite read can reuse a committed page."""
+        with self._connection() as db:
+            changes = db.total_changes if isinstance(db, _RuntimeConnection) and not db.in_transaction else None
+            with _sqlite_read_snapshot(db), self.join_checkpoint(db):
+                yield db, changes
 
     @contextmanager
     def join_checkpoint(self, connection):
@@ -2613,6 +2649,15 @@ def _upsert_sqlite_summary(connection, state: RunState) -> None:
         *_run_header(state), len(events), len(node_results), state["run_id"],
         detail_projection, json.dumps(errors) if errors else "{}",
     ))
+
+
+def _copy_run_overlays(template):
+    return {node: overlay.copy() for node, overlay in template.items()}
+
+
+def _copy_snapshot_runs(items, counts):
+    rows = [{**item, "node_overlays": _copy_run_overlays(item["node_overlays"])} for item in items]
+    return {"total": sum(counts.values()), "status_counts": counts.copy(), "items": rows}
 
 
 def _run_summary_columns(table):

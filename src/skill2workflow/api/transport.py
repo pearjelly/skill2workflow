@@ -84,6 +84,24 @@ def projection(contract, *, label=None, missing=None, missing_file=None, bad_req
     return decorate
 
 
+def discovery(contract, read, *, request_label=None, label=None, bad_request=False):
+    """Bind an authenticated, empty-body GET to its discovery projection and page query."""
+    from ..service_routes.pagination import PAGED_ROUTES
+    from ..webhooks import WebhookError
+    label = label or contract.label
+    page = PAGED_ROUTES.get(contract.operation)
+
+    @admitted(empty=f"{request_label or label} request must not include a body")
+    @projection(contract, label=label, bad_request=bad_request)
+    def handle(request, *args, **kwargs):
+        try:
+            options = page.parse(request.path) if page else {}
+        except ValueError as error:
+            raise WebhookError(str(error), status_code=400) from error
+        return read(request.runtime_service, *args, **kwargs, **options)
+    return handle
+
+
 class ResourceTransport:
     def _authenticate(self, audit_route=None):
         result = getattr(self, "authentication", None)

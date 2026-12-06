@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .. import service as service_module
 from ..domain import resources
-from ..api.transport import admitted, bounded_json, projection
+from ..api.transport import admitted, discovery, bounded_json, projection
 from ..operational_readiness import service_layout_version
 
 
@@ -25,26 +25,14 @@ class OpsRoutes:
             return
         self._send_text(200, payload)
 
-    @admitted(empty='live control snapshot request must not include a body')
-    @projection(resources.SNAPSHOT, label="control snapshot")
-    def _handle_control_snapshot(self):
-        return service_module.build_control_snapshot_from_control(
-            self.runtime_service.control_plane, max_items=service_module.LIVE_CONTROL_SNAPSHOT_MAX_ITEMS,
-        )
+    _handle_control_snapshot = discovery(
+        resources.SNAPSHOT, lambda runtime: service_module.build_control_snapshot_from_control(
+            runtime.control_plane, max_items=service_module.LIVE_CONTROL_SNAPSHOT_MAX_ITEMS),
+        request_label="live control snapshot", label="control snapshot",
+    )
 
-    @admitted(empty='audit event page request must not include a body')
-    @projection(resources.AUDIT_EVENTS, label="audit event page")
-    def _handle_audit_event_page(self):
-        """Serve a bounded, redacted, cursor-paged audit event projection."""
-
-        try:
-            query = service_module._audit_event_page_query(self.path)
-        except ValueError as error:
-            raise service_module.WebhookError(str(error), status_code=400) from error
-        return service_module.build_audit_event_page_from_control(
-            self.runtime_service.control_plane,
-            **query,
-        )
+    _handle_audit_event_page = discovery(resources.AUDIT_EVENTS, lambda runtime, **page:
+        service_module.build_audit_event_page_from_control(runtime.control_plane, **page), label="audit event page")
 
     @admitted()
     def _handle_operational_readiness(self, *, check_workspace=False):
@@ -106,12 +94,9 @@ class OpsRoutes:
             return
         self._send_bytes(200, encoded)
 
-    @admitted(empty='audit integrity request must not include a body')
-    @projection(resources.AUDIT_INTEGRITY)
-    def _handle_audit_integrity(self):
-        """Serve the fixed, payload-free SQLite audit-chain result."""
-
-        return self.runtime_service.control_plane.verify_audit_integrity()
+    _handle_audit_integrity = discovery(
+        resources.AUDIT_INTEGRITY, lambda runtime: runtime.control_plane.verify_audit_integrity(),
+    )
 
     @admitted(empty='runtime info request must not include a body')
     @projection(resources.RUNTIME_INFO)

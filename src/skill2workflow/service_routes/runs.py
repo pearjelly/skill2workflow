@@ -7,7 +7,7 @@ from urllib.parse import parse_qsl
 from .. import service as service_module
 from ..domain import resources
 from ..domain.requests import APPROVAL_OUTCOME, EMPTY_OBJECT, LEGACY_RESUME, LOOKUP, RUN_DETAIL, RUN_EVENTS
-from ..api.transport import admitted, projection, read_contract
+from ..api.transport import admitted, discovery, projection, read_contract
 
 
 class RunRoutes:
@@ -58,22 +58,12 @@ class RunRoutes:
         return service_module.build_run_detail_from_control(self.runtime_service.control_plane, run_id,
                                                            max_events=service_module.MAX_RUN_DETAIL_EVENTS, detail_version=detail_version)
 
-    @admitted(empty='run list request must not include a body')
-    @projection(resources.RUNS)
-    def _handle_run_list(self):
-        """Serve a bounded, redacted list for run discovery."""
+    _handle_run_list = discovery(resources.RUNS, lambda runtime: service_module.build_run_list_from_control(
+        runtime.control_plane, max_items=service_module.MAX_RUN_LIST_ITEMS,
+    ))
 
-        return service_module.build_run_list_from_control(
-            self.runtime_service.control_plane,
-            max_items=service_module.MAX_RUN_LIST_ITEMS,
-        )
-
-    @admitted(empty='run page request must not include a body')
-    @projection(resources.RUN_PAGE, bad_request=True)
-    def _handle_run_page(self):
-        return service_module.build_run_page_from_control(
-            self.runtime_service.control_plane, **service_module._run_page_query(self.path),
-        )
+    _handle_run_page = discovery(resources.RUN_PAGE, lambda runtime, **page:
+        service_module.build_run_page_from_control(runtime.control_plane, **page), bad_request=True)
 
     def _handle_webhook(self, route):
         readiness_status, _ = self.runtime_service.readiness()

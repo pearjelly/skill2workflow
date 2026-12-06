@@ -412,9 +412,15 @@ class CliTests(StateWorkspaceTestCase):
         self.assertFalse(backup_exists)
 
     def test_authoring_bundle_creates_a_portable_bundle_only_after_artifact_verification(self):
+        from skill2workflow.compiler import validate_workflow_structured
+
         _, output_dir = self.export_draft()
         bundle_path = self.root / "authoring.s2w"
-        bundle_reply = self.assert_cli("authoring-bundle", output_dir, "--output", bundle_path)
+        with patch("skill2workflow.authoring_artifacts.validate_workflow_structured",
+                   wraps=validate_workflow_structured) as checked, \
+                patch("skill2workflow.bundles.validate_workflow_structured", checked):
+            bundle_reply = self.assert_cli("authoring-bundle", output_dir, "--output", bundle_path)
+        self.assertEqual(checked.call_count, 1)
         verified_reply = self.assert_cli("bundle-verify", bundle_path)
 
         self.assertTrue(json.loads(bundle_reply.stdout)["valid"])

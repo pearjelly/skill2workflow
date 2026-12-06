@@ -6,7 +6,7 @@ from functools import partial, wraps
 
 from .. import service as service_module
 from ..domain import requests, resources
-from ..api.transport import admitted, bounded_json, projection, read_contract
+from ..api.transport import admitted, discovery, bounded_json, projection, read_contract
 from ..preflight import HttpMappingPreflightBudgetError, build_workflow_release_request_preflight
 
 
@@ -49,25 +49,15 @@ def _revision_projection(record, schema):
 
 
 class WorkflowRoutes:
-    @admitted(empty='workflow artifact report request must not include a body')
-    @projection(resources.ARTIFACTS)
-    def _handle_workflow_artifact_report(self):
-        """Serve a bounded, value-free workflow artifact report."""
+    _handle_workflow_artifact_report = discovery(
+        resources.ARTIFACTS, lambda runtime: service_module.build_workflow_artifact_report_from_control(
+            runtime.control_plane, max_issues=service_module.MAX_REMOTE_WORKFLOW_ARTIFACT_REPORT_ISSUES),
+    )
 
-        return service_module.build_workflow_artifact_report_from_control(
-            self.runtime_service.control_plane,
-            max_issues=service_module.MAX_REMOTE_WORKFLOW_ARTIFACT_REPORT_ISSUES,
-        )
-
-    @admitted(empty='workflow inventory request must not include a body')
-    @projection(resources.WORKFLOWS)
-    def _handle_workflow_inventory(self):
-        """Serve bounded published-version metadata without workflow content."""
-
-        return service_module.build_workflow_inventory_from_control(
-            self.runtime_service.control_plane,
-            max_items=service_module.MAX_WORKFLOW_INVENTORY_ITEMS,
-        )
+    _handle_workflow_inventory = discovery(
+        resources.WORKFLOWS, lambda runtime: service_module.build_workflow_inventory_from_control(
+            runtime.control_plane, max_items=service_module.MAX_WORKFLOW_INVENTORY_ITEMS),
+    )
 
     @admitted(empty='workflow explanation request must not include a body')
     @projection(requests.OPERATIONS["workflow_explanation"], missing="workflow version not found")

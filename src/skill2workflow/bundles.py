@@ -51,6 +51,19 @@ def create_workflow_bundle(
     """
 
     _validate_bundle_workflow(workflow)
+    return _publish_workflow_bundle(workflow, output, overwrite)
+
+
+def create_authoring_bundle(artifacts: Path, output: Path, *, overwrite: bool = False) -> Dict[str, object]:
+    """Bundle a DSL whose structure and contents passed authoring verification."""
+    from .authoring_artifacts import load_verified_authoring_workflow
+
+    workflow = load_verified_authoring_workflow(artifacts)
+    _require_portable_source(workflow)
+    return _publish_workflow_bundle(workflow, output, overwrite)
+
+
+def _publish_workflow_bundle(workflow, output, overwrite):
     workflow_bytes = _canonical_json_bytes(workflow, "workflow artifact")
     member = file_manifest("workflow.json", workflow_bytes)
     manifest = BundleManifest.model_validate(bundle_manifest(workflow, member)).model_dump()
@@ -339,8 +352,7 @@ def _validate_bundle_workflow(workflow: object) -> None:
     if errors:
         first = errors[0]
         raise ValueError("workflow is invalid: {}".format(first.get("code", "invalid_workflow")))
-    if _workflow_has_absolute_local_source_path(workflow):
-        raise ValueError("workflow contains an absolute local source path")
+    _require_portable_source(workflow)
     try:
         findings = scan_json_value(workflow, source="workflow.json")
     except RecursionError as error:
@@ -438,6 +450,11 @@ def _invalid(report: Dict[str, object], code: str, path: str):
 def _is_symlink(info: zipfile.ZipInfo) -> bool:
     mode = (info.external_attr >> 16) & 0xFFFF
     return stat.S_ISLNK(mode)
+
+
+def _require_portable_source(workflow):
+    if _workflow_has_absolute_local_source_path(workflow):
+        raise ValueError("workflow contains an absolute local source path")
 
 
 def _workflow_has_absolute_local_source_path(workflow: Dict[str, object]) -> bool:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from .. import service as service_module
-from ..api.transport import admitted, bounded_json, projection, read_contract
+from ..api.transport import admitted, discovery, bounded_json, projection, read_contract
 from ..domain import resources
 from ..domain.requests import DISPATCH_REVIEW, OPERATIONS, SCHEDULE_ACTION, progress_timestamp, schedule_guards
 
@@ -115,12 +115,9 @@ class ScheduleRoutes:
     _handle_recurring_schedule_delete = schedule_mutation("delete", "body must contain expected_next_run_at and confirm")
     _handle_recurring_schedule_action = schedule_mutation("action", "body must be an empty JSON object")
 
-    @admitted(empty='recurring schedule list request must not include a body')
-    @projection(resources.SCHEDULES)
-    def _handle_recurring_schedule_list(self):
-        return service_module.build_recurring_schedule_list_from_store(
-            self.runtime_service.scheduler.dispatcher.store, max_items=service_module.MAX_RECURRING_SCHEDULE_LIST_ITEMS,
-        )
+    _handle_recurring_schedule_list = discovery(resources.SCHEDULES, lambda runtime:
+        service_module.build_recurring_schedule_list_from_store(
+            runtime.scheduler.dispatcher.store, max_items=service_module.MAX_RECURRING_SCHEDULE_LIST_ITEMS))
 
     @admitted(scheduler=True, audit='recurring_schedule_dispatch_review')
     def _handle_recurring_schedule_dispatch_review(
@@ -180,21 +177,13 @@ class ScheduleRoutes:
         except (OSError, service_module.sqlite3.Error):
             self._send_json(503, {"error": "recurring dispatch review unavailable"})
 
-    @admitted(empty='recurring schedule dispatch list request must not include a body')
-    @projection(resources.DISPATCHES)
-    def _handle_recurring_schedule_dispatch_list(self, schedule_id: str):
-        return service_module.build_recurring_schedule_dispatch_list_from_store(
-            self.runtime_service.scheduler.dispatcher.store,
-            schedule_id=schedule_id, max_items=service_module.MAX_RECURRING_SCHEDULE_DISPATCH_LIST_ITEMS,
-        )
+    _handle_recurring_schedule_dispatch_list = discovery(resources.DISPATCHES, lambda runtime, schedule_id:
+        service_module.build_recurring_schedule_dispatch_list_from_store(runtime.scheduler.dispatcher.store,
+            schedule_id=schedule_id, max_items=service_module.MAX_RECURRING_SCHEDULE_DISPATCH_LIST_ITEMS))
 
-    @admitted(empty="recurring schedule dispatch page request must not include a body")
-    @projection(resources.DISPATCH_PAGE, bad_request=True)
-    def _handle_recurring_schedule_dispatch_page(self, schedule_id: str):
-        return service_module.build_recurring_schedule_dispatch_page_from_store(
-            self.runtime_service.scheduler.dispatcher.store,
-            schedule_id=schedule_id, **service_module._recurring_schedule_dispatch_page_query(self.path),
-        )
+    _handle_recurring_schedule_dispatch_page = discovery(resources.DISPATCH_PAGE, lambda runtime, schedule_id, **page:
+        service_module.build_recurring_schedule_dispatch_page_from_store(
+            runtime.scheduler.dispatcher.store, schedule_id=schedule_id, **page), bad_request=True)
 
     def _recurring_operator_write_guard(self):
         # Capture before probing readiness; a recovery racing the probe

@@ -194,6 +194,25 @@ class ASGICompatibilityTests(TestCase):
         self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
         self.assertEqual(result.stdout.splitlines(), ["starting", "ready", "draining", "stopped"])
 
+    def test_paged_discovery_checks_auth_body_and_query_before_reading(self):
+        from unittest.mock import patch
+        from tests.support.runtime import api_request
+
+        with TemporaryDirectory() as directory, api_request(_service_config(Path(directory))) as send:
+            for path, label, builder, read_error in (
+                ("/api/v1/runs", "run page", "build_run_page_from_control", (400, "invalid cursor")),
+                ("/api/v1/audit-events", "audit event page", "build_audit_event_page_from_control",
+                 (503, "audit event page unavailable")),
+            ):
+                with self.subTest(path=path), patch("skill2workflow.service." + builder, side_effect=ValueError("invalid cursor")) as read:
+                    invalid = path + "?unknown=1"
+                    self.assertEqual(send("GET", invalid, {}, None), (401, {"error": "authentication required"}))
+                    self.assertEqual(send("GET", invalid, {}, AUTH_TOKEN), (400, {"error": label + " request must not include a body"}))
+                    self.assertEqual(send("GET", invalid, token=AUTH_TOKEN)[0], 400)
+                    read.assert_not_called()
+                    code, message = read_error
+                    self.assertEqual(send("GET", path, token=AUTH_TOKEN), (code, {"error": message}))
+
     def test_discovery_response_is_checked_before_serializing_private_extra_fields(self):
         from unittest.mock import patch
         from skill2workflow import service

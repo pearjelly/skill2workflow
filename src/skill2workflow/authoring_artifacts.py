@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import stat
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict
 
 from .ops.bootstrap import write_new_file as _write_private_file
 from ._directory_publish import publish_directory, staged_directory
@@ -195,18 +194,14 @@ def verify_authoring_artifacts(output_dir: Path) -> Dict[str, object]:
     report = {"schema_version": AUTHORING_ARTIFACT_VERIFICATION_SCHEMA_VERSION, "valid": False,
               "files": 0, "workflow": None, "errors": []}
     try:
-        workflow, members = _load_verified_authoring_artifacts(output_dir)
+        _, metadata = _load_verified_authoring_artifacts(output_dir)
     except _ArtifactVerificationError as error:
         report["errors"] = [{"code": error.code}]
         return report
 
     report["valid"] = True
     report["files"] = len(_ARTIFACT_FILENAMES)
-    report["workflow"] = {
-        "schema_version": str(workflow.get("schema_version") or ""),
-        "bytes": len(members["workflow.json"]),
-        "sha256": hashlib.sha256(members["workflow.json"]).hexdigest(),
-    }
+    report["workflow"] = {key: metadata[key] for key in ("schema_version", "bytes", "sha256")}
     return report
 
 
@@ -243,9 +238,7 @@ def _load_verified_authoring_artifacts(
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise _ArtifactVerificationError("artifact_json_invalid") from error
 
-    manifest_error = _validate_manifest(manifest, members, workflow, review)
-    if manifest_error:
-        raise _ArtifactVerificationError(manifest_error)
+    metadata = _validate_manifest(manifest, members, workflow, review)
     try:
         workflow_errors = validate_workflow_structured(workflow)
     except (TypeError, KeyError, AttributeError, RecursionError) as error:
@@ -262,7 +255,7 @@ def _load_verified_authoring_artifacts(
         raise _ArtifactVerificationError("artifact_graph_mismatch")
     if not _review_matches_workflow(review, workflow):
         raise _ArtifactVerificationError("artifact_review_mismatch")
-    return workflow, members
+    return workflow, metadata
 
 
 def _json_bytes(value: object) -> bytes:
@@ -365,22 +358,20 @@ def _validate_manifest(
     members: Dict[str, bytes],
     workflow: Dict[str, object],
     review: Dict[str, object],
-) -> Optional[str]:
-    if set(manifest) != {"schema_version", "workflow", "review", "files"}:
-        return "artifact_manifest_invalid"
-    if manifest.get("schema_version") != AUTHORING_ARTIFACT_SCHEMA_VERSION:
-        return "artifact_manifest_invalid"
-    if not json_equal(manifest.get("review"), review):
-        return "artifact_manifest_invalid"
+) -> Dict[str, object]:
+    if (set(manifest) != {"schema_version", "workflow", "review", "files"}
+            or manifest.get("schema_version") != AUTHORING_ARTIFACT_SCHEMA_VERSION
+            or not json_equal(manifest.get("review"), review)):
+        raise _ArtifactVerificationError("artifact_manifest_invalid")
     expected_files = [file_manifest(name, members[name]) for name in _DATA_FILENAMES]
     if not json_equal(manifest.get("files"), expected_files):
-        return "artifact_file_digest_mismatch"
+        raise _ArtifactVerificationError("artifact_file_digest_mismatch")
     if not isinstance(workflow.get("workflow"), dict):
-        return "artifact_workflow_invalid"
+        raise _ArtifactVerificationError("artifact_workflow_invalid")
     expected_workflow = workflow_manifest(workflow, expected_files[0])
     if not json_equal(manifest.get("workflow"), expected_workflow):
-        return "artifact_file_digest_mismatch"
-    return None
+        raise _ArtifactVerificationError("artifact_file_digest_mismatch")
+    return expected_workflow
 
 
 def _review_matches_workflow(review: Dict[str, object], workflow: Dict[str, object]) -> bool:

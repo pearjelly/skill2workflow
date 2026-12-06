@@ -63,26 +63,33 @@ def median_ms(operation, repeats):
     return statistics.median(samples)
 
 
-def measure(root):
+def measure(root, *, snapshot_100=False):
     control = LocalControlPlane(root, storage="sqlite")
     dsl = workflow()
     control.publish_workflow(dsl)
     context = {"body": "x" * 2048}
+    def add_runs(count):
+        for _ in range(count):
+            state = control.executor.run(dsl, context=context)
+            if state["status"] != "completed" or len(state["node_results"]) != 17:
+                raise RuntimeError("benchmark workflow did not finish all 15 steps")
+        return state
+
     started = time.perf_counter()
-    for _ in range(50):
-        state = control.executor.run(dsl, context=context)
-        if state["status"] != "completed" or len(state["node_results"]) != 17:
-            raise RuntimeError("benchmark workflow did not finish all 15 steps")
+    state = add_runs(50)
     throughput = 50 / (time.perf_counter() - started)
     if control.get_run(state["run_id"]) != state:
         raise RuntimeError("final checkpoint was not persisted")
 
-    def snapshot():
-        result = build_control_snapshot_from_control(control, max_items=50)
-        if len(result["runs"]) != 50 or len(result["runs"][0]["node_overlays"]) != 17:
+    def snapshot(limit):
+        result = build_control_snapshot_from_control(control, max_items=limit)
+        if len(result["runs"]) != limit or len(result["runs"][0]["node_overlays"]) != 17:
             raise RuntimeError("incomplete snapshot projection")
 
-    snapshot_ms = median_ms(snapshot, 51)
+    results = {"runs_per_second": throughput, "snapshot_ms": median_ms(lambda: snapshot(50), 51)}
+    if snapshot_100:
+        add_runs(50)
+        results["snapshot_100_ms"] = median_ms(lambda: snapshot(100), 51)
     dispatcher = RecurringScheduleDispatcher(root, owner_id="bench")
     for index in range(100):
         dispatcher.store.add(schedule(index))
@@ -93,25 +100,25 @@ def measure(root):
         if dispatcher.claim_due("2029-01-01T00:00:00Z", now_epoch=2):
             raise RuntimeError("a future schedule was dispatched")
 
-    return {
-        "runs_per_second": throughput,
-        "snapshot_ms": snapshot_ms,
-        "idle_scheduler_ms": median_ms(idle_poll, 101),
-    }
+    results["idle_scheduler_ms"] = median_ms(idle_poll, 101)
+    return results
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", choices=("phase0", "final"))
+    parser.add_argument("--snapshot-100", action="store_true", help="also measure and check a 100-run snapshot")
     args = parser.parse_args()
     with TemporaryDirectory(prefix="skill2workflow-bench-") as tmp:
-        results = measure(Path(tmp))
+        results = measure(Path(tmp), snapshot_100=args.snapshot_100)
     passed = {}
     if args.check:
         passed = {
             "runs_per_second": results["runs_per_second"] >= (1000 if args.check == "phase0" else 1200),
             "snapshot_ms": results["snapshot_ms"] <= 0.5,
         }
+        if args.snapshot_100:
+            passed["snapshot_100_ms"] = results["snapshot_100_ms"] <= 0.5
         if args.check == "final":
             passed["idle_scheduler_ms"] = results["idle_scheduler_ms"] <= 0.01
     print(json.dumps({"python": platform.python_version(), "sqlite": sqlite3.sqlite_version,

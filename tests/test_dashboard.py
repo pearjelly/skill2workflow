@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from contextlib import closing
 from scripts.skill2workflow_testing.service import approval_workflow, linear_workflow
 from pathlib import Path
@@ -26,6 +27,10 @@ from skill2workflow.dashboard import (
 )
 from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringScheduleStore
 from skill2workflow.telemetry import RuntimeTelemetry
+
+
+def _commit_snapshot_node(db, run_id, node):
+    return db.execute("update run_summaries set current_node=? where run_id=?", (node, run_id)).rowcount
 
 
 class DashboardTests(TestCase):
@@ -219,6 +224,106 @@ class DashboardTests(TestCase):
             self.assertEqual(after["summary"]["run_count"], 1)
             run, = after["runs"]
             self.assertTrue(any(event.get("run_id") == run["run_id"] for event in after["audit_events"]))
+
+    def test_snapshot_version_stays_pinned_when_a_writer_commits_between_the_control_and_run_reads(self):
+        from skill2workflow.sqlite_lock_probe import _wal_writer
+
+        def check_commit(control, run_id, commit, prime_reads, isolated):
+            read_control = control.store.snapshot_window
+            limit = prime_reads + 10
+            new_node = f"updated_{prime_reads}"
+            queries = []
+
+            def node():
+                return build_control_snapshot_from_control(control, max_items=limit)["runs"][0]["current_node"]
+
+            def commit_after_control_reads(length):
+                window = read_control(length)
+                with control.store._connection() as reader:
+                    self.assertTrue(reader.in_transaction)
+                    version = reader.execute("pragma data_version").fetchone()
+                    self.assertEqual(commit(run_id, new_node), 1)
+                    self.assertEqual(reader.execute("pragma data_version").fetchone(), version)
+                    reader.set_trace_callback(queries.append)
+                return window
+
+            before = node()
+            if prime_reads == 2:
+                self.assertEqual(node(), before)
+            with patch.object(control.store, "snapshot_window", side_effect=commit_after_control_reads):
+                self.assertEqual(node(), before)
+            # The second read builds the page; the third uses it, unless isolation requires a fresh handle.
+            projected = any("s.detail_projection_json" in sql for sql in queries)
+            self.assertEqual(projected, isolated or prime_reads == 1)
+            with control.store._connection() as db:
+                db.set_trace_callback(None)
+            for _ in range(3):
+                self.assertEqual(node(), new_node)
+
+        for isolated in (False, True):
+            with self.subTest(isolated=isolated), TemporaryDirectory() as tmp, patch(
+                "skill2workflow._sqlite_access._needs_mode_isolation", return_value=isolated
+            ), closing(LocalControlPlane(Path(tmp), storage="sqlite")) as control:
+                run_id = control.executor.run(_workflow(version="1.0.0", node_title="Start"))["run_id"]
+                with _wal_writer(control.store.db_path, _commit_snapshot_node) as commit:
+                    for prime_reads in (1, 2):
+                        with self.subTest(prime_reads=prime_reads):
+                            check_commit(control, run_id, commit, prime_reads, isolated)
+
+    def test_repeated_run_window_is_private_and_changes_only_after_committed_revisions(self):
+        with TemporaryDirectory() as tmp, closing(LocalControlPlane(Path(tmp), storage="sqlite")) as control:
+            dsl = _workflow(version="1.0.0", node_title="Start")
+            state = control.executor.run(dsl)
+            def snapshot():
+                return build_control_snapshot_from_control(control, max_items=10)
+            original = snapshot()
+            exposed = snapshot()
+            exposed["runs"][0]["node_overlays"]["start"]["audit_event_count"] = 999
+            exposed["summary"]["run_status_counts"].clear()
+            statements = []
+            with control.store._connection() as db:
+                db.set_trace_callback(statements.append)
+            try:
+                self.assertEqual(snapshot(), original)
+            finally:
+                with control.store._connection() as db:
+                    db.set_trace_callback(None)
+            self.assertFalse(any("s.detail_projection_json" in sql for sql in statements))
+            # A nested snapshot may observe writes that will never commit.
+            with self.assertRaises(RuntimeError):
+                with control.store._writer() as db, control.store.join_checkpoint(db):
+                    db.execute("update run_summaries set current_node='transient' where run_id=?", (state["run_id"],))
+                    self.assertEqual(snapshot()["runs"][0]["current_node"], "transient")
+                    raise RuntimeError("rollback")
+            self.assertEqual(snapshot(), original)
+            with control.store._connection() as db:
+                db.execute("update run_summaries set current_node='same_connection' where run_id=?", (state["run_id"],))
+            self.assertEqual(snapshot()["runs"][0]["current_node"], "same_connection")
+            with control.executor.store._connection() as db:
+                db.execute("update run_summaries set current_node='other_connection' where run_id=?", (state["run_id"],))
+            self.assertEqual(snapshot()["runs"][0]["current_node"], "other_connection")
+            # DDL on the same handle changes schema_version but not total_changes or data_version.
+            snapshot()
+            with control.store._connection() as db:
+                db.execute("alter table run_summaries rename to unavailable_summaries")
+            with self.assertRaises(sqlite3.OperationalError):
+                snapshot()
+
+    def test_oversized_or_mutable_stored_overlays_are_never_retained_across_requests(self):
+        with TemporaryDirectory() as tmp, closing(LocalControlPlane(Path(tmp), storage="sqlite")) as control:
+            state = control.executor.run(_workflow(version="1.0.0", node_title="Start"))
+            for error in ({"unexpected": ["nested"]}, "x" * (1024 * 1024)):
+                with self.subTest(kind=type(error).__name__):
+                    with control.store._connection() as db:
+                        db.execute("update run_summaries set snapshot_errors_json=? where run_id=?",
+                                   (json.dumps({"start": error}), state["run_id"]))
+                    for _ in range(3):
+                        page = build_control_snapshot_from_control(control, max_items=10)
+                        node = page["runs"][0]["node_overlays"]["start"]
+                        self.assertEqual(node["error"], error)
+                        if isinstance(error, dict):
+                            node["error"]["unexpected"].append("caller modification")
+                    self.assertIsNone(control.executor.store._dashboard_run_window[1])
 
     def test_bounded_snapshot_reports_total_and_returned_windows(self):
         with TemporaryDirectory() as tmp:

@@ -165,10 +165,7 @@ def build_control_snapshot_from_control(
         raise ValueError("max_items must be an integer from 1 through 1000")
 
     with ExitStack() as reading:
-        connection = None
-        if control._unified:
-            connection = reading.enter_context(control.store._snapshot())
-            reading.enter_context(control.store.join_checkpoint(connection))
+        connection, clean_changes = reading.enter_context(control.store.dashboard_snapshot()) if control._unified else (None, None)
         if max_items is not None:
             control_window = control.store.snapshot_window(max_items)
             workflows = control_window["workflows"]
@@ -182,7 +179,7 @@ def build_control_snapshot_from_control(
             workflow_total = len(workflows)
             audit_total = len(audit_events)
             workflow_status_counts = _status_counts(workflows)
-        window = control.executor.store.snapshot_runs(max_items, connection=connection)
+        window = control.executor.store.snapshot_runs(max_items, connection=connection, clean_changes=clean_changes)
         all_connectors = control.list_connectors()
         all_version_comparisons = _version_comparisons(control, workflows)
 

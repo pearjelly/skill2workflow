@@ -13,10 +13,45 @@ from skill2workflow.authoring_artifacts import (
     repair_authoring_artifacts,
     verify_authoring_artifacts,
 )
+from skill2workflow.bundles import create_authoring_bundle
 from skill2workflow.visualizer import workflow_to_litegraph
 
 
 class AuthoringArtifactTests(TestCase):
+    def test_verification_reports_the_digest_checked_against_the_manifest(self):
+        skill = Path(__file__).resolve().parents[1] / "examples/skills/approval-flow/SKILL.md"
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary) / "authoring"
+            create_authoring_artifacts(skill, directory)
+            raw = (directory / "workflow.json").read_bytes()
+            expected = hashlib.sha256(raw).hexdigest()
+            with patch("hashlib.sha256", wraps=hashlib.sha256) as digest:
+                report = verify_authoring_artifacts(directory)
+        self.assertTrue(report["valid"])
+        self.assertEqual(report["workflow"]["sha256"], expected)
+        self.assertEqual(sum(call.args == (raw,) for call in digest.call_args_list), 1)
+
+    def test_bundle_still_checks_portability_after_verifying_the_authoring_directory(self):
+        skill = Path(__file__).resolve().parents[1] / "examples/skills/approval-flow/SKILL.md"
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, bundle = root / "authoring", root / "workflow.s2w"
+            create_authoring_artifacts(skill, directory)
+            path = directory / "workflow.json"
+            workflow = json.loads(path.read_bytes())
+            workflow["nodes"][1]["metadata"]["source"]["file"] = "/private/example/SKILL.md"
+            path.write_text(json.dumps(workflow), encoding="utf-8")
+            graph = directory / "workflow.litegraph.json"
+            graph.write_text(json.dumps(workflow_to_litegraph(workflow)), encoding="utf-8")
+            self._refresh_manifest_file_digest(directory, path.name)
+            self._refresh_manifest_file_digest(directory, graph.name)
+            self._refresh_manifest_workflow(directory, path.read_bytes())
+
+            self.assertTrue(verify_authoring_artifacts(directory)["valid"])
+            with self.assertRaisesRegex(ValueError, "absolute local source path"):
+                create_authoring_bundle(directory, bundle)
+            self.assertFalse(bundle.exists())
+
     def test_interrupt_before_publication_removes_only_the_temporary_candidate(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)

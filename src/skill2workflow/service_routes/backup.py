@@ -1,16 +1,14 @@
 """Read-only backup and retention resources."""
 
 from .. import service as service_module
-from ..api.transport import admitted, projection, read_contract
+from ..api.transport import admitted, discovery, projection, read_contract
 from ..domain import resources
 from ..domain.requests import OPERATIONS
 
 
 class BackupRoutes:
-    @admitted(empty="backup readiness request must not include a body")
-    @projection(resources.BACKUP_READINESS)
-    def _handle_backup_readiness(self):
-        return service_module.build_state_backup_readiness_report(self.runtime_service.config.state_dir)
+    _handle_backup_readiness = discovery(resources.BACKUP_READINESS, lambda runtime:
+        service_module.build_state_backup_readiness_report(runtime.config.state_dir))
 
     def _backup_directory(self, label):
         path = self.runtime_service.config.backup_parent_dir

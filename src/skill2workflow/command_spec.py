@@ -388,8 +388,7 @@ DECLARATIONS = (
     command('authoring-bundle', 'Verify a private local authoring set, then create a portable Workflow Bundle',
         OUTPUT_DIR, OUTPUT_FILE,
         flag('--force', 'Atomically replace an existing regular output bundle'),
-        operation=local("bundles", "create_workflow_bundle", "output_dir", "output", workflow_source="output_dir",
-                        rename={"force": "overwrite"}),
+        operation=local("bundles", "create_authoring_bundle", "output_dir", "output", rename={"force": "overwrite"}),
     ),
     command(
         'authoring-publish', 'Verify a private local authoring set, then publish it to a local control plane',
