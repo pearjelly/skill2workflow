@@ -7,90 +7,11 @@ from contextvars import copy_context
 
 from ..decisions import data_context, predicate_context
 from ..domain.graph import child_routes
-from ..domain.dsl import MAX_DAG_CONCURRENCY
-from ..domain.expr import condition_matches, valid_data_pointer
+from ..domain.expr import condition_matches
 from ..domain.pointers import lookup, tokens
 from ..storage import ExecutionFencedError
 
 GROUPS = {"parallel", "for_each", "sub_workflow"}
-
-
-def entries(node):
-    return [target for _, target in child_routes(node)]
-
-
-def validate_dag(workflow, nodes, successors, edges):
-    issues = []
-
-    def issue(index, field, code):
-        issues.append({"code": code, "message": "invalid DAG " + field, "severity": "error", "path": ["nodes", index, field]})
-
-    for index, node in enumerate(workflow["nodes"]):
-        key = node.get("type")
-        if "form_schema" in node or "quorum" in node:
-            from ..input_schema import validate_input_schema_contract
-            if key != "human_gate":
-                issue(index, "type", "form_gate_required")
-            if "form_schema" in node:
-                issues.extend(validate_input_schema_contract(node["form_schema"], ["nodes", index, "form_schema"]))
-            if "quorum" in node:
-                rule = node["quorum"]
-                actors = rule.get("approvers") if isinstance(rule, dict) else None
-                if (not isinstance(actors, list) or not 1 <= len(actors) <= 128 or
-                        any(not isinstance(actor, str) or not 1 <= len(actor) <= 128 for actor in actors)
-                        or len(set(actors)) != len(actors) or set(rule) != {"approvers", "required"}
-                        or type(rule["required"]) is not int or not 1 <= rule["required"] <= len(actors)):
-                    issue(index, "quorum", "gate_quorum_invalid")
-        if key == "wait_signal" and (not isinstance(node.get("signal"), str) or not 1 <= len(node["signal"]) <= 128):
-            issue(index, "signal", "invalid_signal")
-        if key == "timer" and (type(node.get("delay_ms")) is not int or not 0 <= node["delay_ms"] <= 31536000000):
-            issue(index, "delay_ms", "invalid_timer")
-        if node.get("side_effect", "unknown") not in ("none", "idempotent", "unknown"):
-            issue(index, "side_effect", "invalid_side_effect")
-        for field, reference in (("workflow_id", node if key == "sub_workflow" else None),
-                                 ("compensation", node.get("compensation"))):
-            if reference is not None and (not isinstance(reference, dict) or any(
-                not isinstance(reference.get(k), str) or not reference[k] for k in ("workflow_id", "version")
-            )):
-                issue(index, field, "workflow_reference_invalid")
-        if key not in ("parallel", "for_each"):
-            continue
-        limit = node.get("max_concurrency", 16 if key == "parallel" else None)
-        if type(limit) is not int or not 1 <= limit <= MAX_DAG_CONCURRENCY:
-            issue(index, "max_concurrency", "dag_concurrency_invalid")
-        targets = entries(node)
-        if key == "for_each":
-            if not valid_data_pointer(node.get("items")):
-                issue(index, "items", "for_each_pointer_invalid")
-            bound = node.get("max_items")
-            if type(bound) is not int or not 1 <= bound <= 1024:
-                issue(index, "max_items", "for_each_limit_invalid")
-        elif (not isinstance(node.get("branches"), list) or len(targets) != len(node["branches"])
-              or len(set(targets)) != len(targets) or len(targets) > 64):
-            issue(index, "branches", "parallel_branches_invalid")
-        visited = set()
-        join = node.get("on_success")
-        for entry in targets:
-            pending, branch = [entry], set()
-            while pending:
-                current = pending.pop()
-                if current == join or current in branch:
-                    continue
-                branch.add(current)
-                if current not in nodes or nodes[current]["type"] == "end":
-                    issue(index, "branches" if key == "parallel" else "body", "dag_join_unreachable")
-                    break
-                if nodes[current]["type"] != "failure":
-                    pending.extend(successors[current])
-            branch = {n for n in branch if n in nodes and nodes[n]["type"] != "failure"}
-            if visited.intersection(branch):
-                issue(index, "branches", "dag_branches_overlap")
-            visited.update(branch)
-        if not targets or any(t not in nodes or t == join for t in targets):
-            issue(index, "branches" if key == "parallel" else "body", "dag_entry_invalid")
-        if any((node["id"], target) not in edges for target in targets):
-            issue(index, "branches" if key == "parallel" else "body", "transition_edge_missing")
-    return issues
 
 
 def _blocking(coro):

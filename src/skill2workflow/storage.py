@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import sqlite3
 import stat
 from collections import Counter
@@ -15,6 +14,7 @@ from itertools import chain, islice
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from .models import is_local_run_id
 from .persistence import SQLWorkspaceStore, create_store, schema
 from .persistence.windows import read_snapshot as _sqlite_read_snapshot, status_page, validate_limit
 from . import _retention_links, _run_checkpoint
@@ -1032,7 +1032,7 @@ def create_run_store(state_dir: Path, storage: str):
 
 def read_existing_run_state(state_dir: Path, storage: str, run_id: str, *, reject_duplicates=False) -> RunState:
     """Read one bounded run document without creating directories or upgrading a store."""
-    if not isinstance(run_id, str) or not re.fullmatch(r"run_[A-Za-z0-9_-]{1,123}", run_id):
+    if not is_local_run_id(run_id):
         raise ValueError("a valid local run ID is required")
     root = Path(state_dir)
     try:

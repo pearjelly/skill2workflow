@@ -6,9 +6,10 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from ..artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
-from ..domain.api import APIModel
+from ..domain.api import APIModel, Yes
 from ..domain.dsl import Name, WorkflowStatus
-from ..domain.inventory import Digest
+from ..domain.inventory import Count, Digest, LocalRunId
+from ..models import ExecutionStatus
 
 from .._json_values import unique_json_object, reject_constant
 
@@ -44,6 +45,28 @@ class BundleManifest(APIModel):
     files: Annotated[list[WorkflowFile], Field(min_length=1, max_length=1)]
     connectors: Annotated[list[Name], Field(json_schema_extra={"uniqueItems": True})]
     secret_hygiene: HygieneCheck
+
+
+BUNDLE_RUN_SUMMARY_SCHEMA_VERSION = "skill2workflow-workflow-bundle-summary-0.1.0"
+
+
+class BundleEvidence(APIModel):
+    bundle_verified: Yes
+    side_effects_authorized: bool
+    bundle_sha256: Digest
+
+
+class BundleRunSummary(APIModel):
+    model_config = {"title": "skill2workflow value-free Workflow Bundle run summary"}
+    schema_version: Literal[BUNDLE_RUN_SUMMARY_SCHEMA_VERSION]
+    run_id: LocalRunId
+    workflow_id: Name
+    workflow_version: Name
+    status: ExecutionStatus
+    current_node: Name
+    event_count: Count
+    node_result_count: Count
+    bundle_run: BundleEvidence
 
 
 def bundle_manifest(workflow, member):

@@ -66,10 +66,9 @@ See `docs/workflow-dsl-compatibility.md` for the release-line compatibility poli
 
 The development CI job runs `tests.test_schema_conformance` with pinned
 `jsonschema` tooling against every committed workflow example, the Agent
-contract and malformed known-field/conditional contracts. Runtime code still
-uses only the Python standard library. The schemas describe JSON shapes;
-runtime validation additionally checks cross-node references, reachability,
-0.2 DAGs, dependent input-schema rules and UTF-8 byte limits. Unknown extension
+contract and malformed known-field/conditional contracts. Pydantic models define the
+versioned DSL shapes. Runtime validation also checks cross-node references, reachability,
+DAG topology, dependent input-schema rules and UTF-8 byte limits. Unknown extension
 properties remain permitted. Reserved fields must still have their documented
 types even though they do not grant execution semantics.
 
@@ -468,7 +467,7 @@ For `0.1.x`:
 - Existing top-level fields must remain readable.
 - Existing node ids, edge endpoints, transition fields, and workflow lifecycle fields keep their semantics.
 - New metadata may be added through additional properties.
-- New node types should update both `schemas/workflow.schema.json` and validator tests.
+- For new node types, update the versioned DSL model and validator tests, then regenerate the schemas with `python scripts/export_contracts.py`.
 - Breaking changes require a new schema file and a migration path.
 
 ## Contributor Rules

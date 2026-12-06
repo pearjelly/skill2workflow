@@ -8,9 +8,8 @@ import urllib.request
 from scripts.skill2workflow_testing.service import linear_workflow
 from email.message import Message
 from contextlib import closing
-from http.server import BaseHTTPRequestHandler
+from tests.support.http import ConnectorPeer
 from tests.support.http import recv_http_response as _recv_http_response
-from tests.http_fixtures import HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -334,9 +333,7 @@ class WebhookTests(TestCase):
         self.assertEqual(audit_events[0]["input_keys"], ["case_id"])
 
     def test_handle_webhook_request_maps_input_into_connector_body(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with ConnectorPeer() as server:
             with TemporaryDirectory() as tmp:
                 control = LocalControlPlane(Path(tmp))
                 control.publish_workflow(_mapped_connector_workflow("4.0.0", server.url))
@@ -351,8 +348,6 @@ class WebhookTests(TestCase):
                     run_id=result["run_id"],
                     event_type="connector_completed",
                 )
-        finally:
-            server.close()
 
         self.assertEqual(result["run_status"], "completed")
         self.assertEqual(server.requests[0]["body"], {"source": "webhook", "customer_id": "customer_123"})
@@ -499,42 +494,3 @@ def _mapped_connector_workflow(version: str, url: str):
             {"id": "edge_call_failure", "from": "call_api", "to": "failure", "label": "failure"},
         ],
     }
-
-
-class _ConnectorRequestHandler(BaseHTTPRequestHandler):
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        raw_body = self.rfile.read(length).decode("utf-8")
-        body = json.loads(raw_body) if raw_body else None
-        self.server.requests.append({"body": body})
-        payload = json.dumps({"ok": True}).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def log_message(self, format, *args):
-        return
-
-
-class _ConnectorTestServer:
-    def __init__(self):
-        self._server = HTTPServer(("127.0.0.1", 0), _ConnectorRequestHandler)
-        self._server.requests = []
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-
-    @property
-    def url(self) -> str:
-        host, port = self._server.server_address
-        return f"http://{host}:{port}/connector"
-
-    @property
-    def requests(self):
-        return self._server.requests
-
-    def close(self):
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2)

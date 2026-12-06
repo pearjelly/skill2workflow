@@ -1,12 +1,15 @@
 """Shared admission and output bounds for local reviews of a saved run's gates."""
 
-import re
+from .models import is_local_run_id
+
+
+MAX_REVIEW_TEXT_BYTES = 64 * 1024
+TERMINAL_EVENTS = {f"run_{status}": status for status in ("completed", "failed", "cancelled", "interrupted")}
 
 
 def saved_events(state, invalid, limit):
     events = state.get("events") if isinstance(state, dict) else None
-    if (not isinstance(events, list) or not isinstance(state.get("run_id"), str)
-            or not re.fullmatch(r"run_[A-Za-z0-9_-]{1,123}", state["run_id"])):
+    if not isinstance(events, list) or not is_local_run_id(state.get("run_id")):
         raise ValueError(invalid)
     if len(events) > 100_000:
         raise ValueError(limit)
@@ -34,6 +37,6 @@ def bounded_text(text, invalid, limit):
         size = len(text.encode("utf-8"))
     except UnicodeError:
         raise ValueError(invalid) from None
-    if size > 64 * 1024:
+    if size > MAX_REVIEW_TEXT_BYTES:
         raise ValueError(limit)
     return text

@@ -519,6 +519,6 @@ When changing experimental surfaces:
 
 ## Dependency Policy
 
-Runtime code currently uses the Python standard library. New runtime dependencies should be added only when they directly support a spec-backed capability and the PR explains why standard-library code is insufficient.
+The runtime requires Python 3.10 or newer. Direct runtime dependencies are listed in `requirements-runtime.in`, and the wheelhouse resolves them against the hashes in `requirements-runtime.txt`. PostgreSQL, OIDC and OpenTelemetry have separate installation extras.
 
-Development-only tools may be introduced later, but the fresh-checkout path should remain simple.
+Explain the spec-backed capability in a PR that adds a dependency. Keep development tooling in `requirements-dev.txt`.

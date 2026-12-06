@@ -1,10 +1,21 @@
 """Typed public requests and receipts for the durable execution API."""
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator, with_config
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator, with_config
 from typing_extensions import TypedDict
 
 from .dsl import Quorum
+from ..models import ExecutionStatus
+
+
+def _require_boolean(value):
+    if type(value) is not bool:
+        raise ValueError("expected boolean")
+    return value
+
+
+Yes = Annotated[Literal[True], BeforeValidator(_require_boolean)]
+No = Annotated[Literal[False], BeforeValidator(_require_boolean)]
 
 
 @with_config(ConfigDict(extra="forbid", strict=True))
@@ -57,7 +68,7 @@ class TriggerReceipt(APIModel):
     workflow_id: str
     workflow_version: str
     run_id: str
-    run_status: Literal["created", "running", "waiting", "completed", "failed", "cancelled", "interrupted"]
+    run_status: ExecutionStatus
     source: str
     idempotency_key: str
     input_keys: list[str]

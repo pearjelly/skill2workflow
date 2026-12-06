@@ -120,6 +120,11 @@ def _read_regular_bytes(path: Path, *, limit=None, expected_size=None):
 def build_release_manifest(wheel: Path, *, expected_artifact=None) -> Dict[str, object]:
     """Return a deterministic, independently verifiable wheel manifest."""
 
+    return inspect_release_wheel(wheel, expected_artifact=expected_artifact)[0]
+
+
+def inspect_release_wheel(wheel: Path, *, expected_artifact=None):
+    """Read one wheel snapshot and return its provenance and distribution metadata."""
     wheel = Path(wheel).resolve()
     try:
         expected_size = None
@@ -150,6 +155,9 @@ def build_release_manifest(wheel: Path, *, expected_artifact=None) -> Dict[str, 
             unexpected = sorted(roots - {_PACKAGE_ROOT, dist_info, data_root})
             if unexpected:
                 raise RuntimeError("wheel contains unexpected top-level content")
+            if any(_FORBIDDEN_PARTS.intersection(path.parts) or path.suffix.lower() in _FORBIDDEN_SUFFIXES
+                   for path in map(PurePosixPath, all_names)):
+                raise RuntimeError("wheel contains private or state artifacts")
             if data_root in roots:
                 data_members = {
                     name[len(data_root) + 1 :]
@@ -176,7 +184,7 @@ def build_release_manifest(wheel: Path, *, expected_artifact=None) -> Dict[str, 
             runtime_dependencies = metadata.get_all("Requires-Dist") or []
             legacy = not runtime_dependencies and metadata.get("Requires-Python") == ">=3.9"
             if not legacy and sorted(runtime_dependencies) != sorted(locked_wheel_dependencies()):
-                raise RuntimeError("wheel declares unexpected runtime dependencies")
+                raise RuntimeError("wheel metadata declares unexpected runtime dependencies")
 
             entries = []
             for info in sorted(infos, key=lambda item: item.filename):
@@ -205,7 +213,7 @@ def build_release_manifest(wheel: Path, *, expected_artifact=None) -> Dict[str, 
             "wheel_tags": wheel_tags,
         },
         "files": entries,
-    }
+    }, metadata
 
 
 def verify_current_wheel_sources(manifest: Dict[str, object], repo: Path) -> None:
@@ -257,6 +265,22 @@ def write_release_manifest(output: Path, manifest: Dict[str, object]) -> None:
 
 def verify_release_manifest(wheel: Path, expected: Path) -> Dict[str, object]:
     """Compare the whole receipt, including file order, without rewriting it."""
+    saved = read_release_receipt(expected)
+    if not isinstance(saved, dict) or not isinstance(saved.get("artifact"), dict):
+        raise RuntimeError(_MISMATCH)
+    manifest = build_release_manifest(wheel, expected_artifact=saved["artifact"])
+    if not same_receipt(saved, manifest):
+        raise RuntimeError(_MISMATCH)
+    return manifest
+
+
+def same_receipt(actual, expected):
+    """Compare JSON without treating false as a zero byte count."""
+    return json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
+def read_release_receipt(path: Path):
+    """Read a bounded UTF-8 release receipt with unique keys and integer counts."""
     def unique_object(pairs):
         obj = dict(pairs)
         if len(obj) != len(pairs):
@@ -272,19 +296,11 @@ def verify_release_manifest(wheel: Path, expected: Path) -> Dict[str, object]:
         raise ValueError
 
     try:
-        raw = _read_regular_bytes(expected, limit=_MAX_RECEIPT_BYTES)
-        saved = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+        raw = _read_regular_bytes(path, limit=_MAX_RECEIPT_BYTES)
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
                            parse_int=bounded_integer, parse_float=non_integer, parse_constant=non_integer)
-        canonical = json.dumps(saved, sort_keys=True)
     except (OSError, ValueError, RecursionError):
         raise ValueError("invalid or unreadable expected manifest: use a regular UTF-8 JSON file up to 8 MiB") from None
-    if not isinstance(saved, dict) or not isinstance(saved.get("artifact"), dict):
-        raise RuntimeError(_MISMATCH)
-    manifest = build_release_manifest(wheel, expected_artifact=saved["artifact"])
-    # Ordinary Python equality treats false and a zero byte length as equal.
-    if canonical != json.dumps(manifest, sort_keys=True):
-        raise RuntimeError(_MISMATCH)
-    return manifest
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -331,16 +347,10 @@ def _validate_member_names(names: List[str]) -> None:
         or "\\" in name
         or path.is_absolute()
         or not path.parts
-        or any(part in ("", ".", "..") for part in path.parts)
+        or any(part in ("", ".", "..") for part in name.removesuffix("/").split("/"))
         for name, path in zip(names, paths, strict=True)
     ):
         raise RuntimeError("wheel contains an unsafe member path")
-    if any(
-        _FORBIDDEN_PARTS.intersection(path.parts)
-        or path.suffix.lower() in _FORBIDDEN_SUFFIXES
-        for path in paths
-    ):
-        raise RuntimeError("wheel contains private or state artifacts")
 
 
 def _dist_info_root(names: List[str]) -> str:

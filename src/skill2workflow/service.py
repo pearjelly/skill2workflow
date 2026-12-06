@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import os as os
@@ -388,12 +389,10 @@ class RuntimeService:
         if _workspace_directory_identity(config.state_dir) != self._workspace_identity:
             raise ValueError("service state directory changed during startup")
         self.event_logger = event_logger
-        # Lifecycle transitions can be driven by the serving thread, a signal
-        # handler, or an embedding caller.  An RLock keeps the ready/draining
-        # decision atomic and remains safe when a signal is delivered while
-        # the serving thread already owns the lock.
+        # The serving thread and embedding callers can request a drain concurrently.
         self._lifecycle_lock = threading.RLock()
         self._status = "starting"
+        self._shutdown_requested = False
         self._shutdown_writer: Optional[socket.socket] = None
         self._server = _RuntimeListener(config.host, config.port)
         self._log_lifecycle("starting")
@@ -434,6 +433,16 @@ class RuntimeService:
             "status": "ready",
             "storage": self.config.storage,
         }
+
+    def request_shutdown_from_signal(self, _signum, _frame):
+        # A signal may interrupt a logger write or a scheduler critical section.
+        # Run the drain on the next loop iteration, after those locks are released.
+        self._shutdown_requested = True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # ASGI startup observes the pending request before marking ready.
+        loop.call_soon_threadsafe(self.begin_shutdown)
 
     def begin_shutdown(self) -> None:
         with self._lifecycle_lock:
@@ -923,7 +932,7 @@ def _install_signal_handlers(service: RuntimeService):
     previous = {}
     for signum in (signal.SIGINT, signal.SIGTERM):
         previous[signum] = signal.getsignal(signum)
-        signal.signal(signum, lambda _signum, _frame: service.begin_shutdown())
+        signal.signal(signum, service.request_shutdown_from_signal)
     return previous
 
 

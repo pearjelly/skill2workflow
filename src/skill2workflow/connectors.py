@@ -57,7 +57,7 @@ MAX_EXTERNAL_METADATA_ENUM_VALUES = 32
 MAX_EXTERNAL_METADATA_NAME_BYTES = 128
 
 
-def _metadata_identifier(value: object) -> str:
+def metadata_identifier(value: object) -> str:
     """Return one bounded identifier suitable for a manifest metadata policy."""
 
     if not isinstance(value, str) or not value:
@@ -99,7 +99,7 @@ def _validate_durable_metadata_policy(value: object, label: str) -> List[str]:
         )
     declared_names = set()
     for name, choices in string_enums.items():
-        normalized_name = _metadata_identifier(name)
+        normalized_name = metadata_identifier(name)
         if not normalized_name:
             errors.append(f"{label}.string_enums contains an invalid field name")
             continue
@@ -118,7 +118,7 @@ def _validate_durable_metadata_policy(value: object, label: str) -> List[str]:
             continue
         normalized_choices = []
         for choice in choices:
-            normalized_choice = _metadata_identifier(choice)
+            normalized_choice = metadata_identifier(choice)
             if not normalized_choice:
                 errors.append(
                     f"{label}.string_enums.{normalized_name} contains an invalid value"
@@ -140,7 +140,7 @@ def _validate_durable_metadata_policy(value: object, label: str) -> List[str]:
                 f"{label}.{section} exceeds {MAX_EXTERNAL_METADATA_FIELDS} fields"
             )
         for name in names:
-            normalized_name = _metadata_identifier(name)
+            normalized_name = metadata_identifier(name)
             if not normalized_name:
                 errors.append(f"{label}.{section} contains an invalid field name")
                 continue
@@ -175,13 +175,13 @@ def durable_metadata_policy(manifest: object) -> Dict[str, Any]:
         result["string_enums"] = {
             str(name): frozenset(str(choice) for choice in choices)
             for name, choices in string_enums.items()
-            if _metadata_identifier(name) and isinstance(choices, list)
+            if metadata_identifier(name) and isinstance(choices, list)
         }
     for section in ("booleans", "lists"):
         names = value.get(section, [])
         if isinstance(names, list):
             result[section] = {
-                str(name) for name in names if _metadata_identifier(name)
+                str(name) for name in names if metadata_identifier(name)
             }
     return result
 

@@ -16,6 +16,61 @@ from tests.http_fixtures import HTTPServer
 GATEWAY_TOKEN = "ui-test-token-012345678901234567890123456789"
 
 
+class LoopbackServer:
+    """Run an owned HTTP fixture until the caller has inspected every request."""
+    def __init__(self, handler, **attributes):
+        self.server = HTTPServer(("127.0.0.1", 0), handler)
+        self.requests = self.server.requests = []
+        for name, value in attributes.items():
+            setattr(self.server, name, value)
+        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def url(self, path=""):
+        return f"http://127.0.0.1:{self.server.server_port}{path}"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(2)
+        if self.thread.is_alive():
+            raise TimeoutError("loopback server did not stop")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class ConnectorPeer(LoopbackServer):
+    """Record real connector requests and optionally fail the first attempt."""
+    def __init__(self, path="/connector", *, methods=("POST",), fail_first=False):
+        self.path = path
+        super().__init__(_ConnectorHandler, methods=methods, fail_first=fail_first)
+
+    @property
+    def url(self):
+        return super().url(self.path)
+
+
+class _ConnectorHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.command not in self.server.methods:
+            self.send_error(405)
+            return
+        payload = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.server.requests.append({"method": self.command, "path": self.path, "headers": dict(self.headers),
+                                     "body": json.loads(payload) if payload else None})
+        failed = self.server.fail_first and len(self.server.requests) == 1
+        send_json(self, 503 if failed else 200, {"error": "temporary"} if failed else {"ok": True})
+
+    do_GET = do_POST
+
+    def log_message(self, *_):
+        pass
+
+
 class JSONPeer(BaseHTTPRequestHandler):
     def __init__(self, *args, method, payload, status, observed, raw_body, fields):
         self.method, self.payload, self.status = method, payload, status
@@ -107,12 +162,8 @@ def workspace_gateway(peer=None, *, service_url=None, token_file=None, once=True
 
     with ExitStack() as stack:
         if peer is not None:
-            upstream = stack.enter_context(HTTPServer(("127.0.0.1", 0), peer))
-            emitter = Thread(target=upstream.serve_forever, daemon=True)
-            emitter.start()
-            stack.callback(emitter.join, 3)
-            stack.callback(upstream.shutdown)
-            service_url = f"http://127.0.0.1:{upstream.server_port}"
+            upstream = stack.enter_context(LoopbackServer(peer))
+            service_url = upstream.url()
         options = {}
         if service_url is not None and token_file is None:
             token_file = Path(stack.enter_context(TemporaryDirectory())) / "ingress.token"

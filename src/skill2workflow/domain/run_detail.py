@@ -5,7 +5,8 @@ from pydantic import ConfigDict, Field, model_validator, with_config
 from typing_extensions import NotRequired, TypeAliasType, TypedDict
 
 from .api import APIModel
-from .inventory import Count, RunRow
+from .inventory import Count, LocalRunId, RunRow
+from ..models import ExecutionStatus
 from .._deadlines import MAX_NODE_TIMEOUT_MS, MAX_WORKFLOW_TIMEOUT_MS
 
 Execution = Literal["", "descriptive", "enforced"]
@@ -102,7 +103,6 @@ class ExecutionDetail(RunDetail):
 
 EventSequence = TypeAliasType("EventSequence", Annotated[int, Field(ge=1, le=10**9)])
 EventCursor = TypeAliasType("EventCursor", EventSequence | None)
-ExecutionStatus = Literal["created", "running", "waiting", "completed", "failed", "cancelled", "interrupted"]
 
 
 class EventHistoryWindow(APIModel):
@@ -178,7 +178,7 @@ class ApprovalOutcome(APIModel):
         "else": {"properties": {"decision_event_sequence": {"type": "integer"}, "recorded_approved": {"type": "boolean"}}}})
     schema_version: Literal["skill2workflow-approval-outcome-0.1.0"]
     status: Literal["recorded", "different_decision", "unconfirmed"]
-    run_id: Annotated[str, Field(pattern=r"^run_[A-Za-z0-9_-]{1,123}$")]
+    run_id: LocalRunId
     waiting_event_sequence: EventSequence
     decision_event_sequence: Annotated[int, Field(ge=2, le=10**9 + 1)] | None
     recorded_approved: bool | None

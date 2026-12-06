@@ -6,7 +6,7 @@ import json
 import math
 import time
 import urllib.error
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import wraps
 from http.client import HTTPException
 from pathlib import Path
@@ -700,10 +700,11 @@ def fetch_workspace_operational_readiness(
     request = {"challenge": challenge, "workspace_proof": proof}
     if require_recurring_dispatch_held:
         request["include_recurring_dispatch"] = True
-    if postgres_audit_config is not None:
-        from ..persistence.postgres import configured_audit_target
-        request["audit_proof"] = configured_audit_target(postgres_audit_config, challenge)
-    payload = _exchange(service_url, token_file, "workspace_readiness", request)
+    with ExitStack() as stack:
+        if postgres_audit_config is not None:
+            from ..persistence.postgres import configured_audit_target
+            request["audit_proof"] = stack.enter_context(configured_audit_target(postgres_audit_config, challenge))
+        payload = _exchange(service_url, token_file, "workspace_readiness", request)
     model = operations.WorkspaceDispatchReadiness if require_recurring_dispatch_held else operations.WorkspaceReadiness
     if postgres_audit_config is not None:
         model = operations.WorkspaceAuditReadiness

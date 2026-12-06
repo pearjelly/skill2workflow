@@ -6,10 +6,12 @@ import argparse
 import json
 import os
 import re
-import stat
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Sequence
+
+from ._json_values import reject_constant, unique_json_object
+from .security.safe_io import read_stable_regular_file
 
 
 SECRET_KEY_NAMES = {
@@ -100,25 +102,15 @@ def scan_json_paths(paths: Sequence[Path]) -> List[Finding]:
         content, rejection = _read_json_candidate(path)
         if rejection:
             reason, marker = rejection
-            findings.append(_json_file_finding(path, reason, marker))
+            findings.append(_file_finding(path, reason, marker))
             continue
         try:
-            text = content.decode("utf-8")
+            value = json.loads(content.decode("utf-8"), object_pairs_hook=unique_json_object, parse_constant=reject_constant)
+            findings.extend(scan_json_value(value, source=str(path)))
         except UnicodeDecodeError:
-            findings.append(
-                _json_file_finding(
-                    path, "JSON file is not valid UTF-8", "<redacted>"
-                )
-            )
-            continue
-        try:
-            value = json.loads(text)
-        except json.JSONDecodeError:
-            findings.append(
-                _json_file_finding(path, "invalid JSON", "<redacted>")
-            )
-            continue
-        findings.extend(scan_json_value(value, source=str(path)))
+            findings.append(_file_finding(path, "JSON file is not valid UTF-8", "<redacted>"))
+        except (ValueError, RecursionError):
+            findings.append(_file_finding(path, "invalid JSON", "<redacted>"))
     return findings
 
 
@@ -134,12 +126,12 @@ def scan_repository_paths(repo_root: Path, paths: Sequence[Path]) -> List[Findin
         try:
             relative = absolute.relative_to(repo_root)
         except ValueError:
-            findings.append(_path_finding(path, "path escapes repository"))
+            findings.append(_file_finding(path, "path escapes repository"))
             continue
 
         reason = _repository_path_rejection(relative, declared)
         if reason:
-            findings.append(_path_finding(declared, reason))
+            findings.append(_file_finding(declared, reason))
     return findings
 
 
@@ -253,7 +245,7 @@ def _scan_string(value: str, source: str, path: str, key: str, findings: List[Fi
             "source": source,
             "path": path,
             "reason": reason,
-            "value_preview": _preview(value),
+            "value_preview": "<redacted>",
         }
     )
 
@@ -262,7 +254,7 @@ def _expand_paths(paths: Iterable[Path]) -> List[Path]:
     expanded: List[Path] = []
     for path in paths:
         path = Path(path)
-        if path.is_dir():
+        if not path.is_symlink() and path.is_dir():
             expanded.extend(sorted(item for item in path.rglob("*.json") if item.is_file()))
         else:
             expanded.append(path)
@@ -299,35 +291,13 @@ def _read_json_candidate(path: Path):
     if path.is_symlink():
         return None, ("symbolic JSON path is not allowed", "<not-read>")
 
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    size_error = "JSON file exceeds scan size limit"
     try:
-        descriptor = os.open(path, flags)
-    except OSError:
-        return None, ("JSON file is unavailable", "<not-read>")
-    try:
-        metadata = os.fstat(descriptor)
-        if not stat.S_ISREG(metadata.st_mode):
-            return None, ("JSON file is unavailable", "<not-read>")
-        if metadata.st_size > MAX_JSON_BYTES:
-            return None, ("JSON file exceeds scan size limit", "<not-read>")
-        chunks = []
-        remaining = MAX_JSON_BYTES + 1
-        while remaining:
-            chunk = os.read(descriptor, min(64 * 1024, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        content = b"".join(chunks)
-        if len(content) > MAX_JSON_BYTES:
-            return None, ("JSON file exceeds scan size limit", "<not-read>")
-        return content, None
-    except OSError:
-        return None, ("JSON file is unavailable", "<not-read>")
-    finally:
-        os.close(descriptor)
+        content = read_stable_regular_file(path, label="JSON file", max_bytes=MAX_JSON_BYTES,
+                                           oversized_message=size_error, owner_only=False)
+    except (OSError, ValueError) as error:
+        return None, (size_error if str(error) == size_error else "JSON file is unavailable", "<not-read>")
+    return content, None
 
 
 def _repository_path_rejection(relative: Path, absolute: Path) -> str:
@@ -350,16 +320,7 @@ def _repository_path_rejection(relative: Path, absolute: Path) -> str:
     return ""
 
 
-def _path_finding(path: Path, reason: str) -> Finding:
-    return {
-        "source": str(path),
-        "path": "$",
-        "reason": reason,
-        "value_preview": "<not-read>",
-    }
-
-
-def _json_file_finding(path: Path, reason: str, marker: str) -> Finding:
+def _file_finding(path: Path, reason: str, marker: str = "<not-read>") -> Finding:
     return {
         "source": str(path),
         "path": "$",
@@ -393,10 +354,6 @@ def _join_path(path: str, key: str) -> str:
     if re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", key):
         return f"{path}.{key}"
     return f"{path}[{json.dumps(key)}]"
-
-
-def _preview(value: str) -> str:
-    return "<redacted>"
 
 
 if __name__ == "__main__":

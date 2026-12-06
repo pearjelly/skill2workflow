@@ -2,7 +2,7 @@
 
 import json
 
-from ._gate_evidence import bounded_text, declared_nodes, saved_events
+from ._gate_evidence import TERMINAL_EVENTS, bounded_text, declared_nodes, saved_events
 from ._http_attempts import ConnectorVisit
 from ._operator_text import operator_text
 from ._runtime_limit import describe_runtime_limit, recorded_runtime_limit
@@ -12,8 +12,7 @@ from ._visit_limit import recorded_visit_limit
 _INVALID = "gate trace unavailable: inconsistent or unsupported saved evidence"
 _NO_DECISION = "no matching recorded decision at that waiting sequence; inspect the run without resubmitting"
 _LIMIT = "gate trace exceeds the local review limit"
-_STOPS = {"human_gate_waiting": "next_gate", "run_completed": "completed", "run_failed": "failed",
-          "run_cancelled": "cancelled", "run_interrupted": "interrupted"}
+_STOPS = {"human_gate_waiting": "next_gate", **TERMINAL_EVENTS}
 _ATTEMPT_EVENTS = ("connector_started", "connector_completed", "connector_failed", "node_retrying")
 
 

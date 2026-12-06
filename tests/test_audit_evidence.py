@@ -226,6 +226,10 @@ class AuditEvidenceExportTests(TestCase):
             export_audit_evidence(state_dir, output, max_items=1)
             evidence = json.loads(output.read_text(encoding="utf-8"))
 
+        for version in (None, "skill2workflow-audit-evidence-9.0.0", True):
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "audit evidence is invalid"):
+                validate_audit_evidence({**evidence, "schema_version": version})
+
         evidence["audit_page"]["events"][0]["private_raw_error"] = "do-not-reflect"
         with self.assertRaisesRegex(ValueError, "audit evidence is invalid") as error:
             validate_audit_evidence(evidence)

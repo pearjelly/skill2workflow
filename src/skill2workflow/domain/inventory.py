@@ -6,6 +6,7 @@ from pydantic import Field, model_validator
 from .api import APIModel
 from ..scheduler import valid_cadence
 from .._json_values import SHA256_PATTERN
+from ..models import ExecutionStatus, LOCAL_RUN_ID_PATTERN
 
 
 Count = Annotated[int, Field(ge=0)]
@@ -15,7 +16,8 @@ Identifier = Annotated[str, Field(min_length=1, max_length=128)]
 Nonempty = Annotated[str, Field(min_length=1)]
 Text128 = Annotated[str, Field(max_length=128)]
 Digest = Annotated[str, Field(pattern=SHA256_PATTERN)]
-RunStatus = Literal["created", "running", "waiting", "completed", "failed", "cancelled", "interrupted", "other"]
+LocalRunId = Annotated[str, Field(pattern=LOCAL_RUN_ID_PATTERN)]
+RunStatus = Literal[ExecutionStatus, "other"]
 DispatchStatus = Literal["claimed", "completed", "failed", "skipped", "uncertain", "other"]
 
 

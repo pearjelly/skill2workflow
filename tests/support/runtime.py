@@ -45,6 +45,18 @@ def serving_address(config):
 
 
 @contextmanager
+def service_sdk(config):
+    """Exercise the public SDK and the raw failure paths against the same service."""
+    with serving_address(config) as (host, port):
+        origin = f"http://{host}:{port}"
+
+        def call(operation, *args, **options):
+            return operation(origin, config.auth_token_file, *args, **options)
+
+        yield origin, call
+
+
+@contextmanager
 def asgi_client(runtime, *, ready=False):
     """Run the ASGI lifespan with an optional real scheduler lease."""
     try:

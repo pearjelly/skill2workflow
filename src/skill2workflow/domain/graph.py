@@ -21,6 +21,45 @@ def child_routes(node):
     return []
 
 
+def child_entries(node):
+    return [target for _, target in child_routes(node)]
+
+
+def branch_findings(node, nodes, successors, edges):
+    """Verify that child paths can join, stay disjoint and have declared edges."""
+    parallel = node["type"] == "parallel"
+    field = "branches" if parallel else "body"
+    targets = child_entries(node)
+    if parallel:
+        declared = node.get(field)
+        if (not isinstance(declared, list) or len(targets) != len(declared)
+                or len(set(targets)) != len(targets) or len(targets) > 64):
+            yield field, "parallel_branches_invalid"
+
+    previous = set()
+    join = node.get("on_success")
+    for entry in targets:
+        pending, visited = [entry], set()
+        while pending:
+            current = pending.pop()
+            if current == join or current in visited:
+                continue
+            visited.add(current)
+            if current not in nodes or nodes[current]["type"] == "end":
+                yield field, "dag_join_unreachable"
+                break
+            if nodes[current]["type"] != "failure":
+                pending.extend(successors[current])
+        branch = {key for key in visited if key in nodes and nodes[key]["type"] != "failure"}
+        if previous.intersection(branch):
+            yield "branches", "dag_branches_overlap"
+        previous.update(branch)
+    if not targets or any(target not in nodes or target == join for target in targets):
+        yield field, "dag_entry_invalid"
+    if any((node["id"], target) not in edges for target in targets):
+        yield field, "transition_edge_missing"
+
+
 def declared_routes(node):
     if node.get("type") == "decision":
         return decision_routes(node)

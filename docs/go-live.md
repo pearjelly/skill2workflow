@@ -228,16 +228,16 @@ SQLite reads the existing local run and audit databases. A file replacement or
 an observed run/audit commit invalidates the scan. Renewal of a lease in a
 separate scheduler database can proceed during the read.
 
-For PostgreSQL, the configured client reads the database and schema identity
-from the catalog. It sends a fresh challenge-bound digest with its authenticated
-workspace request. The service verifies that digest using its own PostgreSQL
-connection and calculates coverage within the same read-only, repeatable-read
-transaction. Concurrent commits appear on the next check. The proof uses the
-server's database, namespace and startup identity, so connection aliases for the
-same running instance are supported. A server restart or a failover between
-the two reads requires a fresh check. Both connections must reach the same
-PostgreSQL instance and namespace. A mismatch keeps traffic off. Older services
-must be upgraded before using required PostgreSQL audit coverage.
+For PostgreSQL, the configured client uses a read-only transaction to hold a
+fresh advisory lock for the duration of the authenticated workspace request.
+The challenge and configured schema identity determine the lock key. On its
+own connection, the service checks the schema and verifies that the client's
+lock is visible in the same database. It calculates coverage in that same
+read-only, repeatable-read transaction. Concurrent commits appear on the next
+check. Connection aliases work when both sessions reach the same instance,
+database and namespace. A restart, failover or closed client transaction
+invalidates the proof. Older services must be upgraded before using required
+PostgreSQL audit coverage.
 
 JSON adds only `run_audit.status`, `checked_runs`, and `attention_runs`, with
 no IDs, paths, or continuation cursor. `clean` requires complete coverage and
@@ -260,12 +260,14 @@ process or its supervisor: recheck after every restart, and apply the hold to
 every standby. This check is for isolated recovery review, not a normal
 requirement for enabling production schedules.
 
-Keep traffic off on any refusal. For details or a workspace too large for
-the live check, use the [offline audit scan on a stopped copy](run-audit-consistency.md#scan-a-stopped-restored-copy)
-and retain its complete evidence before a separately reviewed cutover. Do
-not bypass a required policy, or infer that a provider action succeeded or
-should be replayed. The live scan is a point-in-time check, not a writer lock
-or a substitute for the [staged restore guard](backup-restore.md#require-a-clean-run-audit-before-publishing).
+Keep traffic off on any refusal. For a workspace larger than the live limit,
+investigate SQLite with the [offline audit scan on a stopped copy](run-audit-consistency.md#scan-a-stopped-restored-copy).
+For PostgreSQL, the [authenticated remote scan](api-reference.md#remote-audit-consistency--scan-a-bounded-range-automatically)
+can continue through additional pages. Keep the resulting evidence for a separately
+reviewed cutover. The required live check still reports `incomplete` above its limit.
+Its result describes a point in time. Confirm provider actions and replay decisions
+using separate evidence. For staged SQLite restores, use the
+[staged restore guard](backup-restore.md#require-a-clean-run-audit-before-publishing).
 
 ## 5. Review authenticated operational readiness
 

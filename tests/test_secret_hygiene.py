@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -165,6 +166,31 @@ class SecretHygieneTests(TestCase):
                 for finding in findings
             )
         )
+
+    def test_scanner_reports_ambiguous_json_and_unreadable_inputs_without_blocking(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            invalid = {"duplicate.json": '{"field":"first","field":"second"}',
+                       "deep.json": "[" * 2000 + "0" + "]" * 2000, "number.json": "[NaN]"}
+            for name, content in invalid.items():
+                (root / name).write_text(content)
+            target = root / "folder"
+            target.mkdir()
+            (target / "private.json").write_text('{"password":"fixture-only"}')
+            (root / "link").symlink_to(target, target_is_directory=True)
+            inputs = [*invalid, "link"]
+            expected = {**dict.fromkeys(invalid, "invalid JSON"), "link": "symbolic JSON path is not allowed"}
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(root / "pipe.json")
+                inputs.append("pipe.json")
+                expected["pipe.json"] = "JSON file is unavailable"
+            result = subprocess.run([sys.executable, str(ROOT / "scripts" / "secret_hygiene.py"), *inputs],
+                                    cwd=root, timeout=5, capture_output=True, text=True)
+            self.assertEqual((result.returncode, result.stderr), (1, ""))
+            report = json.loads(result.stdout)
+            self.assertEqual(set(report["scanned"]), set(inputs))
+            self.assertEqual({finding["source"]: finding["reason"] for finding in report["findings"]}, expected)
+            self.assertNotIn("fixture-only", result.stdout)
 
     def test_committed_workflow_examples_do_not_contain_obvious_secrets(self):
         workflow_paths = sorted((ROOT / "examples" / "workflows").glob("*.json"))

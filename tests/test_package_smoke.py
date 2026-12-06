@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from scripts import package_smoke
 from tests.support.cli import invoke_cli
+from tests.support.http import workspace_gateway, workspace_request
 from tests.wheel_source_fixtures import seed_wheel_sources
 from scripts.package_smoke import (
     REQUIRED_CONSOLE_COMMANDS,
@@ -211,17 +212,24 @@ class PackageSmokeTests(TestCase):
                         release / "release-artifact-sbom.json": json.dumps(spdx),
                         folder / "requirements.txt": "# locked dependencies\n\nskill2workflow==0.1.0 --hash=sha256:" +
                         manifest["artifact"]["sha256"] + "\n"}
+            altered = json.loads(json.dumps(manifest))
+            empty_file = next(entry for entry in altered["files"] if entry["path"] == "skill2workflow/__init__.py")
+            self.assertEqual(empty_file["size_bytes"], 0)
+            empty_file["size_bytes"] = False
             for path, value in receipts.items():
                 path.write_text(value)
             with patch("venv.EnvBuilder.create"), patch.object(package_smoke, "_run_offline_pip") as install:
                 for path, bad, error in ((release / "release-artifact-manifest.json", "{}", "manifest differs"),
+                                         (release / "release-artifact-manifest.json", json.dumps(altered), "manifest differs"),
                                          (release / "release-artifact-sbom.json", json.dumps({**spdx, "files": []}), "SPDX"),
                                          (folder / "requirements.txt", "--index-url https://example.invalid", "requirements")):
                     with self.subTest(path=path.name):
                         path.write_text(bad)
-                        with self.assertRaisesRegex(ValueError, error):
-                            run_package_smoke(repo, root / "consumer", from_release=release, install_only=True)
-                        path.write_text(receipts[path])
+                        try:
+                            with self.assertRaisesRegex(ValueError, error):
+                                run_package_smoke(repo, root / "consumer", from_release=release, install_only=True)
+                        finally:
+                            path.write_text(receipts[path])
                 install.assert_not_called()
             with self.assertRaisesRegex(ValueError, "must be separate"):
                 run_package_smoke(repo, release, from_release=release, install_only=True)
@@ -264,19 +272,7 @@ class PackageSmokeTests(TestCase):
                     wheel_dir = Path(command[command.index("--wheel-dir") + 1])
                     wheel_dir.mkdir(parents=True, exist_ok=True)
                     wheel = wheel_dir / "skill2workflow-0.1.0-py3-none-any.whl"
-                    with zipfile.ZipFile(wheel, "w") as archive:
-                        for name, data in payload.items():
-                            archive.writestr(name, data)
-                        archive.writestr(
-                            "skill2workflow-0.1.0.dist-info/licenses/LICENSE",
-                            (
-                                Path(__file__).resolve().parents[1] / "LICENSE"
-                            ).read_text(encoding="utf-8"),
-                        )
-                        archive.writestr(
-                            "skill2workflow-0.1.0.dist-info/METADATA",
-                            _valid_metadata(),
-                        )
+                    _write_test_wheel(wheel, extra=payload)
                 if "--report" in command:
                     wheel, = (work / "wheelhouse").glob("*.whl")
                     Path(command[command.index("--report") + 1]).write_text(json.dumps({"install": [{
@@ -393,110 +389,94 @@ class PackageSmokeTests(TestCase):
             all(cwd == (work / "isolated").resolve() for cwd in runtime_cwds)
         )
 
+    def run_compile_command(self, command):
+        reply = invoke_cli(*command[1:])
+        self.assertEqual(reply.status, 0, reply.stderr)
+        return json.loads(reply.stdout)
+
     def test_installed_skill_compiles_cover_cli_ui_and_ambiguity(self):
-        commands = []
-        requests = []
-        with TemporaryDirectory() as temporary:
+        with TemporaryDirectory() as temporary, workspace_gateway(once=False) as port:
             isolated = Path(temporary)
             console = isolated / "bin" / "skill2workflow"
+            commands, requests = [], []
 
-            def fake_run(command, cwd):
-                self.assertEqual(command[0], str(console))
-                self.assertEqual(cwd, isolated)
-                commands.append(command)
+            def run(command, cwd):
+                self.assertEqual((command[0], cwd), (str(console), isolated))
+                commands.append(command[1])
+                source = Path(command[2])
+                self.assertTrue(source.is_file())
                 if command[1] == "compile":
-                    source = Path(command[2])
                     markdown = source.read_text(encoding="utf-8")
-                    self.assertIn('等待负责人审核 <!-- skill2workflow: human_gate -->', markdown)
-                    self.assertIn('~~~~markdown', markdown)
-                    self.assertIn('private fenced example', markdown)
-                    self.assertIn('private nested example', markdown)
-                    section = next(name for name in ('Checklist', 'Workflow', 'Steps') if '## ' + name in markdown)
-                    return json.dumps(_process_compile_result(section, str(source)))
-                self.assertEqual(command[1], "validate")
-                self.assertTrue(Path(command[2]).is_file())
-                return json.dumps({"valid": True})
+                    for marker in ("等待负责人审核 <!-- skill2workflow: human_gate -->", "~~~~markdown",
+                                   "private fenced example", "private nested example"):
+                        self.assertIn(marker, markdown)
+                else:
+                    self.assertEqual(command[1], "validate")
+                return json.dumps(self.run_compile_command(command))
 
-            def fake_request(_console, _isolated, path, payload):
-                self.assertEqual((_console, _isolated), (console, isolated))
-                self.assertEqual(path, "/api/v1/skill-compiles")
-                markdown = payload["skill_markdown"]
-                requests.append(markdown)
-                if "## Workflow" in markdown and "## Steps" in markdown:
-                    return 400, {"error": "skill compile rejected"}
-                section = next(name for name in ('Checklist', 'Workflow', 'Steps') if '## ' + name in markdown)
-                return 200, _process_compile_result(section, "SKILL.md")
+            def post(binary, cwd, path, payload):
+                self.assertEqual((binary, cwd, path), (console, isolated, "/api/v1/skill-compiles"))
+                requests.append(payload["skill_markdown"])
+                return _compile_request(port, path, payload)
 
-            with patch("scripts.package_smoke._run", side_effect=fake_run), patch(
-                "scripts.package_smoke._installed_ui_json_request",
-                side_effect=fake_request,
+            with patch.object(package_smoke, "_run", side_effect=run), patch.object(
+                package_smoke, "_installed_ui_json_request", side_effect=post,
             ):
                 self.assertTrue(package_smoke._qualify_installed_skill_compiles(console, isolated))
 
-        self.assertEqual([command[1] for command in commands].count("compile"), 3)
-        self.assertEqual([command[1] for command in commands].count("validate"), 6)
-        self.assertEqual(len(requests), 4)
+        self.assertEqual((commands.count("compile"), commands.count("validate"), len(requests)), (3, 6, 4))
 
     def test_installed_skill_compiles_reject_fallback_missing_gates_and_bad_sources(self):
-        for defect in ("fallback", "human_gate", "verification", "section", "line", "identity", "description", "fenced_guard", "nested_example"):
+        cases = {
+            "fallback": [(("review", "ordered_step_count"), 0),
+                         (("workflow", "nodes"), [{"type": "step", "title": "Review skill guidance"}])],
+            "human gate": [(("workflow", "nodes", 2, "type"), "step")],
+            "verification": [(("workflow", "nodes", 3, "type"), "step")],
+            "section": [(("workflow", "nodes", 1, "metadata", "source", "section"), "Checklist")],
+            "line": [(("workflow", "nodes", 1, "metadata", "source", "line"), 99)],
+            "identity": [(("workflow", "workflow", "id"), "private-metadata-canary")],
+            "description": [(("workflow", "workflow", "description"), "private-metadata-canary")],
+            "fenced example": [(("workflow", "guards"), [{"description": "private fenced example"}])],
+            "nested example": [(("workflow", "guards"), [{"description": "private nested example"}])],
+        }
+        for defect, mutations in cases.items():
             with self.subTest(defect=defect), TemporaryDirectory() as temporary:
-                isolated = Path(temporary)
-
-                def fake_run(command, cwd, defect=defect):
-                    result = _process_compile_result("Workflow", str(command[2]))
-                    if defect == "fallback":
-                        result["review"]["ordered_step_count"] = 0
-                        result["workflow"]["nodes"] = [
-                            {"type": "step", "title": "Review skill guidance"}
-                        ]
-                    elif defect in ("human_gate", "verification"):
-                        index = 2 if defect == "human_gate" else 3
-                        result["workflow"]["nodes"][index]["type"] = "step"
-                    elif defect == "section":
-                        result["workflow"]["nodes"][1]["metadata"]["source"]["section"] = "Checklist"
-                    elif defect in ("identity", "description"):
-                        result['workflow']['workflow']['id' if defect == 'identity' else 'description'] = 'private-metadata-canary'
-                    elif defect == 'fenced_guard':
-                        result['workflow']['guards'] = [{'description': 'private fenced example'}]
-                    elif defect == 'nested_example':
-                        result['workflow']['guards'] = [{'description': 'private nested example'}]
-                    else:
-                        result["workflow"]["nodes"][1]["metadata"]["source"]["line"] = 99
-                    return json.dumps(result)
-
-                with patch("scripts.package_smoke._run", side_effect=fake_run), patch(
-                    "scripts.package_smoke._installed_ui_json_request"
+                def run(command, cwd, mutations=mutations):
+                    report = self.run_compile_command(command)
+                    for path, value in mutations:
+                        target = report
+                        for field in path[:-1]:
+                            target = target[field]
+                        target[path[-1]] = value
+                    return json.dumps(report)
+                with patch.object(package_smoke, "_run", side_effect=run), patch.object(
+                    package_smoke, "_installed_ui_json_request"
                 ) as ui_request, self.assertRaisesRegex(RuntimeError, "Skill compile"):
-                    package_smoke._qualify_installed_skill_compiles(Path("installed-cli"), isolated)
+                    package_smoke._qualify_installed_skill_compiles(Path("installed-cli"), Path(temporary))
                 ui_request.assert_not_called()
 
     def test_installed_skill_compiles_reject_invalid_dsl_and_unsafe_ambiguity_results(self):
-        for defect in ("invalid_dsl", "accepted_ambiguity", "echoed_source"):
-            with self.subTest(defect=defect), TemporaryDirectory() as temporary:
-                isolated = Path(temporary)
+        with workspace_gateway(once=False) as port:
+            for defect in ("invalid_dsl", "accepted_ambiguity", "echoed_source"):
+                with self.subTest(defect=defect), TemporaryDirectory() as temporary:
+                    def run(command, cwd, defect=defect):
+                        document = self.run_compile_command(command)
+                        if command[1] == "validate" and defect == "invalid_dsl":
+                            document["valid"] = False
+                        return json.dumps(document)
 
-                def fake_run(command, cwd, defect=defect):
-                    if command[1] == "compile":
-                        source = Path(command[2])
-                        markdown = source.read_text()
-                        section = next(name for name in ('Checklist', 'Workflow', 'Steps') if '## ' + name in markdown)
-                        return json.dumps(_process_compile_result(section, str(source)))
-                    return json.dumps({"valid": defect != "invalid_dsl"})
+                    def post(_console, _cwd, path, payload, defect=defect):
+                        status, report = _compile_request(port, path, payload)
+                        if status == 400:
+                            if defect == "accepted_ambiguity":
+                                return _compile_request(port, path, {"skill_markdown": "## Workflow\n\n1. Prepare output"})
+                            return 400, {"error": payload["skill_markdown"]}
+                        return status, report
 
-                def fake_request(_console, _isolated, _path, payload, defect=defect):
-                    markdown = payload["skill_markdown"]
-                    if "## Workflow" in markdown and "## Steps" in markdown:
-                        if defect == "accepted_ambiguity":
-                            return 200, _process_compile_result("Workflow", "SKILL.md")
-                        return 400, {"error": markdown}
-                    section = next(name for name in ('Checklist', 'Workflow', 'Steps') if '## ' + name in markdown)
-                    return 200, _process_compile_result(section, "SKILL.md")
-
-                with patch("scripts.package_smoke._run", side_effect=fake_run), patch(
-                    "scripts.package_smoke._installed_ui_json_request",
-                    side_effect=fake_request,
-                ), self.assertRaisesRegex(RuntimeError, "Skill compile"):
-                    package_smoke._qualify_installed_skill_compiles(Path("installed-cli"), isolated)
+                    with patch.object(package_smoke, "_run", side_effect=run), patch.object(
+                        package_smoke, "_installed_ui_json_request", side_effect=post,
+                    ), self.assertRaisesRegex(RuntimeError, "Skill compile"):
+                        package_smoke._qualify_installed_skill_compiles(Path("installed-cli"), Path(temporary))
 
     def test_installed_ui_json_request_handles_rejection_once_and_isolates_python(self):
         from contextlib import contextmanager
@@ -598,38 +578,10 @@ class PackageSmokeTests(TestCase):
                 _inspect_wheel(wheel)
 
 
-def _process_compile_result(section, source_file):
-    steps = [
-        ("step", "Prepare output"),
-        ("human_gate", "等待负责人审核"),
-        ("verification", "Verify completion"),
-    ]
-    return {
-        "workflow": {
-            "workflow": {'id': 'workflow_installed_process', 'name': 'installed-process',
-                         'description': 'Compile reviewed input. Keep the intended identity.'},
-            "guards": [],
-            "nodes": [{"type": "start"}] + [
-                {
-                    "type": node_type,
-                    "title": title,
-                    "metadata": {"source": {
-                        "file": source_file, "kind": "ordered_step", "index": index,
-                        "section": section, "line": index + 12,
-                        **({"inferred_type": "step", "matched_term": None} if index == 1 else
-                           {"inferred_type": "verification", "matched_term": "verify"} if index == 3 else {}),
-                    }},
-                }
-                for index, (node_type, title) in enumerate(steps, 1)
-            ] + [{"type": "failure"}, {"type": "end"}],
-        },
-        "review": {
-            "schema_version": "skill2workflow-skill-compile-review-0.1.0",
-            "ordered_step_count": 3, "executable_node_count": 3,
-            "human_gate_count": 1, "verification_node_count": 1,
-            "hard_gate_count": 0, "notices": ["inferred_node:1:step:", "inferred_node:3:verification:verify"],
-        },
-    }
+def _compile_request(port, path, payload):
+    status, _, raw = workspace_request(port, "POST", path, body=json.dumps(payload).encode(),
+                                       headers={"Content-Type": "application/json"})
+    return status, json.loads(raw)
 
 
 def _write_test_wheel(
@@ -642,7 +594,7 @@ def _write_test_wheel(
 ) -> None:
     metadata = metadata or _valid_metadata()
     with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("skill2workflow/__init__.py", "")
+        files = {"skill2workflow/__init__.py": "", **(extra or {})}
         archive.writestr(
             "skill2workflow-0.1.0.dist-info/METADATA", metadata
         )
@@ -654,7 +606,7 @@ def _write_test_wheel(
                     encoding="utf-8"
                 ),
             )
-        for name, value in (extra or {}).items():
+        for name, value in files.items():
             archive.writestr(name, value)
 
 

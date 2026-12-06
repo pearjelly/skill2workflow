@@ -48,20 +48,10 @@ def replayable(state):
     return node.get("side_effect") in ("none", "idempotent")
 
 
-@contextmanager
 def claim(executor, state, *, checkpoint=False):
     if not executor.execution_owner or not hasattr(executor.store, "_connection"):
         raise ValueError("durable continuation requires an owned SQLite executor")
-    run_id = state["run_id"]
-    ticket = "execution_" + uuid4().hex
-    guard = executor._current_execution_guard()
-    executor.store.claim_execution(run_id, executor.execution_owner, ticket, expected_state=state,
-                                  execution_guard=guard, checkpoint=checkpoint)
-    token = executor._execution_ids.set({**(executor._execution_ids.get() or {}), run_id: ticket})
-    try:
-        yield
-    finally:
-        executor._execution_ids.reset(token)
+    return executor._execution_claim(state, checkpoint=checkpoint)
 
 
 def resume_checkpoint(executor, state):

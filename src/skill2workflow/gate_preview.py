@@ -5,8 +5,8 @@ from graphlib import TopologicalSorter
 
 from ._operator_text import operator_text
 from ._skill_source import source_field_hint
-from .compiler import validate_workflow_structured, _decision_targets
-from .engine.dag_runner import entries
+from .compiler import validate_workflow_structured
+from .domain.graph import child_entries, decision_routes
 from .explain import MAX_WORKFLOW_EXPLANATION_BYTES, MAX_WORKFLOW_EXPLANATION_EDGES, MAX_WORKFLOW_EXPLANATION_NODES
 from .preflight import HTTP_ISSUE_GUIDANCE, check_scoped_http_requests
 from .review_ir import NodeReview
@@ -39,7 +39,7 @@ def _routes(node):
     """Possible parent-cursor transitions, in the executor's order."""
     kind = node["type"]
     if kind == "decision":
-        return [target for _, target in _decision_targets(node)]
+        return [target for _, target in decision_routes(node)]
     if kind in ("end", "failure", "human_gate"):
         return []
     targets = [node["on_success"]] if node.get("on_success") else []
@@ -56,11 +56,11 @@ def _gate_routes(nodes):
     if joins:
         # DSL 0.3 is acyclic. In reverse topological order we already know if
         # every child can finish its own path before another human approval.
-        dependencies = {key: [*routes[key], *entries(node)] for key, node in nodes.items()}
+        dependencies = {key: [*routes[key], *child_entries(node)] for key, node in nodes.items()}
         reachable = {}
         for key in TopologicalSorter(dependencies).static_order():
             node = nodes[key]
-            if node["type"] == "parallel" and any(node["on_success"] not in reachable[child] for child in entries(node)):
+            if node["type"] == "parallel" and any(node["on_success"] not in reachable[child] for child in child_entries(node)):
                 routes[key] = routes[key][1:]
             reachable[key] = set().union(*(reachable[target] for target in routes[key]))
             if key in joins:
@@ -91,7 +91,7 @@ def before_next_gate(nodes, entry, routes=None):
         active.add(frame)
         stack.append((node_id, stop, True))
         stack.extend((target, stop, False) for target in reversed(routes[node_id]))
-        stack.extend((target, node["on_success"], False) for target in reversed(entries(node)))
+        stack.extend((target, node["on_success"], False) for target in reversed(child_entries(node)))
 
 
 def _branch(nodes, entry, policies, routes):

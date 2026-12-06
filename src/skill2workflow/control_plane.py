@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-import tempfile
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
@@ -590,7 +589,11 @@ class LocalControlPlane:
         options = {"trigger_fingerprint": trigger_fingerprint} if trigger_fingerprint else {}
 
         def emit(state, first, *, started, settled):
-            events = [] if started else [self._run_started_event(state, workflow_id, version, trigger, started_at)]
+            events = []
+            if not started:
+                scope = _run_audit_scope(state, workflow_id, version)
+                events.append({**scope, "type": "run_started", "timestamp": started_at,
+                               **(trigger_audit_fields(trigger) if trigger else {})})
             events.extend(self._runtime_audit_events(state, workflow_id, version, start_index=first))
             if settled:
                 events.append(self._run_terminal_event(state, workflow_id, version))
@@ -624,37 +627,16 @@ class LocalControlPlane:
         return state
 
     @staticmethod
-    def _run_started_event(state, workflow_id, version, trigger, started_at):
-        started_event = {
-            "type": "run_started",
-            "run_id": state["run_id"],
-            "workflow_id": workflow_id,
-            "workflow_version": version,
-            "timestamp": started_at,
-        }
-        if trigger:
-            started_event.update(trigger_audit_fields(trigger))
-        return started_event
-
-    @staticmethod
     def _run_terminal_event(state, workflow_id, version):
-        terminal_event = {
-            "type": f"run_{state['status']}",
-            "run_id": state["run_id"],
-            "workflow_id": workflow_id,
-            "workflow_version": version,
-            "timestamp": _now(),
-        }
-        if state.get("error_code"):
-            terminal_event["error_code"] = str(state["error_code"])
-        if state["workflow"].get("schema_version") == "0.3.0" and state["events"]:
-            terminal_event["timestamp"] = state["events"][-1]["timestamp"]
-        is_workflow_timeout = state.get("error_code") == "workflow_timeout"
-        if is_workflow_timeout:
-            terminal_event = _workflow_timeout_audit_event(state, workflow_id, version)
-        elif state.get("error_code") == VISIT_LIMIT_CODE or state.get("error_code") in DEADLINES:
-            terminal_event["timestamp"] = _terminal_checkpoint_timestamp(state)
-        return terminal_event
+        if state.get("error_code") == "workflow_timeout":
+            return _workflow_timeout_audit_event(state, workflow_id, version)
+        if state.get("error_code") == VISIT_LIMIT_CODE or state.get("error_code") in DEADLINES:
+            timestamp = _terminal_checkpoint_timestamp(state)
+        elif state["workflow"].get("schema_version") == "0.3.0" and state["events"]:
+            timestamp = state["events"][-1]["timestamp"]
+        else:
+            timestamp = _now()
+        return _terminal_audit_event(_run_audit_scope(state, workflow_id, version), state, timestamp)
 
     def lookup_trigger_receipt(self, request: Dict[str, object]) -> Optional[Dict[str, object]]:
         """Read a matching completed SQLite claim without admission or registry access."""
@@ -779,18 +761,25 @@ class LocalControlPlane:
         return workflow
 
     def _audit_child_checkpoint(self, db, state, first):
-        run_id, workflow, version = state["run_id"], state["workflow_id"], state["workflow_version"]
-        base = {"run_id": run_id, "workflow_id": workflow, "workflow_version": version}
-        events = self._runtime_audit_events(state, workflow, version, start_index=first)
+        self._audit_gate_checkpoint(db, state, first, child=True)
+
+    def _audit_gate_checkpoint(self, db, state, first, *, child=False):
+        """Project a gate transition in its run transaction, preserving descendant audit order."""
+        scope = _run_audit_scope(state, state["workflow_id"], state["workflow_version"])
         fresh = state["events"][first:]
-        if state["status"] == "created":
-            events.append({**base, "type": "run_started", "parent_run_id": state["execution"]["parent_run_id"], "timestamp": _now()})
-        for event in fresh:
-            if event["type"] == "human_gate_resumed":
-                events.append({**base, "type": "run_resumed", "approved": event["approved"],
-                               "execution": "enforced", "timestamp": event["timestamp"]})
-        if fresh and state["status"] not in ("created", "running") and fresh[-1]["type"] != "gate_vote_recorded":
-            events.append({**base, "type": "run_" + state["status"], "timestamp": fresh[-1]["timestamp"]})
+        runtime = self._runtime_audit_events(state, scope["workflow_id"], scope["workflow_version"],
+                                             start_index=first, require_saved_time=not child)
+        decisions = [_resumed_audit_event(scope, event) for event in fresh if event.get("type") == "human_gate_resumed"]
+        status = state["status"]
+        if child and status == "created":
+            runtime.append({**scope, "type": "run_started", "parent_run_id": state["execution"]["parent_run_id"], "timestamp": _now()})
+        events = runtime + decisions if child else decisions + runtime
+        if fresh and status not in ("created", "running"):
+            last = fresh[-1]
+            if child and last["type"] != "gate_vote_recorded":
+                events.append({**scope, "type": "run_" + status, "timestamp": last["timestamp"]})
+            elif not child and (last["type"] in _SETTLED_GATE_EVENTS or status == "failed"):
+                events.append(_terminal_audit_event(scope, state, last["timestamp"]))
         with self.store.join_checkpoint(db):
             self._append_audit_batch(events)
 
@@ -873,27 +862,7 @@ class LocalControlPlane:
         )
         options = {"form": form, "actor_id": actor_id} if form is not None or actor_id is not None else {}
         if self._unified:
-            base = {"run_id": run_id, "workflow_id": workflow_id, "workflow_version": workflow_version}
-            def project(db, state, first):
-                fresh = state["events"][first:]
-                batch = []
-                for event in fresh:
-                    if event.get("type") == "human_gate_resumed":
-                        batch.append({**base, "type": "run_resumed", "execution": "enforced",
-                                      "approved": event["approved"], "timestamp": event["timestamp"]})
-                batch.extend(self._runtime_audit_events(state, workflow_id, workflow_version,
-                                                        start_index=first, require_saved_time=True))
-                if state["status"] not in ("created", "running") and fresh:
-                    final = fresh[-1]
-                    if final["type"] in ("human_gate_waiting", "run_completed", "run_failed", "run_cancelled", "run_interrupted",
-                                          "timer_waiting", "signal_waiting", "child_waiting") or state["status"] == "failed":
-                        terminal = {**base, "type": "run_" + state["status"], "timestamp": final["timestamp"]}
-                        if state.get("error_code"):
-                            terminal["error_code"] = state["error_code"]
-                        batch.append(terminal)
-                with self.store.join_checkpoint(db):
-                    self._append_audit_batch(batch)
-            with observe_run_checkpoints(run_id, project, descendants=self._audit_child_checkpoint):
+            with observe_run_checkpoints(run_id, self._audit_gate_checkpoint, descendants=self._audit_child_checkpoint):
                 return self.executor.resume(run_id, approved=approved, expected_state=current, **options)
         state = self.executor.resume(run_id, approved=approved, expected_state=current, **options)
         votes = [{"type": "gate_vote_recorded", "run_id": run_id, "workflow_id": workflow_id,
@@ -991,36 +960,9 @@ class LocalControlPlane:
                 raise WaitingAuditConflict("waiting run audit requires review")
         else:
             terminal_timestamp = _terminal_checkpoint_timestamp(state)
-        terminal_event = {
-            "type": f"run_{state['status']}",
-            "run_id": run_id,
-            "workflow_id": workflow_id,
-            "workflow_version": workflow_version,
-            "timestamp": terminal_timestamp,
-        }
-        if state.get("error_code"):
-            terminal_event["error_code"] = str(state["error_code"])
-        return (
-            [
-                {
-                    "type": "run_resumed",
-                    "execution": "enforced",
-                    "run_id": run_id,
-                    "workflow_id": workflow_id,
-                    "workflow_version": workflow_version,
-                    "approved": approved,
-                    "timestamp": resumed_timestamp,
-                }
-            ]
-            + self._runtime_audit_events(
-                state,
-                workflow_id,
-                workflow_version,
-                start_index=start_index,
-                require_saved_time=True,
-            )
-            + [terminal_event]
-        )
+        scope = _run_audit_scope(state, workflow_id, workflow_version)
+        runtime = self._runtime_audit_events(state, workflow_id, workflow_version, start_index=start_index, require_saved_time=True)
+        return [_resumed_audit_event(scope, resumed), *runtime, _terminal_audit_event(scope, state, terminal_timestamp)]
 
     def cancel_published_run(self, run_id: str) -> RunState:
         """Request an idempotent cancellation without accepting arbitrary reason text."""
@@ -1040,30 +982,13 @@ class LocalControlPlane:
         return state
 
     def _append_cancel_audit(self, state, run_id, workflow_id, workflow_version):
-        events = [
-            {
-                "type": "run_cancel_requested",
-                "run_id": run_id,
-                "workflow_id": workflow_id,
-                "workflow_version": workflow_version,
-                "timestamp": _last_run_event_timestamp(
-                    state, "run_cancel_requested"
-                )
-                or _now(),
-            }
-        ]
+        scope = _run_audit_scope(state, workflow_id, workflow_version)
+        kinds = ["run_cancel_requested"]
         if state["status"] == "cancelled":
-            events.append(
-                {
-                    "type": "run_cancelled",
-                    "run_id": run_id,
-                    "workflow_id": workflow_id,
-                    "workflow_version": workflow_version,
-                    "timestamp": _last_run_event_timestamp(state, "run_cancelled")
-                    or _now(),
-                }
-            )
-        self._append_missing_audit_event_types(run_id, events)
+            kinds.append("run_cancelled")
+        self._append_missing_audit_event_types(run_id, [
+            {**scope, "type": kind, "timestamp": _last_run_event_timestamp(state, kind) or _now()} for kind in kinds
+        ])
 
     def list_runs(self, limit: int = None) -> List[RunState]:
         return self.executor.list_runs(limit=limit)
@@ -1561,64 +1486,29 @@ def _ensure_immutable_artifact(
 ) -> bool:
     """Create one artifact without allowing a concurrent writer to replace it."""
 
+    from ._atomic_publish import publish_new_file, staged_file
+
     payload = encode_workflow_artifact(workflow)
+    unavailable = f"published workflow artifact unavailable: {workflow_id}@{version}"
 
-    def verify_existing() -> None:
-        if path_has_symlink_component(root, path):
-            raise ValueError(
-                f"published workflow artifact unavailable: {workflow_id}@{version}"
-            )
-        try:
-            existing = read_workflow_artifact(path)
-        except (OSError, TypeError, ValueError, json.JSONDecodeError) as error:
-            raise ValueError(
-                f"published workflow artifact unavailable: {workflow_id}@{version}"
-            ) from error
-        if canonical_json_checksum(existing) != checksum:
-            raise ValueError(
-                f"published workflow version is immutable: {workflow_id}@{version}"
-            )
-
-    if path_has_symlink_component(root, path):
-        raise ValueError(
-            f"published workflow artifact unavailable: {workflow_id}@{version}"
-        )
-    if path.exists():
-        verify_existing()
+    def verify(issue):
+        if issue == "checksum_mismatch":
+            raise ValueError(f"published workflow version is immutable: {workflow_id}@{version}")
+        if issue is not None:
+            raise ValueError(unavailable)
         return False
 
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", dir=str(path.parent)
-    )
-    descriptor_open = True
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            descriptor_open = False
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
+    issue = workflow_artifact_issue(root, path, checksum)
+    if issue != "missing":
+        return verify(issue)
+    with staged_file(path, payload, best_effort_cleanup=True) as staged:
         try:
-            from ._atomic_publish import publish_new_file
-            publish_new_file(Path(temporary_name), path, prefer_rename=True)
+            publish_new_file(staged, path, prefer_rename=True)
             return True
         except FileExistsError:
-            verify_existing()
+            return verify(workflow_artifact_issue(root, path, checksum))
         except OSError as error:
-            raise ValueError(
-                f"published workflow artifact unavailable: {workflow_id}@{version}"
-            ) from error
-    finally:
-        if descriptor_open:
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
-        try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass
+            raise ValueError(unavailable) from error
 
 
 def _safe_artifact_reference(value: object):
@@ -1828,6 +1718,25 @@ def _expected_run_audit_counts_from_summary(
     elif status == "cancelled" and expected.get("run_cancelled", 0) == 0:
         expected["run_cancelled"] = 1
     return expected
+
+
+_SETTLED_GATE_EVENTS = {"human_gate_waiting", "run_completed", "run_failed", "run_cancelled", "run_interrupted",
+                        "timer_waiting", "signal_waiting", "child_waiting"}
+
+
+def _run_audit_scope(state, workflow_id, version):
+    return {"run_id": str(state.get("run_id", "")), "workflow_id": workflow_id, "workflow_version": version}
+
+
+def _terminal_audit_event(scope, state, timestamp):
+    event = {**scope, "type": "run_" + state["status"], "timestamp": timestamp}
+    if state.get("error_code"):
+        event["error_code"] = str(state["error_code"])
+    return event
+
+
+def _resumed_audit_event(scope, marker):
+    return {**scope, "type": "run_resumed", "execution": "enforced", "approved": marker["approved"], "timestamp": marker["timestamp"]}
 
 
 def _terminal_checkpoint_timestamp(state: RunState) -> str:

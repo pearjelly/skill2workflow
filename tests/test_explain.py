@@ -17,6 +17,20 @@ from skill2workflow.explain import (
 
 
 class WorkflowExplanationTests(TestCase):
+    def test_preflight_and_plan_distinguish_declared_metadata_from_dispatched_tools(self):
+        from skill2workflow.preflight import build_workflow_preflight
+        workflow = _workflow()
+        workflow["nodes"][1]["connector"] = {"id": "manual", "credentials": [{"name": "private-handle"}]}
+        original = copy.deepcopy(workflow)
+        for builder in (build_workflow_explanation, build_workflow_preflight):
+            with self.subTest(builder=builder.__name__):
+                report = builder(workflow)
+                self.assertEqual(report["summary"]["connector_node_count"], 2)
+                self.assertEqual(report["summary"]["side_effecting_node_count"], 1)
+                self.assertEqual(report["nodes"][1]["connector"]["credential_handle_count"], 1)
+                self.assertNotIn("private-handle", json.dumps(report))
+        self.assertEqual(workflow, original)
+
     def test_text_preserves_existing_plain_output_exactly(self):
         explanation = build_workflow_explanation(_workflow())
         self.assertEqual(render_workflow_explanation_text(explanation),

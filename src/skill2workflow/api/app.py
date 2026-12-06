@@ -269,6 +269,8 @@ def serve_asgi(runtime, ready_callback):
         async def main_loop(self):
             with runtime._lifecycle_lock:
                 runtime._shutdown_writer = writer
+                if runtime._shutdown_requested:
+                    runtime.begin_shutdown()
                 if runtime.status == "draining":
                     return
                 runtime._status = "ready"

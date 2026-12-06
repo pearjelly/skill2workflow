@@ -1,7 +1,7 @@
 """Portable review runs the existing profiles on the verified DSL, without extraction."""
 import json
 from hashlib import sha256
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -27,10 +27,11 @@ def invoke(args, raw=b"", *, stream=None):
 
 class BundleHttpPreflightTests(TestCase):
     def test_guarded_run_dispatches_once_using_only_the_admitted_bundle_and_input(self):
-        from tests.test_cli import _CliConnectorTestServer, _mapped_connector_workflow
+        from tests.test_cli import _mapped_connector_workflow
+        from tests.support.http import ConnectorPeer
         from skill2workflow.preflight import build_workflow_preflight
 
-        with closing(_CliConnectorTestServer()) as server, TemporaryDirectory() as tmp:
+        with ConnectorPeer("/credential", methods=("GET", "POST")) as server, TemporaryDirectory() as tmp:
             root = Path(tmp)
             bundle, source = root / "flow.s2w", root / "input.json"
             create_workflow_bundle(_mapped_connector_workflow(server.url), bundle)

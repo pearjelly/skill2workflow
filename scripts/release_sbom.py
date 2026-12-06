@@ -6,18 +6,16 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import sys
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
 try:
-    from release_manifest import build_release_manifest
+    from release_manifest import build_release_manifest, write_release_manifest
 except ImportError:  # pragma: no cover - exercised when imported as scripts.release_sbom
-    from scripts.release_manifest import build_release_manifest
+    from scripts.release_manifest import build_release_manifest, write_release_manifest
 
 
 SBOM_SCHEMA_VERSION = "skill2workflow-release-sbom-0.1.0"
@@ -59,7 +57,12 @@ def build_runtime_sbom(wheel_dir: Path, installation: dict) -> dict:
 def build_release_sbom(wheel: Path) -> Dict[str, object]:
     """Return an SPDX 2.3 document derived from the qualified wheel manifest."""
 
-    manifest = build_release_manifest(Path(wheel))
+    return spdx_from_manifest(build_release_manifest(wheel))
+
+
+def spdx_from_manifest(manifest: dict) -> dict:
+    """Derive each package and file identity from the same inspected wheel."""
+
     artifact = manifest["artifact"]
     distribution = manifest["distribution"]
     files = manifest["files"]
@@ -141,28 +144,7 @@ def build_release_sbom(wheel: Path) -> Dict[str, object]:
 def write_release_sbom(output: Path, sbom: Dict[str, object]) -> None:
     """Atomically write one public SPDX document without exposing source paths."""
 
-    output = Path(output).resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(sbom, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    temporary = None
-    try:
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{output.name}.", suffix=".tmp", dir=str(output.parent)
-        )
-        temporary = Path(temporary_name)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.chmod(0o644)
-        os.replace(temporary, output)
-        temporary = None
-    finally:
-        if temporary is not None:
-            try:
-                temporary.unlink()
-            except FileNotFoundError:
-                pass
+    write_release_manifest(output, sbom)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -183,7 +165,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "schema_version": SBOM_SCHEMA_VERSION,
                 "spdx_version": SPDX_VERSION,
                 "output": str(Path(args.output).resolve()),
-                "wheel_sha256": _wheel_sha256(sbom),
+                "wheel_sha256": sbom_wheel_sha256(sbom),
                 "file_count": len(sbom["files"]),
                 "package": package["name"],
                 "version": package["versionInfo"],
@@ -202,7 +184,7 @@ def _file_spdx_id(path: str) -> str:
     return f"SPDXRef-File-{digest}"
 
 
-def _wheel_sha256(sbom: Dict[str, object]) -> str:
+def sbom_wheel_sha256(sbom: Dict[str, object]) -> str:
     comment = str(sbom.get("documentComment", ""))
     prefix = f"{SBOM_SCHEMA_VERSION}; wheel-sha256="
     if not comment.startswith(prefix):

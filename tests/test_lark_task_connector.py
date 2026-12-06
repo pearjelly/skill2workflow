@@ -23,6 +23,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class LarkTaskConnectorTests(TestCase):
+    def assert_live_failure(self, result, provider_status, *private_values):
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["audit"]["provider_status"], provider_status)
+        self.assertEqual(result["error"], f"lark_task live request failed: {provider_status}")
+        encoded = json.dumps(result, ensure_ascii=False)
+        for value in private_values:
+            self.assertNotIn(value, encoded)
+
     def test_lark_task_manifest_is_explicit_external_connector(self):
         connector = _load_lark_task_connector()
 
@@ -179,14 +187,7 @@ class LarkTaskConnectorTests(TestCase):
         transport = _FakeTransport()
         runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
 
-        with patch.dict(os.environ, {"SKILL2WORKFLOW_LARK_TASK_LIVE": "1"}, clear=True):
-            result = runtime.execute_connector(
-                _lark_task_node(mode="live"),
-                credential_provider=StaticCredentialProvider(
-                    {"lark_bot_access_token": "local-lark-secret"}
-                ),
-                context=_execution_context(),
-            )
+        result = _execute_live(runtime)
 
         self.assertEqual(result["status"], "completed")
         self.assertEqual(len(transport.calls), 1)
@@ -247,12 +248,7 @@ class LarkTaskConnectorTests(TestCase):
             }
         )
 
-        with patch.dict(os.environ, {"SKILL2WORKFLOW_LARK_TASK_LIVE": "1"}, clear=True):
-            result = runtime.execute_connector(
-                node,
-                credential_provider=provider,
-                context=_execution_context(),
-            )
+        result = _execute_live(runtime, node=node, provider=provider)
 
         self.assertEqual(result["status"], "completed")
         self.assertEqual(provider.calls, ["lark_bot_access_token"])
@@ -279,28 +275,15 @@ class LarkTaskConnectorTests(TestCase):
             with self.subTest(status=status, expected_status=expected_status):
                 transport = _FakeTransport(status=status, payload=payload)
                 runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
-                with patch.dict(os.environ, {"SKILL2WORKFLOW_LARK_TASK_LIVE": "1"}, clear=True):
-                    result = runtime.execute_connector(
-                        _lark_task_node(mode="live"),
-                        credential_provider=StaticCredentialProvider(
-                            {"lark_bot_access_token": "local-lark-secret"}
-                        ),
-                        context=_execution_context(),
-                    )
+                result = _execute_live(runtime)
 
-                self.assertEqual(result["status"], "failed")
-                self.assertEqual(result["audit"]["provider_status"], expected_status)
+                self.assert_live_failure(
+                    result, expected_status,
+                    "local-lark-secret", "raw-", "not-json-provider-body",
+                )
                 self.assertTrue(result["audit"]["idempotency_key_present"])
                 self.assertFalse(result["audit"]["lark_task_id_present"])
-                self.assertEqual(
-                    result["error"],
-                    f"lark_task live request failed: {expected_status}",
-                )
                 self.assertEqual(result["output"], result["audit"])
-                encoded = json.dumps(result, ensure_ascii=False)
-                self.assertNotIn("local-lark-secret", encoded)
-                self.assertNotIn("raw-", encoded)
-                self.assertNotIn("not-json-provider-body", encoded)
 
     def test_lark_task_live_mode_normalizes_timeout_and_malformed_success(self):
         cases = [
@@ -327,31 +310,15 @@ class LarkTaskConnectorTests(TestCase):
         for transport, expected_status in cases:
             with self.subTest(expected_status=expected_status):
                 runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
-                with patch.dict(os.environ, {"SKILL2WORKFLOW_LARK_TASK_LIVE": "1"}, clear=True):
-                    result = runtime.execute_connector(
-                        _lark_task_node(mode="live"),
-                        credential_provider=StaticCredentialProvider(
-                            {"lark_bot_access_token": "local-lark-secret"}
-                        ),
-                        context=_execution_context(),
-                    )
+                result = _execute_live(runtime)
 
-                self.assertEqual(result["status"], "failed")
-                self.assertEqual(result["audit"]["provider_status"], expected_status)
+                self.assert_live_failure(
+                    result, expected_status,
+                    "local-lark-secret", "raw timeout body", "raw socket timeout", "raw network failure",
+                    "raw http reason", "raw-http-body", "not-json-success-body",
+                )
                 self.assertTrue(result["audit"]["idempotency_key_present"])
                 self.assertFalse(result["audit"]["lark_task_id_present"])
-                self.assertEqual(
-                    result["error"],
-                    f"lark_task live request failed: {expected_status}",
-                )
-                encoded = json.dumps(result, ensure_ascii=False)
-                self.assertNotIn("local-lark-secret", encoded)
-                self.assertNotIn("raw timeout body", encoded)
-                self.assertNotIn("raw socket timeout", encoded)
-                self.assertNotIn("raw network failure", encoded)
-                self.assertNotIn("raw http reason", encoded)
-                self.assertNotIn("raw-http-body", encoded)
-                self.assertNotIn("not-json-success-body", encoded)
 
     def test_lark_task_live_mode_normalizes_response_read_failures_and_closes(self):
         timeout_response = _FakeResponse(
@@ -387,30 +354,16 @@ class LarkTaskConnectorTests(TestCase):
         for transport, close_target, expected_status in cases:
             with self.subTest(expected_status=expected_status):
                 runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
-                with patch.dict(os.environ, {"SKILL2WORKFLOW_LARK_TASK_LIVE": "1"}, clear=True):
-                    result = runtime.execute_connector(
-                        _lark_task_node(mode="live"),
-                        credential_provider=StaticCredentialProvider(
-                            {"lark_bot_access_token": "local-lark-secret"}
-                        ),
-                        context=_execution_context(),
-                    )
+                result = _execute_live(runtime)
 
-                self.assertEqual(result["status"], "failed")
-                self.assertEqual(result["audit"]["provider_status"], expected_status)
+                self.assert_live_failure(
+                    result, expected_status,
+                    "local-lark-secret", "raw response read timeout", "raw http error read timeout",
+                    "raw http error reason", "raw response read network failure",
+                )
                 self.assertTrue(result["audit"]["idempotency_key_present"])
                 self.assertFalse(result["audit"]["lark_task_id_present"])
-                self.assertEqual(
-                    result["error"],
-                    f"lark_task live request failed: {expected_status}",
-                )
                 self.assertTrue(close_target.closed)
-                encoded = json.dumps(result, ensure_ascii=False)
-                self.assertNotIn("local-lark-secret", encoded)
-                self.assertNotIn("raw response read timeout", encoded)
-                self.assertNotIn("raw http error read timeout", encoded)
-                self.assertNotIn("raw http error reason", encoded)
-                self.assertNotIn("raw response read network failure", encoded)
 
     def test_lark_task_live_mode_normalizes_ordinary_transport_failures_without_leakage(self):
         token = "dummy-transport-token"
@@ -419,59 +372,29 @@ class LarkTaskConnectorTests(TestCase):
             raise ValueError(f"raw transport failure: {request.get_header('Authorization')}")
 
         runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
-        with patch.dict(os.environ, {"SKILL2WORKFLOW_LARK_TASK_LIVE": "1"}, clear=True):
-            result = runtime.execute_connector(
-                _lark_task_node(mode="live"),
-                credential_provider=StaticCredentialProvider({"lark_bot_access_token": token}),
-                context=_execution_context(),
-            )
+        result = _execute_live(runtime, token=token)
 
-        self.assertEqual(result["status"], "failed")
-        self.assertEqual(result["audit"]["provider_status"], "provider_unavailable")
-        self.assertEqual(result["error"], "lark_task live request failed: provider_unavailable")
-        encoded = json.dumps(result, ensure_ascii=False)
-        self.assertNotIn(token, encoded)
-        self.assertNotIn("raw transport failure", encoded)
+        self.assert_live_failure(result, "provider_unavailable", token, "raw transport failure")
 
     def test_lark_task_live_mode_normalizes_ordinary_response_read_failures_and_closes(self):
         token = "dummy-read-token"
         response = _FakeResponse(200, {}, error=ValueError(f"raw response read failure: {token}"))
         runtime = ConnectorRuntime([_load_lark_task_connector(_FakeTransport(response=response))])
 
-        with patch.dict(os.environ, {"SKILL2WORKFLOW_LARK_TASK_LIVE": "1"}, clear=True):
-            result = runtime.execute_connector(
-                _lark_task_node(mode="live"),
-                credential_provider=StaticCredentialProvider({"lark_bot_access_token": token}),
-                context=_execution_context(),
-            )
+        result = _execute_live(runtime, token=token)
 
-        self.assertEqual(result["status"], "failed")
-        self.assertEqual(result["audit"]["provider_status"], "provider_unavailable")
-        self.assertEqual(result["error"], "lark_task live request failed: provider_unavailable")
+        self.assert_live_failure(result, "provider_unavailable", token, "raw response read failure")
         self.assertTrue(response.closed)
-        encoded = json.dumps(result, ensure_ascii=False)
-        self.assertNotIn(token, encoded)
-        self.assertNotIn("raw response read failure", encoded)
 
     def test_lark_task_live_mode_normalizes_ordinary_status_failures_and_closes(self):
         token = "dummy-status-token"
         response = _StatusErrorResponse(ValueError(f"raw status failure: {token}"))
         runtime = ConnectorRuntime([_load_lark_task_connector(_FakeTransport(response=response))])
 
-        with patch.dict(os.environ, {"SKILL2WORKFLOW_LARK_TASK_LIVE": "1"}, clear=True):
-            result = runtime.execute_connector(
-                _lark_task_node(mode="live"),
-                credential_provider=StaticCredentialProvider({"lark_bot_access_token": token}),
-                context=_execution_context(),
-            )
+        result = _execute_live(runtime, token=token)
 
-        self.assertEqual(result["status"], "failed")
-        self.assertEqual(result["audit"]["provider_status"], "malformed_response")
-        self.assertEqual(result["error"], "lark_task live request failed: malformed_response")
+        self.assert_live_failure(result, "malformed_response", token, "raw status failure")
         self.assertTrue(response.closed)
-        encoded = json.dumps(result, ensure_ascii=False)
-        self.assertNotIn(token, encoded)
-        self.assertNotIn("raw status failure", encoded)
 
     def test_lark_task_live_mode_normalizes_request_construction_failures_without_leakage(self):
         token = "dummy-construction-token"
@@ -483,19 +406,10 @@ class LarkTaskConnectorTests(TestCase):
             request_module,
             "Request",
             side_effect=ValueError(f"raw request construction failure: {token}"),
-        ), patch.dict(os.environ, {"SKILL2WORKFLOW_LARK_TASK_LIVE": "1"}, clear=True):
-            result = runtime.execute_connector(
-                _lark_task_node(mode="live"),
-                credential_provider=StaticCredentialProvider({"lark_bot_access_token": token}),
-                context=_execution_context(),
-            )
+        ):
+            result = _execute_live(runtime, token=token)
 
-        self.assertEqual(result["status"], "failed")
-        self.assertEqual(result["audit"]["provider_status"], "credential_failed")
-        self.assertEqual(result["error"], "lark_task live request failed: credential_failed")
-        encoded = json.dumps(result, ensure_ascii=False)
-        self.assertNotIn(token, encoded)
-        self.assertNotIn("raw request construction failure", encoded)
+        self.assert_live_failure(result, "credential_failed", token, "raw request construction failure")
 
     def test_lark_task_live_mode_normalizes_read_and_close_failures_without_leakage(self):
         token = "dummy-read-close-token"
@@ -505,20 +419,13 @@ class LarkTaskConnectorTests(TestCase):
         )
         runtime = ConnectorRuntime([_load_lark_task_connector(_FakeTransport(response=response))])
 
-        with patch.dict(os.environ, {"SKILL2WORKFLOW_LARK_TASK_LIVE": "1"}, clear=True):
-            result = runtime.execute_connector(
-                _lark_task_node(mode="live"),
-                credential_provider=StaticCredentialProvider({"lark_bot_access_token": token}),
-                context=_execution_context(),
-            )
+        result = _execute_live(runtime, token=token)
 
-        self.assertEqual(result["status"], "failed")
-        self.assertEqual(result["audit"]["provider_status"], "provider_unavailable")
+        self.assert_live_failure(
+            result, "provider_unavailable",
+            token, "raw response read failure", "raw close failure",
+        )
         self.assertTrue(response.close_attempted)
-        encoded = json.dumps(result, ensure_ascii=False)
-        self.assertNotIn(token, encoded)
-        self.assertNotIn("raw response read failure", encoded)
-        self.assertNotIn("raw close failure", encoded)
 
     def test_lark_task_live_mode_normalizes_status_and_close_failures_without_leakage(self):
         token = "dummy-status-close-token"
@@ -528,20 +435,10 @@ class LarkTaskConnectorTests(TestCase):
         )
         runtime = ConnectorRuntime([_load_lark_task_connector(_FakeTransport(response=response))])
 
-        with patch.dict(os.environ, {"SKILL2WORKFLOW_LARK_TASK_LIVE": "1"}, clear=True):
-            result = runtime.execute_connector(
-                _lark_task_node(mode="live"),
-                credential_provider=StaticCredentialProvider({"lark_bot_access_token": token}),
-                context=_execution_context(),
-            )
+        result = _execute_live(runtime, token=token)
 
-        self.assertEqual(result["status"], "failed")
-        self.assertEqual(result["audit"]["provider_status"], "malformed_response")
+        self.assert_live_failure(result, "malformed_response", token, "raw status failure", "raw close failure")
         self.assertTrue(response.close_attempted)
-        encoded = json.dumps(result, ensure_ascii=False)
-        self.assertNotIn(token, encoded)
-        self.assertNotIn("raw status failure", encoded)
-        self.assertNotIn("raw close failure", encoded)
 
     def test_lark_task_live_mode_normalizes_http_error_code_and_close_failures_without_leakage(self):
         token = "dummy-http-close-token"
@@ -555,20 +452,13 @@ class LarkTaskConnectorTests(TestCase):
         )
         runtime = ConnectorRuntime([_load_lark_task_connector(_FakeTransport(error=error))])
 
-        with patch.dict(os.environ, {"SKILL2WORKFLOW_LARK_TASK_LIVE": "1"}, clear=True):
-            result = runtime.execute_connector(
-                _lark_task_node(mode="live"),
-                credential_provider=StaticCredentialProvider({"lark_bot_access_token": token}),
-                context=_execution_context(),
-            )
+        result = _execute_live(runtime, token=token)
 
-        self.assertEqual(result["status"], "failed")
-        self.assertEqual(result["audit"]["provider_status"], "malformed_response")
+        self.assert_live_failure(
+            result, "malformed_response",
+            token, "raw http status failure", "raw close failure",
+        )
         self.assertTrue(body.close_attempted)
-        encoded = json.dumps(result, ensure_ascii=False)
-        self.assertNotIn(token, encoded)
-        self.assertNotIn("raw http status failure", encoded)
-        self.assertNotIn("raw close failure", encoded)
 
     def test_lark_task_live_mode_requires_2xx_for_provider_success(self):
         cases = [
@@ -589,22 +479,14 @@ class LarkTaskConnectorTests(TestCase):
                     },
                 )
                 runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
-                with patch.dict(os.environ, {"SKILL2WORKFLOW_LARK_TASK_LIVE": "1"}, clear=True):
-                    result = runtime.execute_connector(
-                        _lark_task_node(mode="live"),
-                        credential_provider=StaticCredentialProvider(
-                            {"lark_bot_access_token": "local-lark-secret"}
-                        ),
-                        context=_execution_context(),
-                    )
+                result = _execute_live(runtime)
 
-                self.assertEqual(result["status"], "failed")
-                self.assertEqual(result["audit"]["provider_status"], expected_status)
+                self.assert_live_failure(
+                    result, expected_status,
+                    "raw false success detail", "raw-false-success-guid",
+                )
                 self.assertTrue(result["audit"]["idempotency_key_present"])
                 self.assertFalse(result["audit"]["lark_task_id_present"])
-                encoded = json.dumps(result, ensure_ascii=False)
-                self.assertNotIn("raw false success detail", encoded)
-                self.assertNotIn("raw-false-success-guid", encoded)
 
     def test_lark_task_live_preflight_failures_never_call_transport(self):
         missing_execution = {"input": dict(_execution_context()["input"])}
@@ -630,61 +512,24 @@ class LarkTaskConnectorTests(TestCase):
             with self.subTest(expected_status=expected_status):
                 transport = _FakeTransport()
                 runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
-                with patch.dict(os.environ, {"SKILL2WORKFLOW_LARK_TASK_LIVE": "1"}, clear=True):
-                    result = runtime.execute_connector(
-                        _lark_task_node(mode="live"),
-                        credential_provider=provider,
-                        context=context,
-                    )
+                result = _execute_live(runtime, provider=provider, context=context)
 
-                self.assertEqual(result["status"], "failed")
-                self.assertEqual(result["audit"]["provider_status"], expected_status)
+                self.assert_live_failure(result, expected_status, "secret")
                 self.assertEqual(
                     result["audit"]["idempotency_key_present"],
                     idempotency_key_present,
                 )
                 self.assertFalse(result["audit"]["lark_task_id_present"])
-                self.assertEqual(
-                    result["error"],
-                    f"lark_task live request failed: {expected_status}",
-                )
                 self.assertEqual(transport.calls, [])
-                encoded = json.dumps(result, ensure_ascii=False)
-                self.assertNotIn("secret", encoded)
 
     def test_lark_task_client_token_is_stable_per_execution_identity(self):
         transport = _FakeTransport()
         runtime = ConnectorRuntime([_load_lark_task_connector(transport)])
 
-        with patch.dict(os.environ, {"SKILL2WORKFLOW_LARK_TASK_LIVE": "1"}, clear=True):
-            runtime.execute_connector(
-                _lark_task_node(mode="live"),
-                credential_provider=StaticCredentialProvider(
-                    {"lark_bot_access_token": "local-lark-secret"}
-                ),
-                context=_execution_context(),
-            )
-            runtime.execute_connector(
-                _lark_task_node(mode="live"),
-                credential_provider=StaticCredentialProvider(
-                    {"lark_bot_access_token": "local-lark-secret"}
-                ),
-                context=_execution_context(),
-            )
-            runtime.execute_connector(
-                _lark_task_node(mode="live"),
-                credential_provider=StaticCredentialProvider(
-                    {"lark_bot_access_token": "local-lark-secret"}
-                ),
-                context=_execution_context(run_id="run_other"),
-            )
-            runtime.execute_connector(
-                _lark_task_node(mode="live"),
-                credential_provider=StaticCredentialProvider(
-                    {"lark_bot_access_token": "local-lark-secret"}
-                ),
-                context=_execution_context(node_id="create_other_lark_task"),
-            )
+        _execute_live(runtime)
+        _execute_live(runtime)
+        _execute_live(runtime, context=_execution_context(run_id="run_other"))
+        _execute_live(runtime, context=_execution_context(node_id="create_other_lark_task"))
 
         tokens = [json.loads(call["request"].data.decode("utf-8"))["client_token"] for call in transport.calls]
         self.assertEqual(tokens[0], tokens[1])
@@ -708,6 +553,16 @@ class LarkTaskConnectorTests(TestCase):
 
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["audit"]["mode"], "dry_run")
+
+
+def _execute_live(runtime, *, node=None, context=None, provider=None, token="local-lark-secret"):
+    if provider is None:
+        provider = StaticCredentialProvider({"lark_bot_access_token": token})
+    with patch.dict(os.environ, {"SKILL2WORKFLOW_LARK_TASK_LIVE": "1"}, clear=True):
+        return runtime.execute_connector(
+            _lark_task_node(mode="live") if node is None else node,
+            credential_provider=provider, context=_execution_context() if context is None else context,
+        )
 
 
 def _load_lark_task_connector(transport=None, *, in_process=False):

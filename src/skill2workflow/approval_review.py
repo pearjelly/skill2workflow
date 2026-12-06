@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import json
 import shlex
 import sqlite3
@@ -10,6 +9,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from ._operator_text import operator_text
+from .models import RUN_STATES, is_local_run_id
 from .control_plane import normalize_expected_waiting_sequence
 from .dashboard import MAX_RUN_DETAIL_EVENTS, MAX_RUN_DETAIL_TEXT_CHARS
 from .storage import SqliteRunStore
@@ -20,8 +20,6 @@ APPROVAL_EFFECTS_SCHEMA_VERSION = "skill2workflow-approval-review-0.2.0"
 APPROVAL_HTTP_CHECKS_SCHEMA_VERSION = "skill2workflow-approval-review-0.3.0"
 SERVICE_APPROVAL_REVIEW_SCHEMA_VERSION = "skill2workflow-service-approval-review-0.1.0"
 APPROVAL_OUTCOME_SCHEMA_VERSION = "skill2workflow-approval-outcome-0.1.0"
-_RUN_ID = re.compile(r"run_[A-Za-z0-9_-]{1,123}")
-_RUN_STATES = {"created", "running", "waiting", "completed", "failed", "cancelled", "interrupted"}
 _REVIEW_FIELDS = ("run_id", "workflow_id", "workflow_version", "status", "current_node")
 _SUPERSEDING_EVENTS = {
     "human_gate_resumed", "run_completed", "run_failed", "run_cancelled", "run_interrupted",
@@ -42,7 +40,7 @@ def local_approval_decision_argv(run_id: str, state_dir: str, waiting_sequence: 
 def build_approval_review(state_dir: Path, run_id: str, *, show_effects: bool = False,
                           http_request_checks: bool = False, source_hints=None) -> Dict[str, object]:
     """Return commands for an observed gate, without initializing state or deciding."""
-    if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
+    if not is_local_run_id(run_id):
         raise ValueError("approval review requires a valid run ID")
     try:
         directory = Path(state_dir).absolute()
@@ -96,7 +94,7 @@ def build_service_approval_review(service_url: str, token_file: Path, run_id: st
     """Fetch one authenticated detail and emit commands for its observed gate."""
     from .client.operations import fetch_run_detail, service_endpoint
 
-    if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
+    if not is_local_run_id(run_id):
         raise ValueError("approval review requires a valid run ID")
     if (
         not isinstance(service_url, str)
@@ -206,7 +204,7 @@ def read_local_approval_outcome(state_dir: Path, run_id: str, waiting_sequence: 
 
 
 def _approval_outcome_sequence(run_id: str, waiting_sequence: int, approved: bool) -> int:
-    if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
+    if not is_local_run_id(run_id):
         raise ValueError("approval outcome requires a valid run ID")
     if not isinstance(approved, bool):
         raise ValueError("approved must be a boolean")
@@ -245,7 +243,7 @@ def _service_detail_tail(detail: Dict[str, object], run_id: str):
 
 def _review_run_fields(snapshot: Dict[str, object], run_id: str) -> Dict[str, str]:
     run = {field: snapshot[field] for field in _REVIEW_FIELDS}
-    if run["run_id"] != run_id or run["status"] not in _RUN_STATES:
+    if run["run_id"] != run_id or run["status"] not in RUN_STATES:
         raise ValueError("invalid review identity")
     if any(not isinstance(value, str) or len(value) > MAX_RUN_DETAIL_TEXT_CHARS for value in run.values()):
         raise ValueError("invalid review metadata")

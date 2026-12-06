@@ -17,6 +17,14 @@ FIXTURES = Path(__file__).resolve().parents[1] / "examples/workflows"
 FLAG = "--expected-bundle-sha256"
 
 
+def bundle_summary_state():
+    return {"run_id": "run_demo", "workflow_id": "example", "workflow_version": "1", "status": "waiting",
+            "current_node": "gate", "events": [], "node_results": {}, "context": {"bundle_run": {
+                "bundle_verified": True, "side_effects_authorized": False, "bundle_sha256": "a" * 64,
+                "private": "private-value",
+            }}}
+
+
 class ReviewedBundleTests(TestCase):
     def test_show_bundle_summary_tracks_the_same_run_without_exposing_input(self):
         with TemporaryDirectory() as tmp:
@@ -54,6 +62,14 @@ class ReviewedBundleTests(TestCase):
                     self.assertEqual(latest["current_node"], raw_state["current_node"])
                     self.assertEqual(latest["node_result_count"], len(raw_state["node_results"]))
                     self.assertNotIn("handoff-input-canary", out)
+
+    def test_bundle_summary_limits_saved_identity_and_does_not_copy_private_input(self):
+        from skill2workflow.bundle_runs import bundle_run_summary
+        state = bundle_summary_state()
+        self.assertNotIn("private-value", json.dumps(bundle_run_summary(state)))
+        for key, wrong in (("run_id", "bad/id"), ("status", "other"), ("workflow_version", "")):
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, "^bundle run summary metadata is unavailable$"):
+                bundle_run_summary({**state, key: wrong})
 
     def test_show_bundle_summary_refuses_missing_workspace_and_non_bundle_runs(self):
         with TemporaryDirectory() as tmp:

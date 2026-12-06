@@ -16,11 +16,12 @@ from scripts.skill2workflow_testing.service import linear_workflow
 from contextlib import closing, ExitStack
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler
+from tests.support.http import ConnectorPeer
 from tests.http_fixtures import HTTPServer
 from tests.support.http import recv_http_response as _recv_http_response
 from tests.support.http import get_raw as _get_raw, request_json as _request_json
 from functools import cached_property, partial
-from tests.support.runtime import api_request, asgi_client, serving, serving_address
+from tests.support.runtime import api_request, asgi_client, serving, serving_address, service_sdk
 from tempfile import TemporaryDirectory
 from tests.support.state import StateWorkspaceTestCase, published_control
 from unittest import skipUnless
@@ -303,6 +304,11 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
 
     def assertGetBodyRejected(self, host, port, path, operation):
         self.assertApiError(_get_with_body(host, port, path), 400, f"{operation} request must not include a body")
+
+    def assertAuthenticatedRead(self, url, operation):
+        self.assertUnauthorized(_get_json(url))
+        self.assertApiError(_get_raw_get(url, token=AUTH_TOKEN, body=b"{}"), 400,
+                            f"{operation} request must not include a body")
 
     @cached_property
     def config(self):
@@ -3310,31 +3316,19 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
     def test_remote_workflow_publication_is_authenticated_immutable_and_redacted(self):
         config = self.config
         state_dir = config.state_dir
-        with serving_address(config) as (host, port):
-            url = f"http://{host}:{port}/api/v1/workflow-releases"
+        with service_sdk(config) as (base_url, call):
+            url = f"{base_url}/api/v1/workflow-releases"
             workflow = _workflow()
             self.assertUnauthorized(_post_json(url, {'workflow': workflow}))
             self.assertApiError(
                 _post_json(url, {"workflow": []}, token=AUTH_TOKEN), 400, "workflow publication rejected"
             )
-            published = post_workflow_release(
-                f"http://{host}:{port}",
-                config.auth_token_file,
-                workflow,
-            )
-            replay = post_workflow_release(
-                f"http://{host}:{port}",
-                config.auth_token_file,
-                workflow,
-            )
+            published = call(post_workflow_release, workflow)
+            replay = call(post_workflow_release, workflow)
             changed = json.loads(json.dumps(workflow))
             changed["description"] = "changed after publication"
             with self.assertRaises(ServiceActionError) as raised:
-                post_workflow_release(
-                    f"http://{host}:{port}",
-                    config.auth_token_file,
-                    changed,
-                )
+                call(post_workflow_release, changed)
         records = LocalControlPlane(state_dir, storage="sqlite").list_workflows()
 
         self.assertEqual(published, replay)
@@ -3351,8 +3345,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
     def test_remote_workflow_promotion_is_authenticated_cas_and_redacted(self):
         config = self.config
         state_dir = config.state_dir
-        with serving_address(config) as (host, port):
-            base_url = f"http://{host}:{port}"
+        with service_sdk(config) as (base_url, call):
             url = f"{base_url}/api/v1/workflow-promotions"
             workflow_v1 = _workflow()
             workflow_v2 = json.loads(json.dumps(workflow_v1))
@@ -3373,36 +3366,13 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
                 400,
                 "workflow promotion rejected",
             )
-            post_workflow_release(base_url, config.auth_token_file, workflow_v1)
-            post_workflow_release(base_url, config.auth_token_file, workflow_v2)
-            first = post_workflow_promotion(
-                base_url,
-                config.auth_token_file,
-                "workflow_service",
-                "0.1.0",
-            )
-            second = post_workflow_promotion(
-                base_url,
-                config.auth_token_file,
-                "workflow_service",
-                "0.2.0",
-                expected_current_version="0.1.0",
-            )
-            replay = post_workflow_promotion(
-                base_url,
-                config.auth_token_file,
-                "workflow_service",
-                "0.2.0",
-                expected_current_version="0.2.0",
-            )
+            call(post_workflow_release, workflow_v1)
+            call(post_workflow_release, workflow_v2)
+            first = call(post_workflow_promotion, 'workflow_service', '0.1.0')
+            second = call(post_workflow_promotion, 'workflow_service', '0.2.0', expected_current_version='0.1.0')
+            replay = call(post_workflow_promotion, 'workflow_service', '0.2.0', expected_current_version='0.2.0')
             with self.assertRaises(ServiceActionError) as raised:
-                post_workflow_promotion(
-                    base_url,
-                    config.auth_token_file,
-                    "workflow_service",
-                    "0.1.0",
-                    expected_current_version="0.1.0",
-                )
+                call(post_workflow_promotion, 'workflow_service', '0.1.0', expected_current_version='0.1.0')
         records = LocalControlPlane(state_dir, storage="sqlite").list_workflows()
         audit = LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
 
@@ -3437,22 +3407,10 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         control.publish_workflow(first)
         control.publish_workflow(second)
         audit_count = len(control.list_audit_events())
-        with serving_address(config) as (host, port):
-            base_url = f"http://{host}:{port}"
+        with service_sdk(config) as (base_url, call):
             url = f"{base_url}/api/v1/workflow-diffs/workflow_service/0.1.0/0.2.0"
-            self.assertUnauthorized(_get_json(url))
-            self.assertApiError(
-                _get_raw_get(url, token=AUTH_TOKEN, body=b"{}"),
-                400,
-                "workflow diff request must not include a body",
-            )
-            diff = fetch_workflow_diff(
-                base_url,
-                config.auth_token_file,
-                "workflow_service",
-                "0.1.0",
-                "0.2.0",
-            )
+            self.assertAuthenticatedRead(url, "workflow diff")
+            diff = call(fetch_workflow_diff, 'workflow_service', '0.1.0', '0.2.0')
         audit_after = len(LocalControlPlane(state_dir, storage="sqlite").list_audit_events())
 
         self.assertEqual(diff["schema_version"], "skill2workflow-workflow-diff-0.1.0")
@@ -3472,21 +3430,10 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         workflow["nodes"][0]["title"] = "private title"
         control.publish_workflow(workflow)
         audit_count = len(control.list_audit_events())
-        with serving_address(config) as (host, port):
-            base_url = f"http://{host}:{port}"
+        with service_sdk(config) as (base_url, call):
             url = f"{base_url}/api/v1/workflow-explanations/workflow_service/0.1.0"
-            self.assertUnauthorized(_get_json(url))
-            self.assertApiError(
-                _get_raw_get(url, token=AUTH_TOKEN, body=b"{}"),
-                400,
-                "workflow explanation request must not include a body",
-            )
-            explanation = fetch_workflow_explanation(
-                base_url,
-                config.auth_token_file,
-                "workflow_service",
-                "0.1.0",
-            )
+            self.assertAuthenticatedRead(url, "workflow explanation")
+            explanation = call(fetch_workflow_explanation, 'workflow_service', '0.1.0')
         audit_after = len(LocalControlPlane(state_dir, storage="sqlite").list_audit_events())
 
         self.assertEqual(
@@ -3531,8 +3478,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         ]
         control.publish_workflow(workflow)
         audit_count = len(control.list_audit_events())
-        with serving_address(config) as (host, port):
-            base_url = f"http://{host}:{port}"
+        with service_sdk(config) as (base_url, call):
             url = f"{base_url}/api/v1/workflow-preflights/workflow_service/0.1.0"
             self.assertUnauthorized(_post_json(url, {'input': {'customer_id': 'private'}}))
             self.assertApiError(
@@ -3556,13 +3502,8 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
                 with error:
                     oversized_status = error.code
                     oversized = json.loads(error.read())
-            report = fetch_workflow_preflight(
-                base_url,
-                config.auth_token_file,
-                "workflow_service",
-                "0.1.0",
-                input_value={"customer_id": "private"},
-                input_present=True,
+            report = call(
+                fetch_workflow_preflight, 'workflow_service', '0.1.0', input_value={'customer_id': 'private'}, input_present=True,
             )
         audit_after = len(LocalControlPlane(state_dir, storage="sqlite").list_audit_events())
 
@@ -3582,8 +3523,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         workflow["workflow"]["id"] = "workflow_unpublished"
         workflow["nodes"][0]["title"] = "private staged title"
         audit_count = len(control.list_audit_events())
-        with serving_address(config) as (host, port):
-            base_url = f"http://{host}:{port}"
+        with service_sdk(config) as (base_url, call):
             url = f"{base_url}/api/v1/workflow-release-preflights"
             self.assertUnauthorized(_post_json(url, {'workflow': workflow}))
             self.assertApiError(
@@ -3591,11 +3531,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
                 400,
                 "workflow release preflight rejected",
             )
-            report = post_workflow_release_preflight(
-                base_url,
-                config.auth_token_file,
-                workflow,
-            )
+            report = call(post_workflow_release_preflight, workflow)
         audit_after = len(LocalControlPlane(state_dir, storage="sqlite").list_audit_events())
         records = LocalControlPlane(state_dir, storage="sqlite").list_workflows()
 
@@ -3613,8 +3549,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         candidate = _workflow()
         candidate["workflow"]["id"] = "workflow_target_review"
         candidate["nodes"][0]["title"] = "private staged title"
-        with serving_address(config) as (host, port):
-            base_url = f"http://{host}:{port}"
+        with service_sdk(config) as (base_url, call):
             url = f"{base_url}/api/v1/workflow-release-target-reviews"
             self.assertUnauthorized(_post_json(url, {'workflow': candidate}))
             self.assertApiError(
@@ -3622,20 +3557,14 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
                 400,
                 "workflow release target review rejected",
             )
-            new = post_workflow_release_target_review(
-                base_url, config.auth_token_file, candidate
-            )
+            new = call(post_workflow_release_target_review, candidate)
             audit_before_publish = len(control.list_audit_events())
             control.publish_workflow(candidate)
             audit_after_publish = len(control.list_audit_events())
-            idempotent = post_workflow_release_target_review(
-                base_url, config.auth_token_file, candidate
-            )
+            idempotent = call(post_workflow_release_target_review, candidate)
             conflict_candidate = copy.deepcopy(candidate)
             conflict_candidate["nodes"][0]["title"] = "different private title"
-            conflict = post_workflow_release_target_review(
-                base_url, config.auth_token_file, conflict_candidate
-            )
+            conflict = call(post_workflow_release_target_review, conflict_candidate)
             audit_after_reviews = len(control.list_audit_events())
         records = LocalControlPlane(state_dir, storage="sqlite").list_workflows()
 
@@ -3664,8 +3593,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         workflow = _workflow()
         control.publish_workflow(workflow)
         control.promote_workflow("workflow_service", "0.1.0")
-        with serving_address(config) as (host, port):
-            base_url = f"http://{host}:{port}"
+        with service_sdk(config) as (base_url, call):
             url = f"{base_url}/api/v1/workflow-deprecations"
             self.assertUnauthorized(_post_json(url, {'workflow_id': 'workflow_service', 'version': '0.1.0'}))
             self.assertApiError(
@@ -3673,18 +3601,8 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
                 400,
                 "workflow deprecation rejected",
             )
-            first = post_workflow_deprecation(
-                base_url,
-                config.auth_token_file,
-                "workflow_service",
-                "0.1.0",
-            )
-            replay = post_workflow_deprecation(
-                base_url,
-                config.auth_token_file,
-                "workflow_service",
-                "0.1.0",
-            )
+            first = call(post_workflow_deprecation, 'workflow_service', '0.1.0')
+            replay = call(post_workflow_deprecation, 'workflow_service', '0.1.0')
         records = LocalControlPlane(state_dir, storage="sqlite").list_workflows()
         audit = LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
         artifact_preserved = (state_dir / records[0]["artifact"]).is_file()
@@ -3711,17 +3629,11 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         state_dir = config.state_dir
         control = LocalControlPlane(state_dir, storage="sqlite")
         published = control.publish_workflow(_workflow())
-        with serving_address(config) as (host, port):
-            base_url = f"http://{host}:{port}"
+        with service_sdk(config) as (base_url, call):
             control.promote_workflow("workflow_service", "0.1.0")
             with self.assertRaisesRegex(ServiceActionError, "workflow deprecation rejected") as raised:
-                post_workflow_deprecation(
-                    base_url,
-                    config.auth_token_file,
-                    "workflow_service",
-                    "0.1.0",
-                    expected_checksum=published["checksum"],
-                    expected_aliases=[],
+                call(
+                    post_workflow_deprecation, 'workflow_service', '0.1.0', expected_checksum=published['checksum'], expected_aliases=[],
                 )
 
         self.assertEqual(raised.exception.status_code, 409)
@@ -3745,19 +3657,10 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         control.promote_workflow("workflow_service", "0.1.0")
         control.deprecate_workflow("workflow_service", "0.1.0")
         audit_count = len(control.list_audit_events())
-        with serving_address(config) as (host, port):
-            base_url = f"http://{host}:{port}"
+        with service_sdk(config) as (base_url, call):
             url = f"{base_url}/api/v1/workflows"
-            self.assertUnauthorized(_get_json(url))
-            self.assertApiError(
-                _get_raw_get(url, token=AUTH_TOKEN, body=b"{}"),
-                400,
-                "workflow inventory request must not include a body",
-            )
-            inventory = fetch_workflow_inventory(
-                base_url,
-                config.auth_token_file,
-            )
+            self.assertAuthenticatedRead(url, "workflow inventory")
+            inventory = call(fetch_workflow_inventory)
         audit_after = len(LocalControlPlane(state_dir, storage="sqlite").list_audit_events())
 
         self.assertEqual(
@@ -4008,8 +3911,7 @@ signal.pause()
                 self.assertNotIn(AUTH_TOKEN, result.stdout)
 
     def test_connector_credentials_are_resolved_from_directory_for_each_execution(self):
-        receiver = _CredentialReceiver()
-        try:
+        with ConnectorPeer("/credential", methods=("GET",)) as receiver:
             config = self.config
             state_dir = config.state_dir
             credential_file = config.credential_dir / "demo_api_token"
@@ -4032,12 +3934,10 @@ signal.pause()
                     "audit": LocalControlPlane(state_dir, storage="sqlite").list_audit_events(),
                 }
             )
-        finally:
-            receiver.close()
 
         self.assertEqual((first_status, second_status), (200, 200))
         self.assertEqual(
-            receiver.authorization_headers,
+            [request["headers"].get("Authorization", "") for request in receiver.requests],
             ["Bearer first-connector-secret", "Bearer rotated-connector-secret"],
         )
         self.assertNotIn("first-connector-secret", persisted)
@@ -4236,36 +4136,3 @@ def _credential_workflow(url: str):
             {"id": "edge_call_failure", "from": "call", "to": "failure", "label": "failure"},
         ],
     }
-
-
-class _CredentialReceiver:
-    def __init__(self):
-        self.authorization_headers = []
-        owner = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                owner.authorization_headers.append(self.headers.get("Authorization", ""))
-                body = b'{"ok":true}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, format, *args):
-                return
-
-        self.server = HTTPServer(("127.0.0.1", 0), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-
-    @property
-    def url(self):
-        host, port = self.server.server_address
-        return f"http://{host}:{port}/credential"
-
-    def close(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)

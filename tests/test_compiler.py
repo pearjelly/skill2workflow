@@ -12,6 +12,16 @@ from skill2workflow.compiler import (
 
 
 class CompilerTests(TestCase):
+    def test_step_references_reject_ambiguous_titles_and_preserve_stable_numeric_and_id_targets(self):
+        steps = [{"title": "Enter", "next": "Repeat"}, {"title": "Repeat"}, {"title": "Repeat"}]
+        with self.assertRaisesRegex(ValueError, "Invalid Skill step reference"):
+            compile_ir_to_workflow({"ordered_step_details": steps})
+        steps[0]["next"] = "2"
+        numbered = compile_ir_to_workflow({"ordered_step_details": steps})
+        steps[0]["next"] = "node_002_repeat"
+        self.assertEqual(compile_ir_to_workflow({"ordered_step_details": steps}), numbered)
+        self.assertEqual(numbered["nodes"][1]["on_success"], "node_002_repeat")
+
     def test_dag_shape_and_semantic_findings_keep_public_paths_and_order(self):
         from tests.test_dag_runner import dag
         workflow = dag("for_each")

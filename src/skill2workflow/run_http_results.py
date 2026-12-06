@@ -1,17 +1,16 @@
 """Read-only, value-free interpretation of saved built-in HTTP node results."""
 
 import json
-import re
 
+from ._gate_evidence import MAX_REVIEW_TEXT_BYTES, bounded_text, declared_nodes, saved_events
 from ._http_attempts import LOCAL_REQUEST_ERRORS, attempt_details
+from .models import RUN_STATES
 from ._operator_text import operator_text
 
 
 SCHEMA_VERSION = "skill2workflow-run-http-results-0.1.0"
 _UNAVAILABLE = "HTTP run result evidence is unavailable"
 _LIMIT = "HTTP run result report exceeds the review limit"
-_REPORT_BYTES = 64 * 1024
-_RUN_STATES = ("created", "running", "waiting", "completed", "failed", "cancelled", "interrupted")
 _MEANING = {
     "no_result": "no node result or connector start is recorded",
     "unconfirmed": "latest node outcome is unconfirmed",
@@ -23,15 +22,6 @@ _MEANING = {
     "local_request_refused": "saved error indicates local request configuration was refused",
     "no_response_recorded": "connector failed without a recorded HTTP response",
 }
-
-
-def _bounded(text):
-    try:
-        if len(text.encode("utf-8")) <= _REPORT_BYTES:
-            return text
-    except UnicodeError:
-        raise ValueError(_UNAVAILABLE) from None
-    raise ValueError(_LIMIT)
 
 
 def _outcome(kind, status, output, error):
@@ -87,20 +77,12 @@ def build_run_http_results(state):
     if not isinstance(state, dict):
         raise ValueError(_UNAVAILABLE)
     run_id, status = state.get("run_id"), state.get("status")
-    workflow, results, events = state.get("workflow"), state.get("node_results"), state.get("events")
-    nodes = workflow.get("nodes") if isinstance(workflow, dict) else None
-    if (not isinstance(run_id, str) or not re.fullmatch(r"run_[A-Za-z0-9_-]{1,123}", run_id)
-            or status not in _RUN_STATES or not isinstance(nodes, list) or not nodes
-            or not isinstance(results, dict) or not isinstance(events, list)):
+    results = state.get("node_results")
+    if status not in RUN_STATES or not isinstance(results, dict):
         raise ValueError(_UNAVAILABLE)
-    if len(nodes) > 1000 or len(events) > 100_000:
-        raise ValueError(_LIMIT)
-    ids, bindings = set(), {}
-    for node in nodes:
-        node_id = node.get("id") if isinstance(node, dict) else None
-        if not isinstance(node_id, str) or not node_id or node_id in ids or not isinstance(node.get("type"), str):
-            raise ValueError(_UNAVAILABLE)
-        ids.add(node_id)
+    events = saved_events(state, _UNAVAILABLE, _LIMIT)
+    bindings = {}
+    for node_id, node in declared_nodes(state, _UNAVAILABLE, _LIMIT).items():
         if node["type"] == "tool_call":
             ref = node.get("connector")
             if not isinstance(ref, dict) or not isinstance(ref.get("id"), str) or not ref["id"]:
@@ -125,7 +107,7 @@ def build_run_http_results(state):
             phases[node_id] = "completed" if event_type == "node_completed" else "failed"
     report = {"schema_version": SCHEMA_VERSION, "run_id": run_id, "run_status": status,
               "nodes": [_result(key, kind, results, phases.get(key)) for key, kind in bindings.items()]}
-    _bounded(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    bounded_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", _UNAVAILABLE, _LIMIT)
     return report
 
 
@@ -148,6 +130,6 @@ def render_run_http_results(report, *, events=()):
     if any(details.values()):
         footer.insert(0, "Check provider records before replaying an action; earlier attempts may already have had effects.")
     text = "\n".join(lines + footer) + "\n"
-    if len(lines) > len(compact) and len(text.encode("utf-8")) > _REPORT_BYTES:
+    if len(lines) > len(compact) and len(text.encode("utf-8")) > MAX_REVIEW_TEXT_BYTES:
         text = "\n".join([*compact, "Attempt details omitted to fit the report limit.", *footer]) + "\n"
-    return _bounded(text)
+    return bounded_text(text, _UNAVAILABLE, _LIMIT)

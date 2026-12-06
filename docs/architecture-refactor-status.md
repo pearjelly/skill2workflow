@@ -1,6 +1,6 @@
 # 架构重构验收记录
 
-本次重构以 `2a432eb` 为基线。提交 `782334b` 的 18 项 GitHub Actions 作业全部通过，整条 push CI 用时 139 秒，比基线缩短 53.2%。代码规模仍超过计划限额，浏览器逐键到下一可绘制帧的延迟改善为 2.23 倍。
+本次重构以 `2a432eb` 为基线。提交 `fa6f4d9` 的 18 项 GitHub Actions 作业全部通过，整条 push CI 用时 132 秒，比基线缩短 55.6%。此前提交 `782334b` 的同一门禁用时 139 秒。代码规模仍超过计划限额，浏览器逐键到下一可绘制帧的延迟改善为 2.23 倍。
 
 | 检查项 | 计划目标 | 本机结果与复测入口 |
 | --- | --- | --- |
@@ -39,13 +39,14 @@
 | macOS 与 GitHub Actions，提交 `31a53b6` | macOS Python 3.14 全套执行 2,738 项，跳过 5 项，共 71.33 秒。托管环境的两个 Python 3.14 分片均通过，合并其下载的覆盖率文件得到 7,681/9,436 个分支（81.401%）。发行包、安装态浏览器、PostgreSQL 和 Docker 检查通过。Python 3.12 的一个强杀恢复用例达到 30 秒总期限，整轮失败。[任务与日志](https://github.com/pearjelly/skill2workflow/actions/runs/47602004793) |
 | GitHub Actions，提交 `782334b` | 18/18，含 Python 3.10、3.12、3.14、真实 PostgreSQL、Linux Docker、安装态浏览器和企业场景。两份分片合并后，覆盖 7,657/9,402 个分支（81.440%）。发行资格、浏览器和企业场景各自使用本地 wheelhouse 和 `--no-index` 安装同一只 wheel，其 SHA-256 为 `05ac29ffa6a8e73ae37a889adbe2f224f8328011ebcf984b0a9582e000ea99e3`。该 wheel 含 209 个文件，wheelhouse 含 26 项依赖。[CI 运行](https://github.com/pearjelly/skill2workflow/actions/runs/47602902099) |
 | macOS 与 GitHub Actions，提交 `15ce276` | 本地全套 2,716 项，跳过 5 项，59.39 秒。托管环境的 Python 3.12 分片报告两个 SQLite 连接并发首次发布失败，覆盖汇总随之跳过。Linux 复测在第 239 轮定位到两个连接同时将新数据库切到 WAL 时，SQLite 直接返回 BUSY。修订后，2 个并发连接的 700 轮与 6 个连接的 150 轮均通过。[CI 日志](https://github.com/pearjelly/skill2workflow/actions/runs/47604601492) |
+| macOS 与 GitHub Actions，提交 `fa6f4d9` | 修复新数据库并发切换 WAL 后，本地全套 2,723 项，跳过 7 项，59.76 秒。Linux 三进程同时发布同一版本，连续 140 轮各只写入一份版本和一条发布审计。托管 CI 18/18，通过真实 PostgreSQL、Docker 与离线安装态测试，覆盖 7,582/9,300 个分支（81.527%）。下载并复核的 Linux wheel SHA-256 为 `179475895ac943b59a6d3dc96d110ae55a17ad243f4d790506a41b85a0bdfa88`，共 211 个文件、26 项依赖。[CI 日志](https://github.com/pearjelly/skill2workflow/actions/runs/47605247241) |
 | PostgreSQL | 两个独立服务进程或实例使用同一 PostgreSQL，验证主备触发与审批、相互取消、工作区隔离、接管与在线保留。对应专项 5 项全过 |
 
 E2E 模型与 MCP 使用本地协议对端。进程强杀、网络、数据库、浏览器、审计和 trace 均在实际运行中验证。对锁争用或机器负载敏感的微基准应保留原始多轮结果。
 
 ## 规模与整条 CI 耗时
 
-在 `782334b`，`src` 43,829 行、`web` 9,261 行、`schemas` 17,449 行、`scripts` 14,241 行、`tests` 74,798 行。源码较基线净减 3,619 行，目标为 16,000 行。核心合计 53,090 行，限额 18,500 行。五个目录合计 159,578 行，限额 50,000 行。运行 `python scripts/refactor_gates.py --require-size` 可复查，同一命令附加 `--coverage coverage.json` 可验证分支比例。
+在 `fa6f4d9`，`src` 43,213 行、`web` 9,359 行、`schemas` 18,095 行、`scripts` 14,025 行、`tests` 72,635 行。源码较基线净减 4,235 行，目标为 16,000 行。核心合计 52,572 行，限额 18,500 行。五个目录合计 157,327 行，限额 50,000 行。运行 `python scripts/refactor_gates.py --require-size` 可复查，同一命令附加 `--coverage coverage.json` 可验证分支比例。
 
 
 同一计数口径下，工作区前端的构成如下。浏览器使用本地构建产物，wheel 随附 7 个前端文件。安装后可离线打开工作区。
@@ -63,4 +64,4 @@ E2E 模型与 MCP 使用本地协议对端。进程强杀、网络、数据库�
 
 `2066850` 的节点菜单从各版本 DSL schema 生成。安装版 Chromium 验证了 0.1、0.2、0.3 三版菜单，在控制台入口确认只请求监控数据，随后编辑、预检并验证原稿、HTTP 修订、拓扑修订和坏图恢复四对下载。选择保留现稿时，新增的节点仍可继续编辑。
 
-`2a432eb` 的 GitHub Actions push CI 历时 297 秒，对应提速 50% 的上限为 148.5 秒。合入前的 PR 另跑 release-preflight，两个工作流从同时创建到最后完成共 309 秒。`782334b` 的 push CI 从 03:22:17 UTC 创建至 03:24:36 完成，共 139 秒，较基线缩短 158 秒（53.2%）。两个快照均取整条成功工作流的创建到完成时间。[重构后 push](https://github.com/pearjelly/skill2workflow/actions/runs/47602902099) · [基线 push](https://github.com/pearjelly/skill2workflow/actions/runs/47527955380) · [基线 PR CI](https://github.com/pearjelly/skill2workflow/actions/runs/47527472402) · [基线 PR 发行检查](https://github.com/pearjelly/skill2workflow/actions/runs/47527472530)
+`2a432eb` 的 GitHub Actions push CI 历时 297 秒，对应提速 50% 的上限为 148.5 秒。合入前的 PR 另跑 release-preflight，两个工作流从同时创建到最后完成共 309 秒。`782334b` 的 push CI 从 03:22:17 UTC 创建至 03:24:36 完成，共 139 秒，较基线缩短 158 秒（53.2%）。`fa6f4d9` 从 03:50:21 UTC 创建至 03:52:33 完成，共 132 秒，较基线缩短 165 秒（55.6%）。以上均取整条成功工作流的创建到完成时间。[最新 push](https://github.com/pearjelly/skill2workflow/actions/runs/47605247241) · [重构后 push](https://github.com/pearjelly/skill2workflow/actions/runs/47602902099) · [基线 push](https://github.com/pearjelly/skill2workflow/actions/runs/47527955380) · [基线 PR CI](https://github.com/pearjelly/skill2workflow/actions/runs/47527472402) · [基线 PR 发行检查](https://github.com/pearjelly/skill2workflow/actions/runs/47527472530)

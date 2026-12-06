@@ -1,27 +1,17 @@
 """Value-free workflow explanation, preflight and release projections."""
 from typing import Annotated, Literal
 
-from pydantic import BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, model_validator
 
 from ..preflight import HTTP_REQUEST_PREFLIGHT_ISSUES, MAX_WORKFLOW_PREFLIGHT_ISSUES
 
-from .api import APIModel, ActiveGate
-from .inventory import Count, Digest, Nonempty
+from .api import APIModel, ActiveGate, No, Yes
+from .inventory import Count, Digest, LocalRunId, Nonempty
 
 
 Reference = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[^\x00-\x1f\x7f]+$")]
 IssuePath = Annotated[list[str | int], Field(max_length=16)]
 PropertyCount = Annotated[int, Field(ge=0, le=128)]
-
-
-def _require_boolean(value):
-    if type(value) is not bool:
-        raise ValueError("expected boolean")
-    return value
-
-
-Yes = Annotated[Literal[True], BeforeValidator(_require_boolean)]
-No = Annotated[Literal[False], BeforeValidator(_require_boolean)]
 
 
 class ReviewSafety(APIModel):
@@ -365,7 +355,7 @@ class DraftMappingReview(APIModel):
 
 
 class ApprovalRun(APIModel):
-    run_id: Annotated[str, Field(pattern=r"^run_[A-Za-z0-9_-]{1,123}$")]
+    run_id: LocalRunId
     workflow_id: Annotated[str, Field(max_length=256)]
     workflow_version: Annotated[str, Field(max_length=256)]
     status: Literal["waiting"]

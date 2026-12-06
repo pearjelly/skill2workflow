@@ -13,6 +13,40 @@ from tests.test_service import _service_config, AUTH_TOKEN
 
 
 class ASGICompatibilityTests(TestCase):
+    def test_sigterm_during_lifecycle_log_drains_after_the_write(self):
+        import signal
+        import subprocess
+        import sys
+        from textwrap import dedent
+        if not hasattr(signal, "SIGALRM"):
+            self.skipTest("requires POSIX signals")
+        child = dedent("""
+            import json, os, signal
+            from pathlib import Path
+            from tempfile import TemporaryDirectory
+            from skill2workflow.service import serve_runtime_service
+            from skill2workflow.telemetry import OperationalEventLogger
+            from tests.test_service import _service_config
+
+            class Sink:
+                def write(self, line):
+                    event = json.loads(line)
+                    if event["event_type"] == "service_lifecycle":
+                        print(event["status"], flush=True)
+                        if event["status"] == "ready":
+                            signal.alarm(3)
+                            os.kill(os.getpid(), signal.SIGTERM)
+                def flush(self):
+                    pass
+
+            with TemporaryDirectory() as root:
+                serve_runtime_service(_service_config(Path(root)), event_logger=OperationalEventLogger(Sink()))
+                signal.alarm(0)
+        """)
+        result = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertEqual(result.stdout.splitlines(), ["starting", "ready", "draining", "stopped"])
+
     def test_discovery_response_is_checked_before_serializing_private_extra_fields(self):
         from unittest.mock import patch
         from skill2workflow import service

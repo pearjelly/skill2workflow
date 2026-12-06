@@ -25,7 +25,7 @@ from .domain.graph import child_routes, decision_routes as _decision_targets, de
 from .domain.pointers import from_tokens, tokens
 from .domain.expr import expression_atoms, guard_errors, OPERATORS
 from .agent_protocol import agent_node_errors, skill_agent_config
-from .workflow_shapes import legacy_shape_diagnostics, validate_workflow_shapes
+from .workflow_shapes import dag_diagnostics, legacy_shape_diagnostics, validate_workflow_shapes
 
 from .models import SkillIR, Workflow
 ValidationError = Dict[str, Any]
@@ -50,15 +50,7 @@ def compile_ir_to_workflow(ir: SkillIR, *, legacy_inference: bool = False) -> Wo
     description = str(metadata.get("description") or ir.get("description") or "")
     steps = _step_records_from_ir(ir)
     if not steps:
-        steps = [
-            {
-                "title": "Review skill guidance",
-                "detail": "",
-                "line": None,
-                "section": None,
-                "index": 1,
-            }
-        ]
+        steps = [{"title": "Review skill guidance", "detail": ""}]
 
     workflow_id = f"workflow_{_slugify(name)}"
     nodes: List[Dict[str, Any]] = [
@@ -136,51 +128,29 @@ def compile_ir_to_workflow(ir: SkillIR, *, legacy_inference: bool = False) -> Wo
             node["output_schema"] = copy.deepcopy(agent["output_schema"])
         nodes.append(node)
 
-    # Wire the ordered path while nodes contains only the entry and authored steps.
+    # An advanced Skill replaces the ordered routes before emitting its edges.
+    advanced = any("extension" in step or step.get("node_type") == "decision" or step.get("next") is not None
+                   or step.get("agent") is not None for step in steps)
     edges: List[Dict[str, Any]] = []
+    failure_edges: List[Dict[str, Any]] = []
     for index, node in enumerate(nodes, start=1):
         source_id = node["id"]
         target = nodes[index]["id"] if index < len(nodes) else "end"
-        edges.append(
-            {
-                "id": f"edge_{index:03d}_{source_id}_to_{target}",
-                "from": source_id,
-                "to": target,
-                "condition": None,
-                "label": "next",
-            }
-        )
         node["on_success"] = target
-
-    nodes.extend(
-        [
-            {
-                "id": "failure",
-                "type": "failure",
-                "title": "Failure",
-                "description": "Terminal failure node.",
-            },
-            {
-                "id": "end",
-                "type": "end",
-                "title": "End",
-                "description": "Workflow completed.",
-            },
-        ]
-    )
-
-    for node in nodes:
+        if not advanced:
+            edges.append({"id": f"edge_{index:03d}_{source_id}_to_{target}", "from": source_id, "to": target,
+                          "condition": None, "label": "next"})
         if node["type"] in {"step", "human_gate", "tool_call", "verification", "instruction"}:
             node["on_failure"] = "failure"
-            edges.append(
-                {
-                    "id": f"edge_{node['id']}_failure",
-                    "from": node["id"],
-                    "to": "failure",
-                    "condition": {"expr": "node.status == 'failed'"},
-                    "label": "failure",
-                }
-            )
+            if not advanced:
+                failure_edges.append({"id": f"edge_{source_id}_failure", "from": source_id, "to": "failure",
+                                      "condition": {"expr": "node.status == 'failed'"}, "label": "failure"})
+    # Legacy v0.1 edges list all success transitions before the failure transitions.
+    edges.extend(failure_edges)
+    nodes.extend([
+        {"id": "failure", "type": "failure", "title": "Failure", "description": "Terminal failure node."},
+        {"id": "end", "type": "end", "title": "End", "description": "Workflow completed."},
+    ])
 
     workflow: Workflow = {
         "schema_version": "0.1.0",
@@ -207,14 +177,8 @@ def compile_ir_to_workflow(ir: SkillIR, *, legacy_inference: bool = False) -> Wo
     }
     if input_schema is not None:
         workflow['input_schema'] = input_schema
-    if any("extension" in step or step.get("node_type") == "decision" or step.get("next") is not None or step.get("agent") is not None for step in steps):
-        step_ids = [node["id"] for node in nodes[1:-2]]
-        for index, step in enumerate(steps, start=1):
-            if step.get("agent") is not None:
-                nodes[index]["requires"] = [
-                    _resolve_step_reference(reference, steps, step_ids) for reference in step["agent"]["requires"]
-                ]
-        _compile_decisions(workflow, steps, step_ids)
+    if advanced:
+        _compile_extended_graph(workflow, steps)
     return workflow
 
 
@@ -455,9 +419,8 @@ def _validate_workflow_document(workflow: object) -> List[ValidationError]:
     pairs, labelled = _validate_edges(edges, node_map, successors, decisions, errors)
     _validate_transition_edges(node_map, pairs, labelled, decisions, node_index_map, errors)
     if workflow.get("schema_version") == "0.3.0" and not errors:
-        from .engine.dag_runner import validate_dag
         errors.extend(guard_errors(workflow, node_map))
-        errors.extend(validate_dag(workflow, node_map, successors, pairs))
+        errors.extend(dag_diagnostics(workflow, node_map, successors, pairs, typed_errors))
     if workflow.get("schema_version") in ("0.2.0", "0.3.0"):
         _validate_dag_dependencies(node_map, successors, entry, node_index_map, errors)
 
@@ -744,18 +707,26 @@ def _transition_targets(node: Dict[str, Any]) -> Set[object]:
     return targets
 
 
-def _resolve_step_reference(reference, steps, step_ids):
-    if type(reference) is int or (isinstance(reference, str) and reference.isascii() and reference.isdigit()):
-        index = int(reference)
-        if 1 <= index <= len(step_ids):
-            return step_ids[index - 1]
-    elif isinstance(reference, str):
-        if reference in {"end", "failure"} or reference in step_ids:
-            return reference
-        matches = [step_ids[index] for index, step in enumerate(steps) if step["title"] == reference]
-        if len(matches) == 1:
-            return matches[0]
-    raise ValueError("Invalid Skill step reference")
+def _step_resolver(steps, step_ids):
+    # A title is usable only when it identifies one step. Reserved destinations
+    # and generated IDs retain precedence over titles with the same spelling.
+    named = {}
+    for step, step_id in zip(steps, step_ids, strict=True):
+        title = step["title"]
+        named[title] = None if title in named else step_id
+    named.update(zip(step_ids, step_ids, strict=True))
+    named.update(end="end", failure="failure")
+
+    def resolve(reference):
+        if type(reference) is int or (isinstance(reference, str) and reference.isascii() and reference.isdigit()):
+            index = int(reference)
+            if 1 <= index <= len(step_ids):
+                return step_ids[index - 1]
+        elif isinstance(reference, str) and (target := named.get(reference)):
+            return target
+        raise ValueError("Invalid Skill step reference")
+
+    return resolve
 
 
 def _validate_dag_dependencies(node_map, successors, entry, indexes, errors):
@@ -799,7 +770,12 @@ def _validate_dag_dependencies(node_map, successors, entry, indexes, errors):
             ))
 
 
-def _compile_decisions(workflow, steps, step_ids):
+def _compile_extended_graph(workflow, steps):
+    resolve = _step_resolver(steps, [node["id"] for node in workflow["nodes"][1:-2]])
+    # Resolve all agent inputs first to retain the original admission error order.
+    for node, step in zip(workflow["nodes"][1:-2], steps, strict=True):
+        if step.get("agent") is not None:
+            node["requires"] = [resolve(ref) for ref in step["agent"]["requires"]]
     workflow["schema_version"] = "0.2.0"
     for index, step in enumerate(steps, start=1):
         node = workflow["nodes"][index]
@@ -809,9 +785,9 @@ def _compile_decisions(workflow, steps, step_ids):
             if node["type"] == "parallel":
                 if not isinstance(node.get("branches"), list):
                     raise ValueError("Invalid Skill step annotation")
-                node["branches"] = [_resolve_step_reference(ref, steps, step_ids) for ref in node["branches"]]
+                node["branches"] = [resolve(ref) for ref in node["branches"]]
             if node["type"] == "for_each":
-                node["body"] = _resolve_step_reference(node.get("body"), steps, step_ids)
+                node["body"] = resolve(node.get("body"))
         if node["type"] == "decision":
             config = step.get("decision")
             if not isinstance(config, dict) or set(config) != {"branches", "default"}:
@@ -819,13 +795,13 @@ def _compile_decisions(workflow, steps, step_ids):
             node.pop("on_success", None)
             node.pop("action", None)
             node["branches"] = copy.deepcopy(config["branches"])
-            node["default"] = _resolve_step_reference(config["default"], steps, step_ids)
+            node["default"] = resolve(config["default"])
             if not isinstance(node["branches"], list):
                 raise ValueError("Invalid Skill step annotation")
             for branch in node["branches"]:
                 if not isinstance(branch, dict) or set(branch) != {"when", "to"}:
                     raise ValueError("Invalid Skill step annotation")
-                branch["to"] = _resolve_step_reference(branch["to"], steps, step_ids)
+                branch["to"] = resolve(branch["to"])
                 condition = branch["when"]
                 try:
                     atoms = list(expression_atoms(condition))
@@ -836,15 +812,19 @@ def _compile_decisions(workflow, steps, step_ids):
                 for atom in atoms:
                     if atom["path"].startswith("/nodes/"):
                         parts = tokens(atom["path"])
-                        parts[1] = _resolve_step_reference(parts[1], steps, step_ids)
+                        parts[1] = resolve(parts[1])
                         atom["path"] = from_tokens(parts)
         elif step.get("next") is not None:
-            node["on_success"] = _resolve_step_reference(step["next"], steps, step_ids)
+            node["on_success"] = resolve(step["next"])
     edges = []
     for node in workflow["nodes"]:
         for label, target in declared_routes(node):
             edges.append({"id": f"edge_{node['id']}_{label}", "from": node["id"], "to": target, "label": label, "condition": None})
     workflow["edges"] = edges
+    if not any(edge["to"] == "failure" for edge in edges):
+        # Only the compiler's implicit terminal is optional. All authored steps
+        # still undergo the ordinary graph reachability check below.
+        del workflow["nodes"][-2]
     if validate_workflow_structured(workflow):
         raise ValueError("Invalid Skill step annotation")
 
@@ -863,45 +843,15 @@ def inference_notices(workflow: Workflow) -> List[str]:
 
 def _step_records_from_ir(ir: SkillIR) -> List[Dict[str, Any]]:
     details = ir.get("ordered_step_details")
-    if isinstance(details, list) and details:
-        records = []
-        for index, item in enumerate(details, start=1):
-            if not isinstance(item, dict):
-                continue
-            title = str(item.get("title") or "").strip()
-            if not title:
-                continue
-            records.append(
-                {
-                    "title": title,
-                    "detail": str(item.get("detail") or "").strip(),
-                    "line": item.get("line"),
-                    "section": item.get("section"),
-                    "index": index,
-                    "node_type": item.get("node_type"),
-                    "connector": item.get("connector"),
-                    "decision": item.get("decision"),
-                    **({"extension": item["extension"]} if "extension" in item else {}),
-                    "next": item.get("next"),
-                    "agent": item.get("agent"),
-                    **({"http_retry": item["http_retry"]} if "http_retry" in item else {}),
-                }
-            )
-        return records
-
+    if not isinstance(details, list) or not details:
+        details = [{"title": str(value)} for value in ir.get("ordered_steps") or []]
     records = []
-    for index, step in enumerate(list(ir.get("ordered_steps") or []), start=1):
-        title = str(step).strip()
+    for item in details:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
         if title:
-            records.append(
-                {
-                    "title": title,
-                    "detail": "",
-                    "line": None,
-                    "section": None,
-                    "index": index,
-                }
-            )
+            records.append({**item, "title": title, "detail": str(item.get("detail") or "").strip()})
     return records
 
 

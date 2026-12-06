@@ -115,6 +115,11 @@ class PostgresJobsTests(TestCase):
                 self.assertEqual(report["recurring_dispatch"]["status"], "enabled")
                 self.assertEqual(report["run_audit"]["status"], "not_checked")
                 skipped.assert_not_called()
+            with _runtime(load_service_config(sqlite_config)):
+                code, report = check(path)
+                self.assertNotEqual(code, 0)
+                self.assertEqual((report["configured_instance"]["status"], report["run_audit"]["status"]),
+                                 ("mismatch", "not_checked"))
 
     def test_provisioned_schema_proof_with_only_workspace_privileges_and_dsn_alias(self):
         import psycopg
@@ -133,7 +138,7 @@ class PostgresJobsTests(TestCase):
             admin.execute(sql.SQL("create role {} login password {}").format(sql.Identifier(role), sql.Literal(password)))
             try:
                 admin.execute(sql.SQL("create schema {} authorization {}").format(sql.Identifier(namespace), sql.Identifier(role)))
-                target = make_conninfo(dsn, user=role, password=password)
+                target = make_conninfo(dsn, dbname=admin.info.dbname, user=role, password=password)
                 with closing(PostgresBackend(target, workspace=name)) as backend:
                     with backend.connection() as tx:
                         rights = tx.db.execute("""select rolsuper,pg_has_role(current_user,'pg_monitor','member'),
@@ -144,9 +149,10 @@ class PostgresJobsTests(TestCase):
                     secret.chmod(0o600)
                     challenge = uuid.uuid4().hex
                     config = SimpleNamespace(postgres_dsn_file=secret, postgres_workspace=name)
-                    proof = configured_audit_target(config, challenge)
-                    self.assertEqual(backend.workspace_run_audit(challenge, proof, permitted=True),
-                                     {"status": "clean", "checked_runs": 0, "attention_runs": 0})
+                    with configured_audit_target(config, challenge) as proof:
+                        self.assertEqual(backend.workspace_run_audit(challenge, proof, permitted=True),
+                                         {"status": "clean", "checked_runs": 0, "attention_runs": 0})
+                    self.assertIsNone(backend.workspace_run_audit(challenge, proof, permitted=True))
             finally:
                 admin.execute(sql.SQL("drop schema if exists {} cascade").format(sql.Identifier(namespace)))
                 admin.execute(sql.SQL("drop role {}").format(sql.Identifier(role)))

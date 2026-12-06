@@ -7,9 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from scripts.skill2workflow_testing.service import approval_workflow, linear_workflow
 from datetime import datetime, timedelta, timezone
 from contextlib import closing
-from http.server import BaseHTTPRequestHandler
-from tests.http_fixtures import HTTPServer
-from tests.support.http import send_json
+from tests.support.http import ConnectorPeer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from tests.support.state import StateWorkspaceTestCase, published_control
@@ -79,7 +77,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(len(control.list_runs()), 1)
 
     def test_alias_replay_ignores_new_input_contract_but_new_keys_still_validate(self):
-        with _ConnectorTestServer() as server:
+        with ConnectorPeer() as server:
             root = self.root
             control = LocalControlPlane(root, storage='sqlite')
             first_workflow = _connector_workflow('1.0.0', server.url)
@@ -148,7 +146,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(len(control.list_runs()), 1)
 
     def test_sqlite_trigger_rejects_structurally_corrupt_receipts_without_second_http_effect(self):
-        with _ConnectorTestServer() as server:
+        with ConnectorPeer() as server:
             root = self.root
             control = published_control(root, _connector_workflow('14.0.0', server.url))
             request = {'workflow_id': 'workflow_connector', 'version': '14.0.0',
@@ -266,13 +264,15 @@ class ControlPlaneTests(StateWorkspaceTestCase):
                 last = control.list_audit_events(run_id=state["run_id"])[-1]
                 self.assertEqual((state["status"], last["type"], last["error_code"]), ("failed", "run_failed", code))
 
-    def test_workflow_deadline_sweeper_reconciles_terminal_audit_and_is_idempotent(self):
+    def control_with_deadline(self, workflow):
         clock = _TestClock()
-        workflow = _approval_workflow("8.0.0")
         workflow["policies"] = {"workflow_timeout_ms": 5}
-
         control = published_control(self.root, workflow)
         control.executor._clock = clock
+        return control, clock
+
+    def test_workflow_deadline_sweeper_reconciles_terminal_audit_and_is_idempotent(self):
+        control, clock = self.control_with_deadline(_approval_workflow("8.0.0"))
         waiting = control.run_published_workflow("workflow_control", "8.0.0")
         clock.advance(5)
         first = control.expire_workflow_deadlines(clock())
@@ -328,11 +328,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(decoded, ["run_due"])
 
     def test_deadline_commit_rolls_back_if_its_audit_cannot_be_written(self):
-        clock = _TestClock()
-        workflow = _approval_workflow("8.0.0")
-        workflow["policies"] = {"workflow_timeout_ms": 5}
-        control = published_control(self.root, workflow)
-        control.executor._clock = clock
+        control, clock = self.control_with_deadline(_approval_workflow("8.0.0"))
         runs = [control.run_published_workflow("workflow_control", "8.0.0")["run_id"] for _ in range(3)]
         clock.advance(5)
         with patch("skill2workflow.storage._append_audit_connection", side_effect=OSError("unavailable")):
@@ -351,11 +347,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
                 self.assertEqual(restarted.inspect_run_audit(run_id)["status"], "clean")
 
     def test_deadline_recovery_does_not_duplicate_an_existing_terminal_audit(self):
-        clock = _TestClock()
-        workflow = _connector_workflow("8.0.0", "https://unused.invalid")
-        workflow["policies"] = {"workflow_timeout_ms": 5}
-        control = published_control(self.root, workflow)
-        control.executor._clock = clock
+        control, clock = self.control_with_deadline(_connector_workflow("8.0.0", "https://unused.invalid"))
         control.executor.connector_runtime = _AdvancingConnectorRuntime(clock)
         def append_legacy_terminal_timestamp(events):
             events[-1]["timestamp"] = "2026-08-13T00:00:01+00:00"
@@ -443,53 +435,26 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(event["method"], "POST")
         self.assertEqual(event["route"], "run_resume")
 
-    def test_recurring_schedule_change_audit_is_bounded_and_allowlisted(self):
-        control = LocalControlPlane(self.root, storage="sqlite")
-        control.record_recurring_schedule_change(
-            "schedule_hourly_report",
-            enabled=False,
-            changed=True,
+    def test_recurring_schedule_audit_projects_only_the_changed_fields(self):
+        schedule = "schedule_hourly_report"
+        cases = (
+            ("record_recurring_schedule_change", {"enabled": False, "changed": True}, "recurring_schedule_updated"),
+            ("record_recurring_schedule_deleted", {"deleted": False}, "recurring_schedule_deleted"),
+            ("record_recurring_schedule_patched", {"changed": True}, "recurring_schedule_patched"),
         )
-        event = control.list_audit_events()[0]
-
-        self.assertEqual(
-            set(event), {"type", "schedule_id", "enabled", "changed", "timestamp"}
-        )
-        self.assertEqual(event["type"], "recurring_schedule_updated")
-        self.assertEqual(event["schedule_id"], "schedule_hourly_report")
-        self.assertFalse(event["enabled"])
-        self.assertTrue(event["changed"])
-
-    def test_recurring_schedule_delete_audit_is_bounded_and_allowlisted(self):
-        control = LocalControlPlane(self.root, storage="sqlite")
-        control.record_recurring_schedule_deleted(
-            "schedule_hourly_report",
-            deleted=False,
-        )
-        event = control.list_audit_events()[0]
-
-        self.assertEqual(
-            set(event), {"type", "schedule_id", "deleted", "timestamp"}
-        )
-        self.assertEqual(event["type"], "recurring_schedule_deleted")
-        self.assertEqual(event["schedule_id"], "schedule_hourly_report")
-        self.assertFalse(event["deleted"])
-
-    def test_recurring_schedule_patch_audit_is_value_free(self):
-        control = LocalControlPlane(self.root, storage="sqlite")
-        control.record_ingress_authentication(True, "PATCH", "recurring_schedule_patch")
-        control.record_recurring_schedule_patched(
-            "schedule_hourly_report",
-            changed=True,
-        )
-        events = control.list_audit_events()
-
-        self.assertEqual(events[0]["method"], "PATCH")
-        self.assertEqual(events[0]["route"], "recurring_schedule_patch")
-        self.assertEqual(
-            set(events[1]), {"type", "schedule_id", "changed", "timestamp"}
-        )
-        self.assertEqual(events[1]["type"], "recurring_schedule_patched")
+        for operation, fields, kind in cases:
+            with self.subTest(operation=operation):
+                control = LocalControlPlane(self.root / kind, storage="sqlite")
+                if kind == "recurring_schedule_patched":
+                    control.record_ingress_authentication(True, "PATCH", "recurring_schedule_patch")
+                getattr(control, operation)(schedule, **fields)
+                events = control.list_audit_events()
+                if kind == "recurring_schedule_patched":
+                    ingress, event = events
+                    self.assertEqual((ingress["method"], ingress["route"]), ("PATCH", "recurring_schedule_patch"))
+                else:
+                    event, = events
+                self.assertEqual(event, {"type": kind, "schedule_id": schedule, "timestamp": event["timestamp"], **fields})
 
     def test_publish_workflow_persists_immutable_version_and_audit(self):
         workflow = _workflow(version="1.0.0")
@@ -801,51 +766,25 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(report["summary"]["healthy"], 1)
         self.assertEqual(report["issues"], [])
 
-    def test_workflow_artifact_report_truncates_issue_records_without_values(self):
-        state_dir = self.root
-        control = LocalControlPlane(state_dir, storage="json")
-        orphan_dir = state_dir / "workflows" / "orphan"
-        orphan_dir.mkdir(parents=True)
-        for index in range(300):
-            (orphan_dir / f"{index:03d}.json").write_text(
-                json.dumps({"secret": "do-not-print"}), encoding="utf-8"
-            )
-
-        report = control.inspect_workflow_artifacts()
-        encoded = json.dumps(report, ensure_ascii=False)
-
-        self.assertEqual(report["status"], "attention")
-        self.assertEqual(report["summary"]["orphaned"], 300)
-        self.assertEqual(report["summary"]["issue_count"], 300)
-        self.assertTrue(report["summary"]["truncated"])
-        self.assertEqual(len(report["issues"]), 256)
-        self.assertNotIn("do-not-print", encoded)
-
-    def test_workflow_artifact_report_retains_only_requested_issue_window(self):
-        state_dir = self.root
-        control = LocalControlPlane(state_dir, storage="json")
-        orphan_dir = state_dir / "workflows" / "orphan"
-        orphan_dir.mkdir(parents=True)
-        for index in range(20):
-            (orphan_dir / f"{index:03d}.json").write_text(
-                json.dumps({"private": "must-not-be-returned"}), encoding="utf-8"
-            )
-
-        report = control.inspect_workflow_artifacts(max_issues=3)
-
-        self.assertEqual(report["summary"]["issue_count"], 20)
-        self.assertEqual(report["summary"]["orphaned"], 20)
-        self.assertTrue(report["summary"]["truncated"])
-        self.assertEqual(len(report["issues"]), 3)
-        self.assertEqual(
-            [issue["artifact"] for issue in report["issues"]],
-            [
-                "workflows/orphan/000.json",
-                "workflows/orphan/001.json",
-                "workflows/orphan/002.json",
-            ],
-        )
-        self.assertNotIn("must-not-be-returned", json.dumps(report))
+    def test_workflow_artifact_report_limits_orphan_evidence_without_disclosing_file_values(self):
+        for count, options, limit, field, value in (
+            (300, {}, 256, "secret", "do-not-print"), (20, {"max_issues": 3}, 3, "private", "must-not-be-returned"),
+        ):
+            with self.subTest(options=options):
+                root = self.root / str(count)
+                control = LocalControlPlane(root, storage="json")
+                orphans = root / "workflows" / "orphan"
+                orphans.mkdir(parents=True)
+                for index in range(count):
+                    (orphans / f"{index:03d}.json").write_text(json.dumps({field: value}), encoding="utf-8")
+                report = control.inspect_workflow_artifacts(**options)
+                self.assertEqual(report["status"], "attention")
+                self.assertEqual(report["summary"]["issue_count"], count)
+                self.assertEqual(report["summary"]["orphaned"], count)
+                self.assertTrue(report["summary"]["truncated"])
+                self.assertEqual([issue["artifact"] for issue in report["issues"]],
+                                 [f"workflows/orphan/{i:03d}.json" for i in range(limit)])
+                self.assertNotIn(value, json.dumps(report, ensure_ascii=False))
 
     def test_sqlite_workflow_artifact_report_streams_registry_without_loading_index(self):
         state_dir = self.root
@@ -1623,7 +1562,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(http_connector["audit_contract"]["value_policy"], "compact_no_payload_values")
 
     def test_published_connector_run_records_connector_audit_events(self):
-        with _ConnectorTestServer() as server:
+        with ConnectorPeer() as server:
             control = published_control(self.root, _connector_workflow("8.0.0", server.url))
 
             run_state = control.run_published_workflow("workflow_connector", "8.0.0")
@@ -1645,7 +1584,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(completed_events[0]["node_id"], "call_api")
 
     def test_published_connector_run_resolves_credentials_without_audit_leakage(self):
-        with _ConnectorTestServer() as server:
+        with ConnectorPeer() as server:
             control = LocalControlPlane(
                 self.root,
                 storage="sqlite",
@@ -1662,7 +1601,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertNotIn("secret-token", json.dumps(audit_events))
 
     def test_triggered_connector_mapping_promotes_compact_audit_metadata(self):
-        with _ConnectorTestServer() as server:
+        with ConnectorPeer() as server:
             control = published_control(self.root, _mapped_connector_workflow("12.0.0", server.url))
 
             result = control.trigger_workflow(
@@ -1728,7 +1667,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertNotIn("customer_123", json.dumps(audit_events))
 
     def test_published_retry_policy_promotes_policy_events_to_audit(self):
-        with _ConnectorTestServer(fail_first=True) as server:
+        with ConnectorPeer(fail_first=True) as server:
             control = LocalControlPlane(self.root, storage="sqlite")
             workflow = _connector_workflow("9.0.0", server.url)
             workflow["nodes"][1]["retry"] = {"max_attempts": 1, "backoff_ms": 1}
@@ -1889,42 +1828,3 @@ def _load_local_echo_fixture():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-class _ConnectorRequestHandler(BaseHTTPRequestHandler):
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        raw_body = self.rfile.read(length).decode("utf-8")
-        body = json.loads(raw_body) if raw_body else None
-        self.server.requests.append({"path": self.path, "headers": dict(self.headers.items()), "body": body})
-        failed = self.server.fail_first and len(self.server.requests) == 1
-        send_json(self, 503 if failed else 200, {"error": "temporary"} if failed else {"ok": True})
-
-    def log_message(self, format, *args):
-        pass
-
-
-class _ConnectorTestServer:
-    def __init__(self, *, fail_first=False):
-        self._server = HTTPServer(("127.0.0.1", 0), _ConnectorRequestHandler)
-        self._server.fail_first = fail_first
-        self._server.requests = []
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-
-    @property
-    def url(self) -> str:
-        host, port = self._server.server_address
-        return f"http://{host}:{port}/connector"
-
-    @property
-    def requests(self):
-        return self._server.requests
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2)

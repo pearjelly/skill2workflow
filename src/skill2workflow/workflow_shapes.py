@@ -2,7 +2,10 @@
 
 from pydantic import ValidationError
 
-from .domain.dsl import model_for
+from .domain.dsl import Quorum, model_for
+from .domain.expr import valid_data_pointer
+from .domain.graph import branch_findings
+from .input_schema import validate_input_schema_contract
 
 
 def _finding(path, code, message=None):
@@ -97,6 +100,63 @@ def validate_workflow_shapes(workflow):
             findings.insert(findings.index(status), status.copy())
         return findings, list(deferred.values())
     return [], []
+
+
+_DAG_FIELD_CODES = {
+    "signal": "invalid_signal", "delay_ms": "invalid_timer", "side_effect": "invalid_side_effect",
+    "workflow_id": "workflow_reference_invalid", "compensation": "workflow_reference_invalid",
+    "max_concurrency": "dag_concurrency_invalid", "items": "for_each_pointer_invalid", "max_items": "for_each_limit_invalid",
+}
+
+
+def dag_diagnostics(workflow, nodes, successors, edges, typed_errors):
+    """Give typed field failures their established DSL codes, then check graph semantics."""
+    invalid = {}
+    for finding in typed_errors:
+        path = finding["path"]
+        if path[:1] == ["nodes"] and len(path) >= 3:
+            invalid.setdefault(path[1], set()).add(path[2])
+
+    errors = []
+    def issue(index, field, code):
+        errors.append({"code": code, "message": "invalid DAG " + field, "severity": "error", "path": ["nodes", index, field]})
+
+    for index, node in enumerate(workflow["nodes"]):
+        kind = node["type"]
+        fields = invalid.get(index, set())
+
+        if "form_schema" in node or "quorum" in node:
+            if kind != "human_gate":
+                issue(index, "type", "form_gate_required")
+            if "form_schema" in node:
+                errors.extend(validate_input_schema_contract(node["form_schema"], ["nodes", index, "form_schema"]))
+            if "quorum" in node:
+                rule = node["quorum"]
+                if kind != "human_gate":
+                    # Such extras are outside the discriminated model. Retain their own diagnostics.
+                    try:
+                        Quorum.model_validate(rule)
+                    except ValidationError:
+                        fields = fields | {"quorum"}
+                if ("quorum" in fields or rule is None or len(set(rule["approvers"])) != len(rule["approvers"])
+                        or rule["required"] > len(rule["approvers"])):
+                    issue(index, "quorum", "gate_quorum_invalid")
+        # The two members form one reference. The pointer also has RFC 6901,
+        # UTF-8 byte and nesting constraints beyond its structural JSON shape.
+        if kind == "sub_workflow" and "version" in fields:
+            fields.add("workflow_id")
+        if kind == "for_each":
+            if valid_data_pointer(node.get("items")):
+                fields.discard("items")
+            else:
+                fields.add("items")
+        for field, code in _DAG_FIELD_CODES.items():
+            if field in fields:
+                issue(index, field, code)
+        if kind in ("parallel", "for_each"):
+            for field, code in branch_findings(node, nodes, successors, edges):
+                issue(index, field, code)
+    return errors
 
 
 def legacy_shape_diagnostics(workflow, findings):

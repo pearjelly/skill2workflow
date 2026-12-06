@@ -18,6 +18,20 @@ def load_schema(name):
     return json.loads((ROOT / "schemas" / name).read_bytes())
 
 
+class BundleSummaryContractTests(TestCase):
+    def test_standalone_schema_matches_the_saved_summary(self):
+        from jsonschema import Draft202012Validator
+        from skill2workflow.bundle_runs import bundle_run_summary
+        from tests.test_reviewed_bundle import bundle_summary_state
+
+        validate = Draft202012Validator(load_schema("workflow-bundle-summary-0.1.0.schema.json"))
+        summary = bundle_run_summary(bundle_summary_state())
+        validate.validate(summary)
+        for key, wrong in (("run_id", "bad/id"), ("status", "other"), ("workflow_version", "")):
+            with self.subTest(field=key):
+                self.assertFalse(validate.is_valid({**summary, key: wrong}))
+
+
 class AuditEvidenceContractTests(TestCase):
     def test_guide_and_public_entry_points_describe_bounded_private_export(self):
         schema = load_schema("audit-evidence-0.1.0.schema.json")

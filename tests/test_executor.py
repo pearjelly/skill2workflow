@@ -6,6 +6,7 @@ import urllib.error
 from datetime import datetime, timedelta, timezone
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler
+from tests.support.http import ConnectorPeer
 from tests.http_fixtures import HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -543,7 +544,7 @@ class ExecutorTests(TestCase):
         )
 
     def test_http_connector_executes_request_and_records_events(self):
-        server = _ConnectorTestServer()
+        server = ConnectorPeer()
         workflow = _http_connector_workflow(server.url)
 
         try:
@@ -571,7 +572,7 @@ class ExecutorTests(TestCase):
         self.assertIn(("connector_completed", "call_api"), event_rows)
 
     def test_required_input_mapping_failure_uses_connector_failure_path(self):
-        server = _ConnectorTestServer()
+        server = ConnectorPeer()
         workflow = _mapped_http_connector_workflow(server.url)
 
         try:
@@ -588,7 +589,7 @@ class ExecutorTests(TestCase):
         self.assertIn("required input mapping value missing: /input/customer_id", call_result["error"])
 
     def test_http_connector_credentials_do_not_persist_resolved_values(self):
-        server = _ConnectorTestServer()
+        server = ConnectorPeer()
         workflow = _credential_connector_workflow(server.url)
 
         try:
@@ -955,6 +956,46 @@ class ExecutorTests(TestCase):
                     )
                 )
 
+    def test_failed_attempts_and_fallback_share_only_durable_external_evidence(self):
+        workflow = _http_connector_workflow("https://unused.invalid")
+        node = workflow["nodes"][1]
+        node.update(connector={"id": "fixture", "kind": "fixture"}, on_fallback="end",
+                    retry={"max_attempts": 1})
+        reply = {"status": "failed", "error": "private provider data", "audit": {"mode": "live"},
+                 "input_mapping": {"status": "applied", "input_keys": ["path", "private provider data"]},
+                 "credentials": {"status": "resolved", "handles": ["token", "private provider data"]}}
+        with TemporaryDirectory() as tmp:
+            executor = LocalExecutor(Path(tmp), storage="sqlite", connector_runtime=_SequenceConnectorRuntime([reply, reply]))
+            state = executor.run(workflow)
+            persisted = executor.get_run(state["run_id"])
+
+        self.assertEqual(persisted, state)
+        self.assertNotIn("private provider data", json.dumps(persisted))
+        events = [event for event in persisted["events"] if event["node_id"] == "call_api"]
+        self.assertEqual([event["type"] for event in events], [
+            "node_started", "connector_started", "connector_failed", "node_retrying",
+            "connector_started", "connector_failed", "node_failed", "node_fallback",
+        ])
+        self.assertEqual([event["attempt"] for event in events[1:]], [1, 1, 1, 2, 2, 2, 2])
+        self.assertEqual({event["max_attempts"] for event in events}, {1})
+        end = events[-2]
+        result = persisted["node_results"]["call_api"]
+        self.assertEqual(end["input_mapping_keys"], result["input_mapping"]["input_keys"])
+        self.assertEqual(end["credential_handles"], result["credentials"]["handles"])
+        self.assertEqual(end["connector_metadata"], result["audit"])
+        self.assertEqual(end["error"], EXTERNAL_CONNECTOR_DURABLE_FAILURE)
+        self.assertTrue(all("connector_metadata" not in event for event in events[:-2]))
+        self.assertEqual(persisted["status"], "completed")
+
+    def test_external_metadata_drops_non_utf8_names_without_losing_other_evidence(self):
+        workflow = _http_connector_workflow("https://unused.invalid")
+        workflow["nodes"][1]["connector"] = {"id": "fixture", "kind": "fixture"}
+        reply = {"status": "completed", "output": {"body_keys": ["ok", "\ud800"]}}
+        with TemporaryDirectory() as tmp:
+            executor = LocalExecutor(Path(tmp), storage="sqlite", connector_runtime=_SequenceConnectorRuntime([reply]))
+            state = executor.run(workflow)
+            self.assertEqual(executor.get_run(state["run_id"])["node_results"]["call_api"]["output"], {"body_keys": ["ok"]})
+
     def test_manifest_declared_external_metadata_is_projected_without_raw_values(self):
         fixture_path = (
             Path(__file__).resolve().parents[1]
@@ -1025,7 +1066,7 @@ class ExecutorTests(TestCase):
                 )
 
     def test_retry_policy_retries_failed_connector_and_records_recovery(self):
-        server = _FlakyConnectorTestServer()
+        server = ConnectorPeer(fail_first=True)
         workflow = _http_connector_workflow(server.url)
         workflow["nodes"][1]["retry"] = {"max_attempts": 1}
 
@@ -1278,72 +1319,3 @@ def _mapped_http_connector_workflow(url: str):
         {"from": "/input/customer_id", "to": "/body/customer_id", "required": True},
     ]
     return workflow
-
-
-class _ConnectorRequestHandler(BaseHTTPRequestHandler):
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        raw_body = self.rfile.read(length).decode("utf-8")
-        body = json.loads(raw_body) if raw_body else None
-        self.server.requests.append({"path": self.path, "headers": dict(self.headers.items()), "body": body})
-        payload = json.dumps({"ok": True}).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def log_message(self, format, *args):
-        return
-
-
-class _FlakyConnectorRequestHandler(BaseHTTPRequestHandler):
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        raw_body = self.rfile.read(length).decode("utf-8")
-        body = json.loads(raw_body) if raw_body else None
-        self.server.requests.append({"path": self.path, "headers": dict(self.headers.items()), "body": body})
-
-        if len(self.server.requests) == 1:
-            payload = json.dumps({"error": "temporary"}).encode("utf-8")
-            self.send_response(503)
-        else:
-            payload = json.dumps({"ok": True}).encode("utf-8")
-            self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def log_message(self, format, *args):
-        return
-
-
-class _ConnectorTestServer:
-    def __init__(self):
-        self._server = HTTPServer(("127.0.0.1", 0), _ConnectorRequestHandler)
-        self._server.requests = []
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-
-    @property
-    def url(self) -> str:
-        host, port = self._server.server_address
-        return f"http://{host}:{port}/connector"
-
-    @property
-    def requests(self):
-        return self._server.requests
-
-    def close(self):
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2)
-
-
-class _FlakyConnectorTestServer(_ConnectorTestServer):
-    def __init__(self):
-        self._server = HTTPServer(("127.0.0.1", 0), _FlakyConnectorRequestHandler)
-        self._server.requests = []
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()

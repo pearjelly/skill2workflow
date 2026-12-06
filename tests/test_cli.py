@@ -1,7 +1,5 @@
 import json
-import threading
 from contextlib import redirect_stderr, redirect_stdout
-from http.server import BaseHTTPRequestHandler
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,7 +13,7 @@ from skill2workflow.compiler import validate_workflow
 from skill2workflow.schedules import RecurringScheduleStore
 from skill2workflow.state_layout import STATE_LAYOUT_MARKER
 from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES
-from tests.http_fixtures import HTTPServer
+from tests.support.http import ConnectorPeer
 from tests.support.cli import invoke_cli
 from tests.support.service_reports import (
     audit_integrity, disabled_schedule, ready_probe, release_preflight, release_target_review, runtime_info, trigger_receipt,
@@ -1915,9 +1913,7 @@ name: authoring-publish
         self.assertNotIn("input", audit_events[0])
 
     def test_trigger_command_maps_input_into_http_connector_body(self):
-        server = _CliConnectorTestServer()
-
-        try:
+        with ConnectorPeer("/credential", methods=("GET", "POST")) as server:
             with TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 workflow_path = tmp_path / "mapped-workflow.json"
@@ -1933,8 +1929,6 @@ name: authoring-publish
                 )
 
                 result = json.loads(trigger_reply.stdout)
-        finally:
-            server.close()
 
         self.assertEqual(result["run_status"], "completed")
         self.assertEqual(
@@ -2732,9 +2726,7 @@ name: authoring-publish
         self.assertTrue(db_exists)
 
     def test_run_command_uses_local_credential_file_without_printing_secret(self):
-        server = _CliConnectorTestServer()
-
-        try:
+        with ConnectorPeer("/credential", methods=("GET", "POST")) as server:
             with TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 workflow_path = tmp_path / "credential-workflow.json"
@@ -2751,8 +2743,6 @@ name: authoring-publish
                 )
 
                 run_state = json.loads(reply.stdout)
-        finally:
-            server.close()
 
         self.assertEqual(run_state["status"], "completed")
         self.assertEqual(server.requests[0]["headers"]["Authorization"], "Bearer secret-token")
@@ -3005,8 +2995,7 @@ name: authoring-publish
         self.assertNotIn("private-customer", reply.stdout)
 
     def test_bundle_run_executes_connector_only_with_explicit_consent(self):
-        server = _CliConnectorTestServer()
-        try:
+        with ConnectorPeer("/credential", methods=("GET", "POST")) as server:
             with TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 input_path = root / "input.json"
@@ -3018,8 +3007,6 @@ name: authoring-publish
                     "--state-dir", state_dir,
                 )
                 result = json.loads(reply.stdout)
-        finally:
-            server.close()
 
         self.assertEqual(result["status"], "completed")
         self.assertEqual(server.requests[0]["body"]["customer_id"], "customer_123")
@@ -3143,51 +3130,3 @@ def _audit_event_page_fixture():
             "next_cursor": "",
         },
     }
-
-
-class _CliConnectorRequestHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.server.requests.append({"headers": dict(self.headers.items())})
-        payload = json.dumps({"ok": True}).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        raw_body = self.rfile.read(length).decode("utf-8")
-        body = json.loads(raw_body) if raw_body else None
-        self.server.requests.append({"headers": dict(self.headers.items()), "body": body})
-        payload = json.dumps({"ok": True}).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def log_message(self, format, *args):
-        return
-
-
-class _CliConnectorTestServer:
-    def __init__(self):
-        self._server = HTTPServer(("127.0.0.1", 0), _CliConnectorRequestHandler)
-        self._server.requests = []
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-
-    @property
-    def url(self) -> str:
-        host, port = self._server.server_address
-        return f"http://{host}:{port}/credential"
-
-    @property
-    def requests(self):
-        return self._server.requests
-
-    def close(self):
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2)

@@ -264,9 +264,11 @@ class ReleaseManifestTests(TestCase):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             traversal = root / "traversal.whl"
-            _write_wheel(traversal, extra={"../outside.txt": "blocked"})
-            with self.assertRaisesRegex(RuntimeError, "unsafe member path"):
-                build_release_manifest(traversal)
+            for path in ("../outside.txt", "skill2workflow/./__init__.py", "skill2workflow//__init__.py"):
+                with self.subTest(path=path):
+                    _write_wheel(traversal, extra={path: "blocked"})
+                    with self.assertRaisesRegex(RuntimeError, "unsafe member path"):
+                        build_release_manifest(traversal)
 
             duplicate = root / "duplicate.whl"
             _write_wheel(duplicate, duplicate_member=True)

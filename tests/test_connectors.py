@@ -3,12 +3,11 @@ import http.client
 import importlib.util
 import os
 import random
-import threading
 import time
 import traceback
 import urllib.error
 from http.server import BaseHTTPRequestHandler
-from tests.http_fixtures import HTTPServer
+from tests.support.http import LoopbackServer
 from io import BytesIO
 from pathlib import Path
 from unittest import TestCase
@@ -133,7 +132,7 @@ class ConnectorTests(TestCase):
             self.assertEqual(json.dumps({'body': static, 'input': values}, ensure_ascii=False), before, f'case {case}')
 
     def test_mixed_body_and_query_mapping_reaches_loopback_unchanged(self):
-        server = _ConnectorTestServer()
+        server = LoopbackServer(_ConnectorRequestHandler)
         supplied = {'record': {'owner': '测试'}, 'replacement': 42, 'query': 'a b'}
         node = _http_node(server.url('/collect?existing=1'), method='POST', body={'source': 'fixture'},
                           input_mapping=[{'from': '/input/record', 'to': '/body/result'},
@@ -305,8 +304,7 @@ class ConnectorTests(TestCase):
         self.assertIn('q=a%09b', transport.call_args.args[0].full_url)
 
     def test_fragment_whitespace_is_not_sent_to_a_real_loopback_receiver(self):
-        server = _ConnectorTestServer()
-        try:
+        with LoopbackServer(_ConnectorRequestHandler) as server:
             for fragment in ('review section', 'review\tsection', '未发送 片段'):
                 with self.subTest(fragment=fragment):
                     url = server.url('/fragment-check?kind=ok#' + fragment)
@@ -316,11 +314,9 @@ class ConnectorTests(TestCase):
                     self.assertEqual(server.requests[-1]['path'], '/fragment-check?kind=ok')
                     self.assertEqual(node['connector']['request']['url'], url)
             self.assertEqual(len(server.requests), 3)
-        finally:
-            server.close()
 
     def test_raw_tab_cannot_silently_change_a_real_loopback_destination(self):
-        server = _ConnectorTestServer()
+        server = LoopbackServer(_ConnectorRequestHandler)
         provider = Mock()
         provider.resolve.return_value = 'secret'
         try:
@@ -368,8 +364,7 @@ class ConnectorTests(TestCase):
         provider.resolve.assert_called_once()
 
     def test_percent_encoded_target_reaches_real_loopback_server(self):
-        server = _ConnectorTestServer()
-        try:
+        with LoopbackServer(_ConnectorRequestHandler) as server:
             node = _credential_http_node(server.url('/a%20b?old=值 空#片段'))
             node['connector']['request']['input_mapping'] = [{'from': '/input/q', 'to': '/query/q'}]
             result = execute_connector(node, credential_provider=StaticCredentialProvider({'demo_api_token': 'secret'}),
@@ -378,8 +373,6 @@ class ConnectorTests(TestCase):
             self.assertEqual(server.requests[0]['path'], '/a%20b?old=%E5%80%BC+%E7%A9%BA&q=a+b')
             self.assertEqual(server.requests[0]['headers']['Authorization'], 'Bearer secret')
             self.assertNotIn('secret', json.dumps(result))
-        finally:
-            server.close()
 
     def test_malformed_later_credential_is_rejected_before_any_resolution(self):
         invalid = [
@@ -703,9 +696,7 @@ class ConnectorTests(TestCase):
         self.assertEqual(result["credentials"]["handles"], [private_marker])
 
     def test_http_connector_sends_method_headers_json_body_and_normalizes_response(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with LoopbackServer(_ConnectorRequestHandler) as server:
             result = execute_connector(
                 _http_node(
                     server.url("/success"),
@@ -715,8 +706,6 @@ class ConnectorTests(TestCase):
                     timeout_ms=1200,
                 )
             )
-        finally:
-            server.close()
 
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["connector"], {"id": "http", "kind": "http"})
@@ -732,14 +721,10 @@ class ConnectorTests(TestCase):
         self.assertEqual(request["headers"]["Content-Type"], "application/json")
 
     def test_http_connector_metadata_response_discards_body_and_headers(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with LoopbackServer(_ConnectorRequestHandler) as server:
             result = execute_connector(
                 _http_node(server.url("/success"), response_mode="metadata")
             )
-        finally:
-            server.close()
 
         self.assertEqual(result["status"], "completed")
         self.assertEqual(
@@ -754,14 +739,10 @@ class ConnectorTests(TestCase):
         self.assertNotIn("ok", json.dumps(result))
 
     def test_http_connector_metadata_response_preserves_error_status_without_body(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with LoopbackServer(_ConnectorRequestHandler) as server:
             result = execute_connector(
                 _http_node(server.url("/fail"), response_mode="metadata")
             )
-        finally:
-            server.close()
 
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error"], "HTTP 503")
@@ -784,7 +765,7 @@ class ConnectorTests(TestCase):
         urlopen.assert_not_called()
 
     def test_http_connector_maps_context_input_into_body_without_mutating_binding(self):
-        server = _ConnectorTestServer()
+        server = LoopbackServer(_ConnectorRequestHandler)
         node = _http_node(
             server.url("/success"),
             method="POST",
@@ -821,7 +802,7 @@ class ConnectorTests(TestCase):
         self.assertEqual(node["connector"]["request"]["body"], {"source": "static"})
 
     def test_http_connector_maps_scalar_context_input_into_query_without_mutating_binding(self):
-        server = _ConnectorTestServer()
+        server = LoopbackServer(_ConnectorRequestHandler)
         node = _http_node(
             server.url("/success?existing=1"),
             method="GET",
@@ -860,8 +841,7 @@ class ConnectorTests(TestCase):
         self.assertEqual(node["connector"]["request"]["url"], server.url("/success?existing=1"))
 
     def test_http_connector_rejects_non_scalar_query_mapping_value_before_network_call(self):
-        server = _ConnectorTestServer()
-        try:
+        with LoopbackServer(_ConnectorRequestHandler) as server:
             with self.assertRaisesRegex(
                 ConnectorExecutionError,
                 "query input mapping value must be a string, number, or boolean",
@@ -875,8 +855,6 @@ class ConnectorTests(TestCase):
                     ),
                     context={"input": {"filter": {"status": "open"}}},
                 )
-        finally:
-            server.close()
 
         self.assertEqual(server.requests, [])
 
@@ -911,9 +889,7 @@ class ConnectorTests(TestCase):
             )
 
     def test_http_connector_missing_required_input_mapping_fails_before_network_call(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with LoopbackServer(_ConnectorRequestHandler) as server:
             with self.assertRaisesRegex(ConnectorExecutionError, "required input mapping value missing: /input/customer_id"):
                 execute_connector(
                     _http_node(
@@ -926,15 +902,11 @@ class ConnectorTests(TestCase):
                     ),
                     context={"input": {}},
                 )
-        finally:
-            server.close()
 
         self.assertEqual(server.requests, [])
 
     def test_http_connector_optional_missing_input_mapping_keeps_static_body(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with LoopbackServer(_ConnectorRequestHandler) as server:
             result = execute_connector(
                 _http_node(
                     server.url("/success"),
@@ -946,20 +918,14 @@ class ConnectorTests(TestCase):
                 ),
                 context={"input": {}},
             )
-        finally:
-            server.close()
 
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["input_mapping"], {"status": "skipped", "input_keys": []})
         self.assertEqual(server.requests[0]["body"], {"source": "static"})
 
     def test_http_connector_returns_failed_result_for_http_error_response(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with LoopbackServer(_ConnectorRequestHandler) as server:
             result = execute_connector(_http_node(server.url("/fail"), method="POST", body={"ok": False}))
-        finally:
-            server.close()
 
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["connector"], {"id": "http", "kind": "http"})
@@ -1088,8 +1054,7 @@ class ConnectorTests(TestCase):
                 self.assertNotIn("private-", detail)
 
     def test_wire_header_check_preserves_replacements_casing_order_and_latin1(self):
-        server = _ConnectorTestServer()
-        try:
+        with LoopbackServer(_ConnectorRequestHandler) as server:
             for name in ("Authorization", "authorization"):
                 with self.subTest(name=name):
                     node = _credential_http_node(server.url("/success"))
@@ -1107,8 +1072,6 @@ class ConnectorTests(TestCase):
                     self.assertEqual(sent["X-Fold"], "effective")
                     self.assertEqual(sent["Connection"], "close")
                     provider.resolve.assert_called_once_with("demo_api_token")
-        finally:
-            server.close()
 
     def test_wire_invalid_resolved_header_is_redacted_and_not_sent(self):
         node = _credential_http_node("http://127.0.0.1:9/")
@@ -1213,23 +1176,19 @@ class ConnectorTests(TestCase):
         self.assertTrue(response.closed)
 
     def test_http_connector_resolves_header_credentials_without_returning_secret(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with LoopbackServer(_ConnectorRequestHandler) as server:
             result = execute_connector(
                 _credential_http_node(server.url("/success")),
                 credential_provider=StaticCredentialProvider({"demo_api_token": "secret-token"}),
             )
-        finally:
-            server.close()
 
         self.assertEqual(result["status"], "completed")
         self.assertEqual(server.requests[0]["headers"]["Authorization"], "Bearer secret-token")
         self.assertNotIn("secret-token", json.dumps(result))
 
     def test_http_connector_rejects_redirect_before_replaying_credentials(self):
-        target = _ConnectorTestServer()
-        redirect = _RedirectConnectorTestServer(target.url("/success"))
+        target = LoopbackServer(_ConnectorRequestHandler)
+        redirect = LoopbackServer(_RedirectConnectorRequestHandler, target_url=target.url("/success"))
 
         try:
             with self.assertRaisesRegex(
@@ -1237,7 +1196,7 @@ class ConnectorTests(TestCase):
                 "http connector redirects are disabled",
             ):
                 execute_connector(
-                    _credential_http_node(redirect.url()),
+                    _credential_http_node(redirect.url("/redirect")),
                     credential_provider=StaticCredentialProvider({"demo_api_token": "secret-token"}),
                 )
         finally:
@@ -1247,8 +1206,8 @@ class ConnectorTests(TestCase):
         self.assertEqual(target.requests, [])
 
     def test_http_connector_ignores_ambient_proxy_for_credentialed_request(self):
-        target = _ConnectorTestServer()
-        proxy = _ProxyConnectorTestServer()
+        target = LoopbackServer(_ConnectorRequestHandler)
+        proxy = LoopbackServer(_ProxyConnectorRequestHandler)
         proxy_url = proxy.url()
         proxy_environment = {
             "http_proxy": proxy_url,
@@ -1277,9 +1236,7 @@ class ConnectorTests(TestCase):
         self.assertEqual(proxy.requests, [])
 
     def test_http_connector_enforces_exact_origin_allowlist_before_credentials(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with LoopbackServer(_ConnectorRequestHandler) as server:
             result = execute_connector(
                 _credential_http_node(server.url("/success")) | {
                     "connector": {
@@ -1287,7 +1244,7 @@ class ConnectorTests(TestCase):
                         "kind": "http",
                         "request": {
                             "url": server.url("/success"),
-                            "allowed_origins": [server.origin()],
+                            "allowed_origins": [server.url()],
                         },
                         "credentials": [
                             {
@@ -1321,16 +1278,14 @@ class ConnectorTests(TestCase):
 
             oversized = _http_node(server.url("/success"))
             oversized["connector"]["request"]["allowed_origins"] = [
-                server.origin()
+                server.url()
             ] * (MAX_HTTP_ALLOWED_ORIGINS + 1)
             with self.assertRaisesRegex(ConnectorExecutionError, "allowed_origins exceeds"):
                 execute_connector(oversized)
-        finally:
-            server.close()
 
     def test_connector_runtime_enforces_service_origin_upper_bound_before_credentials(self):
-        server = _ConnectorTestServer()
-        runtime = ConnectorRuntime(http_allowed_origins=[server.origin()])
+        server = LoopbackServer(_ConnectorRequestHandler)
+        runtime = ConnectorRuntime(http_allowed_origins=[server.url()])
 
         try:
             result = runtime.execute_connector(
@@ -1365,9 +1320,8 @@ class ConnectorTests(TestCase):
             server.close()
 
     def test_origin_allowlists_admit_long_targets_without_relaxing_either_boundary(self):
-        server = _ConnectorTestServer()
-        try:
-            origin = server.origin()
+        with LoopbackServer(_ConnectorRequestHandler) as server:
+            origin = server.url()
             runtime = ConnectorRuntime(http_allowed_origins=[origin])
             static_path = '/read/' + 'x' * (MAX_HTTP_ORIGIN_BYTES + 100)
             static = _http_node(server.url(static_path))
@@ -1408,8 +1362,6 @@ class ConnectorTests(TestCase):
                 transport.assert_not_called()
             provider.resolve.assert_not_called()
             self.assertEqual(len(server.requests), 2)
-        finally:
-            server.close()
 
     def test_service_origin_policy_normalizes_and_rejects_ambiguous_values(self):
         self.assertEqual(
@@ -1472,21 +1424,13 @@ class ConnectorTests(TestCase):
             def log_message(self, *args):
                 pass
 
-        server = HTTPServer(('127.0.0.1', 0), MalformedHandler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            url = 'http://127.0.0.1:' + str(server.server_address[1]) + '/'
+        with LoopbackServer(MalformedHandler) as server:
+            url = server.url("/")
             with self.assertRaisesRegex(ConnectorExecutionError, '^http connector request failed$') as raised:
                 execute_connector(_http_node(url))
             details = ''.join(traceback.format_exception(type(raised.exception), raised.exception,
                                                          raised.exception.__traceback__))
             self.assertNotIn('private-provider-canary', details)
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
-        self.assertFalse(thread.is_alive())
 
     def test_hostname_encoding_error_is_a_value_free_failure(self):
         private_marker = 'private-host-canary'
@@ -1499,13 +1443,9 @@ class ConnectorTests(TestCase):
         self.assertNotIn(private_marker, details)
 
     def test_http_connector_timeout_becomes_connector_execution_error(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with LoopbackServer(_ConnectorRequestHandler) as server:
             with self.assertRaisesRegex(ConnectorExecutionError, "timed out|timeout"):
                 execute_connector(_http_node(server.url("/slow"), timeout_ms=20))
-        finally:
-            server.close()
 
     def test_timeout_seconds_converts_positive_milliseconds_and_defaults_invalid_values(self):
         self.assertEqual(_timeout_seconds(2500), 2.5)
@@ -1591,15 +1531,6 @@ def _load_local_echo_fixture():
 
 class _ConnectorRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        self._handle()
-
-    def do_POST(self):
-        self._handle()
-
-    def do_PUT(self):
-        self._handle()
-
-    def _handle(self):
         length = int(self.headers.get("Content-Length", "0"))
         raw_body = self.rfile.read(length).decode("utf-8")
         body = json.loads(raw_body) if raw_body else None
@@ -1623,6 +1554,8 @@ class _ConnectorRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json(201, {"ok": True})
 
+    do_PUT = do_POST = do_GET
+
     def _send_json(self, status_code, payload):
         raw = json.dumps(payload).encode("utf-8")
         self.send_response(status_code)
@@ -1638,31 +1571,6 @@ class _ConnectorRequestHandler(BaseHTTPRequestHandler):
         return
 
 
-class _ConnectorTestServer:
-    def __init__(self):
-        self._server = HTTPServer(("127.0.0.1", 0), _ConnectorRequestHandler)
-        self._server.requests = []
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-
-    def url(self, path):
-        host, port = self._server.server_address
-        return f"http://{host}:{port}{path}"
-
-    def origin(self):
-        host, port = self._server.server_address
-        return f"http://{host}:{port}"
-
-    @property
-    def requests(self):
-        return self._server.requests
-
-    def close(self):
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2)
-
-
 class _RedirectConnectorRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(302)
@@ -1671,23 +1579,6 @@ class _RedirectConnectorRequestHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         return
-
-
-class _RedirectConnectorTestServer:
-    def __init__(self, target_url):
-        self._server = HTTPServer(("127.0.0.1", 0), _RedirectConnectorRequestHandler)
-        self._server.target_url = target_url
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-
-    def url(self):
-        host, port = self._server.server_address
-        return f"http://{host}:{port}/redirect"
-
-    def close(self):
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2)
 
 
 class _ProxyConnectorRequestHandler(BaseHTTPRequestHandler):
@@ -1702,27 +1593,6 @@ class _ProxyConnectorRequestHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         return
-
-
-class _ProxyConnectorTestServer:
-    def __init__(self):
-        self._server = HTTPServer(("127.0.0.1", 0), _ProxyConnectorRequestHandler)
-        self._server.requests = []
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-
-    def url(self):
-        host, port = self._server.server_address
-        return f"http://{host}:{port}"
-
-    @property
-    def requests(self):
-        return self._server.requests
-
-    def close(self):
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2)
 
 
 class _FakeHTTPResponse:

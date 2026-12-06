@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -16,10 +15,8 @@ import tempfile
 import threading
 import time
 import venv
-import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from email.parser import Parser
 from pathlib import Path
 from pathlib import PurePosixPath
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -38,22 +35,22 @@ _run_offline_pip = wheel_build.run_offline_pip
 
 try:
     from release_manifest import (
-        PACKAGED_UI_DATA_FILES,
-        build_release_manifest,
-        locked_wheel_dependencies,
+        inspect_release_wheel,
+        read_release_receipt,
+        same_receipt,
         verify_current_wheel_sources,
         write_release_manifest,
     )
-    from release_sbom import build_release_sbom, build_runtime_sbom, write_release_sbom
+    from release_sbom import build_runtime_sbom, sbom_wheel_sha256, spdx_from_manifest, write_release_sbom
 except ImportError:  # pragma: no cover - exercised when imported as scripts.package_smoke
     from scripts.release_manifest import (
-        PACKAGED_UI_DATA_FILES,
-        build_release_manifest,
-        locked_wheel_dependencies,
+        inspect_release_wheel,
+        read_release_receipt,
+        same_receipt,
         verify_current_wheel_sources,
         write_release_manifest,
     )
-    from scripts.release_sbom import build_release_sbom, build_runtime_sbom, write_release_sbom
+    from scripts.release_sbom import build_runtime_sbom, sbom_wheel_sha256, spdx_from_manifest, write_release_sbom
 
 
 DEFAULT_WORK_DIR = Path("/tmp/skill2workflow-package-smoke")
@@ -291,22 +288,21 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
         mark("wheel-build")
         wheel, build = wheel_build.build_checkout_wheel(build_python, repo_root, wheel_dir, cwd=isolated_dir, run_pip=run_pip)
     mark("wheel-inspection")
-    _verify_packaged_ui_assets(wheel)
-    wheel_contents = _inspect_wheel(wheel)
-    release_manifest = build_release_manifest(wheel)
+    release_manifest, metadata = inspect_release_wheel(wheel)
+    wheel_contents = _current_wheel_contents(release_manifest, metadata)
     verify_current_wheel_sources(release_manifest, repo_root)
     manifest_path = release_dir / "release-artifact-manifest.json"
     sbom_path = release_dir / "release-artifact-sbom.json"
-    release_sbom = build_release_sbom(wheel)
+    release_sbom = spdx_from_manifest(release_manifest)
     if from_release:
-        if json.loads(manifest_path.read_bytes()) != release_manifest:
+        if not same_receipt(read_release_receipt(manifest_path), release_manifest):
             raise ValueError("shared release manifest differs from the wheel")
-        received = json.loads(sbom_path.read_bytes())
+        received = read_release_receipt(sbom_path)
         created = received["creationInfo"]["created"]
         if not created.endswith("Z") or datetime.fromisoformat(created[:-1] + "+00:00").tzinfo is None:
             raise ValueError("shared release SPDX creation time is invalid")
         release_sbom["creationInfo"]["created"] = created
-        if received != release_sbom:
+        if not same_receipt(received, release_sbom):
             raise ValueError("shared release SPDX inventory differs from the wheel")
     else:
         write_release_manifest(manifest_path, release_manifest)
@@ -341,7 +337,7 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
     _run_offline_pip([str(python_bin), "-m", "pip", "check"], cwd=isolated_dir)
     runtime_receipt = wheel_dir / "bom.cdx.json"
     if from_release:
-        if json.loads(runtime_receipt.read_bytes()) != runtime_sbom:
+        if not same_receipt(read_release_receipt(runtime_receipt), runtime_sbom):
             raise ValueError("shared release CycloneDX inventory differs from the offline installation")
     else:
         write_release_sbom(runtime_receipt, runtime_sbom)
@@ -636,7 +632,7 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
         "runtime_sbom": str(wheel_dir / "bom.cdx.json"),
         "offline_wheelhouse": str(wheel_dir),
         "release_sbom_file_count": len(release_sbom["files"]),
-        "release_sbom_wheel_sha256": _sbom_wheel_sha256(release_sbom),
+        "release_sbom_wheel_sha256": sbom_wheel_sha256(release_sbom),
         **wheel_contents,
         "tooling_command": tooling.splitlines()[-1] if tooling.splitlines() else "",
         "build_command": build.splitlines()[-1] if build.splitlines() else "",
@@ -911,14 +907,6 @@ def _qualify_installed_reader_boundaries(repo_root: Path, python_bin: Path, isol
 def _qualify_installed_audit_snapshot(repo_root: Path, python_bin: Path, isolated_dir: Path) -> bool:
     """Run named concurrency regressions against the installed package only."""
     return _installed_suite(repo_root, python_bin, isolated_dir, "audit")
-
-
-def _sbom_wheel_sha256(sbom: Dict[str, object]) -> str:
-    comment = str(sbom.get("documentComment", ""))
-    prefix = "skill2workflow-release-sbom-0.1.0; wheel-sha256="
-    if not comment.startswith(prefix):
-        raise RuntimeError("release SBOM document comment is malformed")
-    return comment[len(prefix) :]
 
 
 def _is_sha256(value: object) -> bool:
@@ -1327,110 +1315,24 @@ def _venv_executable(venv_dir: Path, name: str) -> Path:
     return venv_dir / scripts_dir / f"{name}{suffix}"
 
 
-def _verify_packaged_ui_assets(wheel: Path) -> None:
-    """Require the installed artifact to carry the static UI and examples."""
-
-    with zipfile.ZipFile(Path(wheel)) as archive:
-        names = set(archive.namelist())
-    dist_info = sorted({
-        name.split("/", 1)[0]
-        for name in names
-        if name.split("/", 1)[0].endswith(".dist-info")
-    })
-    if len(dist_info) != 1:
-        raise RuntimeError("wheel must contain exactly one dist-info directory")
-    data_root = f"{dist_info[0][:-len('.dist-info')]}.data"
-    required = {f"{data_root}/{relative}" for relative in PACKAGED_UI_DATA_FILES}
-    if not required.issubset(names):
-        raise RuntimeError("wheel is missing packaged UI or example assets")
-
-
-
 def _inspect_wheel(wheel: Path) -> Dict[str, object]:
-    try:
-        with zipfile.ZipFile(wheel) as archive:
-            names = [name for name in archive.namelist() if not name.endswith("/")]
-            paths = [PurePosixPath(name) for name in names]
-            if any(
-                path.is_absolute()
-                or not path.parts
-                or any(part in ("", ".", "..") for part in path.parts)
-                for path in paths
-            ):
-                raise RuntimeError("wheel contains an unsafe member path")
+    return _current_wheel_contents(*inspect_release_wheel(wheel))
 
-            dist_info = sorted(
-                {
-                    path.parts[0]
-                    for path in paths
-                    if path.parts[0].endswith(".dist-info")
-                }
-            )
-            if len(dist_info) != 1:
-                raise RuntimeError("wheel must contain exactly one dist-info directory")
-            data_root = f"{dist_info[0][:-len('.dist-info')]}.data"
-            allowed_roots = {"skill2workflow", dist_info[0], data_root}
-            unexpected_roots = sorted(
-                {path.parts[0] for path in paths} - allowed_roots
-            )
-            if unexpected_roots:
-                raise RuntimeError(
-                    "wheel contains unexpected top-level content: "
-                    + ", ".join(unexpected_roots)
-                )
 
-            if any(
-                path.parts[0] == "skill2workflow" and path.suffix == ".py"
-                and (path.stem == "demo" or any(part in path.stem for part in ("pilot", "smoke", "lark")))
-                for path in paths
-            ):
-                raise RuntimeError("wheel contains checkout tooling")
+def _current_wheel_contents(manifest, metadata):
+    entries = {entry["path"]: entry for entry in manifest["files"]}
+    for name in entries:
+        path = PurePosixPath(name)
+        if (path.parts[0] == "skill2workflow" and path.suffix == ".py"
+                and (path.stem == "demo" or any(part in path.stem for part in ("pilot", "smoke", "lark")))):
+            raise RuntimeError("wheel contains checkout tooling")
+    dist = manifest["distribution"]
+    license_name = f"skill2workflow-{dist['version']}.dist-info/licenses/LICENSE"
+    if license_name not in entries:
+        raise RuntimeError("wheel license file is missing")
+    if entries[license_name]["sha256"] != APACHE_2_0_LICENSE_SHA256:
+        raise RuntimeError("wheel license file is invalid")
 
-            forbidden_parts = {"__pycache__", "pilot-evidence", "private", "secrets"}
-            forbidden_suffixes = {
-                ".db",
-                ".env",
-                ".jsonl",
-                ".key",
-                ".pem",
-                ".pyc",
-                ".sqlite",
-                ".sqlite3",
-                ".token",
-            }
-            forbidden = sorted(
-                path.as_posix()
-                for path in paths
-                if forbidden_parts.intersection(path.parts)
-                or path.suffix.lower() in forbidden_suffixes
-            )
-            if forbidden:
-                raise RuntimeError("wheel contains private or state artifacts")
-
-            license_name = f"{dist_info[0]}/licenses/LICENSE"
-            if license_name not in names:
-                raise RuntimeError("wheel license file is missing")
-            license_bytes = archive.read(license_name)
-            license_text = license_bytes.decode("utf-8")
-            if (
-                hashlib.sha256(license_bytes).hexdigest()
-                != APACHE_2_0_LICENSE_SHA256
-                or "Apache License" not in license_text
-                or "Version 2.0" not in license_text
-            ):
-                raise RuntimeError("wheel license file is invalid")
-
-            metadata_name = f"{dist_info[0]}/METADATA"
-            if metadata_name not in names:
-                raise RuntimeError("wheel metadata is missing")
-            metadata = Parser().parsestr(
-                archive.read(metadata_name).decode("utf-8")
-            )
-    except (OSError, UnicodeDecodeError, zipfile.BadZipFile) as error:
-        raise RuntimeError("wheel contents could not be inspected") from error
-
-    version = metadata.get("Version", "")
-    expected_dist_info = f"skill2workflow-{version}.dist-info"
     expected_project_urls = {
         "Homepage, https://github.com/pearjelly/skill2workflow",
         "Documentation, https://github.com/pearjelly/skill2workflow/tree/main/docs",
@@ -1446,19 +1348,15 @@ def _inspect_wheel(wheel: Path) -> Dict[str, object]:
     project_urls = set(metadata.get_all("Project-URL") or [])
     classifiers = set(metadata.get_all("Classifier") or [])
     if (
-        metadata.get("Name") != "skill2workflow"
-        or not version
-        or dist_info[0] != expected_dist_info
-        or metadata.get("License-Expression") != "Apache-2.0"
+        metadata.get("License-Expression") != "Apache-2.0"
         or metadata.get_all("License-File") != ["LICENSE"]
         or metadata.get("Requires-Python") != ">=3.10"
-        or sorted(metadata.get_all("Requires-Dist") or []) != sorted(locked_wheel_dependencies())
         or project_urls != expected_project_urls
         or not expected_python_classifiers.issubset(classifiers)
     ):
         raise RuntimeError("wheel metadata does not match the package contract")
     return {
-        "wheel_file_count": len(names),
+        "wheel_file_count": len(entries),
         "license_included": True,
         "private_artifacts_excluded": True,
         "wheel_metadata_valid": True,

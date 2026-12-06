@@ -238,7 +238,7 @@ def render_go_live_text(result: Dict[str, object]) -> str:
     if "run_audit" in result:
         stage("Run audit coverage", result["run_audit"], {
             "attention": "Review run audit differences before returning traffic. Do not replay work from the scan result.",
-            "incomplete": "Coverage exceeded the live check limit. Keep traffic off and review a stopped copy with audit-consistency --scan.",
+            "incomplete": "Coverage exceeded the live check limit. Keep traffic off and review the configured store with audit-consistency --scan.",
             "unavailable": "Check access to the configured run and audit store and keep traffic off. Retry only on a stable workspace.",
         })
     if "configured_instance" not in result:

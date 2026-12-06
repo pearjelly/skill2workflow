@@ -7,7 +7,7 @@ import os
 import stat
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 
@@ -18,7 +18,7 @@ _UNSUPPORTED = {errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, err
 
 
 @contextmanager
-def staged_file(destination: Path, payload: bytes, *, mode=None):
+def staged_file(destination: Path, payload: bytes, *, mode=None, best_effort_cleanup=False):
     """Yield a closed, flushed sibling; remove any unused staging name on return."""
     staged = None
     # Even a requested name that looks like a tempfile must stay absent until commit.
@@ -35,7 +35,8 @@ def staged_file(destination: Path, payload: bytes, *, mode=None):
         yield staged
     finally:
         if staged is not None:
-            staged.unlink(missing_ok=True)
+            with suppress(OSError if best_effort_cleanup else FileNotFoundError):
+                staged.unlink()
 
 
 def publish_authoring_output(destination: Path, payload: bytes, protected_sources) -> None:

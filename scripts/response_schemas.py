@@ -1,7 +1,8 @@
 """Export standalone schemas with the identifiers and fragments of the public 0.1 API."""
 from skill2workflow.api.contracts import PUBLISHED_MODELS, published_name
+from skill2workflow.domain.evidence import AuditEvidence
 from skill2workflow.domain.backup import LocalBackupInventory, LocalBackupPlan
-from skill2workflow.ops.bundle import BundleManifest
+from skill2workflow.ops.bundle import BundleManifest, BundleRunSummary
 
 # Older schemas use two historical $id spellings independently of the filename.
 _SHORT_IDS = {
@@ -11,6 +12,8 @@ _SHORT_IDS = {
 }
 _RUN_ALIASES = {"StatusSummary_RunCounts_": "summary", "RunRow": "run"}
 _ALIASES = {
+    "AuditEvidence": {"EvidenceIntegrity": "integrity", "EvidencePage": "auditPage", "AuditFilters": "filters",
+                     "EvidenceWindow": "window", "EvidenceEvent": "event"},
     "RunEventPage": {"EventCursor": "cursor"},
     "ExplainedEventPage": {"EventSequence": "sequence"},
     "ScheduleUpdateReceipt": {"ScheduleRevisionToken": "revision"},
@@ -39,6 +42,7 @@ _ALIASES = {
                             "PolicySummary": "policies"},
 }
 _FIELD_FRAGMENTS = {
+    "AuditEvidence": {"safeString": "event/properties/node_id"},
     "LiveSnapshot": {"object_list": "/properties/workflows", "count_map": "summary/properties/status_counts",
                      "non_negative_integer": "summary/properties/workflow_count"},
     "RunDetail": {"nonNegativeInteger": "run/properties/event_count"},
@@ -66,7 +70,7 @@ def _rename_refs(value, aliases):
 
 def responses():
     result = {}
-    for model in (*PUBLISHED_MODELS, LocalBackupInventory, LocalBackupPlan, BundleManifest):
+    for model in (*PUBLISHED_MODELS, LocalBackupInventory, LocalBackupPlan, BundleManifest, BundleRunSummary, AuditEvidence):
         filename = published_name(model) + ".schema.json"
         name = model.__name__
         schema = model.model_json_schema(by_alias=True)
@@ -84,6 +88,8 @@ def responses():
         if name == "LiveSnapshot":
             # The standalone artifact contract also covers unpaginated offline snapshots.
             schema["required"].remove("window")
+        if model is BundleRunSummary:
+            schema["properties"]["bundle_run"] = schema.pop("$defs")["BundleEvidence"]
         if model is BundleManifest:
             # Keep the manifest's documented inline fragment paths.
             definitions = schema.pop("$defs")

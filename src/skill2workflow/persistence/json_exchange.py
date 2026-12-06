@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 
 from . import schema
 from .._directory_publish import publish_directory
+from ..models import is_local_run_id
 from .._sqlite_access import sqlite_connection
 from .._json_values import unique_json_object
 from ..artifact_io import encode_workflow_artifact, read_workflow_artifact
@@ -242,7 +243,7 @@ def _restore_legacy(root, stage, control):
         control.store.save_index(index)
     for path in sorted(runs.glob("*.json")):
         state = read_legacy_run(path, reject_duplicates=True)
-        if not isinstance(state, dict) or state.get("run_id") != path.stem or not re.fullmatch(r"run_[A-Za-z0-9_-]{1,123}", path.stem):
+        if not isinstance(state, dict) or state.get("run_id") != path.stem or not is_local_run_id(path.stem):
             raise ValueError("legacy run identity mismatch")
         control.executor.store.save(state)
         if (runs/(path.stem+".cancel")).exists():

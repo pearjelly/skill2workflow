@@ -905,16 +905,11 @@ class RecurringScheduleStore(SQLWorkspaceStore):
         normalized = normalize_recurring_schedule_definition(definition)
         if str(normalized["schedule"]["id"]) != normalized_id:
             raise ValueError("recurring schedule definition id does not match path")
-        with self._operator_write(lease_guard, operation_id=operation_id) as connection:
-            existing = _schedule_for_edit(connection, normalized_id, expected, expected_revision, "update")
+        def replace(existing):
+            _retain_dispatch_progress(normalized, existing)
+            return _changed_schedule_definition(existing, normalized)
 
-            effective = normalized
-            _retain_dispatch_progress(effective, existing)
-            _update_cursor_jitter(existing, effective)
-            changed = _json_text(existing) != _json_text(effective)
-            _persist_recurring_edit(connection, normalized_id, effective, changed=changed,
-                                    operation_id=operation_id, expected_revision=expected_revision)
-        return effective, changed
+        return self._edit(normalized_id, expected, expected_revision, operation_id, lease_guard, "update", replace)
 
     def patch_with_result(
         self,
@@ -948,24 +943,16 @@ class RecurringScheduleStore(SQLWorkspaceStore):
                 "recurring schedule patch has unknown fields: "
                 + ", ".join(sorted(unknown))
             )
-        with self._operator_write(lease_guard, operation_id=operation_id) as connection:
-            existing = _schedule_for_edit(connection, normalized_id, expected, expected_revision, "patch")
-
-            candidate = copy.deepcopy(existing)
-            candidate_schedule = candidate["schedule"]
-            candidate_schedule.update(patch)
+        def merge(existing):
+            meta = {**existing["schedule"], **patch}
             if "enabled" in patch:
-                candidate_schedule["status"] = (
-                    "active" if patch["enabled"] else "disabled"
-                )
-            effective = normalize_recurring_schedule_definition(candidate, persisted=True)
+                meta["status"] = "active" if meta["enabled"] else "disabled"
+            effective = normalize_recurring_schedule_definition({**existing, "schedule": meta}, persisted=True)
             if effective["schedule"]["enabled"]:
                 validate_recurring_key_prefix(effective["trigger"]["idempotency_key_prefix"])
-            _update_cursor_jitter(existing, effective)
-            changed = _json_text(existing) != _json_text(effective)
-            _persist_recurring_edit(connection, normalized_id, effective, changed=changed,
-                                    operation_id=operation_id, expected_revision=expected_revision)
-        return effective, changed
+            return _changed_schedule_definition(existing, effective)
+
+        return self._edit(normalized_id, expected, expected_revision, operation_id, lease_guard, "patch", merge)
 
     def repair_key_prefix_with_result(
         self, schedule_id: str, prefix: str, *, expected_next_run_at: str,
@@ -978,17 +965,14 @@ class RecurringScheduleStore(SQLWorkspaceStore):
         _validate_recurring_edit_operation(schedule_id, operation_id, expected_revision, expected_next_run_at)
         validate_recurring_key_prefix(prefix)
         expected = _expected_schedule_cursor(expected_next_run_at)
-        with self._operator_write(lease_guard, operation_id=operation_id) as connection:
-            definition = _schedule_for_edit(connection, schedule_id, expected, expected_revision, "patch")
-            existing = definition["trigger"]["idempotency_key_prefix"]
-            changed = existing != prefix
-            if changed and _valid_recurring_key_prefix(existing):
+        def repair(definition):
+            previous = definition["trigger"]["idempotency_key_prefix"]
+            if previous != prefix and _valid_recurring_key_prefix(previous):
                 raise ScheduleKeyRepairConflict("recurring schedule key prefix is already usable")
-            if changed:
-                definition["trigger"]["idempotency_key_prefix"] = prefix
-            _persist_recurring_edit(connection, schedule_id, definition, changed=changed,
-                                    operation_id=operation_id, expected_revision=expected_revision)
-        return definition, changed
+            definition["trigger"]["idempotency_key_prefix"] = prefix
+            return definition, previous != prefix
+
+        return self._edit(schedule_id, expected, expected_revision, operation_id, lease_guard, "patch", repair)
 
     def delete_with_result(
         self,
@@ -1184,18 +1168,29 @@ class RecurringScheduleStore(SQLWorkspaceStore):
         normalized_id = str(schedule_id)
         _validate_recurring_edit_operation(normalized_id, operation_id, expected_revision, expected_next_run_at)
         expected = _expected_schedule_cursor(expected_next_run_at) if expected_next_run_at is not None else None
-        with self._operator_write(lease_guard, operation_id=operation_id) as connection:
-            definition = _schedule_for_edit(connection, normalized_id, expected, expected_revision, "action")
+        def set_mode(definition):
             if enabled:
                 validate_recurring_key_prefix(definition["trigger"]["idempotency_key_prefix"])
-            previous_enabled = bool(definition["schedule"].get("enabled", False))
-            changed = previous_enabled != enabled
+            meta = definition["schedule"]
+            changed = bool(meta.get("enabled", False)) != enabled
             if changed:
-                definition["schedule"]["enabled"] = enabled
-                definition["schedule"]["status"] = "active" if enabled else "disabled"
-            _persist_recurring_edit(connection, normalized_id, definition, changed=changed,
-                                    operation_id=operation_id, expected_revision=expected_revision)
-        return definition, changed
+                meta.update(enabled=enabled, status="active" if enabled else "disabled")
+            return definition, changed
+
+        return self._edit(normalized_id, expected, expected_revision, operation_id, lease_guard, "action", set_mode)
+
+    def _edit(self, schedule_id, cursor, revision, operation, guard, action, update):
+        """Fence the cursor and revision, then commit the definition, projections and receipt together."""
+        with self._operator_write(guard, operation_id=operation) as db:
+            existing = _schedule_for_edit(db, schedule_id, cursor, revision, action)
+            definition, changed = update(existing)
+            result_revision = revision
+            if changed:
+                _update_recurring_definition(db, definition)
+                result_revision = _rotate_recurring_revision(db, schedule_id)
+            if operation is not None:
+                _record_recurring_schedule_update_receipt(db, operation, schedule_id, revision, result_revision, changed)
+            return definition, changed
 
     def list_dispatches(self, schedule_id: str = "") -> List[Dict[str, object]]:
         query = "select record_json from schedule_dispatches"
@@ -1960,6 +1955,12 @@ def normalize_recurring_schedule_definition(definition: object, persisted: bool 
     }
 
 
+def _changed_schedule_definition(existing, candidate):
+    _update_cursor_jitter(existing, candidate)
+    # JSON booleans and numeric trigger inputs compare equal in Python but represent different requests.
+    return candidate, _json_text(existing) != _json_text(candidate)
+
+
 def _update_cursor_jitter(existing: Schedule, effective: Schedule) -> None:
     old, new = existing["schedule"], effective["schedule"]
     if old.get("jitter_seconds", 0) != new.get("jitter_seconds", 0):
@@ -2122,21 +2123,6 @@ def _update_recurring_definition(connection, definition):
         (_json_text(definition), _utc_now(), definition["schedule"]["id"]),
     )
     _upsert_recurring_schedule_summary(connection, definition)
-
-
-def _persist_recurring_edit(
-    connection, schedule_id: str, definition: Schedule, *, changed: bool,
-    operation_id: Optional[str], expected_revision: Optional[str],
-) -> None:
-    """Persist an edit and any requested receipt using the same writer."""
-    resulting_revision = expected_revision
-    if changed:
-        _update_recurring_definition(connection, definition)
-        resulting_revision = _rotate_recurring_revision(connection, schedule_id)
-    if operation_id is not None:
-        _record_recurring_schedule_update_receipt(
-            connection, operation_id, schedule_id, expected_revision, resulting_revision, changed,
-        )
 
 
 def _check_recurring_revision(connection, schedule_id: str, expected_revision: Optional[str]) -> None:

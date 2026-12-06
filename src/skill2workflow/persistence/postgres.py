@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import re
+import struct
 
 from ..artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES, workflow_content_checksum
 from ..storage import SqliteControlStore, SqliteRunStore
@@ -100,25 +101,26 @@ def _dsn(config):
 
 def _audit_target_proof(db, namespace, challenge):
     db.execute("set transaction isolation level repeatable read, read only")
-    # The namespace comes only from _namespace(). Keep temporary relations behind the application tables.
-    db.execute(f"set local search_path to {namespace}, pg_catalog, pg_temp")
-    # Read from the actual database serving this connection. Names alone can coincide
-    # on distinct servers, or after the database or namespace has been replaced.
-    row = db.execute("""select current_database(), d.oid, n.nspname, n.oid, current_setting('port'),
-                               extract(epoch from pg_postmaster_start_time())::text
-                        from pg_catalog.pg_database d, pg_catalog.pg_namespace n where d.datname=current_database() and n.nspname=%s""",
-                     (namespace,)).fetchone()
+    # _namespace() supplies the only identifier. PostgreSQL searches pg_catalog first
+    # implicitly. Put temporary relations behind the tables audited by the service.
+    db.execute(f"set local search_path to {namespace}, pg_temp")
+    row = db.execute("select oid from pg_catalog.pg_namespace where nspname=%s", (namespace,)).fetchone()
     if row is None:
         raise ValueError("PostgreSQL workspace unavailable")
-    return hashlib.sha256(json.dumps(["run-audit", challenge, *row], separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(f"run-audit:{challenge}:{namespace}:{row[0]}".encode()).hexdigest()
 
 
+@contextmanager
 def configured_audit_target(config, challenge):
-    """Bind the configured database to a nonce without exporting connection or catalog details."""
+    """Keep a challenge-specific lock visible only in the configured live PostgreSQL database."""
     import psycopg
     try:
         with psycopg.connect(_dsn(config), connect_timeout=3) as db:
-            return _audit_target_proof(db, _namespace(config.postgres_workspace), challenge)
+            proof = _audit_target_proof(db, _namespace(config.postgres_workspace), challenge)
+            key = int.from_bytes(bytes.fromhex(proof)[:8], "big", signed=True)
+            if not db.execute("select pg_try_advisory_xact_lock(%s::bigint)", (key,)).fetchone()[0]:
+                raise ValueError("configured PostgreSQL workspace proof unavailable")
+            yield proof
     except psycopg.Error:
         raise ValueError("configured PostgreSQL workspace unavailable") from None
 
@@ -226,6 +228,13 @@ class PostgresBackend:
         try:
             with self.pool.connection() as db:
                 if not hmac.compare_digest(_audit_target_proof(db, self.namespace, challenge), expected):
+                    return None
+                # pg_locks exposes a bigint advisory key as unsigned high/low halves, objsubid 1.
+                halves = struct.unpack(">II", bytes.fromhex(expected)[:8])
+                held = db.execute("""select 1 from pg_catalog.pg_locks where locktype='advisory' and granted
+                    and database=(select oid from pg_catalog.pg_database where datname=current_database())
+                    and mode='ExclusiveLock' and objsubid=1 and classid=%s::oid and objid=%s::oid""", halves)
+                if held.fetchone() is None:
                     return None
                 matched = True
                 if permitted:
