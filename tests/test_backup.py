@@ -1,3 +1,4 @@
+from tests.support.smoke import check_workspace_smoke
 from tests.support.sqlite import StreamingConnection, before_query, durable_files
 import errno
 import hashlib
@@ -6,8 +7,6 @@ import os
 import shutil
 import sqlite3
 import stat
-import subprocess
-import sys
 import time
 from scripts.skill2workflow_testing.service import linear_workflow
 from contextlib import closing, ExitStack, nullcontext
@@ -993,36 +992,21 @@ class StateBackupTests(StateWorkspaceTestCase):
                     inspect_state_backup_readiness(state)
 
     def test_real_process_smoke_restores_snapshot_and_starts_service(self):
-        result = subprocess.run(
-            [
-                sys.executable,
-                "scripts/backup_restore_smoke.py",
-                "--work-dir",
-                str(self.root / "smoke"),
-            ],
-            cwd=str(Path(__file__).resolve().parents[1]),
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        evidence = json.loads(result.stdout)
-        self.assertEqual(evidence["status"], "passed")
-        self.assertTrue(evidence["checks"]["active_lease_blocked"])
-        self.assertTrue(evidence["checks"]["verified_before_restore"])
-        self.assertTrue(evidence["checks"]["point_in_time_snapshot"])
-        self.assertTrue(evidence["checks"]["restore_run_audit_guard_passed"])
-        self.assertTrue(evidence["checks"]["restored_offline_audit_clean"])
-        self.assertTrue(evidence["checks"]["restored_service_ready"])
-        self.assertTrue(evidence["checks"]["restored_go_live_audit_clean"])
-        self.assertTrue(evidence["checks"]["held_service_reports_dispatch_disabled"])
-        self.assertTrue(evidence["checks"]["held_service_preserves_due_dispatch"])
-        self.assertTrue(evidence["checks"]["restarted_service_dispatches_due_once"])
-        self.assertTrue(evidence["checks"]["enabled_process_refuses_edited_hold_config"])
-        self.assertTrue(evidence["checks"]["tampering_rejected"])
-        self.assertTrue(evidence["checks"]["credentials_excluded"])
+        check_workspace_smoke(self, "backup_restore_smoke.py", 20, required=(
+            "active_lease_blocked",
+            "verified_before_restore",
+            "point_in_time_snapshot",
+            "restore_run_audit_guard_passed",
+            "restored_offline_audit_clean",
+            "restored_service_ready",
+            "restored_go_live_audit_clean",
+            "held_service_reports_dispatch_disabled",
+            "held_service_preserves_due_dispatch",
+            "restarted_service_dispatches_due_once",
+            "enabled_process_refuses_edited_hold_config",
+            "tampering_rejected",
+            "credentials_excluded",
+        ))
 
     def test_round_trip_preserves_control_runs_schedules_and_workflow_artifacts(self):
         root = self.root

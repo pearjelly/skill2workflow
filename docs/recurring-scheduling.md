@@ -84,12 +84,12 @@ deadlines. The file stays in the workspace across service restarts. Older writer
 raw SQL, and writers that exit after commit but before notification are detected
 during the next successful scheduler lease renewal, normally one third of the lease
 duration. Each renewal performs a SQLite `data_version` read. A quiet trusted owner
-reads neither deadline index. If the watch is lost or the file disappears, the
-service resumes indexed maintenance. Split databases, unverified file systems, and
-systems without the required native interfaces use indexed maintenance throughout.
+reads neither deadline index.
 
-
-Standbys, split databases and platforms without the native watcher use indexed maintenance. Dropped events, a replaced file or a failed writer barrier restore that fallback. Restarting the service reconnects a failed watcher.
+SQLite standbys, split databases and unsupported mounts or platforms use indexed
+maintenance. A reported queue overflow, replacement of a watched file, or a failed
+macOS writer barrier also restores indexed maintenance. A service restart reconnects
+the watcher. A silent missed hint is reconciled at the next successful lease renewal.
 
 PostgreSQL sends workspace notifications when transactions commit changes to either timer index. With psycopg 3.2.4 or later, each committed renewal of the recurring scheduler lease also sends its expiry through the same channel. While that delivery is current, service and worker maintenance continue with zero idle timer-index reads. The worker bounds confirmation by the lease expiry and by ten seconds on its local monotonic clock.
 

@@ -9,17 +9,13 @@ from unittest.mock import patch
 from tests.support.state import StateWorkspaceTestCase
 
 
-def check_workspace_smoke(case, script, timeout, *, required=(), private=(), evidence_file=None):
-    with TemporaryDirectory() as temporary:
-        workspace = Path(temporary) / "smoke"
-        result = subprocess.run(
-            [sys.executable, "scripts/" + script, "--work-dir", str(workspace)],
-            cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=timeout,
-        )
-        case.assertEqual(result.returncode, 0, result.stderr or result.stdout)
-        evidence = json.loads(result.stdout)
-        if evidence_file:
-            case.assertEqual(evidence, json.loads((workspace / evidence_file).read_text(encoding="utf-8")))
+def check_smoke_evidence(case, script, *arguments, timeout=None, required=(), private=()):
+    result = subprocess.run(
+        [sys.executable, "scripts/" + script, *arguments],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=timeout,
+    )
+    case.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+    evidence = json.loads(result.stdout)
     case.assertEqual(evidence["status"], "passed")
     checks = evidence["checks"]
     case.assertTrue(checks)
@@ -28,6 +24,16 @@ def check_workspace_smoke(case, script, timeout, *, required=(), private=(), evi
     for value in private:
         case.assertNotIn(value.lower(), result.stdout.lower())
     return evidence
+
+
+def check_workspace_smoke(case, script, timeout, *, required=(), private=(), evidence_file=None):
+    with TemporaryDirectory() as temporary:
+        workspace = Path(temporary) / "smoke"
+        evidence = check_smoke_evidence(case, script, "--work-dir", str(workspace),
+                                        timeout=timeout, required=required, private=private)
+        if evidence_file:
+            case.assertEqual(evidence, json.loads((workspace / evidence_file).read_text(encoding="utf-8")))
+        return evidence
 
 
 def assert_installed_receipts(case, check, complete, rejected, *, root, cli, cwd):

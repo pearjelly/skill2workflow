@@ -263,15 +263,7 @@ class OperationalEventLogger:
 
     def lifecycle(self, status: str) -> None:
         normalized = status if status in _LIFECYCLE_STATUSES else "unknown"
-        self._write(
-            {
-                "schema_version": TELEMETRY_EVENT_SCHEMA_VERSION,
-                "timestamp": self._timestamp(),
-                "event_type": "service_lifecycle",
-                "service": _SERVICE,
-                "status": normalized,
-            }
-        )
+        self._write("service_lifecycle", status=normalized)
 
     def request_completed(
         self, *, method: str, route: str, status_code: int, duration_ms: float
@@ -286,17 +278,9 @@ class OperationalEventLogger:
         duration = float(duration_ms)
         normalized_duration = max(0, round(duration)) if math.isfinite(duration) else 0
         self._write(
-            {
-                "schema_version": TELEMETRY_EVENT_SCHEMA_VERSION,
-                "timestamp": self._timestamp(),
-                "event_type": "http_request_completed",
-                "service": _SERVICE,
-                "method": normalized_method,
-                "route": normalized_route,
-                "status_code": normalized_status,
-                "status_class": _status_class(normalized_status),
-                "duration_ms": normalized_duration,
-            }
+            "http_request_completed", method=normalized_method, route=normalized_route,
+            status_code=normalized_status, status_class=_status_class(normalized_status),
+            duration_ms=normalized_duration,
         )
 
     def _timestamp(self) -> str:
@@ -305,7 +289,9 @@ class OperationalEventLogger:
             value = value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc).isoformat()
 
-    def _write(self, event) -> None:
+    def _write(self, event_type, **fields) -> None:
+        event = {"schema_version": TELEMETRY_EVENT_SCHEMA_VERSION, "timestamp": self._timestamp(),
+                 "event_type": event_type, "service": _SERVICE, **fields}
         line = json.dumps(event, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
         with self._lock:
             self.stream.write(line + "\n")

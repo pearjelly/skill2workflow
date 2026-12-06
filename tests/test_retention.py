@@ -1,9 +1,8 @@
 import json
 import sqlite3
-import subprocess
-import sys
 from contextlib import closing, contextmanager
 from pathlib import Path
+from tests.support.smoke import check_workspace_smoke
 from tests.support.sqlite import state_database
 from tests.support.state import StateWorkspaceTestCase, cancellation_workflow
 from unittest.mock import patch
@@ -583,30 +582,15 @@ class StateRetentionTests(StateWorkspaceTestCase):
         self.assertEqual(_database_bytes(source), before)
 
     def test_real_process_retention_smoke_proves_disposal_and_service_cutover(self):
-        result = subprocess.run(
-            [
-                sys.executable,
-                "scripts/retention_smoke.py",
-                "--work-dir",
-                str(self.root / "smoke"),
-            ],
-            cwd=str(Path(__file__).resolve().parents[1]),
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        evidence = json.loads(result.stdout)
-        self.assertEqual(evidence["status"], "passed")
-        self.assertTrue(evidence["checks"]["active_service_blocked"])
-        self.assertTrue(evidence["checks"]["source_preserved"])
-        self.assertTrue(evidence["checks"]["terminal_data_removed"])
-        self.assertTrue(evidence["checks"]["protected_state_preserved"])
-        self.assertTrue(evidence["checks"]["retained_service_ready"])
-        self.assertTrue(evidence["checks"]["retained_service_trigger"])
-        self.assertTrue(evidence["checks"]["private_values_absent"])
+        check_workspace_smoke(self, "retention_smoke.py", 20, required=(
+            "active_service_blocked",
+            "source_preserved",
+            "terminal_data_removed",
+            "protected_state_preserved",
+            "retained_service_ready",
+            "retained_service_trigger",
+            "private_values_absent",
+        ))
 
 
 def _policy(version=1):

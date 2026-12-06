@@ -1,5 +1,15 @@
 # 架构重构验收记录
 
+节点持久化结果和运维 NDJSON 共用各自的字段构造，Python 源码合计净减 32 行。64 次节点检查点和 23,106 条运维日志与重构前逐字节一致。十个测试文件复用真实进程夹具和演练回执校验，测试代码净减 115 行。专项前后各执行 155 项，汇总覆盖到的生产与脚本分支相同。五个真实命令的原始标准输出一致，82 个回执故障注入在两版均被拒绝。
+
+提交 `9adb3ea3` 的 GitHub Actions 首次 21/21 通过。从 22:58:22 至 23:00:35 UTC 共 133 秒，较 297 秒基线缩短 55.2%。托管分支覆盖率 83.355%（7,762/9,312）。托管 wheel 与两次断网构建逐字节一致，218 项包内摘要、26 份依赖、两份 SBOM 和两份安装资格回执通过复核。97 份 Schema、OpenAPI 和两份浏览器制品与前一快照逐字节一致。[本次 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47713304193) · [覆盖率](https://github.com/pearjelly/skill2workflow/actions/runs/47713304193/job/146284396123)
+
+提交 `9adb3ea3` 在支持的 SQLite 工作区启用原生通知。Linux 使用 ext4 上的 inotify，macOS 使用 FSEvents。复用现有租约续期核对 SQLite `data_version`，兼容旧写入端和提交后异常退出。真实 Linux Docker 对 100 个未来计划的 3.8 秒采样记录了三次续租，两个定时器队首均零读取。新版独立进程提交后实测 1.6 ms 唤醒，旧版写入和提交后退出分别在 382.8 ms 和 475.2 ms 被下次续租识别。标记被替换后恢复索引回查。Linux Docker 的 ext4 状态挂载启用通知，virtiofs 共享挂载沿用索引回查。
+
+冻结版在本地执行 2,958 项，32 项条件跳过，其余通过，用时 86.73 秒，分支覆盖率 83.237%（7,751/9,312）。默认 seccomp 且移除全部 capabilities 的 Linux Python 3.10 Docker 执行 41 项专项，36 项通过、5 项按平台和数据库条件跳过。仓库的真实 Docker 安装、恢复和恢复后审批演练通过。两次断网构建逐字节一致，安装态 Quickstart 通过。wheel SHA-256 为 `8b00d8da4fe4e7ea0a5b6088f683549455b17170462862fb6e3d4c8a574176e1`。
+
+与上一快照同机交替五对，两版各五轮通过运行时门槛。候选的 15 步持久化吞吐、持续写入时的 100 行快照和空载索引检测中位数分别为 1,361.1 runs/s、0.46750 ms 和 0.00875 ms。两轮真实 HTTP 接入为 1,194.3–1,259.3 次/秒，读取和取消 P99 分别至多 3.67 ms 和 15.81 ms，零次 429。核心代码为 46,450 行，五目录为 134,358 行。[本次托管 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47713304193)
+
 提交 `ae8b1569` 的 GitHub Actions 首次 21/21 通过。从 22:49:51 至 22:51:58 UTC 共 127 秒，较 297 秒基线缩短 57.2%。连续三次快照的首跑均超过 50% 的提速门槛。托管分支覆盖率为 83.511%（7,668/9,182）。Python 3.10 第二分片继续使用 `spawn`，执行 1,474 项，3 项条件跳过，其余通过，用时 54.39 秒。下载安装回执后复核了发行包的 215 项文件摘要、26 份依赖、两种 SBOM、安装态运行时和操作资格、97 份 Schema、OpenAPI 及两份浏览器制品。[本次 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47712463553) · [基线 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47527955380) · [覆盖率](https://github.com/pearjelly/skill2workflow/actions/runs/47712463553/job/146281683814)
 
 前一版托管堆栈指向 `tests.test_dispatch_timers`。追加回归在 macOS Python 3.10.19 与 Linux Python 3.10.22 均复现了同时唤醒和取消时，工作进程的调度任务仍滞留在 `asyncio.wait_for`。提交 `ae8b1569` 让调度任务直接等待事件，由现有事件循环定时器发出唤醒，取消时回收该定时器。修复后两处回归均通过。该竞态与托管堆栈一致，托管堆栈未记录具体测试方法。[旧版托管作业](https://github.com/pearjelly/skill2workflow/actions/runs/47708577458/job/146268841297) · [CPython 问题记录](https://github.com/python/cpython/issues/86296)

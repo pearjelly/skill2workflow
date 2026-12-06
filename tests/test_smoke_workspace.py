@@ -15,6 +15,8 @@ from scripts import package_smoke
 from scripts.skill2workflow_testing import quickstart_smoke
 from scripts.skill2workflow_testing import _smoke_workspace as guard
 
+from tests.support.smoke_workspace import assert_unmarked_cli, linked_workspace
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -83,16 +85,7 @@ class SmokeWorkspaceRegressionTests(TestCase):
                     remove.assert_not_called()
 
     def test_quickstart_does_not_resolve_away_a_symlink_before_admission(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            target = Path(temporary) / 'private-target-canary'
-            target.mkdir()
-            artifact = target / 'unrelated-data'
-            artifact.write_text('keep')
-            link = Path(temporary) / 'work'
-            try:
-                link.symlink_to(target, target_is_directory=True)
-            except (NotImplementedError, OSError):
-                self.skipTest('symlinks unavailable')
+        with linked_workspace(self, target_name="private-target-canary") as (link, artifact):
             for reset in (True, False):
                 with self.subTest(reset=reset), \
                      patch.object(quickstart_smoke, '_package_process_groups_available', return_value=True), \
@@ -105,15 +98,7 @@ class SmokeWorkspaceRegressionTests(TestCase):
                 self.assertEqual(artifact.read_text(), 'keep')
 
     def test_package_does_not_resolve_away_a_symlink_before_admission(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            target = Path(temporary) / 'target'
-            target.mkdir()
-            (target / 'unrelated-data').write_text('keep')
-            link = Path(temporary) / 'work'
-            try:
-                link.symlink_to(target, target_is_directory=True)
-            except (NotImplementedError, OSError):
-                self.skipTest('symlinks unavailable')
+        with linked_workspace(self) as (link, artifact):
             for reset in (True, False):
                 with self.subTest(reset=reset), patch('shutil.rmtree') as remove, \
                      patch.object(package_smoke.venv, 'EnvBuilder', side_effect=RuntimeError('must not build')) as build:
@@ -121,7 +106,7 @@ class SmokeWorkspaceRegressionTests(TestCase):
                         package_smoke.run_package_smoke(ROOT, link, reset=reset)
                 remove.assert_not_called()
                 build.assert_not_called()
-                self.assertEqual((target / 'unrelated-data').read_text(), 'keep')
+                self.assertEqual(artifact.read_text(), 'keep')
 
     def test_no_reset_does_not_bypass_unmarked_directory_admission(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -241,19 +226,4 @@ class SmokeWorkspaceRegressionTests(TestCase):
         self.assertEqual(result.stdout.strip(), '[]')
 
     def test_script_refusals_are_concise_and_leave_unmarked_data_untouched(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            work = Path(temporary) / 'private-path-canary'
-            work.mkdir()
-            (work / 'unrelated-data').write_text('private-value-canary')
-            for script in ('package_smoke.py', 'quickstart_smoke.py'):
-                for extra in ([], ['--no-reset']):
-                    with self.subTest(script=script, extra=extra):
-                        result = subprocess.run([sys.executable, str(ROOT / 'scripts' / script),
-                                                 '--work-dir', str(work)] + extra,
-                                                capture_output=True, text=True, timeout=10)
-                        self.assertEqual(result.returncode, 1)
-                        self.assertEqual(result.stdout, '')
-                        self.assertNotIn('Traceback', result.stderr)
-                        self.assertNotIn('private-path-canary', result.stderr)
-                        self.assertNotIn('private-value-canary', result.stderr)
-            self.assertEqual((work / 'unrelated-data').read_text(), 'private-value-canary')
+        assert_unmarked_cli(self, ('package_smoke.py', 'quickstart_smoke.py'))

@@ -1,10 +1,7 @@
 import os
 import errno
 import stat
-import subprocess
-import sys
 import tempfile
-import time
 from pathlib import Path
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
@@ -14,31 +11,10 @@ from scripts import package_smoke
 from scripts.skill2workflow_testing import quickstart_smoke
 from scripts.skill2workflow_testing import _smoke_workspace as guard
 
+from tests.support.smoke_workspace import assert_busy_cli, holding_workspace
+
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_PARENT = Path(guard.__file__).resolve().parent.parent
-HOLDER = '''import pathlib,sys,time
-from unittest.mock import patch
-sys.path.insert(0,sys.argv[1]);sys.path.append(sys.argv[2])
-from scripts.skill2workflow_testing import quickstart_smoke
-from scripts import package_smoke
-kind,work,ready,stop=sys.argv[3],pathlib.Path(sys.argv[4]),pathlib.Path(sys.argv[5]),pathlib.Path(sys.argv[6])
-class Finished(Exception): pass
-def hold(*args,**kwargs):
-    (work/'live-canary').write_text('keep')
-    ready.write_text('ready')
-    deadline=time.monotonic()+10
-    while not stop.exists() and time.monotonic()<deadline: time.sleep(.01)
-    raise Finished()
-try:
-    if kind=='quickstart':
-        with patch.object(quickstart_smoke,'_package_process_groups_available',return_value=True),patch.object(quickstart_smoke,'_run_package_qualification',side_effect=hold):
-            quickstart_smoke.run_quickstart_smoke(pathlib.Path(sys.argv[2]),work)
-    else:
-        with patch.object(package_smoke.venv,'EnvBuilder',side_effect=hold):
-            package_smoke.run_package_smoke(pathlib.Path(sys.argv[2]),work)
-except Finished: pass
-'''
 
 
 @skipUnless(os.name == 'posix', 'real process locking qualified on POSIX')
@@ -82,31 +58,16 @@ class SmokeWorkspaceLockingTests(TestCase):
     def test_normal_and_forced_holder_exit_release_os_lease(self):
         for forced in (False, True):
             with self.subTest(forced=forced), tempfile.TemporaryDirectory() as temporary:
-                process, work, stop = self.start_holder(Path(temporary), 'quickstart')
-                if forced:
-                    process.terminate()
-                    process.communicate(timeout=5)
-                    self.assertNotEqual(process.returncode, 0)
-                else:
-                    self.finish_holder(process, stop)
-                with guard.smoke_workspace_session(ROOT, work, kind='quickstart', reset=False):
-                    self.assertEqual((work / 'live-canary').read_text(), 'keep')
+                with holding_workspace(self, temporary, "quickstart", terminate=forced) as work:
+                    pass
+                with guard.smoke_workspace_session(ROOT, work, kind="quickstart", reset=False):
+                    self.assertEqual((work / "live-canary").read_text(), "keep")
 
     def test_cli_busy_refusal_has_no_traceback_or_artifact_mutation(self):
-        for kind in ('quickstart', 'package'):
+        for kind in ("quickstart", "package"):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
-                process, work, stop = self.start_holder(Path(temporary), kind)
-                try:
-                    for extra in ([], ['--no-reset']):
-                        result = subprocess.run([sys.executable, str(ROOT / 'scripts' / (kind + '_smoke.py')),
-                                                 '--work-dir', str(work)] + extra,
-                                                capture_output=True, text=True, timeout=10)
-                        self.assertEqual(result.returncode, 1)
-                        self.assertEqual(result.stdout, '')
-                        self.assertEqual(result.stderr, 'smoke work_dir is already in use\n')
-                        self.assertEqual((work / 'live-canary').read_text(), 'keep')
-                finally:
-                    self.finish_holder(process, stop)
+                with holding_workspace(self, temporary, kind) as work:
+                    assert_busy_cli(self, kind + "_smoke.py", work)
 
     def test_symlink_fifo_directory_and_hardlinked_locks_are_refused(self):
         for kind in ('symlink', 'fifo', 'directory', 'hardlink'):
@@ -191,30 +152,6 @@ class SmokeWorkspaceLockingTests(TestCase):
         self.assertEqual([call.args for call in seek.call_args_list], [(123, 0, os.SEEK_SET)] * 2)
         self.assertEqual([call.args for call in api.locking.call_args_list], [(123, 2, 1), (123, 0, 1)])
 
-    def start_holder(self, directory, kind):
-        work, ready, stop = directory / 'work', directory / 'ready', directory / 'stop'
-        process = subprocess.Popen([sys.executable, '-I', '-c', HOLDER, str(PACKAGE_PARENT),
-                                    str(ROOT), kind, str(work), str(ready), str(stop)],
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        deadline = time.monotonic() + 5
-        while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
-            time.sleep(.01)
-        if not ready.exists():
-            process.kill()
-            output, error = process.communicate(timeout=3)
-            self.fail('owned holder did not start: ' + output + error)
-        return process, work, stop
-
-    def finish_holder(self, process, stop):
-        stop.write_text('stop')
-        try:
-            output, error = process.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.communicate(timeout=3)
-            raise
-        self.assertEqual(process.returncode, 0, output + error)
-
     def test_live_entrypoint_rejects_second_run_before_reset_or_build(self):
         class Reached(Exception):
             pass
@@ -222,8 +159,7 @@ class SmokeWorkspaceLockingTests(TestCase):
         for kind in ('quickstart', 'package'):
             for reset in (True, False):
                 with self.subTest(kind=kind, reset=reset), tempfile.TemporaryDirectory() as temporary:
-                    process, work, stop = self.start_holder(Path(temporary), kind)
-                    try:
+                    with holding_workspace(self, temporary, kind) as work:
                         if kind == 'quickstart':
                             with patch.object(quickstart_smoke, '_package_process_groups_available', return_value=True), \
                                  patch.object(quickstart_smoke, '_run_package_qualification', side_effect=Reached) as launch:
@@ -235,5 +171,3 @@ class SmokeWorkspaceLockingTests(TestCase):
                                     package_smoke.run_package_smoke(ROOT, work, reset=reset)
                         launch.assert_not_called()
                         self.assertEqual((work / 'live-canary').read_text(), 'keep')
-                    finally:
-                        self.finish_holder(process, stop)

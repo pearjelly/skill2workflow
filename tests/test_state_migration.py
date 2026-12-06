@@ -2,8 +2,6 @@ import json
 import os
 import shutil
 import sqlite3
-import subprocess
-import sys
 import threading
 from contextlib import closing
 from pathlib import Path
@@ -31,6 +29,7 @@ from skill2workflow.state_layout import (
     validate_current_state_marker,
 )
 
+from tests.support.smoke import check_workspace_smoke
 from tests.support.file_races import mutate_on_open
 
 
@@ -610,31 +609,15 @@ class StateMigrationTests(TestCase):
             self.assertFalse((legacy_restored / STATE_LAYOUT_MARKER).exists())
 
     def test_real_process_upgrade_smoke_proves_service_and_rollback_boundary(self):
-        with TemporaryDirectory() as tmp:
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "scripts/state_upgrade_smoke.py",
-                    "--work-dir",
-                    str(Path(tmp) / "smoke"),
-                ],
-                cwd=str(Path(__file__).resolve().parents[1]),
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        evidence = json.loads(result.stdout)
-        self.assertEqual(evidence["status"], "passed")
-        self.assertTrue(evidence["checks"]["preflight_detected_legacy"])
-        self.assertTrue(evidence["checks"]["preupgrade_backup_verified"])
-        self.assertTrue(evidence["checks"]["legacy_scheduler_synthesized"])
-        self.assertTrue(evidence["checks"]["source_unchanged"])
-        self.assertTrue(evidence["checks"]["upgraded_service_ready"])
-        self.assertTrue(evidence["checks"]["upgraded_service_trigger"])
-        self.assertTrue(evidence["checks"]["future_layout_rejected"])
+        check_workspace_smoke(self, "state_upgrade_smoke.py", 20, required=(
+            "preflight_detected_legacy",
+            "preupgrade_backup_verified",
+            "legacy_scheduler_synthesized",
+            "source_unchanged",
+            "upgraded_service_ready",
+            "upgraded_service_trigger",
+            "future_layout_rejected",
+        ))
 
 
 def _populate_state(state_dir: Path, *, split: bool = False):

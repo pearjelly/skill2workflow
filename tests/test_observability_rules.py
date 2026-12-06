@@ -1,8 +1,7 @@
-import json
-import subprocess
-import sys
 from pathlib import Path
 from unittest import TestCase
+
+from tests.support.smoke import check_smoke_evidence
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,15 +40,5 @@ class ObservabilityRulesTests(TestCase):
             self.assertNotIn(forbidden.lower(), rules.lower())
 
     def test_rule_smoke_produces_passing_value_free_evidence(self):
-        result = subprocess.run(
-            [sys.executable, str(ROOT / "scripts/observability_rules_smoke.py")],
-            cwd=str(ROOT),
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        evidence = json.loads(result.stdout)
-        self.assertEqual(evidence["status"], "passed")
+        evidence = check_smoke_evidence(self, "observability_rules_smoke.py")
         self.assertEqual(evidence["alert_count"], 6)
-        self.assertTrue(all(evidence["checks"].values()))

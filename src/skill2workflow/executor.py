@@ -293,13 +293,7 @@ class LocalExecutor:
             raise ValueError(f"run {run_id} cannot resume from {node['id']}")
 
         with self._execution_claim(state):
-            result = {
-                "status": "approved" if approved else "rejected",
-                "title": node.get("title", node["id"]),
-                "approved": approved,
-                "execution": "enforced",
-                "timestamp": self._now(),
-            }
+            result = self._node_result(node, "approved" if approved else "rejected", approved=approved, execution="enforced")
             if grouped:
                 frame = state["execution"]["group"]
                 parent_seq = _current_waiting_sequence(state)
@@ -540,9 +534,7 @@ class LocalExecutor:
                 status = "completed" if node_type == "end" else "failed"
                 state["status"] = status
                 clear_clocks(state, ACTIVE_CLOCK, NODE_CLOCK, WORKFLOW_CLOCK)
-                state["node_results"][current_id] = {
-                    "status": status, "title": node.get("title", current_id), "timestamp": self._now(),
-                }
+                state["node_results"][current_id] = self._node_result(node, status)
                 self._event(state, f"run_{status}", current_id)
                 self._save(state)
                 return state
@@ -562,10 +554,7 @@ class LocalExecutor:
                     self._event(state, "run_failed", current_id)
                     self._save(state)
                     return state
-                state["node_results"][current_id] = {
-                    "status": "completed", "title": node.get("title", current_id),
-                    "execution": "enforced", "branch_index": branch_index, "timestamp": self._now(),
-                }
+                state["node_results"][current_id] = self._node_result(node, "completed", execution="enforced", branch_index=branch_index)
                 self._event(state, "decision_evaluated", current_id, {"branch_index": branch_index})
                 self._event(state, "node_completed", current_id)
                 label = "default" if branch_index is None else f"branch_{branch_index}"
@@ -597,11 +586,7 @@ class LocalExecutor:
                 continue
 
             self._event(state, "node_started", current_id, node=node)
-            state["node_results"][current_id] = {
-                "status": "completed",
-                "title": node.get("title", current_id),
-                "timestamp": self._now(),
-            }
+            state["node_results"][current_id] = self._node_result(node, "completed")
             self._event(state, "node_completed", current_id, node=node)
 
             next_node = node.get("on_success")
@@ -630,9 +615,7 @@ class LocalExecutor:
         ref = connector_ref(node.get("connector"))
         if not ref["id"]:
             message = f"{current_id} has no connector binding"
-            state["node_results"][current_id] = {
-                "status": "failed", "title": node.get("title", current_id), "error": message, "timestamp": self._now(),
-            }
+            state["node_results"][current_id] = self._node_result(node, "failed", error=message)
             return self._invalid_transition(state, current_id, message)
 
         policy = effective_retry_policy(node.get("retry"), state["workflow"].get("policies"))
@@ -773,12 +756,8 @@ class LocalExecutor:
             usage = reply.get("usage") or {}
             summaries["audit"] = {key: usage[key] for key in ("input_tokens", "output_tokens", "cost_microusd")
                                   if type(usage.get(key)) is int and usage[key] >= 0}
-        result = {
-            "status": status, "title": node.get("title", node["id"]),
-            "connector": copy.deepcopy(ref if external else reply.get("connector", ref)),
-            "output": output,
-            "attempts": attempt, **policy, "timestamp": self._now(),
-        }
+        result = self._node_result(node, status, connector=copy.deepcopy(ref if external else reply.get("connector", ref)),
+                                   output=output, attempts=attempt, **policy)
         result.update({key: value for key, value in summaries.items() if isinstance(value, dict) and value})
         if last_error:
             result["last_error"] = last_error
@@ -827,6 +806,9 @@ class LocalExecutor:
         self._save(state)
         self.store.mark_cancellation_applied(run_id)
         return state
+
+    def _node_result(self, node, status, **evidence):
+        return {"status": status, "title": node.get("title", node["id"]), **evidence, "timestamp": self._now()}
 
     def _event(self, state: RunState, event_type: str, node_id: str, extra: Optional[Dict[str, Any]] = None,
                *, node=None) -> None:
