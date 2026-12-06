@@ -24,7 +24,7 @@ from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from ._json_values import encode_finite_json, is_sha256, json_equal
 from ._skill_source import node_source
 from .compiler import validate_workflow_structured
-from .secret_hygiene import scan_json_value
+from .secret_hygiene import has_secret_like_values
 from .workflow_diff import WorkflowComparison, render_bundle_diff_text
 from .workflow_diff import workflow_diff_changes as workflow_diff_changes
 
@@ -323,10 +323,10 @@ def _inspect_bundle(raw: bytes, report: Dict[str, object], *, draft_review: bool
         if _workflow_has_absolute_local_source_path(workflow):
             return _invalid(report, "local_source_path", "$.workflow")
         try:
-            findings = scan_json_value(workflow, source="workflow.json")
+            has_secrets = has_secret_like_values(workflow)
         except RecursionError:
             return _invalid(report, "workflow_too_deep", "$.workflow")
-        if findings:
+        if has_secrets:
             return _invalid(report, "secret_like_value", "$.workflow")
 
         report["workflow"] = workflow_manifest(workflow, member)
@@ -346,10 +346,10 @@ def _validate_bundle_workflow(workflow: object) -> None:
         raise ValueError("workflow is invalid: {}".format(first.get("code", "invalid_workflow")))
     _require_portable_source(workflow)
     try:
-        findings = scan_json_value(workflow, source="workflow.json")
+        has_secrets = has_secret_like_values(workflow)
     except RecursionError as error:
         raise ValueError("workflow is too deeply nested") from error
-    if findings:
+    if has_secrets:
         raise ValueError("workflow contains secret-like values")
 
 

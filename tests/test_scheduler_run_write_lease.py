@@ -1,4 +1,6 @@
 import copy
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -55,6 +57,87 @@ class SchedulerRunWriteLeaseTests(TestCase):
             self.assertTrue(replacement.try_acquire(now_epoch=time.time() + 20))
             with self.assertRaises(SchedulerLeaseError):
                 result.result(timeout=6)
+
+    def test_idle_periodic_deadline_sweep_checks_a_single_snapshot_then_rechecks_ownership(self):
+        with TemporaryDirectory() as tmp:
+            scheduler = ServiceScheduleLoop(Path(tmp), telemetry=Mock())
+            dispatcher = scheduler.dispatcher
+            self.addCleanup(dispatcher.store._connections.close)
+            self.addCleanup(dispatcher.control_plane.close)
+            self.assertTrue(dispatcher.try_acquire())
+            scheduler._mark_recovery_complete()
+            selects = []
+            original = SQLiteRuntimeConnections.connection
+
+            @contextmanager
+            def traced(pool):
+                with original(pool) as db:
+                    db.set_trace_callback(lambda sql: selects.append(sql) if sql.lower().startswith("select ") else None)
+                    try:
+                        yield db
+                    finally:
+                        db.set_trace_callback(None)
+
+            with patch.object(SQLiteRuntimeConnections, "connection", traced):
+                scheduler._sweep_workflow_deadlines(generation=scheduler._recovery_generation)
+            self.assertEqual(len(selects), 2, selects)
+            self.assertIn("pending_timeout_audits", selects[0])
+            self.assertIn("scheduler_leases", selects[0])
+            self.assertIn("scheduler_leases", selects[1])
+            scheduler.telemetry.observe_workflow_deadline_sweep_completed.assert_called_once()
+
+    def test_other_process_taking_lease_during_idle_deadline_read_prevents_success(self):
+        with TemporaryDirectory() as tmp:
+            scheduler = ServiceScheduleLoop(Path(tmp), telemetry=Mock())
+            dispatcher = scheduler.dispatcher
+            self.addCleanup(dispatcher.store._connections.close)
+            self.addCleanup(dispatcher.control_plane.close)
+            self.assertTrue(dispatcher.try_acquire())
+            scheduler._mark_recovery_complete()
+            store = dispatcher.control_plane.executor.store
+            original = store._connection
+            takeover = """import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("update scheduler_leases set owner_id='replacement' where lease_name=?", (sys.argv[2],)).rowcount == 1
+"""
+            @contextmanager
+            def concurrent_reader():
+                with original() as db:
+                    class Reader:
+                        def execute(self, sql, args):
+                            cursor = db.execute(sql, args)
+                            if "pending_timeout_audits" in sql:
+                                # execute() has already stepped to a row in this WAL snapshot.
+                                subprocess.run([sys.executable, "-c", takeover, str(store.db_path), dispatcher.LEASE_NAME],
+                                               check=True, timeout=4)
+                            return cursor
+                    yield Reader()
+
+            with patch.object(store, "_connection", concurrent_reader), self.assertRaises(SchedulerLeaseError):
+                scheduler._sweep_workflow_deadlines(generation=scheduler._recovery_generation)
+            scheduler.telemetry.observe_workflow_deadline_sweep_completed.assert_not_called()
+            self.assertEqual(scheduler._next_workflow_deadline_sweep, 0.0)
+
+    def test_recovered_owner_repairs_pending_audit_without_a_due_workflow(self):
+        with TemporaryDirectory() as tmp:
+            config = _service_config(Path(tmp))
+            control, waiting = _due_waiting(config)
+            self.addCleanup(control.close)
+            run = waiting["run_id"]
+            control.executor.expire_workflow_deadlines(now="2026-09-02T00:00:00+00:00")
+            self.assertEqual(control.get_run(run)["error_code"], "workflow_timeout")
+            self.assertEqual(control.list_audit_events(run_id=run, event_type="run_failed"), [])
+
+            scheduler = ServiceScheduleLoop(config.state_dir)
+            dispatcher = scheduler.dispatcher
+            self.addCleanup(dispatcher.store._connections.close)
+            self.addCleanup(dispatcher.control_plane.close)
+            self.assertTrue(dispatcher.try_acquire())
+            scheduler._mark_recovery_complete()
+            for _ in range(2):
+                scheduler._next_workflow_deadline_sweep = 0.0
+                scheduler._sweep_workflow_deadlines(generation=scheduler._recovery_generation)
+                self.assertEqual(len(control.list_audit_events(run_id=run, event_type="run_failed")), 1)
 
     def test_periodic_and_initial_deadline_sweeps_recheck_lease_after_writer_wait(self):
         for mode in ("periodic", "initial", "recovered_generation"):

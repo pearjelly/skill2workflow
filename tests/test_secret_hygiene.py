@@ -1,15 +1,21 @@
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import TestCase
+from unittest.mock import patch
 
 from skill2workflow.secret_hygiene import (
     MAX_JSON_BYTES,
+    has_secret_like_values,
+    main,
     scan_json_paths,
     scan_json_value,
+    scan_repository,
     scan_repository_paths,
 )
 
@@ -17,31 +23,22 @@ from skill2workflow.secret_hygiene import (
 ROOT = Path(__file__).resolve().parents[1]
 
 
+_HEADER_FIXTURE = "Bearer sk-live-secret-value"
+
+
+def _workflow(request):
+    return {"connector": {"request": request}}
+
+
+def _header_finding(source):
+    return {"source": source, "path": "$.connector.request.headers.Authorization",
+            "reason": "secret-like key and value", "value_preview": "<redacted>"}
+
+
 class SecretHygieneTests(TestCase):
     def test_scan_json_value_flags_obvious_secret_headers(self):
-        workflow = {
-            "connector": {
-                "request": {
-                    "headers": {
-                        "Authorization": "Bearer sk-live-secret-value",
-                    }
-                }
-            }
-        }
-
-        findings = scan_json_value(workflow, source="workflow.json")
-
-        self.assertEqual(
-            findings,
-            [
-                {
-                    "source": "workflow.json",
-                    "path": "$.connector.request.headers.Authorization",
-                    "reason": "secret-like key and value",
-                    "value_preview": "<redacted>",
-                }
-            ],
-        )
+        workflow = _workflow({"headers": {"Authorization": _HEADER_FIXTURE}})
+        self.assertEqual(scan_json_value(workflow, source="workflow.json"), [_header_finding("workflow.json")])
 
     def test_repository_scan_rejects_private_paths_and_unapproved_binary_locations(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -108,25 +105,12 @@ class SecretHygieneTests(TestCase):
         self.assertFalse(any(source.endswith("ignored-auth.png") for source in sources))
 
     def test_scan_json_value_allows_documented_placeholders(self):
-        workflow = {
-            "connector": {
-                "request": {
-                    "url": "http://127.0.0.1:8080/example",
-                    "headers": {
-                        "Authorization": "Bearer <redacted>",
-                        "X-API-Key": "example-token",
-                    },
-                    "body": {
-                        "password": "placeholder",
-                        "client_secret": "REDACTED",
-                    },
-                }
-            }
-        }
-
-        findings = scan_json_value(workflow, source="workflow.json")
-
-        self.assertEqual(findings, [])
+        workflow = _workflow({
+            "url": "http://127.0.0.1:8080/example",
+            "headers": {"Authorization": "Bearer <redacted>", "X-API-Key": "example-token"},
+            "body": {"password": "placeholder", "client_secret": "REDACTED"},
+        })
+        self.assertEqual(scan_json_value(workflow, source="workflow.json"), [])
 
     def test_json_path_scan_fails_closed_without_following_or_echoing(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -192,6 +176,62 @@ class SecretHygieneTests(TestCase):
             self.assertEqual({finding["source"]: finding["reason"] for finding in report["findings"]}, expected)
             self.assertNotIn("fixture-only", result.stdout)
 
+    def test_authoring_verdict_preserves_full_scan_depth_and_placeholder_rules(self):
+        for value in ({"nested": {"Authorization": ["Bearer <redacted>"]}},
+                      {"nested": {"Authorization": ["placeholder", "fictional-value"]}},
+                      ["fixture"], "placeholder", None):
+            with self.subTest(value=value):
+                self.assertIs(has_secret_like_values(value), bool(scan_json_value(value)))
+        deep = []
+        for _ in range(sys.getrecursionlimit() + 1):
+            deep = [deep]
+        for scan in (scan_json_value, has_secret_like_values):
+            with self.assertRaises(RecursionError):
+                scan([{"password": "fictional-value"}, deep])
+
+    def test_directory_report_matches_the_inventory_selected_for_reading(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first = root / "first.json"
+            first.write_text('{"token":"example"}')
+            later = root / "later.json"
+            glob = Path.rglob
+
+            def listing(directory, pattern):
+                # A second writer supplies another file after the first inventory is exhausted.
+                yield from glob(directory, pattern)
+                later.write_text('{"token":"arrived-later"}')
+
+            output = io.StringIO()
+            with patch.object(Path, "rglob", listing), redirect_stdout(output):
+                status = main([str(root)])
+
+            self.assertTrue(later.exists())
+            self.assertEqual(status, 0)
+            self.assertEqual(json.loads(output.getvalue()), {"ok": True, "scanned": [str(first)], "findings": []})
+
+    def test_repository_file_inventory_is_not_expanded_as_a_directory_on_read(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            member = root / "member.json"
+            member.write_text("{}")
+            is_file = Path.is_file
+
+            def admit(path):
+                result = is_file(path)
+                if result and path == member:
+                    path.rename(root / "prior")
+                    path.mkdir()
+                    (path / "later.json").write_text("{}")
+                return result
+
+            with patch.object(Path, "is_file", admit):
+                inventory, issues = scan_repository(root)
+            self.assertEqual(inventory, [member])
+            self.assertEqual(issues, [{"source": str(member), "path": "$", "reason": "JSON file is unavailable",
+                                       "value_preview": "<not-read>"}])
+
     def test_committed_workflow_examples_do_not_contain_obvious_secrets(self):
         workflow_paths = sorted((ROOT / "examples" / "workflows").glob("*.json"))
 
@@ -202,21 +242,8 @@ class SecretHygieneTests(TestCase):
     def test_secret_hygiene_script_exits_nonzero_for_secret_like_fixture(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             workflow_path = Path(temp_dir) / "unsafe.workflow.json"
-            workflow_path.write_text(
-                json.dumps(
-                    {
-                        "connector": {
-                            "request": {
-                                "headers": {
-                                    "Authorization": "Bearer sk-live-secret-value",
-                                }
-                            }
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-
+            workflow = _workflow({"headers": {"Authorization": _HEADER_FIXTURE}})
+            workflow_path.write_text(json.dumps(workflow), encoding="utf-8")
             completed = subprocess.run(
                 [sys.executable, str(ROOT / "scripts" / "secret_hygiene.py"), str(workflow_path)],
                 text=True,
@@ -226,5 +253,4 @@ class SecretHygieneTests(TestCase):
         self.assertEqual(completed.returncode, 1)
         payload = json.loads(completed.stdout)
         self.assertEqual(payload["ok"], False)
-        self.assertEqual(payload["findings"][0]["path"], "$.connector.request.headers.Authorization")
-        self.assertEqual(payload["findings"][0]["value_preview"], "<redacted>")
+        self.assertEqual(payload["findings"], [_header_finding(str(workflow_path))])

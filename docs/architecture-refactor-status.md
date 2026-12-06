@@ -1,5 +1,9 @@
 # 架构重构验收记录
 
+提交 `76c2effb` 的 GitHub Actions 首次 21/21 通过。从 23:04:41 至 23:07:00 UTC 共 139 秒，较 297 秒基线缩短 53.2%。托管分支覆盖率 83.333%（7,760/9,312）。托管 wheel 与两次断网构建逐字节一致，复核了 218 项包内摘要、26 份依赖、两份 SBOM 和两份安装资格回执。97 份 Schema、OpenAPI 及两份浏览器制品与调度快照一致。[本次 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47713965258) · [覆盖率](https://github.com/pearjelly/skill2workflow/actions/runs/47713965258/job/146286519530)
+
+提交 `76c2effb` 本地执行 2,958 项，32 项条件跳过，其余通过，用时 86.41 秒，分支覆盖率为 83.226%（7,750/9,312）。Linux Python 3.10 专项通过 226 项。两轮真实 HTTP 接入为 1,442.0–1,450.9 次/秒，读取和取消 P99 分别至多 3.14 ms 和 14.77 ms，零次 429。核心代码为 46,418 行，五目录为 134,211 行，较调度提交净减 147 行。两次断网构建的 wheel 逐字节一致，安装态 Quickstart 通过，SHA-256 为 `4aae32b625e269fda1584fa09b23c7da41f0a9eea37f24e49536375a334df30e`。[本次托管 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47713965258)
+
 节点持久化结果和运维 NDJSON 共用各自的字段构造，Python 源码合计净减 32 行。64 次节点检查点和 23,106 条运维日志与重构前逐字节一致。十个测试文件复用真实进程夹具和演练回执校验，测试代码净减 115 行。专项前后各执行 155 项，汇总覆盖到的生产与脚本分支相同。五个真实命令的原始标准输出一致，82 个回执故障注入在两版均被拒绝。
 
 提交 `9adb3ea3` 的 GitHub Actions 首次 21/21 通过。从 22:58:22 至 23:00:35 UTC 共 133 秒，较 297 秒基线缩短 55.2%。托管分支覆盖率 83.355%（7,762/9,312）。托管 wheel 与两次断网构建逐字节一致，218 项包内摘要、26 份依赖、两份 SBOM 和两份安装资格回执通过复核。97 份 Schema、OpenAPI 和两份浏览器制品与前一快照逐字节一致。[本次 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47713304193) · [覆盖率](https://github.com/pearjelly/skill2workflow/actions/runs/47713304193/job/146284396123)

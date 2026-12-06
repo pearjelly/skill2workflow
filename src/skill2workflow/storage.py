@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import stat
+import time
 from collections import Counter
 from contextlib import closing, contextmanager, nullcontext
 from copy import deepcopy
@@ -114,6 +115,9 @@ _DUE_WORKFLOW_DEADLINES_SQL = """
     order by d.deadline_us, d.run_id
     limit ?
 """
+_DUE_WORKFLOW_EXISTS = f"exists({_DUE_WORKFLOW_DEADLINES_SQL})"
+_DEADLINE_OR_AUDIT_EXISTS = _DUE_WORKFLOW_EXISTS + " or exists(select 1 from pending_timeout_audits)"
+
 
 
 class ExecutionFencedError(ValueError):
@@ -782,6 +786,16 @@ class SqliteRunStore(_SQLiteStore):
         expired = self._expire_deadline_batch(now, limit, write_guard, append_timeout_events, repair_pending=True)
         return {"expired_count": len(expired), "audit_candidate_count": candidates}
 
+    def idle_deadline_sweep_for_lease(self, now, lease_name, owner_id):
+        """Observe due work and its scheduler owner in the same unified SQLite snapshot."""
+        with self._connection() as db:
+            row = db.execute(
+                f"select expires_at, {_DEADLINE_OR_AUDIT_EXISTS} from scheduler_leases "
+                "where lease_name=? and owner_id=? and expires_at>?",
+                (_workflow_deadline_us(now), 1, lease_name, owner_id, time.time()),
+            ).fetchone()
+        return row is not None and float(row[0]) > time.time() and not row[1]
+
     def expire_waiting_workflow_deadlines(
         self, now: str, limit: int = 256, *, write_guard: Optional[Callable[[], None]] = None,
         on_expiry=None,
@@ -800,9 +814,7 @@ class SqliteRunStore(_SQLiteStore):
         # A custom transaction callback can do work even without a due run.
         # The built-in audit repair has its own indexed source of pending work.
         if on_expiry is None or repair_pending:
-            probe = f"select exists({_DUE_WORKFLOW_DEADLINES_SQL})"
-            if repair_pending:
-                probe += " or exists(select 1 from pending_timeout_audits)"
+            probe = "select " + (_DEADLINE_OR_AUDIT_EXISTS if repair_pending else _DUE_WORKFLOW_EXISTS)
             with self._connection() as connection:
                 has_work, = connection.execute(probe, (now_us, 1)).fetchone()
             if not has_work:

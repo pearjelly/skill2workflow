@@ -97,21 +97,29 @@ def scan_json_value(value: Any, source: str = "<memory>") -> List[Finding]:
 def scan_json_paths(paths: Sequence[Path]) -> List[Finding]:
     """Scan JSON files and directories, returning all findings."""
 
-    findings: List[Finding] = []
-    for path in _expand_paths(paths):
-        content, rejection = _read_json_candidate(path)
-        if rejection:
-            reason, marker = rejection
-            findings.append(_file_finding(path, reason, marker))
-            continue
-        try:
-            value = json.loads(content.decode("utf-8"), object_pairs_hook=unique_json_object, parse_constant=reject_constant)
-            findings.extend(scan_json_value(value, source=str(path)))
-        except UnicodeDecodeError:
-            findings.append(_file_finding(path, "JSON file is not valid UTF-8", "<redacted>"))
-        except (ValueError, RecursionError):
-            findings.append(_file_finding(path, "invalid JSON", "<redacted>"))
-    return findings
+    return _scan_files(_expand_paths(paths))
+
+
+def _scan_files(paths):
+    return [finding for path in paths for finding in _scan_file(path)]
+
+
+def _scan_file(path):
+    if path.is_symlink():
+        return [_file_finding(path, "symbolic JSON path is not allowed")]
+    size_error = "JSON file exceeds scan size limit"
+    try:
+        raw = read_stable_regular_file(path, label="JSON file", max_bytes=MAX_JSON_BYTES,
+                                       oversized_message=size_error, owner_only=False)
+    except (OSError, ValueError) as error:
+        return [_file_finding(path, size_error if str(error) == size_error else "JSON file is unavailable")]
+    try:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json_object, parse_constant=reject_constant)
+        return scan_json_value(value, source=str(path))
+    except UnicodeDecodeError:
+        return [_file_finding(path, "JSON file is not valid UTF-8", "<redacted>")]
+    except (ValueError, RecursionError):
+        return [_file_finding(path, "invalid JSON", "<redacted>")]
 
 
 def scan_repository_paths(repo_root: Path, paths: Sequence[Path]) -> List[Finding]:
@@ -150,7 +158,7 @@ def scan_repository(repo_root: Path):
         and path.is_file()
         and not path.is_symlink()
     ]
-    return paths, [*path_findings, *scan_json_paths(json_paths)]
+    return paths, [*path_findings, *_scan_files(json_paths)]
 
 
 def main(argv=None) -> int:
@@ -172,25 +180,13 @@ def main(argv=None) -> int:
         try:
             expanded, findings = scan_repository(args.repository_root)
         except (OSError, RuntimeError, ValueError):
-            payload = {
-                "ok": False,
-                "scanned": [],
-                "findings": [
-                    {
-                        "source": "<repository>",
-                        "path": "$",
-                        "reason": "repository candidates could not be enumerated",
-                        "value_preview": "<not-read>",
-                    }
-                ],
-            }
-            print(json.dumps(payload, ensure_ascii=False, indent=2))
-            return 1
+            expanded = []
+            findings = [_file_finding("<repository>", "repository candidates could not be enumerated")]
     else:
         if not args.paths:
             parser.error("at least one JSON path or --repository-root is required")
         expanded = _expand_paths(args.paths)
-        findings = scan_json_paths(args.paths)
+        findings = _scan_files(expanded)
     scanned_paths = [str(path) for path in expanded]
     payload = {
         "ok": not findings,
@@ -201,53 +197,53 @@ def main(argv=None) -> int:
     return 0 if not findings else 1
 
 
-def _scan_value(value: Any, source: str, path: str, parent_key: str, findings: List[Finding]) -> None:
-    if isinstance(value, dict):
-        for key, item in value.items():
-            key_text = str(key)
-            child_path = _join_path(path, key_text)
-            if isinstance(item, str):
-                _scan_string(item, source=source, path=child_path, key=key_text, findings=findings)
-            else:
-                _scan_value(item, source=source, path=child_path, parent_key=key_text, findings=findings)
-        return
-
-    if isinstance(value, list):
-        for index, item in enumerate(value):
-            child_path = f"{path}[{index}]"
-            if isinstance(item, str):
-                _scan_string(item, source=source, path=child_path, key=parent_key, findings=findings)
-            else:
-                _scan_value(item, source=source, path=child_path, parent_key=parent_key, findings=findings)
-        return
-
-    if isinstance(value, str):
-        _scan_string(value, source=source, path=path, key=parent_key, findings=findings)
+def has_secret_like_values(value):
+    """Check the full artifact without allocating diagnostic paths or a finding list."""
+    return _scan_value(value, source=None, path=None, parent_key="", findings=None)
 
 
-def _scan_string(value: str, source: str, path: str, key: str, findings: List[Finding]) -> None:
-    if _is_placeholder(value):
-        return
-
-    key_is_secret = _is_secret_key(key)
-    value_is_secret = _is_secret_value(value)
-    if key_is_secret and value_is_secret:
-        reason = "secret-like key and value"
-    elif key_is_secret:
-        reason = "secret-like key"
-    elif value_is_secret:
-        reason = "secret-like value"
+def _scan_value(value, source, path, parent_key, findings):
+    is_object = isinstance(value, dict)
+    is_array = isinstance(value, list)
+    if is_object:
+        items = value.items()
+    elif is_array:
+        items = enumerate(value)
     else:
-        return
+        items = ((None, value),)
+    found = False
+    for field, item in items:
+        key = str(field) if is_object else parent_key
+        location = path
+        if findings is not None:
+            if is_object:
+                location = _join_path(path, key)
+            elif is_array:
+                location = f"{path}[{field}]"
+        if isinstance(item, str):
+            reason = _secret_reason(item, key)
+            if reason:
+                found = True
+                if findings is not None:
+                    findings.append({"source": source, "path": location, "reason": reason, "value_preview": "<redacted>"})
+        elif isinstance(item, (dict, list)) and _scan_value(item, source, location, key, findings):
+            # Keep walking even after a finding so a later over-depth branch retains precedence.
+            found = True
+    return found
 
-    findings.append(
-        {
-            "source": source,
-            "path": path,
-            "reason": reason,
-            "value_preview": "<redacted>",
-        }
-    )
+
+def _secret_reason(value, key):
+    if _is_placeholder(value):
+        return None
+    key_is_secret = key.strip().lower().replace("-", "_") in SECRET_KEY_NAMES
+    value_is_secret = any(pattern.search(value) for pattern in SECRET_VALUE_PATTERNS)
+    if key_is_secret and value_is_secret:
+        return "secret-like key and value"
+    if key_is_secret:
+        return "secret-like key"
+    if value_is_secret:
+        return "secret-like value"
+    return None
 
 
 def _expand_paths(paths: Iterable[Path]) -> List[Path]:
@@ -286,20 +282,6 @@ def _git_candidate_paths(repo_root: Path) -> List[Path]:
     return sorted(repo_root / path for path in relative_paths)
 
 
-def _read_json_candidate(path: Path):
-    path = Path(path)
-    if path.is_symlink():
-        return None, ("symbolic JSON path is not allowed", "<not-read>")
-
-    size_error = "JSON file exceeds scan size limit"
-    try:
-        content = read_stable_regular_file(path, label="JSON file", max_bytes=MAX_JSON_BYTES,
-                                           oversized_message=size_error, owner_only=False)
-    except (OSError, ValueError) as error:
-        return None, (size_error if str(error) == size_error else "JSON file is unavailable", "<not-read>")
-    return content, None
-
-
 def _repository_path_rejection(relative: Path, absolute: Path) -> str:
     lowered_parts = {part.lower() for part in relative.parts[:-1]}
     name = relative.name.lower()
@@ -327,15 +309,6 @@ def _file_finding(path: Path, reason: str, marker: str = "<not-read>") -> Findin
         "reason": reason,
         "value_preview": marker,
     }
-
-
-def _is_secret_key(key: str) -> bool:
-    normalized = key.strip().lower().replace("-", "_")
-    return normalized in SECRET_KEY_NAMES
-
-
-def _is_secret_value(value: str) -> bool:
-    return any(pattern.search(value) for pattern in SECRET_VALUE_PATTERNS)
 
 
 def _is_placeholder(value: str) -> bool:

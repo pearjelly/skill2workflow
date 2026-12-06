@@ -21,7 +21,7 @@ from .compiler import (
     validate_workflow_structured,
 )
 from .parser import parse_skill_file
-from .secret_hygiene import scan_json_value
+from .secret_hygiene import has_secret_like_values
 from .visualizer import workflow_to_litegraph
 
 
@@ -61,10 +61,10 @@ def create_authoring_artifacts(skill: Path, output_dir: Path) -> Dict[str, objec
     ir["source_path"] = "SKILL.md"
     workflow = compile_checked_ir(ir)
     try:
-        secret_findings = scan_json_value(workflow, source="workflow.json")
+        has_secrets = has_secret_like_values(workflow)
     except RecursionError as error:
         raise ValueError("compiled workflow is invalid") from error
-    if secret_findings:
+    if has_secrets:
         raise ValueError("compiled workflow contains secret-like values")
     review = summarize_skill_compile(ir, workflow)
     graph = workflow_to_litegraph(workflow)
@@ -243,10 +243,10 @@ def _load_verified_authoring_artifacts(
     if workflow_errors:
         raise _ArtifactVerificationError("artifact_workflow_invalid")
     try:
-        secret_findings = scan_json_value(workflow, source="workflow.json")
+        has_secrets = has_secret_like_values(workflow)
     except RecursionError as error:
         raise _ArtifactVerificationError("artifact_workflow_invalid") from error
-    if secret_findings:
+    if has_secrets:
         raise _ArtifactVerificationError("artifact_secret_like_value")
     if not json_equal(graph, workflow_to_litegraph(workflow)):
         raise _ArtifactVerificationError("artifact_graph_mismatch")

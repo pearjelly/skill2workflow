@@ -861,15 +861,24 @@ class ServiceScheduleLoop:
             started_at = time.monotonic()
             if not force and started_at < self._next_workflow_deadline_sweep:
                 return
-            if generation is not None:
-                if not self._admit_scheduler_work(generation):
-                    return
-            elif force and not self.dispatcher.has_current_lease():
-                raise SchedulerLeaseError("scheduler lease was lost before deadline recovery")
+            dispatcher = self.dispatcher
+            control = dispatcher.control_plane
             write_guard = self._scheduler_run_write_guard(generation)
-            self.dispatcher.control_plane.expire_workflow_deadlines(
-                now=datetime.now(timezone.utc).isoformat(), write_guard=write_guard,
-            )
+            idle = False
+            if generation is not None:
+                if self._generation(admitting=True) != generation:
+                    return
+                if not force and control.storage == "sqlite" and control.executor.store.db_path == dispatcher.store.db_path:
+                    idle = control.executor.store.idle_deadline_sweep_for_lease(
+                        datetime.now(timezone.utc).isoformat(), dispatcher.LEASE_NAME, dispatcher.owner_id,
+                    )
+                if not idle and not self._admit_scheduler_work(generation):
+                    return
+            elif force and not dispatcher.has_current_lease():
+                raise SchedulerLeaseError("scheduler lease was lost before deadline recovery")
+            if not idle:
+                control.expire_workflow_deadlines(now=datetime.now(timezone.utc).isoformat(), write_guard=write_guard)
+            # A peer can take the lease after the idle observation has opened its WAL snapshot.
             write_guard()
             self._next_workflow_deadline_sweep = (
                 started_at + WORKFLOW_DEADLINE_SWEEP_INTERVAL_SECONDS

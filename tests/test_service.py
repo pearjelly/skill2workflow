@@ -1256,22 +1256,37 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             dispatch, = scheduler.dispatcher.store.list_dispatches()
             self.assertEqual(dispatch["status"], "completed")
 
+    def _seed_due_workflow_deadline(self, control):
+        control.publish_workflow(_approval_workflow())
+        waiting = control.run_published_workflow("workflow_service_approval", "0.1.0")
+        self.assertEqual(waiting["status"], "waiting")
+        waiting["execution"].update(workflow_deadline_at="2000-01-01T00:00:00+00:00", workflow_timeout_ms=1)
+        control.executor.store.save(waiting)
+        return waiting["run_id"]
+
     def test_shutdown_drains_admitted_deadline_sweep_before_releasing_lease(self):
         state_dir = self.root
         scheduler = ServiceScheduleLoop(state_dir)
+        control = scheduler.dispatcher.control_plane
         replacement = RecurringScheduleDispatcher(state_dir, owner_id="deadline-replacement")
+        self.addCleanup(control.close)
+        self.addCleanup(scheduler.dispatcher.store._connections.close)
+        self.addCleanup(replacement.control_plane.close)
+        self.addCleanup(replacement.store._connections.close)
         entered, release = threading.Event(), threading.Event()
+        expire = control.expire_workflow_deadlines
 
         def blocked_sweep(*args, **kwargs):
             entered.set()
             self.assertTrue(release.wait(timeout=5))
+            return expire(*args, **kwargs)
 
         scheduler.start()
         shutdown = threading.Thread(target=scheduler.stop, daemon=True)
-        with patch.object(scheduler.dispatcher.control_plane, "expire_workflow_deadlines",
-                          side_effect=blocked_sweep) as sweep:
-            scheduler._next_workflow_deadline_sweep = 0
+        with patch.object(control, "expire_workflow_deadlines", side_effect=blocked_sweep) as sweep:
             try:
+                run_id = self._seed_due_workflow_deadline(control)
+                scheduler._next_workflow_deadline_sweep = 0
                 self.assertTrue(entered.wait(timeout=3))
                 scheduler.stop_dispatching()
                 shutdown.start()
@@ -1287,6 +1302,9 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             sweep.assert_called_once()
         self.assertFalse(shutdown.is_alive())
         self.assertFalse(scheduler._deadline_thread.is_alive())
+        self.assertEqual(control.get_run(run_id)["error_code"], "workflow_timeout")
+        failed, = control.list_audit_events(run_id=run_id, event_type="run_failed")
+        self.assertEqual(failed["error_code"], "workflow_timeout")
         self.assertTrue(replacement.try_acquire(now_epoch=time.time()))
         replacement.release()
 
@@ -2350,12 +2368,17 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             self.assert_scheduler_storage_outage(service, message)
 
     def test_deadline_sweep_storage_failure_keeps_readiness_closed(self):
-        service = RuntimeService(self.config)
         message = "private-run-store-detail"
-        with serving(service), patch.object(service.scheduler.dispatcher.control_plane, "expire_workflow_deadlines",
-                                            side_effect=sqlite3.OperationalError(message)):
-            service.scheduler._next_workflow_deadline_sweep = 0
-            self.assert_scheduler_storage_outage(service, message)
+        for work_due in (False, True):
+            with self.subTest(work_due=work_due), TemporaryDirectory() as temporary:
+                service = RuntimeService(_service_config(Path(temporary)))
+                control = service.scheduler.dispatcher.control_plane
+                target, operation = (control, "expire_workflow_deadlines") if work_due else (control.executor.store, "_connection")
+                with serving(service), patch.object(target, operation, side_effect=sqlite3.OperationalError(message)):
+                    if work_due:
+                        self._seed_due_workflow_deadline(control)
+                    service.scheduler._next_workflow_deadline_sweep = 0
+                    self.assert_scheduler_storage_outage(service, message)
 
     def test_service_dispatches_recurring_schedule_and_persists_record(self):
         config = self.config
