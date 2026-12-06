@@ -41,6 +41,13 @@ backup records `scheduler_database_synthesized: true` and adds an empty
 scheduler database to the snapshot without changing the source. The command
 then restores the snapshot into private staging and upgrades its derived indexes. It copies the tables into the shipped schema in one transaction, preserves sequence values, checks foreign keys, and verifies the resulting workspace through a second backup. Service leases are cleared in snapshots.
 
+The upgrade also reads one-shot schedule definitions from `schedules/*.json` and the optional
+`connectors.json` inventory under the same offline database locks. It validates these documents and
+copies their original bytes into owner-only files in the upgraded directory. For a one-shot
+schedule linked to a regular file, the upgrade copies the target content into a new regular
+file. Later dispatches update that new file and leave the old target untouched. The independently
+verifiable `skill2workflow-state-backup-0.1.0` manifest covers databases, the layout marker and registered workflow artifacts.
+
 Only then does it publish the new state with one atomic rename that cannot
 replace an existing destination. If another process creates the destination
 after preflight, upgrade leaves it intact and reports a conflict. A failure
@@ -66,7 +73,7 @@ Rollback is a directory and binary switch, not a reverse migration:
 
 1. Stop the new service.
 2. Preserve the failed new directory for investigation.
-3. Start the old binary against the untouched old state directory, or restore the verified pre-upgrade backup and use the old binary.
+3. Start the old binary against the untouched old state directory. If restoring the verified pre-upgrade backup into a fresh directory instead, also restore any one-shot schedule documents and connector inventory from the retained offline source before starting the old binary.
 4. Confirm readiness and perform the same canary checks before returning traffic.
 
 Writes accepted after cutover exist only in the new state. Rolling back to the old directory loses those post-cutover writes unless an operator reconciles them separately. For that reason, keep the validation window short and control ingress during cutover.

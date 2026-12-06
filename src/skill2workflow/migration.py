@@ -11,6 +11,7 @@ from typing import Dict
 from .security.safe_io import existing_directory, new_output_path
 from ._directory_publish import publish_directory, staged_directory
 from .backup import (
+    _create_state_backup,
     create_state_backup,
     inspect_state_backup_readiness,
     restore_state_backup,
@@ -80,11 +81,19 @@ def upgrade_state(
     if output.is_relative_to(backup) or backup.is_relative_to(output):
         raise ValueError("upgrade output and backup directories must be separate")
 
-    backup_summary = create_state_backup(source, backup, now_epoch=now_epoch)
-    if backup_summary["state_layout_version"] != plan["source_layout_version"]:
-        raise ValueError("source layout changed during state upgrade")
+    from .persistence.json_exchange import copy_workspace_files
+
     with staged_directory(output, "upgrade-") as staging_root:
         upgraded = staging_root / "state"
+        upgraded.mkdir(mode=0o700)
+        # The v0.1 backup manifest covers databases and registered workflow artifacts.
+        # Capture file-backed state into the new workspace within the same writer fence.
+        backup_summary = _create_state_backup(
+            source, backup, now_epoch=now_epoch,
+            capture_locked=lambda: copy_workspace_files(source, upgraded, preserve_bytes=True),
+        )
+        if backup_summary["state_layout_version"] != plan["source_layout_version"]:
+            raise ValueError("source layout changed during state upgrade")
         verification_backup = staging_root / "verification-backup"
         split = staging_root / "split"
         restore_state_backup(backup, split)

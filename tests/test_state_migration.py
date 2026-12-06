@@ -31,6 +31,178 @@ from skill2workflow.state_layout import (
 
 
 class StateMigrationTests(TestCase):
+    def test_upgrade_preserves_one_shot_state_and_connector_inventory_bytes(self):
+        self._assert_workspace_files_preserved()
+
+    def test_upgrade_preserves_workspace_files_without_directory_descriptors(self):
+        with patch("skill2workflow.persistence.json_exchange._DIRECTORY_FDS", False):
+            self._assert_workspace_files_preserved()
+
+    def _assert_workspace_files_preserved(self):
+        from skill2workflow.schedules import LocalScheduleRunner
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, output, backup = root / "old", root / "new", root / "backup"
+            _populate_state(source, split=True)
+            runner = LocalScheduleRunner(source, storage="sqlite")
+            for key, when, enabled in (("done", "2000", True), ("later", "2099", True), ("off", "2000", False)):
+                runner.add_schedule({"schedule": {"id": key, "workflow_id": "workflow_upgrade", "version": "0.1.0",
+                                                  "run_at": when + "-01-01T00:00:00Z", "enabled": enabled}})
+            runner.run_due("2001-01-01T00:00:00Z")
+            inventory = [{"id": "fixture_inventory"}]
+            (source / "connectors.json").write_text(json.dumps(inventory, indent=4) + "\n")
+            (source / "schedules" / "unrelated.txt").write_text("unrelated")
+            members = [Path("connectors.json"), *(path.relative_to(source) for path in (source / "schedules").glob("*.json"))]
+            expected = {name: (source / name).read_bytes() for name in members}
+            self.assertEqual(upgrade_state(source, output, backup)["status"], "upgraded")
+            for name, raw in expected.items():
+                with self.subTest(name=name):
+                    self.assertEqual((output / name).read_bytes(), raw)
+                    self.assertEqual((source / name).read_bytes(), raw)
+                    self.assertEqual((output / name).stat().st_mode & 0o777, 0o600)
+                    self.assertFalse((backup / name).exists())
+            self.assertEqual(verify_state_backup(backup)["status"], "valid")
+            self.assertFalse((output / "schedules" / "unrelated.txt").exists())
+            upgraded = LocalScheduleRunner(output, storage="sqlite")
+            self.assertEqual(upgraded.store.list_schedules(), runner.store.list_schedules())
+            self.assertEqual(upgraded.control_plane.list_connectors(), inventory)
+            self.assertEqual([doc["schedule"]["id"] for doc in upgraded.list_due_schedules("2100-01-01T00:00:00Z")],
+                             ["later"])
+
+    def test_upgrade_rejects_unsafe_workspace_files(self):
+        from skill2workflow.schedules import MAX_SCHEDULE_FILE_BYTES
+
+        for kind in ("linked directory", "invalid linked file", "dangling", "directory target", "replaced id", "oversized",
+                     "linked inventory", "non-UTF8 inventory", "overflow inventory", "NaN inventory"):
+            with self.subTest(kind=kind), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                source, output = root / "old", root / "new"
+                _populate_state(source, split=True)
+                directory, external = source / "schedules", root / "external"
+                external.mkdir()
+                if kind == "linked inventory":
+                    (external / "inventory").write_text("[]")
+                    (source / "connectors.json").symlink_to(external / "inventory")
+                elif kind == "non-UTF8 inventory":
+                    (source / "connectors.json").write_bytes("[]".encode("utf-16"))
+                elif kind in ("overflow inventory", "NaN inventory"):
+                    (source / "connectors.json").write_text("[1e400]" if kind == "overflow inventory" else "[NaN]")
+                elif kind == "linked directory":
+                    directory.symlink_to(external, target_is_directory=True)
+                else:
+                    directory.mkdir(exist_ok=True)
+                    path = directory / "planned.json"
+                    if kind == "dangling":
+                        path.symlink_to(external / "missing")
+                    elif kind == "directory target":
+                        path.symlink_to(external, target_is_directory=True)
+                    elif kind == "invalid linked file":
+                        (external / "fixture").write_text("private")
+                        path.symlink_to(external / "fixture")
+                    elif kind == "oversized":
+                        with path.open("wb") as stream:
+                            stream.truncate(MAX_SCHEDULE_FILE_BYTES + 1)
+                    else:
+                        path.write_text(json.dumps({"schedule": {"id": "other", "workflow_id": "workflow_upgrade",
+                                                                "version": "0.1.0", "run_at": "2099-01-01T00:00:00Z"}}))
+                with self.assertRaises(ValueError):
+                    upgrade_state(source, output, root / "backup")
+                self.assertFalse(output.exists())
+
+    def test_upgrade_materializes_linked_one_shot_without_rewriting_old_target(self):
+        from skill2workflow.persistence.json_exchange import export_json, import_json
+        from skill2workflow.schedules import LocalScheduleRunner
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, output = root / "old", root / "new"
+            _populate_state(source, split=True)
+            runner = LocalScheduleRunner(source, storage="sqlite")
+            link, target = source / "schedules" / "once.json", root / "original-target"
+            target.touch(mode=0o600)
+            link.symlink_to(os.path.relpath(target, link.parent))
+            runner.add_schedule({"schedule": {"id": "once", "workflow_id": "workflow_upgrade", "version": "0.1.0",
+                                              "run_at": "2000-01-01T00:00:00Z"}})
+            original = target.read_bytes()
+            self.assertEqual(runner.get_schedule("once")["schedule"]["status"], "pending")
+            upgrade_state(source, output, root / "backup")
+            copied = output / "schedules" / "once.json"
+            self.assertFalse(copied.is_symlink())
+            self.assertFalse(copied.samefile(target))
+            self.assertEqual(copied.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(copied.read_bytes(), original)
+            new_runner = LocalScheduleRunner(output, storage="sqlite")
+            new_runner.run_due("2001-01-01T00:00:00Z")
+            self.assertEqual(new_runner.get_schedule("once")["schedule"]["status"], "completed")
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.read_bytes(), original)
+
+            # File links are a local schedule compatibility rule. JSON interchange
+            # still denies linked files during both legacy import and export.
+            copied.unlink()
+            copied.symlink_to(target)
+            for operation, state, destination in ((import_json, source, root / "import"),
+                                                   (export_json, output, root / "export")):
+                with self.subTest(operation=operation.__name__), self.assertRaisesRegex(ValueError, "non-symlink"):
+                    operation(state, destination)
+                self.assertFalse(destination.exists())
+
+    def test_upgrade_rejects_a_schedule_link_switched_mid_read(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, output = root / "old", root / "new"
+            _populate_state(source, split=True)
+            schedule_dir = source / "schedules"
+            schedule_dir.mkdir()
+            link, target, replacement = schedule_dir / "once.json", root / "first", root / "second"
+            target.write_text(json.dumps({"schedule": {"id": "once", "workflow_id": "workflow_upgrade",
+                                                      "version": "0.1.0", "run_at": "2099-01-01T00:00:00Z"}}))
+            replacement.write_bytes(target.read_bytes())
+            link.symlink_to(target)
+            observed = target.stat()
+            read = os.read
+
+            def switch_target(fd, size):
+                data = read(fd, size)
+                if data and os.path.samestat(os.fstat(fd), observed):
+                    link.unlink()
+                    link.symlink_to(replacement)
+                return data
+
+            with patch("skill2workflow.security.safe_io.os.read", switch_target):
+                with self.assertRaisesRegex(ValueError, "schedule file changed while being read"):
+                    upgrade_state(source, output, root / "backup")
+            self.assertTrue(link.samefile(replacement))
+            self.assertFalse(output.exists())
+
+    def test_upgrade_excludes_scheduler_writers_while_reading_one_shot_files(self):
+        from skill2workflow.persistence import json_exchange
+        from skill2workflow.schedules import LocalScheduleRunner
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "old"
+            _populate_state(source, split=True)
+            LocalScheduleRunner(source, storage="sqlite").add_schedule({
+                "schedule": {"id": "once", "workflow_id": "workflow_upgrade", "version": "0.1.0",
+                             "run_at": "2099-01-01T00:00:00Z"},
+            })
+            read = json_exchange.read_stable_regular_file
+            blocked = []
+
+            def attempt_concurrent_writer(path, **options):
+                if options["label"] == "schedule file":
+                    with closing(sqlite3.connect(source / "scheduler.sqlite3", timeout=0)) as writer:
+                        with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
+                            writer.execute("begin immediate")
+                        blocked.append(True)
+                return read(path, **options)
+
+            with patch.object(json_exchange, "read_stable_regular_file", attempt_concurrent_writer):
+                upgrade_state(source, root / "new", root / "backup")
+            self.assertTrue(blocked)
+
     def test_upgrade_does_not_replace_destination_created_after_verification(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -369,7 +541,7 @@ class StateMigrationTests(TestCase):
             backup = root / "pre-upgrade-backup"
 
             with patch(
-                "skill2workflow.migration.create_state_backup",
+                "skill2workflow.migration._create_state_backup",
                 return_value={"state_layout_version": CURRENT_STATE_LAYOUT_VERSION},
             ):
                 with self.assertRaisesRegex(ValueError, "source layout changed"):

@@ -48,9 +48,9 @@ def regular_file_info(path, label, *, owner_only, dir_fd=None):
 def stable_descriptor(path, label, *, owner_only=True, dir_fd=None, max_bytes=None, oversized_message="", follow_links=False):
     """Pin a named file through a trusted parent and verify it again after use."""
     if follow_links:
-        if dir_fd is not None or owner_only:
+        if owner_only:
             raise ValueError("link following is only supported for public input paths")
-        before = Path(path).stat()
+        before = Path(path).stat() if dir_fd is None else os.stat(path, dir_fd=dir_fd)
         if not stat.S_ISREG(before.st_mode):
             raise ValueError(f"{label} must be a regular file")
     else:
@@ -72,7 +72,7 @@ def stable_descriptor(path, label, *, owner_only=True, dir_fd=None, max_bytes=No
         yield fd, before.st_size
         try:
             if dir_fd is not None:
-                after = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+                after = os.stat(path, dir_fd=dir_fd, follow_symlinks=follow_links)
             else:
                 after = Path(path).stat() if follow_links else Path(path).lstat()
         except OSError as exc:

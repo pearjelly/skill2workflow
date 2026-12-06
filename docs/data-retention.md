@@ -79,8 +79,10 @@ PYTHONPATH=src python3 -m skill2workflow.cli state-retention-apply \
 The apply path is copy-on-write:
 
 1. Revalidate the current layout and stopped-service boundary.
-2. Create and verify a private temporary backup while locking all three databases.
-3. Restore that snapshot into private staging.
+2. Create and verify a private temporary backup under the database write locks. Capture
+   any local one-shot schedules and the optional connector inventory under the same locks.
+3. Restore the snapshot and the validated local files into private staging, preserving
+   the original file bytes and an explicitly empty connector inventory.
 4. Recompute eligibility against the exact snapshot.
 5. Enable SQLite `secure_delete`, delete the fixed eligible rows, and run `VACUUM` on all three databases so removed payload bytes do not remain in the published database pages.
 6. Rebuild the retained SQLite audit chain after intentional audit-row deletion, then verify table layouts, integrity, workflow artifact checksums, marker, and empty lease state through a second private backup.

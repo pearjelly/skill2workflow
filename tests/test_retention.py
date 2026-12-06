@@ -28,6 +28,33 @@ from skill2workflow.state_layout import database_names, inspect_state_layout, ru
 
 
 class StateRetentionTests(StateWorkspaceTestCase):
+    def test_copy_preserves_pending_one_shot_and_explicit_empty_connector_inventory(self):
+        from skill2workflow.schedules import LocalScheduleRunner
+        for split in (False, True):
+            with self.subTest(split=split):
+                source, retained = self.root / f"source-{split}", self.root / f"retained-{split}"
+                if split:
+                    write_state_layout_marker(source, layout=SPLIT_STATE_LAYOUT_VERSION)
+                runner = LocalScheduleRunner(source)
+                definition = runner.add_schedule({"schedule": {"id": "once", "workflow_id": "wf", "version": "1",
+                                                               "run_at": "2099-01-01T00:00:00Z"},
+                                                  "trigger": {"input": {"memo": "private-future-input"}}})
+                (source / "connectors.json").write_bytes(b"[]\n")
+                before = {name: (source / name).read_bytes() for name in ("schedules/once.json", "connectors.json")}
+                self.assertEqual(runner.control_plane.list_connectors(), [])
+                result = apply_state_retention(source, retained, _policy())
+                self.assertEqual(result["status"], "retained_copy_created")
+                self.assertNotIn("private-future-input", json.dumps(result))
+                for name, original in before.items():
+                    with self.subTest(member=name):
+                        self.assertTrue((retained / name).is_file(), name)
+                        self.assertEqual((retained / name).read_bytes(), original)
+                        self.assertEqual((source / name).read_bytes(), original)
+                reopened = LocalScheduleRunner(retained)
+                self.assertEqual([row["schedule"]["id"] for row in reopened.store.list_schedules()], ["once"])
+                self.assertEqual(reopened.get_schedule("once"), definition)
+                self.assertEqual(reopened.control_plane.list_connectors(), [])
+
     def test_apply_does_not_replace_destination_created_after_verification(self):
         root = self.root
         source, output = root / "source", root / "retained"

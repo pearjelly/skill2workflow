@@ -25,6 +25,7 @@ from ._json_values import canonical_json_checksum
 from ._directory_publish import publish_directory, staged_directory
 from ._sqlite_access import SQLiteRuntimeConnections, sqlite_connection, sqlite_mode_guard
 from .backup import (
+    _create_state_backup,
     create_state_backup,
     inspect_state_backup_readiness,
     restore_state_backup,
@@ -181,13 +182,23 @@ def apply_state_retention(
     if output.is_relative_to(source):
         raise ValueError("retention output directory must be outside the source state")
 
+    from .persistence.json_exchange import copy_workspace_files
+
     with staged_directory(output, "retention-") as staging_root:
         source_backup = staging_root / "source-backup"
         retained = staging_root / "retained-state"
         verification_backup = staging_root / "verification-backup"
-        snapshot = create_state_backup(source, source_backup, now_epoch=now_epoch)
+        # Local one-shot definitions and connector inventory live outside the v0.1 backup.
+        workspace_files = staging_root / "workspace-files"
+        workspace_files.mkdir(mode=0o700)
+        snapshot = _create_state_backup(
+            source, source_backup, now_epoch=now_epoch,
+            capture_locked=lambda: copy_workspace_files(source, workspace_files, preserve_bytes=True),
+        )
         _require_retention_layout(snapshot["state_layout_version"])
         restore_state_backup(source_backup, retained)
+        for member in workspace_files.iterdir():
+            member.rename(retained / member.name)
         snapshot_plan = _retention_plan(retained, normalized, now_epoch)
         counts = _purge_retained_copy(
             retained,

@@ -2,28 +2,32 @@
 
 import hashlib
 import json
+import math
 import os
 import re
-from contextlib import closing, contextmanager
+import stat
+from contextlib import closing, contextmanager, ExitStack
 from pathlib import Path
 
 from . import schema, snapshot_shapes
 from .._directory_publish import publish_directory, staged_directory
 from ..models import is_local_run_id
 from .._sqlite_access import sqlite_connection
-from .._json_values import unique_json_object
+from .._json_values import reject_constant, unique_json_object
 from ..artifact_io import encode_workflow_artifact, read_workflow_artifact
 from ..backup import create_state_backup, _validate_runtime_state
 from ..domain.backup import workflow_artifact_path
 from ..control_plane import LocalControlPlane, _safe_artifact_reference
 from ..schedules import MAX_SCHEDULE_FILE_BYTES, RecurringScheduleStore, normalize_schedule_definition
-from ..security.safe_io import read_stable_regular_file, stable_descriptor
+from ..security.safe_io import file_identity, read_stable_regular_file, stable_descriptor
 from ..state_layout import CURRENT_STATE_LAYOUT_VERSION, UNIFIED_DATABASE
 from ..storage import (MAX_JSON_CONTROL_INDEX_BYTES, MAX_JSON_RUN_STATE_BYTES, MAX_AUDIT_EVENT_BYTES,
                        _decode_audit_event, _retention_links, upgrade_run_checkpoints, validate_run_checkpoints)
 
 FORMAT = "skill2workflow-json-exchange-1"
 MAX_LINE = 32 * 1024 * 1024
+_DIRECTORY_FDS = (os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd and os.listdir in os.supports_fd
+                  and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"))
 FILE = "state.jsonl"
 
 
@@ -74,8 +78,8 @@ def export_json(source, destination):
                 if not _safe_artifact_reference(relative):
                     raise ValueError("invalid workflow artifact reference")
                 write(["artifact", relative, read_workflow_artifact(sealed/relative)])
-            for record in _file_records(root):
-                write(record)
+            for kind, key, raw in _file_records(root):
+                write([kind, key, json.loads(raw, object_pairs_hook=unique_json_object)])
             sink.write(json.dumps(["end", digest.hexdigest()]).encode()+b"\n")
         (stage/FILE).chmod(0o600)
     return {"status": "exported", "format": FORMAT}
@@ -185,22 +189,74 @@ def legacy_audit_events(handle):
             yield _decode_audit_event(line)
 
 
-def _file_records(root):
-    schedules = root / "schedules"
-    if schedules.is_symlink():
-        raise ValueError("unsafe schedule directory")
-    for path in sorted(schedules.glob("*.json")):
-        raw = read_stable_regular_file(path, label="schedule file", max_bytes=MAX_SCHEDULE_FILE_BYTES,
-                                       oversized_message="schedule exceeds size limit", owner_only=False)
-        yield ["schedule", path.stem, json.loads(raw, object_pairs_hook=unique_json_object)]
-    path = root / "connectors.json"
-    if path.exists() or path.is_symlink():
-        raw = read_stable_regular_file(path, label="connector inventory", max_bytes=MAX_LINE,
+def _file_records(root, *, follow_schedule_links=False):
+    with ExitStack() as stack:
+        directory = schedule_fd = None
+        if _DIRECTORY_FDS:
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            directory = os.open(root, flags)
+            stack.callback(os.close, directory)
+        schedules = root / "schedules"
+        try:
+            before = schedules.lstat()
+        except FileNotFoundError:
+            before = None
+        if before is not None:
+            if not stat.S_ISDIR(before.st_mode):
+                raise ValueError("unsafe schedule directory")
+            if directory is not None:
+                schedule_fd = os.open("schedules", flags, dir_fd=directory)
+                stack.callback(os.close, schedule_fd)
+                if file_identity(os.fstat(schedule_fd)) != file_identity(before):
+                    raise ValueError("schedule directory changed during snapshot")
+            for name in sorted(os.listdir(schedules if schedule_fd is None else schedule_fd)):
+                if name.endswith(".json"):
+                    path = schedules / name if schedule_fd is None else name
+                    raw = read_stable_regular_file(path, dir_fd=schedule_fd, label="schedule file",
+                                                   max_bytes=MAX_SCHEDULE_FILE_BYTES,
+                                                   oversized_message="schedule exceeds size limit", owner_only=False,
+                                                   follow_links=follow_schedule_links)
+                    yield "schedule", name[:-5], raw
+            if file_identity(schedules.lstat()) != file_identity(before):
+                raise ValueError("schedule directory changed during snapshot")
+        path = root / "connectors.json" if directory is None else "connectors.json"
+        try:
+            os.stat(path, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        raw = read_stable_regular_file(path, dir_fd=directory, label="connector inventory", max_bytes=MAX_LINE,
                                        oversized_message="connector inventory exceeds size limit", owner_only=False)
-        yield ["connectors", "connectors.json", json.loads(raw, object_pairs_hook=unique_json_object)]
+        yield "connectors", "connectors.json", raw
 
 
-def _restore_file(stage, kind, key, document):
+def _finite_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+def copy_workspace_files(root, stage, *, preserve_bytes=False):
+    """Restore local schedules and connector inventory into a private staging directory.
+
+    Byte-preserving SQLite copies materialize supported one-shot links. JSON
+    interchange reads plain files and writes their normalized representations.
+    """
+    for kind, key, raw in _file_records(root, follow_schedule_links=preserve_bytes):
+        if preserve_bytes:
+            # Runtime readers open persisted JSON as UTF-8. Parse once and check
+            # finite values because copying the original skips the JSON encoder.
+            try:
+                document = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json_object,
+                                      parse_float=_finite_float, parse_constant=reject_constant)
+            except (ValueError, RecursionError):
+                raise ValueError(f"invalid {kind} document") from None
+        else:
+            document = json.loads(raw, object_pairs_hook=unique_json_object)
+        _restore_file(stage, kind, key, document, raw=raw if preserve_bytes else None)
+
+
+def _restore_file(stage, kind, key, document, *, raw=None):
     if kind == "schedule":
         document = normalize_schedule_definition(document, persisted=True)
         if document["schedule"]["id"] != key:
@@ -213,7 +269,7 @@ def _restore_file(stage, kind, key, document):
     else:
         raise ValueError("invalid connector inventory")
     with path.open("xb") as output:
-        output.write(json.dumps(document, ensure_ascii=False, allow_nan=False).encode())
+        output.write(raw if raw is not None else json.dumps(document, ensure_ascii=False, allow_nan=False).encode())
     path.chmod(0o600)
 
 
@@ -250,8 +306,7 @@ def _restore_legacy(root, stage, control):
         if (runs/(path.stem+".cancel")).exists():
             if state.get("status") not in ("completed","failed","cancelled","interrupted"):
                 control.executor.store.request_cancellation(path.stem)
-    for kind, key, value in _file_records(root):
-        _restore_file(stage, kind, key, value)
+    copy_workspace_files(root, stage)
     if audit.is_file():
         with stable_descriptor(audit, "legacy audit", owner_only=False) as (fd, _), os.fdopen(os.dup(fd), encoding="utf-8") as handle:
             for event in legacy_audit_events(handle):

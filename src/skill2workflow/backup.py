@@ -196,6 +196,10 @@ def create_state_backup(
 ) -> Dict[str, object]:
     """Create one verified owner-only snapshot while all SQLite writers are locked."""
 
+    return _create_state_backup(state_dir, output_dir, now_epoch, online=online)
+
+
+def _create_state_backup(state_dir, output_dir, now_epoch=None, *, online=False, capture_locked=None):
     source, source_layout, source_databases = _backup_source(state_dir)
     if online and source_layout != CURRENT_STATE_LAYOUT_VERSION:
         raise ValueError("online backup requires a unified SQLite state layout")
@@ -239,6 +243,8 @@ def create_state_backup(
             if source_layout in VERSIONED_LAYOUTS:
                 _write_private_member(staging, STATE_LAYOUT_MARKER, read_state_layout_marker_bytes(source / STATE_LAYOUT_MARKER))
                 members[STATE_LAYOUT_MARKER] = "state_layout"
+            if capture_locked is not None:
+                capture_locked()
             for database, identity in source_databases.items():
                 _require_source_database_identity(source / database, identity)
             if inspect_state_layout(source) != source_layout:
