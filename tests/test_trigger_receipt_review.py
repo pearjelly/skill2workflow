@@ -74,6 +74,18 @@ class TriggerReceiptReviewTests(TestCase):
                 self.assertEqual(control.list_audit_events(), before)
                 self.assertEqual(len(control.list_runs()), 2)
 
+    def test_matching_replay_decodes_the_stored_receipt_once(self):
+        with TemporaryDirectory() as tmp:
+            control = published_control(Path(tmp), _workflow())
+            request = {"workflow_id": WORKFLOW, "version": VERSION, "idempotency_key": "replay"}
+            expected = control.trigger_workflow(request)
+            raw = control.store.lookup_trigger_idempotency(WORKFLOW, VERSION, "replay")["response_json"]
+            for read in (control.lookup_trigger_receipt, control.trigger_workflow):
+                with self.subTest(method=read.__name__), patch.object(json, "loads", wraps=json.loads) as loads:
+                    self.assertEqual(read(request), expected)
+                    self.assertEqual(sum(call.args[0] == raw for call in loads.call_args_list), 1)
+            control.close()
+
     def test_missing_pending_conflicting_and_corrupt_records_do_not_claim_or_run(self):
         with TemporaryDirectory() as tmp:
             config = _service_config(Path(tmp))
@@ -101,7 +113,7 @@ class TriggerReceiptReviewTests(TestCase):
                     patch.object(LocalControlPlane, '_execute_trigger', side_effect=AssertionError('execute')):
                 for key, value, status in (('missing', INPUT, 404), ('pending', INPUT, 409),
                                           ('pending', {'term': 'different'}, 409), ('corrupt', INPUT, 409),
-                                          ('duplicate', INPUT, 409)):
+                                          ('duplicate', INPUT, 409), ('duplicate', {'term': 'changed'}, 409)):
                     with self.subTest(key=key, value=value):
                         actual, cache, response = _receipt(address, body=_request(key, value))
                         self.assertEqual((actual, cache), (status, 'no-store'))
@@ -109,6 +121,10 @@ class TriggerReceiptReviewTests(TestCase):
                         self.assertNotIn(INPUT['term'], response['error'])
                         self.assertNotIn('new key', response['error'])
                         self.assertNotIn('private', response['error'])
+                        if key == 'duplicate':
+                            self.assertEqual(response['error'], 'trigger receipt cannot be confirmed')
+                            with self.assertRaisesRegex(ValueError, 'unresolved' if value == INPUT else 'conflicts'):
+                                control.lookup_trigger_receipt({**trigger, "idempotency_key": key, "input": value})
             self.assertIsNone(control.store.lookup_trigger_idempotency(WORKFLOW, VERSION, 'missing'))
             self.assertEqual(control.store.lookup_trigger_idempotency(WORKFLOW, VERSION, 'pending')['status'], 'pending')
             self.assertEqual(control.list_runs(), [])

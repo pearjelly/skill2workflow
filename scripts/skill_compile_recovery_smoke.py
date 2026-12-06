@@ -3,14 +3,15 @@
 import argparse
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 
 if __package__:
+    from .skill2workflow_testing.service import SmokeCLI
     from .workspace_smoke import command_environment, running_workspace, WorkspaceReview
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from skill2workflow_testing.service import SmokeCLI
     from workspace_smoke import command_environment, running_workspace, WorkspaceReview
 
 
@@ -38,6 +39,7 @@ def qualify(executable=None, browser_module_tests=False):
     diagnostics = legacy = cli = 0
     with tempfile.TemporaryDirectory(prefix='s2w-compile-recovery-') as temporary, running_workspace(command, environment, temporary) as port:
         directory = Path(temporary)
+        console = SmokeCLI(command, directory, environment)
         review = WorkspaceReview(port, '/api/v1/skill-compiles')
 
         def refusal(source, flag=True, version=None, *, code=None, line=None):
@@ -112,7 +114,7 @@ def qualify(executable=None, browser_module_tests=False):
 
         def check_command(arguments, expected):
             nonlocal cli
-            result = subprocess.run(command + arguments, cwd=directory, env=environment, capture_output=True, text=True, timeout=10)
+            result = console.run(*arguments)
             if expected:
                 if (result.returncode != 1 or result.stdout or any(item not in result.stderr for item in expected)
                         or any(item in result.stderr for item in ('private-value-canary', str(directory),

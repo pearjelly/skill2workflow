@@ -102,30 +102,24 @@ def trigger_request_fingerprint(trigger: Trigger) -> str:
     })
 
 
+def _trigger_metadata(trigger, *, source_key="source", **scope):
+    keys = trigger.get("input_keys")
+    return {"trigger_id": str(trigger.get("trigger_id", "")), **scope,
+            source_key: str(trigger.get("source", "local")),
+            "idempotency_key": str(trigger.get("idempotency_key", "")),
+            "input_keys": list(keys) if isinstance(keys, list) else []}
+
+
 def trigger_audit_fields(trigger: Trigger) -> Dict[str, object]:
     """Return compact trigger metadata suitable for control-plane audit events."""
-
-    return {
-        "trigger_id": str(trigger.get("trigger_id", "")),
-        "trigger_source": str(trigger.get("source", "local")),
-        "idempotency_key": str(trigger.get("idempotency_key", "")),
-        "input_keys": list(trigger.get("input_keys", [])) if isinstance(trigger.get("input_keys"), list) else [],
-    }
+    return _trigger_metadata(trigger, source_key="trigger_source")
 
 
 def trigger_response(trigger: Trigger, state: Dict[str, object]) -> Dict[str, object]:
     """Return a compact response for a triggered published run."""
-
-    return {
-        "trigger_id": str(trigger.get("trigger_id", "")),
-        "workflow_id": str(trigger.get("workflow_id", "")),
-        "workflow_version": str(trigger.get("version", "")),
-        "run_id": str(state.get("run_id", "")),
-        "run_status": str(state.get("status", "")),
-        "source": str(trigger.get("source", "local")),
-        "idempotency_key": str(trigger.get("idempotency_key", "")),
-        "input_keys": list(trigger.get("input_keys", [])) if isinstance(trigger.get("input_keys"), list) else [],
-    }
+    return _trigger_metadata(trigger, workflow_id=str(trigger.get("workflow_id", "")),
+                             workflow_version=str(trigger.get("version", "")),
+                             run_id=str(state.get("run_id", "")), run_status=str(state.get("status", "")))
 
 
 def valid_trigger_run_review(report: object, workflow_id=None) -> bool:
@@ -182,21 +176,13 @@ def trigger_run_context(trigger: Trigger) -> Dict[str, object]:
     """Return durable run context derived from a normalized trigger."""
 
     return {
-        "trigger": {
-            "trigger_id": str(trigger.get("trigger_id", "")),
-            "source": str(trigger.get("source", "local")),
-            "idempotency_key": str(trigger.get("idempotency_key", "")),
-            "input_keys": list(trigger.get("input_keys", [])) if isinstance(trigger.get("input_keys"), list) else [],
-        },
+        "trigger": _trigger_metadata(trigger),
         "input": copy.deepcopy(trigger.get("input", {})) if isinstance(trigger.get("input"), dict) else {},
     }
 
 
 def _required_text(request: Dict[str, object], key: str) -> str:
-    value = request.get(key)
-    if value is None:
-        raise ValueError(f"{key} is required")
-    text = _utf8_text(value, key)
+    text = _optional_text(request, key)
     if text.strip() == "":
         raise ValueError(f"{key} is required")
     return text

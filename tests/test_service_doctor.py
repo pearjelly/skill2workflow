@@ -1,12 +1,10 @@
 import json
 import socket
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 from tests.support.deployment import bootstrapped_config
-from skill2workflow.cli import main
 from tests.support.state import StateWorkspaceTestCase
 from tests.support.smoke import check_workspace_smoke
 from skill2workflow.service import RuntimeService, _RuntimeListener, load_service_config
@@ -15,7 +13,24 @@ from skill2workflow.service_doctor import diagnose_service
 from tests.support.cli import invoke_cli
 
 
+@contextmanager
+def occupied_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        yield listener.getsockname()[1]
+
+
 class ServiceDoctorTests(StateWorkspaceTestCase):
+    def read_only_diagnosis(self, root, path, **options):
+        before = _workspace_snapshot(root)
+        report = diagnose_service(path, **options)
+        self.assertEqual(_workspace_snapshot(root), before)
+        return report
+
+    def assert_check(self, actual, kind, status, code):
+        self.assertEqual(actual, {"id": kind, "status": status, "code": code})
+
     def test_lark_tenant_descriptor_doctor_stays_local_and_does_not_exchange(self):
         root = self.root / "runtime"
         config_path = bootstrapped_config(
@@ -27,14 +42,11 @@ class ServiceDoctorTests(StateWorkspaceTestCase):
         secret = root / "secrets" / "connectors" / "lark_app_secret"
         secret.write_text("private-app-secret", encoding="utf-8")
         secret.chmod(0o600)
-        before = _workspace_snapshot(root)
         with patch("skill2workflow.credentials.request_bytes") as exchange:
-            result = diagnose_service(config_path)
-        after = _workspace_snapshot(root)
+            result = self.read_only_diagnosis(root, config_path)
 
         self.assertEqual(result["status"], "ready")
         exchange.assert_not_called()
-        self.assertEqual(before, after)
 
     def test_doctor_checks_tenant_startup_policy_without_opening_its_database(self):
         root = self.root
@@ -70,9 +82,7 @@ class ServiceDoctorTests(StateWorkspaceTestCase):
                     del access["keys"]
                     workspace["state_dir"] = str(root / "absent")
                 policy.write_text(json.dumps(access))
-                before = _workspace_snapshot(root)
-                report = diagnose_service(path, check_bind=False)
-                self.assertEqual(_workspace_snapshot(root), before)
+                report = self.read_only_diagnosis(root, path, check_bind=False)
                 self.assertEqual(report["status"], "not_ready")
                 self.assertEqual([c["id"] for c in report["checks"] if c["status"] == "failed"], [failed])
                 self.assertNotIn(str(root), json.dumps(report))
@@ -86,11 +96,7 @@ class ServiceDoctorTests(StateWorkspaceTestCase):
         )
 
         self.assertEqual(result["status"], "ready")
-        self.assertEqual(result["checks"][-1], {
-            "id": "bind",
-            "status": "skipped",
-            "code": "running_service",
-        })
+        self.assert_check(result["checks"][-1], "bind", "skipped", "running_service")
         self.assertTrue(
             all(check["status"] == "passed" for check in result["checks"][:-1])
         )
@@ -103,11 +109,7 @@ class ServiceDoctorTests(StateWorkspaceTestCase):
             port=0,
             token_factory=lambda: token,
         )
-        before = _workspace_snapshot(root)
-
-        result = diagnose_service(config_path)
-
-        after = _workspace_snapshot(root)
+        result = self.read_only_diagnosis(root, config_path)
 
         self.assertEqual(result["status"], "ready")
         self.assertEqual(result["schema_version"], "skill2workflow-service-doctor-result-0.1.0")
@@ -117,33 +119,18 @@ class ServiceDoctorTests(StateWorkspaceTestCase):
         )
         self.assertTrue(all(check["status"] == "passed" for check in result["checks"]))
         self.assertNotIn(token, json.dumps(result))
-        self.assertEqual(before, after)
 
     def test_unsafe_credential_directory_and_busy_port_fail_independently(self):
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
-        port = listener.getsockname()[1]
         root = self.root / "runtime"
-        config_path = bootstrapped_config(root, port=port)
-        (root / "secrets" / "connectors").chmod(0o755)
-        try:
+        with occupied_port() as port:
+            config_path = bootstrapped_config(root, port=port)
+            (root / "secrets" / "connectors").chmod(0o755)
             result = diagnose_service(config_path)
-        finally:
-            listener.close()
 
         checks = {check["id"]: check for check in result["checks"]}
         self.assertEqual(result["status"], "not_ready")
-        self.assertEqual(checks["credentials"], {
-            "id": "credentials",
-            "status": "failed",
-            "code": "unsafe_permissions",
-        })
-        self.assertEqual(checks["bind"], {
-            "id": "bind",
-            "status": "failed",
-            "code": "address_unavailable",
-        })
+        self.assert_check(checks["credentials"], "credentials", "failed", "unsafe_permissions")
+        self.assert_check(checks["bind"], "bind", "failed", "address_unavailable")
         self.assertEqual(checks["auth"]["status"], "passed")
         self.assertEqual(checks["state"]["status"], "passed")
 
@@ -168,9 +155,7 @@ class ServiceDoctorTests(StateWorkspaceTestCase):
         report = diagnose_service(config_file)
         with _RuntimeListener("localhost", port).socket as restarted:
             self.assertEqual(restarted.getsockname(), (host, port))
-        self.assertEqual(report["checks"][-1], {
-            "id": "bind", "status": "passed", "code": "address_available",
-        })
+        self.assert_check(report["checks"][-1], "bind", "passed", "address_available")
         self.assertEqual(_workspace_snapshot(root), before)
 
     def test_bind_check_detects_listen_failure_and_closes_the_socket(self):
@@ -186,19 +171,15 @@ class ServiceDoctorTests(StateWorkspaceTestCase):
                 patch.object(socket, "create_server", wraps=socket.create_server) as create:
             report = diagnose_service(config_path)
         create.assert_called_once_with(("127.0.0.1", 0), family=socket.AF_INET)
-        self.assertEqual(report["checks"][-1], {
-            "id": "bind", "status": "failed", "code": "address_unavailable",
-        })
+        self.assert_check(report["checks"][-1], "bind", "failed", "address_unavailable")
         self.assertEqual([sock.fileno() for sock in bound], [-1])
         self.assertNotIn("private listener failure", json.dumps(report))
 
     def test_text_doctor_has_fixed_guidance_and_the_same_exit_as_json(self):
         root = self.root / "private-workspace-canary"
         token = "private-token-canary-0123456789abcdef"
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-            listener.bind(("127.0.0.1", 0))
-            listener.listen(1)
-            initialized = initialize_service_workspace(root, port=listener.getsockname()[1], token_factory=lambda: token)
+        with occupied_port() as port:
+            initialized = initialize_service_workspace(root, port=port, token_factory=lambda: token)
             config_file = initialized["config_file"]
             (root / "secrets" / "connectors").chmod(0o755)
             before = _workspace_snapshot(root)
@@ -216,8 +197,7 @@ class ServiceDoctorTests(StateWorkspaceTestCase):
             self.assertEqual(_workspace_snapshot(root), before)
 
         (root / "secrets" / "connectors").chmod(0o700)
-        status, text, stderr = _doctor_cli(config_file, "--format", "text")
-        self.assertEqual((status, stderr), (0, ""))
+        text = _doctor_cli(config_file, "--format", "text").checked_stdout(self)
         self.assertEqual(text.splitlines()[0], "Service pre-start checks: READY")
         self.assertIn("initializable", text)
         self.assertIn("does not reserve", text)
@@ -225,8 +205,7 @@ class ServiceDoctorTests(StateWorkspaceTestCase):
     def test_text_doctor_explains_skipped_checks_without_echoing_invalid_config(self):
         config_file = self.root / "private-config-canary.json"
         config_file.write_text('{"private-value-canary": true}', encoding="utf-8")
-        status, text, stderr = _doctor_cli(str(config_file), "--format", "text")
-        self.assertEqual((status, stderr), (1, ""))
+        text = _doctor_cli(str(config_file), "--format", "text").checked_stdout(self, status=1)
         self.assertIn("Service pre-start checks: NOT READY", text)
         self.assertIn("Configuration [invalid]", text)
         self.assertEqual(text.count("[blocked_by_config]"), 4)
@@ -235,17 +214,10 @@ class ServiceDoctorTests(StateWorkspaceTestCase):
     def test_invalid_config_returns_machine_readable_failure_and_skips_dependents(self):
         config = self.root / "service.json"
         config.write_text("{}", encoding="utf-8")
-        exit_code, stdout, stderr = invoke_cli("service-doctor", "--config", str(config))
-
+        stdout = invoke_cli("service-doctor", "--config", config).checked_stdout(self, status=1)
         result = json.loads(stdout)
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stderr, "")
         self.assertEqual(result["status"], "not_ready")
-        self.assertEqual(result["checks"][0], {
-            "id": "config",
-            "status": "failed",
-            "code": "invalid",
-        })
+        self.assert_check(result["checks"][0], "config", "failed", "invalid")
         self.assertTrue(
             all(check["status"] == "skipped" for check in result["checks"][1:])
         )
@@ -272,16 +244,8 @@ class ServiceDoctorTests(StateWorkspaceTestCase):
         corrupt_checks = {check["id"]: check for check in corrupt["checks"]}
         socket_checks = {check["id"]: check for check in no_socket["checks"]}
         self.assertEqual(corrupt["status"], "not_ready")
-        self.assertEqual(corrupt_checks["state"], {
-            "id": "state",
-            "status": "failed",
-            "code": "invalid",
-        })
-        self.assertEqual(socket_checks["bind"], {
-            "id": "bind",
-            "status": "failed",
-            "code": "address_unavailable",
-        })
+        self.assert_check(corrupt_checks["state"], "state", "failed", "invalid")
+        self.assert_check(socket_checks["bind"], "bind", "failed", "address_unavailable")
 
     def test_doctor_refuses_a_different_layout_from_the_one_it_admitted(self):
         from skill2workflow import service
@@ -306,7 +270,7 @@ class ServiceDoctorTests(StateWorkspaceTestCase):
 
         with patch.object(service, "inspect_state_backup_readiness", side_effect=cutover):
             report = diagnose_service(cfg, check_bind=False)
-        self.assertEqual(report["checks"][3], {"id": "state", "status": "failed", "code": "invalid"})
+        self.assert_check(report["checks"][3], "state", "failed", "invalid")
         self.assertEqual(diagnose_service(cfg, check_bind=False)["status"], "ready")
 
     def test_real_process_smoke_proves_read_only_failure_diagnostics(self):
@@ -330,10 +294,4 @@ def _workspace_snapshot(root: Path):
 
 
 def _doctor_cli(config_file, *flags):
-    stdout, stderr = StringIO(), StringIO()
-    with redirect_stdout(stdout), redirect_stderr(stderr):
-        try:
-            status = main(["service-doctor", "--config", config_file, *flags])
-        except SystemExit as error:
-            status = error.code
-    return status, stdout.getvalue(), stderr.getvalue()
+    return invoke_cli("service-doctor", "--config", config_file, *flags, capture_usage=True)

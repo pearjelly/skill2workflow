@@ -26,6 +26,7 @@ if __package__ in (None, ""):
 from scripts.skill2workflow_testing._smoke_workspace import WORKSPACE_MARKERS, smoke_workspace_session
 from scripts.skill2workflow_testing.process import process_groups_available as _process_group_available
 from scripts.skill2workflow_testing.process import remaining_budget, stop_owned_group
+from scripts.skill2workflow_testing.service import source_environment
 
 EVIDENCE_SCHEMA_VERSION = "skill2workflow-production-baseline-evidence-0.1.0"
 _WORKSPACE_KIND = 'production-baseline'
@@ -244,10 +245,7 @@ def _run_command(
         if not math.isfinite(shared_deadline):
             return 124, True
         deadline = min(deadline, shared_deadline)
-    environment = dict(os.environ)
-    source_path = str(cwd / "src")
-    existing = environment.get("PYTHONPATH")
-    environment["PYTHONPATH"] = source_path if not existing else f"{source_path}{os.pathsep}{existing}"
+    environment = source_environment(cwd)
     if time.monotonic() >= deadline:
         return 124, True
     process = subprocess.Popen(

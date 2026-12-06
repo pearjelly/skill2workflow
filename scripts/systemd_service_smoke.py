@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shutil
 import stat
 import subprocess
@@ -20,9 +19,7 @@ if str(SRC_ROOT) not in sys.path:
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts.skill2workflow_testing.service import (
-    available_port as _available_port,
-)
+from scripts.skill2workflow_testing.service import available_port, run_source_cli
 from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
 
 
@@ -47,46 +44,19 @@ def main(argv=None) -> int:
 
 
 def _run_in_workspace(work_dir: Path, *, verify: bool) -> dict:
-    port = _available_port()
+    port = available_port()
     workspace = work_dir / "workspace"
     executable = _write_wrapper(work_dir / "bin" / "skill2workflow")
-    initialized = _run_cli(
-        "service-init",
-        "--root",
-        str(workspace),
-        "--port",
-        str(port),
-    )
+    initialized = _run_cli("service-init", "--root", workspace, "--port", port)
     config_file = Path(initialized["config_file"])
     token = Path(initialized["token_file"]).read_text(encoding="utf-8").strip()
     unit_file = work_dir / "skill2workflow-team-a.service"
     service_user = "root" if verify else "skill2workflow"
-    generated = _run_cli(
-        "systemd-unit",
-        "--config",
-        str(config_file),
-        "--output",
-        str(unit_file),
-        "--service-user",
-        service_user,
-        "--service-group",
-        service_user,
-        "--executable",
-        str(executable),
-    )
+    unit_args = ("systemd-unit", "--config", config_file, "--output", unit_file, "--service-user", service_user)
+    generated = _run_cli(*unit_args, "--service-group", service_user, "--executable", executable)
     unit = unit_file.read_text(encoding="utf-8")
-    doctor = _run_cli("service-doctor", "--config", str(config_file))
-    duplicate = _run_cli_process(
-        "systemd-unit",
-        "--config",
-        str(config_file),
-        "--output",
-        str(unit_file),
-        "--service-user",
-        service_user,
-        "--executable",
-        str(executable),
-    )
+    doctor = _run_cli("service-doctor", "--config", config_file)
+    duplicate = run_source_cli(*unit_args, "--executable", executable)
 
     systemd_verification = None
     if verify:
@@ -150,25 +120,10 @@ def _write_wrapper(path: Path) -> Path:
 
 
 def _run_cli(*arguments):
-    process = _run_cli_process(*arguments)
+    process = run_source_cli(*arguments)
     if process.returncode != 0 or process.stderr:
         raise RuntimeError("skill2workflow CLI command failed")
     return json.loads(process.stdout)
-
-
-def _run_cli_process(*arguments):
-    environment = dict(os.environ)
-    source = str(REPO_ROOT / "src")
-    existing = environment.get("PYTHONPATH")
-    environment["PYTHONPATH"] = source if not existing else source + os.pathsep + existing
-    return subprocess.run(
-        [sys.executable, "-m", "skill2workflow.cli", *arguments],
-        cwd=REPO_ROOT,
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
 
 
 def _verify_systemd_unit(unit_file: Path):

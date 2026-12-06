@@ -20,7 +20,7 @@ from typing import Callable, Dict, List, Optional, Tuple, get_args
 from .persistence import delegate_query
 from .persistence.windows import validate_limit
 from ._gate_evidence import latest_marker
-from ._json_values import is_sha256, unique_json_object
+from ._json_values import is_sha256
 from .domain.api import StoredTriggerReceipt
 from ._deadlines import DEADLINES
 from ._visit_limit import VISIT_LIMIT_CODE
@@ -126,7 +126,7 @@ def _replay_trigger_claim(claim: Dict[str, object], fingerprint: str, trigger: D
     if str(claim.get("status", "")) != "completed":
         raise TriggerIdempotencyError("unresolved")
     try:
-        cached = json.loads(claim["response_json"], object_pairs_hook=unique_json_object)
+        cached = claim["receipt"]
         StoredTriggerReceipt.model_validate(cached)
         if not all(value.encode("utf-8") for value in cached.values() if isinstance(value, str)):
             raise ValueError("empty receipt field")
@@ -265,12 +265,8 @@ class LocalControlPlane:
         """Point a stable alias at one version with an optional CAS guard."""
 
         normalized_alias = _normalize_workflow_alias(alias)
-        target = dict(self._workflow_record(workflow_id, version))
-        if target.get("status") != "published":
-            raise ValueError(f"workflow version is not published: {workflow_id}@{version}")
-        # Verify before changing alias metadata so a corrupted release cannot
-        # become reachable through a stable production target.
-        self._read_recorded_workflow(target, workflow_id, version)
+        # Verify the immutable target before making it reachable through this alias.
+        self._checked_workflow(workflow_id, version, trigger=None)
         return self.store.promote_workflow_alias(
             workflow_id,
             version,
@@ -557,8 +553,8 @@ class LocalControlPlane:
     def _trigger_claim_receipt(self, trigger, fingerprint, *, reserve=False):
         key = _trigger_key(trigger)
         try:
-            claim = (self.store.claim_trigger_idempotency(*key, fingerprint) if reserve
-                     else self.store.lookup_trigger_idempotency(*key))
+            claim = (self.store.claim_trigger_idempotency(*key, fingerprint, for_replay=True) if reserve
+                     else self.store.lookup_trigger_idempotency(*key, for_replay=True))
         except (TypeError, ValueError, RecursionError) as error:
             raise TriggerIdempotencyError("unresolved") from error
         if claim is None:
@@ -587,11 +583,7 @@ class LocalControlPlane:
         if not idempotency_key:
             return self._execute_trigger(trigger, **allocation)
 
-        record = self._workflow_record(workflow_id, workflow_version)
-        if record.get("status") != "published":
-            raise ValueError(
-                f"workflow version is not published: {workflow_id}@{workflow_version}"
-            )
+        self._published_record(workflow_id, workflow_version)
         request_fingerprint = trigger_request_fingerprint(trigger)
         claim_key = _trigger_key(trigger)
 
@@ -632,7 +624,8 @@ class LocalControlPlane:
         guard = self.executor._current_execution_guard()
 
         def settle(*, may_resume):
-            with self.store.recovering_trigger(self.executor.store, key, fingerprint, run_id, pinned_version, guard) as (state, claim):
+            with self.store.recovering_trigger(self.executor.store, key, fingerprint, run_id, pinned_version, guard,
+                                               for_replay=True) as (state, claim):
                 if state is None:
                     saved = _replay_trigger_claim(claim, fingerprint, trigger)
                     if (saved["run_id"], saved["workflow_version"], saved["trigger_id"]) != (run_id, pinned_version, trigger["trigger_id"]):
@@ -665,11 +658,14 @@ class LocalControlPlane:
     def _validate_trigger_input(self, workflow_id: str, version: str, value: object) -> None:
         self._checked_workflow(workflow_id, version, {"input": value})
 
-    def _checked_workflow(self, workflow_id, version, trigger):
+    def _published_record(self, workflow_id, version):
         record = self._workflow_record(workflow_id, version)
         if record.get("status") != "published":
             raise ValueError(f"workflow version is not published: {workflow_id}@{version}")
-        workflow = self._read_recorded_workflow(record, workflow_id, version)
+        return record
+
+    def _checked_workflow(self, workflow_id, version, trigger):
+        workflow = self._read_recorded_workflow(self._published_record(workflow_id, version), workflow_id, version)
         if trigger:
             try:
                 validate_trigger_input(workflow.get("input_schema"), trigger.get("input", {}))

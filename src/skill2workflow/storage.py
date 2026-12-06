@@ -1326,7 +1326,7 @@ class SqliteControlStore(_SQLiteStore):
             return _verify_audit_integrity_connection(connection)
 
     def lookup_trigger_idempotency(
-        self, workflow_id: str, workflow_version: str, idempotency_key: str
+        self, workflow_id: str, workflow_version: str, idempotency_key: str, *, for_replay=False
     ):
         """Read an existing claim without creating or modifying it."""
         # mode=rw retains normal runtime locking but cannot recreate a state
@@ -1335,7 +1335,7 @@ class SqliteControlStore(_SQLiteStore):
             row = _select_trigger_idempotency_row(
                 connection, workflow_id, workflow_version, idempotency_key
             )
-        return None if row is None else _trigger_idempotency_row(row)
+        return None if row is None else _trigger_idempotency_row(row, for_replay=for_replay)
 
     def claim_trigger_idempotency(
         self,
@@ -1343,6 +1343,7 @@ class SqliteControlStore(_SQLiteStore):
         workflow_version: str,
         idempotency_key: str,
         request_fingerprint: str,
+        *, for_replay=False,
     ) -> Dict[str, object]:
         """Atomically reserve one trigger key before executing its side effects."""
 
@@ -1359,10 +1360,10 @@ class SqliteControlStore(_SQLiteStore):
             ).rowcount
             if claimed:
                 return {"status": "claimed", "request_fingerprint": request_fingerprint, "response_json": ""}
-            return _trigger_idempotency_row(_select_trigger_idempotency_row(connection, *key))
+            return _trigger_idempotency_row(_select_trigger_idempotency_row(connection, *key), for_replay=for_replay)
 
     @contextmanager
-    def recovering_trigger(self, run_store, key, fingerprint, run_id, version, guard):
+    def recovering_trigger(self, run_store, key, fingerprint, run_id, version, guard, *, for_replay=False):
         """Fence the receipt against the original run, using one writer on unified workspaces."""
         # Split workers check their lease on a runtime-mode connection to the run file.
         # Join that admission mode, then prohibit writes on the independent evidence reader.
@@ -1380,7 +1381,7 @@ class SqliteControlStore(_SQLiteStore):
                 row = _select_trigger_idempotency_row(db, *key)
                 if row is None or row[0] != fingerprint:
                     raise ValueError("recovered trigger lost its idempotency claim")
-                claim = _trigger_idempotency_row(row)
+                claim = _trigger_idempotency_row(row, for_replay=for_replay)
             state = None if claim and claim["status"] == "completed" else _read_checkpoint(runs, run_id)
             yield state, claim
 
@@ -2229,7 +2230,7 @@ def _encode_audit_event(event: AuditEvent) -> str:
     return _encode_stored_object(event, "audit event", MAX_AUDIT_EVENT_BYTES)
 
 
-def _decode_stored_object(raw, label, maximum, *, json_lines=False):
+def _decode_stored_object(raw, label, maximum, *, json_lines=False, object_pairs_hook=None):
     try:
         text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
         if json_lines:
@@ -2240,7 +2241,7 @@ def _decode_stored_object(raw, label, maximum, *, json_lines=False):
     if length > maximum:
         raise ValueError(f"{label} exceeds {maximum} bytes")
     try:
-        document = json.loads(text)
+        document = json.loads(text, object_pairs_hook=object_pairs_hook)
     except (TypeError, ValueError, RecursionError) as error:
         raise ValueError(f"{label} is not valid JSON") from error
     if not isinstance(document, dict):
@@ -2341,7 +2342,7 @@ def _select_trigger_idempotency_row(connection, workflow_id, workflow_version, i
     ).fetchone()
 
 
-def _trigger_idempotency_row(row) -> Dict[str, object]:
+def _trigger_idempotency_row(row, *, for_replay=False) -> Dict[str, object]:
     # Only a successful INSERT may return "claimed". Persisted rows describe previous work.
     if row[1] not in ("pending", "unresolved", "completed"):
         raise ValueError("trigger idempotency status is invalid")
@@ -2350,19 +2351,29 @@ def _trigger_idempotency_row(row) -> Dict[str, object]:
             f"SQLite trigger response exceeds {MAX_SQLITE_TRIGGER_RESPONSE_BYTES} bytes"
         )
     response_json = str(row[2])
+    claim = {"status": str(row[1]), "request_fingerprint": str(row[0]), "response_json": response_json}
     if response_json:
-        _decode_sqlite_trigger_response(response_json)
-    elif str(row[1]) == "completed":
+        receipt = _decode_sqlite_trigger_response(response_json, for_replay=for_replay)
+        if for_replay:
+            claim["receipt"] = receipt
+    elif row[1] == "completed":
         raise ValueError("SQLite trigger response is empty")
-    return {
-        "status": str(row[1]),
-        "request_fingerprint": str(row[0]),
-        "response_json": response_json,
-    }
+    return claim
 
 
-def _decode_sqlite_trigger_response(raw_response: object) -> Dict[str, object]:
-    return _decode_stored_object(raw_response, "SQLite trigger response", MAX_SQLITE_TRIGGER_RESPONSE_BYTES)
+def _decode_sqlite_trigger_response(raw_response, *, for_replay=False):
+    # Historical raw claims accept duplicate keys, but they cannot confirm a replay.
+    # Preserve malformed JSON as a storage error before checking the request fingerprint.
+    unique = True
+    def fields(pairs):
+        nonlocal unique
+        obj = dict(pairs)
+        unique = unique and len(obj) == len(pairs)
+        return obj
+
+    value = _decode_stored_object(raw_response, "SQLite trigger response", MAX_SQLITE_TRIGGER_RESPONSE_BYTES,
+                                  object_pairs_hook=fields if for_replay else None)
+    return value if unique else None
 
 
 def _validate_interrupted_recovery_limit(limit: int) -> None:

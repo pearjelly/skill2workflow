@@ -42,6 +42,12 @@ def _configured_runtime(config_path, *client_config_paths):
         yield address
 
 
+def _set_dispatch(path, enabled):
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["runtime"]["recurring_dispatch_enabled"] = enabled
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
 def _audit_gate_fixture(root):
     path = bootstrapped_config(root / "workspace", port=0)
     config = load_service_config(path)
@@ -60,45 +66,49 @@ def _readiness_fixture(root):
 
 
 class ConfiguredGoLiveTests(TestCase):
+    def checked_output(self, args, code=0, *, private=()):
+        output = _invoke(args).checked_stdout(self, status=code)
+        for value in private:
+            self.assertNotIn(value, output)
+        return output
+
+    def assert_instance_receipts(self, args, *, code, status, instance, readiness, heading, stages, private):
+        report = json.loads(self.checked_output(args, code, private=private))
+        self.assertEqual(report['status'], status)
+        self.assertEqual(report['configured_instance'], {'status': instance})
+        self.assertEqual(report['operational_readiness']['status'], readiness)
+        text = self.checked_output([*args, '--format', 'text'], code, private=private)
+        self.assertTrue(text.startswith(heading + '\n'))
+        for stage in stages:
+            self.assertIn(stage, text)
+
     def test_dispatch_hold_gate_checks_loaded_process_not_just_the_edited_config(self):
         with TemporaryDirectory(prefix="private-dispatch-hold-") as tmp:
             path, _, control, _ = _audit_gate_fixture(Path(tmp))
             base = ["service-go-live-check", "--config", str(path), "--configured-instance"]
             strict = base + ["--require-recurring-dispatch-held", "--require-clean-run-audit"]
             with _configured_runtime(path):
-                payload = json.loads(path.read_text(encoding="utf-8"))
-                payload["runtime"]["recurring_dispatch_enabled"] = False
-                path.write_text(json.dumps(payload), encoding="utf-8")
+                _set_dispatch(path, False)
                 before = control.list_audit_events()
-                code, output, errors = _invoke(base)
-                self.assertEqual((code, errors), (0, ""))
+                output = self.checked_output(base)
                 self.assertNotIn("recurring_dispatch", json.loads(output))
-                code, output, errors = _invoke(strict)
-                self.assertEqual((code, errors), (1, ""))
-                report = json.loads(output)
+                report = json.loads(self.checked_output(strict, 1, private=(tmp,)))
                 self.assertEqual(report["status"], "not_ready")
                 self.assertEqual(report["configured_instance"], {"status": "matched"})
                 self.assertEqual(report["recurring_dispatch"], {"status": "enabled"})
                 self.assertEqual(report["run_audit"]["status"], "not_checked")
-                self.assertNotIn(tmp, output)
-                code, text, errors = _invoke(strict + ["--format", "text"])
-                self.assertEqual((code, errors), (1, ""))
+                text = self.checked_output(strict + ["--format", "text"], 1)
                 self.assertIn("FAIL  Recurring dispatch hold", text)
                 self.assertIn("restart", text)
                 self.assertEqual(control.list_audit_events(), before)
             with _configured_runtime(path):
-                code, output, errors = _invoke(strict)
-                self.assertEqual((code, errors), (0, ""))
-                report = json.loads(output)
+                report = json.loads(self.checked_output(strict))
                 self.assertEqual(report["recurring_dispatch"], {"status": "held"})
                 self.assertEqual(report["run_audit"]["status"], "clean")
                 self.assertEqual(report["configured_instance"], {"status": "matched"})
-                payload = json.loads(path.read_text(encoding="utf-8"))
-                payload["runtime"]["recurring_dispatch_enabled"] = True
-                path.write_text(json.dumps(payload), encoding="utf-8")
+                _set_dispatch(path, True)
                 with patch("skill2workflow.go_live.fetch_service_probe") as probe:
-                    code, output, errors = _invoke(strict)
-                self.assertEqual((code, errors), (1, ""))
+                    output = self.checked_output(strict, 1)
                 self.assertEqual(json.loads(output)["recurring_dispatch"], {"status": "not_configured"})
                 probe.assert_not_called()
 
@@ -153,26 +163,20 @@ class ConfiguredGoLiveTests(TestCase):
     def test_dispatch_hold_gate_rejects_unsupported_services_without_fallback(self):
         with TemporaryDirectory(prefix="private-hold-gate-") as tmp:
             path, _, _, _ = _audit_gate_fixture(Path(tmp))
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            payload["runtime"]["recurring_dispatch_enabled"] = False
-            path.write_text(json.dumps(payload), encoding="utf-8")
+            _set_dispatch(path, False)
             args = ["service-go-live-check", "--config", str(path), "--configured-instance",
                     "--require-recurring-dispatch-held"]
             with _configured_runtime(path), \
                     patch("skill2workflow.service_client._post_json",
                           side_effect=ServiceActionError("private-transport-canary", status_code=400)) as request:
-                code, output, errors = _invoke(args)
-                self.assertEqual((code, errors), (1, ""))
-                report = json.loads(output)
+                report = json.loads(self.checked_output(args, 1, private=("canary",)))
                 self.assertEqual(report["status"], "unavailable")
                 self.assertEqual(report["recurring_dispatch"], {"status": "unavailable"})
-                self.assertNotIn("canary", output)
                 request.assert_called_once()
                 self.assertIs(request.call_args.args[3]["include_recurring_dispatch"], True)
             with patch("skill2workflow.go_live.fetch_service_probe") as probe, \
                     patch("skill2workflow.go_live.fetch_workspace_operational_readiness") as protected:
-                code, output, errors = _invoke([*args[:2], str(Path(tmp) / "missing.json"), *args[3:]])
-            self.assertEqual((code, errors), (1, ""))
+                output = self.checked_output([*args[:2], str(Path(tmp) / "missing.json"), *args[3:]], 1)
             self.assertEqual(json.loads(output)["recurring_dispatch"], {"status": "not_checked"})
             probe.assert_not_called()
             protected.assert_not_called()
@@ -193,28 +197,21 @@ class ConfiguredGoLiveTests(TestCase):
             base = ["service-go-live-check", "--config", str(path), "--configured-instance"]
             strict = base + ["--require-clean-run-audit"]
             with _configured_runtime(path):
-                code, output, errors = _invoke(strict)
-                self.assertEqual((code, errors), (0, ""))
+                output = self.checked_output(strict)
                 self.assertEqual(json.loads(output)["run_audit"],
                                  {"status": "clean", "checked_runs": 1, "attention_runs": 0})
                 gap = "run_private_go_live_gap"
                 control.executor.store.save({**run, "run_id": gap})
                 audits = control.list_audit_events()
-                code, output, errors = _invoke(base)
-                self.assertEqual((code, errors), (0, ""))
+                output = self.checked_output(base)
                 self.assertNotIn("run_audit", json.loads(output))
-                code, output, errors = _invoke(strict)
-                self.assertEqual((code, errors), (1, ""))
-                report = json.loads(output)
+                report = json.loads(self.checked_output(strict, 1, private=(gap, tmp)))
                 self.assertEqual(report["status"], "not_ready")
                 self.assertEqual(report["configured_instance"], {"status": "matched"})
                 self.assertEqual(report["operational_readiness"]["status"], "ready")
                 self.assertEqual(report["run_audit"],
                                  {"status": "attention", "checked_runs": 2, "attention_runs": 1})
-                self.assertNotIn(gap, output)
-                self.assertNotIn(tmp, output)
-                code, text, errors = _invoke(strict + ["--format", "text"])
-                self.assertEqual((code, errors), (1, ""))
+                text = self.checked_output(strict + ["--format", "text"], 1)
                 self.assertIn("FAIL  Run audit coverage", text)
                 self.assertIn("Do not replay", text)
                 self.assertEqual(control.list_audit_events(), audits)
@@ -232,8 +229,7 @@ class ConfiguredGoLiveTests(TestCase):
             args = ["service-go-live-check", "--config", str(path), "--configured-instance", "--require-clean-run-audit"]
             with _configured_runtime(path):
                 with patch.object(run_audit_scan, "MAX_LIVE_RUN_AUDIT_BATCHES", 1):
-                    code, output, errors = _invoke(args)
-                self.assertEqual((code, errors), (1, ""))
+                    output = self.checked_output(args, 1)
                 partial = json.loads(output)
                 self.assertEqual(partial["status"], "not_ready")
                 self.assertEqual(partial["run_audit"]["status"], "incomplete")
@@ -252,7 +248,7 @@ class ConfiguredGoLiveTests(TestCase):
                     return page
 
                 with patch("skill2workflow.storage.SqliteRunStore._read_run_audit_page", side_effect=change_after_first_read) as pages:
-                    code, output, errors = _invoke(args)
+                    output = self.checked_output(args, 1)
                 # A writer timeout can yield the same public "unavailable";
                 # prove the independent commit and continued snapshot read.
                 with closing(sqlite3.connect(database)) as check:
@@ -260,7 +256,6 @@ class ConfiguredGoLiveTests(TestCase):
                         "select 1 from sqlite_master where type='table' and name='synthetic_scan_write'"
                     ).fetchone(), "concurrent writer did not commit")
                 self.assertEqual(pages.call_count, 2)
-                self.assertEqual((code, errors), (1, ""))
                 changed = json.loads(output)
                 self.assertEqual(changed["status"], "unavailable")
                 self.assertEqual(changed["run_audit"],
@@ -283,13 +278,12 @@ class ConfiguredGoLiveTests(TestCase):
                 with patch("skill2workflow.go_live.fetch_workspace_operational_readiness",
                            side_effect=ServiceActionError(status_code=412)), \
                         patch("skill2workflow.go_live.scan_live_run_audit", create=True) as scan:
-                    code, output, errors = _invoke(args)
-                self.assertEqual((code, errors), (1, ""))
+                    output = self.checked_output(args, 1)
                 self.assertEqual(json.loads(output)["run_audit"]["status"], "not_checked")
                 scan.assert_not_called()
                 with patch("skill2workflow.storage.SqliteRunStore._read_run_audit_page", side_effect=KeyboardInterrupt):
-                    code, output, errors = _invoke(args)
-                self.assertEqual((code, output, errors), (130, "", "go-live check interrupted\n"))
+                    reply = _invoke(args)
+                self.assertEqual(reply, (130, "", "go-live check interrupted\n"))
 
     def test_go_live_never_passes_an_authenticated_contradictory_report(self):
         with TemporaryDirectory(prefix='private-readiness-') as tmp:
@@ -309,13 +303,10 @@ class ConfiguredGoLiveTests(TestCase):
                 with patch('skill2workflow.service.build_operational_readiness_report', side_effect=contradictory):
                     for args in (explicit, ['--configured-instance']):
                         with self.subTest(mode=args[0]):
-                            code, stdout, stderr = _invoke(base + args)
-                            self.assertEqual((code, stderr), (1, ''))
-                            report = json.loads(stdout)
+                            report = json.loads(self.checked_output(base + args, 1, private=(tmp,)))
                             self.assertEqual(report['status'], 'unavailable')
                             self.assertEqual(report['service_probe']['status'], 'ready')
                             self.assertEqual(report['operational_readiness']['status'], 'unavailable')
-                            self.assertNotIn(tmp, stdout)
                             if args[0] == '--configured-instance':
                                 self.assertEqual(report['configured_instance']['status'], 'unavailable')
 
@@ -455,9 +446,7 @@ class ConfiguredGoLiveTests(TestCase):
             checksum = _write_waiting_recovery_workflow(workflow_path)
 
             def cli(*args):
-                code, output, errors = _invoke(list(args))
-                self.assertEqual((code, errors), (0, ''))
-                return output
+                return self.checked_output(args)
 
             with _configured_runtime(config_path) as (_, port):
                 self.assertEqual(assess_go_live(config_path, configured_instance=True)['status'], 'ready')
@@ -501,38 +490,14 @@ class ConfiguredGoLiveTests(TestCase):
             with _configured_runtime(other_path, config_path) as (_, port):
                 url = f'http://127.0.0.1:{port}'
                 self.assertEqual(assess_go_live(config_path, url, token_file)['status'], 'ready')
-                code, stdout, stderr = _invoke(args)
-                self.assertEqual((code, stderr), (1, ''))
-                rejected = json.loads(stdout)
-                self.assertEqual(rejected['status'], 'not_ready')
-                self.assertEqual(rejected['configured_instance'], {'status': 'mismatch'})
-                self.assertEqual(rejected['operational_readiness']['status'], 'not_checked')
-                self.assertNotIn(str(root), stdout)
-                self.assertNotIn(token.strip(), stdout)
-                code, stdout, stderr = _invoke(args + ['--format', 'text'])
-                self.assertEqual((code, stderr), (1, ''))
-                self.assertTrue(stdout.startswith('Go-live: BLOCKED\n'))
-                self.assertIn('FAIL  Configured workspace', stdout)
-                self.assertIn('SKIP  Operational readiness', stdout)
-                self.assertNotIn(str(root), stdout)
-                self.assertNotIn(token.strip(), stdout)
+                self.assert_instance_receipts(args, code=1, status='not_ready', instance='mismatch', readiness='not_checked',
+                                              heading='Go-live: BLOCKED', stages=('FAIL  Configured workspace', 'SKIP  Operational readiness'),
+                                              private=(str(root), token.strip()))
 
             with _configured_runtime(config_path, other_path) as (_, port):
-                code, stdout, stderr = _invoke(args)
-                self.assertEqual((code, stderr), (0, ''))
-                accepted = json.loads(stdout)
-                self.assertEqual(accepted['status'], 'ready')
-                self.assertEqual(accepted['configured_instance'], {'status': 'matched'})
-                self.assertEqual(accepted['operational_readiness']['status'], 'ready')
-                self.assertNotIn(str(root), stdout)
-                self.assertNotIn(token.strip(), stdout)
-                code, stdout, stderr = _invoke(args + ['--format', 'text'])
-                self.assertEqual((code, stderr), (0, ''))
-                self.assertTrue(stdout.startswith('Go-live: READY\n'))
-                self.assertIn('PASS  Configured workspace', stdout)
-                self.assertIn('PASS  Operational readiness', stdout)
-                self.assertNotIn(str(root), stdout)
-                self.assertNotIn(token.strip(), stdout)
+                self.assert_instance_receipts(args, code=0, status='ready', instance='matched', readiness='ready',
+                                              heading='Go-live: READY', stages=('PASS  Configured workspace', 'PASS  Operational readiness'),
+                                              private=(str(root), token.strip()))
                 endpoint = f'http://127.0.0.1:{port}/api/v1/operational-readiness'
                 proof = {'challenge': 'a' * 32, 'workspace_proof': '0' * 64}
                 self.assertEqual(_post_json(endpoint, proof)[0], 401)
