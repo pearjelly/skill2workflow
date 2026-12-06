@@ -24,9 +24,10 @@ def source_environment():
     return env
 
 
-def start_service(config_path, *, capture_stdout=False):
+def start_service(config_path, *, capture_stdout=False, capture_stderr=True):
     return subprocess.Popen([sys.executable, "-m", "skill2workflow.cli", "service", "--config", str(config_path)],
-                            cwd=ROOT, env=source_environment(), text=True, stderr=subprocess.PIPE,
+                            cwd=ROOT, env=source_environment(), text=True,
+                            stderr=subprocess.PIPE if capture_stderr else subprocess.DEVNULL,
                             stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL)
 
 

@@ -18,7 +18,7 @@ PUBLISHED_MODELS = (*audit.MODELS, *explanation_page.MODELS, *inventory.MODELS, 
 
 # A request profile may select one of several published representations.
 _RESPONSES = {
-    **{resource.operation: (resource.model,) for resource in resources.DISCOVERY},
+    **{resource.operation: resource.responses for resource in resources.DISCOVERY},
     **{op: resource.responses for op, resource in OPERATIONS.items()},
 }
 

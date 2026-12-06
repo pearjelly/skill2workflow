@@ -9,7 +9,7 @@ from ..frontmatter import skill_compile_diagnostic
 from ..parser import MAX_SKILL_FILE_BYTES, parse_skill_text
 from ..service_routes import AUTHORING_ROUTES as AUTHORING_ROUTES
 from ..preflight import MAX_WORKFLOW_PREFLIGHT_BYTES, build_workflow_preflight
-from ..triggers import MAX_TRIGGER_INPUT_BYTES, normalize_trigger_input
+from ..triggers import normalize_trigger_input
 
 _MAX_GRAPH_DOCUMENT_BYTES = 8 * 1024 * 1024
 _SKILL_COMPILE_MAX_REQUEST_BYTES = MAX_SKILL_FILE_BYTES + 1024
@@ -20,7 +20,6 @@ _LOCAL_WORKFLOW_VALIDATION_MAX_RESPONSE_BYTES = 32 * 1024
 _LOCAL_WORKFLOW_VALIDATION_MAX_ERRORS = 100
 _LOCAL_WORKFLOW_VALIDATION_CODE_PATTERN = re.compile(r"^[a-z0-9_]{1,64}$")
 _DRAFT_MAPPING_MEDIA = "application/vnd.skill2workflow.draft-mapping-review.v1+json"
-_DRAFT_INPUT_PREFLIGHT_MAX_REQUEST_BYTES = MAX_WORKFLOW_ARTIFACT_BYTES + MAX_TRIGGER_INPUT_BYTES + 1024
 
 
 def _reject_constant(_token):
@@ -154,14 +153,15 @@ class AuthoringRoutes:
         self._write_json(200, response_body, content_type="application/json")
 
     def _serve_draft_input_preflight(self):
+        from ..domain.requests import OPERATIONS
+        contract = OPERATIONS["draft_input_preflight"]
         rejected = {"error": "draft input preflight rejected"}
-        payload = self._read_json_body(_DRAFT_INPUT_PREFLIGHT_MAX_REQUEST_BYTES, rejected["error"],
+        payload = self._read_json_body(contract.request_limit, rejected["error"],
                                        "draft input preflight body is too large")
         if payload is None:
             return
         try:
-            from ..domain.requests import DRAFT_PREFLIGHT
-            payload = DRAFT_PREFLIGHT.parse(payload, "invalid draft preflight envelope")
+            payload = contract.request.parse(payload, "invalid draft preflight envelope")
             workflow = payload['workflow']
             encoded = json.dumps(workflow, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
             if len(encoded) > MAX_WORKFLOW_ARTIFACT_BYTES:

@@ -11,9 +11,10 @@ from .inventory import Digest, Nonempty
 from .reviews import Yes
 from .retention import BackupPolicy, RunRetentionPolicy
 from ..webhooks import MAX_REQUEST_BODY_BYTES
+from ..artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from ..explain import MAX_WORKFLOW_EXPLANATION_BYTES
 from ..preflight import MAX_WORKFLOW_PREFLIGHT_BYTES, MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS
-from ..triggers import MAX_IDEMPOTENCY_KEY_BYTES, MAX_TRIGGER_RUN_REVIEW_BYTES, _IDEMPOTENCY_KEY_PATTERN
+from ..triggers import MAX_IDEMPOTENCY_KEY_BYTES, MAX_TRIGGER_INPUT_BYTES, MAX_TRIGGER_RUN_REVIEW_BYTES, _IDEMPOTENCY_KEY_PATTERN
 from ..operational_readiness import MAX_WORKSPACE_READINESS_REQUEST_BYTES
 from ..control_plane import _WORKFLOW_ALIAS_PATTERN, MAX_EXPECTED_WAITING_SEQUENCE
 from ..schedules import (
@@ -220,17 +221,21 @@ def _schedule_write(label, request, response, conflict):
 
 SCHEDULE_ACTION = _schedule_write("action", ScheduleActionRequest, mutations.ScheduleAction, "recurring schedule action precondition failed")
 PREFLIGHT_REPORTS = (reviews.Preflight, reviews.MappingPreflight, reviews.RequestPreflight)
+RUN_DETAIL = OperationContract("run detail", None, (run_detail.ExecutionDetail, run_detail.RunDetail), 64 * 1024, reject_duplicate_keys=True)
+RUN_EVENTS = OperationContract("run event page", None, (run_detail.ExplainedEventPage, run_detail.RunEventPage), 64 * 1024, reject_duplicate_keys=True)
+APPROVAL_OUTCOME = OperationContract("approval outcome", None, (run_detail.ApprovalOutcome,), 64 * 1024, reject_duplicate_keys=True)
 
 
 OPERATIONS = {
-    "run_detail": OperationContract("run detail", None, (run_detail.ExecutionDetail, run_detail.RunDetail, run_detail.ExplainedEventPage,
-                                                        run_detail.RunEventPage, run_detail.ApprovalOutcome), 64 * 1024, reject_duplicate_keys=True),
+    "run_detail": OperationContract("run detail", None, RUN_DETAIL.responses + RUN_EVENTS.responses + APPROVAL_OUTCOME.responses,
+                                   RUN_DETAIL.byte_limit, reject_duplicate_keys=True),
     "workspace_readiness": OperationContract("operational readiness", WORKSPACE_PROOF, (operations.WorkspaceReadiness, operations.WorkspaceDispatchReadiness),
                                              16 * 1024, request_limit=MAX_WORKSPACE_READINESS_REQUEST_BYTES, reject_duplicate_keys=True),
     "all_audit_consistency": OperationContract("audit consistency", None, (audit.RunAuditReport, audit.RunAuditPage, audit.RunAuditSummary),
                                                64 * 1024, reject_duplicate_keys=True),
     "audit_consistency": OperationContract("audit consistency", None, (audit.RunAuditReport,), 64 * 1024, reject_duplicate_keys=True),
-    "draft_input_preflight": OperationContract("draft input preflight", DRAFT_PREFLIGHT, PREFLIGHT_REPORTS, MAX_WORKFLOW_PREFLIGHT_BYTES),
+    "draft_input_preflight": OperationContract("draft input preflight", DRAFT_PREFLIGHT, PREFLIGHT_REPORTS, MAX_WORKFLOW_PREFLIGHT_BYTES,
+                                             request_limit=MAX_WORKFLOW_ARTIFACT_BYTES + MAX_TRIGGER_INPUT_BYTES + 1024),
     "trigger_run_review": OperationContract("trigger run evidence", LOOKUP, (run_detail.TriggerRunReview,), MAX_TRIGGER_RUN_REVIEW_BYTES,
                                            "trigger run evidence cannot be confirmed", "bound run not found or lookup unsupported; outcome is not confirmed",
                                            reject_duplicate_keys=True),

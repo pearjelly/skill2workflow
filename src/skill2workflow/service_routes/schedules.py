@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import wraps
 
 from .. import service as service_module
-from ..api.transport import admitted, bounded_json, projection
+from ..api.transport import admitted, bounded_json, projection, read_contract
 from ..domain import resources
 from ..domain.requests import DISPATCH_REVIEW, OPERATIONS, SCHEDULE_ACTION, progress_timestamp, schedule_guards
 
@@ -198,21 +198,9 @@ class ScheduleRoutes:
 
         try:
             if write:
-                body = service_module.read_request_body(self)
-                if not body:
-                    raise ValueError(
-                        "recurring dispatch review body must contain expected_completed_at and outcome"
-                    )
-                payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=service_module.request_json_object)
-                payload = DISPATCH_REVIEW.parse(payload, "recurring dispatch review body must contain expected_completed_at and outcome")
-                review, changed = (
-                    self.runtime_service.scheduler.dispatcher.store.review_uncertain_dispatch_with_result(
-                        dispatch_id,
-                        expected_completed_at=payload["expected_completed_at"],
-                        outcome=payload["outcome"],
-                        lease_guard=lease_guard,
-                    )
-                )
+                payload = read_contract(self, DISPATCH_REVIEW, "recurring dispatch review body must contain expected_completed_at and outcome")
+                review, changed = self.runtime_service.scheduler.dispatcher.store.review_uncertain_dispatch_with_result(
+                    dispatch_id, expected_completed_at=payload["expected_completed_at"], outcome=payload["outcome"], lease_guard=lease_guard)
                 self.runtime_service.control_plane.record_recurring_schedule_dispatch_review(
                     dispatch_id,
                     str(review["schedule_id"]),
@@ -220,18 +208,9 @@ class ScheduleRoutes:
                     changed,
                 )
             else:
-                content_length = service_module._content_length(self)
-                if content_length != 0:
-                    self._send_json(
-                        400,
-                        {
-                            "error": "recurring dispatch review request must not include a body"
-                        },
-                    )
+                if not self._empty_request("recurring dispatch review request must not include a body"):
                     return
-                review = self.runtime_service.scheduler.dispatcher.store.get_dispatch_review(
-                    dispatch_id
-                )
+                review = self.runtime_service.scheduler.dispatcher.store.get_dispatch_review(dispatch_id)
                 changed = False
             response = service_module.build_recurring_schedule_dispatch_review_response(
                 review,
@@ -300,23 +279,16 @@ class ScheduleRoutes:
         if self.command != "GET":
             self._send_json(405, {"error": "recurring dispatch run lookup requires GET"}, headers={"Allow": "GET"})
             return
-        try:
-            if service_module._content_length(self) != 0:
-                self._send_json(400, {"error": "recurring dispatch run lookup must not include a body"})
-                return
-            binding = self.runtime_service.scheduler.dispatcher.store.lookup_dispatch_trigger_binding(dispatch_id)
-            run = self.runtime_service.control_plane.lookup_bound_trigger_run(*binding) if binding is not None else None
-        except service_module.WebhookError as error:
-            self._send_json(error.status_code, {"error": str(error)})
-            return
-        except (ValueError, OSError, service_module.sqlite3.Error):
-            self._send_json(503, {"error": "recurring dispatch run evidence unavailable"})
-            return
+        if self._empty_request("recurring dispatch run lookup must not include a body"):
+            self._dispatch_run_evidence(dispatch_id)
+
+    @projection(resources.DISPATCH_RUN, compact=True)
+    def _dispatch_run_evidence(self, dispatch_id):
+        binding = self.runtime_service.scheduler.dispatcher.store.lookup_dispatch_trigger_binding(dispatch_id)
+        run = self.runtime_service.control_plane.lookup_bound_trigger_run(*binding) if binding is not None else None
         if run is None:
-            self._send_json(404, {"error": "recurring dispatch run evidence not found"})
-            return
-        self._send_json(200, {"schema_version": service_module.RECURRING_DISPATCH_RUN_REVIEW_SCHEMA_VERSION,
-                              "dispatch_id": dispatch_id, "run": run}, compact=True)
+            raise service_module.WebhookError("recurring dispatch run evidence not found", status_code=404)
+        return {"schema_version": service_module.RECURRING_DISPATCH_RUN_REVIEW_SCHEMA_VERSION, "dispatch_id": dispatch_id, "run": run}
 
     def _read_schedule_record(self, descriptor, lookup, field, value):
         target = service_module.urlsplit(self.path)
@@ -326,7 +298,7 @@ class ScheduleRoutes:
         report = lookup(value)
         if report is None:
             raise service_module.WebhookError(descriptor.label + " not found", status_code=404)
-        if getattr(descriptor.model.model_validate(report), field) != value:
+        if not isinstance(report, dict) or report.get(field) != value:
             raise ValueError("unexpected schedule record identity")
         return report
 

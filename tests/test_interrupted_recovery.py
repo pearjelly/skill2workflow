@@ -68,7 +68,9 @@ class InterruptedRunRecoveryTests(TestCase):
                 cwd=Path(__file__).resolve().parents[1],
                 capture_output=True,
                 text=True,
-                timeout=30,
+                # Includes four service processes, a real lease expiry, two backups
+                # and two restores. Individual readiness and CLI calls remain bounded.
+                timeout=90,
             )
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
             report = json.loads((work_dir / "interrupted-recovery-smoke.json").read_text(encoding="utf-8"))

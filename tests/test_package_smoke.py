@@ -177,6 +177,43 @@ class PackageSmokeTests(TestCase):
                 with self.assertRaisesRegex(RuntimeError, "checkout tooling"):
                     _inspect_wheel(wheel)
 
+    def test_shared_release_is_checked_against_checkout_and_receipts_before_installing(self):
+        from scripts.release_manifest import build_release_manifest
+        from scripts.release_sbom import build_release_sbom
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repo, release = root / "checkout", root / "release"
+            payload = seed_wheel_sources(repo)
+            (repo / "src/skill2workflow/__init__.py").write_bytes(b"")
+            payload.pop("skill2workflow/__init__.py")
+            (repo / "requirements-runtime.txt").write_text("# locked dependencies\n")
+            folder = release / "wheelhouse"
+            folder.mkdir(parents=True)
+            wheel = folder / "skill2workflow-0.1.0-py3-none-any.whl"
+            _write_test_wheel(wheel, extra=payload)
+            manifest = build_release_manifest(wheel)
+            spdx = build_release_sbom(wheel)
+            receipts = {release / "release-artifact-manifest.json": json.dumps(manifest),
+                        release / "release-artifact-sbom.json": json.dumps(spdx),
+                        folder / "requirements.txt": "# locked dependencies\n\nskill2workflow==0.1.0 --hash=sha256:" +
+                        manifest["artifact"]["sha256"] + "\n"}
+            for path, value in receipts.items():
+                path.write_text(value)
+            with patch("venv.EnvBuilder.create"), patch.object(package_smoke, "_run_offline_pip") as install:
+                for path, bad, error in ((release / "release-artifact-manifest.json", "{}", "manifest differs"),
+                                         (release / "release-artifact-sbom.json", json.dumps({**spdx, "files": []}), "SPDX"),
+                                         (folder / "requirements.txt", "--index-url https://example.invalid", "requirements")):
+                    with self.subTest(path=path.name):
+                        path.write_text(bad)
+                        with self.assertRaisesRegex(ValueError, error):
+                            run_package_smoke(repo, root / "consumer", from_release=release, install_only=True)
+                        path.write_text(receipts[path])
+                install.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "must be separate"):
+                run_package_smoke(repo, release, from_release=release, install_only=True)
+            self.assertEqual((folder / "requirements.txt").read_text(), receipts[folder / "requirements.txt"])
+
     def test_smoke_builds_and_installs_a_wheel_without_editable_source(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -10,13 +10,14 @@ from skill2workflow.cli import main
 
 class GroupedCLITests(TestCase):
     def test_declarative_commands_bind_to_their_named_service_or_local_methods(self):
-        from skill2workflow import cli
+        from skill2workflow import backup, cli, migration, retention
         from skill2workflow.command_spec import COMMANDS
         from skill2workflow.client import operations
         from skill2workflow.control_plane import LocalControlPlane
         from skill2workflow.schedules import LocalScheduleRunner
         from skill2workflow.executor import LocalExecutor
-        owners = {"service": operations, "control": LocalControlPlane, "schedules": LocalScheduleRunner, "executor": LocalExecutor}
+        factories = {"control": LocalControlPlane, "schedules": LocalScheduleRunner, "executor": LocalExecutor}
+        modules = {"service": operations, "backup": backup, "migration": migration, "retention": retention}
         parser = cli._command_parser()
         children = next(action.choices for action in parser._actions if action.dest == "command")
         for name, command in COMMANDS.items():
@@ -26,11 +27,12 @@ class GroupedCLITests(TestCase):
                 operation = command.operation
                 destinations = {action.dest for action in children[name]._actions}
                 fields = set(operation.positional) | set(operation.keywords) | set(operation.optional)
-                remote = operation.target == "service"
-                environment = {"service_url", "auth_token_file"} if remote else {"state_dir", "storage"}
+                environment = {"service_url", "auth_token_file"} if operation.target == "service" else set()
+                if operation.target in factories:
+                    environment = {"state_dir", "storage"}
                 self.assertEqual(fields, (destinations | command.defaults.keys()) - environment - {"help"})
-                method = getattr(owners[operation.target], operation.name)
-                prefix = (None, None) if remote else (None,)
+                method = getattr((factories | modules)[operation.target], operation.name)
+                prefix = (None, None) if operation.target == "service" else (None,) if operation.target in factories else ()
                 signature(method).bind(*prefix, *operation.positional, **dict.fromkeys((*operation.keywords, *operation.optional)), **operation.constants)
 
     def test_publish_list_runs_and_flat_alias_share_the_same_workspace(self):

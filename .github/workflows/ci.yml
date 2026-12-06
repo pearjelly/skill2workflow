@@ -211,8 +211,8 @@ jobs:
       - run: python scripts/authoring_delivery_smoke.py --work-dir /tmp/skill2workflow-authoring-delivery-ci
       - run: python scripts/skill_version_smoke.py
 
-  artifact-gates:
-    name: release artifact gates
+  workspace-assets:
+    name: offline workspace build
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -234,13 +234,64 @@ jobs:
         run: |
           git diff --exit-code -- web/assets
           test -z "$(git ls-files --others --exclude-standard -- web/assets)"
+
+  artifact-gates:
+    name: release artifact gates
+    needs: reproducibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: skill2workflow-wheelhouse-linux
+          path: ${{ runner.temp }}/prepared-release
       - name: Qualify wheel and run installed quickstart
         run: PYTHONPATH=src python -m unittest tests.e2e.test_installed_quickstart -v
         env:
           SKILL2WORKFLOW_QUICKSTART_E2E_PARENT: ${{ runner.temp }}
-      - name: Exercise the installed assisted-workflow and crash-recovery journey
-        run: '"${{ runner.temp }}/smoke/package/venv/bin/python" -I tests/compat/installed.py enterprise'
-      - name: Prepare Chrome for the installed workspace
+          SKILL2WORKFLOW_QUICKSTART_RELEASE: ${{ runner.temp }}/prepared-release
+
+  installed-journeys:
+    name: installed ${{ matrix.suite }} journeys
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [enterprise, browser]
+    needs: reproducibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: skill2workflow-wheelhouse-linux
+          path: ${{ runner.temp }}/prepared-release
+      - name: Verify and install the shared release offline
+        run: python scripts/package_smoke.py --from-release "${{ runner.temp }}/prepared-release" --install-only --work-dir "${{ runner.temp }}/installed-drills"
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        if: matrix.suite == 'browser'
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - if: matrix.suite == 'browser'
+        run: npm ci --prefix web
+      - if: matrix.suite == 'enterprise'
+        name: Exercise the installed assisted-workflow and crash-recovery journey
+        run: '"${{ runner.temp }}/installed-drills/venv/bin/python" -I tests/compat/installed.py enterprise'
+      - if: matrix.suite == 'browser'
+        name: Prepare Chrome for the installed workspace
         run: |
           if ! node --input-type=module <<'JS'
           import { chromium } from "./web/node_modules/playwright/index.mjs";
@@ -250,24 +301,25 @@ jobs:
           then
             web/node_modules/.bin/playwright-cli install-browser --with-deps chrome
           fi
-      - name: Verify the installed workspace with a real browser
+      - if: matrix.suite == 'browser'
+        name: Verify the installed workspace with a real browser
         run: |
-          "${{ runner.temp }}/smoke/package/venv/bin/python" -I scripts/editor_http_browser_smoke.py \
+          "${{ runner.temp }}/installed-drills/venv/bin/python" -I scripts/editor_http_browser_smoke.py \
             --playwright-cli "$GITHUB_WORKSPACE/web/node_modules/.bin/playwright-cli" --bundle-handoff
           SKILL2WORKFLOW_PLAYWRIGHT_MODULE="$GITHUB_WORKSPACE/web/node_modules/playwright/index.mjs" \
-            "${{ runner.temp }}/smoke/package/venv/bin/python" -I tests/compat/installed.py browser
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: skill2workflow-wheelhouse-linux
-          path: |
-            ${{ runner.temp }}/smoke/package/wheelhouse/
-            ${{ runner.temp }}/smoke/package/release-artifact-sbom.json
-            ${{ runner.temp }}/smoke/package/release-artifact-manifest.json
-          if-no-files-found: error
-      - run: python scripts/agent_connector_smoke.py --executable "${{ runner.temp }}/smoke/package/venv/bin/skill2workflow"
-      - run: python scripts/draft_input_ui_smoke.py --executable "${{ runner.temp }}/smoke/package/venv/bin/skill2workflow" --browser-module-tests
-      - run: python scripts/skill_compile_recovery_smoke.py --executable "${{ runner.temp }}/smoke/package/venv/bin/skill2workflow" --browser-module-tests
-      - run: python scripts/secret_hygiene.py --repository-root .
+            "${{ runner.temp }}/installed-drills/venv/bin/python" -I tests/compat/installed.py browser
+      - if: matrix.suite == 'enterprise'
+        name: Exercise the installed connector and check repository secret hygiene
+        run: |
+          bin="${{ runner.temp }}/installed-drills/venv/bin"
+          "$bin/python" scripts/agent_connector_smoke.py --executable "$bin/skill2workflow"
+          "$bin/python" scripts/secret_hygiene.py --repository-root .
+      - if: matrix.suite == 'browser'
+        name: Exercise installed draft input and recovery contracts
+        run: |
+          bin="${{ runner.temp }}/installed-drills/venv/bin"
+          "$bin/python" scripts/draft_input_ui_smoke.py --executable "$bin/skill2workflow" --browser-module-tests
+          "$bin/python" scripts/skill_compile_recovery_smoke.py --executable "$bin/skill2workflow" --browser-module-tests
 
   reproducibility:
     name: independent fixed-epoch wheel builds
@@ -281,3 +333,13 @@ jobs:
         with:
           python-version: "3.14"
       - run: python scripts/reproducible_build.py --work-dir /tmp/skill2workflow-reproducible-build-ci
+      - name: Assemble the offline release from the reproducible wheel
+        run: python scripts/package_smoke.py --prepare-wheel /tmp/skill2workflow-reproducible-build-ci/build-1/skill2workflow-*.whl --work-dir "${{ runner.temp }}/prepared-release"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: skill2workflow-wheelhouse-linux
+          path: |
+            ${{ runner.temp }}/prepared-release/wheelhouse/
+            ${{ runner.temp }}/prepared-release/release-artifact-sbom.json
+            ${{ runner.temp }}/prepared-release/release-artifact-manifest.json
+          if-no-files-found: error

@@ -3,6 +3,7 @@ import io
 import json
 import http.client
 import socket
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -12,7 +13,7 @@ import traceback
 import urllib.error
 import urllib.request
 from scripts.skill2workflow_testing.service import linear_workflow
-from contextlib import closing
+from contextlib import closing, ExitStack
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler
 from tests.http_fixtures import HTTPServer
@@ -22,6 +23,7 @@ from functools import cached_property, partial
 from tests.support.runtime import api_request, asgi_client, serving, serving_address
 from tempfile import TemporaryDirectory
 from tests.support.state import StateWorkspaceTestCase, published_control
+from unittest import skipUnless
 from unittest.mock import ANY, patch
 from datetime import datetime, timedelta, timezone
 
@@ -1055,22 +1057,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         )
         callback_called = []
 
-        class ShutdownDuringTransitionLock:
-            def __init__(self):
-                self._lock = threading.RLock()
-                self._triggered = False
-
-            def __enter__(self):
-                self._lock.__enter__()
-                if not self._triggered:
-                    self._triggered = True
-                    service.begin_shutdown()
-                return self
-
-            def __exit__(self, exc_type, exc_value, traceback):
-                return self._lock.__exit__(exc_type, exc_value, traceback)
-
-        service._lifecycle_lock = ShutdownDuringTransitionLock()
+        service._lifecycle_lock = _FirstEntryLock(service.begin_shutdown)
         with patch.object(service.scheduler, "start"):
             service.serve(ready_callback=lambda _service: callback_called.append(True))
 
@@ -1111,22 +1098,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         service._status = "ready"
         scheduler = service.scheduler
 
-        class ShutdownDuringDispatchGate:
-            def __init__(self):
-                self._lock = threading.RLock()
-                self._triggered = False
-
-            def __enter__(self):
-                self._lock.__enter__()
-                if not self._triggered:
-                    self._triggered = True
-                    service.begin_shutdown()
-                return self
-
-            def __exit__(self, exc_type, exc_value, traceback):
-                return self._lock.__exit__(exc_type, exc_value, traceback)
-
-        scheduler._dispatch_gate_lock = ShutdownDuringDispatchGate()
+        scheduler._dispatch_gate_lock = _FirstEntryLock(service.begin_shutdown)
         with patch.object(scheduler.dispatcher, "dispatch_due") as dispatch_due:
             self.assertFalse(scheduler._admit_dispatch())
             thread = threading.Thread(target=scheduler._dispatch, daemon=True)
@@ -1250,91 +1222,34 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             scheduler._sweep_workflow_deadlines()
             self.assertEqual(telemetry.workflow_deadline_sweep_age_seconds(), 0.0)
 
-    def test_scheduler_lease_recovery_renews_between_full_stale_claim_batches(self):
-        scheduler = ServiceScheduleLoop(self.root)
-        self.assertTrue(scheduler.dispatcher.try_acquire(now_epoch=time.time()))
-        with patch.object(
-            scheduler.dispatcher,
-            "recover_stale_claims",
-            side_effect=[100, 2],
-        ) as recover, patch.object(
-            scheduler.dispatcher, "renew", return_value=True
-        ) as renew, patch.object(
-            scheduler.dispatcher.control_plane,
-            "recover_interrupted_runs_batch",
-            return_value=([], 0),
-        ), patch.object(
-            scheduler.dispatcher.control_plane,
-            "reconcile_interrupted_run_audits_batch",
-            return_value=(0, 0, ""),
-        ), patch.object(
-            scheduler.dispatcher.control_plane, "expire_workflow_deadlines"
-        ):
-            scheduler._recover_after_acquire()
-
-        self.assertEqual(recover.call_count, 2)
-        self.assertEqual(
-            [call.kwargs["max_items"] for call in recover.call_args_list],
-            [100, 100],
-        )
-        renew.assert_called_once()
-
-    def test_scheduler_lease_recovery_renews_between_full_interrupted_batches(self):
-        scheduler = ServiceScheduleLoop(self.root)
-        self.assertTrue(scheduler.dispatcher.try_acquire(now_epoch=time.time()))
-        with patch.object(
-            scheduler.dispatcher, "recover_stale_claims", return_value=0
-        ), patch.object(
-            scheduler.dispatcher.control_plane,
-            "recover_interrupted_runs_batch",
-            side_effect=[([], 100), ([], 2)],
-        ) as recover, patch.object(
-            scheduler.dispatcher, "renew", return_value=True
-        ) as renew, patch.object(
-            scheduler.dispatcher.control_plane,
-            "reconcile_interrupted_run_audits_batch",
-            return_value=(0, 0, ""),
-        ), patch.object(
-            scheduler.dispatcher.control_plane, "expire_workflow_deadlines"
-        ):
-            scheduler._recover_after_acquire()
-
-        self.assertEqual(recover.call_count, 2)
-        self.assertEqual(
-            [call.kwargs["max_items"] for call in recover.call_args_list],
-            [100, 100],
-        )
-        renew.assert_called_once()
-
-    def test_scheduler_lease_recovery_renews_between_full_interrupted_audit_batches(self):
-        scheduler = ServiceScheduleLoop(self.root)
-        self.assertTrue(scheduler.dispatcher.try_acquire(now_epoch=time.time()))
-        with patch.object(
-            scheduler.dispatcher, "recover_stale_claims", return_value=0
-        ), patch.object(
-            scheduler.dispatcher.control_plane,
-            "recover_interrupted_runs_batch",
-            return_value=([], 0),
-        ), patch.object(
-            scheduler.dispatcher.control_plane,
-            "reconcile_interrupted_run_audits_batch",
-            side_effect=[(0, 100, "run_a"), (0, 2, "run_b")],
-        ) as reconcile, patch.object(
-            scheduler.dispatcher, "renew", return_value=True
-        ) as renew, patch.object(
-            scheduler.dispatcher.control_plane, "expire_workflow_deadlines"
-        ):
-            scheduler._recover_after_acquire()
-
-        self.assertEqual(reconcile.call_count, 2)
-        self.assertEqual(
-            [call.kwargs for call in reconcile.call_args_list],
-            [
-                {"max_items": 100, "after_run_id": "", "write_guard": ANY},
-                {"max_items": 100, "after_run_id": "run_a", "write_guard": ANY},
-            ],
-        )
-        renew.assert_called_once()
+    def test_lease_recovery_renews_between_full_batches(self):
+        stages = {
+            "recover_stale_claims": (0, [100, 2]),
+            "recover_interrupted_runs_batch": (([], 0), [([], 100), ([], 2)]),
+            "reconcile_interrupted_run_audits_batch": ((0, 0, ""), [(0, 100, "run_a"), (0, 2, "run_b")]),
+        }
+        for stage, (_, results) in stages.items():
+            with self.subTest(stage=stage), ExitStack() as patches:
+                scheduler = ServiceScheduleLoop(self.root / stage)
+                dispatcher = scheduler.dispatcher
+                self.assertTrue(dispatcher.try_acquire(now_epoch=time.time()))
+                self.addCleanup(dispatcher.release)
+                operations = {}
+                for name, (empty, _) in stages.items():
+                    owner = dispatcher if name == "recover_stale_claims" else dispatcher.control_plane
+                    operations[name] = patches.enter_context(patch.object(owner, name, return_value=empty))
+                operations[stage].side_effect = results
+                renew = patches.enter_context(patch.object(dispatcher, "renew", return_value=True))
+                patches.enter_context(patch.object(dispatcher.control_plane, "expire_workflow_deadlines"))
+                scheduler._recover_after_acquire()
+                calls = operations[stage].call_args_list
+                self.assertEqual([call.kwargs["max_items"] for call in calls], [100, 100])
+                if stage == "reconcile_interrupted_run_audits_batch":
+                    self.assertEqual([call.kwargs for call in calls], [
+                        {"max_items": 100, "after_run_id": "", "write_guard": ANY},
+                        {"max_items": 100, "after_run_id": "run_a", "write_guard": ANY},
+                    ])
+                renew.assert_called_once()
 
     def test_running_scheduler_expires_waiting_workflow_deadline(self):
         service = RuntimeService(self.config)
@@ -3960,32 +3875,25 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         with self.assertRaisesRegex(ValueError, "state directory.*group or others"):
             RuntimeService(config)
 
-    def test_authenticated_ingress_rejects_oversized_body_before_reading_it(self):
-        config = self.config
-        with serving(config) as running:
-            host, port = running.server_address
-            connection = http.client.HTTPConnection(host, port, timeout=2)
-            connection.putrequest("POST", "/webhooks/workflow_service/0.1.0")
-            connection.putheader("Authorization", f"Bearer {AUTH_TOKEN}")
-            connection.putheader("Content-Type", "application/json")
-            connection.putheader("Content-Length", str(1024 * 1024 + 1))
-            connection.endheaders()
-            response = connection.getresponse()
-            payload = json.loads(response.read().decode("utf-8"))
-            connection.close()
-            transfer_connection = http.client.HTTPConnection(host, port, timeout=2)
-            transfer_connection.putrequest("POST", "/webhooks/workflow_service/0.1.0")
-            transfer_connection.putheader("Authorization", f"Bearer {AUTH_TOKEN}")
-            transfer_connection.putheader("Transfer-Encoding", "chunked")
-            transfer_connection.endheaders()
-            transfer_response = transfer_connection.getresponse()
-            transfer_payload = json.loads(transfer_response.read().decode("utf-8"))
-            transfer_connection.close()
-
-        self.assertEqual(response.status, 413)
-        self.assertEqual(payload, {"error": "request body exceeds 1048576 bytes"})
-        self.assertEqual(transfer_response.status, 400)
-        self.assertEqual(transfer_payload, {"error": "transfer encoding is not supported"})
+    def test_ingress_rejects_unauthorized_and_invalid_headers_before_reading_body(self):
+        auth = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+        cases = (
+            ({"Content-Length": "42"}, 401, "authentication required"),
+            ({"Authorization": "Bearer incorrect", "Content-Length": "42"}, 401, "authentication required"),
+            ({**auth, "Content-Type": "application/json", "Content-Length": str(1024 * 1024 + 1)},
+             413, "request body exceeds 1048576 bytes"),
+            ({**auth, "Transfer-Encoding": "chunked"}, 400, "transfer encoding is not supported"),
+        )
+        with serving_address(self.config) as address:
+            for headers, status, message in cases:
+                with self.subTest(message=message), closing(http.client.HTTPConnection(*address, timeout=2)) as connection:
+                    connection.putrequest("POST", "/webhooks/workflow_service/0.1.0")
+                    for name, value in headers.items():
+                        connection.putheader(name, value)
+                    connection.endheaders()
+                    # Deliberately withhold the advertised body until a final HTTP response is received.
+                    response = connection.getresponse()
+                    self.assertApiError((response.status, json.loads(response.read())), status, message)
 
     def test_authenticated_resume_endpoint_requires_exact_decision_and_reuses_audit_path(self):
         config = self.config
@@ -4042,6 +3950,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         serialized = json.dumps(audit)
         self.assertNotIn("must-not-be-accepted", serialized)
 
+    @skipUnless(hasattr(signal, "pause"), "requires a POSIX SIGTERM handler")
     def test_sigterm_smoke_consumes_child_diagnostics_while_waiting(self):
         from scripts import service_boundary_smoke
 
@@ -4133,6 +4042,24 @@ signal.pause()
         )
         self.assertNotIn("first-connector-secret", persisted)
         self.assertNotIn("rotated-connector-secret", persisted)
+
+
+class _FirstEntryLock:
+    """Trigger one lifecycle transition while a real reentrant lock is held."""
+
+    def __init__(self, callback):
+        self.lock = threading.RLock()
+        self.callback = callback
+
+    def __enter__(self):
+        self.lock.acquire()
+        if self.callback:
+            callback, self.callback = self.callback, None
+            callback()
+        return self
+
+    def __exit__(self, *exc):
+        self.lock.release()
 
 
 def _run_service_and_trigger(root: Path, state_dir: Path, idempotency_key: str):

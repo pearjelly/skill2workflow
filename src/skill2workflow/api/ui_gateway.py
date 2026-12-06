@@ -5,9 +5,11 @@ import httpx
 
 from ..artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from ..service_routes import ENDPOINTS
-from ..service import MAX_REQUEST_BODY_BYTES, read_service_bearer_token
-from ..dashboard import MAX_LIVE_SNAPSHOT_BYTES
-from ..client.operations import MAX_SERVICE_ACTION_RESPONSE_BYTES, MAX_SUPPORT_BUNDLE_RESPONSE_BYTES, service_endpoint
+from ..credentials import read_service_bearer_token
+from ..webhooks import MAX_REQUEST_BODY_BYTES
+from ..domain.requests import OPERATIONS
+from ..domain.resources import DISCOVERY
+from ..client.transport import MAX_SERVICE_ACTION_RESPONSE_BYTES, service_endpoint
 
 
 _REFERENCE = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}"
@@ -28,8 +30,9 @@ _WORKSPACE_OPERATIONS = (
 )
 _ROUTES = tuple((name, ENDPOINTS[name].method, re.compile(ENDPOINTS[name].path.format_map(_FIELDS)))
                 for name in _WORKSPACE_OPERATIONS)
-_RESPONSE_LIMITS = {"workflow_definition": MAX_WORKFLOW_ARTIFACT_BYTES, "control_snapshot": MAX_LIVE_SNAPSHOT_BYTES,
-                    "support_bundle": MAX_SUPPORT_BUNDLE_RESPONSE_BYTES}
+_RESPONSE_LIMITS = {**{resource.operation: resource.byte_limit for resource in DISCOVERY},
+                    **{name: contract.byte_limit for name, contract in OPERATIONS.items()},
+                    "workflow_definition": MAX_WORKFLOW_ARTIFACT_BYTES}
 
 
 def gateway_operation(method, path):

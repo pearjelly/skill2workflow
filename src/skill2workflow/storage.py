@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .security.safe_io import path_has_symlink_component
-from .persistence import create_store, schema
+from .persistence import SQLWorkspaceStore, create_store, schema
 from .persistence.windows import read_snapshot as _sqlite_read_snapshot, status_page
 from . import _retention_links, _run_checkpoint
 from .api.identity import current_identity
@@ -79,6 +79,28 @@ _LEGACY_AUDIT_COLUMNS = {
 }
 _CURRENT_AUDIT_COLUMNS = _LEGACY_AUDIT_COLUMNS | {"prev_digest", "digest"}
 
+
+_RUN_HEADER = ("run_id", "workflow_id", "workflow_version", "status", "current_node")
+_RUN_SUMMARY_FIELDS = (*_RUN_HEADER, "event_count", "node_result_count")
+_RUN_UPSERT = schema.projection_upsert(
+    "runs", "run_id", (*_RUN_HEADER[1:], "state_json", "updated_at"), values={"updated_at": "datetime('now')"},
+    updates={"updated_at": "case when runs.state_json=excluded.state_json then runs.updated_at else excluded.updated_at end"},
+)
+_RUN_SUMMARY_UPSERT = schema.projection_upsert(
+    "run_summaries", "run_id", (*_RUN_SUMMARY_FIELDS[1:], "updated_at", "detail_projection_json", "snapshot_errors_json"),
+    values={"updated_at": "(select updated_at from runs where run_id=?)"},
+)
+_TICKET_FIELDS = ("owner_id", "execution_id", "status", "claimed_at", "updated_at")
+_TICKET_UPSERT = schema.projection_upsert("run_executions", "run_id", _TICKET_FIELDS)
+_TIMER_UPSERT = schema.projection_upsert("run_timers", "run_id", ("sequence", "due_at", "identity_json"))
+_DEADLINE_UPSERT = schema.projection_upsert("run_deadline_index", "run_id", ("deadline_us",))
+
+
+def _run_header(state):
+    return (state["run_id"], state.get("workflow_id", "workflow"), state.get("workflow_version", "0.1.0"),
+            state.get("status", "created"), state.get("current_node", ""))
+
+
 _DUE_WORKFLOW_DEADLINES_SQL = """
     select d.run_id
     from run_deadline_index d indexed by run_deadline_due
@@ -123,7 +145,7 @@ def observe_run_checkpoints(run_id, callback, *, descendants=None):
         _checkpoint_observer.reset(token)
 
 
-class _SQLiteStore:
+class _SQLiteStore(SQLWorkspaceStore):
     def __init__(self, state_dir: Path, *, read_only: bool = False):
         self.state_dir = Path(state_dir)
         self.read_only = read_only
@@ -153,8 +175,7 @@ class SqliteRunStore(_SQLiteStore):
     split_name = "runs.sqlite3"
 
     def save(self, state: RunState, *, append_events: bool = False) -> None:
-        with self._connection() as connection:
-            connection.execute("begin immediate")
+        with self._writer() as connection:
             current = connection.execute(
                 "select c.status from runs r left join run_cancellations c using(run_id) where r.run_id=?",
                 (state["run_id"],),
@@ -187,10 +208,7 @@ class SqliteRunStore(_SQLiteStore):
     ) -> None:
         owner = _required_execution_value(owner_id, "owner")
         execution = _required_execution_value(execution_id, "id")
-        with self._connection() as connection:
-            connection.execute("begin immediate")
-            if execution_guard is not None:
-                execution_guard()
+        with self._writer(execution_guard) as connection:
             _insert_sqlite_initial_run(connection, state, trigger_fingerprint)
             now = _utc_now()
             connection.execute(
@@ -206,8 +224,7 @@ class SqliteRunStore(_SQLiteStore):
         """Save a new local keyed run and its recovery binding before execution."""
         if not trigger_fingerprint:
             raise ValueError("trigger run requires a request fingerprint")
-        with self._connection() as connection:
-            connection.execute("begin immediate")
+        with self._writer() as connection:
             _insert_sqlite_initial_run(connection, state, trigger_fingerprint)
 
     def claim_execution(
@@ -221,10 +238,7 @@ class SqliteRunStore(_SQLiteStore):
                 or expected_state.get("status") != expected_status):
             raise ExecutionFencedError("execution ownership was fenced")
         expected_document = _encode_sqlite_run_state(expected_state)
-        with self._connection() as connection:
-            connection.execute("begin immediate")
-            if execution_guard is not None:
-                execution_guard()
+        with self._writer(execution_guard) as connection:
             run = connection.execute(
                 "select status, state_json from runs where run_id = ?", (run_id,)
             ).fetchone()
@@ -244,20 +258,7 @@ class SqliteRunStore(_SQLiteStore):
             if ticket and str(ticket[0]) != ("interrupted" if checkpoint else "released"):
                 raise ExecutionFencedError("execution ownership was fenced")
             now = _utc_now()
-            connection.execute(
-                """
-                insert into run_executions (
-                    run_id, owner_id, execution_id, status, claimed_at, updated_at
-                ) values (?, ?, ?, 'active', ?, ?)
-                on conflict(run_id) do update set
-                    owner_id = excluded.owner_id,
-                    execution_id = excluded.execution_id,
-                    status = 'active',
-                    claimed_at = excluded.claimed_at,
-                    updated_at = excluded.updated_at
-                """,
-                (run_id, owner, execution, now, now),
-            )
+            connection.execute(_TICKET_UPSERT, (run_id, owner, execution, "active", now, now))
 
     def save_execution(
         self, state: RunState, owner_id: str, execution_id: str, *,
@@ -265,10 +266,7 @@ class SqliteRunStore(_SQLiteStore):
     ) -> None:
         owner = _required_execution_value(owner_id, "owner")
         execution = _required_execution_value(execution_id, "id")
-        with self._connection() as connection:
-            connection.execute("begin immediate")
-            if execution_guard is not None:
-                execution_guard()
+        with self._writer(execution_guard) as connection:
             ticket = connection.execute(
                 """
                 select status from run_executions
@@ -331,8 +329,7 @@ class SqliteRunStore(_SQLiteStore):
     def finish_interrupted_resume(self, run_id: str, owner_id: str, *, expected_state: RunState, approved: bool) -> str:
         """Settle only the active ticket belonging to this single-invocation owner."""
         owner = _required_execution_value(owner_id, "owner")
-        with self._connection() as db:
-            db.execute("begin immediate")
+        with self._writer() as db:
             row = db.execute(
                 """select e.execution_id, case when typeof(r.state_json) = 'text'
                           and length(cast(r.state_json as blob)) <= ? then r.state_json end
@@ -365,10 +362,7 @@ class SqliteRunStore(_SQLiteStore):
             _validate_interrupted_recovery_limit(max_items)
         recovered: List[RunState] = []
         processed = 0
-        with self._connection() as connection:
-            connection.execute("begin immediate")
-            if write_guard is not None:
-                write_guard()
+        with self._writer(write_guard) as connection:
             rows = _iter_foreign_active_execution_rows(connection, owner, max_items)
             for run_id, raw_state in rows:
                 processed += 1
@@ -420,8 +414,7 @@ class SqliteRunStore(_SQLiteStore):
 
     def rebuild_run_projections(self, run_id: str) -> RunState:
         """Replay an existing run without executing a node or re-emitting an audit event."""
-        with self._connection() as db:
-            db.execute("begin immediate")
+        with self._writer() as db:
             return _rebuild_run_projections(db, run_id)
 
     def replay_run(self, run_id: str, *, revision=None) -> RunState:
@@ -611,20 +604,7 @@ class SqliteRunStore(_SQLiteStore):
         if [row[1] for row in rows] != ["human_gate_waiting", "human_gate_resumed"]:
             return None
 
-        decisions = []
-        for _, event_type, node_id, timestamp, payload in rows:
-            if not isinstance(node_id, str) or not isinstance(timestamp, str) or not isinstance(payload, str):
-                raise ValueError(inconsistent)
-            try:
-                event = json.loads(payload, object_pairs_hook=unique_json_object)
-            except (ValueError, RecursionError):
-                raise ValueError(inconsistent) from None
-            if not isinstance(event, dict) or (event.get("type"), event.get("node_id"), event.get("timestamp")) != (
-                event_type, node_id, timestamp,
-            ):
-                raise ValueError(inconsistent)
-            decisions.append(event)
-        waiting, resumed = decisions
+        waiting, resumed = (_checked_indexed_event(row, inconsistent, default=None) for row in rows)
         if not waiting["node_id"] or waiting["node_id"] != resumed["node_id"]:
             return None
         approved = resumed.get("approved")
@@ -676,18 +656,10 @@ class SqliteRunStore(_SQLiteStore):
         if len(rows) != min(upper, limit):
             raise ValueError(invalid)
         events = []
-        for index, (sequence, kind, node, stamp, payload) in enumerate(reversed(rows)):
-            if sequence != upper - len(rows) + index + 1 or not isinstance(payload, str):
+        for sequence, row in enumerate(reversed(rows), start=upper - len(rows) + 1):
+            if sequence != row[0]:
                 raise ValueError(invalid)
-            try:
-                event = json.loads(payload, object_pairs_hook=unique_json_object)
-            except (ValueError, RecursionError):
-                raise ValueError(invalid) from None
-            if (not isinstance(event, dict) or not isinstance(kind, str) or not kind
-                    or not isinstance(node, str) or not isinstance(stamp, str)
-                    or (event.get("type"), event.get("node_id", ""), event.get("timestamp", "")) != (kind, node, stamp)):
-                raise ValueError(invalid)
-            events.append((sequence, event))
+            events.append((sequence, _checked_indexed_event(row, invalid, default="")))
         if (check_terminal_node and status == "failed" and events and events[-1][0] == total
                 and events[-1][1].get("type") == "run_failed"
                 and (not isinstance(current_node, str) or not current_node or events[-1][1].get("node_id") != current_node)):
@@ -860,8 +832,7 @@ class SqliteRunStore(_SQLiteStore):
 
     def enable_atomic_timeout_audits(self):
         """Track the unacknowledged subset of timeout rows, including imported failures."""
-        with self._connection() as db:
-            db.execute("begin immediate")
+        with self._writer() as db:
             if schema.has_table(db, "pending_timeout_audits"):
                 return
             schema.install(db, schema.TIMEOUT_AUDITS)
@@ -916,10 +887,7 @@ class SqliteRunStore(_SQLiteStore):
         except (TypeError, ValueError, OverflowError):
             # Match the authoritative expiry check's fail-closed behavior.
             now_us = (1 << 63) - 1
-        with self._connection() as connection:
-            connection.execute("begin immediate")
-            if write_guard is not None:
-                write_guard()
+        with self._writer(write_guard) as connection:
             rows = connection.execute(_DUE_WORKFLOW_DEADLINES_SQL, (now_us, limit)).fetchall()
             for (run_id,) in rows:
                 (raw_state,) = connection.execute(
@@ -980,10 +948,7 @@ class SqliteRunStore(_SQLiteStore):
             ]
 
     def request_cancellation(self, run_id: str, *, execution_guard: Optional[Callable[[], None]] = None, on_request=None):
-        with self._connection() as connection:
-            connection.execute("begin immediate")
-            if execution_guard is not None:
-                execution_guard()
+        with self._writer(execution_guard) as connection:
             row = connection.execute(
                 "select state_json from runs where run_id = ?", (run_id,)
             ).fetchone()
@@ -1047,8 +1012,7 @@ class SqliteRunStore(_SQLiteStore):
             )
 
     def _initialize(self) -> None:
-        with self._connection() as connection:
-            connection.execute("begin immediate")
+        with self._writer() as connection:
             schema.install(connection, schema.RUNS)
             if self.db_path.name == UNIFIED_DATABASE:
                 had_journal = schema.has_table(connection, "run_checkpoint_changes")
@@ -1125,11 +1089,7 @@ class SqliteControlStore(_SQLiteStore):
         super().__init__(state_dir, read_only=read_only)
 
     def load_index(self) -> Dict[str, WorkflowRecord]:
-        with self._connection() as connection:
-            rows = connection.execute(
-                "select record_key, record_json from workflow_versions order by record_key"
-            ).fetchall()
-        return {str(row[0]): _decode_sqlite_workflow_record(row[1]) for row in rows}
+        return dict(self.iter_workflow_records())
 
     def get_workflow_record(self, workflow_id: str, version: str) -> WorkflowRecord:
         key = _workflow_record_key(workflow_id, version)
@@ -1227,8 +1187,7 @@ class SqliteControlStore(_SQLiteStore):
 
     def save_index(self, index: Dict[str, WorkflowRecord]) -> None:
         records = [_registry_values(key, record) for key, record in index.items()]
-        with self._connection() as connection:
-            connection.execute("begin immediate")
+        with self._writer() as connection:
             connection.execute("delete from workflow_alias_index")
             connection.execute("delete from workflow_versions")
             connection.executemany(_INSERT_REGISTRY_RECORD, records)
@@ -1249,8 +1208,7 @@ class SqliteControlStore(_SQLiteStore):
         version = str(record.get("version", ""))
         key = _workflow_record_key(workflow_id, version)
         values = _registry_values(key, record)
-        with self._connection() as connection:
-            connection.execute("begin immediate")
+        with self._writer() as connection:
             row = _registry_row(connection, key, required=False)
             if row is not None:
                 try:
@@ -1302,8 +1260,7 @@ class SqliteControlStore(_SQLiteStore):
     ) -> bool:
         """Remove a newly-created artifact only while its registry key is absent."""
 
-        with self._connection() as connection:
-            connection.execute("begin immediate")
+        with self._writer() as connection:
             row = connection.execute(
                 "select 1 from workflow_versions where record_key = ?",
                 (str(record_key),),
@@ -1337,8 +1294,7 @@ class SqliteControlStore(_SQLiteStore):
         ):
             raise ValueError("workflow deprecation precondition is incomplete")
         key = _workflow_record_key(workflow_id, version)
-        with self._connection() as connection:
-            connection.execute("begin immediate")
+        with self._writer() as connection:
             row = _registry_row(connection, key)
             try:
                 current = _decode_sqlite_workflow_record(row[0])
@@ -1389,8 +1345,7 @@ class SqliteControlStore(_SQLiteStore):
     ) -> WorkflowRecord:
         """Atomically move one alias and append its audit event in SQLite."""
 
-        with self._connection() as connection:
-            connection.execute("begin immediate")
+        with self._writer() as connection:
             target_key = _workflow_record_key(workflow_id, version)
             target_row = _registry_row(connection, target_key)
             target = dict(_decode_sqlite_workflow_record(target_row[0]))
@@ -1496,92 +1451,43 @@ class SqliteControlStore(_SQLiteStore):
     ) -> Dict[str, object]:
         """Atomically reserve one trigger key before executing its side effects."""
 
-        now = _utc_now()
-        with self._connection() as connection:
-            connection.execute("begin immediate")
-            row = _select_trigger_idempotency_row(
-                connection, workflow_id, workflow_version, idempotency_key
-            )
-            if row is None:
-                connection.execute(
-                    """
-                    insert into trigger_idempotency (
-                        workflow_id, workflow_version, idempotency_key,
-                        request_fingerprint, status, response_json, created_at, updated_at
-                    ) values (?, ?, ?, ?, 'pending', '', ?, ?)
-                    """,
-                    (
-                        workflow_id,
-                        workflow_version,
-                        idempotency_key,
-                        request_fingerprint,
-                        now,
-                        now,
-                    ),
-                )
-                return {
-                    "status": "claimed",
-                    "request_fingerprint": request_fingerprint,
-                    "response_json": "",
-                }
-            return _trigger_idempotency_row(row)
+        key = (workflow_id, workflow_version, idempotency_key)
+        with self._writer() as connection:
+            now = _utc_now()
+            claimed = connection.execute(
+                """insert into trigger_idempotency (
+                       workflow_id, workflow_version, idempotency_key, request_fingerprint,
+                       status, response_json, created_at, updated_at
+                   ) values (?, ?, ?, ?, 'pending', '', ?, ?)
+                   on conflict(workflow_id, workflow_version, idempotency_key) do nothing""",
+                (*key, request_fingerprint, now, now),
+            ).rowcount
+            if claimed:
+                return {"status": "claimed", "request_fingerprint": request_fingerprint, "response_json": ""}
+            return _trigger_idempotency_row(_select_trigger_idempotency_row(connection, *key))
 
     def complete_trigger_idempotency(
-        self,
-        workflow_id: str,
-        workflow_version: str,
-        idempotency_key: str,
-        request_fingerprint: str,
-        response: Dict[str, object],
+        self, workflow_id: str, workflow_version: str, idempotency_key: str,
+        request_fingerprint: str, response: Dict[str, object],
     ) -> None:
-        """Persist only the compact trigger response after execution completes."""
-
-        response_json = _encode_sqlite_trigger_response(response)
-        with self._connection() as connection:
-            updated = connection.execute(
-                """
-                update trigger_idempotency
-                set status = 'completed', response_json = ?, updated_at = ?
-                where workflow_id = ? and workflow_version = ? and idempotency_key = ?
-                  and request_fingerprint = ? and status = 'pending'
-                """,
-                (
-                    response_json,
-                    _utc_now(),
-                    workflow_id,
-                    workflow_version,
-                    idempotency_key,
-                    request_fingerprint,
-                ),
-            ).rowcount
-            if updated != 1:
-                raise ValueError("trigger idempotency claim is no longer pending")
+        key = (workflow_id, workflow_version, idempotency_key, request_fingerprint)
+        if not self._settle_trigger(key, "completed", _encode_sqlite_trigger_response(response)):
+            raise ValueError("trigger idempotency claim is no longer pending")
 
     def mark_trigger_idempotency_unresolved(
-        self,
-        workflow_id: str,
-        workflow_version: str,
-        idempotency_key: str,
-        request_fingerprint: str,
+        self, workflow_id: str, workflow_version: str, idempotency_key: str, request_fingerprint: str,
     ) -> None:
-        """Fail closed when execution outcome is not known to be safe to replay."""
+        self._settle_trigger((workflow_id, workflow_version, idempotency_key, request_fingerprint), "unresolved", None)
 
+    def _settle_trigger(self, key, status, response):
+        """Exactly one pending claim may change, including when called inside a run checkpoint."""
         with self._connection() as connection:
-            connection.execute(
-                """
-                update trigger_idempotency
-                set status = 'unresolved', updated_at = ?
-                where workflow_id = ? and workflow_version = ? and idempotency_key = ?
-                  and request_fingerprint = ? and status = 'pending'
-                """,
-                (
-                    _utc_now(),
-                    workflow_id,
-                    workflow_version,
-                    idempotency_key,
-                    request_fingerprint,
-                ),
-            )
+            return connection.execute(
+                """update trigger_idempotency set status = ?, response_json = coalesce(?, response_json), updated_at = ?
+                   where workflow_id = ? and workflow_version = ? and idempotency_key = ?
+                         and request_fingerprint = ? and status = 'pending'""",
+                (status, response, _utc_now(), *key),
+            ).rowcount
 
     def list_audit_events(
         self,
@@ -1701,8 +1607,7 @@ class SqliteControlStore(_SQLiteStore):
 
     def _initialize(self) -> None:
         self.workflows_dir.mkdir(parents=True, exist_ok=True)
-        with self._connection() as connection:
-            connection.execute("begin immediate")
+        with self._writer() as connection:
             _initialize_workflow_versions(connection)
             schema.install(connection, schema.AUDIT)
             _ensure_audit_integrity_schema(connection)
@@ -1816,6 +1721,21 @@ def _audit_page_from_connection(
 
 
 _AUDIT_INDEX_FIELDS = (("type", "event"), ("workflow_id", ""), ("workflow_version", ""), ("run_id", ""), ("timestamp", ""))
+
+
+def _checked_indexed_event(row, error, *, default):
+    """Prove a bounded event document agrees with its separately indexed fields."""
+    _, kind, node, stamp, payload = row
+    if not isinstance(kind, str) or not kind or not all(isinstance(v, str) for v in (node, stamp, payload)):
+        raise ValueError(error)
+    try:
+        event = json.loads(payload, object_pairs_hook=unique_json_object)
+    except (ValueError, RecursionError):
+        raise ValueError(error) from None
+    if (not isinstance(event, dict)
+            or (event.get("type"), event.get("node_id", default), event.get("timestamp", default)) != (kind, node, stamp)):
+        raise ValueError(error)
+    return event
 
 
 def _event_value(event: Dict[str, object], key: str, default: str) -> str:
@@ -2596,13 +2516,7 @@ def _sync_workflow_deadline_index(connection, state: RunState) -> None:
     else:
         connection.execute("delete from run_deadline_index where run_id = ?", (state["run_id"],))
         return
-    connection.execute(
-        """
-        insert into run_deadline_index (run_id, deadline_us) values (?, ?)
-        on conflict(run_id) do update set deadline_us = excluded.deadline_us
-        """,
-        (state["run_id"], deadline_us),
-    )
+    connection.execute(_DEADLINE_UPSERT, (state["run_id"], deadline_us))
 
 
 def _insert_sqlite_initial_run(connection, state: RunState, trigger_fingerprint: str) -> None:
@@ -2640,29 +2554,7 @@ def _upsert_sqlite_state(connection, state: RunState, *, append_events: bool = T
     events = state.get("events", [])
     if not isinstance(events, list):
         events = []
-    connection.execute(
-        """
-        insert into runs (
-            run_id, workflow_id, workflow_version, status, current_node,
-            state_json, updated_at
-        ) values (?, ?, ?, ?, ?, ?, datetime('now'))
-        on conflict(run_id) do update set
-            workflow_id = excluded.workflow_id,
-            workflow_version = excluded.workflow_version,
-            status = excluded.status,
-            current_node = excluded.current_node,
-            state_json = excluded.state_json,
-            updated_at = case when runs.state_json=excluded.state_json then runs.updated_at else excluded.updated_at end
-        """,
-        (
-            state["run_id"],
-            state.get("workflow_id", "workflow"),
-            state.get("workflow_version", "0.1.0"),
-            state.get("status", "created"),
-            state.get("current_node", ""),
-            payload,
-        ),
-    )
+    connection.execute(_RUN_UPSERT, (*_run_header(state), payload))
     if unified:
         _run_checkpoint.bind(connection, state, prepared, expected_digest=base.workflow_digest)
         if change:
@@ -2717,7 +2609,7 @@ def _project_run(connection, state):
         execution = state.get("execution", {})
         wait = execution.get("wait", {})
         if state["status"] == "waiting" and wait.get("kind") == "timer" and not execution.get("parent_run_id"):
-            connection.execute("insert or replace into run_timers values(?,?,?,?)",
+            connection.execute(_TIMER_UPSERT,
                                (state["run_id"], wait["sequence"], wait["due_at"], json.dumps(execution.get("identity", {}))))
         else:
             connection.execute("delete from run_timers where run_id=?", (state["run_id"],))
@@ -2851,39 +2743,10 @@ def _upsert_sqlite_summary(connection, state: RunState) -> None:
         from .engine.signals import approval_projection
         projection["approval"] = approval_projection(state)
     detail_projection = json.dumps(projection, ensure_ascii=False, separators=(",", ":"))
-    connection.execute(
-        """
-        insert into run_summaries (
-            run_id, workflow_id, workflow_version, status, current_node,
-            event_count, node_result_count, updated_at, detail_projection_json, snapshot_errors_json
-        ) values (?, ?, ?, ?, ?, ?, ?, (select updated_at from runs where run_id=?), ?, ?)
-        on conflict(run_id) do update set
-            workflow_id = excluded.workflow_id,
-            workflow_version = excluded.workflow_version,
-            status = excluded.status,
-            current_node = excluded.current_node,
-            event_count = excluded.event_count,
-            node_result_count = excluded.node_result_count,
-            detail_projection_json = excluded.detail_projection_json,
-            snapshot_errors_json = excluded.snapshot_errors_json,
-            updated_at = excluded.updated_at
-        """,
-        (
-            state["run_id"],
-            state.get("workflow_id", "workflow"),
-            state.get("workflow_version", "0.1.0"),
-            state.get("status", "created"),
-            state.get("current_node", ""),
-            len(events),
-            len(node_results),
-            state["run_id"],
-            detail_projection,
-            json.dumps(errors) if errors else "{}",
-        ),
-    )
-
-
-_RUN_SUMMARY_FIELDS = ("run_id", "workflow_id", "workflow_version", "status", "current_node", "event_count", "node_result_count")
+    connection.execute(_RUN_SUMMARY_UPSERT, (
+        *_run_header(state), len(events), len(node_results), state["run_id"],
+        detail_projection, json.dumps(errors) if errors else "{}",
+    ))
 
 
 def _run_summary_columns(table):

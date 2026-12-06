@@ -5,9 +5,9 @@ from pydantic import Field, model_validator
 
 from .api import APIModel
 from .inventory import Count, Digest, DispatchCounts, Nonempty, RunCounts, RunList, WorkflowCounts
+from ..state_layout import VersionedLayout as Layout
 
 
-Layout = Literal["skill2workflow-sqlite-layout-0.1.0", "skill2workflow-sqlite-layout-0.2.0"]
 ServiceStatus = Literal["starting", "ready", "draining", "stopped"]
 ArtifactIssueType = Literal["missing", "unsafe_reference", "unsafe_artifact", "invalid_json",
                             "oversized", "checksum_mismatch", "orphaned"]

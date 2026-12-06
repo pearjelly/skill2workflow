@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import subprocess
 import sys
 import threading
@@ -41,6 +40,9 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.skill2workflow_testing.service import (
     available_port as _available_port,
+    source_environment as _cli_environment,
+    start_service,
+    stop_service,
     wait_until_ready as _wait_until_ready,
 )
 from scripts.skill2workflow_testing._smoke_workspace import smoke_workspace_session
@@ -136,7 +138,7 @@ def _run_recovery_smoke(work_dir: Path) -> dict:
                          "interval_seconds": 3600, "missed_run_policy": "latest"},
             "trigger": {"input": SCHEDULED_INPUT},
         })
-        active = _start_service(config_path)
+        active = start_service(config_path, capture_stderr=False)
         _wait_until_ready(service_port, active, timeout=5)
         client = subprocess.Popen(_cli_command(*trigger_args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   text=True, cwd=str(ROOT), env=_cli_environment())
@@ -161,7 +163,7 @@ def _run_recovery_smoke(work_dir: Path) -> dict:
             claims, expected_review, scheduled_run_id, waiting,
         )
 
-        replacement = _start_service(config_path)
+        replacement = start_service(config_path, capture_stderr=False)
         _wait_until_ready(service_port, replacement, timeout=15)
         recovered = LocalControlPlane(state_dir, storage="sqlite")
         run = recovered.get_run(run_id)
@@ -243,8 +245,7 @@ def _run_recovery_smoke(work_dir: Path) -> dict:
             ),
             "standby_became_ready": True,
         }
-        replacement.terminate()
-        if replacement.wait(timeout=5) != 0:
+        if stop_service(replacement)[0] != 0:
             raise RuntimeError("standby did not stop cleanly before backup")
         if all(checks.values()):
             checks.update(_diagnostic_restore_checks(
@@ -349,12 +350,10 @@ def _cold_restore_checks(work_dir, config_path, port, token_file, trigger_args,
             or blocked.stderr.strip() != "state backup requires the service to be stopped; active scheduler lease found"):
         raise RuntimeError("backup did not refuse the still-current crashed service lease")
     deadline = time.monotonic() + 15
-    while time.monotonic() < deadline:
-        if _local_backup_is_ready(state_dir):
-            break
+    while not _local_backup_is_ready(state_dir):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("crashed service lease did not expire before backup deadline")
         time.sleep(0.2)
-    else:
-        raise RuntimeError("crashed service lease did not expire before backup deadline")
 
     verified = _verified_crash_backup(state_dir, backup)
     source_digest = _fixture_state_checksums(state_dir)
@@ -502,12 +501,11 @@ def _isolated_restored_service(config_path, port, diagnostic):
     config["runtime"]["recurring_dispatch_enabled"] = False
     diagnostic_config.write_text(json.dumps(config), encoding="utf-8")
     diagnostic_config.chmod(0o600)
-    process = _start_service(diagnostic_config)
+    process = start_service(diagnostic_config, capture_stderr=False)
     try:
         _wait_until_ready(port, process, timeout=5)
         yield diagnostic_config
-        process.terminate()
-        if process.wait(timeout=5) != 0:
+        if stop_service(process)[0] != 0:
             raise RuntimeError("isolated diagnostic service did not stop cleanly")
     finally:
         _close_process(process)
@@ -585,15 +583,6 @@ def _close_process(process):
             stream.close()
 
 
-def _cli_environment():
-    environment = dict(os.environ)
-    existing = environment.get("PYTHONPATH", "")
-    environment["PYTHONPATH"] = str(SRC) + (
-        os.pathsep + existing if existing else ""
-    )
-    return environment
-
-
 def _cli_command(*args):
     return [sys.executable, "-m", "skill2workflow.cli", *args]
 
@@ -610,17 +599,6 @@ def _cli_json(result):
         except ValueError:
             pass
     return None
-
-
-def _start_service(config_path: Path):
-    return subprocess.Popen(
-        _cli_command("service", "--config", str(config_path)),
-        cwd=str(ROOT),
-        env=_cli_environment(),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
 
 
 def _active_run_id(state_dir: Path, workflow_id: str) -> str:

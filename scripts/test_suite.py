@@ -12,6 +12,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+CONTEXT = multiprocessing.get_context("forkserver" if "forkserver" in multiprocessing.get_all_start_methods() else "spawn")
 
 
 def discovered_modules():
@@ -69,9 +70,8 @@ def _child(result, module, count, coverage_file):
 
 def isolated_module(module, count, coverage_file):
     """Give each module its own interpreter, SQLite handles and event loop."""
-    context = multiprocessing.get_context("spawn")
-    receiver, sender = context.Pipe(duplex=False)
-    child = context.Process(target=_child, args=(sender, module, count, coverage_file))
+    receiver, sender = CONTEXT.Pipe(duplex=False)
+    child = CONTEXT.Process(target=_child, args=(sender, module, count, coverage_file))
     try:
         child.start()
         sender.close()
@@ -100,6 +100,10 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.workers <= 32:
         parser.error("workers must be between 1 and 32")
+    # Children share imported third-party libraries while application code,
+    # coverage, database connections and event loops start independently.
+    if CONTEXT.get_start_method() == "forkserver":
+        CONTEXT.set_forkserver_preload(["pydantic", "fastapi", "httpx", "jsonschema", "yaml", "markdown_it"])
     started = time.monotonic()
     modules = discovered_modules()
     if args.shard:

@@ -56,10 +56,18 @@ class ContinuousIntegrationContractTests(TestCase):
                 self.assertIn(f"scripts/{scenario}_smoke.py", commands(jobs[job]))
         self.assertIn("--systemd-analyze-verify", commands(jobs["systemd-verify"]))
         self.assertIn("postgres", jobs["integrations"]["services"])
-        artifacts = commands(jobs["artifact-gates"])
-        for stage in ("tests.e2e.test_installed_quickstart", "tests/compat/installed.py enterprise",
-                      "editor_http_browser_smoke.py", "npm run verify", "secret_hygiene.py"):
-            self.assertIn(stage, artifacts)
+        self.assertIn("npm run verify", commands(jobs["workspace-assets"]))
+        self.assertNotIn("needs", jobs["workspace-assets"])
+        for name in ("artifact-gates", "installed-journeys"):
+            self.assertEqual(jobs[name]["needs"], "reproducibility")
+            downloaded = [step["with"]["name"] for step in jobs[name]["steps"] if "download-artifact" in step.get("uses", "")]
+            self.assertEqual(downloaded, ["skill2workflow-wheelhouse-linux"])
+        self.assertIn("tests.e2e.test_installed_quickstart", commands(jobs["artifact-gates"]))
+        journeys = commands(jobs["installed-journeys"])
+        for stage in ("--from-release", "tests/compat/installed.py enterprise", "editor_http_browser_smoke.py",
+                      "tests/compat/installed.py browser", "secret_hygiene.py"):
+            self.assertIn(stage, journeys)
+        self.assertIn("--prepare-wheel", commands(jobs["reproducibility"]))
         self.assertIn("reproducible_build.py", commands(jobs["reproducibility"]))
         self.assertNotIn("needs", jobs["reproducibility"])
 

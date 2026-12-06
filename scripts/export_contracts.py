@@ -13,10 +13,16 @@ from skill2workflow.domain.schema import workflow_schema
 from skill2workflow.domain.config import ServiceDocument
 from skill2workflow.domain.backup import BackupManifest
 from skill2workflow.example_skills import EXAMPLE_WORKFLOW_NAMES
-
-WORKFLOW_VERSIONS = ("0.1.0", "0.2.0", "0.3.0")
+from skill2workflow.state_layout import MARKER
 from skill2workflow.domain.retention import BackupPolicy, LegacyPolicy, CancellationPolicy, CurrentPolicy
 from pydantic import TypeAdapter
+
+WORKFLOW_VERSIONS = ("0.1.0", "0.2.0", "0.3.0")
+
+
+def standalone(schema, filename, title):
+    return {**schema, "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": f"https://skill2workflow.dev/schemas/{filename}", "title": title}
 
 
 def retention_schemas():
@@ -32,18 +38,14 @@ def retention_schemas():
         title = name.replace("-", " ")
         if policy is BackupPolicy:
             title = "local " + title
-        schemas[filename] = {**schema, "$schema": "https://json-schema.org/draft/2020-12/schema",
-                             "$id": f"https://skill2workflow.dev/schemas/{filename}",
-                             "title": f"skill2workflow {title}"}
+        schemas[filename] = standalone(schema, filename, f"skill2workflow {title}")
     return schemas
 
 
 def backup_schema():
     schema = BackupManifest.model_json_schema()
     schema["properties"]["files"]["items"] = schema.pop("$defs")["BackupMember"]
-    return {**schema, "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "$id": "https://skill2workflow.dev/schemas/state-backup-manifest-0.1.0.schema.json",
-            "title": "skill2workflow self-hosted state backup manifest"}
+    return standalone(schema, "state-backup-manifest-0.1.0.schema.json", "skill2workflow self-hosted state backup manifest")
 
 
 def service_config_schema():
@@ -57,9 +59,8 @@ def service_config_schema():
     descriptor["type"] = ["object", "null"]
     schema["properties"]["credentials"]["properties"]["lark_tenant_access_token"] = descriptor
     schema["properties"]["runtime"]["properties"]["recurring_dispatch_enabled"].pop("title", None)
-    return {**schema, "$defs": definitions, "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "$id": "https://skill2workflow.dev/schemas/service-config-0.2.0.schema.json",
-            "title": "skill2workflow self-hosted service configuration"}
+    return standalone({**schema, "$defs": definitions}, "service-config-0.2.0.schema.json",
+                      "skill2workflow self-hosted service configuration")
 
 
 def workspace_catalog():
@@ -88,6 +89,8 @@ def main():
     schemas = responses()
     schemas.update(retention_schemas())
     schemas["state-backup-manifest-0.1.0.schema.json"] = backup_schema()
+    marker_name = "state-layout-marker-0.1.0.schema.json"
+    schemas[marker_name] = standalone(MARKER.json_schema(), marker_name, "skill2workflow SQLite state layout marker")
     schemas["service-config-0.2.0.schema.json"] = service_config_schema()
     for version in WORKFLOW_VERSIONS:
         name = "workflow.schema.json" if version == "0.1.0" else f"workflow-{version}.schema.json"

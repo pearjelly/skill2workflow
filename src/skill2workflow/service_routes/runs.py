@@ -6,8 +6,8 @@ from urllib.parse import parse_qsl
 
 from .. import service as service_module
 from ..domain import resources
-from ..domain.requests import EMPTY_OBJECT, LEGACY_RESUME, LOOKUP
-from ..api.transport import admitted, bounded_json, projection, read_contract
+from ..domain.requests import APPROVAL_OUTCOME, EMPTY_OBJECT, LEGACY_RESUME, LOOKUP, RUN_DETAIL, RUN_EVENTS
+from ..api.transport import admitted, projection, read_contract
 
 
 class RunRoutes:
@@ -15,7 +15,7 @@ class RunRoutes:
     def _handle_run_detail(self, run_id: str):
         """Serve a bounded status projection for one authenticated run."""
 
-        from ..run_event_page import EventCursorError, build_event_page, parse_event_query
+        from ..run_event_page import parse_event_query
         query = service_module.urlsplit(self.path).query
         params = parse_qsl(query, keep_blank_values=True)
         detail_version = "0.2.0"
@@ -30,48 +30,33 @@ class RunRoutes:
             self._send_json(400, {"error": "invalid run event page query"})
             return
         if options is not None:
-            try:
-                page = build_event_page(self.runtime_service.control_plane.executor.store, run_id, **options)
-            except FileNotFoundError:
-                self._send_json(404, {"error": "run not found"})
-            except EventCursorError:
-                self._send_json(409, {"error": "event cursor outside current run"})
-            except (ValueError, OSError, service_module.sqlite3.Error, RecursionError):
-                self._send_json(503, {"error": "run event page unavailable"})
-            else:
-                self._send_json(200, page, compact=True)
-            return
+            return self._run_events(run_id, options)
         try:
             sequence = service_module._approval_outcome_query(self.path)
         except ValueError:
             self._send_json(400, {"error": "approval outcome query is invalid"})
             return
         if sequence is not None:
-            try:
-                approved = self.runtime_service.control_plane.read_recorded_approval(run_id, sequence)
-            except FileNotFoundError:
-                self._send_json(404, {"error": "run not found"})
-                return
-            except (ValueError, OSError, service_module.sqlite3.Error):
-                self._send_json(503, {"error": "approval outcome unavailable"})
-                return
-            self._send_json(200, service_module._approval_outcome_report(run_id, sequence, approved), compact=True)
-            return
+            return self._approval_outcome(run_id, sequence)
+        return self._run_detail(run_id, detail_version)
+
+    @projection(RUN_EVENTS, missing_file="run not found", compact=True)
+    def _run_events(self, run_id, options):
+        from ..run_event_page import EventCursorError, build_event_page
         try:
-            detail = service_module.build_run_detail_from_control(
-                self.runtime_service.control_plane,
-                run_id,
-                max_events=service_module.MAX_RUN_DETAIL_EVENTS,
-                detail_version=detail_version,
-            )
-            encoded = bounded_json(detail, service_module.MAX_RUN_DETAIL_RESPONSE_BYTES, 'run detail exceeds response limit')
-        except FileNotFoundError:
-            self._send_json(404, {"error": "run not found"})
-            return
-        except (ValueError, OSError, service_module.sqlite3.Error):
-            self._send_json(503, {"error": "run detail unavailable"})
-            return
-        self._send_bytes(200, encoded)
+            return build_event_page(self.runtime_service.control_plane.executor.store, run_id, **options)
+        except EventCursorError:
+            raise service_module.WebhookError("event cursor outside current run", status_code=409) from None
+
+    @projection(APPROVAL_OUTCOME, missing_file="run not found", compact=True)
+    def _approval_outcome(self, run_id, sequence):
+        approved = self.runtime_service.control_plane.read_recorded_approval(run_id, sequence)
+        return service_module._approval_outcome_report(run_id, sequence, approved)
+
+    @projection(RUN_DETAIL, missing_file="run not found")
+    def _run_detail(self, run_id, detail_version):
+        return service_module.build_run_detail_from_control(self.runtime_service.control_plane, run_id,
+                                                           max_events=service_module.MAX_RUN_DETAIL_EVENTS, detail_version=detail_version)
 
     @admitted(empty='run list request must not include a body')
     @projection(resources.RUNS)

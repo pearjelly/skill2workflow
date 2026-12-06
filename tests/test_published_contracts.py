@@ -227,6 +227,8 @@ class LiveControlSnapshotContractTests(TestCase):
 class MigrationContractTests(TestCase):
     def test_state_layout_marker_schema_matches_runtime_contract(self):
         schema = load_schema("state-layout-marker-0.1.0.schema.json")
+        from skill2workflow.state_layout import MARKER
+        self.assertEqual(schema["properties"], MARKER.json_schema()["properties"])
         self.assertEqual(
             schema["properties"]["schema_version"]["const"],
             "skill2workflow-state-layout-marker-0.1.0",

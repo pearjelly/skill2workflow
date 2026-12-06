@@ -204,7 +204,7 @@ host; use this endpoint for a remote, TLS-terminated self-hosted deployment.
 PYTHONPATH=src python3 -m unittest \
   tests.test_service.RuntimeServiceTests.test_audit_consistency_is_authenticated_bounded_and_read_only \
   tests.test_service.RuntimeServiceTests.test_audit_consistency_is_available_before_readiness \
-  tests.test_service.RuntimeServiceTests.test_audit_consistency_rejects_oversized_projection_without_disclosure \
+  tests.test_service.RuntimeServiceTests.test_oversized_reports_return_fixed_errors_without_private_content \
   tests.test_service.RuntimeServiceTests.test_audit_consistency_can_target_one_run_beyond_the_global_window \
   tests.test_service_client.ServiceClientTests.test_audit_consistency_uses_authenticated_get_and_validates_contract \
   tests.test_service_client.ServiceClientTests.test_audit_consistency_can_target_one_safe_run_id \

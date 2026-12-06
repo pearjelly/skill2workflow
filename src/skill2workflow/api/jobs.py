@@ -27,6 +27,8 @@ def install_jobs(app, resources):
         if resource.runtime_service.status != "ready":
             return JSONResponse({"error": "service is not ready"}, 503)
         try:
+            if request.query_params.keys() - {"wait_ms"}:
+                raise ValueError("invalid job submission query")
             waits = request.query_params.getlist("wait_ms")
             if len(waits) > 1 or waits and not re.fullmatch(r"[0-9]{1,5}", waits[0]):
                 raise ValueError("invalid wait_ms")
@@ -34,7 +36,7 @@ def install_jobs(app, resources):
             if wait_ms > MAX_WAIT_MS:
                 raise ValueError(f"wait_ms must be between 0 and {MAX_WAIT_MS}")
             size = _content_length(resource)
-            body = await resource.rfile._consume(size) if size else b""
+            body = await resource.rfile._consume(size)
             if len(body) != size:
                 raise service.WebhookError("request body incomplete", status_code=400)
             if operation == "trigger":
@@ -45,20 +47,20 @@ def install_jobs(app, resources):
                         raise ValueError("ambiguous idempotency key")
                     trigger["idempotency_key"] = keys[0]
                 job = await worker.submit_trigger(trigger)
-            elif operation == "checkpoint":
-                EMPTY_OBJECT.parse(json.loads(body, object_pairs_hook=service.request_json_object),
-                                   "checkpoint request requires an empty object")
-                job = await worker.submit_checkpoint(run_id)
-            elif operation == "signal":
-                signal = Signal.model_validate(json.loads(body, object_pairs_hook=service.request_json_object))
-                job = await worker.submit_signal(run_id, signal.signal, signal.payload, signal.expected_waiting_sequence)
             else:
-                data = json.loads(body, object_pairs_hook=service.request_json_object)
-                approval = Resume.model_validate(data)
-                if "expected_waiting_sequence" in data and approval.expected_waiting_sequence is None:
-                    raise ValueError("invalid waiting sequence")
-                job = await worker.submit_resume(run_id, approval.approved, approval.expected_waiting_sequence,
-                                                 form=approval.form, actor_id=request.scope["grant"].actor_id)
+                data = json.loads(body.decode("utf-8"), object_pairs_hook=service.request_json_object)
+                if operation == "checkpoint":
+                    EMPTY_OBJECT.parse(data, "checkpoint request requires an empty object")
+                    job = await worker.submit_checkpoint(run_id)
+                elif operation == "signal":
+                    signal = Signal.model_validate(data)
+                    job = await worker.submit_signal(run_id, signal.signal, signal.payload, signal.expected_waiting_sequence)
+                else:
+                    approval = Resume.model_validate(data)
+                    if "expected_waiting_sequence" in data and approval.expected_waiting_sequence is None:
+                        raise ValueError("invalid waiting sequence")
+                    job = await worker.submit_resume(run_id, approval.approved, approval.expected_waiting_sequence,
+                                                     form=approval.form, actor_id=request.scope["grant"].actor_id)
             if wait_ms:
                 job = await worker.wait(job["job_id"], wait_ms)
                 if job["status"] == "succeeded":
@@ -69,7 +71,7 @@ def install_jobs(app, resources):
                                 {"Location": url_for("job_detail", job_id=job["job_id"]), "Cache-Control": "no-store"})
         except TimeoutError:
             return JSONResponse({"error": "request timed out"}, 408)
-        except (ValidationError, json.JSONDecodeError, UnicodeDecodeError):
+        except (ValidationError, json.JSONDecodeError, UnicodeDecodeError, RecursionError):
             return JSONResponse({"error": "invalid request body"}, 400)
         except (service.WebhookError, service.TriggerIdempotencyError) as exc:
             return JSONResponse({"error": str(exc)}, exc.status_code)

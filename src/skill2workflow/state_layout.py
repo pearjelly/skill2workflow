@@ -7,9 +7,11 @@ import os
 import stat
 import tempfile
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Literal, get_args
+from pydantic import TypeAdapter, ValidationError
 
 from ._json_values import unique_json_object
+from .domain.api import RequestFields
 from .security.safe_io import read_stable_regular_file
 
 
@@ -17,13 +19,22 @@ STATE_LAYOUT_MARKER = "state-layout.json"
 STATE_LAYOUT_MARKER_SCHEMA = "skill2workflow-state-layout-marker-0.1.0"
 SPLIT_STATE_LAYOUT_VERSION = "skill2workflow-sqlite-layout-0.1.0"
 CURRENT_STATE_LAYOUT_VERSION = "skill2workflow-sqlite-layout-0.2.0"
-VERSIONED_LAYOUTS = {SPLIT_STATE_LAYOUT_VERSION, CURRENT_STATE_LAYOUT_VERSION}
+VersionedLayout = Literal[SPLIT_STATE_LAYOUT_VERSION, CURRENT_STATE_LAYOUT_VERSION]
+VERSIONED_LAYOUTS = frozenset(get_args(VersionedLayout))
 UNIFIED_DATABASE = "state.sqlite3"
 LEGACY_STATE_LAYOUT_VERSION = "skill2workflow-sqlite-layout-legacy-unversioned"
 EMPTY_STATE_LAYOUT = "empty"
 _DATABASES = ("control.sqlite3", "runs.sqlite3", "scheduler.sqlite3")
-_MARKER_KEYS = {"schema_version", "state_layout_version", "service_initialized"}
 MAX_STATE_LAYOUT_MARKER_BYTES = 16 * 1024
+
+
+class StateMarker(RequestFields):
+    schema_version: Literal[STATE_LAYOUT_MARKER_SCHEMA]
+    state_layout_version: VersionedLayout
+    service_initialized: bool
+
+
+MARKER = TypeAdapter(StateMarker)
 
 
 def database_names(layout: str):
@@ -198,15 +209,12 @@ def _read_marker(path: Path) -> Dict[str, object]:
         marker = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_json_object)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError("state layout marker is not valid owner-only UTF-8 JSON") from error
-    if not isinstance(marker, dict) or set(marker) != _MARKER_KEYS:
-        raise ValueError("state layout marker has an invalid shape")
-    if marker.get("schema_version") != STATE_LAYOUT_MARKER_SCHEMA:
-        raise ValueError("unsupported state layout marker schema")
-    version = marker.get("state_layout_version")
-    if not isinstance(version, str) or not version:
-        raise ValueError("state layout marker version must be a non-empty string")
-    if version not in VERSIONED_LAYOUTS:
-        raise ValueError(f"unsupported state layout: {version}")
-    if type(marker.get("service_initialized")) is not bool:
-        raise ValueError("state layout marker service_initialized must be a boolean")
-    return marker
+    try:
+        return MARKER.validate_python(marker)
+    except ValidationError as error:
+        issue = error.errors(include_input=False, include_url=False)[0]
+        messages = {("state_layout_version",): "unsupported state layout",
+                    ("schema_version",): "unsupported state layout marker schema",
+                    ("service_initialized",): "state layout marker service_initialized must be a boolean"}
+        message = messages.get(issue["loc"]) if issue["type"] != "missing" else None
+        raise ValueError(message or "state layout marker has an invalid shape") from None

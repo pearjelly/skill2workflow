@@ -13,9 +13,25 @@ from tests.test_service import _service_config, AUTH_TOKEN
 
 
 class ASGICompatibilityTests(TestCase):
+    def test_discovery_response_is_checked_before_serializing_private_extra_fields(self):
+        from unittest.mock import patch
+        from skill2workflow import service
+
+        with TemporaryDirectory() as directory:
+            runtime = RuntimeService(_service_config(Path(directory)))
+            self.addCleanup(runtime._server.server_close)
+            report = service.build_run_list_from_control(runtime.control_plane, max_items=10)
+            with TestClient(create_app(runtime)) as client, patch.object(
+                service, "build_run_list_from_control", return_value={**report, "context": "private-extra-value"},
+            ):
+                reply = client.get("/runs", headers={"Authorization": "Bearer " + AUTH_TOKEN})
+                self.assertEqual(reply.status_code, 503)
+                self.assertEqual(reply.json(), {"error": "run list unavailable"})
+
     def test_trigger_contract_rejects_unrecognized_and_oversized_requests_before_admission(self):
         import sqlite3
         import httpx
+        from contextlib import closing
         from skill2workflow.webhooks import MAX_REQUEST_BODY_BYTES
         from tests.support.runtime import serving
         from tests.test_service import _workflow
@@ -33,8 +49,12 @@ class ASGICompatibilityTests(TestCase):
                             response = client.post(path, content=body, headers=headers)
                             self.assertEqual(response.status_code, status)
                             self.assertNotIn("private-field", response.text)
+                path = "/api/v1/triggers/workflow_service/0.1.0?wait_ms=1&private-field=1"
+                response = client.post(path, json={}, headers=headers)
+                self.assertEqual(response.status_code, 400)
+                self.assertNotIn("private-field", response.text)
                 self.assertEqual(runtime.control_plane.list_runs(), [])
-                with sqlite3.connect(runtime.control_plane.executor.store.db_path) as db:
+                with closing(sqlite3.connect(runtime.control_plane.executor.store.db_path)) as db:
                     self.assertEqual(db.execute("SELECT count(*) FROM worker_jobs").fetchone()[0], 0)
 
     def test_completed_service_is_collectible_after_a_real_lifespan(self):

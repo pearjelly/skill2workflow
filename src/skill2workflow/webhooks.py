@@ -159,7 +159,7 @@ def _parse_json_body(body: bytes) -> Dict[str, object]:
         return {}
     try:
         payload = json.loads(body.decode("utf-8"), object_pairs_hook=request_json_object)
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         raise WebhookError("webhook body must be valid JSON", status_code=400) from None
     if not isinstance(payload, dict):
         raise WebhookError("webhook body must be a JSON object", status_code=400)

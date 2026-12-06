@@ -209,6 +209,9 @@ def _capture_package_streams(process, selector, command, deadline, diagnostics):
 def _run_package_process(repo_root, package_work, deadline, diagnostics):
     command = [sys.executable, str(repo_root / 'scripts' / 'package_smoke.py'),
                '--work-dir', str(package_work)]
+    release = os.environ.get("SKILL2WORKFLOW_QUICKSTART_RELEASE")
+    if release:
+        command.extend(["--from-release", release])
     if diagnostics is not None:
         command.append('--stage-progress')
     try:

@@ -24,6 +24,10 @@ class Discovery(Generic[Result]):
     not_found: str = "run not found"
 
     @property
+    def responses(self):
+        return (self.model,)
+
+    @property
     def path(self):
         return ENDPOINTS[self.operation].path
 

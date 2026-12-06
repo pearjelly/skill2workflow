@@ -18,6 +18,7 @@ import time
 import venv
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from email.parser import Parser
 from pathlib import Path
 from pathlib import PurePosixPath
@@ -170,7 +171,8 @@ REQUIRED_CONSOLE_COMMANDS = (
 
 
 def run_package_smoke(repo_root: Path, work_dir: Path = DEFAULT_WORK_DIR, reset: bool = True, *,
-                      stage_progress: bool = False, build_wheelhouse: Optional[Path] = None) -> Dict[str, object]:
+                      stage_progress: bool = False, build_wheelhouse: Optional[Path] = None,
+                      prepare_wheel=None, from_release=None, install_only=False) -> Dict[str, object]:
     started = time.monotonic()
 
     def mark(stage: str) -> None:
@@ -179,9 +181,17 @@ def run_package_smoke(repo_root: Path, work_dir: Path = DEFAULT_WORK_DIR, reset:
 
     mark("workspace")
     repo_root = Path(repo_root).resolve()
+    if prepare_wheel and from_release or install_only and not from_release:
+        raise ValueError("choose one release input; --install-only requires --from-release")
+    for supplied in (prepare_wheel, from_release):
+        if supplied:
+            original, output = Path(supplied).resolve(), Path(work_dir).resolve()
+            if original.is_relative_to(output) or output.is_relative_to(original):
+                raise ValueError("release input and qualification workspace must be separate")
     wheel_links = wheel_build.build_wheel_links(build_wheelhouse, work_dir) if build_wheelhouse is not None else None
     with wheel_build.smoke_workspace_session(repo_root, work_dir, kind='package', reset=reset) as workspace:
-        result = _run_package_in_workspace(repo_root, workspace, mark, wheel_links, build_wheelhouse)
+        result = _run_package_in_workspace(repo_root, workspace, mark, wheel_links, build_wheelhouse,
+                                           prepare_wheel, from_release, install_only)
     mark("report-ready")
     return result
 
@@ -218,10 +228,12 @@ def _check_build_tools(source: Path) -> Dict[str, str]:
 
 
 def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[str], None],
-                              wheel_links: Optional[List[str]], input_wheels: Optional[Path]) -> Dict[str, object]:
+                              wheel_links: Optional[List[str]], input_wheels: Optional[Path],
+                              prepare_wheel=None, from_release=None, install_only=False) -> Dict[str, object]:
     build_venv_dir = work_dir / "build-venv"
     venv_dir = work_dir / "venv"
-    wheel_dir = work_dir / "wheelhouse"
+    release_dir = Path(from_release).resolve() if from_release else work_dir
+    wheel_dir = release_dir / "wheelhouse"
     isolated_dir = work_dir / "isolated"
     isolated_fixture = isolated_dir / "approval-flow.workflow.json"
     isolated_skill = isolated_dir / "approval-flow.SKILL.md"
@@ -233,8 +245,12 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
     # Match python -m venv: POSIX links preserve standalone Python library paths;
     # Windows keeps its default copy behavior. Neither enables system packages.
     mark("environments")
-    _create_package_venvs(build_venv_dir, venv_dir)
-    wheel_dir.mkdir(parents=True, exist_ok=True)
+    if prepare_wheel or from_release:
+        venv.EnvBuilder(with_pip=True, clear=True, symlinks=os.name != "nt").create(venv_dir)
+    else:
+        _create_package_venvs(build_venv_dir, venv_dir)
+    if not from_release:
+        wheel_dir.mkdir(parents=True, exist_ok=True)
     isolated_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(
         repo_root / "examples" / "workflows" / "approval-flow.workflow.json",
@@ -256,38 +272,61 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
         return json.loads(run_console(*arguments))
 
 
-    mark("build-tools")
-    tooling = _install_build_tools(build_python, isolated_dir, wheel_links)
+    tooling = build = ""
     run_pip = _run if wheel_links is None else _run_offline_pip
-    mark("wheel-build")
-    wheel, build = wheel_build.build_checkout_wheel(build_python, repo_root, wheel_dir, cwd=isolated_dir, run_pip=run_pip)
+    if from_release:
+        wheels = list(wheel_dir.glob("skill2workflow-*.whl"))
+        if len(wheels) != 1 or wheels[0].is_symlink() or not wheels[0].is_file():
+            raise ValueError("shared release must contain one skill2workflow wheel")
+        wheel = wheels[0]
+    elif prepare_wheel:
+        wheel = wheel_dir / Path(prepare_wheel).name
+        shutil.copy2(prepare_wheel, wheel)
+        build_python = python_bin
+    else:
+        mark("build-tools")
+        tooling = _install_build_tools(build_python, isolated_dir, wheel_links)
+        mark("wheel-build")
+        wheel, build = wheel_build.build_checkout_wheel(build_python, repo_root, wheel_dir, cwd=isolated_dir, run_pip=run_pip)
     mark("wheel-inspection")
     _verify_packaged_ui_assets(wheel)
     wheel_contents = _inspect_wheel(wheel)
     release_manifest = build_release_manifest(wheel)
     verify_current_wheel_sources(release_manifest, repo_root)
-    release_manifest_path = work_dir / "release-artifact-manifest.json"
-    write_release_manifest(release_manifest_path, release_manifest)
+    manifest_path = release_dir / "release-artifact-manifest.json"
+    sbom_path = release_dir / "release-artifact-sbom.json"
     release_sbom = build_release_sbom(wheel)
-    release_sbom_path = work_dir / "release-artifact-sbom.json"
-    write_release_sbom(release_sbom_path, release_sbom)
+    if from_release:
+        if json.loads(manifest_path.read_bytes()) != release_manifest:
+            raise ValueError("shared release manifest differs from the wheel")
+        received = json.loads(sbom_path.read_bytes())
+        created = received["creationInfo"]["created"]
+        if not created.endswith("Z") or datetime.fromisoformat(created[:-1] + "+00:00").tzinfo is None:
+            raise ValueError("shared release SPDX creation time is invalid")
+        release_sbom["creationInfo"]["created"] = created
+        if received != release_sbom:
+            raise ValueError("shared release SPDX inventory differs from the wheel")
+    else:
+        write_release_manifest(manifest_path, release_manifest)
+        write_release_sbom(sbom_path, release_sbom)
     mark("wheel-install")
     locked_runtime = repo_root / "requirements-runtime.txt"
-    runtime_links = []
-    if input_wheels is not None:
-        for candidate in sorted(input_wheels.resolve().glob("*.whl")):
-            if candidate.is_file() and not candidate.is_symlink():
-                runtime_links.extend(["--find-links", candidate.as_uri()])
-    run_pip([str(build_python), "-m", "pip", "download", "--only-binary=:all:",
-             "--require-hashes", *runtime_links, "-r", str(locked_runtime), "-d", str(wheel_dir)],
-            cwd=isolated_dir)
     offline_lock = wheel_dir / "requirements.txt"
     distribution = release_manifest["distribution"]
-    offline_lock.write_text(
-        locked_runtime.read_text(encoding="utf-8") +
-        f"\nskill2workflow=={distribution['version']} --hash=sha256:{release_manifest['artifact']['sha256']}\n",
-        encoding="utf-8",
-    )
+    pinned = (locked_runtime.read_text(encoding="utf-8") +
+              f"\nskill2workflow=={distribution['version']} --hash=sha256:{release_manifest['artifact']['sha256']}\n")
+    if from_release:
+        if offline_lock.read_text(encoding="utf-8") != pinned:
+            raise ValueError("shared release requirements differ from the checkout and wheel")
+    else:
+        runtime_links = []
+        if input_wheels is not None:
+            for candidate in sorted(input_wheels.resolve().glob("*.whl")):
+                if candidate.is_file() and not candidate.is_symlink():
+                    runtime_links.extend(["--find-links", candidate.as_uri()])
+        run_pip([str(build_python), "-m", "pip", "download", "--only-binary=:all:",
+                 "--require-hashes", *runtime_links, "-r", str(locked_runtime), "-d", str(wheel_dir)], cwd=isolated_dir)
+        offline_lock.write_text(pinned, encoding="utf-8")
     # Even a network-backed build must prove that the resulting wheelhouse
     # installs with disabled indexes, no cache and no ambient pip config.
     with tempfile.TemporaryDirectory(dir=isolated_dir) as tmp:
@@ -298,7 +337,16 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
              "--report", str(report)], cwd=isolated_dir)
         runtime_sbom = build_runtime_sbom(wheel_dir, json.loads(report.read_text(encoding="utf-8")))
     _run_offline_pip([str(python_bin), "-m", "pip", "check"], cwd=isolated_dir)
-    write_release_sbom(wheel_dir / "bom.cdx.json", runtime_sbom)
+    runtime_receipt = wheel_dir / "bom.cdx.json"
+    if from_release:
+        if json.loads(runtime_receipt.read_bytes()) != runtime_sbom:
+            raise ValueError("shared release CycloneDX inventory differs from the offline installation")
+    else:
+        write_release_sbom(runtime_receipt, runtime_sbom)
+    if prepare_wheel or install_only:
+        return {"ok": True, "wheel": str(wheel), "release_artifact_sha256": release_manifest["artifact"]["sha256"],
+                "offline_wheelhouse": str(wheel_dir), "runtime_sbom": str(runtime_receipt),
+                "console_script": str(console_script), "python": str(python_bin), "install_mode": "wheel"}
     mark("cli-help")
     installed_metadata = json.loads(
         _run(
@@ -717,6 +765,13 @@ def main(argv=None) -> int:
     parser.add_argument("--check-build-tools", type=Path, metavar="DIR",
                         help=f"Check trusted local pip/setuptools wheels without building. Set {wheel_build.BUILD_WHEELHOUSE_ENV} "
                              "to the same directory for offline package qualification.")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--prepare-wheel", type=Path, metavar="WHEEL",
+                        help="Prepare the offline release, receipts and SBOMs from an existing project wheel.")
+    source.add_argument("--from-release", type=Path, metavar="DIR",
+                        help="Qualify an existing offline release against this checkout without rebuilding it.")
+    parser.add_argument("--install-only", action="store_true",
+                        help="Stop after verifying and installing --from-release for an independent installed drill.")
     args = parser.parse_args(argv)
 
     if args.check_build_tools is not None:
@@ -724,7 +779,9 @@ def main(argv=None) -> int:
     else:
         result = run_package_smoke(args.repo_root, args.work_dir, reset=not args.no_reset,
                                    stage_progress=args.stage_progress,
-                                   build_wheelhouse=wheel_build.configured_wheelhouse())
+                                   build_wheelhouse=wheel_build.configured_wheelhouse(),
+                                   prepare_wheel=args.prepare_wheel, from_release=args.from_release,
+                                   install_only=args.install_only)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 

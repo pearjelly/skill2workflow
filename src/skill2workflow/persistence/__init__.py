@@ -1,4 +1,5 @@
 """Workspace storage factories used by the control plane and executor."""
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Protocol
 
@@ -8,6 +9,17 @@ class StorageBackend(Protocol):
 
     def run_store(self, workspace: Path): ...
     def control_store(self, workspace: Path): ...
+
+
+class SQLWorkspaceStore:
+    @contextmanager
+    def _writer(self, guard=None):
+        """Acquire this workspace's SQLite writer or PostgreSQL transaction lock before checking ownership."""
+        with self._connection() as connection:
+            connection.execute("begin immediate")
+            if guard is not None:
+                guard()
+            yield connection
 
 
 class SQLiteBackend:

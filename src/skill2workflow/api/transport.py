@@ -2,6 +2,9 @@
 import json
 import sqlite3
 from functools import wraps
+from typing import Annotated, Union
+
+from pydantic import Field, TypeAdapter, ValidationError
 
 
 def admitted(*, audit=None, empty=None, ready=False, scheduler=False, execution=False):
@@ -35,12 +38,18 @@ def read_contract(resource, contract, message):
         if contract.body_required:
             raise ValueError(message)
         return contract.parse({}, message)
-    return contract.parse(json.loads(body.decode("utf-8"), object_pairs_hook=service.request_json_object), message)
+    try:
+        payload = json.loads(body.decode("utf-8"), object_pairs_hook=service.request_json_object)
+    except RecursionError:
+        raise json.JSONDecodeError("JSON nesting exceeds the decoder limit", "", 0) from None
+    return contract.parse(payload, message)
 
 
-def projection(contract, *, label=None, missing=None, bad_request=False, compact=False):
+def projection(contract, *, label=None, missing=None, missing_file=None, bad_request=False, compact=False):
     """Serialize a bounded projection with its registered wire budget and public errors."""
     label = label or contract.label
+    shape = contract.responses[0] if len(contract.responses) == 1 else Annotated[Union[contract.responses], Field(discriminator="schema_version")]
+    validate = TypeAdapter(shape).validate_python
 
     def decorate(read):
         @wraps(read)
@@ -48,9 +57,13 @@ def projection(contract, *, label=None, missing=None, bad_request=False, compact
             from .. import service
             try:
                 value = read(resource, *args, **kwargs)
+                validate(value)
                 encoded = bounded_json(value, contract.byte_limit, f"{label} exceeds response limit", compact=compact)
             except service.WebhookError as error:
                 resource._send_json(error.status_code, {"error": str(error)})
+                return
+            except ValidationError:
+                resource._send_json(503, {"error": f"{label} unavailable"})
                 return
             except ValueError as error:
                 if missing and "version not found" in str(error).lower():
@@ -60,8 +73,11 @@ def projection(contract, *, label=None, missing=None, bad_request=False, compact
                 else:
                     resource._send_json(503, {"error": f"{label} unavailable"})
                 return
-            except (OSError, sqlite3.Error):
-                resource._send_json(503, {"error": f"{label} unavailable"})
+            except (OSError, sqlite3.Error, RecursionError) as error:
+                if missing_file and isinstance(error, FileNotFoundError):
+                    resource._send_json(404, {"error": missing_file})
+                else:
+                    resource._send_json(503, {"error": f"{label} unavailable"})
                 return
             resource._send_bytes(200, encoded)
         return wrapped

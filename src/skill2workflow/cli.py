@@ -749,15 +749,21 @@ def cmd_schedule_run_due(args: argparse.Namespace) -> int:
 
 
 def cmd_webhook_server(args: argparse.Namespace) -> int:
-    return _serve_webhook_server(args)
+    return _serve(lambda: runtime.webhooks.serve_webhook_requests(
+        host=args.host, port=args.port, once=args.once,
+        control_plane=runtime.control_plane.LocalControlPlane(
+            args.state_dir, storage=args.storage, credential_provider=_credential_provider(args)),
+    ))
 
 
 def cmd_ui(args: argparse.Namespace) -> int:
-    return _serve_ui(args)
+    return _serve(lambda: runtime.ui.serve_ui(host=args.host, port=args.port, once=args.once,
+                                             service_url=args.service_url, auth_token_file=args.auth_token_file))
 
 
 def cmd_service(args: argparse.Namespace) -> int:
-    return _serve_runtime_service(args)
+    return _serve(lambda: runtime.service.serve_runtime_service(
+        runtime.service.load_service_config(args.config), event_logger=runtime.telemetry.OperationalEventLogger()))
 
 
 def cmd_service_doctor(args: argparse.Namespace) -> int:
@@ -869,32 +875,6 @@ def cmd_quickstart(args: argparse.Namespace) -> int:
     )
 
 
-def cmd_backup(args: argparse.Namespace) -> int:
-    return _state_action("backup",
-        lambda: runtime.backup.create_state_backup(args.state_dir, args.output_dir, **({"online": True} if args.online else {}))
-    )
-
-
-def cmd_backup_verify(args: argparse.Namespace) -> int:
-    return _state_action("backup", lambda: runtime.backup.verify_state_backup(args.backup_dir))
-
-
-def cmd_backup_list(args: argparse.Namespace) -> int:
-    return _state_action("backup",
-        lambda: runtime.backup.list_state_backups(args.parent_dir, limit=args.limit)
-    )
-
-
-def cmd_backup_retention_plan(args: argparse.Namespace) -> int:
-    return _state_action("backup",
-        lambda: runtime.backup.build_backup_retention_plan(
-            args.parent_dir,
-            _load_json(args.policy),
-            limit=args.limit,
-        )
-    )
-
-
 def cmd_restore(args: argparse.Namespace) -> int:
     if args.require_clean_run_audit:
         try:
@@ -917,29 +897,6 @@ def cmd_state_import_json(args):
 def cmd_state_export_json(args):
     from .persistence.json_exchange import export_json
     return _state_action("upgrade", lambda: export_json(args.state_dir, args.output_dir))
-
-
-def cmd_state_upgrade_plan(args: argparse.Namespace) -> int:
-    return _state_action("upgrade", lambda: runtime.migration.inspect_state_upgrade(args.state_dir))
-
-
-def cmd_state_upgrade(args: argparse.Namespace) -> int:
-    return _state_action("upgrade",
-        lambda: runtime.migration.upgrade_state(
-            args.state_dir,
-            args.output_dir,
-            args.backup_dir,
-        )
-    )
-
-
-def cmd_state_retention_plan(args: argparse.Namespace) -> int:
-    return _state_action("retention",
-        lambda: runtime.retention.inspect_state_retention(
-            args.state_dir,
-            _load_json(args.policy),
-        )
-    )
 
 
 def cmd_state_retention_apply(args: argparse.Namespace) -> int:
@@ -1126,7 +1083,7 @@ def cmd_service_recurring_dispatch_find_run(args: argparse.Namespace) -> int:
 
 
 def cmd_service_probe(args: argparse.Namespace) -> int:
-    return _service_probe_action(args.service_url)
+    return _probe_result(lambda: runtime.service_client.fetch_service_probe(args.service_url))
 
 
 def cmd_service_wait(args: argparse.Namespace) -> int:
@@ -1142,11 +1099,8 @@ def cmd_service_wait(args: argparse.Namespace) -> int:
         except ValueError as error:
             print(str(error), file=sys.stderr)
             return 1
-    return _service_wait_action(
-        service_url,
-        args.timeout_seconds,
-        args.poll_interval_seconds,
-    )
+    return _probe_result(lambda: runtime.service_client.wait_for_service_ready(
+        service_url, timeout_seconds=args.timeout_seconds, poll_interval_seconds=args.poll_interval_seconds))
 
 
 def cmd_service_workflow_preflight(args: argparse.Namespace) -> int:
@@ -1635,8 +1589,13 @@ def _audit_scan_action(args, callback) -> int:
 
 
 def _invoke_operation(operation, args):
+    state_action = {"backup": "backup", "migration": "upgrade", "retention": "retention"}.get(operation.target)
+
     def invoke():
-        if operation.target == "service":
+        prefix = ()
+        if state_action:
+            method = getattr(getattr(runtime, operation.target), operation.name)
+        elif operation.target == "service":
             method = getattr(runtime.service_client, operation.name)
             prefix = (args.service_url, args.auth_token_file)
         else:
@@ -1647,7 +1606,6 @@ def _invoke_operation(operation, args):
             else:
                 factory = runtime.executor.LocalExecutor
             method = getattr(factory(args.state_dir, storage=args.storage), operation.name)
-            prefix = ()
         values = vars(args)
         arguments = [_load_json(values[key]) if key in operation.json_files else values[key]
                      for key in operation.positional]
@@ -1655,6 +1613,8 @@ def _invoke_operation(operation, args):
         options.update({key: values[key] for key in operation.optional if values[key] is not None})
         return method(*prefix, *arguments, **options, **operation.constants)
 
+    if state_action:
+        return _state_action(state_action, invoke)
     action = _service_action if operation.target == "service" else _control_action
     return action(invoke)
 
@@ -1785,27 +1745,9 @@ def _service_preflight_action(callback, *, output_format="json", candidate=False
         return 1
 
 
-def _service_probe_action(service_url: str) -> int:
+def _probe_result(probe) -> int:
     try:
-        result = runtime.service_client.fetch_service_probe(service_url)
-        _print_json(result)
-        return {"ready": 0, "not_ready": 1, "unavailable": 2}[result["status"]]
-    except ValueError as error:
-        print(str(error), file=sys.stderr)
-        return 1
-
-
-def _service_wait_action(
-    service_url: str,
-    timeout_seconds: float,
-    poll_interval_seconds: float,
-) -> int:
-    try:
-        result = runtime.service_client.wait_for_service_ready(
-            service_url,
-            timeout_seconds=timeout_seconds,
-            poll_interval_seconds=poll_interval_seconds,
-        )
+        result = probe()
         _print_json(result)
         return {"ready": 0, "not_ready": 1, "unavailable": 2}[result["status"]]
     except ValueError as error:
@@ -1930,49 +1872,9 @@ def _cancel_run(args):
     }
 
 
-def _serve_webhook_server(args) -> int:
+def _serve(start_server) -> int:
     try:
-        runtime.webhooks.serve_webhook_requests(
-            host=args.host,
-            port=args.port,
-            control_plane=runtime.control_plane.LocalControlPlane(
-                args.state_dir,
-                storage=args.storage,
-                credential_provider=_credential_provider(args),
-            ),
-            once=args.once,
-        )
-        return 0
-    except ValueError as error:
-        print(str(error), file=sys.stderr)
-        return 1
-    except KeyboardInterrupt:
-        return 130
-
-
-def _serve_ui(args) -> int:
-    try:
-        runtime.ui.serve_ui(
-            host=args.host,
-            port=args.port,
-            once=args.once,
-            service_url=args.service_url,
-            auth_token_file=args.auth_token_file,
-        )
-        return 0
-    except ValueError as error:
-        print(str(error), file=sys.stderr)
-        return 1
-    except KeyboardInterrupt:
-        return 130
-
-
-def _serve_runtime_service(args) -> int:
-    try:
-        runtime.service.serve_runtime_service(
-            runtime.service.load_service_config(args.config),
-            event_logger=runtime.telemetry.OperationalEventLogger(),
-        )
+        start_server()
         return 0
     except ValueError as error:
         print(str(error), file=sys.stderr)

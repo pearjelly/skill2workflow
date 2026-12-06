@@ -34,10 +34,6 @@ def _sql(query):
     sql = re.sub(r"""(strpos\(payload_json,'[^']+'\))(?=\s*(?:or|\)))""", r"\1>0", sql, flags=re.I)
     if sql.lower().startswith("insert or ignore "):
         sql = sql.replace("insert or ignore", "insert", 1) + " on conflict do nothing"
-    if sql.lower().startswith("insert or replace into run_timers"):
-        sql = sql.replace("insert or replace", "insert", 1) + (
-            " on conflict(run_id) do update set sequence=excluded.sequence,"
-            "due_at=excluded.due_at,identity_json=excluded.identity_json")
     return sql.replace("%", "%%").replace("?", "%s")
 
 

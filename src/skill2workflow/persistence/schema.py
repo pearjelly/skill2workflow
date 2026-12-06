@@ -323,3 +323,13 @@ def reference_columns():
         for group in ALL:
             install(db, group)
         return {name: frozenset(column_names(db, name)) for name in table_names(db)}
+
+def projection_upsert(table, key, fields, *, values=None, updates=None):
+    """Compile a named row projection for both SQL engines from trusted schema fields."""
+    fields = (key, *fields)
+    values = values or {}
+    updates = updates or {}
+    placeholders = ", ".join(values.get(field, "?") for field in fields)
+    assignments = ", ".join(f"{field} = {updates.get(field, 'excluded.' + field)}" for field in fields[1:])
+    return (f"insert into {table} ({', '.join(fields)}) values ({placeholders}) "
+            f"on conflict({key}) do update set {assignments}")
