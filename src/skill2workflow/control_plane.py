@@ -17,6 +17,7 @@ from pathlib import PurePosixPath
 from operator import itemgetter
 from typing import Callable, Dict, List, Optional, Tuple, get_args
 
+from .persistence import delegate_query
 from .persistence.windows import validate_limit
 from ._gate_evidence import latest_marker
 from ._json_values import is_sha256, unique_json_object
@@ -284,13 +285,17 @@ class LocalControlPlane:
             },
         )
 
+    list_runs = delegate_query(LocalExecutor.list_runs, "executor")
+    get_run = delegate_query(LocalExecutor.get_run, "executor")
+    read_recorded_approval = delegate_query(SqliteRunStore.read_recorded_approval, "executor.store")
+    check_workflow_registry = delegate_query(SqliteControlStore.count_workflow_records)
+    _workflow_record = delegate_query(SqliteControlStore.get_workflow_record)
+    list_audit_events = delegate_query(SqliteControlStore.list_audit_events)
+    audit_page = delegate_query(SqliteControlStore.audit_page)
+    verify_audit_integrity = delegate_query(SqliteControlStore.verify_audit_integrity)
+
     def list_workflows(self) -> List[WorkflowRecord]:
         return ordered_workflows(self.store)
-
-    def check_workflow_registry(self) -> int:
-        """Check registry readability without materializing SQLite records."""
-
-        return self.store.count_workflow_records()
 
     def inspect_workflow_artifacts(
         self, max_issues: int = MAX_WORKFLOW_ARTIFACT_REPORT_ISSUES
@@ -920,16 +925,6 @@ class LocalControlPlane:
             {**scope, "type": kind, "timestamp": _last_run_event_timestamp(state, kind) or _now()} for kind in kinds
         ])
 
-    def list_runs(self, limit: int = None) -> List[RunState]:
-        return self.executor.list_runs(limit=limit)
-
-    def get_run(self, run_id: str) -> RunState:
-        return self.executor.get_run(run_id)
-
-    def read_recorded_approval(self, run_id: str, waiting_sequence: int) -> Optional[bool]:
-        """Inspect the indexed SQLite gate evidence without replay or audit repair."""
-        return self.executor.store.read_recorded_approval(run_id, waiting_sequence)
-
     def recover_interrupted_runs(self) -> int:
         """Fence abandoned service executions and expose their unknown outcome."""
 
@@ -1034,48 +1029,6 @@ class LocalControlPlane:
             "audit_candidate_count": len(candidates),
         }
 
-    def list_audit_events(
-        self,
-        workflow_id: str = "",
-        version: str = "",
-        run_id: str = "",
-        event_type: str = "",
-        limit: int = None,
-    ) -> List[AuditEvent]:
-        return self.store.list_audit_events(
-            workflow_id=workflow_id,
-            version=version,
-            run_id=run_id,
-            event_type=event_type,
-            limit=limit,
-        )
-
-    def audit_page(
-        self,
-        max_items: int,
-        *,
-        before_sequence: int = 0,
-        workflow_id: str = "",
-        version: str = "",
-        run_id: str = "",
-        event_type: str = "",
-    ) -> Dict[str, object]:
-        """Read a bounded SQLite audit page without exposing raw state."""
-
-        return self.store.audit_page(
-            max_items,
-            before_sequence=before_sequence,
-            workflow_id=workflow_id,
-            version=version,
-            run_id=run_id,
-            event_type=event_type,
-        )
-
-    def verify_audit_integrity(self) -> Dict[str, object]:
-        """Verify the storage-backed audit evidence without exposing payloads."""
-
-        return self.store.verify_audit_integrity()
-
     def record_ingress_authentication(
         self,
         authenticated: bool,
@@ -1162,9 +1115,6 @@ class LocalControlPlane:
         if self.connector_runtime is not None:
             return self.connector_runtime.list_connectors()
         return default_connectors()
-
-    def _workflow_record(self, workflow_id: str, version: str) -> WorkflowRecord:
-        return self.store.get_workflow_record(workflow_id, version)
 
     def _artifact_path(self, workflow_id: str, version: str) -> Path:
         return self.workflows_dir / _safe_name(workflow_id) / f"{_safe_name(version)}.json"

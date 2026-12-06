@@ -175,6 +175,16 @@ class StateBackupTests(StateWorkspaceTestCase):
         self.assertEqual(digested.call_count, created["workflow_artifact_count"])
         self.assertEqual(verify_state_backup(backup), {**created, "status": "valid"})
 
+    def test_unified_backup_admits_all_logical_tables_from_one_catalog(self):
+        from skill2workflow.state_layout import CURRENT_STATE_LAYOUT_VERSION
+
+        state, backup = self.root / "state", self.root / "backup"
+        _populate_state(state, layout=CURRENT_STATE_LAYOUT_VERSION)
+        expected = create_state_backup(state, backup)
+        with patch.object(backup_module.schema, "table_names", wraps=backup_module.schema.table_names) as catalog:
+            self.assertEqual(verify_state_backup(backup), {**expected, "status": "valid"})
+        self.assertEqual(catalog.call_count, 1)
+
     def test_online_backup_reports_database_integrity_when_the_artifact_catalog_is_unreadable(self):
         from skill2workflow.state_layout import UNIFIED_DATABASE
         state, backup = self.root / "state", self.root / "backup"
@@ -1578,9 +1588,9 @@ def _inventory_fixture(root, entries):
     return parent
 
 
-def _populate_state(state_dir: Path):
-    from skill2workflow.state_layout import SPLIT_STATE_LAYOUT_VERSION, write_state_layout_marker
-    write_state_layout_marker(state_dir, layout=SPLIT_STATE_LAYOUT_VERSION)
+def _populate_state(state_dir: Path, *, layout=SPLIT_STATE_LAYOUT_VERSION):
+    from skill2workflow.state_layout import write_state_layout_marker
+    write_state_layout_marker(state_dir, layout=layout)
     control = LocalControlPlane(state_dir, storage="sqlite")
     workflow = _workflow()
     control.publish_workflow(workflow)

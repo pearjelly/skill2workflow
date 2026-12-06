@@ -129,10 +129,18 @@ class JobQueue:
             """, (status, _encode(result) if result is not None else None, _encode(error) if error else None,
                   result.get("run_id") if result else None, job_id, owner, epoch)).rowcount == 1
 
+    def next_timer_at(self):
+        with self._connections.connection() as db:
+            return self._first_timer(db)
+
+    @staticmethod
+    def _first_timer(db):
+        return db.execute("select min(due_at) from run_timers").fetchone()[0]
+
     def admit_timers(self):
         """Move due timers into the queue atomically and return the next deadline."""
         with self._connections.connection() as db:
-            deadline = db.execute("select min(due_at) from run_timers").fetchone()[0]
+            deadline = self._first_timer(db)
             if deadline is None or deadline > time.time():
                 return deadline
             db.execute("begin immediate")
@@ -145,7 +153,7 @@ class JobQueue:
                            "values(?,?,'timer',?,?,?,'queued') on conflict(request_key) do nothing",
                            ("job_" + uuid.uuid4().hex, run_id, request_key, request_key, payload))
                 db.execute("delete from run_timers where run_id=? and sequence=?", (run_id, seq))
-            return db.execute("select min(due_at) from run_timers").fetchone()[0]
+            return self._first_timer(db)
 
     def cancel_queued(self, run_id):
         with self._write() as db:

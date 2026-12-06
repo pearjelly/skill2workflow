@@ -566,8 +566,7 @@ def _lock_databases(
         if preserve_wal and no_checkpoint is None:
             reader.execute("begin")
             reader.execute("select count(*) from sqlite_schema").fetchone()
-        for domain in (_DATABASES if name == UNIFIED_DATABASE else (name,)):
-            _require_tables(connection, domain)
+        _require_tables(connection, name)
         _require_source_database_identity(path, identity)
         guards[name] = connection
     return guards
@@ -964,8 +963,7 @@ def _validate_database(path: Path, name: str, *, connection=None) -> None:
                 raise ValueError(f"SQLite integrity check failed: {name}")
             if name == UNIFIED_DATABASE and connection.execute("pragma foreign_key_check").fetchone():
                 raise ValueError(f"SQLite foreign key check failed: {name}")
-            for domain in (_DATABASES if name == UNIFIED_DATABASE else (name,)):
-                _require_tables(connection, domain)
+            _require_tables(connection, name)
             if name in ("runs.sqlite3", UNIFIED_DATABASE):
                 snapshot_shapes.validate(connection)
             if name in ("control.sqlite3", UNIFIED_DATABASE):
@@ -995,22 +993,23 @@ def _require_empty_synthesized_scheduler(path: Path) -> None:
 
 def _require_tables(connection, name: str) -> None:
     names = set(schema.table_names(connection))
-    required, optional = _BACKUP_TABLES[name]
-    if required - names:
-        raise ValueError(f"SQLite database is missing required tables: {name}")
-    for table in (required | optional) & names:
-        columns = set(schema.column_names(connection, table))
-        expected = schema.reference_columns()[table]
-        layouts = [expected]
-        if table == "audit_events":
-            layouts.append(expected - {"prev_digest", "digest"})
-        elif table == "run_summaries":
-            # Restoring older backups rebuilds the missing dashboard projections.
-            layouts.extend((expected - {"snapshot_errors_json"}, expected - {"detail_projection_json", "snapshot_errors_json"}))
-        if columns not in layouts:
-            raise ValueError(f"SQLite table has an incompatible layout: {name}:{table}")
-    if name == "runs.sqlite3" and "run_executions" in names:
-        _validate_run_execution_ledger(connection, has_cancellations="run_cancellations" in names)
+    for domain in (_DATABASES if name == UNIFIED_DATABASE else (name,)):
+        required, optional = _BACKUP_TABLES[domain]
+        if required - names:
+            raise ValueError(f"SQLite database is missing required tables: {domain}")
+        for table in (required | optional) & names:
+            columns = set(schema.column_names(connection, table))
+            expected = schema.reference_columns()[table]
+            layouts = [expected]
+            if table == "audit_events":
+                layouts.append(expected - {"prev_digest", "digest"})
+            elif table == "run_summaries":
+                # Restoring older backups rebuilds the missing dashboard projections.
+                layouts.extend((expected - {"snapshot_errors_json"}, expected - {"detail_projection_json", "snapshot_errors_json"}))
+            if columns not in layouts:
+                raise ValueError(f"SQLite table has an incompatible layout: {domain}:{table}")
+        if domain == "runs.sqlite3" and "run_executions" in names:
+            _validate_run_execution_ledger(connection, has_cancellations="run_cancellations" in names)
 
 
 def _validate_run_execution_ledger(connection, *, has_cancellations: bool) -> None:

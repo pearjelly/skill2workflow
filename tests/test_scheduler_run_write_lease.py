@@ -12,13 +12,12 @@ from skill2workflow._sqlite_access import SQLiteRuntimeConnections
 from skill2workflow.schedules import RecurringScheduleDispatcher, SchedulerLeaseError
 from skill2workflow.service import ServiceScheduleLoop
 from skill2workflow.storage import _upsert_sqlite_state
-from tests.test_approval_concurrency import _RecordingRuntime
+from tests.test_approval_concurrency import waiting_control, _RecordingRuntime
 from tests.test_service import _service_config
-from tests.test_service_approval_lease import _waiting
 
 
 def _due_waiting(config):
-    control, waiting = _waiting(config, _RecordingRuntime())
+    control, waiting = waiting_control(config.state_dir, _RecordingRuntime())
     waiting["execution"].update(workflow_deadline_at="2026-09-01T00:00:00+00:00", workflow_timeout_ms=1)
     control.executor.store.save(waiting)
     return control, waiting
@@ -143,7 +142,7 @@ class SchedulerRunWriteLeaseTests(TestCase):
     def test_old_takeover_worker_cannot_interrupt_a_run_owned_by_replacement(self):
         with TemporaryDirectory() as tmp:
             config = _service_config(Path(tmp))
-            control, waiting = _waiting(config, _RecordingRuntime())
+            control, waiting = waiting_control(config.state_dir, _RecordingRuntime())
             scheduler = ServiceScheduleLoop(config.state_dir)
             replacement = RecurringScheduleDispatcher(config.state_dir, owner_id="replacement")
             now = time.time()
@@ -202,7 +201,7 @@ class SchedulerRunWriteLeaseTests(TestCase):
     def test_abandoned_waiting_ticket_releases_count_against_recovery_budget(self):
         with TemporaryDirectory() as tmp:
             config = _service_config(Path(tmp))
-            control, first = _waiting(config, _RecordingRuntime())
+            control, first = waiting_control(config.state_dir, _RecordingRuntime())
             waiting = [first] + [control.run_published_workflow("workflow_concurrent_approval", "0.1.0")
                                  for _ in range(4)]
             store = control.executor.store

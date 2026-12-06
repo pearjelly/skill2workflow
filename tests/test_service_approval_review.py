@@ -1,13 +1,12 @@
 import json
-import shlex
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.dashboard import build_run_detail_from_control
+from tests.support.approvals import ApprovalReviewCase
 from tests.support.http import LoopbackServer, bearer_file, json_peer
-from tests.test_approval_preconditions import _control, _sequence, _service
+from tests.test_approval_preconditions import _control, _service
 from tests.test_approval_review import _invoke
 from tests.test_service import AUTH_TOKEN
 
@@ -20,7 +19,7 @@ def _review(run_id, url, token, *extra):
             "--auth-token-file", str(token), *extra]
 
 
-class ServiceApprovalReviewTests(TestCase):
+class ServiceApprovalReviewTests(ApprovalReviewCase):
     def test_authenticated_review_produces_only_fresh_explicit_commands(self):
         for approve_second in (True, False):
             with self.subTest(approve_second=approve_second), TemporaryDirectory() as tmp, \
@@ -39,57 +38,22 @@ class ServiceApprovalReviewTests(TestCase):
                     self.assertEqual(_invoke(_review(run_id, url, wrong_token)),
                                      (1, "", "authentication required\n"))
 
-                status, text, errors = _invoke(_review(run_id, url, token))
-                self.assertEqual((status, errors), (0, ""))
-                self.assertNotIn(AUTH_TOKEN, text)
-                status, output, errors = _invoke(_review(run_id, url, token, "--format", "json"))
-                self.assertEqual((status, errors), (0, ""))
-                self.assertNotIn(AUTH_TOKEN, output)
-                first = json.loads(output)
-                schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-                self.assertEqual(set(first), set(schema["required"]))
-                self.assertEqual(first["schema_version"], schema["properties"]["schema_version"]["const"])
+                review = _review(run_id, url, token)
+                first, pasted = self.review_commands(review, SCHEMA, waiting, AUTH_TOKEN)
                 self.assertEqual(first["service_url"], f"http://127.0.0.1:{port}")
-                self.assertEqual(first["waiting_event_sequence"], _sequence(waiting))
-                commands = first["operator_commands"]
-                pasted = [shlex.split(line.strip()) for line in text.splitlines()
-                          if line.strip().startswith("skill2workflow ")]
-                self.assertEqual(pasted, [commands[key] for key in ("inspect_run", "approve_run", "reject_run")])
-                for key, argv in commands.items():
-                    rule = schema["properties"]["operator_commands"]["properties"][key]
-                    self.assertEqual(len(argv), rule["minItems"])
-                    self.assertEqual(len(argv), rule["maxItems"])
                 self.assertEqual(service.control_plane.get_run(run_id), before)
                 self.assertEqual(runtime.calls, [])
-                self.assertEqual(service.control_plane.list_audit_events(
-                    run_id=run_id, event_type="run_resumed"), [])
+                self.assertEqual(service.control_plane.list_audit_events(run_id=run_id, event_type="run_resumed"), [])
 
-                status, output, errors = _invoke(commands["approve_run"][1:])
-                self.assertEqual((status, json.loads(output)["status"], errors), (0, "waiting", ""))
-                second = service.control_plane.get_run(run_id)
-                for stale in (commands["approve_run"], commands["reject_run"]):
-                    self.assertEqual(_invoke(stale[1:]), (1, "", "run is not waiting\n"))
+                second = self.advance_and_check_stale(service.control_plane, run_id, pasted, "run is not waiting\n")
                 self.assertEqual(runtime.calls, ["effect_one"])
-                self.assertEqual(service.control_plane.get_run(run_id), second)
-
-                status, output, errors = _invoke(_review(run_id, url, token, "--format", "json"))
-                self.assertEqual((status, errors), (0, ""))
-                refreshed = json.loads(output)
-                self.assertEqual(refreshed["waiting_event_sequence"], _sequence(second))
-                self.assertGreater(refreshed["waiting_event_sequence"], first["waiting_event_sequence"])
+                commands = self.next_commands(review, first, second)
                 self.assertEqual(runtime.calls, ["effect_one"])
-                decision = "approve_run" if approve_second else "reject_run"
-                status, output, errors = _invoke(refreshed["operator_commands"][decision][1:])
-                self.assertEqual((status, json.loads(output)["status"], errors),
-                                 (0, "completed" if approve_second else "failed", ""))
+                choice = "approve_run" if approve_second else "reject_run"
+                self.decide(commands[choice], "completed" if approve_second else "failed")
                 self.assertEqual(runtime.calls, ["effect_one", "effect_two", "effect_three"]
                                  if approve_second else ["effect_one"])
-
-                status, output, errors = _invoke(_review(run_id, url, token, "--format", "json"))
-                self.assertEqual((status, errors), (0, ""))
-                terminal = json.loads(output)
-                self.assertEqual(terminal["status"], "not_waiting")
-                self.assertEqual(set(terminal["operator_commands"]), {"inspect_run"})
+                self.assert_inspect_only(self.review_json(review), "not_waiting")
 
     def test_review_refuses_inconsistent_or_ambiguous_gate_evidence(self):
         with TemporaryDirectory() as tmp:
@@ -122,9 +86,7 @@ class ServiceApprovalReviewTests(TestCase):
                     else:
                         self.assertEqual((status, errors), (0, ""))
                         report = json.loads(output)
-                        self.assertEqual(report["status"], "waiting_evidence_unavailable")
-                        self.assertIsNone(report["waiting_event_sequence"])
-                        self.assertEqual(set(report["operator_commands"]), {"inspect_run"})
+                        self.assert_inspect_only(report, "waiting_evidence_unavailable")
 
     def test_service_detail_rejects_duplicate_json_over_authenticated_get(self):
         with TemporaryDirectory() as tmp:
@@ -150,8 +112,7 @@ class ServiceApprovalReviewTests(TestCase):
     def test_refused_origin_cannot_read_credentials_or_print_embedded_values(self):
         for url in ("https://private-user:private-password@service.example", "http://service.example", "https://service.example/\n"):
             with self.subTest(url=url), patch("skill2workflow.service_client.fetch_run_detail") as fetch:
-                status, output, errors = _invoke(_review("run_example", url, "/unused/token"))
-                self.assertEqual((status, output), (1, ""))
+                errors = _invoke(_review("run_example", url, "/unused/token")).refusal(self)
                 self.assertIn("service URL", errors)
                 self.assertNotIn("private-", errors)
                 fetch.assert_not_called()

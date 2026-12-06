@@ -49,6 +49,39 @@ def _run_state(run_id, status, *, workflow="workflow_storage", node="end", event
 
 
 class StorageTests(StateWorkspaceTestCase):
+    def test_run_windows_project_sql_rows_once_and_redact_replaced_readers(self):
+        from skill2workflow import executor
+
+        runtime = executor.LocalExecutor(self.root)
+        self.addCleanup(runtime.store._runtime.close)
+        state = _run_state("run_compact", "completed", events=[{"type": "node_completed"}])
+        state["context"] = {"private": "raw"}
+        runtime.store.save(state)
+        expected = runtime.store.list_bounded(1)
+        with patch.object(executor, "_summarize_run", wraps=executor._summarize_run) as project:
+            self.assertEqual(runtime.list_runs(1), expected)
+            self.assertEqual(runtime.snapshot_window(1)["items"], expected)
+            self.assertEqual(runtime.run_page(1)["items"], expected)
+            self.assertEqual(project.call_count, 0)
+
+        # Injected readers can return full states. They keep the same disclosure boundary.
+        with patch.object(runtime.store, "list_bounded", return_value=[state]), patch.object(
+            runtime.store, "snapshot_window", return_value={"items": [state], "total": 1, "status_counts": {}, "secret": 1}
+        ), patch.object(runtime.store, "run_page", return_value={"items": [state], "has_more": False}):
+            self.assertEqual(runtime.list_runs(1), expected)
+            self.assertEqual(runtime.snapshot_window(1), {"items": expected, "total": 1, "status_counts": {}})
+            self.assertEqual(runtime.run_page(1), {"items": expected, "has_more": False})
+
+        class LegacySummaryStore(SqliteRunStore):
+            @staticmethod
+            def _bounded_run_summary_rows(connection, limit, *, expected_total=None):
+                return [state]
+
+        replacement = LegacySummaryStore(self.root, _runtime=runtime.store._runtime)
+        runtime.store = replacement
+        self.assertEqual(runtime.list_runs(1), expected)
+        self.assertEqual(runtime.snapshot_window(1)["items"], expected)
+
     def test_ticket_claim_and_cancellation_admit_the_run_and_its_ledger_in_one_read(self):
         store = SqliteRunStore(self.root)
         run_id = "run_ledger"

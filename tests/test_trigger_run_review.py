@@ -12,6 +12,7 @@ from skill2workflow.retention import apply_state_retention
 from skill2workflow.schedules import RecurringScheduleStore
 from skill2workflow.service_client import ServiceActionError, post_workflow_trigger
 from skill2workflow.storage import SqliteControlStore, SqliteRunStore
+from tests.support.state import published_control
 from tests.test_approval_review import _invoke
 from tests.test_http_json_admission import _runtime
 from tests.test_retention import _policy
@@ -45,8 +46,7 @@ class TriggerRunReviewTests(TestCase):
             report = {'schema_version': 'skill2workflow-trigger-run-review-0.1.0', 'run_id': 'run_existing',
                       'workflow_id': '流程\u202e', 'workflow_version': VERSION, 'run_status': status}
             with self.subTest(status=status), patch('skill2workflow.cli.post_workflow_trigger', return_value=report) as read:
-                code, out, errors = _invoke(base + ['--format', 'text'])
-                self.assertEqual((code, errors), (0, ''))
+                out = _invoke(base + ['--format', 'text']).checked_stdout(self)
                 self.assertIn(f'Trigger run found: {status}\n', out)
                 self.assertIn('Run: run_existing', out)
                 self.assertIn('Workflow: 流程\\u202e@0.1.0', out)
@@ -78,8 +78,7 @@ class TriggerRunReviewTests(TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             config = _service_config(root)
-            control = LocalControlPlane(config.state_dir, storage='sqlite')
-            control.publish_workflow(_workflow())
+            control = published_control(config.state_dir, _workflow())
             control.promote_workflow(WORKFLOW, VERSION, alias='production')
             input_path = root / 'input.json'
             input_path.write_text(json.dumps(INPUT), encoding='utf-8')
@@ -99,8 +98,7 @@ class TriggerRunReviewTests(TestCase):
                 with patch.object(LocalControlPlane, 'trigger_workflow', side_effect=AssertionError('write route')), \
                         patch.object(LocalControlPlane, 'resolve_workflow_version', side_effect=AssertionError('registry')), \
                         patch.object(SqliteRunStore, 'load', side_effect=AssertionError('full state')):
-                    code, out, errors = _invoke(args)
-                    self.assertEqual((code, errors), (0, ''))
+                    out = _invoke(args).checked_stdout(self)
                     self.assertEqual(json.loads(out), {
                         'schema_version': 'skill2workflow-trigger-run-review-0.1.0', 'run_id': run['run_id'],
                         'workflow_id': WORKFLOW, 'workflow_version': VERSION, 'run_status': 'running',
@@ -142,8 +140,7 @@ class TriggerRunReviewTests(TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             source, backup, restored, retained = [root / name for name in ('source', 'backup', 'restored', 'retained')]
-            control = LocalControlPlane(source, storage='sqlite')
-            control.publish_workflow(_workflow())
+            control = published_control(source, _workflow())
             RecurringScheduleStore(source)
             old = control.trigger_workflow(_request(key='old'))
             recent = control.trigger_workflow(_request())

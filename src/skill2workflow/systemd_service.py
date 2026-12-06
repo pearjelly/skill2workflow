@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import stat
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -63,29 +64,32 @@ def write_systemd_service_unit(
     }
 
 
-def _private_regular_file(path: Path, label: str) -> Path:
+@contextmanager
+def _checked_parent(path: Path, label: str, *, unavailable=None):
+    """Resolve aliases above the leaf before the caller checks the named object."""
     candidate = Path(path)
     if not candidate.is_absolute():
         raise ValueError(f"{label} must be an absolute path")
     try:
+        if candidate.name == "..":
+            # Let the filesystem handle directory traversal through a final '..'.
+            yield candidate.resolve(strict=True)
+        else:
+            yield candidate.parent.resolve(strict=True) / candidate.name
+    except (OSError, RuntimeError) as error:
+        raise ValueError(unavailable or f"{label} is unavailable") from error
+
+
+def _private_regular_file(path: Path, label: str) -> Path:
+    with _checked_parent(path, label) as candidate:
         regular_file_info(candidate, label, owner_only=True)
-        return candidate.resolve(strict=True)
-    except OSError as error:
-        raise ValueError(f"{label} is unavailable") from error
+        return candidate
 
 
 def _read_private_service_config(path: Path):
     """Keep the systemd path and permissions policy on the shared reader."""
-    candidate = Path(path)
-    if not candidate.is_absolute():
-        raise ValueError("service config must be an absolute path")
-    try:
-        # Resolve the parent first. Do not resolve the final component after
-        # the shared reader has checked it and closed its descriptor.
-        candidate = candidate.parent.resolve(strict=True) / candidate.name
-    except (OSError, RuntimeError) as error:
-        raise ValueError("service config is unavailable") from error
-    return candidate, _read_service_config_payload(candidate, owner_only=True)
+    with _checked_parent(path, "service config") as candidate:
+        return candidate, _read_service_config_payload(candidate, owner_only=True)
 
 
 def _new_unit_file(path: Path) -> Path:
@@ -111,21 +115,13 @@ def _new_unit_file(path: Path) -> Path:
 
 
 def _private_directory(path: Path, label: str) -> Path:
-    candidate = Path(path)
-    if not candidate.is_absolute():
-        raise ValueError(f"{label} must be an absolute path")
-    try:
-        details = candidate.lstat()
-    except OSError as error:
-        raise ValueError(f"{label} is unavailable") from error
-    if stat.S_ISLNK(details.st_mode) or not stat.S_ISDIR(details.st_mode):
-        raise ValueError(f"{label} must be a directory and not a symbolic link")
-    if stat.S_IMODE(details.st_mode) & 0o077:
-        raise ValueError(f"{label} must not be accessible by group or others")
-    try:
-        return candidate.resolve(strict=True)
-    except OSError as error:
-        raise ValueError(f"{label} is unavailable") from error
+    with _checked_parent(path, label) as candidate:
+        mode = candidate.lstat().st_mode
+        if not stat.S_ISDIR(mode):
+            raise ValueError(f"{label} must be a directory and not a symbolic link")
+        if mode & 0o077:
+            raise ValueError(f"{label} must not be accessible by group or others")
+        return candidate
 
 
 def _identity(value: object, label: str) -> str:
@@ -135,23 +131,12 @@ def _identity(value: object, label: str) -> str:
 
 
 def _regular_executable(path: Path) -> Path:
-    candidate = Path(path)
-    if not candidate.is_absolute():
-        raise ValueError("service executable must be an absolute path")
-    try:
-        details = candidate.lstat()
-    except OSError as error:
-        raise ValueError("service executable must be a regular executable file") from error
-    if (
-        stat.S_ISLNK(details.st_mode)
-        or not stat.S_ISREG(details.st_mode)
-        or not details.st_mode & 0o111
-    ):
-        raise ValueError("service executable must be a regular executable file")
-    try:
-        return candidate.resolve(strict=True)
-    except OSError as error:
-        raise ValueError("service executable must be a regular executable file") from error
+    invalid = "service executable must be a regular executable file"
+    with _checked_parent(path, "service executable", unavailable=invalid) as candidate:
+        mode = candidate.lstat().st_mode
+        if not stat.S_ISREG(mode) or not mode & 0o111:
+            raise ValueError(invalid)
+        return candidate
 
 
 def _unit_paths(config_file: Path, config: ServiceConfig, executable: Path):

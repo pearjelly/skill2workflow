@@ -32,6 +32,43 @@ def _retried_events(errors, node="review"):
 
 
 class RunHttpResultTests(TestCase):
+    def test_show_http_text_reads_old_visits_once_with_retry_evidence(self):
+        class TracedEvents(list):
+            reads = 0
+
+            def __iter__(self):
+                for index in range(len(self)):
+                    yield self[index]
+
+            def __reversed__(self):
+                for index in reversed(range(len(self))):
+                    yield self[index]
+
+            def __getitem__(self, index):
+                if index == 0:
+                    self.reads += 1
+                return super().__getitem__(index)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = self.state("http")
+            state["events"] = [{"type": "node_completed", "node_id": "earlier"}] + _retried_events(["HTTP 503"])
+            executor = LocalExecutor(root)
+            self.addCleanup(executor.store._runtime.close)
+            executor.store.save(state)
+            saved = read_existing_run_state(root, "sqlite", state["run_id"])
+            history = TracedEvents(saved["events"])
+            with patch("skill2workflow.storage.read_existing_run_state", return_value={**saved, "events": history}):
+                code, shown, err = _invoke(["show", state["run_id"], "--state-dir", tmp, "--http-results", "--format", "text"])
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("attempt 1 failed: HTTP 503", shown)
+            self.assertEqual(history.reads, 1)
+            history[0] = {"type": None}
+            with patch("skill2workflow.storage.read_existing_run_state", return_value={**saved, "events": history}):
+                code, shown, err = _invoke(["show", state["run_id"], "--state-dir", tmp, "--http-results", "--format", "text"])
+            self.assertEqual((code, shown), (1, ""))
+            self.assertIn("HTTP run result evidence is unavailable", err)
+
     def test_read_actual_stored_action_and_assertion_without_replaying_or_leaking(self):
         for storage in ("json", "sqlite"):
             for ready in (True, False):

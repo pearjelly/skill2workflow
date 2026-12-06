@@ -1,6 +1,9 @@
 """Workspace storage factories used by the control plane and executor."""
 from contextlib import ExitStack, closing, contextmanager
+from functools import wraps
+from operator import attrgetter
 from pathlib import Path
+from types import MethodType
 from typing import Protocol
 
 
@@ -15,6 +18,23 @@ def read_rows(connection, query, parameters=()):
     """Iterate a statement in the caller's transaction without buffering its full result."""
     stream = getattr(connection, "read_rows", None)
     return stream(query, parameters) if stream is not None else closing(connection.execute(query, parameters))
+
+
+def delegate_query(method, owner="store", *, normalize_external=None, trusted_store=None):
+    """Expose a reader with its original signature and the instance's current backend."""
+    lookup = attrgetter(f"{owner}.{method.__name__}")
+
+    @wraps(method)
+    def read(instance, *args, **kwargs):
+        query = lookup(instance)
+        result = query(*args, **kwargs)
+        if normalize_external is not None and not (
+            trusted_store is not None and isinstance(query, MethodType)
+            and query.__func__ is method and trusted_store(query.__self__)
+        ):
+            return normalize_external(result)
+        return result
+    return read
 
 
 class SQLWorkspaceStore:

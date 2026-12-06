@@ -79,16 +79,13 @@ class GateRequestLocationTests(TestCase):
                     decide = json.loads(_invoke([*preview, "--format", "json"])[1])["operator_commands"]["approve_run"][1:]
                 expected = f"Source field: {prefix}/input_mapping/1/from (recorded Skill line 19)."
                 with patch("skill2workflow.connectors._open_http_request", side_effect=AssertionError):
-                    code, text, err = _invoke([*preview, "--format", "text"])
-                    self.assertEqual((code, err), (0, ""))
+                    text = _invoke([*preview, "--format", "text"]).checked_stdout(self)
                     self.assertIn(expected, text)
                     self.assertIn("before starting a replacement run", text)
-                    code, out, err = _invoke([*decide, "--require-ready-http-request"])
-                    self.assertEqual((code, out), (1, ""))
+                    err = _invoke([*decide, "--require-ready-http-request"]).refusal(self)
                     self.assertIn(expected, err)
                     self.assertNotIn(PRIVATE, text + err)
-                    code, raw, err = _invoke([*preview, "--format", "json"])
-                    self.assertEqual((code, err), (0, ""))
+                    raw = _invoke([*preview, "--format", "json"]).checked_stdout(self)
                     self.assertEqual(json.loads(raw)["http_request_checks"], [
                         {"node_id": "prepare", "status": "blocked",
                          "issue": "http_query_value_invalid" if kind == "bundle" else "required_mapping_input_missing"}])

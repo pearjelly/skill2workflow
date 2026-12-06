@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from tests.support.approvals import waiting_sequence as _waiting_sequence
 from skill2workflow.cli import main
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.quickstart import initialize_quickstart_workspace
@@ -21,11 +22,6 @@ name: quickstart-observed-gates
 3. Second review <!-- skill2workflow: human_gate -->
 4. Record completion
 '''
-
-
-def _waiting_sequence(state):
-    return next(index + 1 for index in range(len(state['events']) - 1, -1, -1)
-                if state['events'][index]['type'] == 'human_gate_waiting')
 
 
 class QuickstartApprovalPreconditionTests(TestCase):

@@ -55,6 +55,12 @@ class _RecordingRuntime:
         return {'status': 'completed', 'connector': {'id': 'recording', 'kind': 'local'}, 'output': {}}
 
 
+def waiting_control(root, runtime=None, *, storage="sqlite", owner=""):
+    control = LocalControlPlane(root, storage=storage, connector_runtime=runtime, execution_owner=owner)
+    control.publish_workflow(_workflow())
+    return control, control.run_published_workflow("workflow_concurrent_approval", "0.1.0")
+
+
 def _invoke(control, run_id, outcome):
     try:
         outcome['state'] = control.resume_published_run(run_id, approved=True)
@@ -66,10 +72,7 @@ class ApprovalConcurrencyTests(TestCase):
     def test_control_snapshot_survives_a_delayed_executor_handoff(self):
         with TemporaryDirectory() as directory:
             runtime = _RecordingRuntime()
-            winner = LocalControlPlane(Path(directory), storage='sqlite', connector_runtime=runtime,
-                                       execution_owner='service-owner-a')
-            winner.publish_workflow(_workflow())
-            waiting = winner.run_published_workflow('workflow_concurrent_approval', '0.1.0')
+            winner, waiting = waiting_control(Path(directory), runtime, owner='service-owner-a')
             stale = LocalControlPlane(Path(directory), storage='sqlite', connector_runtime=runtime,
                                       execution_owner='service-owner-a')
             entered, release, outcome = threading.Event(), threading.Event(), {}
@@ -102,9 +105,7 @@ class ApprovalConcurrencyTests(TestCase):
     def test_http_request_cannot_approve_the_next_gate_during_executor_handoff(self):
         with TemporaryDirectory() as directory:
             config = _service_config(Path(directory))
-            control = LocalControlPlane(config.state_dir, storage='sqlite')
-            control.publish_workflow(_workflow())
-            waiting = control.run_published_workflow('workflow_concurrent_approval', '0.1.0')
+            control, waiting = waiting_control(config.state_dir)
             with serving_entry(config, ready_timeout=3) as (instance, _):
                 entered, release, outcome = threading.Event(), threading.Event(), {}
                 request_thread = None
@@ -174,10 +175,7 @@ class ApprovalConcurrencyTests(TestCase):
     def test_old_waiting_snapshot_cannot_reclaim_a_later_gate_or_repeat_effects(self):
         with TemporaryDirectory() as directory:
             runtime = _RecordingRuntime()
-            winner = LocalControlPlane(Path(directory), storage='sqlite', connector_runtime=runtime,
-                                       execution_owner='service-owner-a')
-            winner.publish_workflow(_workflow())
-            waiting = winner.run_published_workflow('workflow_concurrent_approval', '0.1.0')
+            winner, waiting = waiting_control(Path(directory), runtime, owner='service-owner-a')
             stale = LocalControlPlane(Path(directory), storage='sqlite', connector_runtime=runtime,
                                       execution_owner='service-owner-a')
             loaded, release = threading.Event(), threading.Event()
@@ -212,10 +210,7 @@ class ApprovalConcurrencyTests(TestCase):
     def test_finishing_old_request_cannot_clear_new_execution_fencing(self):
         with TemporaryDirectory() as directory:
             runtime = _RecordingRuntime(block_second=True)
-            control = LocalControlPlane(Path(directory), storage='sqlite', connector_runtime=runtime,
-                                        execution_owner='service-owner-a')
-            control.publish_workflow(_workflow())
-            waiting = control.run_published_workflow('workflow_concurrent_approval', '0.1.0')
+            control, waiting = waiting_control(Path(directory), runtime, owner='service-owner-a')
             first_saved, release_first = threading.Event(), threading.Event()
             original_drive = control.executor._drive
 

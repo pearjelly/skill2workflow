@@ -118,6 +118,31 @@ class SystemdServiceUnitTests(StateWorkspaceTestCase):
 
         self.assertFalse(unit.output.exists())
 
+    def test_unit_resolves_parent_aliases_before_checking_protected_path_leaves(self):
+        unit = self.unit()
+        payload = json.loads(unit.config.read_bytes())
+        target = unit.config.parent.parent
+        alias = self.root / "alias"
+        alias.symlink_to(target, target_is_directory=True)
+        leaves = {unit.executable}
+        for section, key in (("runtime", "state_dir"), ("runtime", "backup_parent_dir"),
+                             ("auth", "token_file"), ("credentials", "directory")):
+            leaf = alias / Path(payload[section][key]).relative_to(target)
+            payload[section][key] = str(leaf)
+            leaves.add(leaf)
+        unit.config.write_text(json.dumps(payload), encoding="utf-8")
+        resolve = Path.resolve
+
+        def resolve_without_leaf(path, *args, **kwargs):
+            if path in leaves:
+                raise AssertionError(f"resolved checked leaf {path.name}")
+            return resolve(path, *args, **kwargs)
+
+        with patch.object(Path, "resolve", resolve_without_leaf):
+            result = unit.write()
+        self.assertEqual(result["state_dir"], str(unit.state.resolve()))
+        self.assertNotIn(str(alias), unit.output.read_text())
+
     def test_rejects_an_executable_inside_writable_state_before_writing_output(self):
         unit = self.unit()
         executable = unit.executable.replace(unit.state / "skill2workflow")

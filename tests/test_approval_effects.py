@@ -41,8 +41,7 @@ class ApprovalEffectsTests(TestCase):
             audit = control.list_audit_events(run_id=run["run_id"])
             with patch("skill2workflow.connectors._open_http_request", side_effect=AssertionError), \
                     patch("skill2workflow.connectors._apply_http_credentials", side_effect=AssertionError):
-                code, raw, err = _invoke([*args, "--http-request-checks", "--format", "json"])
-                self.assertEqual((code, err), (0, ""))
+                raw = _invoke([*args, "--http-request-checks", "--format", "json"]).checked_stdout(self)
                 report = json.loads(raw)
                 schema = json.loads((Path(__file__).resolve().parents[1] /
                                      "schemas/approval-review-0.3.0.schema.json").read_bytes())
@@ -55,8 +54,7 @@ class ApprovalEffectsTests(TestCase):
                     {"node_id": "prepare", "status": "passed", "issue": None},
                     {"node_id": "notify", "status": "blocked", "issue": "required_mapping_input_missing"},
                 ])
-                code, text, err = _invoke([*args, "--show-effects", "--http-request-checks"])
-                self.assertEqual((code, err), (0, ""))
+                text = _invoke([*args, "--show-effects", "--http-request-checks"]).checked_stdout(self)
                 self.assertIn("HTTP request check (saved input): passed", text.split("Reject: start at")[0])
                 self.assertIn("missing a required mapping source", text.split("Reject: start at")[1])
                 for sensitive in (origin, PRIVATE, "/query/private", "/input/absent", "unreachable"):
@@ -78,8 +76,7 @@ class ApprovalEffectsTests(TestCase):
                     db.execute("update runs set state_json=? where run_id=?",
                                (json.dumps({**run, "context": context}), run["run_id"]))
                 self.assertEqual(_invoke([*args, "--show-effects"])[0], 0)
-                code, out, err = _invoke([*args, "--http-request-checks"])
-                self.assertEqual((code, out), (1, ""))
+                err = _invoke([*args, "--http-request-checks"]).refusal(self)
                 self.assertNotIn(PRIVATE, err)
 
     def test_explicit_preview_distinguishes_no_http_from_unchecked_and_refuses_over_budget(self):
@@ -89,8 +86,7 @@ class ApprovalEffectsTests(TestCase):
             nodes["prepare"]["connector"] = {"id": "manual"}
             control, run = _start(workflow, temp, "http://127.0.0.1:1", {}, "routes", StringIO())
             args = ["approval-review", run["run_id"], "--state-dir", temp, "--http-request-checks"]
-            code, raw, err = _invoke([*args, "--format", "json"])
-            self.assertEqual((code, err), (0, ""))
+            raw = _invoke([*args, "--format", "json"]).checked_stdout(self)
             self.assertEqual(json.loads(raw)["http_request_checks"], [])
             self.assertIn("No reachable HTTP requests", _invoke(args)[1])
             report = json.loads(raw)
@@ -119,8 +115,7 @@ class ApprovalEffectsTests(TestCase):
             audit = control.list_audit_events(run_id=run["run_id"])
             with patch("skill2workflow.connectors._open_http_request", side_effect=AssertionError), \
                     patch("skill2workflow.connectors._apply_http_credentials", side_effect=AssertionError):
-                code, raw, err = _invoke([*args, "--show-effects", "--format", "json"])
-                self.assertEqual((code, err), (0, ""))
+                raw = _invoke([*args, "--show-effects", "--format", "json"]).checked_stdout(self)
                 report = json.loads(raw)
                 self.assertEqual(report["schema_version"], "skill2workflow-approval-review-0.2.0")
                 self.assertEqual(report["operator_commands"], json.loads(before[1])["operator_commands"])
@@ -130,8 +125,7 @@ class ApprovalEffectsTests(TestCase):
                                   for r in approve["connector_nodes"]], [(prepare["id"], "POST", 2)])
                 self.assertEqual(approve["next_gates"], [next_gate["id"]])
                 self.assertEqual((reject["connector_nodes"], reject["terminal_states"]), ([], ["failed"]))
-                code, text, err = _invoke([*args, "--show-effects"])
-                self.assertEqual((code, err), (0, ""))
+                text = _invoke([*args, "--show-effects"]).checked_stdout(self)
                 self.assertIn("HTTP POST; up to 2 attempts per visit", text)
                 self.assertLess(text.index("up to 2 attempts"), text.index("resume-published"))
                 for value in (origin, PRIVATE, commit["id"], "/prepare", "/commit"):
@@ -159,8 +153,7 @@ class ApprovalEffectsTests(TestCase):
         with TemporaryDirectory() as temp:
             _, run = _start(_routes(cycle=True), temp, "http://127.0.0.1:1", {}, "routes", StringIO())
             args = ["approval-review", run["run_id"], "--state-dir", temp, "--show-effects"]
-            code, raw, err = _invoke([*args, "--format", "json"])
-            self.assertEqual((code, err), (0, ""))
+            raw = _invoke([*args, "--format", "json"]).checked_stdout(self)
             left, right = (json.loads(raw)["effects"][choice] for choice in ("approve", "reject"))
             self.assertEqual([r["node_id"] for r in left["connector_nodes"]], ["prepare", "backup"])
             self.assertTrue(left["may_repeat_nodes"])
@@ -249,6 +242,5 @@ class ApprovalEffectsTests(TestCase):
             for raw in (PRIVATE, ' ' * (8 * 1024 * 1024 + 1)):
                 with store._connection() as db:
                     db.execute("update runs set state_json=? where run_id=?", (raw, result["run_id"]))
-                code, out, err = _invoke([*args, "--show-effects", "--format", "json"])
-                self.assertEqual((code, out), (1, ""))
+                err = _invoke([*args, "--show-effects", "--format", "json"]).refusal(self)
                 self.assertNotIn(PRIVATE, err)

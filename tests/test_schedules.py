@@ -27,6 +27,73 @@ from skill2workflow.schedules import (
 from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES, TriggerIdempotencyError
 
 
+_FIFO_SCHEDULE_CHECK = """
+import json
+import os
+import sys
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from functools import partial
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+from skill2workflow.cli import main
+from skill2workflow.schedules import LocalScheduleStore, _read_schedule_document
+
+root, mode, definition = Path(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4])
+if definition is None:
+    path = root / "schedules" / (mode + ".json")
+    path.parent.mkdir(parents=True)
+    access = partial(_read_schedule_document, path)
+    commands = (["schedules"], ["schedule-run-due", "--now", "2026-07-06T00:00:00Z"])
+else:
+    store = LocalScheduleStore(root)
+    path = store._schedule_path("schedule_daily_report")
+    source = root / "definition.json"
+    access = partial(store.save, definition)
+    commands = (["schedule-add", str(source)],)
+
+original_stat, reader, changed = Path.stat, None, False
+def swap_after_stat(candidate, *args, **kwargs):
+    global reader, changed
+    result = original_stat(candidate, *args, **kwargs)
+    if candidate == path and not changed:
+        changed = True
+        path.unlink()
+        os.mkfifo(path, 0o600)
+        if mode == "swap_reader":
+            reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    return result
+
+if mode == "fifo":
+    os.mkfifo(path, 0o600)
+else:
+    path.write_text("{}", encoding="utf-8")
+
+expected = "schedule file must be a regular file"
+try:
+    with nullcontext() if mode == "fifo" else patch.object(Path, "stat", swap_after_stat):
+        access()
+except ValueError as error:
+    assert str(error) == expected
+else:
+    raise AssertionError("non-regular file was accepted")
+assert path.exists()
+if mode == "swap_reader":
+    assert os.read(reader, 1) == b""
+    os.close(reader)
+if definition is not None:
+    source.write_text(json.dumps(definition), encoding="utf-8")
+for command in commands:
+    output, error = StringIO(), StringIO()
+    with redirect_stdout(output), redirect_stderr(error):
+        status = main([*command, "--state-dir", str(root)])
+    assert status == 1, status
+    assert error.getvalue().strip() == expected
+"""
+
+
 class ScheduleTests(TestCase):
     def test_one_shot_completion_reuses_its_admitted_input_under_the_writer(self):
         from skill2workflow import schedules
@@ -359,66 +426,20 @@ class ScheduleTests(TestCase):
             server.close()
 
     def test_one_shot_fifo_write_or_swapped_file_fails_without_blocking(self):
-        if not hasattr(os, 'mkfifo') or not hasattr(os, 'O_NONBLOCK'):
-            self.skipTest('requires POSIX FIFO and nonblocking open')
+        self._check_schedule_fifo(("fifo", "swap", "swap_reader"), _schedule_definition())
+
+    def _check_schedule_fifo(self, modes, definition=None):
+        if not hasattr(os, "mkfifo") or not hasattr(os, "O_NONBLOCK"):
+            self.skipTest("requires POSIX FIFO and nonblocking open")
         from skill2workflow import schedules
-        program = '''
-import json, os, sys
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
-from pathlib import Path
-from unittest.mock import patch
-sys.path.insert(0, sys.argv[1])
-from skill2workflow.cli import main
-from skill2workflow.schedules import LocalScheduleStore
-root = Path(sys.argv[2]); mode = sys.argv[3]
-store = LocalScheduleStore(root)
-definition = json.loads(sys.argv[4])
-path = store._schedule_path('schedule_daily_report')
-if mode == 'fifo':
-    os.mkfifo(path, 0o600)
-else:
-    path.write_text('{}', encoding='utf-8')
-    original_stat = Path.stat
-    changed = [False]
-    reader = [None]
-    def swap_after_stat(self, *args, **kwargs):
-        result = original_stat(self, *args, **kwargs)
-        if self == path and not changed[0]:
-            changed[0] = True
-            os.unlink(path)
-            os.mkfifo(path, 0o600)
-            if mode == 'swap_reader':
-                reader[0] = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-        return result
-try:
-    if mode == 'fifo':
-        store.save(definition)
-    else:
-        with patch.object(Path, 'stat', swap_after_stat):
-            store.save(definition)
-except ValueError as error:
-    assert str(error) == 'schedule file must be a regular file'
-else:
-    raise AssertionError('FIFO write was accepted')
-assert path.exists()
-if mode == 'swap_reader':
-    assert os.read(reader[0], 1) == b''
-    os.close(reader[0])
-source = root / 'definition.json'
-source.write_text(json.dumps(definition), encoding='utf-8')
-output, error = StringIO(), StringIO()
-with redirect_stdout(output), redirect_stderr(error):
-    status = main(['schedule-add', str(source), '--state-dir', str(root)])
-assert status == 1, status
-assert error.getvalue().strip() == 'schedule file must be a regular file'
-'''
+
+        runtime = Path(schedules.__file__).resolve().parent.parent
         with TemporaryDirectory() as tmp:
-            for mode in ('fifo', 'swap', 'swap_reader'):
+            for mode in modes:
                 with self.subTest(mode=mode):
+                    root = Path(tmp) / mode
                     child = subprocess.run(
-                        [sys.executable, '-c', program, str(Path(schedules.__file__).resolve().parent.parent),
-                         str(Path(tmp) / mode), mode, json.dumps(_schedule_definition())],
+                        [sys.executable, "-c", _FIFO_SCHEDULE_CHECK, str(runtime), str(root), mode, json.dumps(definition)],
                         capture_output=True, text=True, timeout=5,
                     )
                     self.assertEqual(child.returncode, 0, child.stderr)
@@ -476,60 +497,7 @@ assert error.getvalue().strip() == 'schedule file must be a regular file'
                 self.assertEqual(runner.get_schedule('schedule_daily_report')['schedule']['status'], 'completed')
 
     def test_one_shot_fifo_or_swapped_file_fails_without_blocking(self):
-        if not hasattr(os, 'mkfifo') or not hasattr(os, 'O_NONBLOCK'):
-            self.skipTest('requires POSIX FIFO and nonblocking open')
-        from skill2workflow import schedules
-        program = '''
-import os, sys
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
-from pathlib import Path
-from unittest.mock import patch
-sys.path.insert(0, sys.argv[1])
-from skill2workflow.cli import main
-from skill2workflow.schedules import _read_schedule_document
-path = Path(sys.argv[2])
-mode = sys.argv[3]
-path.parent.mkdir(parents=True)
-if mode == 'fifo':
-    os.mkfifo(path, 0o600)
-else:
-    path.write_text('{}', encoding='utf-8')
-    original_stat = Path.stat
-    changed = [False]
-    def swap_after_stat(self, *args, **kwargs):
-        result = original_stat(self, *args, **kwargs)
-        if self == path and not changed[0]:
-            changed[0] = True
-            os.unlink(path)
-            os.mkfifo(path, 0o600)
-        return result
-try:
-    if mode == 'fifo':
-        _read_schedule_document(path)
-    else:
-        with patch.object(Path, 'stat', swap_after_stat):
-            _read_schedule_document(path)
-except ValueError as error:
-    assert str(error) == 'schedule file must be a regular file'
-else:
-    raise AssertionError('non-regular file was accepted')
-for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:00Z']):
-    output, error = StringIO(), StringIO()
-    with redirect_stdout(output), redirect_stderr(error):
-        status = main(command + ['--state-dir', str(path.parent.parent)])
-    assert status == 1, status
-    assert error.getvalue().strip() == 'schedule file must be a regular file'
-'''
-        with TemporaryDirectory() as tmp:
-            for mode in ('fifo', 'swap'):
-                with self.subTest(mode=mode):
-                    child = subprocess.run(
-                        [sys.executable, '-c', program, str(Path(schedules.__file__).resolve().parent.parent),
-                         str(Path(tmp) / mode / 'schedules' / (mode + '.json')), mode],
-                        capture_output=True, text=True, timeout=5,
-                    )
-                    self.assertEqual(child.returncode, 0, child.stderr)
+        self._check_schedule_fifo(("fifo", "swap"))
 
     def test_one_shot_read_continues_to_follow_regular_file_symlinks(self):
         with TemporaryDirectory() as tmp:

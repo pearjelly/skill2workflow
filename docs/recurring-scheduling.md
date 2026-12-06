@@ -72,7 +72,7 @@ The first occurrence is the first matching instant at or after `starts_at`. The 
 
 `concurrency_policy` defaults to `allow`. With `forbid`, an earlier active run skips the new occurrence. With `replace`, the dispatcher requests cancellation of the earlier runs and admits the replacement once all have reached a terminal state. A cancellation still in progress skips that occurrence. Both guarded policies fence an unresolved earlier claim with unknown effects.
 
-The service waits for the earliest enabled UTC cursor. An operator edit wakes the scheduling thread after commit. A scheduler owner observes edits from another process on its next lease renewal.
+The HTTP service waits for the earlier of the next enabled recurring occurrence and the next durable workflow timer, including retry backoff. The worker loop keeps only the earliest indexed deadline from each source in its wakeup heap. Operator edits wake the local scheduler after commit. Lease renewal checks for an updated recurring deadline from another process, and worker maintenance checks for newly persisted workflow timers.
 
 The [standalone schema export](reference.md#standalone-json-schemas) includes `recurring-schedule-0.3.0.schema.json`.
 
@@ -244,11 +244,9 @@ Unadmitted claims are conservatively recorded as `uncertain` when possible.
 These checks are not atomic with external requests: a previously admitted
 request can still start or finish after lease loss and can have provider effects.
 
-The long-running service scheduler applies the same fixed `1` through `100`
-batch boundary on every polling pass. A larger due backlog remains eligible
-for the next pass, so claim memory and side-effect admission stay bounded
-without changing the CLI's complete-batch compatibility when `--max-items` is
-omitted.
+The long-running service scheduler admits up to 100 due recurring occurrences
+per dispatch batch. Remaining due occurrences stay eligible for the next batch.
+The CLI processes the complete due set when `--max-items` is omitted.
 
 ## Workflow Deadline Sweep
 

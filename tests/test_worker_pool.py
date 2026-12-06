@@ -11,6 +11,60 @@ from tests.test_service import _approval_workflow
 
 
 class WorkerPoolTests(IsolatedAsyncioTestCase):
+    async def test_failed_pump_drains_started_job_before_closing_its_receipt_writer(self):
+        from contextlib import closing
+        from threading import Event, Timer
+        from skill2workflow.engine.job_store import SQLiteJobQueue
+
+        release, entered = Event(), asyncio.Event()
+        loop = asyncio.get_running_loop()
+        execute = self.pool._execute
+
+        def active(job):
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(5):
+                raise RuntimeError("admitted work did not drain")
+            return execute(job)
+
+        with patch.object(self.pool, "_execute", active):
+            await self.pool.start()
+            job = await self.pool.submit_trigger(self.request)
+            await asyncio.wait_for(entered.wait(), 3)
+            self.pool._pump.cancel()
+            unblock = Timer(0.1, release.set)
+            unblock.start()
+            try:
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.pool.close()
+            finally:
+                release.set()
+                unblock.join()
+        with closing(SQLiteJobQueue(self.control.executor.store.db_path)) as reopened:
+            self.assertEqual(reopened.get(job["job_id"])["status"], "succeeded")
+
+    async def test_batch_failure_finishes_other_batch_and_closes_all_worker_resources(self):
+        first = OSError("audit batch failed")
+        order = []
+
+        async def fail():
+            raise first
+
+        async def pending():
+            await asyncio.sleep(0)
+            order.append("admissions settled")
+
+        self.pool._audit_batch.task = asyncio.create_task(fail())
+        self.pool._trigger_batch.task = asyncio.create_task(pending())
+        with patch.object(self.pool.queue, "close", wraps=self.pool.queue.close) as close:
+            with self.assertRaises(OSError) as error:
+                await self.pool.close()
+            self.assertIs(error.exception, first)
+            self.assertEqual(order, ["admissions settled"])
+            close.assert_called_once_with()
+        for executor in (self.pool._io, self.pool._execution, self.pool._branches):
+            with self.assertRaises(RuntimeError):
+                executor.submit(int)
+
     async def test_worker_retries_a_claim_after_an_external_sqlite_writer_releases(self):
         import sqlite3
         from contextlib import closing

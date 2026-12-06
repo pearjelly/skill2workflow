@@ -39,8 +39,7 @@ class GateTraceTests(TestCase):
                     patch("skill2workflow.connectors._apply_http_credentials", side_effect=AssertionError):
                 self.assertEqual(_invoke([*args, str(seq)]), second_wait)
                 for n, gate, action, stop in [(seq, first, prepare, "next_gate"), (next_seq, second, commit, "completed")]:
-                    code, raw, err = _invoke([*args, str(n)])
-                    self.assertEqual((code, err), (0, ""))
+                    raw = _invoke([*args, str(n)]).checked_stdout(self)
                     report = json.loads(raw)
                     self.assertEqual((report["gate_node"], report["approved"], report["waiting_event_sequence"]),
                                      (gate["id"], True, n))
@@ -48,8 +47,7 @@ class GateTraceTests(TestCase):
                     self.assertEqual([(a["node_id"], a["attempt"], a["outcome"]) for a in report["attempts"]],
                                      [(action["id"], 1, "completed")])
                     self.assertLess(report["attempts"][0]["finish_sequence"], report["stop"]["sequence"])
-                    code, text, err = _invoke([*args, str(n), "--format", "text"])
-                    self.assertEqual((code, err), (0, ""))
+                    text = _invoke([*args, str(n), "--format", "text"]).checked_stdout(self)
                     self.assertIn(f"waiting event #{n}", text)
                     self.assertIn("attempt 1", text)
                     for private in (origin, "private-gate-input", "/commit", "/prepare", "status_code"):
@@ -76,8 +74,7 @@ class GateTraceTests(TestCase):
                 s = executor.run(workflow, context={"input": {"operation_id": "private-key", "title": "private-title"}})
                 args = ["show", s["run_id"], "--state-dir", temp, "--storage", "json", "--gate-trace", str(len(s["events"]))]
                 executor.resume(s["run_id"], approved=approved)
-                code, raw, err = _invoke(args)
-                self.assertEqual((code, err), (0, ""))
+                raw = _invoke(args).checked_stdout(self)
                 report = json.loads(raw)
                 self.assertEqual(report["approved"], approved)
                 self.assertEqual(report["stop"]["kind"], "completed" if approved else "failed")

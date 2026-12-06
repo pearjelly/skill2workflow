@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import heapq
 import json
 import time
 import uuid
@@ -80,6 +81,8 @@ class WorkerPool:
         from .dag_runner import BranchWorkers
         self._branches = BranchWorkers(max(MAX_DAG_CONCURRENCY, workers))
         self._wake = asyncio.Event()
+        self._timers = []  # One indexed head per durable source, owned by the event loop.
+        self._probe_timers = True
         self._waiters = {}
         self._pump = None
         self._active = {}
@@ -100,8 +103,17 @@ class WorkerPool:
                 self.queue.watch(lambda payload: loop.call_soon_threadsafe(self._notify, payload))
             if self.scheduler is not None:
                 loop = asyncio.get_running_loop()
-                self.scheduler.set_worker_wakeup(lambda: loop.call_soon_threadsafe(self._notify_schedules))
+                self.scheduler.set_worker_wakeup(
+                    lambda: loop.call_soon_threadsafe(self._notify_schedules),
+                    arm_timer=lambda when: loop.call_soon_threadsafe(self._arm_timer, "recurring", when),
+                )
             self._pump = asyncio.create_task(self._dispatch())
+            if self.scheduler is not None:
+                self._pump.add_done_callback(self._pump_stopped)
+
+    def _pump_stopped(self, _task):
+        if not self._closing:
+            self.scheduler.set_worker_wakeup(None)  # Restore the scheduler's own clock on pump failure.
 
     def _notify_schedules(self):
         self._scheduled_work = True
@@ -109,6 +121,7 @@ class WorkerPool:
 
     def _notify(self, payload):
         if payload == "work":
+            self._probe_timers = True
             self._wake.set()
         else:
             for waiter in self._waiters.get(payload, ()):
@@ -121,15 +134,26 @@ class WorkerPool:
         if self.scheduler is not None:
             self.scheduler.set_worker_wakeup(None)
         self._wake.set()
+        errors = []
         if self._pump is not None:
-            await self._pump
-        for batch in (self._audit_batch, self._trigger_batch):
-            if batch.task:
-                await batch.task
-        self._io.shutdown()
-        self._execution.shutdown()
-        self._branches.shutdown()
-        self.queue.close()
+            try:
+                await self._pump
+            except BaseException as error:
+                errors.append(error)
+        # A failed pump may leave live executions that still need the receipt writer.
+        pending = [b.task for b in (self._audit_batch, self._trigger_batch) if b.task]
+        try:
+            results = await asyncio.gather(*pending, *self._active, return_exceptions=True)
+            errors.extend(result for result in results if isinstance(result, BaseException))
+        except BaseException as error:
+            errors.append(error)
+        for close in (self._io.shutdown, self._execution.shutdown, self._branches.shutdown, self.queue.close):
+            try:
+                close()
+            except BaseException as error:
+                errors.append(error)
+        if errors:
+            raise errors[0]
 
     def _enqueue_keyed_trigger(self, trigger, identity):
         scope = _encode(["trigger", trigger["workflow_id"], trigger["version"], trigger["idempotency_key"]])
@@ -280,16 +304,44 @@ class WorkerPool:
     async def cancel_queued(self, run_id):
         return await self._db(self.queue.cancel_queued, run_id)
 
+    def _arm_timer(self, source, deadline, *, notify=True):
+        # Replace in place on edits/cancellation; high churn never leaves stale heads.
+        for index, (previous, kind) in enumerate(self._timers):
+            if kind == source:
+                if previous == deadline:
+                    return
+                self._timers.pop(index)
+                heapq.heapify(self._timers)
+                break
+        else:
+            if deadline is None:
+                return
+        if deadline is not None:
+            heapq.heappush(self._timers, (deadline, source))
+        if notify:
+            self._wake.set()
+
     async def _dispatch(self):
         loop = asyncio.get_running_loop()
         heartbeat = loop.time() + self.lease_seconds / 3
         while not self._closing or self._active:
             self._wake.clear()
             try:
+                workflow_due = False
+                while self._timers and self._timers[0][0] <= time.time():
+                    _, source = heapq.heappop(self._timers)
+                    if source == "recurring":
+                        self.scheduler.dispatcher.store.changed.set()
+                    else:
+                        workflow_due = True
                 if loop.time() >= heartbeat:
+                    self._probe_timers = True  # Independent processes may have committed a wait.
                     await self._db(self.queue.maintain, self.owner, self.lease_seconds, tuple(key for key in self._active.values() if key is not None))
                     heartbeat = loop.time() + self.lease_seconds / 3
-                due = await self._db(self.queue.admit_timers) if not self._closing else None
+                if (self._probe_timers or workflow_due) and not self._closing:
+                    self._probe_timers = False
+                    read = self.queue.admit_timers if workflow_due else self.queue.next_timer_at
+                    self._arm_timer("workflow", await self._db(read), notify=False)
                 capacity = self.workers - len(self._active)
                 if capacity == 1 and not self._closing and self._scheduled_work and self._schedule_took_last_slot:
                     # Alternate the final slot when both backlogs remain nonempty.
@@ -315,13 +367,14 @@ class WorkerPool:
                     raise
                 # No job body is replayed here. Rolled-back claims remain queued, while
                 # unconfirmed committed claims are recovered by the usual lease checks.
+                self._probe_timers = True
                 await asyncio.sleep(min(1, self.lease_seconds / 3))
                 continue
             if self._closing and not self._active:
                 break
             delay = heartbeat - loop.time()
-            if due is not None:
-                delay = min(delay, due - time.time())
+            if self._timers:
+                delay = min(delay, self._timers[0][0] - time.time())
             try:
                 await asyncio.wait_for(self._wake.wait(), max(0.0, delay))
             except asyncio.TimeoutError:
@@ -343,6 +396,7 @@ class WorkerPool:
             self.scheduler.execute_job(generation, job)
 
     def _finished(self, task):
+        self._probe_timers = True  # A workflow may have suspended at a new durable timer.
         if self._active.pop(task) is None:
             # Settling this occurrence can release its next forbid/replace job.
             self._scheduled_work = True

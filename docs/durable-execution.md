@@ -8,7 +8,7 @@ Choose `schema_version: "0.3.0"` to use structured nodes in the Workflow DSL. Ea
 | `for_each` | `items`, `body`, `max_items`, `max_concurrency`, `on_success` | Resolve a JSON pointer such as `/input/records`. Admit at most 1,024 items and 64 concurrent children. Each child receives `input.item` and its zero-based `input.index`. Joined outputs retain input order. |
 | `sub_workflow` | `workflow_id`, `version`, `on_success` | Run a verified published version with the parent input. Nested runs persist their parent run ID. |
 | `wait_signal` | `signal`, `on_success` | Wait for an authenticated callback with the matching name and waiting sequence. The callback's JSON object becomes the node output. |
-| `timer` | `delay_ms`, `on_success` | Save a UTC deadline. A service worker claims the due timer across restarts. |
+| `timer` | `delay_ms`, `on_success` | Save a UTC deadline. A service worker claims the due timer across restarts. See [how the worker waits for deadlines](recurring-scheduling.md#cron-calendars). |
 | `human_gate` | Existing approval transitions | Optional `form_schema` validates submitted form data against the input-schema subset. Optional `quorum` specifies `required` and a list of distinct `approvers` by authenticated actor ID. |
 
 A parallel group persists all child run IDs before starting external work. Its result contains `child_run_ids` for inspecting each branch. Groups accept an optional `on_failure` transition. A group without that transition fails when a child fails. A flow can declare a compensation on a completed step, for example `"compensation": {"workflow_id": "undo_reservation", "version": "1"}`. On failure the runtime invokes the published compensating workflows in reverse completion order and records each result.

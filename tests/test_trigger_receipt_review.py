@@ -11,6 +11,7 @@ from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.service_client import ServiceActionError, post_workflow_trigger
 from skill2workflow.storage import MAX_SQLITE_TRIGGER_RESPONSE_BYTES, SqliteControlStore
 from skill2workflow.triggers import normalize_trigger_request, trigger_request_fingerprint
+from tests.support.state import published_control
 from tests.test_approval_review import _invoke
 from tests.test_http_json_admission import _runtime
 from tests.test_service import AUTH_TOKEN, _service_config, _workflow
@@ -41,8 +42,7 @@ class TriggerReceiptReviewTests(TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             config = _service_config(root)
-            control = LocalControlPlane(config.state_dir, storage='sqlite')
-            control.publish_workflow(_workflow())
+            control = published_control(config.state_dir, _workflow())
             control.promote_workflow(WORKFLOW, VERSION, alias='production')
             input_path = root / 'input.json'
             input_path.write_text(json.dumps(INPUT), encoding='utf-8')
@@ -59,12 +59,11 @@ class TriggerReceiptReviewTests(TestCase):
                 with patch.object(LocalControlPlane, 'trigger_workflow', side_effect=AssertionError('write route')), \
                         patch.object(LocalControlPlane, 'resolve_workflow_version', side_effect=AssertionError('registry')):
                     for target in ('production', VERSION):
-                        code, out, errors = _invoke([
+                        out = _invoke([
                             'service-trigger', WORKFLOW, '--version', target, '--service-url', url,
                             '--auth-token-file', str(config.auth_token_file), '--idempotency-key', 'received',
                             '--input', str(input_path), '--receipt-only',
-                        ])
-                        self.assertEqual((code, errors), (0, ''))
+                        ]).checked_stdout(self)
                         receipt = json.loads(out)
                         stored = control.store.lookup_trigger_idempotency(WORKFLOW, target, 'received')
                         self.assertEqual(receipt, json.loads(stored['response_json']))
@@ -78,8 +77,7 @@ class TriggerReceiptReviewTests(TestCase):
     def test_missing_pending_conflicting_and_corrupt_records_do_not_claim_or_run(self):
         with TemporaryDirectory() as tmp:
             config = _service_config(Path(tmp))
-            control = LocalControlPlane(config.state_dir, storage='sqlite')
-            control.publish_workflow(_workflow())
+            control = published_control(config.state_dir, _workflow())
             trigger = normalize_trigger_request({'workflow_id': WORKFLOW, 'version': VERSION,
                 'idempotency_key': 'pending', 'source': 'service-cli', 'input': INPUT})
             fingerprint = trigger_request_fingerprint(trigger)

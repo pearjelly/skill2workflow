@@ -13,7 +13,7 @@ from ._operator_text import operator_text
 from .models import RUN_STATES, is_local_run_id
 from .control_plane import normalize_expected_waiting_sequence
 from .dashboard import MAX_RUN_DETAIL_EVENTS, MAX_RUN_DETAIL_TEXT_CHARS
-from .storage import SqliteRunStore
+from .storage import existing_run_review
 
 
 APPROVAL_REVIEW_SCHEMA_VERSION = "skill2workflow-approval-review-0.1.0"
@@ -46,20 +46,15 @@ def build_approval_review(state_dir: Path, run_id: str, *, show_effects: bool = 
         path_arg = str(directory)
         if len(path_arg.encode("utf-8")) > 4096:
             raise ValueError("state path is too long")
-        reader = SqliteRunStore(directory, read_only=True)
     except (OSError, ValueError, sqlite3.Error):
         raise ValueError("approval review unavailable") from None
-    try:
+    with existing_run_review(directory, "approval review unavailable", malformed=(TypeError, KeyError, RecursionError)) as (reader, _):
         if http_request_checks or show_effects:
             snapshot = reader.get_approval_effects_projection(run_id, MAX_RUN_DETAIL_EVENTS,
                                                               include_input=http_request_checks)
         else:
             snapshot = reader.get_run_detail_projection(run_id, MAX_RUN_DETAIL_EVENTS)
         run = _review_run_fields(snapshot, run_id)
-    except FileNotFoundError:
-        raise FileNotFoundError("run not found") from None
-    except (OSError, ValueError, TypeError, KeyError, RecursionError, sqlite3.Error):
-        raise ValueError("approval review unavailable") from None
 
     sequence = _observed_waiting_sequence(snapshot)
     version = APPROVAL_EFFECTS_SCHEMA_VERSION if show_effects else APPROVAL_REVIEW_SCHEMA_VERSION
@@ -187,16 +182,8 @@ def read_local_approval_outcome(state_dir: Path, run_id: str, waiting_sequence: 
     """Check a recorded gate pair without a writer, scheduler lease or credentials."""
     sequence = _approval_outcome_sequence(run_id, waiting_sequence, approved)
     unavailable = "local approval outcome unavailable; check the existing SQLite state"
-    try:
-        reader = SqliteRunStore(state_dir, read_only=True)
-    except (OSError, ValueError, sqlite3.Error):
-        raise ValueError(unavailable) from None
-    try:
+    with existing_run_review(state_dir, unavailable) as (reader, _):
         recorded = reader.read_recorded_approval(run_id, sequence)
-    except FileNotFoundError:
-        raise FileNotFoundError("run not found") from None
-    except (OSError, ValueError, sqlite3.Error):
-        raise ValueError(unavailable) from None
     return _approval_outcome_report(run_id, sequence, recorded, requested=approved)
 
 

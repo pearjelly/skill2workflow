@@ -438,7 +438,7 @@ These surfaces should remain compatible during the `0.1.x` line:
 - SQLite audit-chain verification counts events and streams the ordered rows; legacy-chain rebuilds use the same cursor path without changing the fixed result contract
 - Local `schedule-run-due --max-items` accepts a 1-100 side-effect batch budget and leaves unclaimed due schedules for later invocations; omission preserves complete-batch compatibility
 - Bounded one-shot due discovery lazily enumerates schedule files, retains at most the requested full-definition window, and selects earliest normalized `(run_at, schedule.id)` records; compact `schedules --limit` likewise avoids materializing the full path list
-- The long-running SQLite service scheduler uses a fixed 100-dispatch batch per polling pass, leaving remaining due schedules for later passes without changing lease, claim, or uncertain-outcome semantics
+- The long-running SQLite service scheduler processes up to 100 recurring occurrences per dispatch pass. Remaining due occurrences stay eligible for later passes under the same lease, claim, and uncertain-outcome rules
 - State layout marker `skill2workflow-state-layout-marker-0.1.0`, fail-closed compatibility preflight, and legacy-to-current copy-on-write migration documented in `docs/upgrade-migration.md`
 - Bounded body/query HTTP connector input mapping and response retention mode documented in `docs/connectors.md`
 - Minimum connector manifest contract documented in `docs/connectors.md`

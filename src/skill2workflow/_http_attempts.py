@@ -98,13 +98,19 @@ class ConnectorVisit:
         return lines
 
 
-def attempt_details(rows, events):
+def attempt_details(rows, events, starts=None):
     """Correlate only the latest visit. Never join a prior visit to an open one."""
     selected = {row["node_id"]: row for row in rows if (row["attempts"] or 0) > 1 or row["outcome"] == "unconfirmed"}
     if not selected:
         return {}
     visits = {}
-    for event in events:
+    if starts is None:
+        history = events
+    else:
+        # All earlier visits predate the latest saved start of every selected node.
+        first = min((starts[n] for n in selected if n in starts), default=len(events))
+        history = (events[index] for index in range(first, len(events)))
+    for event in history:
         node = event.get("node_id")
         if not isinstance(node, str) or node not in selected:
             continue

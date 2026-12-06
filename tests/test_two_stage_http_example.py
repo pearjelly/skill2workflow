@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+from tests.support.approvals import waiting_sequence as _waiting_sequence
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.quickstart import initialize_quickstart_workspace
 from tests.support.cli import invoke_cli
@@ -11,11 +12,6 @@ from tests.support.http import recorded_action_posts
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / 'examples/skills/two-stage-http/SKILL.md'
-
-
-def _waiting_sequence(state):
-    return next(index + 1 for index in range(len(state['events']) - 1, -1, -1)
-                if state['events'][index]['type'] == 'human_gate_waiting')
 
 
 class TwoStageHttpExampleTests(TestCase):

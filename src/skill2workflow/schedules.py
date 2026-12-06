@@ -81,6 +81,8 @@ _ACQUIRE_LEASE = (
 )
 _REVISION_UPSERT = schema.projection_upsert("recurring_schedule_revisions", "schedule_id", ("revision",))
 _DISPATCH_RECORD = "select record_json from schedule_dispatches where dispatch_id = ?"
+_UNARMED = object()
+_NEXT_ENABLED = "select next_run_at from recurring_schedule_summaries where enabled = 1 order by next_run_at limit 1"
 _DUE_SCHEDULE_IDS = "select schedule_id from recurring_schedule_summaries where enabled = 1 and next_run_at <= ?"
 _DUE_PROBE = f"select owner_id, expires_at, exists({_DUE_SCHEDULE_IDS}) from scheduler_leases where lease_name = ?"
 _DUE_DEFINITIONS = ("select schedule_id, definition_json from recurring_schedules "
@@ -761,6 +763,7 @@ class RecurringScheduleStore(SQLWorkspaceStore):
     def __init__(self, state_dir: Path, *, storage="sqlite"):
         self.state_dir = Path(state_dir)
         self.changed = threading.Event()
+        self._armed_timer = _UNARMED
         self.distributed = getattr(storage, "name", None) == "postgres"
         if self.distributed:
             self.db_path = self._connections = storage
@@ -1285,14 +1288,17 @@ class RecurringScheduleStore(SQLWorkspaceStore):
                 raise ValueError("SQLite recurring schedule is not valid JSON") from error
             _upsert_recurring_schedule_summary(connection, definition)
 
-    def next_enabled_at(self) -> Optional[float]:
-        """Read the first UTC timer from the due index without loading any input."""
+    def next_enabled_at(self, *, arm_timer=False) -> Optional[float]:
+        """Remember the exact index head when the service arms its timer, including an empty queue."""
         with self._connection() as connection:
-            row = connection.execute(
-                "select next_run_at from recurring_schedule_summaries "
-                "where enabled = 1 order by next_run_at limit 1"
-            ).fetchone()
+            row = connection.execute(_NEXT_ENABLED).fetchone()
+        if arm_timer:
+            self._armed_timer = row
         return _parse_timestamp(row[0]).timestamp() if row else None
+
+    def _timer_moved(self, db):
+        # Historical writers and repaired projections can move the head without a revision update.
+        return self._armed_timer is not _UNARMED and self._armed_timer != db.execute(_NEXT_ENABLED).fetchone()
 
     def _read_connection(self):
         return self._connections.connection() if self.distributed else sqlite_connection(self.db_path, mode="ro")
@@ -1341,8 +1347,12 @@ class _SchedulerLease:
     def renew(self, now_epoch: Optional[float] = None) -> bool:
         with self.store._writer() as db:
             now = _scheduler_epoch(now_epoch)
-            return db.execute("update scheduler_leases set expires_at=? where lease_name=? and owner_id=? and expires_at>?",
+            held = db.execute("update scheduler_leases set expires_at=? where lease_name=? and owner_id=? and expires_at>?",
                               (now + self.lease_seconds, self.LEASE_NAME, self.owner_id, now)).rowcount == 1
+            wake = held and self.store._timer_moved(db)
+        if wake:
+            self.store.changed.set()
+        return held
 
     def has_lease(self, now_epoch: Optional[float] = None) -> bool:
         with self.store._connection() as connection:

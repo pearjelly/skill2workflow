@@ -549,6 +549,7 @@ class ServiceScheduleLoop:
         self._recurring_dispatch_enabled = recurring_dispatch_enabled
         self._queued = queued
         self._wake_workers = None
+        self._arm_recurring_timer = None
         self.dispatcher = RecurringScheduleDispatcher(
             state_dir,
             credential_provider=credential_provider,
@@ -562,7 +563,6 @@ class ServiceScheduleLoop:
         # A newly held lease is not an activation signal: takeover must first
         # finish fencing interrupted work and reconciling its audit evidence.
         self._recovery_complete = threading.Event()
-        self._next_dispatch_at = None
         self._dispatch_thread = None
         self._heartbeat_thread = None
         self._deadline_thread = None
@@ -688,12 +688,6 @@ class ServiceScheduleLoop:
                 if self._recovery_complete.is_set() and self.dispatcher.has_current_lease():
                     if not self.dispatcher.renew():
                         self._recovery_complete.clear()
-                    elif self._recurring_dispatch_enabled:
-                        # A legacy writer or a rebuilt index can move the first due time
-                        # without updating the newer workspace change counter.
-                        store = self.dispatcher.store
-                        if store.next_enabled_at() != self._next_dispatch_at:
-                            store.changed.set()
                     delay = self.dispatcher.lease_seconds / 3 if self._recovery_complete.is_set() else 0.2
                 else:
                     # A renewal can commit after another worker observed the
@@ -729,9 +723,13 @@ class ServiceScheduleLoop:
                             self.dispatcher.dispatch_due(now, max_items=MAX_SERVICE_SCHEDULER_BATCH,
                                 admit_trigger=lambda generation=generation: self._admit_scheduler_work(generation),
                                 claim_guard=claim_guard)
-                    next_at = self._next_dispatch_at = self.dispatcher.store.next_enabled_at()
-                    if next_at is not None:
-                        delay = min(threading.TIMEOUT_MAX, max(0.0, next_at - time.time()))
+                    next_at = self.dispatcher.store.next_enabled_at(arm_timer=True)
+                    with self._dispatch_gate_lock:
+                        if self._arm_recurring_timer is not None:
+                            self._arm_recurring_timer(next_at)
+                        elif next_at is not None:
+                            # Embedded dispatchers without an attached pool own their clock.
+                            delay = min(threading.TIMEOUT_MAX, max(0.0, next_at - time.time()))
             wake.wait(delay)
 
     @contextmanager
@@ -757,9 +755,11 @@ class ServiceScheduleLoop:
                 with suppress(Exception):
                     self.telemetry.end_scheduler_dispatch(tracked)
 
-    def set_worker_wakeup(self, wake):
+    def set_worker_wakeup(self, wake, *, arm_timer=None):
         with self._dispatch_gate_lock:
             self._wake_workers = wake
+            self._arm_recurring_timer = arm_timer
+            self.dispatcher.store.changed.set()  # Hand the clock to or from the worker loop.
             if wake is not None:
                 wake()  # Durable jobs may predate this worker lifespan.
 

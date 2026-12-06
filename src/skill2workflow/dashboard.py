@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from itertools import pairwise
 from pathlib import Path
+from types import SimpleNamespace
 
 from typing import Dict, List, Optional, get_args
 
@@ -24,7 +25,7 @@ from .control_plane import (
     WORKFLOW_ARTIFACT_REPORT_SCHEMA_VERSION,
 )
 from .persistence.schema import RUN_HEADER
-from .storage import SqliteControlStore, SqliteRunStore, _OVERLAY_DEFAULTS
+from .storage import SqliteRunStore, _OVERLAY_DEFAULTS, existing_run_review
 
 
 SNAPSHOT_SCHEMA_VERSION = "skill2workflow-control-snapshot-0.1.0"
@@ -219,17 +220,6 @@ def build_run_detail(
         return build_run_detail_from_control(control, run_id, max_events=max_events)
 
 
-class _LocalRunReview:
-    """Only the two existing read methods needed by the fixed detail projector."""
-
-    def __init__(self, state_dir: Path):
-        self.executor = SqliteRunStore(state_dir, read_only=True)
-        self._audit = SqliteControlStore(state_dir, read_only=True)
-
-    def list_audit_events(self, *, run_id: str, limit: int):
-        return self._audit.list_audit_events(run_id=run_id, limit=limit)
-
-
 def build_local_run_review(
     state_dir: Path, run_id: str, *, storage: str = "sqlite"
 ) -> Dict[str, object]:
@@ -237,21 +227,14 @@ def build_local_run_review(
 
     if storage != "sqlite":
         raise ValueError("redacted local run review requires sqlite storage")
-    try:
-        reader = _LocalRunReview(Path(state_dir))
-    except (OSError, ValueError, sqlite3.Error):
-        raise ValueError("local run review unavailable") from None
-    try:
+    with existing_run_review(state_dir, "local run review unavailable", audit=True, malformed=(TypeError,)) as (runs, audit):
+        reader = SimpleNamespace(executor=runs, list_audit_events=audit.list_audit_events)
         report = build_run_detail_from_control(reader, run_id)
         # Match the CLI's pretty-printed UTF-8 output, including its newline.
         encoded = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         if len(encoded) > MAX_LOCAL_RUN_REVIEW_BYTES:
             raise ValueError("local run review unavailable")
         return report
-    except FileNotFoundError:
-        raise FileNotFoundError("run not found") from None
-    except (OSError, ValueError, TypeError, sqlite3.Error):
-        raise ValueError("local run review unavailable") from None
 
 
 def build_run_list(
@@ -273,11 +256,7 @@ def build_run_list_from_control(
 
     _validate_limit(max_items, MAX_RUN_LIST_ITEMS, "max_items")
     window = control.executor.snapshot_window(max_items)
-    total = int(window["total"])
-    selected = window["items"]
-    status_counts = _fixed_status_counts(window.get("status_counts", {}).items(), _RUN_STATUS_VALUES, _safe_non_negative_int)
-    runs = [_safe_run_summary(run) for run in selected if isinstance(run, dict)]
-    summary, window = inventory_metadata(runs, total, status_counts, max_items)
+    runs, summary, window = _run_inventory(window["items"], window["total"], window, max_items)
     return {"schema_version": RUN_LIST_SCHEMA_VERSION, "summary": summary, "runs": runs, "window": window}
 
 
@@ -337,14 +316,18 @@ def _build_run_page(read_page, *, max_items, cursor, status, workflow_id) -> Dic
         status=normalized_status,
         workflow_id=normalized_workflow_id,
     )
-    runs = [_safe_run_summary(run) for run in page.get("items", []) if isinstance(run, dict)]
-    continuation = _continuation(page, _encode_run_page_cursor, empty=None)
-    total = int(page.get("total", 0))
-    counts = _fixed_status_counts(page.get("status_counts", {}).items(), _RUN_STATUS_VALUES, _safe_non_negative_int)
-    summary, window = inventory_metadata(runs, total, counts, max_items, **continuation)
+    runs, summary, window = _run_inventory(page.get("items", []), page.get("total", 0), page, max_items,
+                                           **_continuation(page, _encode_run_page_cursor, empty=None))
     return {"schema_version": RUN_PAGE_SCHEMA_VERSION, "summary": summary,
             "filters": {"status": normalized_status, "workflow_id": normalized_workflow_id},
             "runs": runs, "window": window}
+
+
+def _run_inventory(rows, total, page, limit, **continuation):
+    runs = [_safe_run_summary(run) for run in rows if isinstance(run, dict)]
+    counts = _fixed_status_counts(page.get("status_counts", {}).items(), _RUN_STATUS_VALUES, _safe_non_negative_int)
+    summary, window = inventory_metadata(runs, int(total), counts, limit, **continuation)
+    return runs, summary, window
 
 
 def build_recurring_schedule_list_from_store(

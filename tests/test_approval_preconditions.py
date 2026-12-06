@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from tests.support.approvals import waiting_sequence as _sequence
 from skill2workflow.cli import main
 from skill2workflow.approval_review import fetch_service_approval_outcome
 from skill2workflow.connectors import ConnectorRuntime
@@ -21,24 +22,18 @@ from skill2workflow.storage import ExecutionFencedError
 from tests.support.runtime import serving_entry
 from tests.support.storage_layout import split_layout
 from tests.support.sqlite import install_run_fixture, before_query
-from tests.test_approval_concurrency import _RecordingRuntime, _workflow
+from tests.test_approval_concurrency import waiting_control, _RecordingRuntime, _workflow
 from tests.test_http_json_admission import _post
 from tests.test_service import AUTH_TOKEN, _service_config
-
-
-def _sequence(state):
-    return next(index + 1 for index in range(len(state['events']) - 1, -1, -1)
-                if state['events'][index].get('type') == 'human_gate_waiting')
 
 
 def _control(root, storage='sqlite', *, legacy=False):
     if legacy:
         split_layout(root, storage)
     runtime = _RecordingRuntime()
-    control = LocalControlPlane(root, storage=storage, connector_runtime=runtime,
-                                execution_owner='service-owner-a' if storage == 'sqlite' else '')
-    control.publish_workflow(_workflow())
-    return control, runtime, control.run_published_workflow('workflow_concurrent_approval', '0.1.0')
+    owner = 'service-owner-a' if storage == 'sqlite' else ''
+    control, waiting = waiting_control(root, runtime, storage=storage, owner=owner)
+    return control, runtime, waiting
 
 
 def _approve_in_wal_writer(_connection, root, run_id):
@@ -53,9 +48,7 @@ def _service(root, *, legacy=False):
     config = _service_config(root)
     if legacy:
         split_layout(config.state_dir)
-    control = LocalControlPlane(config.state_dir, storage='sqlite')
-    control.publish_workflow(_workflow())
-    waiting = control.run_published_workflow('workflow_concurrent_approval', '0.1.0')
+    control, waiting = waiting_control(config.state_dir)
     with serving_entry(config, ready_timeout=3) as (instance, _):
         runtime = _RecordingRuntime()
         instance.control_plane.executor.connector_runtime = runtime

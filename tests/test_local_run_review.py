@@ -138,7 +138,7 @@ class LocalRunReviewTests(TestCase):
             args = ('--status', 'waiting', '--workflow-id', 'workflow_review', '--max-items', '2')
             with patch('skill2workflow.cli.LocalControlPlane', side_effect=AssertionError('control created')), \
                  patch.object(SqliteRunStore, '_initialize', side_effect=AssertionError('store initialized')), \
-                 patch('skill2workflow.dashboard.SqliteControlStore', side_effect=AssertionError('audit opened')):
+                 patch.object(SqliteControlStore, '__init__', side_effect=AssertionError('audit opened')):
                 status, output, errors = _page(root, *args)
                 self.assertEqual((status, errors), (0, ''))
                 first = json.loads(output)

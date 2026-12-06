@@ -408,10 +408,10 @@ def cmd_show(args: argparse.Namespace) -> int:
             report = build_gate_trace(state, args.gate_trace)
             render = partial(render_gate_trace, events=state["events"])
         elif args.http_results:
-            from .run_http_results import build_run_http_results, render_run_http_results
+            from .run_http_results import project_run_http_results, render_run_http_results
 
-            report = build_run_http_results(state)
-            render = partial(render_run_http_results, events=state["events"])
+            report, details = project_run_http_results(state, attempts=args.format == "text")
+            render = partial(render_run_http_results, details=details)
         else:
             return _report(runtime._bundle_run_summary(state))
         return _report(report, render if args.format == "text" else None)

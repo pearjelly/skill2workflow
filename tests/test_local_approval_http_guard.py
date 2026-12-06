@@ -43,8 +43,7 @@ class LocalApprovalHttpGuardTests(TestCase):
                     patch.object(SqliteRunStore, "claim_execution", side_effect=AssertionError), \
                     patch("skill2workflow.connectors._open_http_request", side_effect=AssertionError):
                 for extra, node in (([], "backup"), (["--reject"], "notify")):
-                    code, out, err = _invoke(args + extra)
-                    self.assertEqual((code, out), (1, ""))
+                    err = _invoke(args + extra).refusal(self)
                     self.assertIn(f"branch blocked at {node} (required_mapping_input_missing)", err)
                     self.assertNotIn(PRIVATE, err)
                     self.assertNotIn(ORIGIN, err)
@@ -63,8 +62,7 @@ class LocalApprovalHttpGuardTests(TestCase):
                 control, run = _start(workflow, tmp, ORIGIN, {"case": PRIVATE}, "routes", StringIO())
                 args = [*_argv(tmp, run), GUARD] + (["--reject"] if reject else [])
                 with patch("skill2workflow.executor.ConnectorRuntime", return_value=runtime):
-                    code, out, err = _invoke(args)
-                    self.assertEqual((code, err), (0, ""))
+                    out = _invoke(args).checked_stdout(self)
                     self.assertEqual(json.loads(out)["status"], "waiting")
                     self.assertEqual(runtime.calls, [valid])
                     next_gate = control.get_run(run["run_id"])
@@ -86,8 +84,7 @@ class LocalApprovalHttpGuardTests(TestCase):
                 control.executor.store.save(changed)
             with patch("skill2workflow.cli._credential_provider", side_effect=concurrent_change) as changed, \
                     patch("skill2workflow.executor.ConnectorRuntime", return_value=runtime):
-                code, out, err = _invoke([*_argv(tmp, run), GUARD])
-                self.assertEqual((code, out), (1, ""))
+                err = _invoke([*_argv(tmp, run), GUARD]).refusal(self)
                 self.assertIn("fenced", err)
                 changed.assert_called_once()
                 self.assertEqual(runtime.calls, [])

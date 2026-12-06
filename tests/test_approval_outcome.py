@@ -1,9 +1,6 @@
 import json
 import os
-import signal
 import sqlite3
-import subprocess
-import sys
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -12,7 +9,6 @@ from threading import Event
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
-import skill2workflow
 from skill2workflow import service_client
 from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.control_plane import LocalControlPlane
@@ -20,6 +16,7 @@ from skill2workflow.dashboard import build_run_detail_from_control
 from skill2workflow.parser import parse_skill_text
 from skill2workflow.service import load_service_config
 from tests.test_approval_preconditions import _control, _sequence, _service
+from tests.support.cli import interrupted_write
 from tests.test_approval_review import _invoke, _quickstart
 from tests.test_http_json_admission import _runtime
 from tests.test_service import AUTH_TOKEN, _get_json, _service_config
@@ -91,8 +88,7 @@ class ApprovalOutcomeTests(TestCase):
                 self.assertEqual(exit.exception.code, 2)
                 self.assertFalse(state.exists())
             complete = base + ['--storage', 'sqlite', '--expected-waiting-sequence', '7']
-            status, output, errors = _invoke(complete)
-            self.assertEqual((status, output), (1, ''))
+            errors = _invoke(complete).refusal(self)
             self.assertIn('local approval outcome unavailable', errors)
             self.assertNotIn(tmp, errors)
             self.assertFalse(state.exists())
@@ -237,8 +233,7 @@ class ApprovalOutcomeTests(TestCase):
             audit = service.control_plane.list_audit_events(run_id=run_id)
             self.assertEqual(later['status'], 'waiting')
             with patch('skill2workflow.service_client._post_json', side_effect=AssertionError('must not write')) as write:
-                code, stdout, stderr = _invoke(original + ['--outcome-only'])
-                self.assertEqual((code, stderr), (0, ''))
+                stdout = _invoke(original + ['--outcome-only']).checked_stdout(self)
                 self.assertEqual(json.loads(stdout), {
                     'schema_version': 'skill2workflow-approval-outcome-0.1.0', 'status': 'recorded',
                     'run_id': run_id, 'waiting_event_sequence': sequence,
@@ -249,8 +244,7 @@ class ApprovalOutcomeTests(TestCase):
                 self.assertEqual((opposite[0], opposite[2]), (1, ''))
                 self.assertEqual(json.loads(opposite[1])['status'], 'different_decision')
                 later_args = _decision(run_id, url, config.auth_token_file, _sequence(later))
-                code, stdout, stderr = _invoke(later_args + ['--outcome-only'])
-                self.assertEqual((code, stderr), (1, ''))
+                stdout = _invoke(later_args + ['--outcome-only']).checked_stdout(self, status=1)
                 self.assertEqual(json.loads(stdout)['status'], 'unconfirmed')
                 write.assert_not_called()
             self.assertEqual(service.control_plane.get_run(run_id), later)
@@ -258,8 +252,7 @@ class ApprovalOutcomeTests(TestCase):
             self.assertEqual(runtime.calls, ['effect_one'])
 
             self.assertEqual(_invoke(later_args + ['--reject'])[0], 0)
-            code, stdout, stderr = _invoke(later_args + ['--reject', '--outcome-only'])
-            self.assertEqual((code, stderr), (0, ''))
+            stdout = _invoke(later_args + ['--reject', '--outcome-only']).checked_stdout(self)
             self.assertIs(json.loads(stdout)['recorded_approved'], False)
             self.assertEqual(_invoke(original + ['--outcome-only'])[0], 0)
             self.assertEqual(runtime.calls, ['effect_one'])
@@ -297,23 +290,11 @@ class ApprovalOutcomeTests(TestCase):
                 finally:
                     response_finished.set()
 
-            # Use the same package as the running test, including in wheel qualification.
-            command = [sys.executable, '-I', '-c', 'import sys; sys.path.insert(0, sys.argv.pop(1)); '
-                       'from skill2workflow.cli import main; raise SystemExit(main())',
-                       str(Path(skill2workflow.__file__).resolve().parents[1]), *decision]
             with patch.object(control, 'resume_published_run', new=pause_before_commit), \
                     patch.object(handler, '_send_json', new=observe_response):
                 try:
-                    with subprocess.Popen(command, cwd=tmp, stdout=subprocess.PIPE,
-                                          stderr=subprocess.PIPE, text=True) as client:
-                        try:
-                            self.assertTrue(admitted.wait(6), 'service never admitted the decision')
-                            client.send_signal(signal.SIGINT)
-                            stdout, stderr = client.communicate(timeout=6)
-                        finally:
-                            if client.poll() is None:
-                                client.kill()
-                    self.assertEqual((client.returncode, stdout), (130, ''), stderr)
+                    stderr = interrupted_write(self, tmp, decision, admitted,
+                                               'service never admitted the decision')
                     self.assertIn('remote approval interrupted; outcome not confirmed', stderr)
                     self.assertIn('--outcome-only', stderr)
                     for private in (tmp, url, AUTH_TOKEN, 'Traceback'):
@@ -328,8 +309,7 @@ class ApprovalOutcomeTests(TestCase):
 
             later = control.get_run(run_id)
             audit = control.list_audit_events(run_id=run_id)
-            code, output, errors = _invoke(lookup)
-            self.assertEqual((code, errors), (0, ''))
+            output = _invoke(lookup).checked_stdout(self)
             self.assertEqual(json.loads(output), {
                 'schema_version': 'skill2workflow-approval-outcome-0.1.0', 'status': 'recorded',
                 'run_id': run_id, 'waiting_event_sequence': sequence,

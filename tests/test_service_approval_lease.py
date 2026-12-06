@@ -8,17 +8,10 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow import service
-from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.schedules import RecurringScheduleDispatcher
 from tests.support.runtime import serving
-from tests.test_approval_concurrency import _RecordingRuntime, _workflow
+from tests.test_approval_concurrency import waiting_control, _RecordingRuntime
 from tests.test_service import AUTH_TOKEN, _post_json, _service_config
-
-
-def _waiting(config, runtime):
-    control = LocalControlPlane(config.state_dir, storage="sqlite", connector_runtime=runtime)
-    control.publish_workflow(_workflow())
-    return control, control.run_published_workflow("workflow_concurrent_approval", "0.1.0")
 
 
 def _url(runtime, run_id):
@@ -50,7 +43,7 @@ class ServiceApprovalLeaseTests(TestCase):
             with self.subTest(mode=mode), TemporaryDirectory() as tmp:
                 config = _service_config(Path(tmp))
                 recorder = _RecordingRuntime()
-                control, waiting = _waiting(config, recorder)
+                control, waiting = waiting_control(config.state_dir, recorder)
                 replacement = RecurringScheduleDispatcher(config.state_dir, owner_id="replacement")
                 entered, resume = threading.Event(), threading.Event()
                 read_body = service.read_request_body
@@ -109,7 +102,7 @@ class ServiceApprovalLeaseTests(TestCase):
         with TemporaryDirectory() as tmp:
             config = _service_config(Path(tmp))
             recorder = _RecordingRuntime()
-            control, waiting = _waiting(config, recorder)
+            control, waiting = waiting_control(config.state_dir, recorder)
             replacement = RecurringScheduleDispatcher(config.state_dir, owner_id="replacement")
             before_write, proceed, attempting = threading.Event(), threading.Event(), threading.Event()
             with serving(config, join_timeout=4) as runtime, ThreadPoolExecutor(max_workers=1) as pool:
@@ -162,7 +155,7 @@ class ServiceApprovalLeaseTests(TestCase):
         with TemporaryDirectory() as tmp:
             config = _service_config(Path(tmp))
             recorder = _RecordingRuntime()
-            control, first = _waiting(config, recorder)
+            control, first = waiting_control(config.state_dir, recorder)
             second = control.resume_published_run(first["run_id"], approved=True)
             self.assertEqual(second["current_node"], "gate_two")
             recorder.calls.clear()

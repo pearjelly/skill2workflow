@@ -1,10 +1,15 @@
 """Capture a public CLI invocation with the same arguments a process would receive."""
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+import signal
+import subprocess
+import sys
 from io import BytesIO, StringIO
 from types import SimpleNamespace
 from typing import NamedTuple
 from unittest.mock import patch
 
+import skill2workflow
 from skill2workflow.cli import main
 
 
@@ -39,3 +44,20 @@ def piped_cli(*arguments, raw=b"", tty=False, stream=None, capture_usage=False):
     stdin = SimpleNamespace(buffer=BytesIO(raw) if stream is None else stream, isatty=lambda: tty)
     with patch("sys.stdin", stdin):
         return invoke_cli(*arguments, capture_usage=capture_usage)
+
+
+def interrupted_write(case, cwd, argv, reached, message):
+    """Interrupt the real CLI once its peer reaches the test's chosen commit boundary."""
+    command = [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv.pop(1)); "
+               "from skill2workflow.cli import main; raise SystemExit(main())",
+               str(Path(skill2workflow.__file__).resolve().parents[1]), *argv]
+    with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as client:
+        try:
+            case.assertTrue(reached.wait(6), message)
+            client.send_signal(signal.SIGINT)
+            stdout, stderr = client.communicate(timeout=6)
+        finally:
+            if client.poll() is None:
+                client.kill()
+    case.assertEqual((client.returncode, stdout), (130, ""), stderr)
+    return stderr

@@ -15,10 +15,10 @@ from skill2workflow.backup import create_state_backup, restore_state_backup
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringScheduleStore
 from skill2workflow.storage import ExecutionFencedError
-from tests.test_approval_concurrency import _RecordingRuntime
+from tests.test_approval_concurrency import waiting_control, _RecordingRuntime
 from tests.support.runtime import serving
 from tests.test_service import AUTH_TOKEN, _post_json, _service_config
-from tests.test_service_approval_lease import _decision, _take_over_behind_writer, _url, _waiting
+from tests.test_service_approval_lease import _decision, _take_over_behind_writer, _url
 
 
 def _cancel_url(runtime, run_id):
@@ -30,7 +30,7 @@ class CancellationLeaseTests(TestCase):
         for mode in ("takeover", "reacquire", "drain"):
             with self.subTest(mode=mode), TemporaryDirectory() as tmp:
                 config = _service_config(Path(tmp))
-                control, waiting = _waiting(config, _RecordingRuntime())
+                control, waiting = waiting_control(config.state_dir, _RecordingRuntime())
                 run_id = waiting["run_id"]
                 replacement = RecurringScheduleDispatcher(config.state_dir, owner_id="replacement")
                 entered, resume = threading.Event(), threading.Event()
@@ -78,7 +78,7 @@ class CancellationLeaseTests(TestCase):
     def test_cancel_rechecks_lease_after_waiting_for_the_run_writer(self):
         with TemporaryDirectory() as tmp:
             config = _service_config(Path(tmp))
-            control, waiting = _waiting(config, _RecordingRuntime())
+            control, waiting = waiting_control(config.state_dir, _RecordingRuntime())
             run_id = waiting["run_id"]
             replacement = RecurringScheduleDispatcher(config.state_dir, owner_id="replacement")
             entered, resume, attempted = threading.Event(), threading.Event(), threading.Event()
@@ -121,7 +121,7 @@ class CancellationLeaseTests(TestCase):
         with TemporaryDirectory() as tmp:
             config = _service_config(Path(tmp))
             recorder = _RecordingRuntime()
-            control, waiting = _waiting(config, recorder)
+            control, waiting = waiting_control(config.state_dir, recorder)
             run_id = waiting["run_id"]
             entered, resume = threading.Event(), threading.Event()
             with serving(config, join_timeout=4) as runtime, ThreadPoolExecutor(max_workers=1) as pool:
@@ -156,7 +156,7 @@ class CancellationLeaseTests(TestCase):
     def test_expiring_claimed_wait_releases_ticket_without_writing_a_decision(self):
         with TemporaryDirectory() as tmp:
             config = _service_config(Path(tmp))
-            control, waiting = _waiting(config, _RecordingRuntime())
+            control, waiting = waiting_control(config.state_dir, _RecordingRuntime())
             store, run_id = control.executor.store, waiting["run_id"]
             waiting["execution"].update(workflow_deadline_at="2026-09-01T00:00:00+00:00", workflow_timeout_ms=1)
             store.save(waiting)
@@ -175,7 +175,7 @@ class CancellationLeaseTests(TestCase):
         for mode in ("cancel", "deadline"):
             with self.subTest(mode=mode), TemporaryDirectory() as tmp:
                 config = _service_config(Path(tmp))
-                control, waiting = _waiting(config, _RecordingRuntime())
+                control, waiting = waiting_control(config.state_dir, _RecordingRuntime())
                 store, run_id = control.executor.store, waiting["run_id"]
                 waiting["execution"].update(workflow_deadline_at="2026-09-01T00:00:00+00:00", workflow_timeout_ms=1)
                 store.save(waiting)
@@ -199,7 +199,7 @@ class CancellationLeaseTests(TestCase):
     def test_ownerless_stale_save_preserves_the_committed_cancellation_snapshot(self):
         with TemporaryDirectory() as tmp:
             config = _service_config(Path(tmp))
-            control, waiting = _waiting(config, _RecordingRuntime())
+            control, waiting = waiting_control(config.state_dir, _RecordingRuntime())
             run_id = waiting["run_id"]
             terminal = control.cancel_published_run(run_id)
             stale = copy.deepcopy(waiting)
@@ -213,7 +213,7 @@ class CancellationLeaseTests(TestCase):
         with TemporaryDirectory() as tmp:
             config = _service_config(Path(tmp))
             recorder = _RecordingRuntime()
-            control, waiting = _waiting(config, recorder)
+            control, waiting = waiting_control(config.state_dir, recorder)
             run_id = waiting["run_id"]
             resume = control.executor.resume
 
@@ -234,7 +234,7 @@ class CancellationLeaseTests(TestCase):
             with self.subTest(terminal=terminal_kind), TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 config = _service_config(root)
-                control, waiting = _waiting(config, _RecordingRuntime())
+                control, waiting = waiting_control(config.state_dir, _RecordingRuntime())
                 RecurringScheduleStore(config.state_dir)
                 store, run_id = control.executor.store, waiting["run_id"]
                 if terminal_kind == "failed":

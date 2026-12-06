@@ -11,6 +11,8 @@ from ._operator_text import operator_text
 SCHEMA_VERSION = "skill2workflow-run-http-results-0.1.0"
 _UNAVAILABLE = "HTTP run result evidence is unavailable"
 _LIMIT = "HTTP run result report exceeds the review limit"
+_PHASE = dict.fromkeys(("node_started", "connector_started", "connector_failed", "connector_completed", "node_retrying"), "open")
+_PHASE.update(node_completed="completed", node_failed="failed")
 _MEANING = {
     "no_result": "no node result or connector start is recorded",
     "unconfirmed": "latest node outcome is unconfirmed",
@@ -74,6 +76,11 @@ def _result(node_id, kind, results, phase):
 
 
 def build_run_http_results(state):
+    return project_run_http_results(state)[0]
+
+
+def project_run_http_results(state, *, attempts=False):
+    """Build the public report and optionally the matching latest-visit details for text."""
     if not isinstance(state, dict):
         raise ValueError(_UNAVAILABLE)
     run_id, status = state.get("run_id"), state.get("status")
@@ -94,25 +101,30 @@ def build_run_http_results(state):
 
     # A node ID can be visited repeatedly. A new start can be durable even
     # while node_results still contains the preceding visit's success.
-    phases = {}
-    for event in events:
-        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+    # Walk back to the last visit per HTTP node while checking older event types.
+    phases, starts = {}, {}
+    pending = set(bindings)
+    for offset, event in enumerate(reversed(events), 1):
+        tag = event.get("type") if isinstance(event, dict) else None
+        if not isinstance(tag, str):
             raise ValueError(_UNAVAILABLE)
-        node_id, event_type = event.get("node_id"), event["type"]
-        if not isinstance(node_id, str) or node_id not in bindings:
-            continue
-        if event_type in ("node_started", "connector_started", "connector_failed", "connector_completed", "node_retrying"):
-            phases[node_id] = "open"
-        elif event_type in ("node_completed", "node_failed"):
-            phases[node_id] = "completed" if event_type == "node_completed" else "failed"
+        if pending and isinstance(node := event.get("node_id"), str) and node in pending:
+            if node not in phases and (phase := _PHASE.get(tag)):
+                phases[node] = phase
+            if tag == "node_started":
+                starts[node] = len(events) - offset
+                pending.remove(node)
+            elif not attempts and node in phases:
+                pending.remove(node)
     report = {"schema_version": SCHEMA_VERSION, "run_id": run_id, "run_status": status,
               "nodes": [_result(key, kind, results, phases.get(key)) for key, kind in bindings.items()]}
     bounded_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", _UNAVAILABLE, _LIMIT)
-    return report
+    return report, attempt_details(report["nodes"], events, starts) if attempts else None
 
 
-def render_run_http_results(report, *, events=()):
-    details = attempt_details(report["nodes"], events)
+def render_run_http_results(report, *, events=(), details=None):
+    if details is None:
+        details = attempt_details(report["nodes"], events)
     compact = [f"Run {report['run_id']}: {report['run_status']}", "Saved HTTP node results (workflow order):"]
     if not report["nodes"]:
         compact.append("  No built-in HTTP tool nodes in this workflow.")

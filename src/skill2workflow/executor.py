@@ -28,7 +28,8 @@ from .connectors import (
     ConnectorRuntime,
     connector_ref,
 )
-from .storage import ExecutionFencedError, MAX_WORKFLOW_DEADLINE_SWEEP_RUNS, create_run_store
+from .persistence import delegate_query
+from .storage import ExecutionFencedError, SqliteRunStore, MAX_WORKFLOW_DEADLINE_SWEEP_RUNS, create_run_store
 from .retry_policy import effective_retry_policy
 from .decisions import data_context, evaluate_decision, predicate_context
 from .domain.expr import condition_matches
@@ -132,6 +133,13 @@ def _external_metadata_policy(runtime: object, ref: Dict[str, str]) -> Dict[str,
     except Exception:
         return {}
     return policy if isinstance(policy, dict) else {}
+
+
+def _native_run_store(store):
+    if type(store) is SqliteRunStore:
+        return True
+    from .persistence.postgres import PostgresRunStore
+    return type(store) is PostgresRunStore
 
 
 class LocalExecutor:
@@ -383,43 +391,25 @@ class LocalExecutor:
         cancel((str(self.state_dir.resolve()), run_id))
         return outcome
 
+    # The SQL readers already return the seven public summary fields. A replacement
+    # reader can return complete checkpoints and must still pass through redaction.
+    _bounded_summaries = delegate_query(SqliteRunStore.list_bounded, trusted_store=_native_run_store, normalize_external=lambda states:
+                                        [_summarize_run(state) for state in states])
+    snapshot_window = delegate_query(SqliteRunStore.snapshot_window, trusted_store=_native_run_store, normalize_external=lambda page:
+                                     {"total": page["total"], "status_counts": page["status_counts"],
+                                      "items": [_summarize_run(state) for state in page["items"]]})
+    run_page = delegate_query(SqliteRunStore.run_page, trusted_store=_native_run_store,
+                              normalize_external=lambda page: _summarize_page(page))
+    count_runs = delegate_query(SqliteRunStore.count)
+    iter_interrupted_runs = delegate_query(SqliteRunStore.iter_interrupted_runs)
+    list_workflow_timeout_runs = delegate_query(SqliteRunStore.list_workflow_timeout_runs)
+    workflow_timeout_page = delegate_query(SqliteRunStore.workflow_timeout_page)
+
     def list_runs(self, limit: Optional[int] = None) -> List[RunState]:
         if limit is not None:
-            states = self.store.list_bounded(limit)
-        else:
-            states = getattr(self.store, "iter_states", self.store.list)()
+            return self._bounded_summaries(limit)
+        states = getattr(self.store, "iter_states", self.store.list)()
         return [_summarize_run(state) for state in states]
-
-    def snapshot_window(self, limit: int) -> Dict[str, Any]:
-        """Return a bounded SQLite run window and aggregate status counts."""
-
-        window = self.store.snapshot_window(limit)
-        return {
-            "total": window["total"],
-            "status_counts": window["status_counts"],
-            "items": [_summarize_run(state) for state in window["items"]],
-        }
-
-    def run_page(
-        self,
-        limit: int,
-        *,
-        before_updated_at: str = "",
-        before_run_id: str = "",
-        status: str = "",
-        workflow_id: str = "",
-    ) -> Dict[str, Any]:
-        """Return one bounded filtered run page from the durable store."""
-
-        page = self.store.run_page(
-            limit,
-            before_updated_at=before_updated_at,
-            before_run_id=before_run_id,
-            status=status,
-            workflow_id=workflow_id,
-        )
-        page["items"] = [_summarize_run(state) for state in page["items"]]
-        return page
 
     def get_run(self, run_id: str) -> RunState:
         return self._load(run_id)
@@ -456,11 +446,6 @@ class LocalExecutor:
             raise ValueError("run event counts are unavailable")
         return counter(run_ids)
 
-    def count_runs(self) -> int:
-        """Count durable runs without loading their state documents."""
-
-        return self.store.count()
-
     def recover_interrupted_runs(self, max_items: Optional[int] = None) -> List[RunState]:
         if not self.execution_owner:
             raise ValueError("interrupted run recovery requires an execution owner")
@@ -478,11 +463,6 @@ class LocalExecutor:
             **({"write_guard": write_guard} if write_guard is not None else {}),
         )
 
-    def iter_interrupted_runs(self, after_run_id: str = ""):
-        """Stream interrupted run states for cursor-bounded reconciliation."""
-
-        return self.store.iter_interrupted_runs(after_run_id=after_run_id)
-
     def expire_workflow_deadlines(
         self, now: Optional[str] = None, limit: int = MAX_WORKFLOW_DEADLINE_SWEEP_RUNS, *,
         write_guard: Optional[Callable[[], None]] = None,
@@ -493,18 +473,6 @@ class LocalExecutor:
         return self.store.expire_waiting_workflow_deadlines(
             timestamp, limit=limit, **({"write_guard": write_guard} if write_guard is not None else {}),
         )
-
-    def list_workflow_timeout_runs(
-        self, limit: int = MAX_WORKFLOW_DEADLINE_SWEEP_RUNS
-    ) -> List[RunState]:
-        """Return bounded terminal timeout states for audit reconciliation."""
-
-        return self.store.list_workflow_timeout_runs(limit=limit)
-
-    def workflow_timeout_page(self, limit: int, after_run_id: str) -> Tuple[List[str], str]:
-        """Read a bounded SQLite page for historical deadline reconciliation."""
-
-        return self.store.workflow_timeout_page(limit, after_run_id)
 
     def _drive(self, state: RunState) -> RunState:
         if state.get("status") == "cancelled":
@@ -1084,6 +1052,11 @@ def _connector_event_evidence(result):
     if "audit" in result:
         fields["connector_metadata"] = copy.deepcopy(result["audit"])
     return fields
+
+
+def _summarize_page(page):
+    page["items"] = [_summarize_run(state) for state in page["items"]]
+    return page
 
 
 def _summarize_run(state: RunState) -> RunState:

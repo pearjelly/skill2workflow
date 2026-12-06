@@ -601,8 +601,7 @@ class SqliteRunStore(_SQLiteStore):
 
         _validate_run_list_limit(limit)
         with self._connection() as connection:
-            rows = self._bounded_run_summary_rows(connection, limit)
-        return [_run_summary_from_row(row) for row in reversed(rows)]
+            return self._bounded_run_summary_rows(connection, limit)
 
     def list_bounded_with_count(self, limit: int) -> Tuple[int, List[RunState]]:
         """Read the coverage count and window from the same SQLite snapshot."""
@@ -614,23 +613,18 @@ class SqliteRunStore(_SQLiteStore):
     @classmethod
     def _read_audit_window(cls, db, limit):
         total = int(db.execute("select count(*) from runs").fetchone()[0])
-        rows = cls._bounded_run_summary_rows(db, limit, include_unprojected=True)
-        if len(rows) != min(total, limit) or any(row[0] is None for row in rows):
-            raise ValueError("run audit summary window is incomplete")
-        return total, [_run_summary_from_row(row) for row in reversed(rows)]
+        return total, cls._bounded_run_summary_rows(db, limit, expected_total=total)
 
     @staticmethod
-    def _bounded_run_summary_rows(connection, limit: int, *, include_unprojected: bool = False):
-        join = "left join" if include_unprojected else "join"
-        return connection.execute(
-            f"""
-            select {_run_summary_columns("run_summaries")}
-            from runs {join} run_summaries using (run_id)
-            order by runs.updated_at desc, runs.run_id desc
-            limit ?
-            """,
-            (limit,),
-        ).fetchall()
+    def _bounded_run_summary_rows(connection, limit: int, *, expected_total=None):
+        """Materialize the newest summaries once, requiring complete coverage for audits."""
+        join = "left join" if expected_total is not None else "join"
+        rows = connection.execute(f"""
+            select {_run_summary_columns("run_summaries")} from runs {join} run_summaries using (run_id)
+            order by runs.updated_at desc, runs.run_id desc limit ?""", (limit,)).fetchall()
+        if expected_total is not None and (len(rows) != min(expected_total, limit) or any(row[0] is None for row in rows)):
+            raise ValueError("run audit summary window is incomplete")
+        return [_run_summary_from_row(row) for row in reversed(rows)]
 
     def snapshot_runs(self, limit: Optional[int], *, connection=None, clean_changes=None) -> Dict[str, object]:
         """Read the operator snapshot (including overlays) in one read transaction."""
@@ -723,7 +717,7 @@ class SqliteRunStore(_SQLiteStore):
         return {
             "total": total,
             "status_counts": counts,
-            "items": [_run_summary_from_row(row) for row in reversed(rows)],
+            "items": rows,
         }
 
     def run_page(
@@ -953,6 +947,23 @@ def repair_run_projections(db):
 
 def create_run_store(state_dir: Path, storage: str):
     return create_store(state_dir, storage, "run")
+
+
+@contextmanager
+def existing_run_review(state_dir, error, *, audit=False, malformed=()):
+    """Distinguish unavailable storage at open from an absent run in an admitted workspace."""
+    unavailable = (OSError, ValueError, sqlite3.Error)
+    try:
+        runs = SqliteRunStore(state_dir, read_only=True)
+        control = SqliteControlStore(state_dir, read_only=True) if audit else None
+    except unavailable:
+        raise ValueError(error) from None
+    try:
+        yield runs, control
+    except FileNotFoundError:
+        raise FileNotFoundError("run not found") from None
+    except (unavailable + malformed):
+        raise ValueError(error) from None
 
 
 def read_existing_run_state(state_dir: Path, storage: str, run_id: str, *, reject_duplicates=False) -> RunState:

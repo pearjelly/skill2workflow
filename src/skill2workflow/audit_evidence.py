@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Dict
 
 from .state_layout import VERSIONED_LAYOUTS, component_database
@@ -67,7 +69,7 @@ def export_audit_evidence(
                 if integrity.get("status") != "valid":
                     raise ValueError("audit evidence export requires valid SQLite audit integrity")
                 page = build_audit_event_page_from_control(
-                    _SnapshotAuditReader(connection),
+                    SimpleNamespace(audit_page=partial(_audit_page_from_connection, connection)),
                     max_items=max_items,
                     workflow_id=workflow_id,
                     workflow_version=workflow_version,
@@ -94,16 +96,6 @@ def export_audit_evidence(
         "truncated": bool(window["truncated"]),
         "head_digest": str(integrity.get("head_digest", "")),
     }
-
-
-class _SnapshotAuditReader:
-    """Adapt a read-only SQLite snapshot to the existing redacted page builder."""
-
-    def __init__(self, connection):
-        self.connection = connection
-
-    def audit_page(self, max_items, **kwargs):
-        return _audit_page_from_connection(self.connection, max_items, **kwargs)
 
 
 def verify_audit_evidence_file(path: Path, *, check_page_consistency: bool = False) -> Dict[str, object]:
