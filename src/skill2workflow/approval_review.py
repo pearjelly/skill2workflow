@@ -8,6 +8,7 @@ import sqlite3
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from ._gate_evidence import TERMINAL_EVENTS, gate_decision
 from ._operator_text import operator_text
 from .models import RUN_STATES, is_local_run_id
 from .control_plane import normalize_expected_waiting_sequence
@@ -21,9 +22,7 @@ APPROVAL_HTTP_CHECKS_SCHEMA_VERSION = "skill2workflow-approval-review-0.3.0"
 SERVICE_APPROVAL_REVIEW_SCHEMA_VERSION = "skill2workflow-service-approval-review-0.1.0"
 APPROVAL_OUTCOME_SCHEMA_VERSION = "skill2workflow-approval-outcome-0.1.0"
 _REVIEW_FIELDS = ("run_id", "workflow_id", "workflow_version", "status", "current_node")
-_SUPERSEDING_EVENTS = {
-    "human_gate_resumed", "run_completed", "run_failed", "run_cancelled", "run_interrupted",
-}
+_SUPERSEDING_EVENTS = {"human_gate_resumed", *TERMINAL_EVENTS}
 
 
 def local_run_inspection_argv(run_id: str, state_dir: str) -> List[str]:
@@ -176,10 +175,8 @@ def fetch_service_approval_outcome(service_url: str, token_file: Path, run_id: s
             node = waiting.get("node_id")
             # The executor appends the decision immediately after its waiting
             # event. Never search forward by node ID: a later visit can reuse it.
-            if (waiting["type"] == "human_gate_waiting" and decision["type"] == "human_gate_resumed"
-                    and isinstance(node, str) and 0 < len(node) < MAX_RUN_DETAIL_TEXT_CHARS
-                    and decision.get("node_id") == node and isinstance(decision.get("approved"), bool)):
-                recorded = decision["approved"]
+            if isinstance(node, str) and 0 < len(node) < MAX_RUN_DETAIL_TEXT_CHARS:
+                recorded = gate_decision(waiting, decision, node)
     except (KeyError, TypeError, ValueError):
         raise ValueError("approval outcome unavailable") from None
     return _approval_outcome_report(run_id, sequence, recorded, requested=approved)

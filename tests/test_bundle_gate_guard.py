@@ -30,9 +30,8 @@ class BundleGateGuardTests(TestCase):
                 with patch("skill2workflow.cli._credential_provider") as credentials, \
                         patch("skill2workflow.cli._connector_runtime") as runtime, \
                         patch.object(bundle_runs, "LocalExecutor") as writer:
-                    code, out, err = _invoke([*decide, GUARD, "--credential-file", "absent",
-                                              "--connector-fixture", "absent"])
-                    self.assertEqual((code, out), (1, ""))
+                    err = _invoke([*decide, GUARD, "--credential-file", "absent",
+                                              "--connector-fixture", "absent"]).refusal(self)
                     for text in ("not submitted", "approve", second["id"], "http_workflow_origin_blocked"):
                         self.assertIn(text, err)
                     for text in (PRIVATE, "127.0.0.1", "/prepare", "/commit"):
@@ -41,8 +40,7 @@ class BundleGateGuardTests(TestCase):
                     runtime.assert_not_called()
                     writer.assert_not_called()
                 self.assertEqual(_invoke(show), original)
-                code, out, err = _invoke([*decide, "--reject", GUARD])
-                self.assertEqual((code, err), (0, ""))
+                out = _invoke([*decide, "--reject", GUARD]).checked_stdout(self)
                 self.assertEqual(json.loads(out)["status"], "failed")  # rejected by an actual decision
                 self.assertEqual(_invoke([*decide, GUARD])[:2], (1, ""))
                 with patch("skill2workflow.preflight._http_request_status", side_effect=AssertionError):
@@ -63,8 +61,7 @@ class BundleGateGuardTests(TestCase):
             next_review = Path(tmp) / "second.json"
             next_review.write_text(out, encoding="utf-8")
             decide = ["resume", summary["run_id"], *args, "--reviewed-bundle-summary", str(next_review)]
-            code, out, err = _invoke([*decide, GUARD])
-            self.assertEqual((code, out), (1, ""))
+            err = _invoke([*decide, GUARD]).refusal(self)
             self.assertIn("http_workflow_origin_blocked", err)
             self.assertEqual(json.loads(_invoke(["show", summary["run_id"], *args, "--bundle-summary"])[1]),
                              json.loads(next_review.read_bytes()))
@@ -82,14 +79,12 @@ class BundleGateGuardTests(TestCase):
             from skill2workflow import preflight
             with patch("skill2workflow.connectors._open_http_request", side_effect=AssertionError), \
                     patch.object(preflight, "_http_request_status", wraps=preflight._http_request_status) as checks:
-                code, out, err = _invoke([*decide, GUARD, "--reject"])
-                self.assertEqual((code, out), (1, ""))
+                err = _invoke([*decide, GUARD, "--reject"]).refusal(self)
                 for text in ("reject", "notify", "http_query_value_invalid"):
                     self.assertIn(text, err)
                 self.assertEqual(checks.call_count, 1)
                 checks.reset_mock()
-                code, out, err = _invoke([*decide, GUARD])
-                self.assertEqual((code, out), (1, ""))
+                err = _invoke([*decide, GUARD]).refusal(self)
                 self.assertIn("backup", err)
                 self.assertIn("http_url_missing", err)
                 self.assertEqual(checks.call_count, 2)
@@ -111,14 +106,12 @@ class BundleGateGuardTests(TestCase):
                 return state
             with patch.object(bundle_runs, "read_existing_run_state", side_effect=changed_input), \
                     patch.object(bundle_runs, "LocalExecutor") as writer:
-                code, out, err = _invoke([*decide, GUARD])
-                self.assertEqual((code, out), (1, ""))
+                err = _invoke([*decide, GUARD]).refusal(self)
                 self.assertIn("http_query_value_invalid", err)
                 self.assertEqual(len(reads), 2)
                 writer.assert_not_called()
             with patch("skill2workflow.preflight.MAX_HTTP_MAPPING_PREFLIGHT_WORK_BYTES", 1):
-                code, out, err = _invoke([*decide, GUARD])
-                self.assertEqual((code, out), (1, ""))
+                err = _invoke([*decide, GUARD]).refusal(self)
                 self.assertIn("work budget", err)
             with patch("skill2workflow.preflight._mapped_http_request", side_effect=KeyboardInterrupt):
                 code, out, err = _invoke([*decide, GUARD])

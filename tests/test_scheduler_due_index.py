@@ -1,5 +1,7 @@
 """The due scan uses compact UTC keys and takes a write lock only for due work."""
 
+import subprocess
+import sys
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -77,36 +79,70 @@ class SchedulerDueIndexTests(TestCase):
                 self.assertIs(first, second)
 
 
+    @contextmanager
+    def waiting_dispatcher(self, scheduler):
+        waiting, dispatched = threading.Event(), threading.Event()
+        store = scheduler.dispatcher.store
+        wait = store.changed.wait
+
+        def wait_for_change(delay):
+            if delay is None or delay > 60:
+                waiting.set()
+            return wait(delay)
+
+        def trigger(request):
+            dispatched.set()
+            return {"run_id": "run_1", "trigger_id": "trigger_1"}
+
+        with patch.object(store.changed, "wait", side_effect=wait_for_change), patch.object(
+            scheduler.dispatcher.control_plane, "trigger_workflow", side_effect=trigger
+        ), patch.object(scheduler.dispatcher, "dispatch_due", wraps=scheduler.dispatcher.dispatch_due) as dispatch:
+            scheduler.start()
+            try:
+                self.assertTrue(waiting.wait(3))
+                yield dispatched, dispatch
+            finally:
+                scheduler.stop()
+
     def test_service_waits_for_committed_schedule_changes(self):
         with TemporaryDirectory() as tmp:
             scheduler = ServiceScheduleLoop(Path(tmp))
-            entered_idle = threading.Event()
-            dispatched = threading.Event()
-            store = scheduler.dispatcher.store
-            original = store.next_enabled_at
+            with self.waiting_dispatcher(scheduler) as (dispatched, dispatch):
+                self.assertFalse(dispatched.wait(0.45))
+                self.assertEqual(dispatch.call_count, 1)
+                scheduler.dispatcher.store.add(_recurring_definition(extra_schedule={"starts_at": "2000-01-01T00:00:00Z"}))
+                self.assertTrue(dispatched.wait(2))
 
-            def next_due():
-                result = original()
-                entered_idle.set()
-                return result
+    def test_renewal_wakes_an_idle_dispatcher_after_an_independent_index_repair(self):
+        from tests.support.storage_layout import split_layout
 
-            def trigger(request):
-                dispatched.set()
-                return {"run_id": "run_1", "trigger_id": "trigger_1"}
-
-            with patch.object(store, "next_enabled_at", side_effect=next_due), patch.object(
-                scheduler.dispatcher.control_plane, "trigger_workflow", side_effect=trigger
-            ), patch.object(scheduler.dispatcher, "dispatch_due", wraps=scheduler.dispatcher.dispatch_due) as dispatch:
-                scheduler.start()
-                try:
-                    self.assertTrue(entered_idle.wait(3))
-                    self.assertFalse(dispatched.wait(0.45))
-                    self.assertEqual(dispatch.call_count, 1)
-                    store.add(_recurring_definition(extra_schedule={"starts_at": "2000-01-01T00:00:00Z"}))
-                    self.assertTrue(dispatched.wait(2))
-                finally:
-                    scheduler.stop()
-
+        for split in (False, True):
+            with self.subTest(split=split), TemporaryDirectory() as directory:
+                root = Path(directory)
+                if split:
+                    split_layout(root)
+                loop = ServiceScheduleLoop(root)
+                loop.dispatcher.lease_seconds = 3
+                store = loop.dispatcher.store
+                schedule = store.add(_recurring_definition(extra_schedule={"starts_at": "2000-01-01T00:00:00Z"}))
+                # An incomplete historical index is rebuilt by the next workspace open.
+                with store._writer() as db:
+                    db.execute("delete from recurring_schedule_summaries")
+                if split:
+                    # Also cover an armed far-future timer when an earlier deadline appears.
+                    store.add(_recurring_definition(extra_schedule={"id": "later", "starts_at": "2099-01-01T00:00:00Z"}))
+                with store._connection() as db:
+                    revision = db.execute("select revision from schedule_changes").fetchone()[0]
+                with self.waiting_dispatcher(loop) as (dispatched, _):
+                    command = [sys.executable, "-m", "skill2workflow.cli", "schedules", "list",
+                               "--state-dir", str(root), "--limit", "2"]
+                    result = subprocess.run(command, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(schedule["schedule"]["id"].encode(), result.stdout)
+                    with store._connection() as db:
+                        self.assertEqual(db.execute("select revision from schedule_changes").fetchone()[0], revision)
+                    self.assertTrue(dispatched.wait(2), "repaired due occurrence did not wake the dispatcher")
+                self.assertEqual([row["status"] for row in store.list_dispatches()], ["completed"])
 
     def test_retry_after_first_dispatch_preserves_advanced_cursor(self):
         with TemporaryDirectory() as tmp:

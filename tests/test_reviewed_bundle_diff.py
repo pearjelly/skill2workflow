@@ -4,10 +4,10 @@ import hashlib
 import json
 import zipfile
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from unittest import TestCase
 from unittest.mock import call, patch
 
+from tests.support.bundles import replace_archive_after_read
+from tests.support.state import StateWorkspaceTestCase
 from skill2workflow import bundles
 from tests.support.schemas import load_schema
 from tests.test_approval_review import _invoke
@@ -19,11 +19,8 @@ TO = '--expected-to-bundle-sha256'
 ARCHIVES = '--include-archive-digests'
 
 
-class ReviewedBundleDiffTests(TestCase):
+class ReviewedBundleDiffTests(StateWorkspaceTestCase):
     def setUp(self):
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
         self.a, self.b = self.root / 'first.s2w', self.root / 'second.s2w'
         self.workflow = json.loads((ROOT / 'examples/workflows/sales-follow-up.workflow.json').read_bytes())
         bundles.create_workflow_bundle(self.workflow, self.a)
@@ -47,8 +44,7 @@ class ReviewedBundleDiffTests(TestCase):
         for pins in ([], [FROM, a], [TO, b], [FROM, a, TO, b]):
             with self.subTest(pins=pins):
                 self.assertEqual(self.invoke(*pins), legacy)
-                code, out, err = self.invoke(ARCHIVES, *pins)
-                self.assertEqual((code, err), (0, ""))
+                out = self.invoke(ARCHIVES, *pins).checked_stdout(self)
                 self.assertNotIn("private-delivery-note", out)
                 report = json.loads(out)
                 self.assertFalse(report["changed"])
@@ -58,8 +54,7 @@ class ReviewedBundleDiffTests(TestCase):
                 self.assertEqual(report['schema_version'], 'skill2workflow-workflow-bundle-diff-0.2.0')
                 report['schema_version'] = 'skill2workflow-workflow-bundle-diff-0.1.0'
                 self.assertEqual(report, json.loads(legacy[1]))
-        code, text, err = self.invoke(ARCHIVES, '--format', 'text')
-        self.assertEqual((code, err), (0, ''))
+        text = self.invoke(ARCHIVES, '--format', 'text').checked_stdout(self)
         self.assertIn('No structural changes\n', text)
         self.assertIn('Archive bytes: different\n', text)
         self.assertNotIn("HTTP request", text)
@@ -96,8 +91,7 @@ class ReviewedBundleDiffTests(TestCase):
         ):
             with self.subTest(label=label, reason=reason), \
                     patch.object(bundles, '_read_bundle_bytes', wraps=bundles._read_bundle_bytes) as reader:
-                code, out, err = self.invoke(*args)
-                self.assertEqual((code, out), (1, ""))
+                err = self.invoke(*args).refusal(self)
                 self.assertTrue(err.startswith(label + ": "), err)
                 self.assertIn(reason, err)
                 self.assertNotIn("private-", err)
@@ -109,14 +103,7 @@ class ReviewedBundleDiffTests(TestCase):
         action['connector']['request'] = {'url': 'https://example.invalid/private-diff-target'}
         bundles.create_workflow_bundle(self.workflow, self.b, overwrite=True)
         second = bundles.verify_workflow_bundle(self.b)
-        read = bundles._read_bundle_bytes
-
-        def receive_then_replace(path):
-            raw = read(path)
-            path.write_bytes(b'new delivery')
-            return raw
-
-        with patch.object(bundles, '_read_bundle_bytes', side_effect=receive_then_replace) as reader:
+        with replace_archive_after_read(b'new delivery') as reader:
             code, out, err = self.invoke(ARCHIVES, FROM, self.first['bundle_sha256'], TO, second['bundle_sha256'])
         self.assertEqual((code, err), (0, ""))
         self.assertNotIn("private-diff-target", out)
@@ -167,8 +154,7 @@ class ReviewedBundleDiffTests(TestCase):
             self.assertIn('Archive SHA-256: ' + record['bundle_sha256'], text)
         for marker in ('private', 'example.invalid', str(self.root)):
             self.assertNotIn(marker, text.lower())
-        code, out, err = self.invoke('--format', 'text', TO, baseline['bundle_sha256'])
-        self.assertEqual((code, out), (1, ""))
+        err = self.invoke('--format', 'text', TO, baseline['bundle_sha256']).refusal(self)
         self.assertIn("to:", err)
 
     def test_added_removed_and_unchanged_request_in_text(self):
@@ -181,8 +167,7 @@ class ReviewedBundleDiffTests(TestCase):
         self.assertEqual(_http_request_note(placeholder, node), '  HTTP request added: url, body')
         self.assertEqual(_http_request_note(node, placeholder), '  HTTP request removed: url, body')
         for old, new in ((self.a, self.b), (self.b, self.a)):
-            code, text, err = _invoke(['bundle-diff', str(old), str(new), '--format', 'text'])
-            self.assertEqual((code, err), (0, ''))
+            text = _invoke(['bundle-diff', str(old), str(new), '--format', 'text']).checked_stdout(self)
             self.assertIn('  HTTP request changed: method, url, body, response_mode\n', text)
             self.assertNotIn("Archive SHA-256:", text)
             self.assertNotIn("example.invalid", text)
@@ -190,8 +175,7 @@ class ReviewedBundleDiffTests(TestCase):
         node['description'] = 'private prose only'
         bundles.create_workflow_bundle(before, self.a, overwrite=True)
         bundles.create_workflow_bundle(self.workflow, self.b, overwrite=True)
-        code, text, err = self.invoke('--format', 'text')
-        self.assertEqual((code, err), (0, ""))
+        text = self.invoke('--format', 'text').checked_stdout(self)
         self.assertNotIn("HTTP request", text)
         self.assertIn("description\n", text)
         self.assertNotIn("private prose", text)

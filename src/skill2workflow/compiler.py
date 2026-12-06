@@ -141,22 +141,10 @@ def _compile_workflow(ir, *, legacy_inference=False, invalid=None):
     # An advanced Skill replaces the ordered routes before emitting its edges.
     advanced = any("extension" in step or step.get("node_type") == "decision" or step.get("next") is not None
                    or step.get("agent") is not None for step in steps)
-    edges: List[Dict[str, Any]] = []
-    failure_edges: List[Dict[str, Any]] = []
     for index, node in enumerate(nodes, start=1):
-        source_id = node["id"]
-        target = nodes[index]["id"] if index < len(nodes) else "end"
-        node["on_success"] = target
-        if not advanced:
-            edges.append({"id": f"edge_{index:03d}_{source_id}_to_{target}", "from": source_id, "to": target,
-                          "condition": None, "label": "next"})
+        node["on_success"] = nodes[index]["id"] if index < len(nodes) else "end"
         if node["type"] in {"step", "human_gate", "tool_call", "verification", "instruction"}:
             node["on_failure"] = "failure"
-            if not advanced:
-                failure_edges.append({"id": f"edge_{source_id}_failure", "from": source_id, "to": "failure",
-                                      "condition": {"expr": "node.status == 'failed'"}, "label": "failure"})
-    # Legacy v0.1 edges list all success transitions before the failure transitions.
-    edges.extend(failure_edges)
     nodes.extend([
         {"id": "failure", "type": "failure", "title": "Failure", "description": "Terminal failure node."},
         {"id": "end", "type": "end", "title": "End", "description": "Workflow completed."},
@@ -173,7 +161,7 @@ def _compile_workflow(ir, *, legacy_inference=False, invalid=None):
         },
         "entry": "start",
         "nodes": nodes,
-        "edges": edges,
+        "edges": [],
         "state_schema": {},
         "guards": [
             {"id": f"guard_{index:03d}", "description": gate}
@@ -188,8 +176,12 @@ def _compile_workflow(ir, *, legacy_inference=False, invalid=None):
     if input_schema is not None:
         workflow['input_schema'] = input_schema
     if advanced:
-        _compile_extended_graph(workflow, steps)
+        _apply_step_routes(workflow, steps)
         invalid = "Invalid Skill step annotation"
+    workflow["edges"] = _compile_edges(nodes, legacy=not advanced)
+    if advanced and not any(edge["to"] == "failure" for edge in workflow["edges"]):
+        # Only the implicit terminal is optional. Authored steps still need to be reachable.
+        del nodes[-2]
     if invalid is not None and validate_workflow_structured(workflow):
         raise ValueError(invalid)
     return workflow
@@ -720,7 +712,7 @@ def _validate_dag_dependencies(node_map, successors, entry, indexes, errors):
     return single_entry
 
 
-def _compile_extended_graph(workflow, steps):
+def _apply_step_routes(workflow, steps):
     resolve = _step_resolver(steps, [node["id"] for node in workflow["nodes"][1:-2]])
     gates = {node["id"] for node in workflow["nodes"] if node["type"] == "human_gate"}
     workflow["schema_version"] = "0.2.0"
@@ -767,15 +759,26 @@ def _compile_extended_graph(workflow, steps):
                         atom["path"] = from_tokens(parts)
         elif step.get("next") is not None:
             node["on_success"] = resolve(step["next"])
-    edges = []
-    for node in workflow["nodes"]:
+
+
+def _compile_edges(nodes, *, legacy):
+    edges: List[Dict[str, Any]] = []
+    failures: List[Dict[str, Any]] = []
+    for index, node in enumerate(nodes, 1):
+        source = node["id"]
         for label, target in declared_routes(node):
-            edges.append({"id": f"edge_{node['id']}_{label}", "from": node["id"], "to": target, "label": label, "condition": None})
-    workflow["edges"] = edges
-    if not any(edge["to"] == "failure" for edge in edges):
-        # Only the compiler's implicit terminal is optional. All authored steps
-        # still undergo the ordinary graph reachability check below.
-        del workflow["nodes"][-2]
+            legacy_next = legacy and label == "next"
+            edge_id = f"edge_{index:03d}_{source}_to_{target}" if legacy_next else f"edge_{source}_{label}"
+            edge = {"id": edge_id, "from": source, "to": target}
+            if legacy:
+                edge["condition"] = None if legacy_next else {"expr": "node.status == 'failed'"}
+                edge["label"] = label
+                (edges if legacy_next else failures).append(edge)
+            else:
+                edge["label"], edge["condition"] = label, None
+                edges.append(edge)
+    edges.extend(failures)
+    return edges
 
 
 def inference_notices(workflow: Workflow) -> List[str]:

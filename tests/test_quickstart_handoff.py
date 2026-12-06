@@ -7,19 +7,14 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from tests.support.cli import invoke_cli
 from skill2workflow.cli import main
 from skill2workflow.service_bootstrap import _provision_service_workspace
 from tests.test_quickstart_preview import write_skill
 
 
 def _cli(*args):
-    stdout, stderr = StringIO(), StringIO()
-    with redirect_stdout(stdout), redirect_stderr(stderr):
-        try:
-            status = main(list(args))
-        except SystemExit as error:
-            status = error.code
-    return status, stdout.getvalue(), stderr.getvalue()
+    return invoke_cli(*args, capture_usage=True)
 
 
 def _parse_shell_command(command):
@@ -94,13 +89,11 @@ class QuickstartHandoffTests(TestCase):
             data.write_text(json.dumps(supplied), encoding="utf-8")
             args = ["quickstart", "--root", str(root), "--skill", str(source), "--input", str(data), "--dry-run"]
             before = initialize_quickstart_workspace(root, skill_path=source, trigger_input=supplied, dry_run=True)
-            status, text, errors = _cli(*args, "--format", "text")
-            self.assertEqual((status, errors), (1, ""))
+            text = _cli(*args, "--format", "text").checked_stdout(self, status=1)
             self.assertIn('Remove undeclared fields from the object at "/group".', text)
             self.assertNotIn("private-unknown-key", text)
             self.assertNotIn("private-input-value", text)
-            status, raw, errors = _cli(*args)
-            self.assertEqual((status, errors), (1, ""))
+            raw = _cli(*args).checked_stdout(self, status=1)
             self.assertEqual(json.loads(raw), before)
             self.assertEqual(before["schema_version"], "skill2workflow-workflow-preflight-0.1.0")
             self.assertNotIn("input_schema", before)
@@ -117,8 +110,7 @@ class QuickstartHandoffTests(TestCase):
                     patch("skill2workflow.connectors._open_http_request") as request:
                 source.write_text(original.replace("1. Review <!-- skill2workflow: human_gate -->", "1. Prepare")
                                   .replace("3. Deliver", "3. Review <!-- skill2workflow: human_gate -->"), encoding="utf-8")
-                status, text, errors = _cli(*args)
-                self.assertEqual((status, text), (1, ""))
+                errors = _cli(*args).refusal(self)
                 self.assertIn("before the first human gate", errors)
                 source.write_text(original, encoding="utf-8")
                 status, text, errors = _cli(*args, "--input", str(parent / "private-missing-input"))
@@ -126,8 +118,7 @@ class QuickstartHandoffTests(TestCase):
                 root.mkdir()
                 marker = root / "private-existing-file"
                 marker.write_text("preserve", encoding="utf-8")
-                status, text, errors = _cli(*args)
-                self.assertEqual((status, text), (1, ""))
+                errors = _cli(*args).refusal(self)
                 self.assertIn("must not already exist", errors)
                 self.assertEqual(marker.read_text(encoding="utf-8"), "preserve")
                 self.assertNotIn(temporary, errors)
@@ -213,8 +204,7 @@ class QuickstartHandoffTests(TestCase):
             alias.symlink_to(unprintable, target_is_directory=True)
             for root in (parent / "private-root\x1bcanary", alias / "workspace", parent / "bidi\u202edraft"):
                 with self.subTest(root=repr(root)), patch("skill2workflow.quickstart._provision_service_workspace") as provision:
-                    status, text, stderr = _cli("quickstart", "--root", str(root), "--format", "text")
-                    self.assertEqual((status, text), (1, ""))
+                    stderr = _cli("quickstart", "--root", str(root), "--format", "text").refusal(self)
                     self.assertIn("use --format json", stderr)
                     self.assertNotIn(str(parent), stderr)
                     self.assertNotIn("canary", stderr)

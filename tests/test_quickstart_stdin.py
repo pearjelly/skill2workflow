@@ -1,27 +1,17 @@
 """Quickstart's explicit input pipe must not change preview or admission semantics."""
-from contextlib import redirect_stderr, redirect_stdout
-from io import BytesIO, StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from skill2workflow import cli
+from tests.support.cli import piped_cli
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES
 
 
 def invoke(root, *args, raw=b"", tty=False, stream=None):
-    out, err = StringIO(), StringIO()
-    stdin = SimpleNamespace(buffer=BytesIO(raw) if stream is None else stream, isatty=lambda: tty)
-    with patch.object(cli.sys, "stdin", stdin), redirect_stdout(out), redirect_stderr(err):
-        try:
-            code = cli.main(["quickstart", "--root", str(root), *args])
-        except SystemExit as exit_error:  # argparse usage refusal
-            code = exit_error.code
-    return code, out.getvalue(), err.getvalue()
+    return piped_cli("quickstart", "--root", root, *args, raw=raw, tty=tty, stream=stream, capture_usage=True)
 
 
 class QuickstartStdinTests(TestCase):
@@ -48,8 +38,7 @@ class QuickstartStdinTests(TestCase):
             self.assertEqual(result[0], 0, result[2])
             self.assertTrue(json.loads(result[1])["input"]["provided"])
             self.assertEqual(invoke(root, "--input-stdin", "--input", "absent", stream=NeverRead())[0], 2)
-            code, out, err = invoke(root, "--input-stdin", tty=True, stream=NeverRead())
-            self.assertEqual((code, out), (1, ""))
+            err = invoke(root, "--input-stdin", tty=True, stream=NeverRead()).refusal(self)
             self.assertIn("quickstart --input-stdin", err)
             self.assertFalse(root.exists())
 
@@ -59,8 +48,7 @@ class QuickstartStdinTests(TestCase):
                     b'{"x":NaN}', b'{"x":"\xff"}', b"{}".ljust(MAX_TRIGGER_INPUT_BYTES + 1), expansion):
             with self.subTest(length=len(raw), prefix=raw[:20]), TemporaryDirectory() as tmp:
                 root = Path(tmp) / "unused"
-                code, out, err = invoke(root, "--input-stdin", raw=raw)
-                self.assertEqual((code, out), (1, ""))
+                err = invoke(root, "--input-stdin", raw=raw).refusal(self)
                 self.assertTrue(err.strip())
                 self.assertNotIn("private-canary", err)
                 self.assertFalse(root.exists())
@@ -79,9 +67,8 @@ class QuickstartStdinTests(TestCase):
         with TemporaryDirectory() as tmp, patch("skill2workflow.connectors._open_http_request") as transport:
             root = Path(tmp) / "workspace"
             value = {"case_id": "private-canary"}
-            code, out, err = invoke(root, "--example", "two-stage-http", "--port", "0", "--input-stdin",
-                                    raw=json.dumps(value).encode())
-            self.assertEqual((code, err), (0, ""))
+            out = invoke(root, "--example", "two-stage-http", "--port", "0", "--input-stdin",
+                                    raw=json.dumps(value).encode()).checked_stdout(self)
             result = json.loads(out)
             self.assertEqual(result["run_status"], "waiting")
             self.assertNotIn("private-canary", out)

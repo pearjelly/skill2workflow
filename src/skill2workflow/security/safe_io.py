@@ -16,6 +16,10 @@ _DIRECTORY_RELATIVE = (
 )
 
 
+class PrivateFilePermissionsError(ValueError):
+    """A regular file grants group or other permissions."""
+
+
 def open_directory_fd(path, *, dir_fd=None):
     """Open a directory without following the leaf on platforms that support it."""
     return os.open(path, _DIRECTORY_FLAGS, dir_fd=dir_fd)
@@ -46,7 +50,7 @@ def regular_file_info(path, label, *, owner_only, dir_fd=None):
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"{label} must be a regular non-symlink file")
     if owner_only and stat.S_IMODE(info.st_mode) & 0o077:
-        raise ValueError(f"{label} must not be accessible by group or others")
+        raise PrivateFilePermissionsError(f"{label} must not be accessible by group or others")
     return info
 
 

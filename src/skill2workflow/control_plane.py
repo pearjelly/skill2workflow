@@ -18,6 +18,7 @@ from operator import itemgetter
 from typing import Callable, Dict, List, Optional, Tuple, get_args
 
 from .persistence.windows import validate_limit
+from ._gate_evidence import latest_marker
 from ._json_values import is_sha256, unique_json_object
 from .domain.api import StoredTriggerReceipt
 from ._deadlines import DEADLINES
@@ -105,32 +106,13 @@ def normalize_expected_waiting_sequence(value: object) -> int:
     return value
 
 
+def _waiting_sequence_at(state, node, *, before=None):
+    index, marker = latest_marker(state, "human_gate_waiting", before=before)
+    return index + 1 if marker is not None and marker.get("node_id") == node else None
+
+
 def _current_waiting_sequence(state: RunState):
-    if state.get('status') != 'waiting' or not isinstance(state.get('events'), list):
-        return None
-    events = state['events']
-    for index in range(len(events) - 1, -1, -1):
-        event = events[index]
-        if isinstance(event, dict) and event.get('type') == 'human_gate_waiting':
-            return index + 1 if event.get('node_id') == state.get('current_node') else None
-    return None
-
-
-def _waiting_sequence_before_latest_resume(state: RunState):
-    events = state.get('events')
-    if not isinstance(events, list):
-        return None
-    resumed = None
-    for index in range(len(events) - 1, -1, -1):
-        event = events[index]
-        if not isinstance(event, dict):
-            continue
-        if resumed is None:
-            if event.get('type') == 'human_gate_resumed':
-                resumed = event
-        elif event.get('type') == 'human_gate_waiting':
-            return index + 1 if event.get('node_id') == resumed.get('node_id') else None
-    return None
+    return _waiting_sequence_at(state, state.get("current_node")) if state.get("status") == "waiting" else None
 
 
 def _trigger_key(trigger):
@@ -764,13 +746,12 @@ class LocalControlPlane:
         workflow_version = str(current.get("workflow_version", "0.1.0"))
         self._workflow_record(workflow_id, workflow_version)
 
-        resume_index = _last_run_event_index(current, "human_gate_resumed")
-        latest_resumed = current["events"][resume_index] if resume_index is not None else None
+        resume_index, latest_resumed = latest_marker(current, "human_gate_resumed")
         bound_current = (expected_waiting_sequence is not None
                          and _current_waiting_sequence(current) == expected_waiting_sequence)
         bound_retry = (expected_waiting_sequence is not None and latest_resumed is not None
                        and latest_resumed.get('approved') is approved
-                       and _waiting_sequence_before_latest_resume(current) == expected_waiting_sequence)
+                       and _waiting_sequence_at(current, latest_resumed.get("node_id"), before=resume_index) == expected_waiting_sequence)
         if expected_waiting_sequence is not None and not (bound_current or bound_retry):
             raise ExecutionFencedError('execution ownership was fenced')
         status = current.get("status")
@@ -900,10 +881,9 @@ class LocalControlPlane:
                 or resumed.get("approved") is not approved):
             raise ValueError(f"run {run_id} is not waiting; decision audit evidence unavailable")
         if state["status"] == "waiting":
-            wait_index = _last_run_event_index(state, "human_gate_waiting")
+            wait_index, wait = latest_marker(state, "human_gate_waiting")
             if wait_index is None or wait_index <= start_index:
                 raise WaitingAuditConflict("waiting run audit requires review")
-            wait = state["events"][wait_index]
             terminal_timestamp = wait.get("timestamp")
             if (wait.get("node_id") != state.get("current_node")
                     or not isinstance(terminal_timestamp, str) or not terminal_timestamp):
@@ -1545,22 +1525,14 @@ def _terminal_checkpoint_timestamp(state: RunState) -> str:
 
 
 def last_recorded_approval(state: RunState) -> Optional[bool]:
-    index = _last_run_event_index(state, "human_gate_resumed")
-    choice = state["events"][index].get("approved") if index is not None else None
+    _, marker = latest_marker(state, "human_gate_resumed")
+    choice = marker.get("approved") if marker is not None else None
     return choice if type(choice) is bool else None
 
 
 def _last_run_event_timestamp(state: RunState, event_type: str) -> str:
-    events = state.get("events", [])
-    if not isinstance(events, list):
-        return ""
-    for event in reversed(events):
-        if not isinstance(event, dict) or str(event.get("type", "")) != event_type:
-            continue
-        timestamp = event.get("timestamp", "")
-        if timestamp:
-            return str(timestamp)
-    return ""
+    _, marker = latest_marker(state, event_type, dated=True)
+    return str(marker["timestamp"]) if marker is not None else ""
 
 
 def _workflow_timeout_audit_event(
@@ -1569,13 +1541,3 @@ def _workflow_timeout_audit_event(
     scope = _run_audit_scope(state, str(workflow_id), str(workflow_version))
     return {"type": "run_failed", **scope, "timestamp": _last_run_event_timestamp(state, "run_failed") or _now(),
             "error_code": "workflow_timeout"}
-
-
-def _last_run_event_index(state: RunState, event_type: str) -> Optional[int]:
-    events = state.get("events", [])
-    if isinstance(events, list):
-        for index in range(len(events) - 1, -1, -1):
-            event = events[index]
-            if isinstance(event, dict) and event.get("type") == event_type:
-                return index
-    return None

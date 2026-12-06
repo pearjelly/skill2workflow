@@ -15,6 +15,32 @@ from skill2workflow.compiler import (
 
 
 class CompilerTests(TestCase):
+    def test_compiled_edge_projection_preserves_each_dsl_wire_order_and_implicit_failure(self):
+        steps = [{"title": "Check", "node_type": "human_gate"}, {"title": "Continue", "node_type": "step"}]
+        classic = compile_ir_to_workflow({"ordered_step_details": steps})
+        paths = [("start", "node_001_check"), ("node_001_check", "node_002_continue"), ("node_002_continue", "end")]
+        expected = [{"id": f"edge_{i:03d}_{source}_to_{target}", "from": source, "to": target,
+                     "condition": None, "label": "next"} for i, (source, target) in enumerate(paths, 1)]
+        expected.extend({"id": f"edge_{source}_failure", "from": source, "to": "failure",
+                         "condition": {"expr": "node.status == 'failed'"}, "label": "failure"} for source, _ in paths[1:])
+        self.assertEqual(json.dumps(classic["edges"]), json.dumps(expected))
+
+        steps[0]["next"] = "2"
+        advanced = compile_ir_to_workflow({"ordered_step_details": steps})
+        labeled_edges = [("start", "node_001_check", "next"),
+                         ("node_001_check", "node_002_continue", "next"), ("node_001_check", "failure", "failure"),
+                         ("node_002_continue", "end", "next"), ("node_002_continue", "failure", "failure")]
+        self.assertEqual(json.dumps(advanced["edges"]), json.dumps([
+            {"id": f"edge_{source}_{label}", "from": source, "to": target, "label": label, "condition": None}
+            for source, target, label in labeled_edges
+        ]))
+
+        decision = {"title": "Choose", "node_type": "decision",
+                    "decision": {"default": "end", "branches": [{"when": {"path": "/input/choice", "equals": True}, "to": "end"}]}}
+        workflow = compile_ir_to_workflow({"ordered_step_details": [decision]})
+        self.assertEqual([edge["label"] for edge in workflow["edges"]], ["next", "branch_0", "default"])
+        self.assertEqual([node["id"] for node in workflow["nodes"]], ["start", "node_001_choose", "end"])
+
     def test_numeric_policy_errors_keep_graph_precedence_and_legacy_null_inheritance(self):
         from enum import IntEnum
 

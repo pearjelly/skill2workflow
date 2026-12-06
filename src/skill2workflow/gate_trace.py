@@ -2,7 +2,7 @@
 
 import json
 
-from ._gate_evidence import TERMINAL_EVENTS, bounded_text, declared_nodes, saved_events
+from ._gate_evidence import TERMINAL_EVENTS, bounded_text, declared_nodes, gate_decision, saved_events
 from ._http_attempts import ConnectorVisit
 from ._operator_text import operator_text
 from ._runtime_limit import describe_runtime_limit, recorded_runtime_limit
@@ -35,9 +35,9 @@ def build_gate_trace(state, waiting_sequence):
         raise ValueError(_NO_DECISION)
     nodes = declared_nodes(state, _INVALID, _LIMIT)
     wait, gate, node = _event(events, waiting_sequence - 1, nodes)
-    resume, resumed_node, _ = _event(events, waiting_sequence, nodes)
-    if (wait["type"] != "human_gate_waiting" or node["type"] != "human_gate"
-            or resume["type"] != "human_gate_resumed" or resumed_node != gate or type(resume.get("approved")) is not bool):
+    resume, _, _ = _event(events, waiting_sequence, nodes)
+    choice = gate_decision(wait, resume, gate)
+    if node["type"] != "human_gate" or choice is None:
         raise ValueError(_NO_DECISION)
 
     attempts = []
@@ -106,7 +106,7 @@ def build_gate_trace(state, waiting_sequence):
             raise ValueError(_INVALID)
 
     report = {"schema_version": "skill2workflow-gate-trace-0.1.0", "run_id": state["run_id"], "gate_node": gate,
-              "waiting_event_sequence": waiting_sequence, "approved": resume["approved"], "stop": stop,
+              "waiting_event_sequence": waiting_sequence, "approved": choice, "stop": stop,
               "attempts": attempts}
     bounded_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", _INVALID, _LIMIT)
     return report

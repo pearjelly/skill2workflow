@@ -64,9 +64,13 @@ def branch_findings(node, nodes, successors, edges):
 
 
 def declared_routes(node):
-    if node.get("type") == "decision":
+    kind = node.get("type")
+    if kind == "decision":
         return decision_routes(node)
-    return [(label, node[field]) for label, field in _NAMED_TRANSITIONS if node.get(field)] + child_routes(node)
+    routes = [(label, target) for label, field in _NAMED_TRANSITIONS if (target := node.get(field))]
+    if kind in ("parallel", "for_each"):
+        routes.extend(child_routes(node))
+    return routes
 
 
 def is_route_label(label):

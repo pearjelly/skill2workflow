@@ -1,12 +1,11 @@
 import copy
 import json
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from tests.support.cli import invoke_cli
 from skill2workflow import cli
 from skill2workflow.artifact_io import publication_candidate_checksum
 from skill2workflow.workflow_diff import workflow_diff_changes
@@ -18,13 +17,7 @@ FIXTURE = ROOT / "examples/workflows/http-connector.workflow.json"
 
 
 def invoke(*args):
-    out, err = StringIO(), StringIO()
-    with redirect_stdout(out), redirect_stderr(err):
-        try:
-            code = cli.main(["diff", *map(str, args)])
-        except SystemExit as error:
-            code = error.code
-    return code, out.getvalue(), err.getvalue()
+    return invoke_cli("diff", *args, capture_usage=True)
 
 
 class DraftDiffTests(TestCase):
@@ -45,8 +38,7 @@ class DraftDiffTests(TestCase):
             b.write_text(source(' <!-- skill2workflow: human_gate -->', '\n'), encoding='utf-8')
             old, new = (compile_ir_to_workflow(parse_skill_file(p)) for p in (a, b))
             with patch('socket.getaddrinfo', side_effect=AssertionError('network access')):
-                code, result, err = invoke('--skills', a, b)
-                self.assertEqual((code, err), (0, ''))
+                result = invoke('--skills', a, b).checked_stdout(self)
                 report = json.loads(result)
                 self.assertEqual(report['to']['candidate_checksum'], publication_candidate_checksum(new))
                 self.assertEqual(report['from']['candidate_checksum'], publication_candidate_checksum(old))
@@ -71,8 +63,7 @@ class DraftDiffTests(TestCase):
             a, b = Path(tmp) / 'first.md', Path(tmp) / 'second.md'
             a.write_text('## Steps\n1. Prepare\n2. Run command\n', encoding='utf-8')
             b.write_text('\n' + a.read_text(encoding='utf-8'), encoding='utf-8')
-            code, text, err = invoke('--skills', a, b, '--format', 'text')
-            self.assertEqual((code, err), (0, ''))
+            text = invoke('--skills', a, b, '--format', 'text').checked_stdout(self)
             self.assertIn('Source-location-only nodes: 2', text)
             self.assertIn('No other structural changes', text)
             report = json.loads(invoke('--skills', a, b)[1])
@@ -90,20 +81,17 @@ class DraftDiffTests(TestCase):
         with TemporaryDirectory() as tmp:
             good, bad = Path(tmp) / 'private-good.md', Path(tmp) / 'private-bad.md'
             good.write_text('Only private narrative.\n', encoding='utf-8')
-            code, text, err = invoke('--skills', good, good, '--format', 'text')
-            self.assertEqual((code, err), (0, ''))
+            text = invoke('--skills', good, good, '--format', 'text').checked_stdout(self)
             for side in ('Before', 'After'):
                 self.assertIn(side + ': no supported ordered steps; compared the generated review step', text)
             bad.write_text('## Steps\n1. Review skill guidance\n', encoding='utf-8')
-            code, text, err = invoke('--skills', good, bad, '--format', 'text')
-            self.assertEqual((code, err), (0, ''))
+            text = invoke('--skills', good, bad, '--format', 'text').checked_stdout(self)
             self.assertIn('After line 2: records progress only', text)
             self.assertNotIn('Source-location-only nodes', text)
             for bad_source in (b'\xff', b'{"private":"value"}', b'---\nname: x\nname: private\n---\n'):
                 bad.write_bytes(bad_source)
                 for a, b, side in ((bad, good, 'from'), (good, bad, 'to')):
-                    code, out, err = invoke('--skills', a, b)
-                    self.assertEqual((code, out), (1, ''))
+                    err = invoke('--skills', a, b).refusal(self)
                     self.assertIn(side + ' Skill', err)
                     self.assertNotIn('private', err)
             self.assertEqual(set(Path(tmp).iterdir()), {good, bad})
@@ -150,8 +138,7 @@ class DraftDiffTests(TestCase):
                 self.assertEqual(invoke('--skills', small, large)[0], 0)
             with patch.object(cli, 'MAX_CLI_JSON_DOCUMENT_BYTES', length - 1):
                 for a, b, side in ((large, small, 'from'), (small, large, 'to')):
-                    code, out, err = invoke('--skills', a, b)
-                    self.assertEqual((code, out), (1, ''))
+                    err = invoke('--skills', a, b).refusal(self)
                     self.assertIn(side + ' Skill expands beyond', err)
                     self.assertNotIn(str(root), err)
 
@@ -181,8 +168,7 @@ class DraftDiffTests(TestCase):
             self.assertEqual(report["to"]["candidate_checksum"], publication_candidate_checksum(after))
             self.assertEqual(report["changed_node_fields"],
                              [{"id": "call_api", "fields": ["title", "connector.request", "other"]}])
-            code, text, err = invoke(a, b, "--format", "text")
-            self.assertEqual((code, err), (0, ""))
+            text = invoke(a, b, "--format", "text").checked_stdout(self)
             self.assertIn('Changed node "call_api": title, connector.request, other', text)
             self.assertIn('  HTTP request changed: body\n', text)
             self.assertIn(report["to"]["candidate_checksum"], text)
@@ -199,9 +185,7 @@ class DraftDiffTests(TestCase):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "revision.json"
             path.write_text(json.dumps(after), encoding="utf-8")
-            code, out, err = invoke(FIXTURE, path)
-            self.assertEqual((code, err), (0, ""))
-            report = json.loads(out)
+            report = json.loads(invoke(FIXTURE, path).checked_stdout(self))
             self.assertFalse(report["changed"])
             self.assertEqual(report["changed_node_fields"], [])
             self.assertNotEqual(report["from"]["candidate_checksum"], report["to"]["candidate_checksum"])
@@ -226,8 +210,7 @@ class DraftDiffTests(TestCase):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "renamed.json"
             path.write_text(json.dumps(after), encoding="utf-8")
-            code, text, err = invoke(FIXTURE, path, "--format", "text")
-            self.assertEqual((code, err), (0, ""))
+            text = invoke(FIXTURE, path, "--format", "text").checked_stdout(self)
             for line in ('Added node "reviewed_call"', 'Removed node "call_api"',
                          'Added edge "reviewed_edge"', f'Removed edge "{old_edge}"'):
                 self.assertIn(line, text.splitlines())
@@ -241,8 +224,7 @@ class DraftDiffTests(TestCase):
                 if raw is not None:
                     bad.write_text(raw, encoding="utf-8")
                 for a, b, side in ((bad, FIXTURE, "from"), (FIXTURE, bad, "to")):
-                    code, out, err = invoke(a, b)
-                    self.assertEqual((code, out), (1, ""))
+                    err = invoke(a, b).refusal(self)
                     self.assertIn(side + " draft", err)
                     self.assertNotIn("private", err)
             before["workflow"]["id"] = "private-other-workflow"
@@ -260,16 +242,14 @@ class DraftDiffTests(TestCase):
             a, b = Path(tmp) / "a", Path(tmp) / "b"
             for path, doc in ((a, before), (b, after)):
                 path.write_text(json.dumps(doc), encoding="utf-8")
-            code, out, err = invoke(a, b)
-            self.assertEqual((code, err), (0, ""))
+            out = invoke(a, b).checked_stdout(self)
             self.assertNotIn("private", out)
             self.assertEqual(json.loads(out)["changed_node_fields"], [{
                 "id": node["id"], "fields": ["connector.credentials", "connector.assertions", "connector.other"],
             }])
             node["connector"]["request"]["url"] = "https://example.invalid/private-status"
             b.write_text(json.dumps(after), encoding="utf-8")
-            code, text, err = invoke(a, b, "--format", "text")
-            self.assertEqual((code, err), (0, ""))
+            text = invoke(a, b, "--format", "text").checked_stdout(self)
             self.assertIn("  HTTP request changed: url\n", text)
             self.assertNotIn("private", text)
             self.assertNotIn("https://", text)
@@ -301,9 +281,7 @@ class DraftDiffTests(TestCase):
         bundle = load_schema("workflow-bundle-diff-0.1.0.schema.json")
         for name in ("changes", "named_changes"):
             self.assertEqual(draft["$defs"][name], bundle["$defs"][name])
-        code, out, err = invoke(FIXTURE, FIXTURE)
-        self.assertEqual((code, err), (0, ""))
-        report = json.loads(out)
+        report = json.loads(invoke(FIXTURE, FIXTURE).checked_stdout(self))
         self.assertEqual(draft["properties"]["schema_version"]["const"], report["schema_version"])
         self.assertEqual(set(draft["required"]), set(report))
 
@@ -321,8 +299,7 @@ class DraftDiffTests(TestCase):
             config = _service_config(root)
             path = root / "candidate.json"
             path.write_text(json.dumps(after), encoding="utf-8")
-            code, out, err = invoke(FIXTURE, path)
-            self.assertEqual((code, err), (0, ""))
+            out = invoke(FIXTURE, path).checked_stdout(self)
             pin = json.loads(out)["to"]["candidate_checksum"]
             control = LocalControlPlane(config.state_dir, storage="sqlite")
             with _runtime(config) as (host, port):

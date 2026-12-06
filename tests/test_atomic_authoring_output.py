@@ -5,19 +5,16 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
-from unittest import TestCase, skipUnless
+from unittest import skipUnless
 from unittest.mock import patch
 
 import skill2workflow
+from tests.support.authoring import AuthoringCommandCase
 from tests.test_skill_preflight import invoke
 
 
-class AtomicAuthoringOutputTests(TestCase):
+class AtomicAuthoringOutputTests(AuthoringCommandCase):
     def setUp(self):
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
         self.skill = self.root / "SKILL.md"
         self.dsl = self.root / "input.json"
         self.graph = self.root / "graph.json"
@@ -73,12 +70,9 @@ class AtomicAuthoringOutputTests(TestCase):
                     self.assertEqual({p: p.read_bytes() for p in self.root.iterdir()}, before)
 
     def test_only_owned_regular_targets_are_replaced_and_direct_inputs_remain_protected(self):
-        run_state = self.root / "run.json"
-        run_state.write_text('{"status":"waiting","events":[]}')
-        for args, protected in ((["compile", self.skill], self.skill),
-                                (["visualize", self.dsl, "--run-state", run_state], self.dsl),
-                                (["visualize", self.dsl, "--run-state", run_state], run_state),
-                                (["write-back", self.dsl, self.graph], self.graph)):
+        self.run = self.root / "run.json"
+        self.run.write_text('{"status":"waiting","events":[]}')
+        for args, protected, _ in self.conversion_inputs():
             before = protected.read_bytes()
             self.assertEqual(invoke(*args, "--atomic-output", protected)[:2], (1, ""))
             self.assertEqual(protected.read_bytes(), before)

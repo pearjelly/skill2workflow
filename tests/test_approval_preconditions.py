@@ -63,6 +63,30 @@ def _service(root, *, legacy=False):
 
 
 class ApprovalPreconditionTests(TestCase):
+    def test_fenced_retry_reads_the_committed_suffix_once(self):
+        with TemporaryDirectory() as tmp:
+            control, runtime, waiting = _control(Path(tmp))
+            self.addCleanup(control.close)
+            run_id = waiting["run_id"]
+            control.resume_published_run(run_id, approved=False)
+            committed = control.get_run(run_id)
+
+            class Trace(list):
+                reads = 0
+
+                def __getitem__(self, index):
+                    if index == len(self) - 1:
+                        self.reads += 1
+                    return super().__getitem__(index)
+
+            events = Trace(committed["events"])
+            observed = {**committed, "events": events}
+            with patch.object(control.executor, "get_run", return_value=observed), self.assertRaises(ExecutionFencedError):
+                control.resume_published_run(run_id, approved=False, expected_waiting_sequence=10**9)
+            self.assertEqual(events.reads, 1)
+            self.assertEqual(runtime.calls, [])
+            self.assertEqual(control.get_run(run_id), committed)
+
     def require_guard(self, method):
         self.assertIn('expected_waiting_sequence', inspect.signature(method).parameters)
 

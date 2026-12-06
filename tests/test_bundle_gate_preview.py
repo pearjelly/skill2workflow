@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from skill2workflow.bundles import create_workflow_bundle
+from tests.support.bundles import start_reviewed_bundle
 from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.gate_preview import build_gate_preview, render_gate_preview
 from skill2workflow.parser import parse_skill_text
@@ -24,18 +24,9 @@ def _two_stage():
 
 
 def _start(case, root, storage, workflow, *, payload=None):
-    bundle, inputs, review = (root / name for name in ("example.s2w", "input.json", "gate.json"))
-    create_workflow_bundle(workflow, bundle)
-    inputs.write_text(json.dumps({"case_id": PRIVATE} if payload is None else payload), encoding="utf-8")
-    args = ["--storage", storage, "--state-dir", str(root / "state")]
-    code, out, err = _invoke(["bundle-run", str(bundle), *args, "--allow-side-effects",
-                              "--input", str(inputs), "--summary"])
-    case.assertEqual((code, err), (0, ""))
-    summary = json.loads(out)
-    case.assertEqual(summary["status"], "waiting")
-    review.write_text(out, encoding="utf-8")
-    bundle.unlink()
-    return summary, args, ["resume", summary["run_id"], *args, "--reviewed-bundle-summary", str(review)]
+    summary, review, args = start_reviewed_bundle(case, root, storage, workflow,
+                                                  {"case_id": PRIVATE} if payload is None else payload, consent=True)
+    return summary, args, ["resume", summary["run_id"], *args, *review]
 
 
 def _routes(*, cycle=False):
@@ -156,9 +147,8 @@ class BundleGatePreviewTests(TestCase):
                 with patch.object(preflight, "_http_request_status", wraps=preflight._http_request_status) as checked, \
                         patch("skill2workflow.bundle_runs.LocalExecutor") as executor, \
                         patch("skill2workflow.bundle_runs._decision_lock") as lock:
-                    code, out, err = _invoke([*decide, "--dry-run", "--http-request-checks",
-                                              "--credential-file", "absent", "--connector-fixture", "absent"])
-                    self.assertEqual((code, err), (0, ""))
+                    out = _invoke([*decide, "--dry-run", "--http-request-checks",
+                                              "--credential-file", "absent", "--connector-fixture", "absent"]).checked_stdout(self)
                     self.assertEqual(checked.call_count, 3)
                     executor.assert_not_called()
                     lock.assert_not_called()
@@ -172,8 +162,7 @@ class BundleGatePreviewTests(TestCase):
                     {"node_id": "backup", "status": "blocked", "issue": "http_query_value_invalid"},
                     {"node_id": "notify", "status": "passed", "issue": None},
                 ])
-                code, shown, err = _invoke([*decide, "--dry-run", "--http-request-checks", "--format", "text"])
-                self.assertEqual((code, err), (0, ""))
+                shown = _invoke([*decide, "--dry-run", "--http-request-checks", "--format", "text"]).checked_stdout(self)
                 self.assertIn("workflow HTTP origin policy", shown)
                 self.assertIn("string, number, or boolean", shown)
                 self.assertIn("passed", shown)
@@ -189,8 +178,7 @@ class BundleGatePreviewTests(TestCase):
         gate["on_failure"] = edge["to"] = gate["on_success"]
         with TemporaryDirectory() as temp:
             _, _, decide = _start(self, Path(temp), "json", workflow)
-            code, out, err = _invoke([*decide, "--dry-run", "--http-request-checks"])
-            self.assertEqual((code, err), (0, ""))
+            out = _invoke([*decide, "--dry-run", "--http-request-checks"]).checked_stdout(self)
             self.assertEqual(json.loads(out)["http_request_checks"], [
                 {"node_id": gate["on_success"], "status": "passed", "issue": None}])
             with patch("skill2workflow.preflight.MAX_HTTP_MAPPING_PREFLIGHT_WORK_BYTES", 1), \
@@ -219,13 +207,11 @@ class BundleGatePreviewTests(TestCase):
                 summary, args, decide = _start(self, Path(temp), "sqlite", workflow,
                                                payload={"case_id": [PRIVATE]})
                 with patch("skill2workflow.connectors._open_http_request") as transport:
-                    code, out, err = _invoke([*decide, "--dry-run", "--http-request-checks"])
-                    self.assertEqual((code, err), (0, ""))
+                    out = _invoke([*decide, "--dry-run", "--http-request-checks"]).checked_stdout(self)
                     self.assertEqual(json.loads(out)["http_request_checks"], [
                         {"node_id": first["id"], "status": "blocked", "issue": issue}])
                     self.assertEqual(json.loads(_invoke(["show", summary["run_id"], *args])[1])["status"], "waiting")
-                    code, outcome, err = _invoke(decide)
-                    self.assertEqual((code, err), (0, ""))
+                    outcome = _invoke(decide).checked_stdout(self)
                     self.assertEqual(json.loads(outcome)["status"], "failed")
                     state = json.loads(_invoke(["show", summary["run_id"], *args])[1])
                     self.assertEqual(state["node_results"][first["id"]]["status"], "failed")
@@ -242,9 +228,8 @@ class BundleGatePreviewTests(TestCase):
                         patch("skill2workflow.bundle_runs._decision_lock") as lock, \
                         patch("skill2workflow.cli._connector_runtime") as runtime, \
                         patch("skill2workflow.cli._credential_provider") as credentials:
-                    code, out, err = _invoke([*decide, "--dry-run", "--credential-file", "absent",
-                                              "--connector-fixture", "absent"])
-                    self.assertEqual((code, err), (0, ""))
+                    out = _invoke([*decide, "--dry-run", "--credential-file", "absent",
+                                              "--connector-fixture", "absent"]).checked_stdout(self)
                     report = json.loads(out)
                     schema = json.loads((ROOT / "schemas/bundle-gate-preview-0.1.0.schema.json").read_bytes())
                     self.assertEqual(set(report), set(schema["required"]))
@@ -266,8 +251,7 @@ class BundleGatePreviewTests(TestCase):
                     self.assertEqual(approve["terminal_states"], ["failed"])
                     self.assertEqual(reject, {"starts_at": "failure", "connector_nodes": [], "next_gates": [],
                                               "terminal_states": ["failed"], "may_repeat_nodes": False})
-                    code, text, err = _invoke([*decide, "--dry-run", "--reject", "--format", "text"])
-                    self.assertEqual((code, err), (0, ""))
+                    text = _invoke([*decide, "--dry-run", "--reject", "--format", "text"]).checked_stdout(self)
                     self.assertIn("Reject (selected)", text)
                     self.assertIn("HTTP POST", text)
                     self.assertIn(approve["next_gates"][0], text)
@@ -301,8 +285,7 @@ class BundleGatePreviewTests(TestCase):
         for cycle in (False, True):
             with self.subTest(cycle=cycle), TemporaryDirectory() as temp:
                 summary, _, decide = _start(self, Path(temp), "json", _routes(cycle=cycle))
-                code, out, err = _invoke([*decide, "--reject", "--dry-run", "--format", "json"])
-                self.assertEqual((code, err), (0, ""))
+                out = _invoke([*decide, "--reject", "--dry-run", "--format", "json"]).checked_stdout(self)
                 report = json.loads(out)
                 self.assertEqual(report["selected_decision"], "reject")
                 approve, reject = report["branches"]["approve"], report["branches"]["reject"]
@@ -365,8 +348,7 @@ class BundleGatePreviewTests(TestCase):
         }
         with TemporaryDirectory() as temp:
             _, _, decide = _start(self, Path(temp), "json", workflow)
-            code, out, err = _invoke([*decide, "--dry-run", "--format", "text"])
-            self.assertEqual((code, err), (0, ""))
+            out = _invoke([*decide, "--dry-run", "--format", "text"]).checked_stdout(self)
             self.assertIn("HTTP GET (JSON assertion)", out)
             for value in ("/check", PRIVATE, "X-Case"):
                 self.assertNotIn(value, out)
@@ -378,20 +360,17 @@ class BundleGatePreviewTests(TestCase):
             first, args, decide = _start(self, Path(temp), "sqlite", workflow)
             for index, target in enumerate(("prepare", "commit")):
                 with self.subTest(stage=target):
-                    code, out, err = _invoke([*decide, "--dry-run"])
-                    self.assertEqual((code, err), (0, ""))
+                    out = _invoke([*decide, "--dry-run"]).checked_stdout(self)
                     preview = json.loads(out)
                     effects = preview["branches"]["approve"]["connector_nodes"]
                     self.assertEqual(len(effects), 1)
-                    code, detail, err = _invoke([*decide, "--dry-run", "--http-request-checks"])
-                    self.assertEqual((code, err), (0, ""))
+                    detail = _invoke([*decide, "--dry-run", "--http-request-checks"]).checked_stdout(self)
                     self.assertEqual(json.loads(detail)["http_request_checks"], [
                         {"node_id": effects[0]["node_id"], "status": "passed", "issue": None}])
                     self.assertEqual(len(requests), index)
                     self.assertNotIn(origin, out)
                     self.assertNotIn(PRIVATE, out)
-                    code, receipt, err = _invoke(decide)
-                    self.assertEqual((code, err), (0, ""))
+                    receipt = _invoke(decide).checked_stdout(self)
                     self.assertEqual(json.loads(receipt)["status"], "waiting" if index == 0 else "completed")
                     raw = json.loads(_invoke(["show", first["run_id"], *args])[1])
                     admitted = [e["node_id"] for e in raw["events"][preview["waiting_event_sequence"]:]

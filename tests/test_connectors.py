@@ -780,6 +780,18 @@ class ConnectorTests(TestCase):
                          {"status": "applied", "input_keys": ["active", "customer_id", "existing", "page"]})
         self.assertEqual(node["connector"]["request"]["url"], server.url(path))
 
+    def test_query_mapping_reorders_only_replaced_keys_on_the_wire(self):
+        path = "/success?swap=old&keep=1&swap=again&keep=&unchanged=present"
+        values = {"first": "early", "nested": {"x/y": False}, "last": "終"}
+        mappings = [_mapping("first", "/query/swap"), _mapping("nested/x~1y", "/query/encoded~1key"),
+                    dict(_mapping("absent", "/query/unchanged"), required=False), _mapping("last", "/query/swap")]
+        with LoopbackServer(_ConnectorRequestHandler) as server:
+            result = execute_connector(_http_node(server.url(path), input_mapping=mappings), context={"input": values})
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["input_mapping"], {"status": "applied", "input_keys": ["first", "last", "nested"]})
+        self.assertEqual(server.requests[0]["path"],
+                         "/success?keep=1&keep=&unchanged=present&encoded%2Fkey=false&swap=%E7%B5%82")
+
     def test_http_connector_rejects_non_scalar_query_mapping_value_before_network_call(self):
         with LoopbackServer(_ConnectorRequestHandler) as server:
             node = _http_node(server.url("/success"), input_mapping=[_mapping("filter", "/query/filter")])

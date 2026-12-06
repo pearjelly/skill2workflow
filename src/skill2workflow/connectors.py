@@ -957,14 +957,13 @@ def _mapped_http_request(request_spec: Dict[str, Any], context: object, *, check
             body = copy.deepcopy(original_body) if original_body is not None else {}
 
     url = str(request_spec.get("url") or "")
-    query_parts = None
     query_url = None
+    mapped_query: dict[str, str] = {}
     if any(mapping["target_kind"] == "query" for mapping in mappings):
         try:
             query_url = target[1] if target is not None and url == target[0] else urlsplit(url)
         except ValueError as error:
             raise ConnectorExecutionError("http connector request.url is invalid") from error
-        query_parts = parse_qsl(query_url.query, keep_blank_values=True)
 
     mapped_keys = []
     for index, mapping in enumerate(mappings):
@@ -982,7 +981,9 @@ def _mapped_http_request(request_spec: Dict[str, Any], context: object, *, check
                     raise _http_body_parent_invalid(overlay.invalid_token)
             else:
                 query_value = _query_string_value(value)
-                query_parts = _replace_query_parameter(query_parts or [], mapping["query_key"], query_value)
+                key = mapping["query_key"]
+                mapped_query.pop(key, None)
+                mapped_query[key] = query_value
         except ConnectorExecutionError as error:
             error.mapping_index = index
             raise
@@ -990,7 +991,11 @@ def _mapped_http_request(request_spec: Dict[str, Any], context: object, *, check
 
     mapped_keys = sorted({key for key in mapped_keys if key})
     if query_url is not None:
-        url = _bounded_query_url(query_url, query_parts or [])
+        # Keep the original order and duplicate values of untouched parameters.
+        query_parts = [(key, value) for key, value in parse_qsl(query_url.query, keep_blank_values=True)
+                       if key not in mapped_query]
+        query_parts.extend(mapped_query.items())
+        url = _bounded_query_url(query_url, query_parts)
     if body_mapped and use_overlay:
         body = _encode_body_overlay(overlay, check_only=check_only)
     elif not body_mapped:
@@ -1278,10 +1283,6 @@ def _bounded_overlay_bytes(overlay, *, keep):
         if body is not None:
             body.extend(data)
     return bytes(body) if body is not None else None
-
-
-def _replace_query_parameter(parts, key, value):
-    return [(name, existing) for name, existing in parts if name != key] + [(key, value)]
 
 
 def _normalize_http_credentials(credentials: object) -> List[Tuple[str, str, object]]:

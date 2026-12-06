@@ -24,6 +24,7 @@ from .persistence.windows import read_snapshot as _sqlite_read_snapshot, status_
 from . import _retention_links, _run_checkpoint
 from .visualizer import OVERLAY_DEFAULTS, run_overlay_for_nodes
 from .api.identity import current_identity
+from ._gate_evidence import gate_decision, gate_markers
 from ._json_values import encode_finite_json, unique_json_object
 from ._sqlite_access import _RuntimeConnection, SQLiteRuntimeConnections, sqlite_connection
 from ._deadlines import ACTIVE_CLOCK, WORKFLOW_CLOCK, DEADLINES, clear_clocks, expired_deadline, parse_timestamp
@@ -496,12 +497,8 @@ class SqliteRunStore(_SQLiteStore):
             return None
 
         waiting, resumed = (checked_indexed_event(row, inconsistent, default=None) for row in rows)
-        if not waiting["node_id"] or waiting["node_id"] != resumed["node_id"]:
-            return None
-        approved = resumed.get("approved")
-        if not isinstance(approved, bool):
-            raise ValueError(inconsistent)
-        return approved
+        node = waiting["node_id"]
+        return gate_decision(waiting, resumed, node, invalid_choice=inconsistent) if node else None
 
     def read_event_window(self, run_id, *, limit, before_sequence=None, after_sequence=None, check_terminal_node=False):
         """One indexed, read-only page. Never fetch raw run state, overlays or audit."""
@@ -2095,12 +2092,8 @@ def _interrupted_resume_checkpoint(saved: RunState, expected: RunState, approved
         return "unconfirmed"
     index = len(before)
     node = expected.get("current_node")
-    if (len(events) <= index or events[:index] != before or not isinstance(before[-1], dict)
-            or before[-1].get("type") != "human_gate_waiting" or before[-1].get("node_id") != node):
-        return "unconfirmed"
-    decision = events[index]
-    if (not isinstance(decision, dict) or decision.get("type") != "human_gate_resumed"
-            or decision.get("node_id") != node or decision.get("approved") is not approved):
+    if (len(events) <= index or events[:index] != before
+            or not gate_markers(before[-1], events[index], node) or events[index].get("approved") is not approved):
         return "unconfirmed"
     # A later segment, even a new visit to the same node, is not ours to settle.
     for event in events[index + 1:]:

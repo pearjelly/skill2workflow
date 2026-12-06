@@ -12,7 +12,7 @@ from .ops.bootstrap import write_new_file as _write_private_file
 from ._directory_publish import publish_directory, staged_directory
 from ._json_values import json_equal
 from .ops.bundle import file_manifest, parse_member, workflow_manifest
-from .security.safe_io import open_directory_fd, read_stable_regular_file
+from .security.safe_io import PrivateFilePermissionsError, open_directory_fd, read_stable_regular_file
 from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from .compiler import (
     compile_review,
@@ -331,15 +331,12 @@ def _read_artifact_members(directory: Path) -> Dict[str, bytes]:
 
 
 def _read_private_member(directory_fd: int, name: str) -> bytes:
-    before = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-    if not stat.S_ISREG(before.st_mode):
-        raise _ArtifactVerificationError("artifact_file_unsafe")
-    if before.st_mode & 0o077:
-        raise _ArtifactVerificationError("artifact_permissions_invalid")
     try:
         return read_stable_regular_file(Path(name), dir_fd=directory_fd, label="authoring artifact",
                                         max_bytes=MAX_WORKFLOW_ARTIFACT_BYTES, oversized_message="artifact_too_large",
                                         preserve_os_errors=True)
+    except PrivateFilePermissionsError as error:
+        raise _ArtifactVerificationError("artifact_permissions_invalid") from error
     except ValueError as error:
         code = "artifact_too_large" if str(error) == "artifact_too_large" else "artifact_file_unsafe"
         raise _ArtifactVerificationError(code) from error

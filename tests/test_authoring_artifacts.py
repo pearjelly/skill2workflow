@@ -245,6 +245,16 @@ class AuthoringArtifactTests(StateWorkspaceTestCase):
 
         self.assert_artifact_refusal("artifact_permissions_invalid")
 
+    def test_verification_uses_the_same_descriptor_reader_for_member_admission(self):
+        import os
+
+        self.export()
+        with patch("skill2workflow.security.safe_io.os.stat", wraps=os.stat) as stat_file:
+            self.assertTrue(verify_authoring_artifacts(self.output)["valid"])
+        lookups = [Path(call.args[0]).name for call in stat_file.call_args_list if call.kwargs.get("dir_fd") is not None]
+        members = ["workflow.json", "workflow.litegraph.json", "compile-review.json", "manifest.json"]
+        self.assertEqual(lookups, [name for name in members for _ in range(2)])
+
     def test_verification_rejects_secret_like_workflow_even_with_refreshed_digests(self):
         self.export()
         workflow_path = self.output / "workflow.json"
