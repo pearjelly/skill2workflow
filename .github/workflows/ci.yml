@@ -27,6 +27,9 @@ jobs:
             os: ubuntu-24.04
           - python-version: "3.14"
             os: ubuntu-latest
+          - python-version: "3.14"
+            shard: 3
+            os: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,7 +49,7 @@ jobs:
           COVERAGE_FILE: ${{ runner.temp }}/branch-coverage
         run: |
           python -m pip install '.[otel,oidc,postgres]'
-          python scripts/test_suite.py --workers 4 --shard ${{ matrix.shard }} 2 --coverage-file "$COVERAGE_FILE"
+          python scripts/test_suite.py --workers 4 --shard ${{ matrix.shard }} 3 --coverage-file "$COVERAGE_FILE"
           python -m coverage combine "${{ runner.temp }}"
           mv "$COVERAGE_FILE" "$COVERAGE_FILE.${{ matrix.shard }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -92,6 +95,7 @@ jobs:
         run: |
           test -s "${{ runner.temp }}/shards/branch-coverage.1"
           test -s "${{ runner.temp }}/shards/branch-coverage.2"
+          test -s "${{ runner.temp }}/shards/branch-coverage.3"
           python -m coverage combine "${{ runner.temp }}/shards"
           python -m coverage json -o "${{ runner.temp }}/branches.json"
           python scripts/refactor_gates.py --coverage "${{ runner.temp }}/branches.json"

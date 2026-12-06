@@ -92,18 +92,25 @@ class ContinuousIntegrationContractTests(TestCase):
         self.assertEqual(job["runs-on"], "${{ matrix.os }}")
         steps = commands(job)
         self.assertEqual(matrix["shard"], [1, 2])
+        self.assertEqual([(row["python-version"], row["shard"]) for row in matrix["include"] if "shard" in row],
+                         [("3.14", 3)])
         for name in ("test_suite.py", "--shard", "compileall -q src/skill2workflow", "--require-hashes",
                      "secret_hygiene.py", "observability_rules_smoke.py", "observability_dashboard_smoke.py"):
             self.assertIn(name, steps)
         for script in ("service_boundary_smoke.py", "security_boundary_smoke.py", "observability_smoke.py"):
             self.assertNotIn(script, steps)
         modules = discovered_modules()
-        shards = [select_shard(modules, index, 2) for index in matrix["shard"]]
-        for module in ("tests.test_service", "tests.test_telemetry"):
-            self.assertEqual(sum(module in shard for shard in shards), 1)
+        for total in (2, 3):
+            shards = [select_shard(modules, index, total) for index in range(1, total + 1)]
+            self.assertEqual(sum(map(len, shards)), len(modules))
+            self.assertEqual(set().union(*shards), modules.keys())
+        self.assertIn('--shard ${{ matrix.shard }} 3 --coverage-file "$COVERAGE_FILE"', steps)
         coverage = workflow("ci.yml")["jobs"]["branch-coverage"]
         self.assertEqual(coverage["needs"], "test")
-        self.assertIn("refactor_gates.py --coverage", commands(coverage))
+        verification = commands(coverage)
+        for index in range(1, 4):
+            self.assertIn(f'shards/branch-coverage.{index}"', verification)
+        self.assertIn("refactor_gates.py --coverage", verification)
 
     def test_deployment_and_installed_qualification(self):
         jobs = workflow("ci.yml")["jobs"]
