@@ -59,6 +59,98 @@ def _backup_readiness(state, *options):
 
 
 class StateBackupTests(StateWorkspaceTestCase):
+    def test_offline_workspace_backup_round_trips_file_backed_state(self):
+        from skill2workflow.cli import main
+        from skill2workflow.schedules import LocalScheduleRunner
+
+        for split in (False, True):
+            with self.subTest(split=split):
+                source = self.root / f"state-{split}"
+                backups = self.root / f"backups-{split}"
+                backups.mkdir(mode=0o700)
+                backup, standard = backups / "complete", backups / "default"
+                destination = self.root / f"restored-{split}"
+                if split:
+                    _populate_state(source)
+                else:
+                    with closing(LocalControlPlane(source)) as control:
+                        control.publish_workflow(_workflow())
+                runner = LocalScheduleRunner(source)
+                for key, date, enabled in (("done", "2000", True), ("later", "2099", True), (".", "2000", False)):
+                    runner.add_schedule({"schedule": {"id": key, "workflow_id": "workflow_backup", "version": "0.1.0",
+                                                      "enabled": enabled, "run_at": f"{date}-01-01T00:00:00Z"},
+                                         "trigger": {"input": {"test_value": "workspace-backup-test"}}})
+                runner.run_due("2001-01-01T00:00:00Z")
+                (source / "connectors.json").write_bytes(b"[]\n")
+                (source / "operator-token").write_text("unrelated fixture")
+                original = {path.relative_to(source): path.read_bytes() for path in (source / "schedules").glob("*.json")}
+                original[Path("connectors.json")] = b"[]\n"
+                linked = source / "schedules" / "later.json"
+                external = self.root / f"external-{split}.json"
+                linked.rename(external)
+                linked.symlink_to(external)
+                output, error = StringIO(), StringIO()
+                with redirect_stdout(output), redirect_stderr(error):
+                    status = main(["state", "backup", "--include-workspace-files", "--state-dir", str(source),
+                                   "--output-dir", str(backup)])
+                self.assertEqual((status, error.getvalue()), (0, ""))
+                created = json.loads(output.getvalue())
+                self.assertEqual(created["schema_version"], "skill2workflow-state-backup-0.2.0")
+                self.assertEqual((created["local_schedule_count"], created["connector_inventory"]), (3, True))
+                self.assertNotIn("workspace-backup-test", output.getvalue())
+                self.assertEqual(verify_state_backup(backup), {**created, "status": "valid"})
+                self.assertEqual(restore_state_backup(backup, destination), {**created, "status": "restored"})
+                self.assertTrue(linked.is_symlink())
+                self.assertEqual(external.read_bytes(), original[Path("schedules/later.json")])
+                for member, content in original.items():
+                    for root in (backup, destination):
+                        path = root / member
+                        self.assertEqual(path.read_bytes(), content)
+                        self.assertFalse(path.is_symlink())
+                        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertFalse((destination / "operator-token").exists())
+                reopened = LocalScheduleRunner(destination)
+                self.assertEqual(reopened.list_schedules(), runner.list_schedules())
+                self.assertEqual(reopened.control_plane.list_connectors(), [])
+                self.assertEqual([item["schedule"]["id"] for item in reopened.list_due_schedules("2100-01-01T00:00:00Z")],
+                                 ["later"])
+                self.assertEqual(create_state_backup(source, standard)["schema_version"], BACKUP_SCHEMA_VERSION)
+                self.assertFalse((standard / "schedules").exists())
+                self.assertFalse((standard / "connectors.json").exists())
+                self.assertEqual({row["name"]: row["status"] for row in list_state_backups(backups)["backups"]},
+                                 {"complete": "valid", "default": "valid"})
+
+    def test_complete_backup_refuses_online_capture_and_invalid_resigned_members(self):
+        from skill2workflow.schedules import LocalScheduleRunner
+
+        source, backup, destination = (self.root / name for name in ("state", "backup", "restore"))
+        with closing(LocalControlPlane(source)) as control:
+            control.publish_workflow(_workflow())
+        runner = LocalScheduleRunner(source)
+        runner.add_schedule({"schedule": {"id": "later", "workflow_id": "workflow_backup", "version": "0.1.0",
+                                          "run_at": "2099-01-01T00:00:00Z"}})
+        with self.assertRaisesRegex(ValueError, "offline"):
+            create_state_backup(source, backup, online=True, include_workspace_files=True)
+        self.assertFalse(backup.exists())
+        create_state_backup(source, backup, include_workspace_files=True)
+        manifest_path = backup / "manifest.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        self.assertFalse(manifest["connector_inventory"])
+        manifest_path.write_text(json.dumps({**manifest, "local_schedule_count": 0}))
+        with self.assertRaisesRegex(ValueError, "schedule count"):
+            verify_state_backup(backup)
+        entry = next(row for row in manifest["files"] if row["kind"] == "schedule")
+        member = backup / entry["path"]
+        schedule = json.loads(member.read_bytes())
+        schedule["schedule"]["id"] = "other"
+        changed = json.dumps(schedule).encode()
+        member.write_bytes(changed)
+        entry.update(size_bytes=len(changed), sha256=hashlib.sha256(changed).hexdigest())
+        manifest_path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "schedule document identity mismatch"):
+            restore_state_backup(backup, destination)
+        self.assertFalse(destination.exists())
+
     def test_published_backup_does_not_remove_a_new_user_of_its_old_staging_name(self):
         source, output = self.root / "state", self.root / "backup"
         _populate_state(source)

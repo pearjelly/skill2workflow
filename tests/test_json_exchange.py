@@ -5,10 +5,11 @@ import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from skill2workflow.cli import main
 from skill2workflow.control_plane import LocalControlPlane
-from skill2workflow.schedules import LocalScheduleStore, RecurringScheduleStore
+from skill2workflow.schedules import LocalScheduleRunner, LocalScheduleStore, RecurringScheduleStore
 from tests.test_service import _approval_workflow
 
 
@@ -57,6 +58,50 @@ class StateExchangeTests(TestCase):
             with self.assertRaises(ValueError):
                 import_json(exchange, rejected)
             self.assertFalse(rejected.exists())
+
+    def test_export_keeps_one_shot_schedule_and_execution_at_the_same_checkpoint(self):
+        from skill2workflow.persistence import json_exchange
+        with TemporaryDirectory() as tmp:
+            source, exchange, restored = (Path(tmp) / name for name in ("source", "exchange", "restored"))
+            runner = LocalScheduleRunner(source)
+            runner.control_plane.publish_workflow(_approval_workflow())
+            due = "2027-01-01T12:00:00Z"
+            schedule = runner.add_schedule({"schedule": {"id": "once", "workflow_id": "workflow_service_approval",
+                                                         "version": "0.1.0", "run_at": due}})
+            tables = json_exchange._tables
+
+            def dispatch_after_database_snapshot(db):
+                # The export is enumerating its sealed database. Commit real work on the live source.
+                self.assertEqual(runner.run_due(due)["count"], 1)
+                return tables(db)
+
+            with patch.object(json_exchange, "_tables", dispatch_after_database_snapshot):
+                json_exchange.export_json(source, exchange)
+            self.assertEqual(runner.get_schedule("once")["schedule"]["status"], "completed")
+            json_exchange.import_json(exchange, restored)
+            reopened = LocalScheduleRunner(restored)
+            self.assertEqual(reopened.control_plane.list_runs(), [])
+            self.assertEqual(reopened.get_schedule("once"), schedule)
+            self.assertEqual(reopened.run_due(due)["count"], 1)
+            self.assertEqual(len(reopened.control_plane.list_runs()), 1)
+
+    def test_export_refuses_a_linked_schedule_without_installing_a_partial_exchange(self):
+        from skill2workflow.persistence import json_exchange
+        with TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "source", Path(tmp) / "export"
+            runner = LocalScheduleRunner(source)
+            schedule = runner.add_schedule({"schedule": {"id": "once", "workflow_id": "review",
+                                                         "version": "1", "run_at": "2027-01-01T12:00:00Z"}})
+            path = source / "schedules" / "once.json"
+            target = Path(tmp) / "linked.json"
+            path.rename(target)
+            path.symlink_to(target)
+            self.assertEqual(runner.get_schedule("once"), schedule)
+            with self.assertRaises((ValueError, OSError)):
+                json_exchange.export_json(source, output)
+            self.assertFalse(output.exists())
+            self.assertTrue(path.is_symlink())
+            self.assertEqual(json.loads(target.read_bytes()), schedule)
 
     def test_legacy_document_directory_imports_to_a_new_workspace(self):
         from skill2workflow.persistence.json_exchange import import_json

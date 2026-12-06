@@ -697,6 +697,7 @@ DECLARATIONS = (
     command('backup', 'Create a verified offline backup of self-hosted SQLite state',
         REQUIRED_STATE_DIR, OUTPUT_DIR_FLAG,
         flag('--online', 'Snapshot a running unified SQLite database'),
+        flag('--include-workspace-files', 'Include offline local schedules and connector inventory'),
         operation=local('backup', 'create_state_backup', 'state_dir', 'output_dir'),
     ),
     command('backup-readiness', 'Check local SQLite backup readiness without starting the service',

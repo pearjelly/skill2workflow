@@ -1,6 +1,8 @@
 import io
 import json
 import sqlite3
+import subprocess
+import sys
 from scripts.skill2workflow_testing.service import linear_workflow
 from contextlib import closing
 from datetime import datetime, timezone
@@ -10,7 +12,10 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from tests.support.smoke import check_workspace_smoke
+from tests.support.sqlite import before_query
 from tests.support.state import cancellation_workflow
+from tests.support.storage_layout import split_layout
+from skill2workflow._sqlite_access import sqlite_connection
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.schedules import RecurringScheduleStore
 from skill2workflow.telemetry import (
@@ -21,6 +26,51 @@ from skill2workflow.telemetry import (
 
 
 class RuntimeTelemetryTests(TestCase):
+    def test_scrape_observes_one_commit_across_workflow_and_run_counts(self):
+        with TemporaryDirectory() as tmp, closing(LocalControlPlane(Path(tmp))) as control:
+            control.publish_workflow(_workflow())
+            control.run_published_workflow("workflow_private_customer_48392", "0.1.0")
+            RecurringScheduleStore(Path(tmp))
+            telemetry = RuntimeTelemetry(Path(tmp))
+            render = dict(service_status="ready", ready=True, scheduler_lease_owned=False)
+
+            def reclassify():
+                # A separate process owns the WAL writer, including on macOS
+                # builds that cannot safely mix SQLite open modes in-process.
+                subprocess.run([sys.executable, "-c", """
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("update workflow_versions set status='deprecated'")
+    db.execute("update runs set status='interrupted'")
+""", str(control.store.db_path)], check=True, timeout=5)
+
+            mid_read = before_query(sqlite_connection, "from runs group by status", reclassify)
+            with patch("skill2workflow.telemetry.sqlite_connection", mid_read):
+                before = telemetry.render(**render)
+            after = telemetry.render(**render)
+
+            self.assertIn('skill2workflow_workflows{status="published"} 1', before)
+            self.assertIn('skill2workflow_runs{status="completed"} 1', before)
+            self.assertIn('skill2workflow_workflows{status="deprecated"} 1', after)
+            self.assertIn('skill2workflow_runs{status="interrupted"} 1', after)
+
+    def test_split_workspace_reports_all_three_physical_stores(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            split_layout(root)
+            with closing(LocalControlPlane(root)) as control:
+                control.publish_workflow(_workflow())
+                control.run_published_workflow("workflow_private_customer_48392", "0.1.0")
+                RecurringScheduleStore(root).add(_schedule())
+                aggregate = RuntimeTelemetry(root).aggregate(
+                    service_status="ready", ready=True, scheduler_lease_owned=False,
+                )
+            self.assertEqual(aggregate["workflow_status_counts"]["published"], 1)
+            self.assertEqual(aggregate["run_status_counts"]["completed"], 1)
+            self.assertGreater(aggregate["audit_event_count"], 0)
+            self.assertEqual(aggregate["recurring_schedule_count"], 1)
+            self.assertFalse((root / "state.sqlite3").exists())
+
     def test_recurring_dispatch_mode_is_independent_of_readiness_and_lease(self):
         with TemporaryDirectory() as tmp:
             state_dir = Path(tmp)

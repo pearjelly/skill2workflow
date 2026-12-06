@@ -28,6 +28,7 @@ from .state_layout import runtime_database
 from ._sqlite_access import SQLiteRuntimeConnections, sqlite_connection, sqlite_mode_guard
 from .control_plane import LocalControlPlane
 from .domain import recurring
+from .domain.recurring import MAX_SCHEDULE_FILE_BYTES as MAX_SCHEDULE_FILE_BYTES
 from .scheduler import calendar_fields
 from .triggers import (
     MAX_IDEMPOTENCY_KEY_BYTES, normalize_trigger_input, trigger_request_fingerprint,
@@ -62,12 +63,6 @@ DISPATCH_REVIEW_OUTCOMES = frozenset(
 )
 MAX_DISPATCH_REVIEW_OUTCOME_BYTES = 32
 MAX_DISPATCH_REVIEW_TIMESTAMP_BYTES = 64
-# One-shot files are local state, but every operator/read path still needs a
-# finite parser boundary.  The trigger input itself is capped at 1 MiB; this
-# larger envelope leaves room for the schedule metadata and canonical JSON
-# while keeping malformed files from becoming an unbounded allocation.
-MAX_SCHEDULE_FILE_BYTES = 2 * 1024 * 1024
-
 Schedule = Dict[str, object]
 ScheduleRunResult = Dict[str, object]
 

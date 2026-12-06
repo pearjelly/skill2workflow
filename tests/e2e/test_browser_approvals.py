@@ -49,6 +49,7 @@ class BrowserApprovalTests(TestCase):
                                 quorum={"approvers": ["alice", "bob"], "required": 2},
                                 form_schema={"type": "object", "properties": {
                                     "ticket": {"type": "string"}, "amount": {"type": "integer"},
+                                    "empty_text": {"type": "string"}, "untouched": {"type": "string"},
                                     "optional": {"type": "null"}, "accepted": {"type": "boolean"},
                                     "items": {"type": "array", "items": {"type": "object", "properties": {
                                         "units": {"type": "integer"}, "meta": {"type": "object"}},
@@ -77,4 +78,6 @@ class BrowserApprovalTests(TestCase):
                 self.assertEqual(form["items"], [{"units": 2, "meta": {"confirmed": True}}])
                 self.assertIs(form["optional"], None)
                 self.assertIs(form["accepted"], False)
+                self.assertNotIn("untouched", form)
+            self.assertEqual(votes["alice"]["form"]["empty_text"], "")
             self.assertEqual(math.copysign(1, votes["bob"]["form"]["extra"]), -1)

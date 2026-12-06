@@ -20,7 +20,8 @@ from .domain.retention import (BACKUP_POLICY, MAX_BACKUP_LIST_ITEMS, normalize, 
                                BACKUP_RETENTION_POLICY_SCHEMA_VERSION as BACKUP_RETENTION_POLICY_SCHEMA_VERSION)
 from .domain.backup import (
     BACKUP_SCHEMA_VERSION, BACKUP_LIST_SCHEMA_VERSION, BACKUP_RETENTION_PLAN_SCHEMA_VERSION,
-    BackupManifest, LocalBackupInventory, LocalBackupPlan, workflow_artifact_path,
+    WORKSPACE_BACKUP_SCHEMA_VERSION, WORKSPACE_MEMBER_KINDS, BackupManifest, WorkspaceBackupManifest,
+    LocalBackupInventory, LocalBackupPlan, workflow_artifact_path,
 )
 from .domain.inventory import BackupInventory, BackupPage
 from .domain.operations import BackupPlanCounts, BackupRetentionPlan
@@ -192,14 +193,18 @@ def create_state_backup(
     state_dir: Path,
     output_dir: Path,
     now_epoch: float = None,
-    *, online: bool = False,
+    *, online: bool = False, include_workspace_files: bool = False,
 ) -> Dict[str, object]:
-    """Create one verified owner-only snapshot while all SQLite writers are locked."""
+    """Create a verified SQLite snapshot, optionally including offline workspace files."""
 
-    return _create_state_backup(state_dir, output_dir, now_epoch, online=online)
+    return _create_state_backup(state_dir, output_dir, now_epoch, online=online,
+                                include_workspace_files=include_workspace_files)
 
 
-def _create_state_backup(state_dir, output_dir, now_epoch=None, *, online=False, capture_locked=None):
+def _create_state_backup(state_dir, output_dir, now_epoch=None, *, online=False, capture_locked=None,
+                         include_workspace_files=False, follow_schedule_links=True):
+    if online and include_workspace_files:
+        raise ValueError("workspace file backup requires an offline SQLite workspace")
     source, source_layout, source_databases = _backup_source(state_dir)
     if online and source_layout != CURRENT_STATE_LAYOUT_VERSION:
         raise ValueError("online backup requires a unified SQLite state layout")
@@ -243,6 +248,10 @@ def _create_state_backup(state_dir, output_dir, now_epoch=None, *, online=False,
             if source_layout in VERSIONED_LAYOUTS:
                 _write_private_member(staging, STATE_LAYOUT_MARKER, read_state_layout_marker_bytes(source / STATE_LAYOUT_MARKER))
                 members[STATE_LAYOUT_MARKER] = "state_layout"
+            if include_workspace_files:
+                from .persistence.json_exchange import copy_workspace_files
+                members.update(copy_workspace_files(source, staging, preserve_bytes=True,
+                                                    follow_schedule_links=follow_schedule_links))
             if capture_locked is not None:
                 capture_locked()
             for database, identity in source_databases.items():
@@ -262,6 +271,10 @@ def _create_state_backup(state_dir, output_dir, now_epoch=None, *, online=False,
             "scheduler_database_synthesized": scheduler_synthesized,
             "files": entries,
         }
+        if include_workspace_files:
+            manifest.update(schema_version=WORKSPACE_BACKUP_SCHEMA_VERSION,
+                            local_schedule_count=sum(kind == "schedule" for kind in members.values()),
+                            connector_inventory="connectors.json" in members)
         _write_backup_manifest(staging / "manifest.json", manifest)
         report = _state_summary("created", _verify_backup_directory(staging))
     return report
@@ -661,7 +674,7 @@ def _declared_members(manifest):
     if len(declared) != len(members):
         raise ValueError("backup manifest contains duplicate paths")
     layout = manifest["state_layout_version"]
-    paths = {kind: set() for kind in ("sqlite", "state_layout", "workflow_artifact")}
+    paths = {kind: set() for kind in ("sqlite", "state_layout", "workflow_artifact", *WORKSPACE_MEMBER_KINDS)}
     for entry in members:
         paths[entry["kind"]].add(entry["path"])
     if paths["sqlite"] != set(database_names(layout)):
@@ -846,8 +859,20 @@ def _backup_member_digest(backup, relative, size):
 
 
 def _verify_backup_member(backup: Path, relative: PurePosixPath, entry: Dict[str, object]) -> None:
-    if _backup_member_digest(backup, relative, entry["size_bytes"]) != entry["sha256"]:
+    kind = entry["kind"]
+    raw = None
+    if kind in WORKSPACE_MEMBER_KINDS:
+        raw = bytearray()
+        _stream_backup_member(backup, relative, entry["size_bytes"], raw.extend)
+        actual = hashlib.sha256(raw).hexdigest()
+    else:
+        actual = _backup_member_digest(backup, relative, entry["size_bytes"])
+    if actual != entry["sha256"]:
         raise ValueError(f"backup file checksum mismatch: {relative}")
+    if raw is not None:
+        from .persistence.json_exchange import validate_workspace_file
+        key = relative.name.removesuffix(".json") if kind == "schedule" else relative.name
+        validate_workspace_file(kind, key, raw)
 
 
 def _copy_backup_member(backup: Path, relative: PurePosixPath, size: int, target: Path) -> None:
@@ -1167,7 +1192,10 @@ def _parse_backup_manifest(payload: bytes) -> Dict[str, object]:
         raise ValueError(
             "backup manifest must be valid UTF-8 JSON with unique keys and integer numbers"
         ) from error
-    BackupManifest.check(manifest)
+    if isinstance(manifest, dict) and manifest.get("schema_version") == WORKSPACE_BACKUP_SCHEMA_VERSION:
+        WorkspaceBackupManifest.check(manifest)
+    else:
+        BackupManifest.check(manifest)
     return manifest
 
 
@@ -1184,5 +1212,7 @@ def _backup_inventory_summary(manifest):
 def _state_summary(status, manifest):
     summary = _backup_inventory_summary(manifest)
     del summary["created_at"]
-    return {**summary, "status": status,
-            **{key: manifest[key] for key in ("schema_version", "database_count", "scheduler_database_synthesized")}}
+    fields = ("schema_version", "database_count", "scheduler_database_synthesized")
+    if manifest["schema_version"] == WORKSPACE_BACKUP_SCHEMA_VERSION:
+        fields += ("local_schedule_count", "connector_inventory")
+    return {**summary, "status": status, **{key: manifest[key] for key in fields}}

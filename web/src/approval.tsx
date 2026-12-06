@@ -1,5 +1,5 @@
 import { useAction } from "./use-action";
-import { useState } from "preact/hooks";
+import { useRef, useState } from "preact/hooks";
 import { message, objectRequest, request, ServiceReplyError, type GateVote, type Job, type PublishedTopology } from "./client";
 import { useReads } from "./use-reads";
 import { Select } from "./select";
@@ -25,7 +25,8 @@ export function Approval({
   onDecided(): void;
 }) {
   const schema = node.form_schema as Schema | undefined;
-  const [fields, setFields] = useState<Record<string, string>>(Object.create(null));
+  // The browser owns caret and keystrokes. null identifies the raw JSON editor, never a schema key.
+  const fields = useRef(new Map<string | null, string>());
   const { busy, error, setError, perform } = useAction();
   const [job, setJob] = useState<Job | null>(null);
   const [attempted, setAttempted] = useState(false);
@@ -40,12 +41,14 @@ export function Approval({
     });
   });
   function formText(requireFields: boolean) {
+    if (raw !== null) return fields.current.get(null) ?? raw;
     const pairs: string[] = [];
     for (const [key, field] of Object.entries(schema?.properties || {})) {
-      if (!Object.hasOwn(fields, key) || (fields[key] === "" && field.type !== "string")) {
+      const text = fields.current.get(key);
+      if (text === undefined || (text === "" && field.type !== "string")) {
         if (requireFields && schema?.required?.includes(key)) throw Error("Complete the required field " + key + ".");
       } else {
-        const value = field.type === "string" ? JSON.stringify(fields[key]) : fields[key];
+        const value = field.type === "string" ? JSON.stringify(text) : text;
         pairs.push(JSON.stringify(key) + ":" + value);
       }
     }
@@ -58,7 +61,7 @@ export function Approval({
       const path = "/api/v1/runs/" + encodeURIComponent(runId) + "/resume?wait_ms=3000";
       const guard = { approved, expected_waiting_sequence: sequence };
       type Receipt = Job | { approved: boolean; run_id: string };
-      const pending = schema ? objectRequest<Receipt>(path, guard, "form", raw ?? formText(true))
+      const pending = schema ? objectRequest<Receipt>(path, guard, "form", formText(true))
                              : request<Receipt>(path, guard);
       setAttempted(true);
       const receipt = await pending;
@@ -101,9 +104,13 @@ export function Approval({
       {error ? <p role="alert">{error} <button onClick={onDecided}>Refresh run</button></p> : <p>{notice}</p>}
     </section>;
   }
+  function rememberInput(event: Event) {
+    const field = event.target as HTMLInputElement;
+    fields.current.set(field.dataset.approvalField ?? null, field.value);
+  }
+  const locked = busy || attempted || !!job;
   return (
-    <form
-      class="studio-approval"
+    <form class="studio-approval" onInput={rememberInput} onChange={rememberInput}
       onSubmit={(e) => {
         e.preventDefault();
         decide((e.submitter as HTMLButtonElement)?.value !== "reject");
@@ -111,10 +118,10 @@ export function Approval({
     >
       <h3>{node.title}</h3>
       {progress}
-      {schema && raw === null && <button type="button" disabled={busy || attempted}
+      {schema && raw === null && <button type="button" disabled={locked}
         onClick={() => setRaw(formText(false))}>Edit form as JSON</button>}
-      {raw !== null && <label>Approval form JSON<textarea value={raw} disabled={busy || attempted}
-        onInput={(event) => setRaw(event.currentTarget.value)} /></label>}
+      {raw !== null && <label>Approval form JSON<textarea defaultValue={fields.current.get(null) ?? raw}
+        disabled={locked} /></label>}
       {raw === null && Object.entries(schema?.properties || {}).map(([key, field]) => {
         const options =
           field.type === "boolean"
@@ -124,54 +131,22 @@ export function Approval({
               );
         const common = {
           "aria-label": field.title || key,
-          value: Object.hasOwn(fields, key) ? fields[key] : "",
+          "data-approval-field": key,
+          defaultValue: fields.current.get(key) ?? "",
           required: field.type !== "string" && schema?.required?.includes(key),
-          disabled: busy || attempted || !!job,
+          disabled: locked,
         };
-        const change = (value: string) =>
-          setFields({ ...fields, [key]: value });
-        return (
-          <label key={key}>
-            {field.title || key}
-            {options ? (
-              <Select {...common} placeholder="Choose" options={options} change={change} />
-            ) : ["object", "array"].includes(field.type || "") ? (
-              <textarea
-                {...common}
-                onInput={(e) => change(e.currentTarget.value)}
-              />
-            ) : ["integer", "number"].includes(field.type || "") ? (
-              <input
-                {...common}
-                type="number"
-                step={field.type === "integer" ? "1" : "any"}
-                onInput={(e) => change(e.currentTarget.value)}
-              />
-            ) : (
-              <input
-                {...common}
-                type="text"
-                onInput={(e) => change(e.currentTarget.value)}
-              />
-            )}
-          </label>
-        );
+        const numeric = field.type === "integer" || field.type === "number";
+        return <label key={key}>{field.title || key}
+          {options ? <Select {...common} placeholder="Choose" options={options} />
+            : field.type === "object" || field.type === "array" ? <textarea {...common} />
+            : numeric ? <input {...common} type="number" step={field.type === "integer" ? "1" : "any"} />
+            : <input {...common} type="text" />}
+        </label>;
       })}
       <div class="studio-viewbar">
-        <button
-          disabled={busy || attempted || !!job}
-          type="submit"
-          value="approve"
-        >
-          Approve
-        </button>
-        <button
-          disabled={busy || attempted || !!job}
-          type="submit"
-          value="reject"
-        >
-          Reject
-        </button>
+        {["Approve", "Reject"].map(label => <button key={label} disabled={locked}
+          type="submit" value={label.toLowerCase()}>{label}</button>)}
       </div>
       {job && (
         <p>

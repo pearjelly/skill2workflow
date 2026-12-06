@@ -11,6 +11,8 @@ from ..triggers import MAX_IDEMPOTENCY_KEY_BYTES
 INTERVAL_VERSION = "skill2workflow-schedule-0.2.0"
 CALENDAR_VERSION = "skill2workflow-schedule-0.3.0"
 MAX_PREFIX = MAX_IDEMPOTENCY_KEY_BYTES - len(":2000-01-01T00:00:00+00:00")
+# A one-shot's 1 MiB input limit leaves room for definition metadata and JSON encoding.
+MAX_SCHEDULE_FILE_BYTES = 2 * 1024 * 1024
 KEY_PATTERN = "^[A-Za-z0-9_.:-]+$"
 DEFAULT_KEY = [{"if": {"properties": {"trigger": {"not": {"required": ["idempotency_key_prefix"]}}}},
                 "then": {"properties": {"schedule": {"properties": {"id": {"maxLength": MAX_PREFIX,

@@ -13,6 +13,18 @@ skill2workflow backup-verify --backup-dir /var/backups/skill2workflow/snapshot
 
 The snapshot includes committed WAL frames. Its own registry determines which immutable artifacts to copy. Scheduler leases are cleared in the copy before verification. The published database can be read independently of the source WAL and shared-memory files.
 
+## Offline backup with workspace files
+
+For an offline workspace with local one-shot schedules or a connector inventory, include both in the same verified backup.
+
+```bash
+skill2workflow state backup --include-workspace-files \
+  --state-dir /var/lib/skill2workflow --output-dir /var/backups/skill2workflow/workspace
+skill2workflow backup-verify --backup-dir /var/backups/skill2workflow/workspace
+```
+
+This option uses the [0.2.0 backup manifest](../schemas/state-backup-manifest-0.2.0.schema.json). It records the number of schedule files and whether `connectors.json` existed. An empty connector inventory stays empty when restored. A schedule link to a regular file becomes a separate owner-only file in the backup and the restored workspace. Stop the service and local writers before capturing these files. Use the current verifier and restore command for this format. Both commands also accept existing 0.1.0 backups.
+
 ## Before Taking A Backup
 
 Stop the service gracefully and wait for the process to exit. Do not rely on traffic removal alone: the scheduler heartbeat remains a writer while the process is alive.
@@ -189,7 +201,7 @@ backup boundary.
 
 ## Backup Contents
 
-The backup contains only:
+The default 0.1.0 backup contains:
 
 - `control.sqlite3`: published version registry and compact audit events;
 - `runs.sqlite3`: durable run state, run events, and the additive cancellation request ledger when present;
@@ -230,7 +242,7 @@ see [`published-artifact-read-boundary.md`](published-artifact-read-boundary.md)
 
 Scheduler lease rows are cleared in the snapshot. Durable dispatch claims are preserved; after restore, the scheduler applies its normal stale-claim `uncertain` recovery semantics. A recognized legacy `v0.1.0` source without `scheduler.sqlite3` is still backed up safely: the manifest sets `scheduler_database_synthesized: true` and the snapshot contains a new empty scheduler database while the source remains untouched.
 
-Service configuration, Bearer token files, mounted credential directories, unrelated state-directory files, local JSON schedules, and legacy JSON/JSONL state are not copied. In particular, credentials are not included. Back up and restore external secrets through the operator's secret manager, then rotate them according to policy.
+The default 0.1.0 format covers the SQLite state and registered workflow artifacts. Use the [offline workspace file option](#offline-backup-with-workspace-files) to include local one-shot schedules and `connectors.json`. Service configuration, Bearer token files, mounted credential directories, unrelated state files and legacy JSON runtime state remain outside the backup boundary. Back up and restore external secrets through the operator's secret manager, then rotate them according to policy.
 
 ## Restore
 

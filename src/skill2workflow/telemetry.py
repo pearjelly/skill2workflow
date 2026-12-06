@@ -12,7 +12,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Optional, TextIO
 
-from .state_layout import runtime_database
+from .domain.inventory import DispatchCounts, RunCounts, WorkflowCounts
+from .persistence.windows import read_snapshot, status_counts
+from .state_layout import database_names, inspect_state_layout
 from ._sqlite_access import sqlite_connection
 from .storage import count_due_workflow_deadlines
 from .service_routes import HTTP_ROUTE_LABELS as _ROUTES
@@ -22,18 +24,6 @@ TELEMETRY_EVENT_SCHEMA_VERSION = "skill2workflow-operational-event-0.1.0"
 _SERVICE = "skill2workflow"
 _LATENCY_BOUNDS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 5)
 _STATUS_CLASSES = ("2xx", "4xx", "5xx")
-_WORKFLOW_STATUSES = ("published", "deprecated", "other")
-_RUN_STATUSES = (
-    "created",
-    "running",
-    "waiting",
-    "completed",
-    "failed",
-    "cancelled",
-    "interrupted",
-    "other",
-)
-_DISPATCH_STATUSES = ("claimed", "completed", "failed", "skipped", "uncertain", "other")
 _LIFECYCLE_STATUSES = {"starting", "ready", "draining", "stopped"}
 _METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
 
@@ -155,15 +145,30 @@ class RuntimeTelemetry:
         versioned support-bundle aggregate contract remains stable.
         """
 
-        workflow_counts = self._grouped_counts(
-            "control.sqlite3", "workflow_versions", "status", _WORKFLOW_STATUSES
-        )
-        run_counts = self._grouped_counts("runs.sqlite3", "runs", "status", _RUN_STATUSES)
-        dispatch_counts = self._grouped_counts(
-            "scheduler.sqlite3", "schedule_dispatches", "status", _DISPATCH_STATUSES
-        )
-        audit_count = self._table_count("control.sqlite3", "audit_events")
-        schedule_count = self._table_count("scheduler.sqlite3", "recurring_schedules")
+        return self._collect(service_status, ready, scheduler_lease_owned, deadlines=False)
+
+    def _collect(self, service_status, ready, scheduler_lease_owned, *, deadlines):
+        # A unified workspace has one read transaction for the whole scrape.
+        # Old split workspaces have independent files, opened one at a time.
+        files = (None,) if self.backend is not None else database_names(inspect_state_layout(self.state_dir))
+        unified = len(files) == 1
+        due = None
+        for name in files:
+            if name is None:
+                source = self.backend.connection()
+            else:
+                source = sqlite_connection((self.state_dir / name).resolve(), mode="ro")
+            with source as db, read_snapshot(db):
+                if unified or name == "control.sqlite3":
+                    workflows = status_counts(db, "workflow_versions", buckets=WorkflowCounts.model_fields)
+                    audits = db.execute("select count(*) from audit_events").fetchone()[0]
+                if unified or name == "runs.sqlite3":
+                    runs = status_counts(db, "runs", buckets=RunCounts.model_fields)
+                    if deadlines:
+                        due = count_due_workflow_deadlines(db, self._now().isoformat())
+                if unified or name == "scheduler.sqlite3":
+                    dispatches = status_counts(db, "schedule_dispatches", buckets=DispatchCounts.model_fields)
+                    schedules = db.execute("select count(*) from recurring_schedules").fetchone()[0]
         with self._lock:
             http_counts = dict(self._http_counts)
 
@@ -182,86 +187,51 @@ class RuntimeTelemetry:
             "uptime_seconds": round(
                 max(0.0, float(self._monotonic()) - float(self._started_at)), 3
             ),
-            "workflow_status_counts": workflow_counts,
-            "run_status_counts": run_counts,
-            "dispatch_status_counts": dispatch_counts,
-            "audit_event_count": audit_count,
-            "recurring_schedule_count": schedule_count,
+            "workflow_status_counts": workflows,
+            "run_status_counts": runs,
+            "dispatch_status_counts": dispatches,
+            "audit_event_count": int(audits),
+            "recurring_schedule_count": int(schedules),
             "http_requests": http_requests,
+            **({"due_deadlines": due} if deadlines else {}),
         }
 
     def render(self, *, service_status: str, ready: bool, scheduler_lease_owned: bool,
                recurring_dispatch_enabled: bool = True) -> str:
-        aggregate = self.aggregate(
-            service_status=service_status,
-            ready=ready,
-            scheduler_lease_owned=scheduler_lease_owned,
-        )
-        workflow_counts = aggregate["workflow_status_counts"]
-        run_counts = aggregate["run_status_counts"]
-        dispatch_counts = aggregate["dispatch_status_counts"]
-        audit_count = aggregate["audit_event_count"]
-        schedule_count = aggregate["recurring_schedule_count"]
-        uptime = aggregate["uptime_seconds"]
-        lifecycle = aggregate["service_status"]
-        http_requests = aggregate["http_requests"]
-        inflight_requests = self.inflight_requests()
-        inflight_scheduler_dispatches = self.inflight_scheduler_dispatches()
-        with self._connection("runs.sqlite3") as connection:
-            due_deadlines = count_due_workflow_deadlines(connection, self._now().isoformat())
-        lines = [
-            "# HELP skill2workflow_service_ready Whether the service is ready to accept workflow traffic.",
-            "# TYPE skill2workflow_service_ready gauge",
-            f"skill2workflow_service_ready {int(bool(ready))}",
-            "# HELP skill2workflow_scheduler_lease_owned Whether this process owns the scheduler lease.",
-            "# TYPE skill2workflow_scheduler_lease_owned gauge",
-            f"skill2workflow_scheduler_lease_owned {int(bool(scheduler_lease_owned))}",
-            "# HELP skill2workflow_recurring_dispatch_enabled Whether this process is configured to dispatch recurring schedules.",
-            "# TYPE skill2workflow_recurring_dispatch_enabled gauge",
-            f"skill2workflow_recurring_dispatch_enabled {int(bool(recurring_dispatch_enabled))}",
-            "# HELP skill2workflow_service_uptime_seconds Monotonic process uptime in seconds.",
-            "# TYPE skill2workflow_service_uptime_seconds gauge",
-            f"skill2workflow_service_uptime_seconds {uptime:.3f}",
-            "# HELP skill2workflow_service_inflight_requests Number of admitted non-metrics requests currently in flight.",
-            "# TYPE skill2workflow_service_inflight_requests gauge",
-            f"skill2workflow_service_inflight_requests {inflight_requests}",
-            "# HELP skill2workflow_scheduler_dispatch_inflight Number of admitted recurring scheduler dispatches currently in flight.",
-            "# TYPE skill2workflow_scheduler_dispatch_inflight gauge",
-            f"skill2workflow_scheduler_dispatch_inflight {inflight_scheduler_dispatches}",
-            "# HELP skill2workflow_workflow_deadline_sweep_age_seconds Seconds since the last successful local deadline sweep or startup.",
-            "# TYPE skill2workflow_workflow_deadline_sweep_age_seconds gauge",
-            f"skill2workflow_workflow_deadline_sweep_age_seconds {self.workflow_deadline_sweep_age_seconds():.3f}",
-            "# HELP skill2workflow_service_state Current service lifecycle state.",
-            "# TYPE skill2workflow_service_state gauge",
-        ]
+        counts = self._collect(service_status, ready, scheduler_lease_owned, deadlines=True)
+        lines = []
+
+        def gauge(key, description, value):
+            name = "skill2workflow_" + key
+            lines.extend((f"# HELP {name} {description}", f"# TYPE {name} gauge", f"{name} {value}"))
+
+        gauge("service_ready", "Whether the service is ready to accept workflow traffic.", int(bool(ready)))
+        gauge("scheduler_lease_owned", "Whether this process owns the scheduler lease.", int(bool(scheduler_lease_owned)))
+        gauge("recurring_dispatch_enabled", "Whether this process is configured to dispatch recurring schedules.",
+              int(bool(recurring_dispatch_enabled)))
+        gauge("service_uptime_seconds", "Monotonic process uptime in seconds.", f"{counts['uptime_seconds']:.3f}")
+        gauge("service_inflight_requests", "Number of admitted non-metrics requests currently in flight.",
+              self.inflight_requests())
+        gauge("scheduler_dispatch_inflight", "Number of admitted recurring scheduler dispatches currently in flight.",
+              self.inflight_scheduler_dispatches())
+        gauge("workflow_deadline_sweep_age_seconds", "Seconds since the last successful local deadline sweep or startup.",
+              f"{self.workflow_deadline_sweep_age_seconds():.3f}")
+        lines.extend(("# HELP skill2workflow_service_state Current service lifecycle state.",
+                      "# TYPE skill2workflow_service_state gauge"))
         lines.extend(self._histogram())
         for status in ("starting", "ready", "draining", "stopped", "unknown"):
-            lines.append(f'skill2workflow_service_state{{status="{status}"}} {int(status == lifecycle)}')
-        if due_deadlines is not None:
-            lines.extend([
-                "# HELP skill2workflow_workflow_deadline_due_runs Due waiting runs, capped at one sweep batch plus one.",
-                "# TYPE skill2workflow_workflow_deadline_due_runs gauge",
-                f"skill2workflow_workflow_deadline_due_runs {due_deadlines}",
-            ])
-        lines.extend(self._status_metric("skill2workflow_workflows", workflow_counts))
-        lines.extend(self._status_metric("skill2workflow_runs", run_counts))
-        lines.extend(
-            [
-                "# HELP skill2workflow_audit_events Persisted audit event count.",
-                "# TYPE skill2workflow_audit_events gauge",
-                f"skill2workflow_audit_events {audit_count}",
-                "# HELP skill2workflow_recurring_schedules Persisted recurring schedule count.",
-                "# TYPE skill2workflow_recurring_schedules gauge",
-                f"skill2workflow_recurring_schedules {schedule_count}",
-            ]
-        )
-        lines.extend(self._status_metric("skill2workflow_schedule_dispatches", dispatch_counts))
-        lines.extend(
-            [
-                "# HELP skill2workflow_http_requests_total HTTP requests by fixed route and status class.",
-                "# TYPE skill2workflow_http_requests_total counter",
-            ]
-        )
+            lines.append(f'skill2workflow_service_state{{status="{status}"}} {int(status == counts["service_status"])}')
+        if counts["due_deadlines"] is not None:
+            gauge("workflow_deadline_due_runs", "Due waiting runs, capped at one sweep batch plus one.",
+                  counts["due_deadlines"])
+        lines.extend(self._status_metric("skill2workflow_workflows", counts["workflow_status_counts"]))
+        lines.extend(self._status_metric("skill2workflow_runs", counts["run_status_counts"]))
+        gauge("audit_events", "Persisted audit event count.", counts["audit_event_count"])
+        gauge("recurring_schedules", "Persisted recurring schedule count.", counts["recurring_schedule_count"])
+        lines.extend(self._status_metric("skill2workflow_schedule_dispatches", counts["dispatch_status_counts"]))
+        lines.extend(("# HELP skill2workflow_http_requests_total HTTP requests by fixed route and status class.",
+                      "# TYPE skill2workflow_http_requests_total counter"))
+        http_requests = counts["http_requests"]
         for route in _ROUTES:
             for status_class in _STATUS_CLASSES:
                 lines.append(
@@ -270,29 +240,6 @@ class RuntimeTelemetry:
                     f"{http_requests[route][status_class]}"
                 )
         return "\n".join(lines) + "\n"
-
-    def _table_count(self, database: str, table: str) -> int:
-        with self._connection(database) as connection:
-            row = connection.execute(f"select count(*) from {table}").fetchone()
-        return int(row[0])
-
-    def _grouped_counts(self, database: str, table: str, column: str, statuses):
-        counts = {status: 0 for status in statuses}
-        with self._connection(database) as connection:
-            rows = connection.execute(
-                f"select {column}, count(*) from {table} group by {column}"
-            ).fetchall()
-        for value, count in rows:
-            candidate = str(value)
-            normalized = candidate if candidate in counts and candidate != "other" else "other"
-            counts[normalized] += int(count)
-        return counts
-
-    def _connection(self, database: str):
-        if self.backend is not None:
-            return self.backend.connection()
-        path = runtime_database(self.state_dir, database).resolve()
-        return sqlite_connection(path, mode="ro")
 
     @staticmethod
     def _status_metric(name: str, counts):

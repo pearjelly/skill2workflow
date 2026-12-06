@@ -17,6 +17,11 @@ release; Roadmap loop completion alone does not publish a new version.
   approval. Native model and MCP adapters support operator-configured providers.
   [Execution guide](docs/durable-execution.md) · [Refactor acceptance](docs/architecture-refactor-status.md)
 
+- An offline `state backup --include-workspace-files` includes local one-shot
+  schedules and the connector inventory. Offline retention and JSON export
+  read those files from the same sealed snapshot as the database.
+  [Backup and restore guide](docs/backup-restore.md#offline-backup-with-workspace-files)
+
 - Quickstart can bind a reviewed preview to the exact Skill, compiled workflow,
   business input and workspace settings. A changed preview is refused before
   the workspace is created; matching runs still wait for human approval.

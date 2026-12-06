@@ -127,6 +127,23 @@ class BackupContractTests(TestCase):
         )
         self.assertFalse(schema["additionalProperties"])
 
+    def test_workspace_backup_schema_bounds_members_by_kind(self):
+        from jsonschema import Draft202012Validator
+        from skill2workflow.domain.backup import MAX_CONNECTOR_INVENTORY_BYTES
+        from skill2workflow.schedules import MAX_SCHEDULE_FILE_BYTES
+
+        schema = load_schema("state-backup-manifest-0.2.0.schema.json")
+        self.assertEqual(schema["properties"]["schema_version"]["const"], "skill2workflow-state-backup-0.2.0")
+        validate = Draft202012Validator(schema["properties"]["files"]["items"]).is_valid
+        for kind, path, limit in (("schedule", "schedules/计划.json", MAX_SCHEDULE_FILE_BYTES),
+                                  ("connectors", "connectors.json", MAX_CONNECTOR_INVENTORY_BYTES)):
+            with self.subTest(kind=kind):
+                member = {"path": path, "kind": kind, "size_bytes": limit, "sha256": "0" * 64}
+                self.assertTrue(validate(member))
+                self.assertFalse(validate({**member, "size_bytes": limit + 1}))
+                self.assertFalse(validate({**member, "path": "schedules/../connectors.json"}))
+                self.assertFalse(validate({**member, "path": "state.sqlite3"}))
+
     def test_inventory_schema_matches_bounded_value_free_contract(self):
         schema = load_schema("state-backup-list-0.1.0.schema.json")
         self.assertEqual(schema["properties"]["backups"]["maxItems"], 1000)

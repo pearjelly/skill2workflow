@@ -29,6 +29,7 @@ try {
   await openRun(waitingApprover, bob, runId, "approver");
   const draft = waitingApprover.getByLabel("ticket", { exact: true });
   await draft.fill("unfinished review");
+  await draft.evaluate(field => field.setSelectionRange(3, 9));
   const snapshotRow = await waitingApprover.getByRole("button", { name: runId, exact: true }).elementHandle();
   let refreshedSnapshots = 0;
   waitingApprover.on("request", req => {
@@ -46,6 +47,9 @@ try {
       await filter.fill("no matching runs");
       assert.equal(await page.getByLabel("ticket", { exact: true }).inputValue(), "reviewed");
       await filter.fill("");
+      const cleared = page.getByLabel("empty_text", { exact: true });
+      await cleared.fill("x");
+      await cleared.press("Backspace");
       await page.getByLabel("amount", { exact: true }).fill("9007199254740993");
       await page.getByLabel("items", { exact: true }).fill(items);
       await page.getByLabel("accepted", { exact: true }).selectOption("false");
@@ -53,10 +57,13 @@ try {
     } else {
       // Alice's vote arrives over the live stream while Bob is editing the same gate.
       assert.equal(await draft.inputValue(), "unfinished review");
+      assert.deepEqual(await draft.evaluate(el => [el === document.activeElement, el.selectionStart, el.selectionEnd]),
+        [true, 3, 9]);
       assert.equal(await snapshotRow.evaluate(node => node.isConnected), true);
       assert.equal(refreshedSnapshots, 0);
       await page.getByRole("button", { name: "Edit form as JSON" }).click();
       const form = page.getByLabel("Approval form JSON");
+      assert.deepEqual(JSON.parse(await form.inputValue()), { ticket: "unfinished review" });
       const good = '{"ticket":"reviewed","amount":9007199254740993,"accepted":false,"optional":null,"extra":-0.0,"items":' + items + '}';
       await form.fill(good.replace('"units":2', '"units":"invalid"'));
       assert.equal((await approve(page)).status(), 400);

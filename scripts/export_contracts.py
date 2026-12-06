@@ -12,7 +12,7 @@ from scripts.response_schemas import responses
 from skill2workflow.domain.schema import workflow_schema
 from skill2workflow.domain.config import ServiceDocument
 from skill2workflow.domain.recurring import IntervalDefinition, CalendarDefinition
-from skill2workflow.domain.backup import BackupManifest
+from skill2workflow.domain.backup import BackupManifest, WorkspaceBackupManifest
 from skill2workflow.example_skills import EXAMPLE_WORKFLOW_NAMES
 from skill2workflow.state_layout import MARKER
 from skill2workflow.domain.retention import BackupPolicy, LegacyPolicy, CancellationPolicy, CurrentPolicy
@@ -61,10 +61,15 @@ def recurring_schedule_schemas():
     return schemas
 
 
-def backup_schema():
-    schema = BackupManifest.model_json_schema()
-    schema["properties"]["files"]["items"] = schema.pop("$defs")["BackupMember"]
-    return standalone(schema, "state-backup-manifest-0.1.0.schema.json", "skill2workflow self-hosted state backup manifest")
+def backup_schemas():
+    result = {}
+    for version, model in (("0.1.0", BackupManifest), ("0.2.0", WorkspaceBackupManifest)):
+        schema = model.model_json_schema()
+        items = schema["properties"]["files"]["items"]
+        schema["properties"]["files"]["items"] = schema.pop("$defs")[items["$ref"].rsplit("/", 1)[-1]]
+        filename = f"state-backup-manifest-{version}.schema.json"
+        result[filename] = standalone(schema, filename, "skill2workflow self-hosted state backup manifest")
+    return result
 
 
 def service_config_schema():
@@ -97,7 +102,7 @@ def checkout_projections(response_schemas):
     schemas = {SNAPSHOT_SCHEMA: response_schemas[SNAPSHOT_SCHEMA]}
     schemas.update(retention_schemas())
     schemas.update(recurring_schedule_schemas())
-    schemas["state-backup-manifest-0.1.0.schema.json"] = backup_schema()
+    schemas.update(backup_schemas())
     marker_name = "state-layout-marker-0.1.0.schema.json"
     schemas[marker_name] = standalone(MARKER.json_schema(), marker_name, "skill2workflow SQLite state layout marker")
     schemas["service-config-0.2.0.schema.json"] = service_config_schema()

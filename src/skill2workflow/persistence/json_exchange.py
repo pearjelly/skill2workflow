@@ -15,8 +15,8 @@ from ..models import is_local_run_id
 from .._sqlite_access import sqlite_connection
 from .._json_values import reject_constant, unique_json_object
 from ..artifact_io import encode_workflow_artifact, read_workflow_artifact
-from ..backup import create_state_backup, _validate_runtime_state
-from ..domain.backup import workflow_artifact_path
+from ..backup import _create_state_backup, _validate_runtime_state
+from ..domain.backup import MAX_CONNECTOR_INVENTORY_BYTES, workflow_artifact_path
 from ..control_plane import LocalControlPlane, _safe_artifact_reference
 from ..schedules import MAX_SCHEDULE_FILE_BYTES, RecurringScheduleStore, normalize_schedule_definition
 from ..security.safe_io import file_identity, read_stable_regular_file, stable_descriptor
@@ -58,7 +58,7 @@ def export_json(source, destination):
     with _output(source, destination) as (root, stage):
         # Seal all domains while the source is stopped; export the verified copy.
         sealed = stage.parent/"snapshot"
-        create_state_backup(root, sealed)
+        _create_state_backup(root, sealed, include_workspace_files=True, follow_schedule_links=False)
         if not (sealed/UNIFIED_DATABASE).is_file():
             raise ValueError("upgrade the split workspace before JSON export")
         digest = hashlib.sha256()
@@ -78,7 +78,7 @@ def export_json(source, destination):
                 if not _safe_artifact_reference(relative):
                     raise ValueError("invalid workflow artifact reference")
                 write(["artifact", relative, read_workflow_artifact(sealed/relative)])
-            for kind, key, raw in _file_records(root):
+            for kind, key, raw in _file_records(sealed):
                 write([kind, key, json.loads(raw, object_pairs_hook=unique_json_object)])
             sink.write(json.dumps(["end", digest.hexdigest()]).encode()+b"\n")
         (stage/FILE).chmod(0o600)
@@ -224,7 +224,7 @@ def _file_records(root, *, follow_schedule_links=False):
             os.stat(path, dir_fd=directory, follow_symlinks=False)
         except FileNotFoundError:
             return
-        raw = read_stable_regular_file(path, dir_fd=directory, label="connector inventory", max_bytes=MAX_LINE,
+        raw = read_stable_regular_file(path, dir_fd=directory, label="connector inventory", max_bytes=MAX_CONNECTOR_INVENTORY_BYTES,
                                        oversized_message="connector inventory exceeds size limit", owner_only=False)
         yield "connectors", "connectors.json", raw
 
@@ -236,41 +236,56 @@ def _finite_float(token):
     return value
 
 
-def copy_workspace_files(root, stage, *, preserve_bytes=False):
+def _decode_workspace_file(kind, raw):
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json_object,
+                          parse_float=_finite_float, parse_constant=reject_constant)
+    except (ValueError, RecursionError):
+        raise ValueError(f"invalid {kind} document") from None
+
+
+def validate_workspace_file(kind, key, raw):
+    _workspace_value(kind, key, _decode_workspace_file(kind, raw))
+
+
+def copy_workspace_files(root, stage, *, preserve_bytes=False, follow_schedule_links=True):
     """Restore local schedules and connector inventory into a private staging directory.
 
     Byte-preserving SQLite copies materialize supported one-shot links. JSON
     interchange reads plain files and writes their normalized representations.
     """
-    for kind, key, raw in _file_records(root, follow_schedule_links=preserve_bytes):
-        if preserve_bytes:
-            # Runtime readers open persisted JSON as UTF-8. Parse once and check
-            # finite values because copying the original skips the JSON encoder.
-            try:
-                document = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json_object,
-                                      parse_float=_finite_float, parse_constant=reject_constant)
-            except (ValueError, RecursionError):
-                raise ValueError(f"invalid {kind} document") from None
-        else:
-            document = json.loads(raw, object_pairs_hook=unique_json_object)
-        _restore_file(stage, kind, key, document, raw=raw if preserve_bytes else None)
+    members = {}
+    follow_links = preserve_bytes and follow_schedule_links
+    for kind, key, raw in _file_records(root, follow_schedule_links=follow_links):
+        document = (_decode_workspace_file(kind, raw) if preserve_bytes else
+                    json.loads(raw, object_pairs_hook=unique_json_object))
+        path = _restore_file(stage, kind, key, document, raw=raw if preserve_bytes else None)
+        members[path.relative_to(stage).as_posix()] = kind
+    return members
 
 
-def _restore_file(stage, kind, key, document, *, raw=None):
+def _workspace_value(kind, key, document):
     if kind == "schedule":
         document = normalize_schedule_definition(document, persisted=True)
         if document["schedule"]["id"] != key:
             raise ValueError("schedule document identity mismatch")
+    elif kind != "connectors" or key != "connectors.json" or not isinstance(document, list):
+        raise ValueError("invalid connector inventory")
+    return document
+
+
+def _restore_file(stage, kind, key, document, *, raw=None):
+    document = _workspace_value(kind, key, document)
+    if kind == "schedule":
         directory = stage / "schedules"
         directory.mkdir(mode=0o700, exist_ok=True)
         path = directory / (key + ".json")
-    elif key == "connectors.json" and isinstance(document, list):
-        path = stage / key
     else:
-        raise ValueError("invalid connector inventory")
+        path = stage / key
     with path.open("xb") as output:
         output.write(raw if raw is not None else json.dumps(document, ensure_ascii=False, allow_nan=False).encode())
     path.chmod(0o600)
+    return path
 
 
 def _restore_legacy(root, stage, control):

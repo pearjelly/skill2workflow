@@ -1,30 +1,46 @@
 """Shape of a verified SQLite backup and its portable members."""
 from pathlib import PurePosixPath
 import re
-from typing import Annotated, Literal, get_args
+from typing import Annotated, ClassVar, Literal, get_args
 
 from pydantic import Field, ValidationError, model_validator
 
 from .api import APIModel
 from .inventory import Backup, BackupInventory, Count, Digest, TruncatedWindow
 from .operations import BackupRetentionPlan
+from .recurring import MAX_SCHEDULE_FILE_BYTES
 from .retention import MAX_BACKUP_LIST_ITEMS, utc_timestamp
 from ..artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from ..state_layout import CURRENT_STATE_LAYOUT_VERSION, LEGACY_STATE_LAYOUT_VERSION, SPLIT_STATE_LAYOUT_VERSION, database_names
 
 
 BACKUP_SCHEMA_VERSION = "skill2workflow-state-backup-0.1.0"
+WORKSPACE_BACKUP_SCHEMA_VERSION = "skill2workflow-state-backup-0.2.0"
+MAX_CONNECTOR_INVENTORY_BYTES = 32 * 1024 * 1024
 BACKUP_LIST_SCHEMA_VERSION = "skill2workflow-state-backup-list-0.1.0"
 BACKUP_RETENTION_PLAN_SCHEMA_VERSION = "skill2workflow-backup-retention-plan-0.1.0"
 Layout = Literal[LEGACY_STATE_LAYOUT_VERSION, SPLIT_STATE_LAYOUT_VERSION, CURRENT_STATE_LAYOUT_VERSION]
 _PATHS = {"sqlite": r"(?:state|control|runs|scheduler)\.sqlite3", "workflow_artifact": r"workflows/[^/\\]+/[^/\\]*\.json",
           "state_layout": r"state-layout\.json"}
-_MEMBER_RULES = {kind: {"path": {"pattern": f"^{pattern}$"}} for kind, pattern in _PATHS.items()}
-_MEMBER_RULES["workflow_artifact"]["size_bytes"] = {"maximum": MAX_WORKFLOW_ARTIFACT_BYTES}
+_LIMITS = {"workflow_artifact": MAX_WORKFLOW_ARTIFACT_BYTES}
+WORKSPACE_MEMBER_KINDS = ("schedule", "connectors")
+_WORKSPACE_PATHS = {**_PATHS, "schedule": r"schedules/(?:[A-Za-z0-9_.-]|[^\x00-\x7f])+\.json",
+                    "connectors": r"connectors\.json"}
+_WORKSPACE_LIMITS = {**_LIMITS, "schedule": MAX_SCHEDULE_FILE_BYTES, "connectors": MAX_CONNECTOR_INVENTORY_BYTES}
 
 
 def _when(field, value, constraints):
     return {"if": {"properties": {field: {"const": value}}}, "then": {"properties": constraints}}
+
+
+def _member_config(paths, limits):
+    rules = []
+    for kind, pattern in paths.items():
+        fields = {"path": {"pattern": f"^{pattern}$"}}
+        if kind in limits:
+            fields["size_bytes"] = {"maximum": limits[kind]}
+        rules.append(_when("kind", kind, fields))
+    return {"json_schema_extra": {"allOf": rules}}
 
 
 def workflow_artifact_path(value):
@@ -39,17 +55,29 @@ class BackupMember(APIModel):
     kind: Literal["sqlite", "workflow_artifact", "state_layout"]
     size_bytes: Count
     sha256: Digest
-    model_config = {"json_schema_extra": {"allOf": [_when("kind", kind, rule) for kind, rule in _MEMBER_RULES.items()]}}
+    member_paths: ClassVar = _PATHS
+    member_limits: ClassVar = _LIMITS
+    model_config = _member_config(_PATHS, _LIMITS)
 
     @model_validator(mode="after")
     def check_member(self):
         if self.kind == "workflow_artifact":
             workflow_artifact_path(self.path)
-            if self.size_bytes > MAX_WORKFLOW_ARTIFACT_BYTES:
-                raise ValueError(f"workflow artifact exceeds {MAX_WORKFLOW_ARTIFACT_BYTES} bytes")
-        elif not re.fullmatch(_PATHS[self.kind], self.path):
+        elif not re.fullmatch(self.member_paths[self.kind], self.path):
             raise ValueError("unsafe backup path")
+        limit = self.member_limits.get(self.kind)
+        if limit is not None and self.size_bytes > limit:
+            label = {"workflow_artifact": "workflow artifact", "schedule": "schedule", "connectors": "connector inventory"}
+            raise ValueError(f"{label[self.kind]} exceeds {limit} bytes")
         return self
+
+
+class WorkspaceBackupMember(BackupMember):
+    path: Annotated[str, Field(pattern="^(?:" + "|".join(_WORKSPACE_PATHS.values()) + ")$")]
+    kind: Literal["sqlite", "workflow_artifact", "state_layout", "schedule", "connectors"]
+    member_paths: ClassVar = _WORKSPACE_PATHS
+    member_limits: ClassVar = _WORKSPACE_LIMITS
+    model_config = _member_config(_WORKSPACE_PATHS, _WORKSPACE_LIMITS)
 
 
 def _layout_rule(layout):
@@ -101,6 +129,21 @@ class BackupManifest(APIModel):
                        "sha256": "backup file sha256 must be a lowercase SHA-256 digest",
                        "size_bytes": "backup file size_bytes must be a non-negative integer"}
             raise ValueError(message.get(field, "backup manifest has an invalid shape")) from None
+
+
+class WorkspaceBackupManifest(BackupManifest):
+    schema_version: Literal[WORKSPACE_BACKUP_SCHEMA_VERSION]
+    files: list[WorkspaceBackupMember] = Field(min_length=2, fail_fast=True)
+    local_schedule_count: Count
+    connector_inventory: bool
+
+    @model_validator(mode="after")
+    def check_workspace(self):
+        if sum(file.kind == "schedule" for file in self.files) != self.local_schedule_count:
+            raise ValueError("backup local schedule count does not match manifest")
+        if sum(file.kind == "connectors" for file in self.files) != self.connector_inventory:
+            raise ValueError("backup connector inventory does not match manifest")
+        return self
 
 
 BackupName = Annotated[str, Field(min_length=1, max_length=255)]
