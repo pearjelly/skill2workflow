@@ -1,13 +1,14 @@
 """A running service arms both durable job sources on the same clock."""
 import asyncio
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
+from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.engine.worker_pool import WorkerPool
 from skill2workflow.service import ServiceScheduleLoop
 from skill2workflow.schedules import LocalScheduleStore
@@ -34,6 +35,31 @@ def pending_schedule():
 
 
 class DispatchTimerTests(IsolatedAsyncioTestCase):
+    async def test_worker_pump_cancellation_wins_a_simultaneous_wake(self):
+        with TemporaryDirectory() as directory, closing(LocalControlPlane(Path(directory))) as control:
+            pool = WorkerPool(control, workers=1)
+            waiting = asyncio.Event()
+            wait = pool._wake.wait
+
+            async def observed_wait():
+                waiting.set()
+                return await wait()
+
+            try:
+                with patch.object(pool._wake, "wait", observed_wait):
+                    await pool.start()
+                    await asyncio.wait_for(waiting.wait(), 2)
+                    pool._wake.set()
+                    pool._pump.cancel()
+                    finished, _ = await asyncio.wait([pool._pump], timeout=2)
+                    self.assertIn(pool._pump, finished)
+                    self.assertTrue(pool._pump.cancelled())
+            finally:
+                try:
+                    await pool.close()
+                except asyncio.CancelledError:
+                    pass
+
     async def test_disarming_only_the_recurring_clock_leaves_the_workflow_timer_live(self):
         await self.check_clock("recurring")
 

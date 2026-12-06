@@ -387,10 +387,13 @@ class WorkerPool:
             delay = heartbeat - loop.time()
             if self._timers:
                 delay = min(delay, self._timers[0][0] - time.time())
+            # Python 3.10 wait_for can discard cancellation when an event wakes
+            # at the same time. Let the timer wake the dispatch task directly.
+            timer = loop.call_later(max(0.0, delay), self._wake.set)
             try:
-                await asyncio.wait_for(self._wake.wait(), max(0.0, delay))
-            except asyncio.TimeoutError:
-                pass
+                await self._wake.wait()
+            finally:
+                timer.cancel()
 
     async def _start_commands(self, capacity):
         jobs = await self._db(self.queue.claim, self.owner, capacity, self.lease_seconds)
