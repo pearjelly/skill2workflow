@@ -1,11 +1,6 @@
-import { useMemo } from "preact/hooks";
-
-export type Row = Record<string, unknown>;
-
-export function text(row: Row, key: string) {
-  const value = row[key];
-  return Array.isArray(value) ? value.join(", ") : String(value ?? "");
-}
+import { useMemo, useRef, useState } from "preact/hooks";
+import { indexRows, type DisplayRow, type Row } from "./record-index";
+export { text, type Row } from "./record-index";
 
 export function RecordFilter({ label, change }: { label: string; change: (value: string) => void }) {
   const publish = (value: string) => change(value.trim().toLowerCase());
@@ -14,25 +9,33 @@ export function RecordFilter({ label, change }: { label: string; change: (value:
     onInput={(e) => { if (!(e as InputEvent).isComposing) publish(e.currentTarget.value); }} />;
 }
 
-export function Rows({ rows, columns, choose, filter }: {
-  rows: readonly Row[];
+export function useRecordFilter(rows: readonly Row[], columns: readonly string[]) {
+  const search = useMemo(() => indexRows(rows, columns), [rows, columns]);
+  const query = useRef("");
+  const [, update] = useState(0);
+  const entries = search(query.current);
+  function change(value: string) {
+    const before = search(query.current);
+    query.current = value;
+    // The uncontrolled input displays every keystroke, including refinements with the same matches.
+    if (search(value) !== before) update(revision => revision + 1);
+  }
+  return { entries, change };
+}
+
+export function Rows({ entries, columns, choose }: {
+  entries: readonly DisplayRow[];
   columns: readonly string[];
   choose: (row: Row) => void;
-  filter: string;
 }) {
-  const index = useMemo(() => rows.map((row, key) => {
-    const values = columns.map(column => text(row, column));
-    return { row, key, values, search: values.map(value => value.toLowerCase()) };
-  }), [rows, columns]);
-  const visible = useMemo(() => filter
-    ? index.filter(entry => entry.search.some(value => value.includes(filter)))
-    : index, [index, filter]);
-  return <table>
+  const select = useRef(choose);
+  select.current = choose;
+  return useMemo(() => <table>
     <thead><tr>{columns.map(key => <th key={key}>{key.replaceAll("_", " ")}</th>)}</tr></thead>
-    <tbody>{visible.map(({ row, key, values }) =>
+    <tbody>{entries.map(({ row, key, values }) =>
       <tr key={key}>{values.map((value, i) =>
-        <td key={columns[i]}>{i ? value : <button onClick={() => choose(row)}>{value || "Details"}</button>}</td>
+        <td key={columns[i]}>{i ? value : <button onClick={() => select.current(row)}>{value || "Details"}</button>}</td>
       )}</tr>
     )}</tbody>
-  </table>;
+  </table>, [entries, columns]);
 }

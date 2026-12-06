@@ -1,7 +1,7 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useMemo, useState } from "preact/hooks";
 import type { Snapshot } from "./client";
 
-import { RecordFilter, Rows, text, type Row } from "./records";
+import { RecordFilter, Rows, text, useRecordFilter, type Row } from "./records";
 const views = {
   runs: ["run_id", "workflow_id", "status", "current_node"],
   workflows: ["workflow_id", "version", "status"],
@@ -61,13 +61,16 @@ export function SnapshotRecords({
   snapshot: Snapshot;
   openRun?: (id: string) => void;
 }) {
-  const [tab, setTab] = useState<Tab>("runs"),
-    [match, setMatch] = useState("");
+  const [tab, setTab] = useState<Tab>("runs");
   const [selected, setSelected] = useState<Row | null>(null);
   useEffect(() => setSelected(null), [snapshot, tab]);
   const columns = views[tab],
     records = snapshot[tab],
     bounds = snapshot.window?.[tab];
+  const { entries, change } = useRecordFilter(records, columns);
+  const summary = useMemo(() => JSON.stringify(
+    { summary: snapshot.summary, insights: snapshot.operator_insights }, null, 2,
+  ), [snapshot]);
   return (
     <section>
       <dl class="studio-stats">
@@ -91,16 +94,12 @@ export function SnapshotRecords({
             {titles[k]}
           </button>
         ))}
-        <RecordFilter label="Filter records" change={setMatch} />
+        <RecordFilter label="Filter records" change={change} />
       </div>
       <details>
         <summary>Summary and operator insights</summary>
         <pre class="studio-json">
-          {JSON.stringify(
-            { summary: snapshot.summary, insights: snapshot.operator_insights },
-            null,
-            2,
-          )}
+          {summary}
         </pre>
       </details>
       {bounds && (
@@ -109,7 +108,7 @@ export function SnapshotRecords({
         </p>
       )}
       <div class="studio-table">
-        <Rows rows={records} columns={columns} filter={match}
+        <Rows entries={entries} columns={columns}
           choose={(row) => tab === "runs" && openRun ? openRun(text(row, "run_id")) : setSelected(row)} />
       </div>
       {selected && (

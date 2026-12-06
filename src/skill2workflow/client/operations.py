@@ -682,7 +682,7 @@ class RecurringDispatchEnabled(ServiceActionError):
 def fetch_workspace_operational_readiness(
     service_url: str, token_file: Path, state_dir: Path, *,
     expected_identity: Optional[tuple[int, int]] = None,
-    require_recurring_dispatch_held: bool = False,
+    require_recurring_dispatch_held: bool = False, expected_storage=None, postgres_audit_config=None,
 ) -> Dict[str, object]:
     """Require a direct loopback service to confirm the configured workspace."""
     import secrets
@@ -700,14 +700,25 @@ def fetch_workspace_operational_readiness(
     request = {"challenge": challenge, "workspace_proof": proof}
     if require_recurring_dispatch_held:
         request["include_recurring_dispatch"] = True
+    if postgres_audit_config is not None:
+        from ..persistence.postgres import configured_audit_target
+        request["audit_proof"] = configured_audit_target(postgres_audit_config, challenge)
     payload = _exchange(service_url, token_file, "workspace_readiness", request)
     model = operations.WorkspaceDispatchReadiness if require_recurring_dispatch_held else operations.WorkspaceReadiness
+    if postgres_audit_config is not None:
+        model = operations.WorkspaceAuditReadiness
     validated_response(payload, model, challenge=challenge)
     report = payload["operational_readiness"]
-    if _workspace_directory_identity(state_dir) != identity:
+    if (_workspace_directory_identity(state_dir) != identity
+            or expected_storage is not None and report["service"]["storage"] != expected_storage):
         raise ServiceActionError(WORKSPACE_READINESS_MISMATCH, status_code=412)
     if require_recurring_dispatch_held and payload["recurring_dispatch"] != "held":
         raise RecurringDispatchEnabled()
+    if postgres_audit_config is not None:
+        evidence = payload["run_audit"]
+        if (report["status"] == "ready") == (evidence["status"] == "not_checked"):
+            raise ServiceActionError("run audit coverage unavailable")
+        return {**report, "run_audit": evidence}
     return report
 
 

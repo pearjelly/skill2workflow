@@ -143,7 +143,8 @@ def assess_go_live(
     try:
         if configured_instance:
             operational = fetch_workspace_operational_readiness(
-                service_url, auth_token_file, config.state_dir, expected_identity=workspace_identity,
+                service_url, auth_token_file, config.state_dir, expected_identity=workspace_identity, expected_storage=config.storage,
+                **({"postgres_audit_config": config} if require_clean_run_audit and config.storage == "postgres" else {}),
                 **({"require_recurring_dispatch_held": True} if require_recurring_dispatch_held else {}),
             )
             report["configured_instance"]["status"] = "matched"
@@ -175,9 +176,12 @@ def assess_go_live(
         return finish("not_ready")
     if require_clean_run_audit:
         try:
-            report["run_audit"] = scan_live_run_audit(config.state_dir, expected_identity=workspace_identity)
+            report["run_audit"] = (operational["run_audit"] if config.storage == "postgres"
+                                   else scan_live_run_audit(config.state_dir, expected_identity=workspace_identity))
         except Exception:
             report["run_audit"] = _run_audit_not_observed("unavailable")
+            return finish("unavailable")
+        if report["run_audit"]["status"] == "unavailable":
             return finish("unavailable")
         if report["run_audit"]["status"] != "clean":
             return finish("not_ready")
@@ -235,7 +239,7 @@ def render_go_live_text(result: Dict[str, object]) -> str:
         stage("Run audit coverage", result["run_audit"], {
             "attention": "Review run audit differences before returning traffic. Do not replay work from the scan result.",
             "incomplete": "Coverage exceeded the live check limit. Keep traffic off and review a stopped copy with audit-consistency --scan.",
-            "unavailable": "Check the configured SQLite state and keep traffic off. Retry only on a stable workspace.",
+            "unavailable": "Check access to the configured run and audit store and keep traffic off. Retry only on a stable workspace.",
         })
     if "configured_instance" not in result:
         lines.append("NOTE  The local configuration and service address are checked independently; no workspace match is verified.")

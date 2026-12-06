@@ -40,6 +40,34 @@ class SQLiteRuntimeTests(TestCase):
                 with store._connection() as nested:
                     self.assertIsNot(db, nested)
 
+    def test_competing_wal_initializers_can_finish_without_retrying_other_io_errors(self):
+        from skill2workflow._sqlite_access import SQLiteRuntimeConnections, _RuntimeConnection
+        execute = _RuntimeConnection.execute
+        for message in ("database is locked", "disk I/O error"):
+            with self.subTest(message=message), TemporaryDirectory() as directory:
+                attempts = []
+                def racing_open(connection, query, *args, attempts=attempts, message=message):
+                    if query.lower() == "pragma journal_mode=wal":
+                        attempts.append(query)
+                        if len(attempts) == 1:
+                            raise sqlite3.OperationalError(message)
+                    return execute(connection, query, *args)
+
+                pool = SQLiteRuntimeConnections(Path(directory) / "state.sqlite3")
+                with patch.object(_RuntimeConnection, "execute", racing_open), patch(
+                    "skill2workflow._sqlite_access._needs_mode_isolation", return_value=False
+                ):
+                    if message == "database is locked":
+                        with pool.connection() as db:
+                            self.assertEqual(db.execute("pragma journal_mode").fetchone(), ("wal",))
+                            self.assertEqual(db.execute("pragma busy_timeout").fetchone(), (5000,))
+                        self.assertEqual(len(attempts), 2)
+                    else:
+                        with self.assertRaisesRegex(sqlite3.OperationalError, "disk I/O"), pool.connection():
+                            pass
+                        self.assertEqual(len(attempts), 1)
+                pool.close()
+
     def test_pool_release_closes_idle_connections_on_other_live_threads(self):
         with TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as worker:
             store = SqliteRunStore(Path(directory))

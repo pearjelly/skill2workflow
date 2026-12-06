@@ -79,7 +79,7 @@ def review_http_target(request: object) -> Tuple[Optional[str], str]:
         return "invalid_url", ""
 
 
-def http_review_document(workflow: dict) -> dict:
+def http_review_document(workflow: dict, *, omitted_only=False) -> dict:
     """Allow the read-only profile to diagnose malformed request fields itself.
 
     Validate all other DSL fields and graph semantics normally. The report
@@ -94,7 +94,7 @@ def http_review_document(workflow: dict) -> dict:
     for node in nodes:
         binding = node.get("connector") if isinstance(node, dict) else None
         if (isinstance(binding, dict) and node.get("type") == "tool_call"
-                and binding.get("id") in ("http", "http_assert")):
+                and binding.get("id") in ("http", "http_assert") and (not omitted_only or "request" not in binding)):
             request = binding.get("request")
             review = request if isinstance(request, dict) else {}
             malformed = [key for key, kind in (("url", str), ("method", str), ("headers", dict))

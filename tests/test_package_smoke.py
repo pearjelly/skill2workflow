@@ -13,6 +13,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from scripts import package_smoke
+from tests.support.cli import invoke_cli
 from tests.wheel_source_fixtures import seed_wheel_sources
 from scripts.package_smoke import (
     REQUIRED_CONSOLE_COMMANDS,
@@ -23,6 +24,14 @@ from scripts.package_smoke import (
 
 
 class PackageSmokeTests(TestCase):
+    def test_release_evidence_distinguishes_booleans_in_arrays_and_requires_named_fields(self):
+        matches = package_smoke._matches_evidence
+        self.assertFalse(matches({"counts": [True]}, {"counts": [1]}))
+        self.assertTrue(matches({"counts": [1.0]}, {"counts": [1]}))
+        self.assertFalse(matches({"count": 1, "extra": True}, {"count": 1}))
+        self.assertTrue(matches({"run": {"count": 1, "detail": "value"}}, {"run": {"count": 1}}, exact=False))
+        self.assertFalse(matches({"run": {}}, {"run": {"field": None}}, exact=False))
+
     def test_installed_contract_partitions_cover_each_selected_case_once(self):
         from tests.compat.installed import cases
         complete = [t.id() for t in cases("runtime")]
@@ -228,7 +237,7 @@ class PackageSmokeTests(TestCase):
             schema.write_text("{}", encoding="utf-8")
             fixture = repo / "examples" / "workflows" / "approval-flow.workflow.json"
             fixture.parent.mkdir(parents=True)
-            fixture.write_text("{}", encoding="utf-8")
+            fixture.write_bytes((Path(__file__).resolve().parents[1] / fixture.relative_to(repo)).read_bytes())
             skill_fixture = repo / "examples" / "skills" / "approval-flow" / "SKILL.md"
             skill_fixture.parent.mkdir(parents=True)
             skill_fixture.write_text("## Checklist\n\n1. Review draft\n", encoding="utf-8")
@@ -245,7 +254,8 @@ class PackageSmokeTests(TestCase):
                     binary_dir = Path(target) / ("Scripts" if os.name == "nt" else "bin")
                     binary_dir.mkdir(parents=True)
                     (binary_dir / ("python.exe" if os.name == "nt" else "python")).touch()
-                    (binary_dir / ("skill2workflow.exe" if os.name == "nt" else "skill2workflow")).touch()
+                    console = binary_dir / ("skill2workflow.exe" if os.name == "nt" else "skill2workflow")
+                    console.touch(mode=0o755)
 
             def fake_run(command, cwd):
                 command = [str(value) for value in command]
@@ -288,324 +298,27 @@ class PackageSmokeTests(TestCase):
                     )
                 if command[-1:] == ["--version"]:
                     return "skill2workflow 0.1.0\n"
-                if "service-init" in command:
-                    bootstrap_root = Path(command[command.index("--root") + 1])
-                    secret_path = bootstrap_root / "secrets" / "ingress-token"
-                    config_path = bootstrap_root / "config" / "service.json"
-                    state_path = bootstrap_root / "state"
-                    credential_path = bootstrap_root / "secrets" / "connectors"
-                    secret_path.parent.mkdir(parents=True)
-                    config_path.parent.mkdir(parents=True)
-                    state_path.mkdir(parents=True)
-                    credential_path.mkdir(parents=True)
-                    secret_path.write_text("s" * 48 + "\n", encoding="utf-8")
-                    config_path.write_text(
-                        json.dumps(
-                            {
-                                "schema_version": "skill2workflow-service-0.2.0",
-                                "service": {"host": "127.0.0.1", "port": 0},
-                                "runtime": {
-                                    "state_dir": str(state_path),
-                                    "storage": "sqlite",
-                                },
-                                "auth": {
-                                    "provider": "bearer_token_file",
-                                    "token_file": str(secret_path),
-                                },
-                                "credentials": {
-                                    "provider": "directory",
-                                    "directory": str(credential_path),
-                                },
-                            }
-                        ),
-                        encoding="utf-8",
-                    )
-                    return json.dumps(
-                        {
-                            "status": "initialized",
-                            "config_file": str(config_path),
-                            "token_file": str(secret_path),
-                            "state_dir": str(state_path),
-                            "credential_directory": str(credential_path),
-                        }
-                    )
-                if "service-doctor" in command:
-                    if "--format" in command and command[command.index("--format") + 1] == "text":
-                        return "Service pre-start checks: READY\nThe listener check does not reserve the port.\n"
-                    return json.dumps(
-                        {
-                            "schema_version": "skill2workflow-service-doctor-result-0.1.0",
-                            "status": "ready",
-                            "checks": [
-                                {"id": check_id, "status": "passed", "code": "ready"}
-                                for check_id in (
-                                    "config",
-                                    "auth",
-                                    "credentials",
-                                    "state",
-                                    "bind",
-                                )
-                            ],
-                        }
-                    )
-                if "service-token-rotate" in command and "--help" not in command:
-                    config_path = Path(command[command.index("--config") + 1])
-                    config = json.loads(config_path.read_text(encoding="utf-8"))
-                    secret_path = Path(config["auth"]["token_file"])
-                    secret_path.write_text("r" * 48 + "\n", encoding="utf-8")
-                    return json.dumps(
-                        {
-                            "schema_version": "skill2workflow-service-token-rotation-result-0.1.0",
-                            "status": "rotated",
-                            "token_file": str(secret_path),
-                        }
-                    )
-                if "systemd-unit" in command:
-                    output_path = Path(command[command.index("--output") + 1])
-                    config_path = Path(command[command.index("--config") + 1])
-                    config = json.loads(config_path.read_text(encoding="utf-8"))
-                    output_path.write_text(
-                        "StandardOutput=journal\nProtectSystem=strict\n"
-                        f"ReadWritePaths={config['runtime']['state_dir']}\n",
-                        encoding="utf-8",
-                    )
-                    output_path.chmod(0o644)
-                    return json.dumps(
-                        {"status": "written", "unit_name": output_path.name}
-                    )
-                if "authoring-export" in command:
-                    output_dir = Path(command[command.index("--output-dir") + 1])
-                    output_dir.mkdir()
-                    for filename in (
-                        "workflow.json",
-                        "workflow.litegraph.json",
-                        "compile-review.json",
-                        "manifest.json",
-                    ):
-                        (output_dir / filename).write_text("{}", encoding="utf-8")
-                    return json.dumps(
-                        {
-                            "schema_version": "skill2workflow-authoring-artifacts-result-0.1.0",
-                            "status": "created",
-                            "valid": True,
-                            "files": [
-                                "workflow.json",
-                                "workflow.litegraph.json",
-                                "compile-review.json",
-                                "manifest.json",
-                            ],
-                        }
-                    )
-                if "authoring-verify" in command:
-                    return json.dumps(
-                        {
-                            "schema_version": (
-                                "skill2workflow-authoring-artifacts-verification-0.1.0"
-                            ),
-                            "valid": True,
-                            "files": 4,
-                            "errors": [],
-                        }
-                    )
-                if "authoring-repair" in command:
-                    output_dir = Path(command[3])
-                    backup_dir = Path(command[command.index("--backup-dir") + 1])
-                    if "--dry-run" in command:
-                        return json.dumps(
-                            {
-                                "schema_version": (
-                                    "skill2workflow-authoring-artifacts-repair-preflight-0.1.0"
-                                ),
-                                "status": "ready",
-                                "valid": True,
-                                "previous_valid": True,
-                            }
-                        )
-                    output_dir.rename(backup_dir)
-                    output_dir.mkdir()
-                    for filename in (
-                        "workflow.json",
-                        "workflow.litegraph.json",
-                        "compile-review.json",
-                        "manifest.json",
-                    ):
-                        (output_dir / filename).write_text("{}", encoding="utf-8")
-                    return json.dumps(
-                        {
-                            "schema_version": (
-                                "skill2workflow-authoring-artifacts-repair-result-0.1.0"
-                            ),
-                            "status": "repaired",
-                            "valid": True,
-                            "previous_valid": False,
-                        }
-                    )
-                if "authoring-bundle" in command:
-                    output_path = Path(command[command.index("--output") + 1])
-                    output_path.write_bytes(b"bundle")
-                    return json.dumps(
-                        {
-                            "schema_version": (
-                                "skill2workflow-workflow-bundle-verification-0.1.0"
-                            ),
-                            "status": "created",
-                            "valid": True,
-                        }
-                    )
-                if "authoring-publish" in command:
-                    state_dir = Path(command[command.index("--state-dir") + 1])
-                    state_dir.mkdir(parents=True, exist_ok=True)
-                    return json.dumps(
-                        {
-                            "workflow_id": "workflow_demo",
-                            "version": "0.1.0",
-                            "status": "published",
-                        }
-                    )
-                if "compile" in command:
-                    output_path = Path(command[command.index("--output") + 1])
-                    output_path.write_text("{}", encoding="utf-8")
-                    return json.dumps(
-                        {
-                            "schema_version": "skill2workflow-skill-compile-review-0.1.0",
-                            "ordered_step_count": 1,
-                            "executable_node_count": 1,
-                            "human_gate_count": 0,
-                            "verification_node_count": 0,
-                            "hard_gate_count": 0,
-                            "notices": [
-                                "human_gate_not_inferred",
-                                "verification_not_inferred",
-                            ],
-                        }
-                    )
-                if "validate" in command:
-                    return '{"valid": true}\n'
-                if "bundle-create" in command:
-                    output_path = Path(command[command.index("--output") + 1])
-                    output_path.write_bytes(b"bundle")
-                    return json.dumps(
-                        {
-                            "schema_version": "skill2workflow-workflow-bundle-verification-0.1.0",
-                            "status": "created",
-                            "valid": True,
-                        }
-                    )
-                if "bundle-verify" in command:
-                    return json.dumps(
-                        {
-                            "schema_version": "skill2workflow-workflow-bundle-verification-0.1.0",
-                            "valid": True,
-                            "errors": [],
-                        }
-                    )
-                if "bundle-publish" in command:
-                    return json.dumps(
-                        {
-                            "workflow_id": "workflow_demo",
-                            "version": "0.1.0",
-                            "status": "published",
-                        }
-                    )
-                if "bundle-diff" in command:
-                    return json.dumps(
-                        {
-                            "schema_version": "skill2workflow-workflow-bundle-diff-0.1.0",
-                            "workflow_id": "workflow_demo",
-                            "changed": False,
-                            "changes": {"sections": []},
-                        }
-                    )
-                if "bundle-preflight" in command:
-                    return json.dumps(
-                        {
-                            "schema_version": "skill2workflow-workflow-preflight-0.1.0",
-                            "ready": True,
-                            "safety": {"side_effect_free": True},
-                        }
-                    )
-                if "audit-evidence-verify" in command:
-                    return json.dumps(
-                        {
-                            "schema_version": "skill2workflow-audit-evidence-verification-0.1.0",
-                            "valid": True,
-                            "event_count": 3,
-                            "truncated": False,
-                            "head_digest": "a" * 64,
-                        }
-                    )
-                if "audit-evidence" in command:
-                    output_path = Path(command[command.index("--output") + 1])
-                    output_path.parent.mkdir(parents=True, exist_ok=True)
-                    output_path.write_text("{}", encoding="utf-8")
-                    return json.dumps(
-                        {
-                            "output": str(output_path),
-                            "event_count": 3,
-                            "truncated": False,
-                            "head_digest": "a" * 64,
-                        }
-                    )
-                if "bundle-run" in command:
-                    if "--summary" in command:
-                        return json.dumps(
-                            {
-                                "schema_version": "skill2workflow-workflow-bundle-summary-0.1.0",
-                                "run_id": "run_bundle_summary",
-                                "workflow_id": "workflow_demo",
-                                "workflow_version": "0.1.0",
-                                "status": "waiting",
-                                "current_node": "approval",
-                                "event_count": 3,
-                                "node_result_count": 1,
-                                "bundle_run": {
-                                    "bundle_verified": True,
-                                    "side_effects_authorized": False,
-                                    "bundle_sha256": "a" * 64,
-                                },
-                            }
-                        )
-                    return json.dumps(
-                        {
-                            "run_id": "run_bundle",
-                            "workflow_id": "workflow_demo",
-                            "status": "waiting",
-                        }
-                    )
+                if Path(command[0]).stem == "skill2workflow":
+                    # The fixture isolates build and installation. Exercise the real CLI for each artifact journey.
+                    reply = invoke_cli(*command[1:])
+                    self.assertEqual(reply.status, 0, f"{command[1]}: {reply.stderr}")
+                    return reply.stdout
                 return "ok\n"
 
-            with patch("scripts.package_smoke.venv.EnvBuilder", FakeEnvBuilder), patch(
-                "scripts.package_smoke._run", side_effect=fake_run
-            ), patch(
-                "scripts.package_smoke._qualify_installed_sqlite_probe", return_value=True,
-            ), patch(
-                "scripts.package_smoke._qualify_installed_backup_uri_paths", return_value=True,
-            ), patch(
-                "scripts.package_smoke._qualify_installed_audit_snapshot", return_value=True,
-            ), patch(
-                "scripts.package_smoke._qualify_live_snapshot",
-                return_value=True,
-            ) as qualify_live_snapshot, patch(
-                "scripts.package_smoke._qualify_installed_ui",
-                return_value=True,
-            ) as qualify_installed_ui, patch(
-                "scripts.package_smoke._qualify_installed_skill_compiles",
-                return_value=True,
-            ) as qualify_installed_skill_compiles, patch(
-                "scripts.package_smoke._qualify_installed_skill_read_boundary", return_value=True,
-            ), patch("scripts.package_smoke._run_offline_pip", side_effect=fake_run), patch.multiple(
-                "scripts.package_smoke",
-                _qualify_installed_ui_cursor_boundary=lambda *args: True,
-                _qualify_installed_http_execution_boundary=lambda *args: True,
-                _qualify_installed_release_preflight=lambda *args: True,
-                _qualify_installed_skill_comment_boundary=lambda *args: True,
-            ), patch(
-                "scripts.package_smoke._qualify_installed_trigger_recovery_boundary", return_value=True,
-            ), patch(
-                "scripts.package_smoke._qualify_installed_http_assertions", return_value=True,
-            ) as qualify_installed_http_assertions, patch(
-                "scripts.package_smoke._qualify_installed_skill_http_actions", return_value=True,
-            ) as qualify_installed_skill_http_actions:
+            checks = (
+                "sqlite_probe", "backup_uri_paths", "audit_snapshot", "ui", "skill_compiles",
+                "skill_read_boundary", "ui_cursor_boundary", "http_execution_boundary", "release_preflight",
+                "skill_comment_boundary", "trigger_recovery_boundary", "http_assertions", "skill_http_actions",
+                "quickstart_inputs", "draft_input_ui", "ui_static", "skill_compile_recovery", "skill_versions",
+                "preflight_inputs",
+            )
+            with ExitStack() as stack:
+                for target in ("_run", "_run_offline_pip"):
+                    stack.enter_context(patch.object(package_smoke, target, side_effect=fake_run))
+                stack.enter_context(patch.object(package_smoke.venv, "EnvBuilder", FakeEnvBuilder))
+                probes = {name: stack.enter_context(patch.object(package_smoke, "_qualify_installed_" + name, return_value=True))
+                          for name in checks}
+                live_snapshot = stack.enter_context(patch.object(package_smoke, "_qualify_live_snapshot", return_value=True))
                 with patch.dict(payload, {"skill2workflow/removed.py": b"# previous build"}):
                     with self.assertRaisesRegex(RuntimeError, "inventory differs from checkout"):
                         run_package_smoke(repo, work)
@@ -613,18 +326,8 @@ class PackageSmokeTests(TestCase):
                 self.assertFalse(any("install" in cmd and "--no-index" in cmd for cmd, _ in commands))
                 commands.clear()
                 builders.clear()
-                with ExitStack() as stack:
-                    def mock_check(name):
-                        return stack.enter_context(patch.object(package_smoke, name, return_value=True))
-
-                    qualify_quickstart_inputs = mock_check('_qualify_installed_quickstart_inputs')
-                    qualify_draft_input = mock_check('_qualify_installed_draft_input_ui')
-                    qualify_ui_static = mock_check('_qualify_installed_ui_static')
-                    qualify_compile_recovery = mock_check('_qualify_installed_skill_compile_recovery')
-                    qualify_skill_versions = mock_check('_qualify_installed_skill_versions')
-                    qualify_preflight_inputs = mock_check('_qualify_installed_preflight_inputs')
-                    progress = stack.enter_context(redirect_stderr(StringIO()))
-                    result = run_package_smoke(repo, work, stage_progress=True)
+                progress = stack.enter_context(redirect_stderr(StringIO()))
+                result = run_package_smoke(repo, work, stage_progress=True)
 
         lines = progress.getvalue().splitlines()
         self.assertEqual([line.rsplit(' ', 1)[-1] for line in lines], [
@@ -642,18 +345,20 @@ class PackageSmokeTests(TestCase):
         self.assertNotIn("-e", flattened)
         self.assertIn("wheel", flattened)
         self.assertEqual(result["install_mode"], "wheel")
-        self.assertTrue(result["isolated_from_source"])
-        self.assertTrue(result["version_matches_metadata"])
-        self.assertTrue(result["service_bootstrap_status"])
-        self.assertTrue(result["service_token_rotation_status"])
-        self.assertTrue(result["service_doctor_status"])
-        self.assertTrue(result["sqlite_lock_probe_status"])
-        self.assertTrue(result["sqlite_literal_path_status"])
-        self.assertTrue(result["audit_snapshot_status"])
-        self.assertTrue(result["systemd_unit_status"])
-        self.assertTrue(result["live_snapshot_status"])
-        self.assertTrue(result["release_manifest_status"])
-        self.assertTrue(result["release_sbom_status"])
+        for outcome in (
+            "isolated_from_source", "version_matches_metadata", "service_bootstrap_status",
+            "service_token_rotation_status", "service_doctor_status", "sqlite_lock_probe_status",
+            "sqlite_literal_path_status", "audit_snapshot_status", "systemd_unit_status",
+            "live_snapshot_status", "release_manifest_status", "release_sbom_status", "ui_status",
+            "ui_cursor_boundary_status", "license_included", "private_artifacts_excluded", "bundle_status",
+            "bundle_publish_status", "bundle_diff_status", "bundle_preflight_status", "bundle_run_status",
+            "bundle_summary_status", "audit_evidence_status", "audit_evidence_verification_status",
+            "compile_review_status", "authoring_artifact_status", "authoring_repair_preflight_status",
+            "authoring_repair_status", "authoring_bundle_status", "authoring_publish_status",
+            "wheel_metadata_valid", "project_urls_valid", "python_classifiers_valid",
+        ):
+            with self.subTest(outcome=outcome):
+                self.assertTrue(result[outcome])
         self.assertEqual(
             result["release_sbom_file_count"], result["release_manifest_file_count"]
         )
@@ -668,42 +373,14 @@ class PackageSmokeTests(TestCase):
         self.assertEqual(len(systemd_commands), 1)
         executable_index = systemd_commands[0].index("--executable") + 1
         self.assertTrue(systemd_commands[0][executable_index].endswith("skill2workflow"))
-        qualify_live_snapshot.assert_called_once()
-        qualify_installed_ui.assert_called_once()
-        qualify_installed_http_assertions.assert_called_once()
-        qualify_installed_skill_http_actions.assert_called_once()
-        qualify_quickstart_inputs.assert_called_once()
-        qualify_draft_input.assert_called_once()
-        qualify_ui_static.assert_called_once()
-        qualify_compile_recovery.assert_called_once()
-        qualify_skill_versions.assert_called_once()
-        qualify_preflight_inputs.assert_called_once()
-        qualify_installed_skill_compiles.assert_called_once_with(
-            Path(result["console_script"]), (work / "isolated").resolve()
-        )
-        self.assertTrue(result["ui_status"])
-        self.assertTrue(result["ui_cursor_boundary_status"])
-        self.assertTrue(result["license_included"])
-        self.assertTrue(result["private_artifacts_excluded"])
-        self.assertTrue(result["bundle_status"])
-        self.assertTrue(result["bundle_publish_status"])
-        self.assertTrue(result["bundle_diff_status"])
-        self.assertTrue(result["bundle_preflight_status"])
-        self.assertTrue(result["bundle_run_status"])
-        self.assertTrue(result["bundle_summary_status"])
-        self.assertTrue(result["audit_evidence_status"])
-        self.assertTrue(result["audit_evidence_verification_status"])
+        live_snapshot.assert_called_once()
+        for name in ("ui", "http_assertions", "skill_http_actions", "quickstart_inputs", "draft_input_ui",
+                     "ui_static", "skill_compile_recovery", "skill_versions", "preflight_inputs"):
+            with self.subTest(qualification=name):
+                probes[name].assert_called_once()
+        probes["skill_compiles"].assert_called_once_with(Path(result["console_script"]), (work / "isolated").resolve())
         self.assertTrue(any("audit-evidence-verify" in command and "--check-page-consistency" in command
                             for command, _cwd in commands))
-        self.assertTrue(result["compile_review_status"])
-        self.assertTrue(result["authoring_artifact_status"])
-        self.assertTrue(result["authoring_repair_preflight_status"])
-        self.assertTrue(result["authoring_repair_status"])
-        self.assertTrue(result["authoring_bundle_status"])
-        self.assertTrue(result["authoring_publish_status"])
-        self.assertTrue(result["wheel_metadata_valid"])
-        self.assertTrue(result["project_urls_valid"])
-        self.assertTrue(result["python_classifiers_valid"])
         self.assertEqual(
             result["maturity_classifier"], "Development Status :: 4 - Beta"
         )

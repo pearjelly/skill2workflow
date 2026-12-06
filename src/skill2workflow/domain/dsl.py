@@ -18,11 +18,14 @@ class ExtensionModel(BaseModel):
     model_config = ConfigDict(extra="allow", strict=True)
 
 
+WorkflowStatus = Literal["draft", "published", "deprecated"]
+
+
 class Metadata(ExtensionModel):
     id: Name
     name: Name
     version: Name
-    status: Literal["draft", "published", "deprecated"]
+    status: WorkflowStatus
     description: str = ""
 
 

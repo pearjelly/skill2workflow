@@ -14,6 +14,143 @@ from skill2workflow.triggers import TriggerIdempotencyError
 
 @skipUnless(os.environ.get("HALFBEAK_TEST_POSTGRES_DSN"), "requires a disposable PostgreSQL database")
 class PostgresJobsTests(TestCase):
+    def test_go_live_audit_reads_the_proven_postgres_workspace_and_rejects_an_unrelated_local_store(self):
+        import json
+        from contextlib import closing
+        from dataclasses import replace
+        from unittest.mock import patch
+        from skill2workflow.run_audit_scan import live_audit_coverage
+        from skill2workflow.service import load_service_config
+        from tests.test_configured_go_live import _invoke, _runtime
+        from skill2workflow.service_bootstrap import initialize_service_workspace
+        from skill2workflow.schedules import RecurringScheduleStore
+        import socket
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                port = listener.getsockname()[1]
+            path = Path(initialize_service_workspace(root/"local", port=port)["config_file"])
+            state_dir = load_service_config(path).state_dir
+            LocalControlPlane(state_dir, storage="sqlite").close()
+            RecurringScheduleStore(state_dir)  # Unrelated clean SQLite state in the same directory.
+            document = json.loads(path.read_bytes())
+            sqlite_config = path.with_name("sqlite.json")
+            sqlite_config.write_bytes(path.read_bytes())
+            sqlite_config.chmod(0o600)
+            secret = root / "dsn"
+            secret.write_text(os.environ["HALFBEAK_TEST_POSTGRES_DSN"])
+            secret.chmod(0o600)
+            name = uuid.uuid4().hex
+            document["runtime"].update(storage="postgres", postgres_dsn_file=str(secret), postgres_workspace=name,
+                                       recurring_dispatch_enabled=False)
+            path.write_text(json.dumps(document))
+            config = load_service_config(path)
+
+            def check(config_path, *options):
+                code, output, errors = _invoke(["service-go-live-check", "--configured-instance", "--config",
+                                                str(config_path), "--require-clean-run-audit", *options])
+                self.assertEqual(errors, "")
+                return code, json.loads(output)
+
+            with _runtime(config), closing(PostgresBackend.from_config(config)) as backend:
+                control = LocalControlPlane(root/"operator", storage=backend)
+                from tests.test_service import _workflow
+                def commit_during_scan(runs, audit):
+                    self.assertIs(runs, audit)
+                    self.assertEqual(runs.execute("select current_setting('transaction_read_only'), "
+                                                  "current_setting('transaction_isolation')").fetchone(), ("on", "repeatable read"))
+                    control.executor.run(_workflow())  # Independent writer, with no control-plane evidence.
+                    return live_audit_coverage(runs, audit)
+                with patch("skill2workflow.run_audit_scan.live_audit_coverage", side_effect=commit_during_scan) as observed:
+                    code, report = check(path, "--require-recurring-dispatch-held")
+                    observed.assert_called_once()
+                self.assertEqual((code, report["run_audit"]), (0, {"status": "clean", "checked_runs": 0, "attention_runs": 0}), report)
+                with patch("skill2workflow.run_audit_scan.live_audit_coverage") as skipped:
+                    with patch("skill2workflow.operational_readiness._audit_check", return_value={"status": "unavailable"}):
+                        code, report = check(path)
+                        self.assertNotEqual(code, 0)
+                        self.assertEqual(report["run_audit"]["status"], "not_checked")
+                    code, _, _ = _invoke(["service-go-live-check", "--configured-instance", "--config", str(path)])
+                    self.assertEqual(code, 0)
+                    skipped.assert_not_called()
+                code, report = check(path)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(report["run_audit"], {"status": "attention", "checked_runs": 1, "attention_runs": 1})
+                with patch("skill2workflow.run_audit_scan.live_audit_coverage", side_effect=ValueError("private corrupted state")):
+                    code, report = check(path)
+                    self.assertEqual((report["status"], report["run_audit"]), ("unavailable", {
+                        "status": "unavailable", "checked_runs": None, "attention_runs": None}))
+                    self.assertNotEqual(code, 0)
+                with backend.connection() as tx:
+                    tx.db.execute("""insert into runs(run_id,workflow_id,workflow_version,status,current_node,state_json,updated_at)
+                                   select 'run_cap_'||i,'check','1','created','','{}','now' from generate_series(1,3200) i""")
+                    tx.db.execute("""insert into run_summaries(run_id,workflow_id,workflow_version,status,current_node,
+                                   event_count,node_result_count,updated_at) select run_id,workflow_id,workflow_version,
+                                   status,current_node,0,0,updated_at from runs where workflow_id='check'""")
+                code, report = check(path)
+                self.assertNotEqual(code, 0)
+                self.assertEqual((report["run_audit"]["status"], report["run_audit"]["checked_runs"]), ("incomplete", 3200))
+                with backend.connection() as tx:
+                    tx.db.execute("delete from runs where workflow_id='check'")
+                with patch("skill2workflow.go_live.scan_live_run_audit", side_effect=AssertionError("wrong store")):
+                    code, report = check(sqlite_config)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(report["configured_instance"]["status"], "mismatch")
+                self.assertEqual(report["run_audit"]["status"], "not_checked")
+                document["runtime"]["postgres_workspace"] = name + "_other"
+                with closing(PostgresBackend(os.environ["HALFBEAK_TEST_POSTGRES_DSN"], workspace=name+"_other")):
+                    path.write_text(json.dumps(document))
+                    code, report = check(path)
+                    self.assertNotEqual(code, 0)
+                    self.assertEqual(report["configured_instance"]["status"], "mismatch")
+                    self.assertEqual(report["run_audit"]["status"], "not_checked")
+
+            document["runtime"]["postgres_workspace"] = name
+            path.write_text(json.dumps(document))
+            with _runtime(replace(config, recurring_dispatch_enabled=True)), patch("skill2workflow.run_audit_scan.live_audit_coverage") as skipped:
+                code, report = check(path, "--require-recurring-dispatch-held")
+                self.assertNotEqual(code, 0)
+                self.assertEqual(report["recurring_dispatch"]["status"], "enabled")
+                self.assertEqual(report["run_audit"]["status"], "not_checked")
+                skipped.assert_not_called()
+
+    def test_provisioned_schema_proof_with_only_workspace_privileges_and_dsn_alias(self):
+        import psycopg
+        from psycopg import sql
+        from psycopg.conninfo import make_conninfo
+        from contextlib import closing
+        from types import SimpleNamespace
+        from skill2workflow.persistence.postgres import configured_audit_target, _namespace
+
+        dsn = os.environ["HALFBEAK_TEST_POSTGRES_DSN"]
+        name = uuid.uuid4().hex
+        role, namespace, password = "limited_" + name, _namespace(name), uuid.uuid4().hex
+        with TemporaryDirectory() as tmp, psycopg.connect(dsn, autocommit=True) as admin:
+            if not admin.execute("select rolsuper from pg_roles where rolname=current_user").fetchone()[0]:
+                self.skipTest("disposable role provisioning needs a test administrator")
+            admin.execute(sql.SQL("create role {} login password {}").format(sql.Identifier(role), sql.Literal(password)))
+            try:
+                admin.execute(sql.SQL("create schema {} authorization {}").format(sql.Identifier(namespace), sql.Identifier(role)))
+                target = make_conninfo(dsn, user=role, password=password)
+                with closing(PostgresBackend(target, workspace=name)) as backend:
+                    with backend.connection() as tx:
+                        rights = tx.db.execute("""select rolsuper,pg_has_role(current_user,'pg_monitor','member'),
+                            has_database_privilege(current_database(),'CREATE') from pg_roles where rolname=current_user""").fetchone()
+                        self.assertEqual(rights, (False, False, False))
+                    secret = Path(tmp)/"dsn"
+                    secret.write_text(make_conninfo(target, application_name="same target through alternate DSN"))
+                    secret.chmod(0o600)
+                    challenge = uuid.uuid4().hex
+                    config = SimpleNamespace(postgres_dsn_file=secret, postgres_workspace=name)
+                    proof = configured_audit_target(config, challenge)
+                    self.assertEqual(backend.workspace_run_audit(challenge, proof, permitted=True),
+                                     {"status": "clean", "checked_runs": 0, "attention_runs": 0})
+            finally:
+                admin.execute(sql.SQL("drop schema if exists {} cascade").format(sql.Identifier(namespace)))
+                admin.execute(sql.SQL("drop role {}").format(sql.Identifier(role)))
+
     def test_skip_locked_cross_connection_replay_fencing_and_tenant_isolation(self):
         import psycopg
         dsn = os.environ["HALFBEAK_TEST_POSTGRES_DSN"]

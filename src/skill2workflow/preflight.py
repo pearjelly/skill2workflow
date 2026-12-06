@@ -19,6 +19,7 @@ from ._skill_source import recorded_skill_line, source_field_hint
 from ._operator_text import operator_text as _operator_text
 from .artifact_io import publication_candidate_checksum
 from ._json_values import is_sha256
+from .review_ir import NodeReview, bound_report, connector_counts, review_safety, workflow_identity
 from .compiler import validate_workflow_structured
 from .connectors import (
     ConnectorExecutionError, _HttpRequestBodyTooLarge,
@@ -222,34 +223,17 @@ def _preflight_for_input(
         )
 
     nodes: List[Dict[str, object]] = []
-    mapping_count = 0
-    blocked_node_count = 0
-    connector_node_count = 0
-    side_effecting_node_count = 0
     request_statuses: Dict[str, str] = {}
     for node_index, raw_node in enumerate(raw_nodes):
-        node = _node_preflight(raw_node, effective_input)
+        node, missing_required = _node_preflight(raw_node, effective_input)
         nodes.append(node)
-        connector = node["connector"]
-        if connector is not None:
-            connector_node_count += 1
-            if connector["external_side_effect"]:
-                side_effecting_node_count += 1
-            if request_status is not None and node["type"] == "tool_call" and connector["id"] in ("http", "http_assert"):
-                request_statuses[node["id"]] = request_status(raw_node)
-        mapping = node["input_mapping"]
-        mapping_count += mapping["mapping_count"]
-        if mapping["status"] == "blocked":
-            blocked_node_count += 1
-            for index in mapping["missing_required_indexes"]:
-                if len(issues) >= MAX_WORKFLOW_PREFLIGHT_ISSUES:
-                    break
-                add_mapping_issue(node_index, "required_mapping_input_missing",
-                                  ["connector", "request", "input_mapping", index, "from"], index)
-
-    for node in nodes:
-        node["input_mapping"].pop("missing_required_indexes", None)
-        node["input_mapping"].pop("missing_optional_indexes", None)
+        if request_status is not None and _is_http_tool(node):
+            request_statuses[node["id"]] = request_status(raw_node)
+        for index in missing_required:
+            if len(issues) >= MAX_WORKFLOW_PREFLIGHT_ISSUES:
+                break
+            add_mapping_issue(node_index, "required_mapping_input_missing",
+                              ["connector", "request", "input_mapping", index, "from"], index)
 
     if detailed_checks and not issues:
         candidates = [(i, node) for i, node in enumerate(nodes)
@@ -259,12 +243,11 @@ def _preflight_for_input(
             issue, mapping_index = _http_mapping_failure(raw_nodes[node_index]["connector"]["request"], effective_input)
             if issue is not None:
                 node["input_mapping"]["status"] = "blocked"
-                blocked_node_count += 1
                 if len(issues) < MAX_WORKFLOW_PREFLIGHT_ISSUES:
                     add_mapping_issue(node_index, issue, ["connector", "request", "input_mapping"], mapping_index)
 
-    if http_request_checks:
-        request_blocked = {node_id: status for node_id, status in request_statuses.items() if status != "configured"}
+    request_blocked = {node_id: status for node_id, status in request_statuses.items() if status != "configured"}
+    if request_blocked:
         request_issues = []
         for node_id, status in request_blocked.items():
             if len(request_issues) == MAX_WORKFLOW_PREFLIGHT_ISSUES:
@@ -272,40 +255,22 @@ def _preflight_for_input(
             code, path = HTTP_REQUEST_PREFLIGHT_ISSUES[status]
             request_issues.append({"code": code, "severity": "error", "node_id": node_id, "path": list(path)})
         issues = (request_issues + issues)[:MAX_WORKFLOW_PREFLIGHT_ISSUES]
-        blocked_node_count = sum(
-            node["input_mapping"]["status"] == "blocked" or node["id"] in request_blocked for node in nodes
-        )
-    metadata = workflow.get("workflow")
-    if not isinstance(metadata, dict):
-        raise ValueError("workflow.workflow must be an object")
     result: Dict[str, object] = {
         "schema_version": (WORKFLOW_HTTP_REQUEST_PREFLIGHT_SCHEMA_VERSION if http_request_checks else
                            WORKFLOW_HTTP_PREFLIGHT_SCHEMA_VERSION if http_mapping_checks else WORKFLOW_PREFLIGHT_SCHEMA_VERSION),
-        "workflow": {
-            "id": str(metadata.get("id", "")),
-            "version": str(metadata.get("version", "")),
-            "status": str(metadata.get("status", "")),
-        },
+        "workflow": workflow_identity(workflow),
         "ready": input_report["status"] == "valid" and not issues,
-        "input": {
-            key: value for key, value in input_report.items()
-        },
+        "input": input_report,
         "summary": {
             "node_count": len(nodes),
-            "connector_node_count": connector_node_count,
-            "side_effecting_node_count": side_effecting_node_count,
-            "mapping_count": mapping_count,
-            "blocked_node_count": blocked_node_count,
+            **connector_counts(nodes),
+            "mapping_count": sum(n["input_mapping"]["mapping_count"] for n in nodes),
+            "blocked_node_count": sum(n["input_mapping"]["status"] == "blocked" or n["id"] in request_blocked for n in nodes),
             "issue_count": len(issues),
         },
         "nodes": nodes,
         "issues": issues,
-        "safety": {
-            "side_effect_free": True,
-            "connector_calls": False,
-            "credentials_resolved": False,
-            "raw_values_included": False,
-        },
+        "safety": review_safety(),
     }
     if http_request_checks:
         result["http_requests"] = [
@@ -959,51 +924,16 @@ def _input_report(schema: object, value: Dict[str, object], provided: bool, *,
     }
 
 
-def _node_preflight(node: Dict[str, object], input_value: Dict[str, object]) -> Dict[str, object]:
-    connector_value = node.get("connector")
-    connector = None
-    if isinstance(connector_value, dict):
-        credentials = connector_value.get("credentials")
-        credential_count = len(credentials) if isinstance(credentials, list) else 0
-        connector = {
-            "id": str(connector_value.get("id", "")),
-            "kind": str(connector_value.get("kind", "")),
-            "external_side_effect": bool(node.get("type") == "tool_call"),
-            "credential_handle_count": credential_count,
-            "credentials_resolved": False,
-        }
-    mapping = _mapping_report(connector_value, input_value)
-    return {
-        "id": str(node.get("id", "")),
-        "type": str(node.get("type", "")),
-        "connector": connector,
-        "input_mapping": mapping,
-    }
+def _node_preflight(node, input_value):
+    review = NodeReview(node)
+    connector = review.connector_metadata(external_side_effect=review.dispatched)
+    if connector is not None:
+        connector["credentials_resolved"] = False
+    mapping, missing = _mapping_report(review.mappings, input_value)
+    return {"id": node["id"], "type": review.kind, "connector": connector, "input_mapping": mapping}, missing
 
 
-def _mapping_report(connector: object, input_value: Dict[str, object]) -> Dict[str, object]:
-    if not isinstance(connector, dict):
-        return {
-            "status": "not_applicable",
-            "mapping_count": 0,
-            "mapped_count": 0,
-            "missing_required_count": 0,
-            "missing_optional_count": 0,
-            "missing_required_indexes": [],
-            "missing_optional_indexes": [],
-        }
-    request = connector.get("request")
-    mappings = request.get("input_mapping") if isinstance(request, dict) else None
-    if not mappings:
-        return {
-            "status": "not_applicable",
-            "mapping_count": 0,
-            "mapped_count": 0,
-            "missing_required_count": 0,
-            "missing_optional_count": 0,
-            "missing_required_indexes": [],
-            "missing_optional_indexes": [],
-        }
+def _mapping_report(mappings, input_value):
     if not isinstance(mappings, list):
         raise ValueError("workflow preflight input mappings must be a list")
     if len(mappings) > MAX_WORKFLOW_PREFLIGHT_MAPPINGS:
@@ -1013,26 +943,31 @@ def _mapping_report(connector: object, input_value: Dict[str, object]) -> Dict[s
         )
     root = {"input": input_value}
     missing_required: List[int] = []
-    missing_optional: List[int] = []
+    missing_optional = 0
     mapped = 0
     for index, mapping in enumerate(mappings):
         if not isinstance(mapping, dict):
             continue
         present = _json_pointer_get(root, mapping.get("from", ""))
         if present is _MISSING:
-            (missing_required if mapping.get("required", True) else missing_optional).append(index)
+            if mapping.get("required", True):
+                missing_required.append(index)
+            else:
+                missing_optional += 1
         else:
             mapped += 1
-    status = "blocked" if missing_required else ("skipped" if missing_optional else "ready")
+    status = "ready" if mappings else "not_applicable"
+    if missing_required:
+        status = "blocked"
+    elif missing_optional:
+        status = "skipped"
     return {
         "status": status,
         "mapping_count": len(mappings),
         "mapped_count": mapped,
         "missing_required_count": len(missing_required),
-        "missing_optional_count": len(missing_optional),
-        "missing_required_indexes": missing_required,
-        "missing_optional_indexes": missing_optional,
-    }
+        "missing_optional_count": missing_optional,
+    }, missing_required
 
 
 def _safe_path(path: Sequence[object]) -> List[object]:
@@ -1049,11 +984,4 @@ def _safe_path(path: Sequence[object]) -> List[object]:
 
 
 def _check_size(result: Dict[str, object]) -> None:
-    compact = json.dumps(
-        result, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
-    ).encode("utf-8")
-    pretty = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
-    if len(compact) > MAX_WORKFLOW_PREFLIGHT_BYTES or len(pretty) > MAX_WORKFLOW_PREFLIGHT_BYTES:
-        raise ValueError(
-            "workflow preflight exceeds " f"{MAX_WORKFLOW_PREFLIGHT_BYTES} bytes"
-        )
+    bound_report(result, "workflow preflight", MAX_WORKFLOW_PREFLIGHT_BYTES)

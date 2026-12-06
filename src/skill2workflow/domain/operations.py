@@ -364,5 +364,39 @@ class WorkspaceDispatchReadiness(WorkspaceReadiness):
     recurring_dispatch: Literal["held", "enabled"]
 
 
-MODELS = (WorkspaceReadiness, WorkspaceDispatchReadiness, SupportBundle, ArtifactReport, BackupReadiness, RetentionReadiness, BackupRetentionPlan, RuntimeInfo, ServiceProbe,
+class LiveAuditCoverage(APIModel):
+    status: Literal["clean", "attention", "incomplete", "not_checked", "unavailable"]
+    checked_runs: Count | None
+    attention_runs: Count | None
+
+    @model_validator(mode="after")
+    def check_counts(self):
+        from ..control_plane import MAX_RUN_AUDIT_PAGE_ITEMS
+        from ..run_audit_scan import MAX_LIVE_RUN_AUDIT_BATCHES
+        maximum = MAX_RUN_AUDIT_PAGE_ITEMS * MAX_LIVE_RUN_AUDIT_BATCHES
+        if self.status in ("unavailable", "not_checked"):
+            valid = self.checked_runs is None and self.attention_runs is None
+        else:
+            valid = (self.checked_runs is not None and self.attention_runs is not None
+                     and self.attention_runs <= self.checked_runs <= maximum
+                     and (self.checked_runs == maximum if self.status == "incomplete"
+                          else (self.status == "clean") == (self.attention_runs == 0)))
+        if not valid:
+            raise ValueError("inconsistent run audit coverage")
+        return self
+
+
+class WorkspaceAuditReadiness(WorkspaceDispatchReadiness):
+    schema_version: Literal["skill2workflow-workspace-readiness-0.3.0"]
+    run_audit: LiveAuditCoverage
+
+    @model_validator(mode="after")
+    def check_workspace(self):
+        ready = self.operational_readiness
+        if ready.service.storage != "postgres" or ready.status != "ready" and self.run_audit.status != "not_checked":
+            raise ValueError("inconsistent workspace run audit")
+        return self
+
+
+MODELS = (WorkspaceReadiness, WorkspaceDispatchReadiness, WorkspaceAuditReadiness, SupportBundle, ArtifactReport, BackupReadiness, RetentionReadiness, BackupRetentionPlan, RuntimeInfo, ServiceProbe,
           OperationalReadiness, AuditIntegrity)

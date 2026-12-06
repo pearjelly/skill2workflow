@@ -268,9 +268,11 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
     def run_console(*arguments):
         return _run([str(console_script), *(str(value) for value in arguments)], cwd=isolated_dir)
 
-    def read_console_json(*arguments):
-        return json.loads(run_console(*arguments))
-
+    def read_console_json(*arguments, expected=None):
+        report = json.loads(run_console(*arguments))
+        if expected is not None and not _matches_evidence(report, expected, exact=False):
+            raise RuntimeError(f"installed {arguments[0]} returned inconsistent evidence")
+        return report
 
     tooling = build = ""
     run_pip = _run if wheel_links is None else _run_offline_pip
@@ -519,163 +521,68 @@ def _run_package_in_workspace(repo_root: Path, work_dir: Path, mark: Callable[[s
         or not compiled_skill_validation.get("valid")
     ):
         raise RuntimeError("installed skill2workflow compile review did not preserve its contract")
-    authoring_artifacts = read_console_json(
-        "authoring-export", isolated_skill,
-        "--output-dir", authoring_artifact_dir,
-    )
-    authoring_workflow_validation = read_console_json(
-        "validate", authoring_artifact_dir / "workflow.json",
-        "--format", "json",
-    )
-    authoring_artifact_verification = read_console_json("authoring-verify", authoring_artifact_dir)
-    authoring_repair_preflight_result = read_console_json(
-        "authoring-repair", isolated_skill, authoring_artifact_dir,
-        "--backup-dir", authoring_repair_backup_dir,
-        "--dry-run",
-    )
-    authoring_repair_preflight_backup_exists = authoring_repair_backup_dir.exists()
+    files = ["workflow.json", "workflow.litegraph.json", "compile-review.json", "manifest.json"]
+    read_console_json("authoring-export", isolated_skill, "--output-dir", authoring_artifact_dir, expected={
+        "schema_version": "skill2workflow-authoring-artifacts-result-0.1.0", "status": "created", "valid": True, "files": files,
+    })
+    if (authoring_artifact_dir / "SKILL.md").exists() or not all((authoring_artifact_dir / name).is_file() for name in files):
+        raise RuntimeError("installed authoring export did not create the required artifact set")
+    read_console_json("validate", authoring_artifact_dir / "workflow.json", "--format", "json", expected={"valid": True})
+    verified = {"schema_version": "skill2workflow-authoring-artifacts-verification-0.1.0",
+                "valid": True, "files": len(files), "errors": []}
+    read_console_json("authoring-verify", authoring_artifact_dir, expected=verified)
+    repair = ("authoring-repair", isolated_skill, authoring_artifact_dir, "--backup-dir", authoring_repair_backup_dir)
+    read_console_json(*repair, "--dry-run", expected={
+        "schema_version": "skill2workflow-authoring-artifacts-repair-preflight-0.1.0",
+        "status": "ready", "valid": True, "previous_valid": True,
+    })
+    if authoring_repair_backup_dir.exists():
+        raise RuntimeError("installed authoring repair dry run created a backup")
     (authoring_artifact_dir / "workflow.json").write_text("{}", encoding="utf-8")
-    authoring_repair_result = read_console_json(
-        "authoring-repair", isolated_skill, authoring_artifact_dir,
-        "--backup-dir", authoring_repair_backup_dir,
-    )
-    authoring_repaired_verification = read_console_json("authoring-verify", authoring_artifact_dir)
-    authoring_publish_result = read_console_json(
-        "authoring-publish", authoring_artifact_dir,
-        "--state-dir", authoring_publish_state_dir,
-        "--storage", "sqlite",
-    )
-    authoring_bundle_result = read_console_json(
-        "authoring-bundle", authoring_artifact_dir,
-        "--output", authoring_bundle_path,
-    )
-    authoring_bundle_verification = read_console_json("bundle-verify", authoring_bundle_path)
-    if (
-        not isinstance(authoring_artifacts, dict)
-        or authoring_artifacts.get("schema_version")
-        != "skill2workflow-authoring-artifacts-result-0.1.0"
-        or authoring_artifacts.get("status") != "created"
-        or authoring_artifacts.get("valid") is not True
-        or authoring_artifacts.get("files")
-        != [
-            "workflow.json",
-            "workflow.litegraph.json",
-            "compile-review.json",
-            "manifest.json",
-        ]
-        or not all(
-            (authoring_artifact_dir / name).is_file()
-            for name in authoring_artifacts["files"]
-        )
-        or (authoring_artifact_dir / "SKILL.md").exists()
-        or not isinstance(authoring_workflow_validation, dict)
-        or not authoring_workflow_validation.get("valid")
-        or not isinstance(authoring_artifact_verification, dict)
-        or authoring_artifact_verification.get("schema_version")
-        != "skill2workflow-authoring-artifacts-verification-0.1.0"
-        or authoring_artifact_verification.get("valid") is not True
-        or authoring_artifact_verification.get("files") != 4
-        or authoring_artifact_verification.get("errors") != []
-        or not isinstance(authoring_repair_preflight_result, dict)
-        or authoring_repair_preflight_result.get("schema_version")
-        != "skill2workflow-authoring-artifacts-repair-preflight-0.1.0"
-        or authoring_repair_preflight_result.get("status") != "ready"
-        or authoring_repair_preflight_result.get("valid") is not True
-        or authoring_repair_preflight_result.get("previous_valid") is not True
-        or authoring_repair_preflight_backup_exists
-        or not isinstance(authoring_repair_result, dict)
-        or authoring_repair_result.get("schema_version")
-        != "skill2workflow-authoring-artifacts-repair-result-0.1.0"
-        or authoring_repair_result.get("status") != "repaired"
-        or authoring_repair_result.get("valid") is not True
-        or authoring_repair_result.get("previous_valid") is not False
-        or not authoring_repair_backup_dir.is_dir()
-        or not isinstance(authoring_repaired_verification, dict)
-        or authoring_repaired_verification.get("valid") is not True
-        or not isinstance(authoring_publish_result, dict)
-        or authoring_publish_result.get("status") != "published"
-        or not isinstance(authoring_publish_result.get("workflow_id"), str)
-        or not authoring_publish_result["workflow_id"]
-        or authoring_publish_state_dir.exists() is not True
-        or not isinstance(authoring_bundle_result, dict)
-        or authoring_bundle_result.get("status") != "created"
-        or authoring_bundle_result.get("valid") is not True
-        or not authoring_bundle_path.is_file()
-        or not isinstance(authoring_bundle_verification, dict)
-        or authoring_bundle_verification.get("valid") is not True
-        or authoring_bundle_verification.get("errors") != []
-    ):
-        raise RuntimeError(
-            "installed skill2workflow authoring export did not preserve its contract"
-        )
+    read_console_json(*repair, expected={
+        "schema_version": "skill2workflow-authoring-artifacts-repair-result-0.1.0",
+        "status": "repaired", "valid": True, "previous_valid": False,
+    })
+    read_console_json("authoring-verify", authoring_artifact_dir, expected=verified)
+    published = read_console_json("authoring-publish", authoring_artifact_dir,
+                                  "--state-dir", authoring_publish_state_dir, "--storage", "sqlite",
+                                  expected={"status": "published"})
+    if not (isinstance(published.get("workflow_id"), str) and published["workflow_id"]
+            and authoring_repair_backup_dir.is_dir() and authoring_publish_state_dir.is_dir()):
+        raise RuntimeError("installed authoring repair or publication did not preserve the workspace")
+    created = {"status": "created", "valid": True}
+    read_console_json("authoring-bundle", authoring_artifact_dir, "--output", authoring_bundle_path, expected=created)
+    read_console_json("bundle-verify", authoring_bundle_path, expected={"valid": True, "errors": []})
     bundle_path = isolated_dir / "approval-flow.s2w"
-    bundle_create_result = read_console_json("bundle-create", isolated_fixture, "--output", bundle_path)
-    bundle_verify_result = read_console_json("bundle-verify", bundle_path)
+    read_console_json("bundle-create", isolated_fixture, "--output", bundle_path, expected=created)
+    read_console_json("bundle-verify", bundle_path, expected={"valid": True})
     bundle_control_state_dir = isolated_dir / "bundle-control"
-    bundle_publish_result = read_console_json(
-        "bundle-publish", bundle_path,
-        "--state-dir", bundle_control_state_dir,
-        "--storage", "sqlite",
-    )
-    bundle_diff_result = read_console_json("bundle-diff", bundle_path, bundle_path)
-    bundle_preflight_result = read_console_json("bundle-preflight", bundle_path)
-    bundle_run_state_dir = isolated_dir / "bundle-run-control"
-    bundle_run_result = read_console_json(
-        "bundle-run", bundle_path,
-        "--state-dir", bundle_run_state_dir,
-        "--storage", "sqlite",
-    )
-    bundle_summary_result = read_console_json(
-        "bundle-run", bundle_path,
-        "--summary",
-        "--state-dir", isolated_dir / "bundle-summary-control",
-        "--storage", "sqlite",
-    )
+    read_console_json("bundle-publish", bundle_path, "--state-dir", bundle_control_state_dir,
+                      "--storage", "sqlite", expected={"status": "published"})
+    read_console_json("bundle-diff", bundle_path, bundle_path, expected={"changed": False})
+    read_console_json("bundle-preflight", bundle_path, expected={"ready": True})
+    read_console_json("bundle-run", bundle_path, "--state-dir", isolated_dir / "bundle-run-control",
+                      "--storage", "sqlite", expected={"status": "waiting"})
+    summary = read_console_json("bundle-run", bundle_path, "--summary", "--state-dir", isolated_dir / "bundle-summary-control",
+                                "--storage", "sqlite", expected={
+                                    "schema_version": "skill2workflow-workflow-bundle-summary-0.1.0", "status": "waiting",
+                                    "bundle_run": {"bundle_verified": True, "side_effects_authorized": False},
+                                })
+    if not authoring_bundle_path.is_file() or not bundle_path.is_file() or not _is_sha256(summary["bundle_run"].get("bundle_sha256")):
+        raise RuntimeError("installed bundle commands did not preserve the archive evidence")
     audit_evidence_path = isolated_dir / "audit-evidence" / "window.json"
-    audit_evidence_result = read_console_json(
-        "audit-evidence",
-        "--state-dir", bundle_control_state_dir,
-        "--output", audit_evidence_path,
-        "--max-items", "10",
-    )
-    audit_evidence_verification = read_console_json("audit-evidence-verify", audit_evidence_path)
-    strict_audit_evidence_verification = read_console_json(
-        "audit-evidence-verify", audit_evidence_path,
-        "--check-page-consistency",
-    )
-    if (
-        bundle_create_result.get("valid") is not True
-        or bundle_create_result.get("status") != "created"
-        or bundle_verify_result.get("valid") is not True
-        or bundle_publish_result.get("status") != "published"
-        or bundle_diff_result.get("changed") is not False
-        or bundle_preflight_result.get("ready") is not True
-        or bundle_run_result.get("status") != "waiting"
-        or bundle_summary_result.get("schema_version")
-        != "skill2workflow-workflow-bundle-summary-0.1.0"
-        or bundle_summary_result.get("status") != "waiting"
-        or bundle_summary_result.get("bundle_run", {}).get("bundle_verified") is not True
-        or bundle_summary_result.get("bundle_run", {}).get("side_effects_authorized")
-        is not False
-        or not _is_sha256(
-            bundle_summary_result.get("bundle_run", {}).get("bundle_sha256")
-        )
-        or not bundle_path.is_file()
-        or audit_evidence_result.get("output") != str(audit_evidence_path)
-        or not isinstance(audit_evidence_result.get("event_count"), int)
-        or audit_evidence_result.get("event_count", 0) <= 0
-        or not isinstance(audit_evidence_result.get("truncated"), bool)
-        or not _is_sha256(audit_evidence_result.get("head_digest"))
-        or not audit_evidence_path.is_file()
-        or audit_evidence_verification.get("schema_version")
-        != "skill2workflow-audit-evidence-verification-0.1.0"
-        or audit_evidence_verification.get("valid") is not True
-        or audit_evidence_verification.get("event_count") != audit_evidence_result.get("event_count")
-        or audit_evidence_verification.get("truncated") != audit_evidence_result.get("truncated")
-        or audit_evidence_verification.get("head_digest") != audit_evidence_result.get("head_digest")
-        or strict_audit_evidence_verification != audit_evidence_verification
-    ):
-        raise RuntimeError("installed bundle or audit-evidence commands did not preserve their contract")
+    evidence = read_console_json("audit-evidence", "--state-dir", bundle_control_state_dir, "--output", audit_evidence_path,
+                                 "--max-items", "10", expected={"output": str(audit_evidence_path)})
+    if (type(evidence.get("event_count")) is not int or evidence["event_count"] <= 0
+            or type(evidence.get("truncated")) is not bool or not _is_sha256(evidence.get("head_digest"))
+            or not audit_evidence_path.is_file()):
+        raise RuntimeError("installed audit evidence export did not preserve its contract")
+    expected_audit = {"schema_version": "skill2workflow-audit-evidence-verification-0.1.0", "valid": True,
+                      **{field: evidence[field] for field in ("event_count", "truncated", "head_digest")}}
+    verified_audit = read_console_json("audit-evidence-verify", audit_evidence_path, expected=expected_audit)
+    strict_audit = read_console_json("audit-evidence-verify", audit_evidence_path, "--check-page-consistency")
+    if not _matches_evidence(strict_audit, verified_audit):
+        raise RuntimeError("installed audit evidence verification reports disagree")
     _run(
         [
             str(python_bin),
@@ -1167,10 +1074,15 @@ def _qualify_systemd_unit(
     return True
 
 
-def _matches_evidence(actual, expected):
+def _matches_evidence(actual, expected, *, exact=True):
     if isinstance(expected, dict):
-        return (isinstance(actual, dict) and actual.keys() == expected.keys()
-                and all(_matches_evidence(actual[key], value) for key, value in expected.items()))
+        if not isinstance(actual, dict) or not expected.keys() <= actual.keys():
+            return False
+        return (not exact or actual.keys() == expected.keys()) and all(
+            _matches_evidence(actual[key], value, exact=exact) for key, value in expected.items())
+    if isinstance(expected, list):
+        return isinstance(actual, list) and len(actual) == len(expected) and all(
+            _matches_evidence(item, wanted, exact=exact) for item, wanted in zip(actual, expected, strict=True))
     if type(expected) is bool or type(actual) is bool:
         return actual is expected
     return actual == expected

@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { downloadJson, inputRequest, message, request, type WorkspaceRole } from "./client";
 
-import { RecordFilter, Rows, text, type Row } from "./records";
+import { RecordFilter, Rows, text, useRecordFilter, type Row } from "./records";
+import { indexRows } from "./record-index";
 type Page = {
   window?: {
     returned: number;
@@ -44,6 +45,7 @@ const views = {
   readiness: { path: "/api/v1/operational-readiness", field: "", columns: [] },
 } as const;
 type View = keyof typeof views;
+const dispatchColumns = ["dispatch_id", "status", "completed_at", "run_id"] as const;
 function Json({ data }: { data: unknown }) {
   return <pre class="studio-json">{JSON.stringify(data, null, 2)}</pre>;
 }
@@ -73,7 +75,7 @@ export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id:
   const [data, setData] = useState<Page | null>(null),
     [rows, setRows] = useState<Row[]>([]),
     [refresh, setRefresh] = useState(0);
-  const [match, setMatch] = useState("");
+  const { entries, change } = useRecordFilter(rows, views[view].columns);
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
   const abort = useRef<AbortController | null>(null);
@@ -140,7 +142,7 @@ export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id:
           Download support bundle
         </button>
       </div>
-      <RecordFilter label="Filter service records" change={setMatch} />
+      <RecordFilter label="Filter service records" change={change} />
       {error && <p role="alert">{error}</p>}
       {data?.window && (
         <p>
@@ -158,10 +160,9 @@ export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id:
         </div>
       ) : (
         <Rows
-          rows={rows}
+          entries={entries}
           columns={views[view].columns}
           choose={choose}
-          filter={match}
         />
       )}
       {data?.window?.next_cursor && (
@@ -429,6 +430,7 @@ function Dispatches({ schedule, mayReview }: { schedule: string; mayReview: bool
       if (!abort.current.signal.aborted) setBusy(false);
     }
   }
+  const entries = useMemo(() => indexRows(rows, dispatchColumns)(""), [rows]);
   return (
     <article class="studio-operator">
       <h3>{schedule}</h3>
@@ -437,9 +439,8 @@ function Dispatches({ schedule, mayReview }: { schedule: string; mayReview: bool
       </button>
       {page && (
         <Rows
-          rows={rows}
-          columns={["dispatch_id", "status", "completed_at", "run_id"]}
-          filter=""
+          entries={entries}
+          columns={dispatchColumns}
           choose={(r) => {
             setSelected(r);
             setConfirm(false);

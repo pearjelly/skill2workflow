@@ -80,18 +80,26 @@ class OpsRoutes:
             if report.get("schema_version") != service_module.OPERATIONAL_READINESS_SCHEMA_VERSION:
                 raise ValueError("operational readiness schema is invalid")
             if check_workspace:
-                if not self.runtime_service._matches_workspace_readiness(challenge, expected):
+                service = self.runtime_service
+                mode = "enabled" if service.config.recurring_dispatch_enabled else "held"
+                result = {"schema_version": service_module.WORKSPACE_READINESS_SCHEMA_VERSION, "workspace": "matched",
+                          "challenge": challenge, "operational_readiness": report}
+                if include_dispatch:
+                    result.update(schema_version=service_module.WORKSPACE_DISPATCH_READINESS_SCHEMA_VERSION, recurring_dispatch=mode)
+                if "audit_proof" in request:
+                    allowed = report["status"] == "ready" and (not include_dispatch or mode == "held")
+                    audit = (service.backend.workspace_run_audit(challenge, request["audit_proof"], permitted=allowed)
+                             if service.backend is not None else None)
+                    if audit is None:
+                        self._send_json(412, {"error": service_module.WORKSPACE_READINESS_MISMATCH})
+                        return
+                    if allowed and service.readiness()[0] != 200:
+                        raise ValueError("service readiness changed during audit")
+                    result.update(schema_version="skill2workflow-workspace-readiness-0.3.0", recurring_dispatch=mode, run_audit=audit)
+                if not service._matches_workspace_readiness(challenge, expected):
                     self._send_json(412, {"error": service_module.WORKSPACE_READINESS_MISMATCH})
                     return
-                report = {
-                    "schema_version": service_module.WORKSPACE_READINESS_SCHEMA_VERSION,
-                    "workspace": "matched",
-                    "challenge": challenge,
-                    "operational_readiness": report,
-                }
-                if include_dispatch:
-                    report["schema_version"] = service_module.WORKSPACE_DISPATCH_READINESS_SCHEMA_VERSION
-                    report["recurring_dispatch"] = "enabled" if self.runtime_service.config.recurring_dispatch_enabled else "held"
+                report = result
             encoded = bounded_json(report, service_module.MAX_OPERATIONAL_READINESS_RESPONSE_BYTES, 'operational readiness exceeds response limit')
         except (ValueError, OSError, service_module.sqlite3.Error):
             self._send_json(503, {"error": "operational readiness unavailable"})

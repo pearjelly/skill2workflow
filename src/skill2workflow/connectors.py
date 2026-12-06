@@ -1134,44 +1134,40 @@ def _mapped_http_request(request_spec: Dict[str, Any], context: object, *, check
     }
 
 
+def http_mapping_issues(mapping):
+    """Yield all field errors in DSL order. Connector dispatch reports the first."""
+    if not isinstance(mapping, dict):
+        yield "input_mapping_invalid", "", "must be an object"
+        return
+    source, target = mapping.get("from"), mapping.get("to")
+    if not isinstance(source, str) or not source.startswith("/input/") or source == "/input/":
+        yield "input_mapping_source_invalid", "from", "must start with /input/"
+    body = isinstance(target, str) and target.startswith("/body/") and target != "/body/"
+    query = isinstance(target, str) and target.startswith("/query/") and target != "/query/" and target.count("/") == 2
+    if not (body or query):
+        yield "input_mapping_target_invalid", "to", "must start with /body/ or be /query/<name>"
+    if not isinstance(mapping.get("required", True), bool):
+        yield "input_mapping_required_invalid", "required", "must be a boolean"
+
+
 def _normalize_input_mapping(input_mapping: object) -> List[Dict[str, Any]]:
     if not isinstance(input_mapping, list):
         raise ConnectorExecutionError("connector.request.input_mapping must be a list")
     normalized = []
     for index, mapping in enumerate(input_mapping):
-        if not isinstance(mapping, dict):
-            raise ConnectorExecutionError(f"connector.request.input_mapping[{index}] must be an object")
-        source = str(mapping.get("from") or "")
-        target = str(mapping.get("to") or "")
-        if source == "/input/" or not source.startswith("/input/"):
-            raise ConnectorExecutionError(f"connector.request.input_mapping[{index}].from must start with /input/")
-        if target.startswith("/body/") and target != "/body/":
-            target_kind = "body"
-            query_key = ""
-        elif target.startswith("/query/"):
-            query_tokens = _json_pointer_tokens(target)
-            if len(query_tokens) != 2 or not query_tokens[1]:
-                raise ConnectorExecutionError(
-                    f"connector.request.input_mapping[{index}].to must be /query/<name>"
-                )
-            target_kind = "query"
-            query_key = query_tokens[1]
-        else:
-            raise ConnectorExecutionError(
-                f"connector.request.input_mapping[{index}].to must start with /body/ or /query/"
-            )
-        required = mapping.get("required", True)
-        if not isinstance(required, bool):
-            raise ConnectorExecutionError(f"connector.request.input_mapping[{index}].required must be a boolean")
-        normalized.append(
-            {
-                "from": source,
-                "to": target,
-                "required": required,
-                "target_kind": target_kind,
-                "query_key": query_key,
-            }
-        )
+        issue = next(http_mapping_issues(mapping), None)
+        if issue:
+            _, field, reason = issue
+            if field == "to":
+                reason = ("must be /query/<name>" if str(mapping.get("to")).startswith("/query/")
+                          else "must start with /body/ or /query/")
+            location = f"connector.request.input_mapping[{index}]" + ("." + field if field else "")
+            raise ConnectorExecutionError(f"{location} {reason}")
+        target = mapping["to"]
+        query = target.startswith("/query/")
+        normalized.append({"from": mapping["from"], "to": target, "required": mapping.get("required", True),
+                           "target_kind": "query" if query else "body",
+                           "query_key": _json_pointer_tokens(target)[1] if query else ""})
     return normalized
 
 

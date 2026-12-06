@@ -6,13 +6,14 @@ import re
 import copy
 from graphlib import CycleError, TopologicalSorter
 from typing import Any, Dict, List, Set
-from urllib.parse import urlsplit
 
 from ._deadlines import MAX_ACTIVE_TIMEOUT_MS, MAX_NODE_TIMEOUT_MS, MAX_WORKFLOW_TIMEOUT_MS, milliseconds
 from .retry_policy import MAX_RETRY_BACKOFF_MS
+from .review_ir import NodeReview
 from ._skill_source import source_field_hint
 from ._json_values import encode_finite_json
-from .connectors import MAX_HTTP_ALLOWED_ORIGINS, MAX_HTTP_ORIGIN_BYTES, default_connector_binding
+from .connectors import (ConnectorExecutionError, MAX_HTTP_ALLOWED_ORIGINS, _normalize_http_origin,
+                         default_connector_binding, http_mapping_issues)
 from .input_schema import validate_input_schema_contract
 from .http_assertions import validate_http_assertion_binding, skill_http_assertion_binding
 from .skill_http import skill_http_action_binding, skill_http_retry
@@ -239,22 +240,12 @@ def summarize_skill_compile(ir: SkillIR, workflow: Workflow) -> Dict[str, Any]:
 
 def compile_review(workflow, ordered_step_count, hard_gate_count):
     """Derive the value-free review used by compilation and offline verification."""
-    node_types = []
-    nodes = workflow.get("nodes") if isinstance(workflow, dict) else None
-    if isinstance(nodes, list):
-        node_types = [node.get("type") for node in nodes if isinstance(node, dict)]
-    human_gate_count = node_types.count("human_gate")
-    verification_node_count = node_types.count("verification") + sum(
-        1 for node in (nodes if isinstance(nodes, list) else []) if isinstance(node, dict)
-        and node.get("type") == "tool_call"
-        and isinstance(node.get("connector"), dict)
-        and node["connector"].get("id") == "http_assert"
-    )
-    executable_node_count = sum(
-        node_type in {"step", "human_gate", "tool_call", "verification", "instruction", "decision",
-                      "parallel", "for_each", "sub_workflow", "wait_signal", "timer"}
-        for node_type in node_types
-    )
+    raw_nodes = workflow.get("nodes") if isinstance(workflow, dict) else None
+    nodes = [NodeReview(node) for node in raw_nodes if isinstance(node, dict)] if isinstance(raw_nodes, list) else []
+    human_gate_count = sum(node.kind == "human_gate" for node in nodes)
+    verification_node_count = sum(node.kind == "verification" or node.http and node.connector_id == "http_assert" for node in nodes)
+    executable_node_count = sum(node.kind in {"step", "human_gate", "tool_call", "verification", "instruction", "decision",
+                                              "parallel", "for_each", "sub_workflow", "wait_signal", "timer"} for node in nodes)
     notices = []
     if ordered_step_count == 0:
         notices.append("checklist_not_found")
@@ -710,116 +701,31 @@ def _validate_http_connector_request(
         )
         return
     for mapping_index, mapping in enumerate(input_mapping):
-        mapping_path = path + [mapping_index]
-        if not isinstance(mapping, dict):
-            errors.append(
-                _validation_error(
-                    "input_mapping_invalid",
-                    f"{node.get('id')} connector.request.input_mapping[{mapping_index}] must be an object",
-                    mapping_path,
-                )
-            )
-            continue
-        source = mapping.get("from")
-        target = mapping.get("to")
-        if not isinstance(source, str) or source == "/input/" or not source.startswith("/input/"):
-            errors.append(
-                _validation_error(
-                    "input_mapping_source_invalid",
-                    f"{node.get('id')} connector.request.input_mapping[{mapping_index}].from must start with /input/",
-                    mapping_path + ["from"],
-                )
-            )
-        if not _valid_http_input_mapping_target(target):
-            errors.append(
-                _validation_error(
-                    "input_mapping_target_invalid",
-                    f"{node.get('id')} connector.request.input_mapping[{mapping_index}].to must start with /body/ or be /query/<name>",
-                    mapping_path + ["to"],
-                )
-            )
-        if "required" in mapping and not isinstance(mapping.get("required"), bool):
-            errors.append(
-                _validation_error(
-                    "input_mapping_required_invalid",
-                    f"{node.get('id')} connector.request.input_mapping[{mapping_index}].required must be a boolean",
-                    mapping_path + ["required"],
-                )
-            )
+        location = f"{node.get('id')} connector.request.input_mapping[{mapping_index}]"
+        for code, field, reason in http_mapping_issues(mapping):
+            suffix = [field] if field else []
+            label = location + ("." + field if field else "")
+            errors.append(_validation_error(code, f"{label} {reason}", path + [mapping_index, *suffix]))
 
 
-def _validate_http_allowed_origins(
-    node: Dict[str, Any],
-    index: int,
-    origins: object,
-    errors: List[ValidationError],
-) -> None:
+def _validate_http_allowed_origins(node, index, origins, errors):
     path = ["nodes", index, "connector", "request", "allowed_origins"]
+    label = f"{node.get('id')} connector.request.allowed_origins"
     if not isinstance(origins, list) or not origins:
-        errors.append(
-            _validation_error(
-                "allowed_origins_invalid",
-                f"{node.get('id')} connector.request.allowed_origins must be a non-empty list",
-                path,
-            )
-        )
+        errors.append(_validation_error("allowed_origins_invalid", f"{label} must be a non-empty list", path))
         return
     if len(origins) > MAX_HTTP_ALLOWED_ORIGINS:
-        errors.append(
-            _validation_error(
-                "allowed_origins_too_many",
-                f"{node.get('id')} connector.request.allowed_origins must contain at most {MAX_HTTP_ALLOWED_ORIGINS} entries",
-                path,
-            )
-        )
-    for origin_index, origin in enumerate(origins[:MAX_HTTP_ALLOWED_ORIGINS]):
-        origin_path = path + [origin_index]
-        if not isinstance(origin, str):
-            errors.append(
-                _validation_error(
-                    "allowed_origin_entry_invalid",
-                    f"{node.get('id')} connector.request.allowed_origins[{origin_index}] must be an origin string",
-                    origin_path,
-                )
-            )
-            continue
-        try:
-            if len(origin.encode("utf-8")) > MAX_HTTP_ORIGIN_BYTES:
-                raise ValueError("origin too long")
-            parsed = urlsplit(origin)
-            hostname = parsed.hostname
-            _ = parsed.port
-        except (UnicodeError, ValueError):
-            hostname = None
-            parsed = None
-        if (
-            parsed is None
-            or parsed.scheme not in ("http", "https")
-            or not parsed.netloc
-            or not hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.path not in ("", "/")
-            or parsed.query
-            or parsed.fragment
-        ):
-            errors.append(
-                _validation_error(
-                    "allowed_origin_entry_invalid",
-                    f"{node.get('id')} connector.request.allowed_origins[{origin_index}] must be an http/https origin without userinfo, query, or fragment",
-                    origin_path,
-                )
-            )
-
-
-def _valid_http_input_mapping_target(target: object) -> bool:
-    if not isinstance(target, str):
-        return False
-    if target.startswith("/body/") and target != "/body/":
-        return True
-    if not target.startswith("/query/") or target == "/query/":
-        return False
-    return len(target.split("/")) == 3 and bool(target.split("/")[-1])
+        errors.append(_validation_error("allowed_origins_too_many", f"{label} must contain at most {MAX_HTTP_ALLOWED_ORIGINS} entries", path))
+    for position, origin in enumerate(origins[:MAX_HTTP_ALLOWED_ORIGINS]):
+        if isinstance(origin, str):
+            try:
+                _normalize_http_origin(origin, label, require_origin=True)
+                continue
+            except ConnectorExecutionError:
+                reason = "must be an http/https origin without userinfo, query, or fragment"
+        else:
+            reason = "must be an origin string"
+        errors.append(_validation_error("allowed_origin_entry_invalid", f"{label}[{position}] {reason}", path + [position]))
 
 
 def _validation_error(code: str, message: str, path: List[object]) -> ValidationError:

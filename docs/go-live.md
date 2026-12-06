@@ -219,14 +219,25 @@ configuration values. An older service that cannot confirm the mode is refused;
 the client never falls back to a workspace-only check. The option requires
 `--configured-instance`; both it and `--require-clean-run-audit` are read-only.
 
-The run-audit stage runs only after the protected operational report is ready
-and confirms the configured local workspace. It opens existing run and audit
-databases read-only and compares expected versus observed event counts in
-batches of up to 32 runs, up to 100 batches. It does not create state, acquire
-a lease, repair history, or use an unverified remote workspace. The local
-workspace identity is tied to the preceding check; an observed file replacement
-or run/audit commit during the scan invalidates its result. Scheduler lease
-renewals alone do not invalidate the two-database read.
+The run-audit stage requires a ready operational report for the configured
+workspace and storage backend. It compares run and audit event counts in up to
+100 batches of 32 runs. When a dispatch hold is required, the service must
+confirm the hold before the scan.
+
+SQLite reads the existing local run and audit databases. A file replacement or
+an observed run/audit commit invalidates the scan. Renewal of a lease in a
+separate scheduler database can proceed during the read.
+
+For PostgreSQL, the configured client reads the database and schema identity
+from the catalog. It sends a fresh challenge-bound digest with its authenticated
+workspace request. The service verifies that digest using its own PostgreSQL
+connection and calculates coverage within the same read-only, repeatable-read
+transaction. Concurrent commits appear on the next check. The proof uses the
+server's database, namespace and startup identity, so connection aliases for the
+same running instance are supported. A server restart or a failover between
+the two reads requires a fresh check. Both connections must reach the same
+PostgreSQL instance and namespace. A mismatch keeps traffic off. Older services
+must be upgraded before using required PostgreSQL audit coverage.
 
 JSON adds only `run_audit.status`, `checked_runs`, and `attention_runs`, with
 no IDs, paths, or continuation cursor. `clean` requires complete coverage and
@@ -241,7 +252,9 @@ The mode confirmation extends only the opt-in matched-workspace response to
 [`skill2workflow-workspace-readiness-0.2.0`](../schemas/workspace-readiness-0.2.0.schema.json).
 It retains the challenge, directory match and operational report, and adds the
 fixed loaded mode. Workspace-only requests retain their `0.1.0` response; the
-ordinary readiness GET is unchanged. Requests still fit the 256-byte bound
+ordinary readiness GET is unchanged. The opt-in PostgreSQL audit proof uses
+[workspace readiness 0.3.0](../schemas/workspace-readiness-0.3.0.schema.json)
+and includes the checked counts and loaded dispatch mode. Requests still fit the 256-byte bound
 and responses the 16 KiB bound. A successful observation does not freeze a
 process or its supervisor: recheck after every restart, and apply the hold to
 every standby. This check is for isolated recovery review, not a normal

@@ -4,6 +4,7 @@ import os
 import sqlite3
 import sys
 import threading
+import time
 from collections import deque
 from contextlib import closing, contextmanager
 from functools import cached_property, lru_cache
@@ -122,16 +123,36 @@ class _RuntimeConnection(sqlite3.Connection):
         return has_table(self, "run_checkpoint_workflows")
 
 
+def _enable_wal(db):
+    # Two fresh handles can both hold a read lock while upgrading journal mode.
+    # SQLite returns BUSY immediately on that upgrade, even with a busy handler.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            mode = db.execute("pragma journal_mode=wal").fetchone()
+            break
+        except sqlite3.OperationalError as error:
+            code = getattr(error, "sqlite_errorcode", None)
+            busy = code & 0xff == 5 if code is not None else str(error) == "database is locked"
+            remaining = deadline - time.monotonic()
+            if not busy or remaining <= 0:
+                raise
+            time.sleep(min(0.01, remaining))
+    if mode != ("wal",):
+        raise sqlite3.OperationalError("SQLite WAL mode unavailable")
+    db.execute("pragma busy_timeout=5000")
+
+
 class _RuntimeHandle:
     """A handle owned by one thread and one runtime store."""
 
     def __init__(self, path, *, wal=True):
         # Thread-local storage controls access. The store itself may be
         # disposed by a different thread after workers have exited.
-        self.db = sqlite3.connect(path, timeout=5, check_same_thread=False, factory=_RuntimeConnection)
+        self.db = sqlite3.connect(path, timeout=0 if wal else 5, check_same_thread=False, factory=_RuntimeConnection)
         try:
-            if wal and self.db.execute("pragma journal_mode=wal").fetchone() != ("wal",):
-                raise sqlite3.OperationalError("SQLite WAL mode unavailable")
+            if wal:
+                _enable_wal(self.db)
             self.db.execute("pragma synchronous=normal")
             self.db.execute("pragma foreign_keys=on")
             self.db.execute("pragma cache_size=-32000")

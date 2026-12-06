@@ -8,13 +8,13 @@ not copied into the result.
 
 from __future__ import annotations
 
-import json
 from typing import Dict, List, Optional
 
-from ._http_target_review import http_review_document, review_http_target
+from ._http_target_review import http_review_document
 from ._operator_text import operator_text as _operator_text
 from ._skill_source import recorded_skill_line
 from .compiler import validate_workflow_structured
+from .review_ir import NodeReview, bound_report, connector_counts, review_safety, workflow_identity
 from .retry_policy import effective_retry_policy
 
 
@@ -54,16 +54,7 @@ def _validated_explanation_graph(workflow: Dict[str, object]) -> tuple[List[Dict
 
 def draft_review_document(workflow: Dict[str, object]) -> Dict[str, object]:
     """Represent omitted legacy HTTP requests as empty objects for read-only review."""
-    if isinstance(workflow, dict) and isinstance(workflow.get("nodes"), list):
-        nodes = []
-        for node in workflow["nodes"]:
-            connector = node.get("connector") if isinstance(node, dict) else None
-            if (isinstance(connector, dict) and node.get("type") == "tool_call"
-                    and connector.get("id") in ("http", "http_assert") and "request" not in connector):
-                node = {**node, "connector": {**connector, "request": {}}}
-            nodes.append(node)
-        workflow = {**workflow, "nodes": nodes}
-    return workflow
+    return http_review_document(workflow, omitted_only=True)
 
 
 def build_draft_explanation(workflow: Dict[str, object]) -> Dict[str, object]:
@@ -75,26 +66,15 @@ def build_workflow_explanation(workflow: Dict[str, object]) -> Dict[str, object]
 
     raw_nodes, raw_edges = _validated_explanation_graph(workflow)
 
-    metadata = workflow.get("workflow")
-    if not isinstance(metadata, dict):  # validator already reports this; keep typing narrow.
-        raise ValueError("workflow.workflow must be an object")
-    policies = workflow.get("policies")
-    if not isinstance(policies, dict):
-        policies = {}
-
+    policies = workflow.get("policies") or {}
     nodes = [_node_explanation(node, policies) for node in raw_nodes]
     edges = [_edge_explanation(edge) for edge in raw_edges]
     input_contract = _input_contract(workflow.get("input_schema"))
-    connector_count = sum(1 for node in nodes if node["connector"] is not None)
-    side_effect_count = sum(
-        1 for node in nodes if node["external_side_effect"]
-    )
     summary = {
         "node_count": len(nodes),
         "edge_count": len(edges),
         "human_gate_count": sum(1 for node in nodes if node["type"] == "human_gate"),
-        "connector_node_count": connector_count,
-        "side_effecting_node_count": side_effect_count,
+        **connector_counts(nodes),
         "terminal_node_count": sum(
             1 for node in nodes if node["type"] in {"end", "failure"}
         ),
@@ -111,48 +91,16 @@ def build_workflow_explanation(workflow: Dict[str, object]) -> Dict[str, object]
     }
     result: Dict[str, object] = {
         "schema_version": WORKFLOW_EXPLANATION_SCHEMA_VERSION,
-        "workflow": {
-            "id": str(metadata.get("id", "")),
-            "version": str(metadata.get("version", "")),
-            "status": str(metadata.get("status", "")),
-        },
+        "workflow": workflow_identity(workflow),
         "entry": str(workflow.get("entry", "")),
         "summary": summary,
         "nodes": nodes,
         "edges": edges,
         "input_contract": input_contract,
         "policies": _policy_explanation(policies),
-        "safety": {
-            "side_effect_free": True,
-            "connector_calls": False,
-            "credentials_resolved": False,
-            "raw_values_included": False,
-        },
+        "safety": review_safety(),
     }
-    encoded = json.dumps(
-        result,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
-    if len(encoded) > MAX_WORKFLOW_EXPLANATION_BYTES:
-        raise ValueError(
-            "workflow explanation exceeds "
-            f"{MAX_WORKFLOW_EXPLANATION_BYTES} bytes"
-        )
-    pretty_encoded = json.dumps(
-        result,
-        ensure_ascii=False,
-        indent=2,
-        allow_nan=False,
-    ).encode("utf-8")
-    if len(pretty_encoded) > MAX_WORKFLOW_EXPLANATION_BYTES:
-        raise ValueError(
-            "workflow explanation exceeds "
-            f"{MAX_WORKFLOW_EXPLANATION_BYTES} bytes"
-        )
-    return result
+    return bound_report(result, "workflow explanation", MAX_WORKFLOW_EXPLANATION_BYTES)
 
 
 def render_workflow_explanation_text(explanation: Dict[str, object]) -> str:
@@ -271,21 +219,20 @@ _BEHAVIOR_NOTES = {
 
 def node_execution_facts(node, index, policies):
     """Classify a validated node without copying text, custom IDs or request values."""
-    node_type, connector = node['type'], node.get('connector')
-    issue = pointer = retry = None
-    if node_type == 'tool_call':
+    review = NodeReview(node, policies)
+    issue = review.http_target_issue()
+    pointer = None
+    if issue:
+        pointer = f'/nodes/{index}/connector/request' + ('' if issue == 'missing_request' else '/url')
+    if review.dispatched:
         behavior = {'http': 'http_action', 'http_assert': 'http_assertion', 'manual': 'manual_binding_refused'
-                    }.get(connector['id'], 'registered_connector')
-        if behavior in ('http_action', 'http_assertion'):
-            issue, _ = review_http_target(connector.get('request'))
-            if issue:
-                pointer = f'/nodes/{index}/connector/request' + ('' if issue == 'missing_request' else '/url')
-        retry = effective_retry_policy(node.get('retry'), policies)
+                    }.get(review.connector_id, 'registered_connector')
     else:
         behavior = {'start': 'advance', 'end': 'complete', 'failure': 'fail', 'human_gate': 'wait_for_approval',
-                    'verification': 'record_verification'}.get(node_type, node_type if node_type in _BEHAVIOR_NOTES else 'record_only')
-    return {'behavior': behavior, 'http_target_issue': issue, 'repair_pointer': pointer, 'retry': retry,
-            'connector_metadata_only': connector is not None and node_type != 'tool_call'}
+                    'verification': 'record_verification'}.get(review.kind, review.kind if review.kind in _BEHAVIOR_NOTES else 'record_only')
+    return {'behavior': behavior, 'http_target_issue': issue, 'repair_pointer': pointer,
+            'retry': review.retry() if review.dispatched else None,
+            'connector_metadata_only': review.binding is not None and not review.dispatched}
 
 
 def describe_node_execution(facts, *, recorded_line=None):
@@ -319,51 +266,21 @@ def describe_node_execution(facts, *, recorded_line=None):
 
 
 def _node_explanation(node: Dict[str, object], policies: Dict[str, object]) -> Dict[str, object]:
-    connector = _connector_explanation(node.get("connector"))
+    review = NodeReview(node, policies)
+    method = review.request.get("method")
+    connector = review.connector_metadata(method=method.upper() if isinstance(method, str) else "")
+    if connector is not None:
+        connector.update(input_mapping_count=len(review.mappings) if isinstance(review.mappings, list) else 0,
+                         external_side_effect=True)
     timeout = node.get("timeout_ms")
-    if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, int)):
-        timeout = None
     return {
-        "id": str(node.get("id", "")),
-        "type": str(node.get("type", "")),
-        "transitions": {
-            "success": _optional_string(node.get("on_success")),
-            "failure": _optional_string(node.get("on_failure")),
-            "fallback": _optional_string(node.get("on_fallback")),
-        },
+        "id": node["id"],
+        "type": review.kind,
+        "transitions": {key: node.get("on_" + key) for key in ("success", "failure", "fallback")},
         "connector": connector,
-        "external_side_effect": bool(
-            node.get("type") == "tool_call" and connector is not None
-        ),
-        "retry": effective_retry_policy(node.get("retry"), policies),
-        "timeout_ms": timeout,
-    }
-
-
-def _connector_explanation(value: object) -> Optional[Dict[str, object]]:
-    if value is None:
-        return None
-    if not isinstance(value, dict):
-        return {"id": "", "kind": "", "method": "", "credential_handle_count": 0, "input_mapping_count": 0, "external_side_effect": False}
-    request = value.get("request")
-    if not isinstance(request, dict):
-        request = {}
-    credentials = value.get("credentials")
-    if not isinstance(credentials, list):
-        credentials = []
-    mappings = request.get("input_mapping")
-    if not isinstance(mappings, list):
-        mappings = []
-    method = request.get("method", "")
-    if not isinstance(method, str):
-        method = ""
-    return {
-        "id": str(value.get("id", "")),
-        "kind": str(value.get("kind", "")),
-        "method": method.upper() if method else "",
-        "credential_handle_count": len(credentials),
-        "input_mapping_count": len(mappings),
-        "external_side_effect": True,
+        "external_side_effect": review.dispatched,
+        "retry": review.retry(),
+        "timeout_ms": timeout if type(timeout) is int else None,
     }
 
 
@@ -427,30 +344,8 @@ def _input_contract(schema: object) -> Dict[str, object]:
 
 
 def _policy_explanation(policies: Dict[str, object]) -> Dict[str, object]:
-    retry = policies.get("default_retry")
-    if not isinstance(retry, dict):
-        retry = {}
-    workflow_timeout = policies.get("workflow_timeout_ms")
-    if isinstance(workflow_timeout, bool) or not isinstance(workflow_timeout, int):
-        workflow_timeout = None
-    default_timeout = policies.get("default_timeout_ms")
-    if isinstance(default_timeout, bool) or not isinstance(default_timeout, int):
-        default_timeout = None
     return {
-        "default_retry": {
-            "max_attempts": _nonnegative_int(retry.get("max_attempts"), 0),
-            "backoff_ms": _nonnegative_int(retry.get("backoff_ms"), 0),
-        },
-        "default_timeout_ms": default_timeout,
-        "workflow_timeout_ms": workflow_timeout,
+        "default_retry": effective_retry_policy(None, policies),
+        "default_timeout_ms": policies.get("default_timeout_ms"),
+        "workflow_timeout_ms": policies.get("workflow_timeout_ms"),
     }
-
-
-def _optional_string(value: object) -> Optional[str]:
-    return str(value) if isinstance(value, str) else None
-
-
-def _nonnegative_int(value: object, default: int) -> int:
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-        return value
-    return default

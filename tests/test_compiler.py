@@ -12,6 +12,38 @@ from skill2workflow.compiler import (
 
 
 class CompilerTests(TestCase):
+    def test_dag_shape_and_semantic_findings_keep_public_paths_and_order(self):
+        from tests.test_dag_runner import dag
+        workflow = dag("for_each")
+        workflow["nodes"][1].update(side_effect="invalid", compensation={"version": "x"},
+                                    max_concurrency=0, items="/input/~x", max_items=0)
+        findings = validate_workflow_structured(workflow)
+        self.assertEqual([(row["code"], row["path"]) for row in findings], [
+            ("invalid_side_effect", ["nodes", 1, "side_effect"]),
+            ("workflow_reference_invalid", ["nodes", 1, "compensation"]),
+            ("dag_concurrency_invalid", ["nodes", 1, "max_concurrency"]),
+            ("for_each_pointer_invalid", ["nodes", 1, "items"]),
+            ("for_each_limit_invalid", ["nodes", 1, "max_items"]),
+        ])
+
+    def test_http_admission_keeps_all_diagnostics_in_field_order(self):
+        workflow = compile_ir_to_workflow({"ordered_steps": ["Record result"]})
+        request = {"allowed_origins": [1, "https://example.test/private-path"], "input_mapping": [
+            {"from": "/wrong", "to": "/query/invalid/another", "required": 1}, False,
+        ]}
+        workflow["nodes"][1].update(type="tool_call", connector={"id": "http", "request": request})
+        findings = validate_workflow_structured(workflow)
+        self.assertEqual([(row["code"], row["path"][4:]) for row in findings], [
+            ("allowed_origin_entry_invalid", ["allowed_origins", 0]),
+            ("allowed_origin_entry_invalid", ["allowed_origins", 1]),
+            ("input_mapping_source_invalid", ["input_mapping", 0, "from"]),
+            ("input_mapping_target_invalid", ["input_mapping", 0, "to"]),
+            ("input_mapping_required_invalid", ["input_mapping", 0, "required"]),
+            ("input_mapping_invalid", ["input_mapping", 1]),
+        ])
+        self.assertTrue(all(row["path"][:4] == ["nodes", 1, "connector", "request"] for row in findings))
+        self.assertNotIn("private-path", str(findings))
+
     def test_cycle_through_a_long_chain_has_a_structured_diagnostic(self):
         size = 1200
         names = [f"step_{index}" for index in range(size)]

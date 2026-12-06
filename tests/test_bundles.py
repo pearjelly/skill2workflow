@@ -46,6 +46,25 @@ class WorkflowBundleTests(TestCase):
         self.assertEqual(report["workflow"]["version"], "0.1.0")
         self.assertNotIn("description", json.dumps(report))
 
+    def test_published_manifest_accepts_each_supported_workflow_dsl(self):
+        from jsonschema import Draft202012Validator
+        from tests.test_dag_runner import dag
+        validator = Draft202012Validator(json.loads((ROOT / "schemas/workflow-bundle-0.1.0.schema.json").read_bytes()))
+        with TemporaryDirectory() as temporary:
+            for version in ("0.1.0", "0.2.0", "0.3.0"):
+                with self.subTest(version=version):
+                    workflow = dag() if version == "0.3.0" else json.loads(FIXTURE.read_bytes())
+                    workflow["schema_version"] = version
+                    workflow["workflow"]["version"] = "v" * 80
+                    bundle = Path(temporary) / f"{version}.s2w"
+                    create_workflow_bundle(workflow, bundle)
+                    with zipfile.ZipFile(bundle) as archive:
+                        manifest = json.loads(archive.read("manifest.json"))
+                    self.assertEqual(load_verified_workflow_bundle(bundle), workflow)
+                    validator.validate(manifest)
+                    manifest["secret_hygiene"]["findings"] = False
+                    self.assertFalse(validator.is_valid(manifest))
+
     def test_verify_rejects_tampered_workflow_without_echoing_values(self):
         workflow = json.loads(FIXTURE.read_text(encoding="utf-8"))
         with TemporaryDirectory() as temporary:

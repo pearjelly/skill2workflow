@@ -19,7 +19,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Dict, Optional, Tuple
 
 from ._atomic_publish import publish_new_file, staged_file
-from .ops.bundle import file_manifest, parse_member, workflow_manifest
+from .ops.bundle import BUNDLE_SCHEMA_VERSION, BundleManifest, BundledWorkflow, bundle_manifest, file_manifest, parse_member, workflow_manifest
 from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from ._json_values import is_sha256, json_equal
 from .compiler import validate_workflow_structured
@@ -27,7 +27,6 @@ from .secret_hygiene import scan_json_value
 from .workflow_diff import render_bundle_diff_text, workflow_diff_changes
 
 
-BUNDLE_SCHEMA_VERSION = "skill2workflow-workflow-bundle-0.1.0"
 BUNDLE_VERIFICATION_SCHEMA_VERSION = "skill2workflow-workflow-bundle-verification-0.1.0"
 BUNDLE_DIFF_SCHEMA_VERSION = "skill2workflow-workflow-bundle-diff-0.1.0"
 BUNDLE_ARCHIVE_DIFF_SCHEMA_VERSION = "skill2workflow-workflow-bundle-diff-0.2.0"
@@ -54,14 +53,8 @@ def create_workflow_bundle(
     _validate_bundle_workflow(workflow)
     workflow_bytes = _canonical_json_bytes(workflow, "workflow artifact")
     member = file_manifest("workflow.json", workflow_bytes)
-    metadata = workflow_manifest(workflow, member)
-    manifest = {
-        "schema_version": BUNDLE_SCHEMA_VERSION,
-        "workflow": metadata,
-        "files": [member],
-        "connectors": _connector_ids(workflow),
-        "secret_hygiene": {"status": "passed", "findings": 0},
-    }
+    manifest = BundleManifest.model_validate(bundle_manifest(workflow, member)).model_dump()
+    metadata = manifest["workflow"]
     manifest_bytes = _canonical_json_bytes(manifest, "bundle manifest")
     archive_bytes = _build_archive(manifest_bytes, workflow_bytes)
     if len(archive_bytes) > MAX_BUNDLE_ARCHIVE_BYTES:
@@ -418,27 +411,22 @@ def _read_member_bounded(archive: zipfile.ZipFile, info: zipfile.ZipInfo, limit:
 def _validate_manifest(
     manifest: Dict[str, object], workflow: Dict[str, object], member: dict
 ) -> Optional[Tuple[str, str]]:
-    if set(manifest) != {"schema_version", "workflow", "files", "connectors", "secret_hygiene"}:
+    if set(manifest) != BundleManifest.model_fields.keys():
         return "manifest_fields", "$.manifest"
-    if manifest.get("schema_version") != BUNDLE_SCHEMA_VERSION:
+    if manifest["schema_version"] != BUNDLE_SCHEMA_VERSION:
         return "manifest_schema", "$.manifest.schema_version"
-    workflow_meta = manifest.get("workflow")
+    workflow_meta = manifest["workflow"]
     if not isinstance(workflow_meta, dict):
         return "manifest_workflow", "$.manifest.workflow"
-    if set(workflow_meta) != {"id", "version", "schema_version", "status", "bytes", "sha256"}:
+    if set(workflow_meta) != BundledWorkflow.model_fields.keys():
         return "manifest_workflow_fields", "$.manifest.workflow"
-    actual_meta = workflow.get("workflow")
-    if not isinstance(actual_meta, dict):
+    if not isinstance(workflow.get("workflow"), dict):
         return "invalid_workflow", "$.workflow"
-    if not json_equal(workflow_meta, workflow_manifest(workflow, member)):
-        return "manifest_workflow_mismatch", "$.manifest.workflow"
-    if not json_equal(manifest.get("files"), [member]):
-        return "manifest_files_mismatch", "$.manifest.files"
-    expected_connectors = _connector_ids(workflow)
-    if manifest.get("connectors") != expected_connectors:
-        return "manifest_connectors_mismatch", "$.manifest.connectors"
-    if not json_equal(manifest.get("secret_hygiene"), {"status": "passed", "findings": 0}):
-        return "manifest_secret_hygiene", "$.manifest.secret_hygiene"
+    expected = bundle_manifest(workflow, member)
+    for field, code in (("workflow", "manifest_workflow_mismatch"), ("files", "manifest_files_mismatch"),
+                        ("connectors", "manifest_connectors_mismatch"), ("secret_hygiene", "manifest_secret_hygiene")):
+        if not json_equal(manifest[field], expected[field]):
+            return code, "$.manifest." + field
     return None
 
 
@@ -450,21 +438,6 @@ def _invalid(report: Dict[str, object], code: str, path: str):
 def _is_symlink(info: zipfile.ZipInfo) -> bool:
     mode = (info.external_attr >> 16) & 0xFFFF
     return stat.S_ISLNK(mode)
-
-
-def _connector_ids(workflow: Dict[str, object]):
-    nodes = workflow.get("nodes", [])
-    if not isinstance(nodes, list):
-        return []
-    return sorted(
-        {
-            str((node.get("connector") or {}).get("id") or "")
-            for node in nodes
-            if isinstance(node, dict)
-            and isinstance(node.get("connector"), dict)
-            and str((node.get("connector") or {}).get("id") or "")
-        }
-    )
 
 
 def _workflow_has_absolute_local_source_path(workflow: Dict[str, object]) -> bool:

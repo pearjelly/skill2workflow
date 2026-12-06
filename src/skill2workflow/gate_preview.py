@@ -3,14 +3,13 @@
 import json
 from graphlib import TopologicalSorter
 
-from ._http_target_review import review_http_target
 from ._operator_text import operator_text
 from ._skill_source import source_field_hint
 from .compiler import validate_workflow_structured, _decision_targets
 from .engine.dag_runner import entries
 from .explain import MAX_WORKFLOW_EXPLANATION_BYTES, MAX_WORKFLOW_EXPLANATION_EDGES, MAX_WORKFLOW_EXPLANATION_NODES
 from .preflight import HTTP_ISSUE_GUIDANCE, check_scoped_http_requests
-from .retry_policy import effective_retry_policy
+from .review_ir import NodeReview
 
 
 GATE_PREVIEW_SCHEMA = "skill2workflow-bundle-gate-preview-0.1.0"
@@ -26,18 +25,14 @@ class GateHttpRequestBlocked(ValueError):
 
 
 def _connector(node, policies):
-    binding = node["connector"]
-    connector_id = binding["id"]
-    kind = connector_id if connector_id in ("http", "http_assert", "manual") else "external"
-    method = issue = None
-    if kind in ("http", "http_assert"):
-        request = binding.get("request")
-        issue = review_http_target(request)[0]
-        if isinstance(request, dict):
-            verb = request.get("method") or "GET"
-            method = verb.upper() if isinstance(verb, str) and verb.upper() in _COMMON_METHODS else "custom"
-    return {"node_id": node["id"], "kind": kind, "http_method": method, "http_target_issue": issue,
-            "attempt_limit_per_visit": 1 + effective_retry_policy(node.get("retry"), policies)["max_attempts"]}
+    review = NodeReview(node, policies)
+    kind = review.connector_id if review.connector_id in ("http", "http_assert", "manual") else "external"
+    method = None
+    if review.http and isinstance(review.raw_request, dict):
+        verb = review.request.get("method") or "GET"
+        method = verb.upper() if isinstance(verb, str) and verb.upper() in _COMMON_METHODS else "custom"
+    return {"node_id": node["id"], "kind": kind, "http_method": method, "http_target_issue": review.http_target_issue(),
+            "attempt_limit_per_visit": 1 + review.retry()["max_attempts"]}
 
 
 def _routes(node):

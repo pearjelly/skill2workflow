@@ -186,8 +186,7 @@ def _only_source_location_changed(old: dict, new: dict) -> bool:
 
 
 def _skill_line_note(node, workflow, side):
-    from ._http_target_review import review_http_target
-    from .retry_policy import effective_retry_policy
+    from .review_ir import NodeReview
 
     line = recorded_skill_line(node)
     if line is None:
@@ -196,14 +195,12 @@ def _skill_line_note(node, workflow, side):
     if kind == "human_gate":
         behavior = "waits for approval"
     elif kind == "tool_call":
-        connector = node["connector"]
-        behavior = {"http": "HTTP action", "http_assert": "HTTP JSON assertion"}.get(connector["id"], "tool call")
-        if connector["id"] in {"http", "http_assert"}:
-            issue, _ = review_http_target(connector.get("request"))
-            if issue:
-                behavior += "; " + {"missing_request": "request missing", "missing_url": "URL missing",
-                                    "invalid_url": "URL invalid"}.get(issue, "request needs review")
-        retry = effective_retry_policy(node.get("retry"), workflow.get("policies"))
+        review = NodeReview(node, workflow.get("policies"))
+        behavior = {"http": "HTTP action", "http_assert": "HTTP JSON assertion"}.get(review.connector_id, "tool call")
+        if issue := review.http_target_issue():
+            behavior += "; " + {"missing_request": "request missing", "missing_url": "URL missing",
+                                "invalid_url": "URL invalid"}[issue]
+        retry = review.retry()
         attempts = 1 + retry["max_attempts"]
         behavior += f"; at most {attempts} dispatch attempt{'s' if attempts != 1 else ''} per visit"
         if attempts > 1:

@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
 import hashlib
+import hmac
 import json
 import re
 
@@ -97,6 +98,31 @@ def _dsn(config):
                             oversized_message="PostgreSQL DSN exceeds size limit").decode().strip()
 
 
+def _audit_target_proof(db, namespace, challenge):
+    db.execute("set transaction isolation level repeatable read, read only")
+    # The namespace comes only from _namespace(). Keep temporary relations behind the application tables.
+    db.execute(f"set local search_path to {namespace}, pg_catalog, pg_temp")
+    # Read from the actual database serving this connection. Names alone can coincide
+    # on distinct servers, or after the database or namespace has been replaced.
+    row = db.execute("""select current_database(), d.oid, n.nspname, n.oid, current_setting('port'),
+                               extract(epoch from pg_postmaster_start_time())::text
+                        from pg_catalog.pg_database d, pg_catalog.pg_namespace n where d.datname=current_database() and n.nspname=%s""",
+                     (namespace,)).fetchone()
+    if row is None:
+        raise ValueError("PostgreSQL workspace unavailable")
+    return hashlib.sha256(json.dumps(["run-audit", challenge, *row], separators=(",", ":")).encode()).hexdigest()
+
+
+def configured_audit_target(config, challenge):
+    """Bind the configured database to a nonce without exporting connection or catalog details."""
+    import psycopg
+    try:
+        with psycopg.connect(_dsn(config), connect_timeout=3) as db:
+            return _audit_target_proof(db, _namespace(config.postgres_workspace), challenge)
+    except psycopg.Error:
+        raise ValueError("configured PostgreSQL workspace unavailable") from None
+
+
 def inspect_workspace(config):
     """Check the configured catalog and role without writing state."""
     try:
@@ -145,7 +171,10 @@ class PostgresBackend:
             self.pool.open(wait=True, timeout=5)
             with self.pool.connection() as db:
                 db.execute("select pg_advisory_xact_lock(hashtext(%s))", (self.namespace,))
-                db.execute("create schema if not exists " + self.namespace)
+                # A provisioned schema only needs schema-level privileges. PostgreSQL checks
+                # database CREATE even for CREATE SCHEMA IF NOT EXISTS on an existing name.
+                if db.execute("select to_regnamespace(%s)", (self.namespace,)).fetchone()[0] is None:
+                    db.execute("create schema if not exists " + self.namespace)
                 db.execute("""create table if not exists workspace_metadata (
                            singleton boolean primary key check(singleton),layout_version text not null)""")
                 db.execute("insert into workspace_metadata values(true,%s) on conflict do nothing", (STATE_LAYOUT_VERSION,))
@@ -187,6 +216,27 @@ class PostgresBackend:
                     self._active.reset(token)
         except (Error, PoolTimeout) as exc:
             raise OSError("PostgreSQL workflow storage is unavailable") from exc
+
+    def workspace_run_audit(self, challenge, expected, *, permitted):
+        from ..run_audit_scan import live_audit_coverage
+
+        from psycopg import Error
+        from psycopg_pool import PoolTimeout
+        matched = False
+        try:
+            with self.pool.connection() as db:
+                if not hmac.compare_digest(_audit_target_proof(db, self.namespace, challenge), expected):
+                    return None
+                matched = True
+                if permitted:
+                    tx = _Transaction(db, self.namespace)
+                    return live_audit_coverage(tx, tx)
+            status = "not_checked"
+        except (ValueError, OSError, Error, PoolTimeout):
+            if not matched:
+                raise ValueError("PostgreSQL workspace proof unavailable") from None
+            status = "unavailable"
+        return {"status": status, "checked_runs": None, "attention_runs": None}
 
     def job_queue(self):
         from ..engine.postgres import PostgresJobQueue

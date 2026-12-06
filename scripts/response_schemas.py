@@ -1,6 +1,7 @@
 """Export standalone schemas with the identifiers and fragments of the public 0.1 API."""
 from skill2workflow.api.contracts import PUBLISHED_MODELS, published_name
 from skill2workflow.domain.backup import LocalBackupInventory, LocalBackupPlan
+from skill2workflow.ops.bundle import BundleManifest
 
 # Older schemas use two historical $id spellings independently of the filename.
 _SHORT_IDS = {
@@ -65,7 +66,7 @@ def _rename_refs(value, aliases):
 
 def responses():
     result = {}
-    for model in (*PUBLISHED_MODELS, LocalBackupInventory, LocalBackupPlan):
+    for model in (*PUBLISHED_MODELS, LocalBackupInventory, LocalBackupPlan, BundleManifest):
         filename = published_name(model) + ".schema.json"
         name = model.__name__
         schema = model.model_json_schema(by_alias=True)
@@ -83,6 +84,13 @@ def responses():
         if name == "LiveSnapshot":
             # The standalone artifact contract also covers unpaginated offline snapshots.
             schema["required"].remove("window")
+        if model is BundleManifest:
+            # Keep the manifest's documented inline fragment paths.
+            definitions = schema.pop("$defs")
+            fields = schema["properties"]
+            fields["workflow"] = definitions["BundledWorkflow"]
+            fields["files"]["items"] = definitions["WorkflowFile"]
+            fields["secret_hygiene"] = definitions["HygieneCheck"]
         if model is LocalBackupPlan:
             # Keep the published enum fragment used by offline policy tooling.
             reason = schema["properties"]["blocking_reasons"]["items"]

@@ -21,9 +21,18 @@ async function approve(page) {
 
 try {
   const items = '[{"units":2,"meta":{"confirmed":true}}]';
+  const waitingApprover = await browser.newPage();
+  await openRun(waitingApprover, bob, runId, "approver");
+  const draft = waitingApprover.getByLabel("ticket", { exact: true });
+  await draft.fill("unfinished review");
+  const snapshotRow = await waitingApprover.getByRole("button", { name: runId, exact: true }).elementHandle();
+  let refreshedSnapshots = 0;
+  waitingApprover.on("request", req => {
+    if (req.url().endsWith("/api/v1/control-snapshot")) refreshedSnapshots++;
+  });
   for (const [index, port] of [alice, bob].entries()) {
-    const page = await browser.newPage();
-    await openRun(page, port, runId, "approver");
+    const page = index ? waitingApprover : await browser.newPage();
+    if (!index) await openRun(page, port, runId, "approver");
     await page.getByRole("heading", { name: "Review nested request" }).waitFor();
     await page.getByText(index + " of 2 approvals recorded.").waitFor();
     assert.equal(await page.getByRole("button", { name: "Cancel run", exact: true }).count(), 0);
@@ -38,6 +47,10 @@ try {
       await page.getByLabel("accepted", { exact: true }).selectOption("false");
       await page.getByLabel("optional", { exact: true }).fill("null");
     } else {
+      // Alice's vote arrives over the live stream while Bob is editing the same gate.
+      assert.equal(await draft.inputValue(), "unfinished review");
+      assert.equal(await snapshotRow.evaluate(node => node.isConnected), true);
+      assert.equal(refreshedSnapshots, 0);
       await page.getByRole("button", { name: "Edit form as JSON" }).click();
       const form = page.getByLabel("Approval form JSON");
       const good = '{"ticket":"reviewed","amount":9007199254740993,"accepted":false,"optional":null,"extra":-0.0,"items":' + items + '}';
@@ -128,8 +141,20 @@ try {
     name: "runs.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(snapshot))
   });
   await observer.getByRole("button", { name: "run_399", exact: true }).waitFor();
+  const firstRow = observer.locator("tbody tr").first();
+  await firstRow.scrollIntoViewIfNeeded();
+  await firstRow.hover();
+  const beforeWheel = await observer.evaluate(() => scrollY);
+  await observer.mouse.wheel(0, 600);
+  await observer.waitForFunction(y => scrollY > y, beforeWheel);
+
   const search = observer.getByLabel("Filter records", { exact: true });
   await search.focus();
+  await observer.keyboard.insertText("unmatched input ".repeat(2048));
+  await observer.waitForFunction(() => !document.querySelector("tbody tr"));
+  assert.equal(await search.evaluate(input => document.activeElement === input), true);
+  await search.fill("");
+  await observer.waitForFunction(() => document.querySelector("tbody")?.rows.length === 400);
   const position = await search.evaluate(input => {
     scrollTo(0, input.getBoundingClientRect().top + scrollY - 40);
     return scrollY;

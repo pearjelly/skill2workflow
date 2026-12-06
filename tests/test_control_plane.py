@@ -541,8 +541,8 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         records = LocalControlPlane(state_dir, storage="sqlite").list_workflows()
         audits = LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
 
-        self.assertEqual(len(results), 2)
         self.assertEqual(failures, [])
+        self.assertEqual(len(results), 2)
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["version"], "1.0.0")
         self.assertEqual(

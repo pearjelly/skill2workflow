@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from "preact/hooks";
+import { useEffect, useState, useRef, useMemo } from "preact/hooks";
 import {
   message,
   request,
@@ -160,6 +160,14 @@ export function Monitor({ role }: { role: import("./client").WorkspaceRole }) {
       if (rev === upload.current) setError(message(e));
     }
   }
+  // An SSE replay update changes the timeline, independently of the snapshot and graph.
+  const records = useMemo(() => snapshot && (
+    <SnapshotRecords snapshot={snapshot} openRun={live ? setId : undefined} />
+  ), [snapshot, live]);
+  const activeNode = replay.at(-1)?.node_id;
+  const diagram = useMemo(() => topology && (
+    <WorkflowGraph workflow={topology} selected="" onSelect={() => {}} active={activeNode} />
+  ), [topology, activeNode]);
   return (
     <section class="studio-monitor">
       <header>
@@ -208,14 +216,7 @@ export function Monitor({ role }: { role: import("./client").WorkspaceRole }) {
             setId(target);
           }}
         />
-      ) : (
-        snapshot && (
-          <SnapshotRecords
-            snapshot={snapshot}
-            openRun={live ? setId : undefined}
-          />
-        )
-      )}
+      ) : records}
       {live && detail?.run.run_id === id && detail && (
         <article>
           <header>
@@ -242,14 +243,7 @@ export function Monitor({ role }: { role: import("./client").WorkspaceRole }) {
               onReview={() => setRefresh((n) => n + 1)}
             />
           )}
-          {topology && (
-            <WorkflowGraph
-              workflow={topology}
-              selected=""
-              onSelect={() => {}}
-              active={replay.at(-1)?.node_id}
-            />
-          )}
+          {diagram}
           <ol>
             {replay.map((e) => (
               <li key={e.sequence}>

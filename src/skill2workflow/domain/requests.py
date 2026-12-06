@@ -147,6 +147,7 @@ class WorkspaceProof(RequestFields):
     challenge: Annotated[str, Field(min_length=32, max_length=32, pattern="^[0-9a-f]{32}$")]
     workspace_proof: Digest
     include_recurring_dispatch: NotRequired[Yes]
+    audit_proof: NotRequired[Digest]
 
 
 class ReviewDispatch(RequestFields):
@@ -243,7 +244,7 @@ APPROVAL_OUTCOME = OperationContract("approval outcome", None, (run_detail.Appro
 OPERATIONS = {
     "run_detail": OperationContract("run detail", None, RUN_DETAIL.responses + RUN_EVENTS.responses + APPROVAL_OUTCOME.responses,
                                    RUN_DETAIL.byte_limit, reject_duplicate_keys=True),
-    "workspace_readiness": OperationContract("operational readiness", WORKSPACE_PROOF, (operations.WorkspaceReadiness, operations.WorkspaceDispatchReadiness),
+    "workspace_readiness": OperationContract("operational readiness", WORKSPACE_PROOF, (operations.WorkspaceReadiness, operations.WorkspaceDispatchReadiness, operations.WorkspaceAuditReadiness),
                                              16 * 1024, reject_duplicate_keys=True),
     "all_audit_consistency": OperationContract("audit consistency", None, (audit.RunAuditReport, audit.RunAuditPage, audit.RunAuditSummary),
                                                64 * 1024, reject_duplicate_keys=True),

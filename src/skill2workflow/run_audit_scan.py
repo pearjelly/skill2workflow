@@ -128,23 +128,25 @@ def check_clean_offline_run_audit(state_dir: Path) -> bool:
     return _with_offline_audit_snapshots(state_dir, evaluate)
 
 
+def live_audit_coverage(runs, control):
+    """Read bounded counts from one pinned relational snapshot per store."""
+    if runs.execute("select 1 from runs where run_id is null or run_id = '' limit 1").fetchone():
+        raise ValueError("run audit coverage is incomplete")
+    checked = attention = 0
+    status = "incomplete"
+    for counts, has_more in islice(_audit_coverage_batches(runs, control), MAX_LIVE_RUN_AUDIT_BATCHES):
+        checked += counts["checked_runs"]
+        attention += counts["attention_runs"]
+        if not has_more:
+            status = "attention" if attention else "clean"
+    return {"status": status, "checked_runs": checked, "attention_runs": attention}
+
+
 def scan_live_run_audit(state_dir: Path, *, expected_identity: tuple[int, int]) -> dict:
     """Summarize coverage on an authenticated local workspace, without a lease or cursor."""
-    def evaluate(runs, control):
-        if runs.execute("select 1 from runs where run_id is null or run_id = '' limit 1").fetchone():
-            raise ValueError("run audit coverage is incomplete")
-        checked = attention = 0
-        status = "incomplete"
-        for counts, has_more in islice(_audit_coverage_batches(runs, control), MAX_LIVE_RUN_AUDIT_BATCHES):
-            checked += counts["checked_runs"]
-            attention += counts["attention_runs"]
-            if not has_more:
-                status = "attention" if attention else "clean"
-        return {"status": status, "checked_runs": checked, "attention_runs": attention}
-
     if expected_identity is None:
         raise ValueError("configured workspace identity unavailable")
-    return _with_run_audit_snapshots(state_dir, evaluate, stopped=False, expected_identity=expected_identity)
+    return _with_run_audit_snapshots(state_dir, live_audit_coverage, stopped=False, expected_identity=expected_identity)
 
 
 def _with_offline_audit_snapshots(state_dir: Path, evaluate):
