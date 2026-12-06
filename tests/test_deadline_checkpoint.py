@@ -12,7 +12,7 @@ from skill2workflow.rehearsal import _FixtureHandler, _serving
 from skill2workflow.run_event_page import build_event_page, render_event_page
 from tests.test_approval_preconditions import _service
 from tests.test_approval_review import _invoke
-from tests.test_executor import _TestClock
+from tests.support.connector_runtime import WorkflowClock
 from tests.test_http_json_admission import _post
 from tests.test_service import AUTH_TOKEN
 
@@ -45,7 +45,7 @@ class DeadlineCheckpointTests(TestCase):
             with self.subTest(writer=writer), TemporaryDirectory() as tmp:
                 control = LocalControlPlane(Path(tmp), storage="sqlite", execution_owner="lease-owner")
                 self.addCleanup(control.close)
-                clock = _TestClock()
+                clock = WorkflowClock()
                 control.executor._clock = clock
                 control.publish_workflow(_plan("http://127.0.0.1:1", "workflow_timeout", gated=True))
                 waiting = control.run_published_workflow("slow", "0.1.0")
@@ -70,7 +70,7 @@ class DeadlineCheckpointTests(TestCase):
     def test_node_deadline_before_work_records_no_attempt(self):
         with TemporaryDirectory() as tmp:
             c = LocalControlPlane(Path(tmp), storage="sqlite", execution_owner="lease-owner")
-            clock = _TestClock()
+            clock = WorkflowClock()
             c.executor._clock = clock
             start = c.executor._start_node_window
 
@@ -92,7 +92,7 @@ class DeadlineCheckpointTests(TestCase):
     def test_post_attempt_priority_when_multiple_budgets_expire(self):
         for workflow_ms, code in ((5, "workflow_timeout"), (60000, "node_timeout")):
             with self.subTest(code=code), TemporaryDirectory() as tmp:
-                clock = _TestClock()
+                clock = WorkflowClock()
                 c = LocalControlPlane(Path(tmp), storage="sqlite", execution_owner="lease-owner")
                 c.executor._clock = clock
                 w = _plan("http://127.0.0.1:1", "node_timeout")
@@ -107,7 +107,7 @@ class DeadlineCheckpointTests(TestCase):
                 self.assertEqual(final["node_results"]["write"]["error_code"], code)
 
     def test_service_decision_reports_settled_failure_after_one_real_provider_write(self):
-        clock, posts = _TestClock(), []
+        clock, posts = WorkflowClock(), []
         node_budget_ms = 5000
 
         class Receiver(_FixtureHandler):
@@ -164,7 +164,7 @@ class DeadlineCheckpointTests(TestCase):
             for code in ("workflow_timeout", "execution_timeout", "node_timeout"):
                 for backoff in (False, True):
                     with self.subTest(storage=storage, owner=owner, code=code, backoff=backoff), TemporaryDirectory() as tmp:
-                        clock, calls = _TestClock(), []
+                        clock, calls = WorkflowClock(), []
                         class Runtime:
                             def execute_connector(self, node, *, backoff=backoff, calls=calls, clock=clock, **kwargs):
                                 calls.append(node["id"])
@@ -203,7 +203,7 @@ class DeadlineCheckpointTests(TestCase):
         for owner in ("", "lease-owner"):
             for backoff in (False, True):
                 with self.subTest(owner=owner, backoff=backoff), TemporaryDirectory() as tmp:
-                    clock, calls = _TestClock(), []
+                    clock, calls = WorkflowClock(), []
                     class Runtime:
                         def execute_connector(self, node, *, backoff=backoff, calls=calls, clock=clock, **kwargs):
                             calls.append(node["id"])

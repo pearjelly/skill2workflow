@@ -37,8 +37,8 @@ def invalid_step_edges():
     return flow
 
 
-def bearer_header():
-    return {"target": "header", "name": "Authorization", "handle": "demo_api_token", "prefix": "Bearer "}
+def bearer_header(handle="demo_api_token"):
+    return {"target": "header", "name": "Authorization", "handle": handle, "prefix": "Bearer "}
 
 
 def mapped_customer_workflow(version, workflow_id, name, url, source):

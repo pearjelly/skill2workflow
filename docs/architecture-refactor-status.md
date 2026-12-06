@@ -1,5 +1,9 @@
 # 架构重构验收记录
 
+提交 `7521fde` 的 GitHub Actions 首次 21/21 通过，从 21:06:56 至 21:09:00 UTC 共 124 秒，较 297 秒基线缩短 58.2%，较上一次减少 34 秒。Python 3.14 新增第三个覆盖率分片，三个分片各执行 979 项，合计仍为 2,937 项，汇总要求三个覆盖率文件全部存在。GitHub 分支覆盖率为 83.312%（7,648/9,180），本地为 83.344%（7,651/9,180）。托管 PostgreSQL 集成通过，97 份发布 Schema、OpenAPI、两份浏览器制品、发行 wheel 和安装资格回执均与 `0e9ff1f` 一致。核心代码为 46,049 行，五目录合计 134,060 行。[本次 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47701838894) · [基线 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47527955380)
+
+本地全测结束后，以相同产品代码重跑原运行时门槛，五轮均通过。15 步工作流持久化、持续提交下的 100 行快照和空载调度检测中位数分别为 1,336.7 runs/s、0.46600 ms、0.00871 ms。此前同一产品代码的两组并行验收各有两轮同时达到全部数值门槛。
+
 提交 `0e9ff1f` 的 GitHub Actions 首次 20/20 通过，从 21:00:16 至 21:02:54 UTC 共 158 秒，较 297 秒基线缩短 46.8%，低于 50% 门槛。托管分支覆盖率为 83.290%（7,646/9,180）。真实 PostgreSQL 集成作业通过。97 份 JSON Schema、OpenAPI 和两份浏览器制品与上一快照逐字节一致。冻结版的两次断网构建、已安装的运行时、Python 3.10 和 3.14 Quickstart、Chromium Bundle 交接均使用同一 wheel。托管 wheel SHA-256 为 `5982dc96182031d5becbf4c41150a625fd080bbd361d95f4cbc4c0ae3dcf8de7`，215 项包内摘要、26 份依赖、两种 SBOM 和两份安装资格回执通过核对。[本次 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47701103872)
 
 提交 `0e9ff1f` 让 PostgreSQL 在计时器索引变更提交后，以同工作区通知唤醒周期计划和工作流计时器。100 个未来计划的 3.3 秒稳态窗口中，两类队首读取都从 3 次降到 0 次，仍完成 4 次租约续期和 4 次 worker 维护。收到已提交的续租回显后，监听信任取剩余租期和本地单调时钟 10 秒上限的较小值。静默断流后，各自的下一轮维护恢复队首读取。重连会补读断线期间的提交。旧版 psycopg 和 SQLite 保留维护探测。[驱动通知契约](https://www.psycopg.org/psycopg3/docs/advanced/async.html#notifies-generator)

@@ -17,7 +17,8 @@ from skill2workflow.sqlite_lock_probe import _wal_writer
 from skill2workflow.storage import SqliteControlStore, SqliteRunStore
 from tests.support.sqlite import before_query, durable_files, install_run_fixture
 from tests.test_approval_preconditions import _approve_in_wal_writer, _control, _sequence, _service
-from tests.test_executor import _AdvancingConnectorRuntime, _TestClock, _approval_workflow, _http_connector_workflow
+from tests.support.connector_runtime import AdvancingConnectorRuntime, WorkflowClock
+from tests.test_executor import _approval_workflow, _http_connector_workflow
 from skill2workflow.service_client import ServiceActionError, fetch_run_detail
 from tests.support.cli import invoke_cli
 
@@ -51,8 +52,8 @@ class LocalRunReviewTests(TestCase):
             for code in ('workflow_timeout', 'execution_timeout', 'node_timeout'):
                 with self.subTest(storage=storage, code=code), TemporaryDirectory() as directory:
                     root = Path(directory)
-                    clock = _TestClock()
-                    connector = _AdvancingConnectorRuntime(clock, milliseconds=10)
+                    clock = WorkflowClock()
+                    connector = AdvancingConnectorRuntime(clock, milliseconds=10)
                     control = LocalControlPlane(root, storage=storage)
                     control.executor = LocalExecutor(root, storage=storage, clock=clock, connector_runtime=connector)
                     if code == 'workflow_timeout':

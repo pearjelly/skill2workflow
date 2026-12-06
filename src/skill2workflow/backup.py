@@ -708,9 +708,8 @@ def _verify_backup_members(root, manifest, copy_from=None):
 
 def _verify_manifest_state(root, manifest):
     artifacts = (entry["path"] for entry in manifest["files"] if entry["kind"] == "workflow_artifact")
-    _validate_runtime_state(root, expected_artifacts=artifacts, expected_layout=manifest["state_layout_version"])
-    if manifest["scheduler_database_synthesized"]:
-        _require_empty_synthesized_scheduler(root / "scheduler.sqlite3")
+    _validate_runtime_state(root, expected_artifacts=artifacts, expected_layout=manifest["state_layout_version"],
+                            synthesized=manifest["scheduler_database_synthesized"])
 
 
 def _verify_retained_snapshot(root, manifest):
@@ -904,6 +903,7 @@ def _validate_runtime_state(
     root: Path,
     expected_artifacts=None,
     expected_layout: str = CURRENT_STATE_LAYOUT_VERSION,
+    *, synthesized: bool = False,
 ) -> None:
     actual_layout = inspect_state_layout(root)
     if actual_layout != expected_layout:
@@ -925,6 +925,16 @@ def _validate_runtime_state(
             if invalid:
                 raise ValueError("backup run checkpoint history is inconsistent")
         _verify_registered_workflows(root, connection, expected_artifacts)
+        # The lease table was already checked in this snapshot. A synthesized
+        # scheduler must also have no definitions or dispatch history.
+        try:
+            nonempty = synthesized and scheduler.execute("""
+                select exists(select 1 from recurring_schedules) or exists(select 1 from schedule_dispatches)
+            """).fetchone()[0]
+        except sqlite3.Error as error:
+            raise ValueError("synthesized scheduler database could not be validated") from error
+    if nonempty:
+        raise ValueError("synthesized scheduler database must be empty")
 
 
 @contextmanager
@@ -972,23 +982,6 @@ def _validate_database(path: Path, name: str, *, connection=None) -> None:
                     raise ValueError("SQLite audit integrity check failed")
     except sqlite3.Error as error:
         raise ValueError(f"SQLite validation failed: {name}") from error
-
-
-def _require_empty_synthesized_scheduler(path: Path) -> None:
-    try:
-        with sqlite_connection(path, mode="ro") as connection:
-            counts = [
-                int(connection.execute(f'select count(*) from "{table}"').fetchone()[0])
-                for table in (
-                    "recurring_schedules",
-                    "schedule_dispatches",
-                    "scheduler_leases",
-                )
-            ]
-    except sqlite3.Error as error:
-        raise ValueError("synthesized scheduler database could not be validated") from error
-    if any(counts):
-        raise ValueError("synthesized scheduler database must be empty")
 
 
 def _require_tables(connection, name: str) -> None:

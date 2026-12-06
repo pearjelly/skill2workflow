@@ -45,19 +45,16 @@ def inspect_state_upgrade(
     else:
         raise ValueError("state upgrade requires initialized SQLite state")
     readiness = inspect_state_backup_readiness(source, now_epoch=now_epoch)
+    return _upgrade_report(status, layout, readiness)
+
+
+def _upgrade_report(status, layout, evidence):
+    backup = {"preupgrade_backup_status": "valid"} if status == "upgraded" else {"preupgrade_backup_required": True}
     return {
-        "schema_version": UPGRADE_EVIDENCE_SCHEMA_VERSION,
-        "status": status,
-        "source_layout_version": layout,
-        "target_layout_version": CURRENT_STATE_LAYOUT_VERSION,
-        "strategy": "copy_on_write",
-        "source_preserved": True,
-        "preupgrade_backup_required": True,
-        "database_count": int(readiness["database_count"]),
-        "workflow_artifact_count": int(readiness["workflow_artifact_count"]),
-        "scheduler_database_synthesized": bool(
-            readiness["scheduler_database_synthesized"]
-        ),
+        "schema_version": UPGRADE_EVIDENCE_SCHEMA_VERSION, "status": status,
+        "source_layout_version": layout, "target_layout_version": CURRENT_STATE_LAYOUT_VERSION,
+        "strategy": "copy_on_write", "source_preserved": True, **backup,
+        **{key: evidence[key] for key in ("database_count", "workflow_artifact_count", "scheduler_database_synthesized")},
     }
 
 
@@ -98,20 +95,7 @@ def upgrade_state(
         _merge_split_state(split, upgraded)
         _validate_runtime_state(upgraded, expected_layout=CURRENT_STATE_LAYOUT_VERSION)
         publish_directory(upgraded, output, "upgrade output directory")
-    return {
-        "schema_version": UPGRADE_EVIDENCE_SCHEMA_VERSION,
-        "status": "upgraded",
-        "source_layout_version": plan["source_layout_version"],
-        "target_layout_version": CURRENT_STATE_LAYOUT_VERSION,
-        "strategy": "copy_on_write",
-        "source_preserved": True,
-        "preupgrade_backup_status": "valid",
-        "database_count": int(backup_summary["database_count"]),
-        "workflow_artifact_count": int(backup_summary["workflow_artifact_count"]),
-        "scheduler_database_synthesized": bool(
-            backup_summary["scheduler_database_synthesized"]
-        ),
-    }
+    return _upgrade_report("upgraded", plan["source_layout_version"], backup_summary)
 
 
 def _merge_split_state(split: Path, unified: Path) -> None:

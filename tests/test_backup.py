@@ -1171,6 +1171,33 @@ class StateBackupTests(StateWorkspaceTestCase):
         with self.assertRaisesRegex(ValueError, "state_layout_version"):
             verify_state_backup(backup_dir)
 
+    def test_synthesized_scheduler_evidence_uses_the_verified_database_snapshot(self):
+        from skill2workflow.state_layout import STATE_LAYOUT_MARKER
+
+        state, backup = self.root / "state", self.root / "backup"
+        _populate_state(state)
+        (state / STATE_LAYOUT_MARKER).unlink()
+        (state / "scheduler.sqlite3").unlink()
+        create_state_backup(state, backup)
+        with patch.object(backup_module, "sqlite_connection", wraps=backup_module.sqlite_connection) as opened:
+            self.assertTrue(verify_state_backup(backup)["scheduler_database_synthesized"])
+        self.assertEqual(sum(call.args[0].name == "scheduler.sqlite3" for call in opened.call_args_list), 1)
+
+    def test_nonempty_legacy_scheduler_cannot_be_declared_synthesized(self):
+        from skill2workflow.state_layout import STATE_LAYOUT_MARKER
+
+        state, backup, destination = (self.root / name for name in ("state", "backup", "restored"))
+        _populate_state(state)
+        (state / STATE_LAYOUT_MARKER).unlink()
+        create_state_backup(state, backup)
+        path = backup / "manifest.json"
+        manifest = json.loads(path.read_bytes())
+        path.write_text(json.dumps({**manifest, "scheduler_database_synthesized": True}), encoding="utf-8")
+        for check in (verify_state_backup, partial(restore_state_backup, state_dir=destination)):
+            with self.assertRaisesRegex(ValueError, "synthesized scheduler database must be empty"):
+                check(backup)
+        self.assertFalse(destination.exists())
+
     def test_manifest_cannot_claim_synthesized_scheduler_for_current_layout(self):
         root = self.root
         backup_dir = _fixture_backup(root)

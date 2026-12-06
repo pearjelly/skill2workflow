@@ -1,13 +1,15 @@
 import json
-import importlib.util
 import os
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from scripts.skill2workflow_testing.service import approval_workflow, linear_workflow
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from contextlib import ExitStack, closing
 from tests.support.workflows import bearer_header, tool_workflow
+from tests.support.connector_runtime import (
+    AdvancingConnectorRuntime, FailingConnectorRuntime, WorkflowClock, load_echo_module, local_echo_binding,
+)
 from tests.support.http import ConnectorPeer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -72,7 +74,7 @@ def check_racing_trigger_claim(test, control, request):
 
 def check_deadline_sweep_without_idle_writer(case, control):
     """A held writer must not delay an idle tick, even with live timers or repaired history."""
-    clock = _TestClock()
+    clock = WorkflowClock()
     workflow = _approval_workflow("8.0.0")
     workflow["policies"] = {"workflow_timeout_ms": 5}
     control.publish_workflow(workflow)
@@ -346,15 +348,15 @@ class ControlPlaneTests(StateWorkspaceTestCase):
                     workflow["policies"] = {setting: 5}
                 control = LocalControlPlane(self.root / setting, storage="sqlite")
                 control.publish_workflow(workflow)
-                clock = _TestClock()
+                clock = WorkflowClock()
                 control.executor._clock = clock
-                control.executor.connector_runtime = _AdvancingConnectorRuntime(clock)
+                control.executor.connector_runtime = AdvancingConnectorRuntime(clock)
                 state = control.run_published_workflow("workflow_connector", "8.0.0")
                 last = control.list_audit_events(run_id=state["run_id"])[-1]
                 self.assertEqual((state["status"], last["type"], last["error_code"]), ("failed", "run_failed", code))
 
     def control_with_deadline(self, workflow):
-        clock = _TestClock()
+        clock = WorkflowClock()
         workflow["policies"] = {"workflow_timeout_ms": 5}
         control = published_control(self.root, workflow)
         control.executor._clock = clock
@@ -377,7 +379,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         split_layout(self.root)
         with closing(LocalControlPlane(self.root, storage="sqlite")) as control, \
                 closing(LocalControlPlane(self.root, storage="sqlite")) as other:
-            clock = _TestClock()
+            clock = WorkflowClock()
             run_id = "run_old_timeout"
             control.executor.store.save({"run_id": run_id, "status": "waiting", "current_node": "gate",
                                          "execution": {"workflow_timeout_ms": 5, "workflow_deadline_at": clock()},
@@ -414,7 +416,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(report["status"], "clean")
 
     def test_waiting_deadline_scan_advances_past_future_deadlines_and_ignores_input_keys(self):
-        clock = _TestClock()
+        clock = WorkflowClock()
         control = LocalControlPlane(self.root, storage="sqlite")
         store = control.executor.store
         future = (clock.current + timedelta(days=1)).isoformat()
@@ -430,7 +432,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
     def test_deadline_sweep_does_not_decode_future_unrelated_or_already_audited_states(self):
         from skill2workflow.storage import _decode_sqlite_run_state
 
-        clock = _TestClock()
+        clock = WorkflowClock()
         control = LocalControlPlane(self.root, storage="sqlite")
         store = control.executor.store
         future = (clock.current + timedelta(days=1)).isoformat()
@@ -475,7 +477,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
     def test_deadline_recovery_does_not_duplicate_an_existing_terminal_audit(self):
         control, clock = self.control_with_deadline(_connector_workflow("8.0.0", "https://unused.invalid"))
-        control.executor.connector_runtime = _AdvancingConnectorRuntime(clock)
+        control.executor.connector_runtime = AdvancingConnectorRuntime(clock)
         def append_legacy_terminal_timestamp(events):
             events[-1]["timestamp"] = "2026-08-13T00:00:01+00:00"
             control.store.append_audit_batch(events)
@@ -491,7 +493,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertEqual(control.inspect_run_audit(state["run_id"])["status"], "clean")
 
     def test_deadline_repair_budget_survives_a_full_new_expiry_batch(self):
-        clock = _TestClock()
+        clock = WorkflowClock()
         control = LocalControlPlane(self.root, storage="sqlite")
         for run_id in ("run_first", "run_second"):
             control.executor.store.save({
@@ -508,7 +510,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
             self.assertEqual(terminal["error_code"], "workflow_timeout")
 
     def test_deadline_repair_and_initial_publisher_share_terminal_evidence(self):
-        clock = _TestClock()
+        clock = WorkflowClock()
         workflow = _connector_workflow("8.0.0", "https://unused.invalid")
         workflow["policies"] = {"workflow_timeout_ms": 5}
         # Reproduce the historical two-database interleaving.
@@ -518,7 +520,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         recovery = LocalControlPlane(self.root, storage="sqlite")
         control.publish_workflow(workflow)
         control.executor._clock = clock
-        control.executor.connector_runtime = _AdvancingConnectorRuntime(clock)
+        control.executor.connector_runtime = AdvancingConnectorRuntime(clock)
         runtime_audit = control._runtime_audit_events
 
         def repair_after_state_commit(*args, **kwargs):
@@ -1754,7 +1756,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         self.assertNotIn("customer_123", json.dumps(audit_events))
 
     def test_external_connector_runtime_promotes_compact_audit_metadata(self):
-        fixture = _load_local_echo_fixture()
+        fixture = load_echo_module()
         runtime = ConnectorRuntime([ExternalConnector(fixture.MANIFEST, fixture.execute)])
 
         control = LocalControlPlane(
@@ -1843,7 +1845,7 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         )
 
         control = published_control(self.root, workflow)
-        control.executor.connector_runtime = _FailingConnectorRuntime()
+        control.executor.connector_runtime = FailingConnectorRuntime()
         state = control.run_published_workflow("workflow_connector", "9.1.0")
         fallback_events = control.list_audit_events(
             run_id=state["run_id"], event_type="node_fallback"
@@ -1856,40 +1858,6 @@ class ControlPlaneTests(StateWorkspaceTestCase):
 
 def _workflow(version: str):
     return linear_workflow('workflow_control', 'control', version)
-
-
-class _TestClock:
-    def __init__(self):
-        self.current = datetime(2026, 8, 13, tzinfo=timezone.utc)
-
-    def __call__(self):
-        return self.current.isoformat()
-
-    def advance(self, milliseconds):
-        self.current += timedelta(milliseconds=milliseconds)
-
-
-class _AdvancingConnectorRuntime:
-    def __init__(self, clock):
-        self.clock = clock
-
-    def execute_connector(self, node, credential_provider=None, context=None):
-        self.clock.advance(10)
-        return {
-            "status": "completed",
-            "connector": {"id": "http", "kind": "http"},
-            "output": {"ok": True},
-        }
-
-
-class _FailingConnectorRuntime:
-    def execute_connector(self, node, credential_provider=None, context=None):
-        return {
-            "status": "failed",
-            "connector": {"id": "http", "kind": "http"},
-            "error": "provider unavailable",
-            "output": {},
-        }
 
 
 def _approval_workflow(version: str):
@@ -1919,18 +1887,5 @@ def _mapped_connector_workflow(version: str, url: str):
 
 
 def _external_connector_workflow(version: str):
-    return tool_workflow(version, 'workflow_external_connector', 'external-connector', "call_echo", "Call external echo", {
-        "id": "local_echo", "kind": "local_echo",
-        "request": {"body": {"source": "control-plane-test"}, "input_mapping": [
-            {"from": "/input/customer_id", "to": "/body/customer_id", "required": True},
-        ]},
-        "credentials": [{"target": "header", "name": "Authorization", "handle": "demo_api_token", "prefix": "Bearer "}],
-    })
-
-
-def _load_local_echo_fixture():
-    path = Path(__file__).resolve().parents[1] / "examples" / "connectors" / "local_echo_connector.py"
-    spec = importlib.util.spec_from_file_location("local_echo_connector", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return tool_workflow(version, "workflow_external_connector", "external-connector",
+                         "call_echo", "Call external echo", local_echo_binding("control-plane-test"))
