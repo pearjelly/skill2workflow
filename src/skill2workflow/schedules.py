@@ -709,20 +709,28 @@ def _expected_schedule_cursor(value):
     return _normalize_aware_timestamp(value, "expected_next_run_at")
 
 
-def _stored_schedule(connection, schedule_id):
-    row = connection.execute(
-        "select definition_json from recurring_schedules where schedule_id = ?", (schedule_id,),
-    ).fetchone()
+def _stored_schedule(connection, schedule_id, *, cursor=None, revision=None, action="", required=True):
+    # Compare the guards against the same definition used to build the edit.
+    # An ordinary lookup does not need to visit the revisions table.
+    if revision is None:
+        query = "select definition_json from recurring_schedules where schedule_id = ?"
+    else:
+        query = (
+            "select definition_json, revision from recurring_schedules "
+            "left join recurring_schedule_revisions using(schedule_id) where schedule_id = ?"
+        )
+    row = connection.execute(query, (schedule_id,)).fetchone()
     if row is None:
-        raise ValueError(f"recurring schedule not found: {schedule_id}")
-    return _load_recurring_definition(row[0], schedule_id)
-
-
-def _schedule_for_edit(connection, schedule_id, expected, revision, action):
-    definition = _stored_schedule(connection, schedule_id)
-    if expected is not None and definition["schedule"]["next_run_at"] != expected:
+        if required:
+            raise ValueError(f"recurring schedule not found: {schedule_id}")
+        return None
+    definition = _load_recurring_definition(row[0], schedule_id)
+    if cursor is not None and definition["schedule"]["next_run_at"] != cursor:
         raise ValueError(f"recurring schedule {action} precondition failed")
-    _check_recurring_revision(connection, schedule_id, revision)
+    if revision is not None:
+        validate_recurring_schedule_revision(revision)
+        if row[1] != revision:
+            raise ScheduleRevisionConflict("recurring schedule revision precondition failed")
     return definition
 
 
@@ -773,12 +781,8 @@ class RecurringScheduleStore(SQLWorkspaceStore):
             ).fetchone()
             if retired is not None:
                 raise ValueError(f"recurring schedule id was retired: {schedule_id}")
-            row = connection.execute(
-                "select definition_json from recurring_schedules where schedule_id = ?",
-                (schedule_id,),
-            ).fetchone()
-            if row is not None:
-                existing = _load_recurring_definition(row[0], schedule_id)
+            existing = _stored_schedule(connection, schedule_id, required=False)
+            if existing is not None:
                 # Creation compares author-controlled fields. An admitted
                 # dispatch may already have advanced the cursor before retry.
                 _retain_dispatch_progress(normalized, existing)
@@ -925,7 +929,7 @@ class RecurringScheduleStore(SQLWorkspaceStore):
             ).fetchone()
             if tombstone is not None:
                 return False
-            existing = _schedule_for_edit(connection, normalized_id, expected, expected_revision, "delete")
+            existing = _stored_schedule(connection, normalized_id, cursor=expected, revision=expected_revision, action="delete")
             current_schedule = existing["schedule"]
             if bool(current_schedule.get("enabled")) or str(
                 current_schedule.get("status", "")
@@ -1089,7 +1093,7 @@ class RecurringScheduleStore(SQLWorkspaceStore):
     def _edit(self, schedule_id, cursor, revision, operation, guard, action, update):
         """Fence the cursor and revision, then commit the definition, projections and receipt together."""
         with self._operator_write(guard, operation_id=operation) as db:
-            existing = _schedule_for_edit(db, schedule_id, cursor, revision, action)
+            existing = _stored_schedule(db, schedule_id, cursor=cursor, revision=revision, action=action)
             definition, changed = update(existing)
             result_revision = revision
             if changed:
@@ -1978,17 +1982,6 @@ def _update_recurring_definition(connection, definition):
         (_json_text(definition), _utc_now(), definition["schedule"]["id"]),
     )
     _upsert_recurring_schedule_summary(connection, definition)
-
-
-def _check_recurring_revision(connection, schedule_id: str, expected_revision: Optional[str]) -> None:
-    if expected_revision is None:
-        return
-    validate_recurring_schedule_revision(expected_revision)
-    row = connection.execute(
-        "select revision from recurring_schedule_revisions where schedule_id = ?", (schedule_id,),
-    ).fetchone()
-    if row is None or row[0] != expected_revision:
-        raise ScheduleRevisionConflict("recurring schedule revision precondition failed")
 
 
 def _upsert_recurring_schedule_summary(connection, definition: Schedule) -> None:

@@ -62,18 +62,17 @@ def _timeout_state(process):
     return f"child={child} kernel_wait={wait} stderr_writer={writer} queued_stderr_bytes={queued}"
 
 
-def stop_service(process, *, diagnose_timeout=False):
+def stop_service(process):
     if process.poll() is None:
         process.terminate()
     try:
         _, stderr = process.communicate(timeout=5)
     except subprocess.TimeoutExpired:
-        if diagnose_timeout:
-            # The five-second deadline already expired. Never read or log the service payload.
-            try:
-                print(f"service stop timeout: {_timeout_state(process)}", file=sys.stderr, flush=True)
-            except (OSError, ValueError):
-                pass
+        # The five-second deadline already expired. Never read or log the service payload.
+        try:
+            print(f"service stop timeout: {_timeout_state(process)}", file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
         process.kill()
         process.communicate(timeout=5)
         raise RuntimeError("service did not stop after SIGTERM") from None

@@ -2,25 +2,22 @@
 from __future__ import annotations
 
 import hashlib
-import io
+import mimetypes
 import json
 import os
-import socket
-import socketserver
 import sysconfig
-from functools import partial
-from http.server import HTTPServer, SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
+from ._loopback import local_listener, loopback_host
 from .example_skills import EXAMPLE_WORKFLOW_NAMES
 from .api.authoring import AUTHORING_ROUTES, AuthoringRoutes
 from .security.safe_io import read_stable_regular_file
 from .service import read_service_bearer_token
 from .client.operations import service_endpoint
 
-_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 _DATA_ROOT = Path("share") / "skill2workflow"
 # Keep this inventory equal to the release's public UI set, not CLI-only data.
 UI_STATIC_FILES = frozenset({
@@ -63,13 +60,7 @@ def find_ui_root() -> Path:
     )
 
 
-def static_cache_headers(relative: str, data: bytes) -> dict[str, str]:
-    if relative == "web/assets/vendor.js":
-        return {"Cache-Control": "public, no-cache", "ETag": '"' + hashlib.sha256(data).hexdigest() + '"'}
-    return {"Cache-Control": "no-store"}
-
-
-def _read_ui_asset(root: Path, relative: str) -> bytes:
+def _read_ui_asset(root: Path | None, relative: str) -> bytes:
     """Read only one declared regular asset through no-follow descriptors."""
 
     if relative not in UI_STATIC_FILES or not getattr(os, "O_NOFOLLOW", 0):
@@ -78,7 +69,7 @@ def _read_ui_asset(root: Path, relative: str) -> bytes:
     directory_flags = flags | os.O_DIRECTORY
     descriptors = []
     try:
-        descriptors.append(os.open(root, directory_flags))
+        descriptors.append(os.open(root or find_ui_root(), directory_flags))
         parts = relative.split("/")
         for part in parts[:-1]:
             descriptors.append(os.open(part, directory_flags, dir_fd=descriptors[-1]))
@@ -88,6 +79,37 @@ def _read_ui_asset(root: Path, relative: str) -> bytes:
     finally:
         for descriptor in reversed(descriptors):
             os.close(descriptor)
+
+
+def _response(status, body=b"", content_type=None, headers=None):
+    metadata = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", **(headers or {})}
+    if content_type:
+        metadata["Content-Type"] = content_type
+    if status != 304:
+        metadata["Content-Length"] = str(len(body))
+    return status, body, metadata
+
+
+def workspace_asset(target, validator=None, root=None):
+    """Return the same public representation for the ASGI service and loopback listener."""
+    try:
+        parsed = urlsplit(target)
+        if parsed.scheme or parsed.netloc or parsed.fragment or not parsed.path.startswith("/"):
+            raise ValueError("UI asset unavailable")
+        if parsed.path in {"/", "/web"}:
+            return _response(307, headers={"Location": "/web/"})
+        relative = "web/index.html" if parsed.path == "/web/" else parsed.path[1:]
+        data = _read_ui_asset(root, relative)
+    except (OSError, ValueError, TypeError, NotImplementedError, AttributeError):
+        return _response(404, b'{"error":"UI asset is not available"}', "application/json; charset=utf-8")
+    headers = {}
+    if relative == "web/assets/vendor.js":
+        headers = {"ETag": '"' + hashlib.sha256(data).hexdigest() + '"', "Cache-Control": "public, no-cache"}
+        if validator == headers["ETag"]:
+            return _response(304, headers=headers)
+    elif relative == "web/index.html":
+        headers["X-Skill2workflow-Editor-Helpers"] = "local-v1"
+    return _response(200, data, mimetypes.guess_type(relative)[0] or "application/octet-stream", headers)
 
 
 def serve_ui(
@@ -109,10 +131,7 @@ def serve_ui(
 
     from .api.ui_gateway import forward_resource
 
-    if str(host).lower() not in _LOOPBACK_HOSTS:
-        raise ValueError("UI server must bind to a loopback host")
-    if str(host).lower() == "localhost":
-        host = "127.0.0.1"
+    host = loopback_host(host, "UI server")
     if (service_url is None) != (auth_token_file is None):
         raise ValueError("live UI mode requires both --service-url and --auth-token-file")
     if service_url is not None:
@@ -120,51 +139,16 @@ def serve_ui(
         read_service_bearer_token(Path(auth_token_file))
     root = find_ui_root()
 
-    class QuietHandler(AuthoringRoutes, SimpleHTTPRequestHandler):
+    class QuietHandler(AuthoringRoutes, BaseHTTPRequestHandler):
         def log_message(self, *_args):
-            return
+            pass
 
-        def send_head(self):
-            # Both static GET and inherited HEAD enter this exact admission path.
-            try:
-                parsed = urlsplit(self.path)
-                if parsed.scheme or parsed.netloc or parsed.fragment:
-                    raise ValueError("UI asset unavailable")
-                path = parsed.path
-                if path in {"/", "/web"}:
-                    self.send_response(307)
-                    self.send_header("Location", "/web/")
-                    self.send_header("Content-Length", "0")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("X-Content-Type-Options", "nosniff")
-                    self.end_headers()
-                    return None
-                if path == "/web/":
-                    path = "/web/index.html"
-                relative = path[1:] if path.startswith("/") else ""
-                body = _read_ui_asset(root, relative)
-            except (OSError, ValueError, TypeError, NotImplementedError, AttributeError):
-                self._write_json(404, {"error": "UI asset is not available"})
-                return None
-            cache = static_cache_headers(relative, body)
-            unchanged = "ETag" in cache and self.headers.get("If-None-Match") == cache["ETag"]
-            self.send_response(304 if unchanged else 200)
-            for key, value in cache.items():
-                self.send_header(key, value)
-            if unchanged:
-                self.end_headers()
-                return None
-            self.send_header("Content-Type", self.guess_type(relative))
-            if relative == "web/index.html":
-                self.send_header("X-Skill2workflow-Editor-Helpers", "local-v1")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            return io.BytesIO(body)
+        def do_HEAD(self):
+            self._reply(*workspace_asset(self.path, self.headers.get("If-None-Match"), root))
 
         def do_GET(self):
             if not self._dispatch_resource():
-                super().do_GET()
+                self.do_HEAD()
 
         def do_POST(self):
             if not self._dispatch_resource():
@@ -181,25 +165,14 @@ def serve_ui(
                 return True
             return False
 
-        def _write_json(
-            self,
-            status,
-            payload,
-            *,
-            content_type="application/json",
-            headers=None,
-        ):
-            if isinstance(payload, dict):
-                body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-            else:
-                body = bytes(payload)
-            self.send_response(int(status))
-            self.send_header("Content-Type", f"{content_type}; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            for name, value in (headers or {}).items():
+        def _write_json(self, status, payload, *, content_type="application/json", headers=None):
+            body = json.dumps(payload, separators=(",", ":")).encode() if isinstance(payload, dict) else bytes(payload)
+            self._reply(*_response(status, body, content_type + "; charset=utf-8", headers))
+
+        def _reply(self, status, body, headers):
+            self.send_response(status)
+            for name, value in headers.items():
                 self.send_header(name, value)
-            self.send_header("Content-Length", str(len(body)))
             try:
                 self.end_headers()
                 if self.command != "HEAD":
@@ -207,30 +180,9 @@ def serve_ui(
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 self.close_connection = True
 
-    class NoReverseDns:
-        def server_bind(self):
-            # HTTPServer normally resolves the bound address back to a name;
-            # the UI does not need that lookup to serve loopback requests.
-            socketserver.TCPServer.server_bind(self)
-            self.server_name, self.server_port = self.server_address[:2]
-
-    class SingleUiServer(NoReverseDns, HTTPServer):
-        pass
-
-    class ThreadedUiServer(NoReverseDns, ThreadingHTTPServer):
-        pass
-
-    handler = partial(QuietHandler, directory=str(root))
-    server_class = SingleUiServer if once else ThreadedUiServer
-    if host == "::1":
-        class IPv6UiServer(server_class):
-            address_family = socket.AF_INET6
-
-        server_class = IPv6UiServer
-    server = server_class((host, int(port)), handler)
-    server.live_service_url = service_url
-    server.live_auth_token_file = Path(auth_token_file) if auth_token_file else None
-    try:
+    with local_listener(host, port, QuietHandler, threaded=not once) as server:
+        server.live_service_url = service_url
+        server.live_auth_token_file = Path(auth_token_file) if auth_token_file else None
         if ready_callback:
             ready_callback(server)
         elif int(port) == 0:
@@ -240,5 +192,3 @@ def serve_ui(
             server.handle_request()
         else:
             server.serve_forever()
-    finally:
-        server.server_close()

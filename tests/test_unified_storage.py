@@ -101,6 +101,35 @@ class UnifiedStorageTests(TestCase):
                 self.assertEqual(reopened.store.verify_audit_integrity(), audit)
                 self.assertEqual(reopened.inspect_run_audit(run_id=run_id)["status"], "clean")
 
+    def test_readers_reconstruct_only_an_explicitly_discarded_checkpoint(self):
+        from skill2workflow.storage import SqliteRunStore, read_existing_run_state
+        from tests.test_service import _approval_workflow
+
+        with TemporaryDirectory() as tmp, closing(LocalControlPlane(Path(tmp))) as control:
+            record = control.publish_workflow(_approval_workflow())
+            waiting = control.run_published_workflow(record["workflow_id"], record["version"])
+            run_id = waiting["run_id"]
+            store = SqliteRunStore(Path(tmp), read_only=True)
+            with control.executor.store._connection() as db:
+                db.execute("update runs set state_json='' where run_id=?", (run_id,))
+            for selector in ("sqlite", "json"):
+                with self.subTest(selector=selector):
+                    self.assertEqual(read_existing_run_state(Path(tmp), selector, run_id, reject_duplicates=True), waiting)
+            self.assertEqual(store.list(), [waiting])
+            review = store.get_approval_effects_projection(run_id, 1, include_input=True)
+            self.assertEqual((review["workflow"], review["saved_input"]), (waiting["workflow"], waiting["context"].get("input", {})))
+
+            with control.executor.store._connection() as db:
+                self.assertEqual(db.execute("select state_json from runs where run_id=?", (run_id,)).fetchone(), ("",))
+                db.execute("update runs set state_json='broken' where run_id=?", (run_id,))
+            with self.assertRaises(ValueError):
+                read_existing_run_state(Path(tmp), "sqlite", run_id)
+            with control.executor.store._connection() as db:
+                db.execute("update runs set state_json='' where run_id=?", (run_id,))
+                db.execute("delete from run_events where run_id=? and sequence=1", (run_id,))
+            with self.assertRaises(ValueError):
+                read_existing_run_state(Path(tmp), "sqlite", run_id)
+
     def test_replacing_committed_event_history_is_rejected_without_partial_projection_writes(self):
         from skill2workflow.storage import SqliteRunStore
         with TemporaryDirectory() as tmp:
@@ -127,6 +156,11 @@ class UnifiedStorageTests(TestCase):
                 restored = store.replay_run(seed["run_id"], revision=revision)
                 self.assertEqual((restored["progress"], restored["context"], len(restored["events"])),
                                  (revision, seed["context"], revision))
+            with store._connection() as db:
+                db.execute("update runs set state_json=''")
+                db.execute("delete from run_checkpoint_changes where revision=2")
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                store.load(seed["run_id"])
             with store._connection() as db:
                 db.execute("delete from run_checkpoint_changes where revision=65")
             with self.assertRaisesRegex(ValueError, "anchor"):

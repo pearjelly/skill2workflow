@@ -179,6 +179,27 @@ class UiStaticBoundaryTests(TestCase):
                        'generic `python -m', 'file picker'):
             self.assertIn(phrase, guide)
 
+    def test_asgi_and_loopback_serve_the_same_static_representation(self):
+        from fastapi.testclient import TestClient
+        from skill2workflow.api.app import create_app
+        from skill2workflow.service import RuntimeService
+        from tests.test_service import _service_config
+
+        with tempfile.TemporaryDirectory() as tmp, server(ROOT) as port:
+            runtime = RuntimeService(_service_config(Path(tmp)))
+            self.addCleanup(runtime._server.server_close)
+            with TestClient(create_app(runtime)) as native:
+                for path in ("/web/", "/web/assets/vendor.js", "/examples/control-plane-snapshot.json", "/web/unknown.js"):
+                    etag = request(port, path)[1].get("ETag")
+                    for method, headers in (("GET", {}), ("HEAD", {}), ("GET", {"If-None-Match": etag or '"absent"'})):
+                        with self.subTest(path=path, method=method, cached=bool(headers)):
+                            expected, metadata, body = request(port, path, method, **headers)
+                            reply = native.request(method, path, headers=headers)
+                            self.assertEqual((reply.status_code, reply.content), (expected, body))
+                            for name in ("Content-Length", "Cache-Control", "ETag", "X-Content-Type-Options",
+                                         "X-Skill2workflow-Editor-Helpers"):
+                                self.assertEqual(reply.headers.get(name), metadata.get(name))
+
     def test_leaf_replacement_cannot_redirect_an_admitted_name(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / 'public'

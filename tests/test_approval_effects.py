@@ -177,7 +177,7 @@ class ApprovalEffectsTests(TestCase):
             args = ["approval-review", waiting["run_id"], "--state-dir", temp, "--http-request-checks", "--format", "json"]
             original, changed = SqliteRunStore._connection, []
             with _wal_writer(control.executor.store.db_path, _approve_in_wal_writer) as commit:
-                opening = before_query(original, "select state_json from runs", lambda: changed.append(commit(root, waiting["run_id"])))
+                opening = before_query(original, "select run_id, length(cast(state_json as blob))", lambda: changed.append(commit(root, waiting["run_id"])))
                 with patch.object(SqliteRunStore, "_connection", opening):
                     code, raw, err = _invoke(args)
                 self.assertEqual((code, err, changed), (0, "", [("gate_two", ["effect_one"])]))

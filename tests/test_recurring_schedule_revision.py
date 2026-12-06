@@ -18,6 +18,47 @@ from tests.test_service import AUTH_TOKEN, _delete_json, _get_json, _patch_json,
 
 
 class RecurringScheduleRevisionTests(TestCase):
+    def test_store_checks_cursor_before_revision_and_reads_both_in_one_lookup(self):
+        from contextlib import contextmanager
+        from skill2workflow.schedules import RecurringScheduleStore
+        from tests.test_recurring_schedules import _recurring_definition
+
+        with TemporaryDirectory() as tmp:
+            store = RecurringScheduleStore(Path(tmp))
+            definition = store.add(_recurring_definition())
+            meta = definition["schedule"]
+            key = meta["id"]
+            cursor = meta["next_run_at"]
+            revision = store.get_edit_state(key)["revision"]
+            with self.assertRaisesRegex(ValueError, "patch precondition failed"):
+                store.patch_with_result(key, {"enabled": False}, expected_next_run_at="2031-01-01T00:00:00Z",
+                                        expected_revision="invalid")
+            with self.assertRaisesRegex(ValueError, "recurring schedule not found"):
+                store.patch_with_result("missing", {"enabled": False}, expected_next_run_at=cursor, expected_revision="invalid")
+            with self.assertRaisesRegex(ValueError, "expected_revision must"):
+                store.delete_with_result("missing", expected_next_run_at=cursor, expected_revision="invalid")
+            queries = []
+            connect = store._connection
+
+            @contextmanager
+            def traced():
+                with connect() as db:
+                    db.set_trace_callback(queries.append)
+                    try:
+                        yield db
+                    finally:
+                        db.set_trace_callback(None)
+
+            with patch.object(store, "_connection", traced):
+                _, changed = store.patch_with_result(key, {"enabled": False}, expected_next_run_at=cursor,
+                                                     expected_revision=revision)
+            self.assertTrue(changed)
+            reads = [sql for sql in queries if sql.lstrip().lower().startswith("select") and
+                     ("from recurring_schedules" in sql.lower() or "from recurring_schedule_revisions" in sql.lower())]
+            self.assertEqual(len(reads), 1, reads)
+            self.assertIn("recurring_schedule_revisions", reads[0])
+            self.assertNotEqual(store.get_edit_state(key)["revision"], revision)
+
     def test_remote_guard_refuses_stale_edit_when_only_private_input_changed(self):
         with TemporaryDirectory() as tmp:
             config = _service_config(Path(tmp))

@@ -1,7 +1,6 @@
 """Same-origin ASGI control plane with bounded request bodies and isolated I/O lanes."""
 import asyncio
 import json
-import mimetypes
 from contextlib import asynccontextmanager, AsyncExitStack
 from email.message import Message
 from urllib.parse import urlsplit
@@ -24,7 +23,7 @@ from .jobs import install_jobs
 from .sse import events_response
 from ..engine.worker_pool import WorkerPool
 from .authoring import AuthoringRoutes
-from ..ui import UI_STATIC_FILES, _read_ui_asset, find_ui_root, static_cache_headers
+from ..ui import workspace_asset
 
 
 class RequestBody:
@@ -178,26 +177,14 @@ def create_app(runtime=None):
             resource._send_json(404, {"error": "workflow not found"})
             return resource.response
 
-    @app.get("/examples/{asset:path}", include_in_schema=False)
-    async def example(asset: str, request: Request):
-        return await serve_asset("examples/" + asset, request)
-
-    @app.get("/web/{asset:path}", include_in_schema=False)
-    async def static_asset(asset: str, request: Request):
-        return await serve_asset("web/" + (asset or "index.html"), request)
-
-    async def serve_asset(relative, request):
-        if relative not in UI_STATIC_FILES:
-            return Response(status_code=404)
-        try:
-            data = await anyio.to_thread.run_sync(lambda: _read_ui_asset(find_ui_root(), relative))
-        except (OSError, ValueError):
-            return Response(status_code=404)
-        headers = {"X-Content-Type-Options": "nosniff", **static_cache_headers(relative, data)}
-        if "ETag" in headers and request.headers.get("if-none-match") == headers["ETag"]:
-            return Response(status_code=304, headers=headers)
-        return Response(data, media_type=mimetypes.guess_type(relative)[0] or "application/octet-stream",
-                        headers=headers)
+    @app.api_route("/examples/{asset:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    @app.api_route("/web/{asset:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    async def static_asset(request: Request):
+        target = request.scope["raw_path"].decode("latin1")
+        status, data, headers = await anyio.to_thread.run_sync(
+            workspace_asset, target, request.headers.get("If-None-Match"),
+        )
+        return Response(data, status_code=status, headers=headers)
 
     async def route_request(request: Request):
         resource = Resources(request)

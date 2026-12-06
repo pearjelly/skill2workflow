@@ -252,7 +252,7 @@ def _run_in_workspace(work_dir: Path) -> dict:
 
 
 def _stop_service(process) -> None:
-    code, stderr = stop_service(process, diagnose_timeout=True)
+    code, stderr = stop_service(process)
     if code:
         raise RuntimeError(f"service exited with {code}: {stderr}")
 

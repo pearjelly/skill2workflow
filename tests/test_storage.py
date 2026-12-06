@@ -1,4 +1,4 @@
-from tests.support.sqlite import StreamingConnection
+from tests.support.sqlite import StreamingConnection, before_query
 from tests.support.legacy_json import JsonRunStore, JsonControlStore
 import os
 import sqlite3
@@ -49,6 +49,23 @@ def _run_state(run_id, status, *, workflow="workflow_storage", node="end", event
 
 
 class StorageTests(StateWorkspaceTestCase):
+    def test_registry_snapshot_keeps_counts_workflows_and_audit_at_one_commit(self):
+        root = self.root / "state"
+        writer = SqliteControlStore(root)
+        def publish(version):
+            writer.publish_workflow_record({**_registry_record(), "version": version}, topology=(2, 1),
+                                           audit_event={"type": "workflow_published", "workflow_version": version})
+        publish("1")
+        reader = SqliteControlStore(root, read_only=True)
+        between_reads = before_query(reader._connection, "select record_json from workflow_versions", lambda: publish("2"))
+        with patch.object(reader, "_connection", between_reads):
+            window = reader.snapshot_window(10)
+        self.assertEqual(window["workflow_total"], 1)
+        self.assertEqual(window["workflow_status_counts"], {"published": 1})
+        self.assertEqual([r["version"] for r in window["workflows"]], ["1"])
+        self.assertEqual((window["audit_total"], [e["workflow_version"] for e in window["audit_events"]]), (1, ["1"]))
+        self.assertEqual(reader.snapshot_window(10)["workflow_total"], 2)
+
     def test_sqlite_alias_index_backfills_once_and_preserves_exact_and_ambiguous_resolution(self):
         root = self.root
         store = SqliteControlStore(root)

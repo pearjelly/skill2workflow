@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import socket
-import socketserver
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Callable, Dict
 from urllib.parse import unquote, urlsplit
 
+from ._loopback import local_listener, loopback_host
 from .triggers import TriggerIdempotencyError
 from .triggers import normalize_trigger_input
 from ._json_values import request_json_object
@@ -16,7 +16,6 @@ from ._json_values import request_json_object
 
 MAX_REQUEST_BODY_BYTES = 1024 * 1024
 REQUEST_SOCKET_TIMEOUT_SECONDS = 5.0
-_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
 
 class WebhookError(Exception):
@@ -72,33 +71,14 @@ def serve_webhook_requests(
 ) -> None:
     """Serve local webhook requests with the Python standard library."""
 
-    if str(host).lower() not in _LOOPBACK_HOSTS:
-        raise ValueError("local webhook server must bind to a loopback host")
-    if str(host).lower() == "localhost":
-        host = "127.0.0.1"
-
-    class LocalWebhookServer(HTTPServer):
-        def server_bind(self):
-            socketserver.TCPServer.server_bind(self)
-            self.server_name, self.server_port = self.server_address[:2]
-
-    server_class = LocalWebhookServer
-    if host == "::1":
-        class IPv6WebhookServer(LocalWebhookServer):
-            address_family = socket.AF_INET6
-
-        server_class = IPv6WebhookServer
-    handler = _handler_for(control_plane)
-    server = server_class((host, int(port)), handler)
-    try:
+    host = loopback_host(host, "local webhook server")
+    with local_listener(host, port, _handler_for(control_plane)) as server:
         if ready_callback:
             ready_callback(server)
         if once:
             server.handle_request()
         else:
             server.serve_forever()
-    finally:
-        server.server_close()
 
 
 def _handler_for(control_plane):

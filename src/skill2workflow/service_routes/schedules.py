@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from functools import wraps
-
 from .. import service as service_module
 from ..api.transport import admitted, bounded_json, projection, read_contract
 from ..domain import resources
@@ -32,153 +30,28 @@ def _mutation_failure(operation, error):
     return 400, "recurring schedule " + rejected[operation] + " rejected"
 
 
-def schedule_mutation(operation, required_body):
-    contract = SCHEDULE_ACTION if operation == "action" else OPERATIONS["recurring_schedule_" + operation]
-    label = contract.label
+def _apply_schedule_mutation(runtime, operation, payload, lease_guard, schedule_id, enabled):
+    """Commit the guarded edit before auditing and confirming its outcome to the caller."""
+    store = runtime.scheduler.dispatcher.store
+    audit = runtime.control_plane
+    if operation == "create":
+        definition, created = store.add_with_result(payload["schedule"], lease_guard=lease_guard)
+        audit.record_recurring_schedule_created(str(definition["schedule"]["id"]), created)
+        return service_module.build_recurring_schedule_create_response(definition, created=created)
 
-    def decorate(handler):
-        @admitted(scheduler=True, audit="recurring_schedule_" + operation)
-        @wraps(handler)
-        def invoke(resource, *args, lease_guard, **route_parameters):
-            try:
-                body = service_module.read_request_body(resource)
-                payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=service_module.request_json_object) if body else None
-                message = label + " " + required_body
-                try:
-                    # The store validates nested author fields after the operation's guards.
-                    payload = contract.request.parse(payload, message, context={"schedule_envelope": True})
-                except ValueError:
-                    raise service_module.WebhookError(message) from None
-                reply = handler(resource, *args, payload=payload, lease_guard=lease_guard, **route_parameters)
-                resource._send_bytes(200, bounded_json(reply, contract.byte_limit, label + " exceeds response limit"))
-                return
-            except service_module.WebhookError as error:
-                status, message = error.status_code, str(error)
-            except (UnicodeDecodeError, service_module.json.JSONDecodeError, RecursionError):
-                status, message = 400, label + " body must be valid JSON"
-            except service_module.SchedulerLeaseError:
-                status, message = 503, "service is not ready"
-            except (service_module.ScheduleKeyRepairConflict, service_module.ScheduleRevisionConflict,
-                    service_module.ScheduleUpdateOperationConflict) as error:
-                status, message = 409, str(error)
-            except service_module.ScheduleTriggerKeyError as error:
-                status, message = 400, str(error)
-            except ValueError as error:
-                status, message = _mutation_failure(operation, error)
-            except (OSError, service_module.sqlite3.Error):
-                status, message = 503, label + " unavailable"
-            resource._send_json(status, {"error": message})
-        return invoke
-    return decorate
+    if operation == "delete" and payload["confirm"] is not True:
+        raise service_module.WebhookError("recurring schedule delete body must contain expected_next_run_at and confirm")
+    if operation == "action" and "expected_next_run_at" in payload:
+        progress_timestamp(payload["expected_next_run_at"])
+    options = {"lease_guard": lease_guard, **schedule_guards(payload)}
 
-
-class ScheduleRoutes:
-    @schedule_mutation("create", "body must contain schedule")
-    def _handle_recurring_schedule_create(self, *, payload, lease_guard):
-        """Create or replay one authenticated recurring schedule."""
-
-        definition, created = (
-            self.runtime_service.scheduler.dispatcher.store.add_with_result(
-                payload["schedule"], lease_guard=lease_guard,
-            )
-        )
-        self.runtime_service.control_plane.record_recurring_schedule_created(
-            str(definition["schedule"]["id"]),
-            created,
-        )
-        return service_module.build_recurring_schedule_create_response(
-            definition,
-            created=created,
-        )
-
-    @admitted(empty='recurring schedule list request must not include a body')
-    @projection(resources.SCHEDULES)
-    def _handle_recurring_schedule_list(self):
-        return service_module.build_recurring_schedule_list_from_store(
-            self.runtime_service.scheduler.dispatcher.store, max_items=service_module.MAX_RECURRING_SCHEDULE_LIST_ITEMS,
-        )
-
-    @schedule_mutation("update", "body must contain schedule and expected_next_run_at")
-    def _handle_recurring_schedule_update(self, schedule_id: str, *, payload, lease_guard):
-        """Update one recurring definition with a progress CAS guard."""
-
-        definition, changed = self.runtime_service.scheduler.dispatcher.store.update_with_result(
-            schedule_id,
-            payload["schedule"],
-            lease_guard=lease_guard,
-            **schedule_guards(payload),
-        )
-        self.runtime_service.control_plane.record_recurring_schedule_definition_updated(
-            schedule_id,
-            changed,
-        )
-        return service_module.build_recurring_schedule_update_response(
-            definition,
-            changed=changed,
-        )
-
-    @schedule_mutation("patch", "body must contain schedule or repair_key_prefix and expected_next_run_at")
-    def _handle_recurring_schedule_patch(self, schedule_id: str, *, payload, lease_guard):
-        """Patch schedule fields or repair only an unusable trigger key prefix."""
-
-        store = self.runtime_service.scheduler.dispatcher.store
-        options = schedule_guards(payload)
-        if "repair_key_prefix" in payload:
-            definition, changed = store.repair_key_prefix_with_result(
-                schedule_id, payload["repair_key_prefix"],
-                lease_guard=lease_guard, **options,
-            )
-        else:
-            definition, changed = store.patch_with_result(
-                schedule_id, payload["schedule"],
-                lease_guard=lease_guard, **options,
-            )
-        self.runtime_service.control_plane.record_recurring_schedule_patched(
-            schedule_id,
-            changed,
-        )
-        return service_module.build_recurring_schedule_patch_response(
-            definition,
-            changed=changed,
-        )
-
-    @schedule_mutation("delete", "body must contain expected_next_run_at and confirm")
-    def _handle_recurring_schedule_delete(self, schedule_id: str, *, payload, lease_guard):
-        """Retire one authenticated recurring schedule safely."""
-
-        if payload["confirm"] is not True:
-            raise service_module.WebhookError("recurring schedule delete body must contain expected_next_run_at and confirm")
-        deleted = self.runtime_service.scheduler.dispatcher.store.delete_with_result(
-            schedule_id,
-            lease_guard=lease_guard,
-            **schedule_guards(payload),
-        )
-        self.runtime_service.control_plane.record_recurring_schedule_deleted(
-            schedule_id,
-            deleted,
-        )
-        return service_module.build_recurring_schedule_delete_response(
-            schedule_id,
-            deleted=deleted,
-        )
-
-    @schedule_mutation("action", "body must be an empty JSON object")
-    def _handle_recurring_schedule_action(self, schedule_id: str, enabled: bool, *, payload, lease_guard):
-        """Apply one authenticated, idempotent recurring-schedule state change."""
-
-        if "expected_next_run_at" in payload:
-            progress_timestamp(payload["expected_next_run_at"])
-        definition, changed = self.runtime_service.scheduler.dispatcher.store.set_enabled_with_result(
-            schedule_id,
-            enabled,
-            lease_guard=lease_guard,
-            **schedule_guards(payload),
-        )
-        self.runtime_service.control_plane.record_recurring_schedule_change(
-            schedule_id,
-            enabled,
-            changed,
-        )
+    if operation == "delete":
+        deleted = store.delete_with_result(schedule_id, **options)
+        audit.record_recurring_schedule_deleted(schedule_id, deleted)
+        return service_module.build_recurring_schedule_delete_response(schedule_id, deleted=deleted)
+    if operation == "action":
+        definition, changed = store.set_enabled_with_result(schedule_id, enabled, **options)
+        audit.record_recurring_schedule_change(schedule_id, enabled, changed)
         return {
             "schema_version": "skill2workflow-recurring-schedule-action-0.1.0",
             "schedule_id": schedule_id,
@@ -186,6 +59,68 @@ class ScheduleRoutes:
             "status": str(definition["schedule"]["status"]),
             "changed": changed,
         }
+    if operation == "update":
+        definition, changed = store.update_with_result(schedule_id, payload["schedule"], **options)
+        audit.record_recurring_schedule_definition_updated(schedule_id, changed)
+        return service_module.build_recurring_schedule_update_response(definition, changed=changed)
+    if "repair_key_prefix" in payload:
+        definition, changed = store.repair_key_prefix_with_result(schedule_id, payload["repair_key_prefix"], **options)
+    else:
+        definition, changed = store.patch_with_result(schedule_id, payload["schedule"], **options)
+    audit.record_recurring_schedule_patched(schedule_id, changed)
+    return service_module.build_recurring_schedule_patch_response(definition, changed=changed)
+
+
+def schedule_mutation(operation, required_body):
+    contract = SCHEDULE_ACTION if operation == "action" else OPERATIONS["recurring_schedule_" + operation]
+    label = contract.label
+
+    @admitted(scheduler=True, audit="recurring_schedule_" + operation)
+    def invoke(resource, schedule_id=None, enabled=None, *, lease_guard):
+        try:
+            body = service_module.read_request_body(resource)
+            payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=service_module.request_json_object) if body else None
+            message = label + " " + required_body
+            try:
+                # The store validates nested author fields after the operation's guards.
+                payload = contract.request.parse(payload, message, context={"schedule_envelope": True})
+            except ValueError:
+                raise service_module.WebhookError(message) from None
+            reply = _apply_schedule_mutation(resource.runtime_service, operation, payload, lease_guard, schedule_id, enabled)
+            resource._send_bytes(200, bounded_json(reply, contract.byte_limit, label + " exceeds response limit"))
+            return
+        except service_module.WebhookError as error:
+            status, message = error.status_code, str(error)
+        except (UnicodeDecodeError, service_module.json.JSONDecodeError, RecursionError):
+            status, message = 400, label + " body must be valid JSON"
+        except service_module.SchedulerLeaseError:
+            status, message = 503, "service is not ready"
+        except (service_module.ScheduleKeyRepairConflict, service_module.ScheduleRevisionConflict,
+                service_module.ScheduleUpdateOperationConflict) as error:
+            status, message = 409, str(error)
+        except service_module.ScheduleTriggerKeyError as error:
+            status, message = 400, str(error)
+        except ValueError as error:
+            status, message = _mutation_failure(operation, error)
+        except (OSError, service_module.sqlite3.Error):
+            status, message = 503, label + " unavailable"
+        resource._send_json(status, {"error": message})
+    return invoke
+
+
+class ScheduleRoutes:
+    _handle_recurring_schedule_create = schedule_mutation("create", "body must contain schedule")
+    _handle_recurring_schedule_update = schedule_mutation("update", "body must contain schedule and expected_next_run_at")
+    _handle_recurring_schedule_patch = schedule_mutation("patch", "body must contain schedule or repair_key_prefix and expected_next_run_at")
+    _handle_recurring_schedule_delete = schedule_mutation("delete", "body must contain expected_next_run_at and confirm")
+    _handle_recurring_schedule_action = schedule_mutation("action", "body must be an empty JSON object")
+
+    @admitted(empty='recurring schedule list request must not include a body')
+    @projection(resources.SCHEDULES)
+    def _handle_recurring_schedule_list(self):
+        return service_module.build_recurring_schedule_list_from_store(
+            self.runtime_service.scheduler.dispatcher.store, max_items=service_module.MAX_RECURRING_SCHEDULE_LIST_ITEMS,
+        )
 
     @admitted(scheduler=True, audit='recurring_schedule_dispatch_review')
     def _handle_recurring_schedule_dispatch_review(
