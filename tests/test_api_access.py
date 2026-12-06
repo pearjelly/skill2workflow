@@ -47,9 +47,14 @@ class WorkspaceAccessTests(TestCase):
         with TemporaryDirectory() as tmp, patch.object(LocalControlPlane, "__init__", record):
             root = Path(tmp)
             config = self.setup_access(root)
-            with patch.object(service, "_RuntimeListener", wraps=service._RuntimeListener) as listener, serving(config):
+            with (patch.object(service, "_RuntimeListener", wraps=service._RuntimeListener) as listener,
+                  patch.object(service, "read_service_bearer_token", wraps=service.read_service_bearer_token) as read,
+                  serving(config)):
                 self.assertEqual(Counter(constructed), Counter([config.state_dir, root / "work-b"]))
                 self.assertEqual(listener.call_count, 1)
+                self.assertEqual(Counter(call.args[0] for call in read.call_args_list), Counter([
+                    config.auth_token_file, root / "viewer.token", root / "operator.token", root / "approver.token",
+                ]))
 
     def test_each_registered_write_has_the_expected_workspace_roles(self):
         from skill2workflow.api.auth import Grant, permitted

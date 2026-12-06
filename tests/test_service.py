@@ -297,6 +297,43 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
     def config(self):
         return _service_config(self.root)
 
+    def test_startup_keeps_token_cache_and_rechecks_changes_before_serving(self):
+        from skill2workflow import service
+
+        check_state = service.validate_service_state_environment
+        rotated_token = "rotated-startup-fixture-token-" + "0" * 32
+
+        def state_checked(config, *, change):
+            layout = check_state(config)
+            token_file = config.auth_token_file
+            if change == "rotated":
+                replacement = token_file.with_suffix(".replacement")
+                replacement.write_text(rotated_token, encoding="utf-8")
+                replacement.chmod(0o600)
+                replacement.replace(token_file)
+            elif change == "invalid":
+                token_file.chmod(0o644)
+            return layout
+
+        for change in ("unchanged", "rotated", "invalid"):
+            with self.subTest(change=change), TemporaryDirectory() as root:
+                config = _service_config(Path(root))
+                with (patch.object(service, "validate_service_state_environment", side_effect=partial(state_checked, change=change)),
+                      patch.object(service, "read_service_bearer_token", wraps=service.read_service_bearer_token) as read):
+                    if change == "invalid":
+                        with self.assertRaisesRegex(ValueError, "must not be accessible by group or others"):
+                            RuntimeService(config, _bind_listener=False)
+                    else:
+                        runtime = RuntimeService(config, _bind_listener=False)
+                        try:
+                            expected = rotated_token if change == "rotated" else AUTH_TOKEN
+                            self.assertEqual(runtime.authenticator.authenticate(f"Bearer {expected}"), (True, ""))
+                            if change == "rotated":
+                                self.assertEqual(runtime.authenticator.authenticate(f"Bearer {AUTH_TOKEN}"), (False, "invalid"))
+                        finally:
+                            runtime.close_storage()
+                    self.assertEqual(read.call_count, 1 if change == "unchanged" else 2)
+
     def service_with_backups(self, dated_backups=()):
         config = _service_config(self.root, backup_parent_dir=self.root / "backups")
         initializer = RuntimeService(config)
@@ -1385,6 +1422,8 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         cases = (
             ("/api/v1/audit-consistency", runtime.control_plane, "inspect_run_audit", MAX_AUDIT_CONSISTENCY_RESPONSE_BYTES,
              "audit consistency unavailable", "private-audit-report-value"),
+            ("/api/v1/control-snapshot", routes, "build_control_snapshot_from_control", MAX_LIVE_CONTROL_SNAPSHOT_BYTES,
+             "control snapshot unavailable", "private-snapshot-value"),
             ("/api/v1/audit-integrity", runtime.control_plane, "verify_audit_integrity", MAX_AUDIT_INTEGRITY_RESPONSE_BYTES,
              "audit integrity unavailable", "private-audit-integrity-value"),
             ("/runs/run_oversized_detail", routes, "build_run_detail_from_control", 70000,
@@ -1399,15 +1438,15 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
                     self.assertApiError((response.status_code, response.json()), 503, message)
                     self.assertNotIn(canary, response.text)
 
-    def test_audit_consistency_is_available_before_readiness(self):
+    def test_read_only_reports_are_available_before_readiness(self):
         service = RuntimeService(self.config)
         with asgi_client(service) as client:
             auth = {"Authorization": f"Bearer {AUTH_TOKEN}"}
-            response = client.get("/api/v1/audit-consistency", headers=auth)
-            status, report = response.status_code, response.json()
-
-        self.assertEqual(status, 200)
-        self.assertEqual(report["summary"]["run_count"], 0)
+            for path, count in (("/api/v1/audit-consistency", "run_count"), ("/api/v1/control-snapshot", "workflow_count")):
+                with self.subTest(route=path):
+                    response = client.get(path, headers=auth)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json()["summary"][count], 0)
         self.assertEqual(service.status, "starting")
 
     def test_recurring_schedule_list_is_authenticated_redacted_and_available_before_readiness(self):
@@ -2023,35 +2062,6 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertEqual(snapshot["summary"]["workflow_count"], 1)
         self.assertGreaterEqual(snapshot["summary"]["run_count"], 1)
         self.assertEqual(snapshot["window"]["max_items"], 100)
-
-    def test_live_control_snapshot_is_available_before_readiness(self):
-        service = RuntimeService(self.config)
-        with asgi_client(service) as client:
-            auth = {"Authorization": f"Bearer {AUTH_TOKEN}"}
-            response = client.get("/api/v1/control-snapshot", headers=auth)
-            status, snapshot = response.status_code, response.json()
-
-        self.assertEqual(status, 200)
-        self.assertEqual(snapshot["summary"]["workflow_count"], 0)
-        self.assertEqual(service.status, "starting")
-
-    def test_live_control_snapshot_rejects_oversized_output_without_disclosure(self):
-        service = RuntimeService(self.config)
-        with asgi_client(service) as client:
-            auth = {"Authorization": f"Bearer {AUTH_TOKEN}"}
-            oversized_private_value = "private-value-" + (
-                "x" * MAX_LIVE_CONTROL_SNAPSHOT_BYTES
-            )
-            with patch(
-                "skill2workflow.service.build_control_snapshot_from_control",
-                return_value={"value": oversized_private_value},
-            ):
-                response = client.get("/api/v1/control-snapshot", headers=auth)
-                status, payload = response.status_code, response.json()
-
-        self.assertEqual(status, 503)
-        self.assertEqual(payload, {"error": "control snapshot unavailable"})
-        self.assertNotIn("private-value", json.dumps(payload))
 
     def test_run_detail_is_authenticated_redacted_bounded_and_read_only(self):
         config = self.config

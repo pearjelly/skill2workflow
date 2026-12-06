@@ -13,7 +13,7 @@ import {
 import { WorkflowGraph } from "./graph";
 import { Monitor } from "./monitor";
 import { Documents, FilePicker, nodeTypes, loadExample, readFile, renderableWorkflow } from "./documents";
-import { JsonDraft } from "./source";
+import { JsonDraft, useTextBuffer } from "./source";
 import {
   inputRequest,
   matchesWorkflow,
@@ -42,17 +42,17 @@ function Workspace() {
   const [selected, setSelected] = useState(""),
     [kind, setKind] = useState("step");
   const [edited, setEdited] = useState(false),
-    [draft, setDraft] = useState<string | null>(null);
+    [draft, setDraft] = useTextBuffer<string | null>(null);
   const [feedback, setFeedback] = useState("");
   const { busy: acting, error, setError, perform, read } = useAction();
   const [validation, setValidation] = useState<Validation | null>(null);
   const [review, setReview] = useState<ReleaseReview | null>(null);
-  const [input, setInput] = useState("{}"),
+  const [input, setInput] = useTextBuffer<string>("{}"),
     [preview, setPreview] = useState<{report: unknown} | {error: string} | null>(null);
   const check = useAction(), inputFile = useAction();
   const busy = acting || check.busy;
-  const draftLocked = busy || draft !== null;
-  const hasUnsavedEdits = edited || draft !== null;
+  const draftLocked = busy || draft.current !== null;
+  const hasUnsavedEdits = edited || draft.current !== null;
   const [role, setRole] = useState<WorkspaceRole>(null);
   const needsAccess = tab === "Control plane" || review !== null;
   useResource<WorkspaceAccess>(needsAccess ? "/api/v1/workspace-access" : null,
@@ -82,7 +82,7 @@ function Workspace() {
     setEdited(false);
     setSelected(draft.entry);
     setDraft(null);
-    setInput("{}");
+    setInput("{}", true);
   }
   function edit(next: Workflow) {
     generation.current++;
@@ -97,7 +97,7 @@ function Workspace() {
   }
   function navigate(next: string) {
     if (busy || tab === next) return;
-    if (draft !== null) {
+    if (draft.current !== null) {
       setError("Apply or discard the pending edits first.");
       return;
     }
@@ -122,21 +122,21 @@ function Workspace() {
     }, 240);
     return () => clearTimeout(timer);
   });
-  function changeInput(value: string) {
+  function changeInput(value: string, external = false) {
     inputFile.clear();
-    setInput(value);
+    setInput(value, external);
     invalidatePreflight();
   }
   function checkInput() {
-    if (!workflow || draft !== null || acting) return;
+    if (!workflow || draft.current !== null || acting) return;
     setFeedback("");
     setError("");
     check.read(signal => inputRequest("/api/v1/draft-input-preflights",
-      { workflow, ...(checkMode === "0.1.0" ? {} : { report_version: checkMode }) }, input, signal),
+      { workflow, ...(checkMode === "0.1.0" ? {} : { report_version: checkMode }) }, input.current, signal),
     report => setPreview({report}), e => setPreview({error: message(e)}));
   }
   function release() {
-    if (!workflow || draft !== null) return;
+    if (!workflow || draft.current !== null) return;
     const rev = generation.current;
     setError("");
     setFeedback("");
@@ -162,7 +162,7 @@ function Workspace() {
     }, reject);
   }
   function select(id: string) {
-    if (draft !== null) {
+    if (draft.current !== null) {
       setError("Apply or discard the pending node configuration.");
       return;
     }
@@ -316,11 +316,11 @@ function Workspace() {
                 <Select label="Check scope" value={checkMode}
                   options={[["0.1.0", "Input contract"], ["0.2.0", "HTTP mappings"], ["0.3.0", "HTTP requests"]]}
                   change={value => { setCheckMode(value); invalidatePreflight(); }} />
-                <TextField label="Test input" value={input} change={changeInput} multiline />
+                <TextField label="Test input" value={input.current} change={changeInput} multiline />
                 <FilePicker label="Open input JSON" disabled={busy}
                   open={file => {
                     inputFile.clear();
-                    inputFile.read(() => readFile(file, 1, "JSON input"), changeInput, e => setError(message(e)));
+                    inputFile.read(() => readFile(file, 1, "JSON input"), value => changeInput(value, true), e => setError(message(e)));
                   }} />
                 <button
                   disabled={draftLocked || !validation?.valid}

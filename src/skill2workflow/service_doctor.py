@@ -6,13 +6,13 @@ import sqlite3
 from pathlib import Path
 from typing import Dict, List
 
-from .credentials import DirectoryCredentialProvider
 from .operational_readiness import _workspace_directory_identity
 from .service import (
     FileBearerTokenAuthenticator,
     ServiceConfig,
     _RuntimeListener,
-    _require_private_directory,
+    _service_connector_runtime,
+    _service_directory_credentials,
     load_service_config,
     validate_service_state_environment,
 )
@@ -125,15 +125,9 @@ def _auth_check(config):
 
 def _credential_check(config: ServiceConfig) -> Dict[str, str]:
     try:
-        _require_private_directory(
-            config.credential_dir,
-            "service credential directory",
-        )
-        DirectoryCredentialProvider(config.credential_dir)
+        _service_directory_credentials(config)
         if config.adapters_file:
-            from .adapters.native import load_profiles
-            from .connectors import ConnectorRuntime
-            ConnectorRuntime(profiles=load_profiles(config.adapters_file), http_allowed_origins=config.http_allowed_origins)
+            _service_connector_runtime(config)
         if config.notifications_file:
             from .api.notifications import load_sinks
             load_sinks(config.notifications_file, config.http_allowed_origins)

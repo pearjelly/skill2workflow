@@ -162,6 +162,16 @@ async (page, {origin, directory, url, bundleDsl}) => {
   if (await config.inputValue() !== "{") throw Error("tab change lost the incomplete configuration");
   await button("Discard").click();
   if (await config.inputValue() !== originalNode) throw Error("discard changed the selected node");
+  // A form integration can finish the current edit and submit in the same task.
+  await config.fill(originalNode.slice(0, -1));
+  await config.evaluate(async field => {
+    field.setRangeText("}", field.value.length, field.value.length, "end");
+    field.dispatchEvent(new InputEvent("input", {bubbles:true, inputType:"insertText", data:"}"}));
+    field.closest("details").querySelector("button").click();
+    await Promise.resolve();
+  });
+  if (!await button("Apply").isDisabled() || await config.inputValue() !== originalNode)
+    throw Error("applying a node read the previous text before its final input event");
   // Insert a node between start and its former destination, using visible ports.
   await button("Add node").click();
   await target.selectOption(start.on_success);

@@ -107,7 +107,8 @@ def create_app(runtime=None):
                 if tenant_id != "default":
                     paths = app.state.access.config.workspaces[tenant_id]
                     config = paths.service_config(runtime.config, tenant_id)
-                    workspace = service.RuntimeService(config, event_logger=runtime.event_logger, _bind_listener=False)
+                    workspace = service.RuntimeService(config, event_logger=runtime.event_logger, _bind_listener=False,
+                                                       _authenticator=runtime.authenticator)
                     stack.enter_context(service.cleanup_on_exit(workspace.close_storage))
                     stack.enter_context(service.cleanup_on_exit(workspace.scheduler.stop))
                     workspace.scheduler.start()

@@ -6,6 +6,7 @@ import re
 import json
 import sqlite3
 from contextlib import closing, ExitStack
+from dataclasses import dataclass
 from datetime import datetime
 from itertools import pairwise
 from pathlib import Path
@@ -16,7 +17,7 @@ from ._cursors import decode_cursor, encode_cursor
 from ._json_values import is_sha256
 from .models import ExecutionStatus
 from .scheduler import DISPATCH_ID_FIELDS, DISPATCH_RESULT_FIELDS, DISPATCH_STATUSES, calendar_fields
-from .persistence.windows import inventory_metadata, status_inventory
+from .persistence.windows import inventory_metadata, public_window, status_inventory
 from ._visit_limit import recorded_visit_limit
 from .control_plane import (
     LocalControlPlane,
@@ -343,7 +344,7 @@ def _build_run_page(read_page, *, max_items, cursor, status, workflow_id) -> Dic
     normalized_workflow_id = str(workflow_id or "")
     if len(normalized_workflow_id) > 128:
         raise ValueError("run page workflow_id is too long")
-    before_updated_at, before_run_id = _decode_run_page_cursor(cursor)
+    before_updated_at, before_run_id = _RUN_ORDER.before(cursor)
     if read_page is None:
         raise ValueError("run pages require sqlite storage")
     page = read_page(
@@ -353,18 +354,11 @@ def _build_run_page(read_page, *, max_items, cursor, status, workflow_id) -> Dic
         status=normalized_status,
         workflow_id=normalized_workflow_id,
     )
-    runs = [
-        _safe_run_summary(run)
-        for run in page.get("items", [])
-        if isinstance(run, dict)
-    ]
-    next_cursor = None
-    if page.get("has_more") and isinstance(page.get("next_cursor"), dict):
-        next_cursor = _encode_run_page_cursor(page["next_cursor"])
+    runs = [_safe_run_summary(run) for run in page.get("items", []) if isinstance(run, dict)]
+    continuation = _continuation(page, _encode_run_page_cursor, empty=None)
     total = int(page.get("total", 0))
     counts = _fixed_status_counts(page.get("status_counts", {}).items(), _RUN_STATUS_VALUES, _safe_non_negative_int)
-    summary, window = inventory_metadata(runs, total, counts, max_items,
-                                         has_more=bool(page.get("has_more")), next_cursor=next_cursor)
+    summary, window = inventory_metadata(runs, total, counts, max_items, **continuation)
     return {"schema_version": RUN_PAGE_SCHEMA_VERSION, "summary": summary,
             "filters": {"status": normalized_status, "workflow_id": normalized_workflow_id},
             "runs": runs, "window": window}
@@ -428,7 +422,7 @@ def build_recurring_schedule_dispatch_page_from_store(
 
     _validate_limit(max_items, MAX_RECURRING_SCHEDULE_DISPATCH_PAGE_ITEMS, "max_items")
     normalized_schedule_id = _safe_string(schedule_id)
-    before_scheduled_for, before_dispatch_id = _decode_dispatch_page_cursor(cursor)
+    before_scheduled_for, before_dispatch_id = _DISPATCH_ORDER.before(cursor)
     reader = getattr(schedule_store, "list_dispatches_page", None)
     if not callable(reader):
         raise ValueError("dispatch pages require sqlite storage")
@@ -438,17 +432,11 @@ def build_recurring_schedule_dispatch_page_from_store(
         before_dispatch_id=before_dispatch_id,
         schedule_id=normalized_schedule_id,
     )
-    selected = page.get("items", []) if isinstance(page, dict) else []
-    if not isinstance(selected, list):
-        raise ValueError("dispatch page is invalid")
-    projected = [_safe_dispatch_summary(record) for record in selected if isinstance(record, dict)]
+    projected = [_safe_dispatch_summary(row) for row in _page_items(page, "dispatch") if isinstance(row, dict)]
     total = _safe_non_negative_int(page.get("total", 0))
-    has_more = bool(page.get("has_more"))
-    next_cursor = ""
-    if has_more:
-        next_cursor = _encode_dispatch_page_cursor(page.get("next_cursor"))
+    continuation = _continuation(page, _DISPATCH_ORDER.encode)
     summary, window = inventory_metadata(projected, total, _dispatch_counts(page.get("status_counts", {})),
-                                         max_items, has_more=has_more, next_cursor=next_cursor)
+                                         max_items, **continuation)
     return {"schema_version": RECURRING_SCHEDULE_DISPATCH_PAGE_SCHEMA_VERSION, "schedule_id": normalized_schedule_id,
             "summary": summary, "dispatches": projected, "window": window}
 
@@ -597,42 +585,49 @@ def _dispatch_counts(raw):
     return _fixed_status_counts(items, DISPATCH_STATUSES, _safe_non_negative_int)
 
 
-def _ordered_page_fields(value, stamp, identifier, label, *, allow_naive=False):
-    if not isinstance(value, dict) or value.keys() != {stamp, identifier}:
-        raise ValueError(f"{label} cursor is invalid")
-    timestamp, item_id = str(value[stamp]), str(value[identifier])
-    try:
-        parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-    except (ValueError, OverflowError) as error:
-        raise ValueError(f"{label} cursor is invalid") from error
-    if parsed.tzinfo is None and not (allow_naive and len(timestamp) == 19):
-        raise ValueError(f"{label} cursor is invalid")
-    prefix = identifier.removesuffix("id")
-    if len(item_id) > 128 or not item_id.startswith(prefix) or not re.fullmatch(r"[A-Za-z0-9_-]+", item_id):
-        raise ValueError(f"{label} cursor is invalid")
-    return {stamp: timestamp, identifier: item_id}
+@dataclass(frozen=True)
+class _TimestampOrder:
+    stamp: str
+    identifier: str
+    label: str
+    allow_naive: bool = False
+
+    def fields(self, value):
+        if not isinstance(value, dict) or value.keys() != {self.stamp, self.identifier}:
+            raise ValueError(f"{self.label} cursor is invalid")
+        timestamp, item_id = str(value[self.stamp]), str(value[self.identifier])
+        try:
+            parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except (ValueError, OverflowError) as error:
+            raise ValueError(f"{self.label} cursor is invalid") from error
+        if parsed.tzinfo is None and not (self.allow_naive and len(timestamp) == 19):
+            raise ValueError(f"{self.label} cursor is invalid")
+        prefix = self.identifier.removesuffix("id")
+        if len(item_id) > 128 or not item_id.startswith(prefix) or not re.fullmatch(r"[A-Za-z0-9_-]+", item_id):
+            raise ValueError(f"{self.label} cursor is invalid")
+        return {self.stamp: timestamp, self.identifier: item_id}
+
+    def before(self, cursor):
+        if not cursor:
+            return "", ""
+        fields = decode_cursor(str(cursor), keys={self.stamp, self.identifier}, label=self.label)
+        return tuple(self.fields(fields).values())
+
+    def encode(self, value):
+        return encode_cursor(self.fields(value))
+
+
+_RUN_ORDER = _TimestampOrder("updated_at", "run_id", "run page", allow_naive=True)
+_DISPATCH_ORDER = _TimestampOrder("scheduled_for", "dispatch_id", "dispatch page")
 
 
 def _encode_run_page_cursor(value):
-    return encode_cursor(_ordered_page_fields(value, "updated_at", "run_id", "run page", allow_naive=True))
+    return _RUN_ORDER.encode(value) if isinstance(value, dict) else None
 
 
-def _decode_run_page_cursor(cursor):
-    if not cursor:
-        return "", ""
-    fields = decode_cursor(str(cursor), keys={"updated_at", "run_id"}, label="run page")
-    return tuple(_ordered_page_fields(fields, "updated_at", "run_id", "run page", allow_naive=True).values())
-
-
-def _encode_dispatch_page_cursor(value):
-    return encode_cursor(_ordered_page_fields(value, "scheduled_for", "dispatch_id", "dispatch page"))
-
-
-def _decode_dispatch_page_cursor(cursor):
-    if not cursor:
-        return "", ""
-    fields = decode_cursor(str(cursor), keys={"scheduled_for", "dispatch_id"}, label="dispatch page")
-    return tuple(_ordered_page_fields(fields, "scheduled_for", "dispatch_id", "dispatch page").values())
+def _continuation(page, encode, *, empty="", flag="has_more"):
+    more = bool(page.get("has_more"))
+    return {flag: more, "next_cursor": encode(page.get("next_cursor")) if more else empty}
 
 
 def _audit_cursor_sequence(sequence):
@@ -762,24 +757,18 @@ def build_audit_event_page_from_control(
         run_id=filters["run_id"],
         event_type=filters["event_type"],
     )
-    raw_items = page.get("items", []) if isinstance(page, dict) else []
-    if not isinstance(raw_items, list):
-        raise ValueError("audit event page is invalid")
     events = []
-    for item in raw_items:
+    for item in _page_items(page, "audit event"):
         if not isinstance(item, dict) or set(item) != {"sequence", "event"}:
             raise ValueError("audit event page is invalid")
         events.append(_safe_audit_event(item.get("event"), item.get("sequence")))
     total = _safe_non_negative_int(page.get("total", 0))
-    has_more = bool(page.get("has_more"))
-    next_cursor = ""
-    if has_more:
-        next_cursor = _encode_audit_page_cursor(page.get("next_cursor"))
+    continuation = _continuation(page, _encode_audit_page_cursor, flag="truncated")
     return {
         "schema_version": AUDIT_EVENT_LIST_SCHEMA_VERSION,
         "filters": filters,
         "events": events,
-        "window": _page_window(max_items, total, events, truncated=bool(has_more), next_cursor=next_cursor),
+        "window": public_window(events, total, max_items, **continuation),
     }
 
 
@@ -916,8 +905,11 @@ def _validate_limit(value: int, maximum: int, field: str) -> None:
         raise ValueError(f"{field} must be a positive bounded integer")
 
 
-def _page_window(limit, total, items, **continuation):
-    return {"max_items": limit, "total": total, "returned": len(items), **continuation}
+def _page_items(page, label):
+    rows = page.get("items", []) if isinstance(page, dict) else []
+    if not isinstance(rows, list):
+        raise ValueError(f"{label} page is invalid")
+    return rows
 
 
 def _window(total: int, returned: int) -> Dict[str, object]:

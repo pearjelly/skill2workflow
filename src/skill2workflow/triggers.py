@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import re
 import uuid
 from typing import Dict, Optional
 
-from ._json_values import encode_finite_json
+from ._json_values import canonical_json_checksum, encode_finite_json
 from ._operator_text import operator_text
 
 Trigger = Dict[str, object]
@@ -51,11 +50,7 @@ def normalize_trigger_request(request: object) -> Trigger:
     workflow_id = _required_text(request, "workflow_id")
     version = _required_text(request, "version")
     trigger_input = request.get("input", {})
-    if trigger_input is None:
-        trigger_input = {}
-    if not isinstance(trigger_input, dict):
-        raise ValueError("trigger input must be a JSON object")
-    normalized_input = normalize_trigger_input(trigger_input)
+    normalized_input = normalize_trigger_input({} if trigger_input is None else trigger_input)
     idempotency_key = _optional_text(request, "idempotency_key")
     if idempotency_key and not valid_trigger_idempotency_key(idempotency_key):
         raise ValueError(
@@ -91,32 +86,20 @@ def normalize_trigger_input_with_size(value: object, label: str = "trigger input
         copied = json.loads(encoded)
     except (TypeError, ValueError, json.JSONDecodeError) as error:
         raise ValueError(f"{label} must be JSON serializable: {error}") from error
-    if not isinstance(copied, dict):
-        raise ValueError(f"{label} must be a JSON object")
     return copied, size
 
 
 def trigger_request_fingerprint(trigger: Trigger) -> str:
     """Hash the replay-relevant trigger request without persisting its values."""
 
-    payload = {
+    value = trigger.get("input")
+    return canonical_json_checksum({
         "workflow_id": str(trigger.get("workflow_id", "")),
-        "version": str(
-            trigger.get("idempotency_version", trigger.get("version", ""))
-        ),
+        "version": str(trigger.get("idempotency_version", trigger.get("version", ""))),
         "source": str(trigger.get("source", "")),
         "idempotency_key": str(trigger.get("idempotency_key", "")),
-        "input": copy.deepcopy(trigger.get("input", {}))
-        if isinstance(trigger.get("input", {}), dict)
-        else {},
-    }
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+        "input": value if isinstance(value, dict) else {},
+    })
 
 
 def trigger_audit_fields(trigger: Trigger) -> Dict[str, object]:

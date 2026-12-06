@@ -335,11 +335,11 @@ def cleanup_on_exit(cleanup):
 class RuntimeService:
     """Own one local HTTP server and its readiness lifecycle."""
 
-    def __init__(self, config: ServiceConfig, event_logger=None, *, _bind_listener=True):
+    def __init__(self, config: ServiceConfig, event_logger=None, *, _bind_listener=True, _authenticator=None):
         self.config = config
         self.backend = self.scheduler = self.control_plane = self._server = None
         try:
-            self._initialize(config, event_logger)
+            self._initialize(config, event_logger, _authenticator)
             if _bind_listener:
                 self._server = _RuntimeListener(config.host, config.port)
             self._log_lifecycle("starting")
@@ -347,8 +347,8 @@ class RuntimeService:
             self._abort_startup()
             raise
 
-    def _initialize(self, config, event_logger):
-        validate_service_runtime_environment(config)
+    def _initialize(self, config, event_logger, authenticator):
+        authenticator, directory_credentials, _ = _inspect_runtime_environment(config, authenticator)
         self._workspace_identity = _workspace_directory_identity(config.state_dir)
         if config.storage == "postgres":
             from .persistence.postgres import PostgresBackend
@@ -356,22 +356,19 @@ class RuntimeService:
         else:
             ensure_service_state_layout(config.state_dir)
         self.telemetry = RuntimeTelemetry(config.state_dir, backend=self.backend)
-        self.authenticator = FileBearerTokenAuthenticator(config.auth_token_file)
-        directory_credentials = DirectoryCredentialProvider(config.credential_dir)
+        # State initialization may overlap token rotation or changes to credentials.
+        # Recheck at the same point without rereading a token with the same identity.
+        authenticator._read_token()
+        if not directory_credentials.is_ready():
+            raise ValueError("credential directory must be a private non-symlink directory")
+        self.authenticator = authenticator
         self.credential_provider = directory_credentials
         if config.lark_tenant_access_token is not None:
             self.credential_provider = LarkTenantAccessTokenCredentialProvider(
                 directory_credentials,
                 **config.lark_tenant_access_token,
             )
-        profiles = None
-        if config.adapters_file:
-            from .adapters.native import load_profiles
-            profiles = load_profiles(config.adapters_file)
-        self.connector_runtime = ConnectorRuntime(
-            profiles=profiles,
-            http_allowed_origins=config.http_allowed_origins,
-        )
+        self.connector_runtime = _service_connector_runtime(config)
         self.scheduler = ServiceScheduleLoop(
             config.state_dir,
             credential_provider=self.credential_provider,
@@ -496,11 +493,30 @@ class RuntimeService:
 
 def validate_service_runtime_environment(config: ServiceConfig) -> str:
     """Validate runtime inputs and storage before starting the service."""
+    _, _, layout = _inspect_runtime_environment(config)
+    return layout
 
-    FileBearerTokenAuthenticator(config.auth_token_file)
+
+def _inspect_runtime_environment(config, authenticator=None):
+    if authenticator is None or authenticator.token_file != Path(config.auth_token_file):
+        authenticator = FileBearerTokenAuthenticator(config.auth_token_file)
+    else:
+        authenticator._read_token()
+    credentials = _service_directory_credentials(config)
+    return authenticator, credentials, validate_service_state_environment(config)
+
+
+def _service_directory_credentials(config):
     _require_private_directory(config.credential_dir, "service credential directory")
-    DirectoryCredentialProvider(config.credential_dir)
-    return validate_service_state_environment(config)
+    return DirectoryCredentialProvider(config.credential_dir)
+
+
+def _service_connector_runtime(config):
+    profiles = None
+    if config.adapters_file:
+        from .adapters.native import load_profiles
+        profiles = load_profiles(config.adapters_file)
+    return ConnectorRuntime(profiles=profiles, http_allowed_origins=config.http_allowed_origins)
 
 
 def validate_service_state_environment(config: ServiceConfig) -> str:

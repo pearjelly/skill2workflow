@@ -62,6 +62,22 @@ class ScheduleTests(TestCase):
                 self.assertEqual(report["summary"]["status_counts"]["other"], 1)
                 self.assertNotIn("private", json.dumps(report))
 
+    def test_claim_binds_the_legacy_digest_without_copying_the_decoded_trigger_input(self):
+        import copy
+
+        with TemporaryDirectory() as tmp:
+            dispatcher = RecurringScheduleDispatcher(Path(tmp))
+            definition = _local_interval("fingerprint")
+            payload = {"z": [False, 1.0], "非": [{"k": "é"}]}
+            definition["trigger"]["input"] = payload
+            dispatcher.store.add(definition)
+            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+            with patch.object(copy, "deepcopy", wraps=copy.deepcopy) as clone:
+                claim, = dispatcher.claim_due("2026-07-06T00:00:00Z", now_epoch=1000)
+            self.assertEqual(dispatcher.store.lookup_dispatch_trigger_binding(claim["dispatch_id"]),
+                             ("workflow_control", "73ca3639bfe7095c955cbde22676a5fc7f96bd0bae2d3c9dfa18d00e66750d9a"))
+            self.assertFalse(any(call.args[0] == payload for call in clone.call_args_list))
+
     def test_cross_kind_lock_releases_on_failed_one_shot_write(self):
         for partial in (False, True):
             with self.subTest(partial=partial), TemporaryDirectory() as tmp:

@@ -539,6 +539,7 @@ def _compact_dispatch(record: object) -> Dict[str, object]:
 
 
 def _trigger_request(schedule: Schedule, scheduled_for: Optional[str] = None) -> Dict[str, object]:
+    """One-shot completion reuses this definition after dispatch. Recurring requests own their decoded row."""
     schedule_meta = schedule["schedule"]
     trigger = schedule["trigger"]
     key = str(trigger["idempotency_key"]) if scheduled_for is None else f"{trigger['idempotency_key_prefix']}:{scheduled_for}"
@@ -547,7 +548,7 @@ def _trigger_request(schedule: Schedule, scheduled_for: Optional[str] = None) ->
         "version": str(schedule_meta["version"]),
         "source": str(trigger["source"]),
         "idempotency_key": key,
-        "input": copy.deepcopy(trigger["input"]),
+        "input": copy.deepcopy(trigger["input"]) if scheduled_for is None else trigger["input"],
     }
 
 

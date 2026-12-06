@@ -5,6 +5,7 @@ import { downloadJson, inputRequest, message, request, reviewedJob, type Workspa
 
 import { auditColumns, Json, Records, runColumns, text, useRecordView, workflowColumns, type Row } from "./records";
 import { useResource } from "./use-reads";
+import { useTextBuffer } from "./source";
 import { Select, TextField } from "./select";
 
 type Page = {
@@ -152,14 +153,14 @@ function Version({
   const id = text(row, "workflow_id"),
     version = text(row, "version"),
     ref = encodeURIComponent(id) + "/" + encodeURIComponent(version);
-  const [input, setInput] = useState("{}"),
+  const [input, setInput] = useTextBuffer<string>("{}"),
     [target, setTarget] = useState(""),
     [data, setData] = useState<unknown>(null);
   const { busy, error, setError, read } = useAction();
   const [ready, setReady] = useState(false),
     [pending, setPending] = useState<RegistryAction | "">("");
   const [run, setRun] = useState("");
-  const key = useRef(crypto.randomUUID());
+  const key = useRef<string | undefined>(undefined);
   const [job, setJob] = useState("");
   function inspect<T>(load: (signal: AbortSignal) => Promise<T>, accept?: (reply: T) => void) {
     setError("");
@@ -170,7 +171,7 @@ function Version({
     return inspect(signal => request(path, undefined, signal));
   }
   function preflight() {
-    return inspect(signal => inputRequest<Row>("/api/v1/workflow-preflights/" + ref, {}, input, signal),
+    return inspect(signal => inputRequest<Row>("/api/v1/workflow-preflights/" + ref, {}, input.current, signal),
       reply => setReady(reply.ready === true));
   }
   function checkJob() {
@@ -184,7 +185,7 @@ function Version({
   function confirm(action: RegistryAction) {
     if (action === "trigger")
       return inspect(signal => inputRequest<Row>("/api/v1/triggers/" + ref + "?wait_ms=3000",
-        {source: "live-ui", idempotency_key: key.current}, input, signal), reply => {
+        {source: "live-ui", idempotency_key: key.current ??= crypto.randomUUID()}, input.current, signal), reply => {
         if (typeof reply.job_id === "string") setJob(reply.job_id);
         else if (typeof reply.run_id === "string") setRun(reply.run_id);
         setReady(false);
@@ -214,14 +215,14 @@ function Version({
         <button disabled={!target} onClick={() => inspectPath("/api/v1/workflow-diffs/" + ref + "/" + encodeURIComponent(target))}>
           Compare versions
         </button>
-        <TextField label="Trigger input JSON" value={input} multiline change={value => {
+        <TextField label="Trigger input JSON" value={input.current} multiline change={value => {
           setInput(value);
           setReady(false);
           setPending("");
           setRun("");
           setJob("");
           setData(null);
-          key.current = crypto.randomUUID();
+          key.current = undefined;
         }} />
         <ActionButtons actions={[
           ["Check trigger input", preflight],

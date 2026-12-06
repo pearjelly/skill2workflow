@@ -35,12 +35,15 @@ def _where(predicates):
     return " where " + " and ".join(predicates) if predicates else ""
 
 
+def public_window(items, total, limit, **continuation):
+    return {"max_items": limit, "total": total, "returned": len(items),
+            **(continuation or {"truncated": len(items) < total})}
+
+
 def inventory_metadata(items, total, counts, limit, **continuation):
     """Describe the full population and the selected rows for list and cursor inventories."""
     summary = {"total": total, "status_counts": counts}
-    window = {"max_items": limit, "total": total, "returned": len(items)}
-    window.update(continuation or {"truncated": len(items) < total})
-    return summary, window
+    return summary, public_window(items, total, limit, **continuation)
 
 
 def status_inventory(version, collection, items, *, total, counts, limit, **scope):
