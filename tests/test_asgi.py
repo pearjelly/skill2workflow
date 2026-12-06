@@ -285,6 +285,19 @@ class ASGICompatibilityTests(TestCase):
                 self.assertEqual(reply.status_code, 503)
                 self.assertEqual(reply.json(), {"error": "run list unavailable"})
 
+    def test_native_vote_validates_path_before_workspace_authentication(self):
+        from tests.support.runtime import asgi_client
+        with TemporaryDirectory() as directory:
+            runtime = RuntimeService(_service_config(Path(directory)))
+            with asgi_client(runtime, ready=True) as client:
+                path = "/api/v1/runs/run_missing/approval-votes/"
+                response = client.get(path + "0")
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(response.json()["detail"][0]["loc"], ["path", "waiting_sequence"])
+                response = client.get(path + "1")
+                self.assertEqual(response.status_code, 401)
+                self.assertEqual(response.headers["WWW-Authenticate"], "Bearer")
+
     def test_trigger_contract_rejects_unrecognized_and_oversized_requests_before_admission(self):
         import sqlite3
         import httpx
@@ -325,12 +338,13 @@ class ASGICompatibilityTests(TestCase):
 
     def test_dispatch_and_telemetry_share_the_request_lookup(self):
         from unittest.mock import patch
+        from starlette.datastructures import URL
         from skill2workflow import service_routes
         from tests.support.runtime import asgi_client
 
         with TemporaryDirectory() as tmp:
             runtime = RuntimeService(_service_config(Path(tmp)))
-            with asgi_client(runtime, ready=True) as client, patch.object(service_routes, "resolve", wraps=service_routes.resolve) as lookup:
+            with asgi_client(runtime, ready=True) as client, patch.object(service_routes, "match_route", wraps=service_routes.match_route) as lookup:
                 headers = {"Authorization": "Bearer " + AUTH_TOKEN}
                 path = "/api/v1/workflows"
                 self.assertEqual(client.get(path, headers=headers).status_code, 200)
@@ -341,6 +355,17 @@ class ASGICompatibilityTests(TestCase):
                 result = client.get(raw, headers=headers)
                 self.assertEqual((result.status_code, result.json()), (405, {"error": "webhook requests must use POST"}))
                 self.assertEqual([entry.args for entry in lookup.call_args_list], [("GET", path), ("GET", raw)])
+
+                lookup.reset_mock()
+                raw = "/api/v1/workflow-explanations/draft%3Freview/1"
+                result = client.get(raw, headers=headers)
+                self.assertEqual(result.status_code, 404)
+                decoded = raw.replace("%3F", "?")
+                # The drain guard uses Starlette's URL path. Its handling of a decoded
+                # question mark differs across supported Starlette releases.
+                drain_path = URL(scope={"path": decoded, "headers": []}).path
+                paths = dict.fromkeys((decoded, raw, drain_path))
+                self.assertEqual([entry.args for entry in lookup.call_args_list], [("GET", p) for p in paths])
 
     def test_same_origin_authoring_and_registered_routes(self):
         with TemporaryDirectory() as tmp:

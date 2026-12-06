@@ -3,6 +3,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager, AsyncExitStack
 from email.message import Message
+from functools import wraps
 from urllib.parse import urlsplit
 
 import anyio
@@ -55,6 +56,7 @@ class Resources(ResourceTransport, AuthoringRoutes, ResourceHandlers):
     def __init__(self, request):
         self.runtime_service = request.scope.get("tenant_runtime", request.app.state.runtime)
         self.authentication = request.scope.get("authentication")
+        self.request = request
         self.scope = request.scope
         self.command = request.method
         path = request.scope["raw_path"].decode("ascii")
@@ -78,14 +80,15 @@ class Resources(ResourceTransport, AuthoringRoutes, ResourceHandlers):
         data = json.dumps(payload, separators=(",", ":")).encode() if isinstance(payload, dict) else payload
         return self._send_bytes(status, data, content_type)
 
-    def handle(self, label, route, arguments):
-        if route is None or route.name == "workflow_trigger":
-            return self._handle_webhook(label)
+    def handle(self, binding):
+        route = binding.template
+        if binding.arguments is None or route.name == "workflow_trigger":
+            return self._handle_webhook(binding.label)
         if route.mode == "authoring":
             if denied := self._authentication_error():
                 return denied
             return getattr(self, route.handler)()
-        args, kwargs = arguments
+        args, kwargs = binding.arguments
         return getattr(self, "_handle_" + (route.handler or route.name))(*args, **kwargs)
 
 
@@ -119,23 +122,26 @@ def create_app(runtime=None):
     read_lane = anyio.CapacityLimiter(32)
     execution_lane = anyio.CapacityLimiter(64)
 
-    admit = install_jobs(app, Resources)
-
     def read(operation, **options):
-        return app.get(NATIVE_READ_PATHS[operation], response_model=HTTP_RESPONSES[operation][200], **options)
+        def register(endpoint):
+            @wraps(endpoint)
+            async def authorized(request, **parameters):
+                if "grant" not in request.scope:
+                    return await anyio.to_thread.run_sync(Resources(request)._authentication_error)
+                return await endpoint(request, **parameters)
+
+            return app.get(NATIVE_READ_PATHS[operation], response_model=HTTP_RESPONSES[operation][200], **options)(authorized)
+        return register
+
+    admit = install_jobs(app, Resources, read)
 
     @read("workspace_access")
     async def workspace_access(request: Request):
-        resource = Resources(request)
-        if denied := await anyio.to_thread.run_sync(resource._authentication_error):
-            return denied
         return WorkspaceAccess(role=request.scope["grant"].role)
 
     async def approval_read(request, run_id, waiting_sequence=None):
         from ..engine.signals import current_approval, recorded_vote
         resource = Resources(request)
-        if denied := await anyio.to_thread.run_sync(resource._authentication_error):
-            return denied
         store = resource.runtime_service.control_plane.executor.store
         try:
             if waiting_sequence is None:
@@ -163,8 +169,6 @@ def create_app(runtime=None):
     @read("workflow_definition", response_model_exclude_unset=True)
     async def published_definition(request: Request, workflow_id: str, version: str):
         resource = Resources(request)
-        if denied := await anyio.to_thread.run_sync(resource._authentication_error):
-            return denied
         try:
             workflow = await anyio.to_thread.run_sync(resource.runtime_service.control_plane.get_workflow,
                                                       workflow_id, version)
@@ -183,18 +187,18 @@ def create_app(runtime=None):
 
     async def route_request(request: Request):
         resource = Resources(request)
-        label, route, arguments = request_route(request.scope, urlsplit(resource.path).path)
+        binding = request_route(request.scope, urlsplit(resource.path).path)
         try:
-            drain_route, _, _ = request_route(request.scope, request.url.path)
+            drain_route = request_route(request.scope, request.url.path).label
             if request.app.state.runtime.rejects_during_drain(request.method, drain_route):
                 return resource._send_json(503, {"error": "service is draining"}, headers={"Retry-After": "1"})
             preferences = (item.strip().lower() for header in request.headers.getlist("prefer") for item in header.split(","))
             use_queue = "wait_ms" in request.query_params or "respond-async" in preferences
-            execution = label in {"workflow_trigger", "run_resume"}
+            execution = binding.label in {"workflow_trigger", "run_resume"}
             if use_queue and execution and request.path_params:
-                operation = "trigger" if label == "workflow_trigger" else "resume"
-                return await admit(request, operation, **request.path_params)
-            return await anyio.to_thread.run_sync(resource.handle, label, route, arguments,
+                operation = "trigger" if binding.label == "workflow_trigger" else "resume"
+                return await admit(resource, operation, **request.path_params)
+            return await anyio.to_thread.run_sync(resource.handle, binding,
                                                   limiter=execution_lane if execution else read_lane)
         except service.WebhookError as error:
             return resource._send_json(error.status_code, {"error": str(error)})

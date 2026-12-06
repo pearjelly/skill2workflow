@@ -8,8 +8,6 @@ import json
 import shutil
 import sqlite3
 import sys
-import urllib.error
-import urllib.request
 from contextlib import closing
 from pathlib import Path
 
@@ -23,12 +21,8 @@ from skill2workflow.backup import verify_state_backup
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.skill2workflow_testing.service import (
-    service_credentials,
-    write_config as _write_config, open_json as _open_json, linear_workflow,
-    available_port as _available_port,
-    start_service as _start_service,
-    stop_service,
-    wait_until_ready as _wait_ready,
+    available_port, linear_workflow, post_webhook, ready_service,
+    seed_trigger, service_credentials, write_config,
 )
 from scripts.skill2workflow_testing._smoke_workspace import run_evidence_drill
 from skill2workflow.control_plane import LocalControlPlane
@@ -50,11 +44,10 @@ def _run_in_workspace(work_dir: Path) -> dict:
     upgraded = work_dir / "upgraded-state"
     backup = work_dir / "pre-upgrade-backup"
     write_state_layout_marker(source, layout=SPLIT_STATE_LAYOUT_VERSION)
-    control = LocalControlPlane(source, storage="sqlite")
-    control.publish_workflow(_workflow())
-    control.trigger_workflow(_trigger("before-upgrade"))
+    with closing(LocalControlPlane(source, storage="sqlite")) as control:
+        control.publish_workflow(linear_workflow(WORKFLOW_ID, "State upgrade smoke"))
+        control.trigger_workflow(seed_trigger(WORKFLOW_ID, "before-upgrade", source="state-upgrade-smoke"))
     RecurringScheduleStore(source)
-    del control
     # The historical source was a stopped rollback-journal database.
     # Materialize that format before hashing its untouched rollback copy.
     for database in source.glob("*.sqlite3"):
@@ -72,20 +65,16 @@ def _run_in_workspace(work_dir: Path) -> dict:
     )
 
     token_file, credentials = service_credentials(work_dir, AUTH_TOKEN)
-    port = _available_port()
-    config = _write_config(
+    port = available_port()
+    config = write_config(
         work_dir / "service.json", upgraded, token_file, credentials, port
     )
-    service = _start_service(config)
-    service_ready = False
-    service_trigger = False
-    try:
-        _wait_ready(port, service)
+    with ready_service(config, port) as service:
         service_ready = True
-        status, payload = _post_trigger(port)
+        status, body = post_webhook(port, WORKFLOW_ID, "after-upgrade", AUTH_TOKEN)
+        payload = json.loads(body.decode("utf-8"))
         service_trigger = status == 200 and payload.get("run_status") == "completed"
-    finally:
-        graceful_exit = _stop_service(service) == 0
+    graceful_exit = service.returncode == 0
 
     future = work_dir / "future-state"
     shutil.copytree(upgraded, future)
@@ -126,34 +115,6 @@ def _state_digest(state_dir: Path) -> str:
         digest.update(path.relative_to(state_dir).as_posix().encode("utf-8"))
         digest.update(path.read_bytes())
     return digest.hexdigest()
-
-
-def _post_trigger(port: int):
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{port}/webhooks/{WORKFLOW_ID}/0.1.0",
-        data=json.dumps({"idempotency_key": "after-upgrade"}).encode("utf-8"),
-        headers={"Authorization": f"Bearer {AUTH_TOKEN}", "Content-Type": "application/json"},
-        method="POST",
-    )
-    return _open_json(request)
-
-
-def _stop_service(process) -> int:
-    return stop_service(process)[0]
-
-
-def _trigger(key: str):
-    return {
-        "workflow_id": WORKFLOW_ID,
-        "version": "0.1.0",
-        "source": "state-upgrade-smoke",
-        "idempotency_key": key,
-        "input": {},
-    }
-
-
-def _workflow():
-    return linear_workflow(WORKFLOW_ID, "State upgrade smoke")
 
 
 if __name__ == "__main__":

@@ -21,7 +21,8 @@ class RequestMetrics:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        route, _, _ = request_route(scope)
+        binding = request_route(scope)
+        route = binding.label
         started = time.monotonic()
         status = 500
 
@@ -38,7 +39,7 @@ class RequestMetrics:
         span = nullcontext() if trace is None else trace.get_tracer("skill2workflow.api").start_as_current_span(
             route, context=TraceContextTextMapPropagator().extract(carrier), kind=trace.SpanKind.SERVER, record_exception=False, set_status_on_exception=False,
             attributes={"http.request.method": scope["method"]})
-        async with request_identity(scope) as denial:
+        async with request_identity(scope, binding) as denial:
             runtime = scope.get("tenant_runtime") or scope["app"].state.runtime
             telemetry = runtime.telemetry
             tracked = False

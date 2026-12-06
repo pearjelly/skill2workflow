@@ -10,14 +10,14 @@ from starlette.responses import JSONResponse
 from .. import service
 from ..domain.api import HTTP_RESPONSES, Job, Resume, Signal
 from ..domain.requests import EMPTY_OBJECT
-from ..service_routes import JOB_ROUTES, MAX_WAIT_MS, NATIVE_READ_PATHS, url_for
+from ..service_routes import JOB_ROUTES, MAX_WAIT_MS, url_for
 from ..webhooks import parse_webhook_request, _content_length
 
 
 
-def install_jobs(app, resources):
-    async def admit(request, operation, workflow_id="", version="", run_id=""):
-        resource = resources(request)
+def install_jobs(app, resources, read):
+    async def admit(resource, operation, workflow_id="", version="", run_id=""):
+        request = resource.request
         route = JOB_ROUTES[operation].name
         if not request.scope.get("grant"):
             return await anyio.to_thread.run_sync(resource._authentication_error, route)
@@ -83,31 +83,19 @@ def install_jobs(app, resources):
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, 400)
 
-    def submission(operation):
-        route = JOB_ROUTES[operation]
-        return app.post(route.path, responses={code: {"model": model} for code, model in HTTP_RESPONSES[route.operation].items()})
-
-    @submission("trigger")
     async def trigger(request: Request, workflow_id: str, version: str):
-        return await admit(request, "trigger", workflow_id=workflow_id, version=version)
+        return await admit(resources(request), "trigger", workflow_id=workflow_id, version=version)
 
-    @submission("resume")
-    async def resume(request: Request, run_id: str):
-        return await admit(request, "resume", run_id=run_id)
+    async def run_job(request: Request, run_id: str):
+        return await admit(resources(request), request.scope["route"].name, run_id=run_id)
 
-    @submission("signal")
-    async def signal(request: Request, run_id: str):
-        return await admit(request, "signal", run_id=run_id)
+    for operation, route in JOB_ROUTES.items():
+        responses = {code: {"model": model} for code, model in HTTP_RESPONSES[route.operation].items()}
+        app.add_api_route(route.path, trigger if operation == "trigger" else run_job,
+                          name=operation, methods=[route.method], responses=responses)
 
-    @submission("checkpoint")
-    async def checkpoint(request: Request, run_id: str):
-        return await admit(request, "checkpoint", run_id=run_id)
-
-    @app.get(NATIVE_READ_PATHS["job_detail"], response_model=HTTP_RESPONSES["job_detail"][200], response_model_exclude_unset=True)
+    @read("job_detail", response_model_exclude_unset=True)
     async def job(request: Request, job_id: str):
-        resource = resources(request)
-        if denied := await anyio.to_thread.run_sync(resource._authentication_error):
-            return denied
         try:
             return await request.scope["workers"].get(job_id)
         except FileNotFoundError:

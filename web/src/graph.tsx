@@ -1,7 +1,7 @@
 import { Graph, layout } from "@dagrejs/dagre";
 import { useMemo, useRef, useState } from "preact/hooks";
 import type { PublishedTopology } from "./client";
-import { ports, type Workflow, type WorkflowNode } from "./topology";
+import { portLocations, type Workflow, type WorkflowNode } from "./topology";
 
 const width = 196;
 const height = 68;
@@ -111,7 +111,7 @@ export function WorkflowGraph({
           {arrows}
           {workflow.nodes.map((node) => {
             const point = diagram.node("n:" + node.id),
-              outputs = onWire ? ports(node as WorkflowNode) : [];
+              outputs = onWire ? portLocations(node as WorkflowNode) : [];
             return (
               <g
                 key={node.id}

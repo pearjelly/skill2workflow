@@ -10,6 +10,8 @@ second execution authority.
 from __future__ import annotations
 
 import json
+from functools import lru_cache
+from itertools import islice
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .domain.pointers import MISSING as _MISSING, mapping_value as _json_pointer_get
@@ -231,45 +233,52 @@ def _preflight_report(
             )
 
     if input_report["status"] != "valid":
-        issues.append(
-            {
-                "code": "input_invalid",
-                "severity": "error",
-                "node_id": None,
-                "path": list(input_report["error_path"] or ["input"]),
-            }
-        )
+        issues.append({"code": "input_invalid", "severity": "error", "node_id": None,
+                       "path": list(input_report["error_path"] or ["input"])})
 
     nodes: List[Dict[str, object]] = []
     request_statuses: Dict[str, str] = {}
+    candidates = {}
+    input_root = {"input": effective_input}
+
+    @lru_cache(maxsize=512)
+    def cached_source_present(pointer):
+        return _json_pointer_get(input_root, pointer) is not _MISSING
+
+    def source_present(pointer):
+        if type(pointer) is str:
+            return cached_source_present(pointer)
+        return _json_pointer_get(input_root, pointer) is not _MISSING
+
     for node_index, raw_node in enumerate(raw_nodes):
-        node, missing_required = _node_preflight(raw_node, effective_input)
-        nodes.append(node)
-        if request_status is not None and _is_http_tool(node):
-            request_statuses[node["id"]] = request_status(raw_node)
+        review = NodeReview(raw_node)
+        connector = review.connector_metadata(external_side_effect=review.dispatched)
+        if connector is not None:
+            connector["credentials_resolved"] = False
+        mapping, missing_required = _mapping_report(review.mappings, source_present)
+        node_id = raw_node["id"]
+        nodes.append({"id": node_id, "type": review.kind, "connector": connector, "input_mapping": mapping})
+        if review.http:
+            if request_status is not None:
+                request_statuses[node_id] = request_status(raw_node)
+            if detailed_checks and review.mappings and request_statuses.get(node_id, "configured") == "configured":
+                candidates[node_index] = (review.request, len(review.mappings))
         for index in missing_required:
             if len(issues) >= MAX_WORKFLOW_PREFLIGHT_ISSUES:
                 break
             add_mapping_issue(node_index, "required_mapping_input_missing",
                               ["connector", "request", "input_mapping", index, "from"], index)
 
-    if detailed_checks and not issues:
-        candidates = [(i, node) for i, node in enumerate(nodes)
-                      if _has_http_mapping(node) and request_statuses.get(node["id"], "configured") == "configured"]
-        _check_mapping_budget(input_bytes, sum(node['input_mapping']['mapping_count'] for _, node in candidates))
-        for node_index, node in candidates:
-            issue, mapping_index = _http_mapping_failure(raw_nodes[node_index]["connector"]["request"], effective_input)
-            if issue is not None:
-                node["input_mapping"]["status"] = "blocked"
-                if len(issues) < MAX_WORKFLOW_PREFLIGHT_ISSUES:
-                    add_mapping_issue(node_index, issue, ["connector", "request", "input_mapping"], mapping_index)
+    if not issues and candidates:
+        for node_index, issue, mapping_index in _mapping_failures(candidates, effective_input, input_bytes):
+            nodes[node_index]["input_mapping"]["status"] = "blocked"
+            if len(issues) < MAX_WORKFLOW_PREFLIGHT_ISSUES:
+                add_mapping_issue(node_index, issue, ["connector", "request", "input_mapping"], mapping_index)
 
     request_blocked = {node_id: status for node_id, status in request_statuses.items() if status != "configured"}
     if request_blocked:
         request_issues = []
-        for node_id, status in request_blocked.items():
-            if len(request_issues) == MAX_WORKFLOW_PREFLIGHT_ISSUES:
-                break
+        for node_id, status in islice(request_blocked.items(), MAX_WORKFLOW_PREFLIGHT_ISSUES):
             code, path = HTTP_REQUEST_PREFLIGHT_ISSUES[status]
             request_issues.append({"code": code, "severity": "error", "node_id": node_id, "path": list(path)})
         issues = (request_issues + issues)[:MAX_WORKFLOW_PREFLIGHT_ISSUES]
@@ -374,9 +383,13 @@ def _http_request_status(
     return "configured"
 
 
-def _check_mapping_budget(input_bytes, mapping_count):
-    if input_bytes * mapping_count > MAX_HTTP_MAPPING_PREFLIGHT_WORK_BYTES:
+def _mapping_failures(requests, input_value, input_bytes):
+    if input_bytes * sum(count for _, count in requests.values()) > MAX_HTTP_MAPPING_PREFLIGHT_WORK_BYTES:
         raise HttpMappingPreflightBudgetError('HTTP mapping preflight exceeds work budget')
+    for key, (request, _) in requests.items():
+        issue, index = _http_mapping_failure(request, input_value)
+        if issue is not None:
+            yield key, issue, index
 
 
 def _http_mapping_failure(request, input_value):
@@ -443,7 +456,6 @@ def check_scoped_http_requests(bindings, input_value, *, issue_fields=None):
         return []
     input_value, input_bytes = _copy_preflight_input(input_value)
     issues, mapped = {}, {}
-    count = 0
     for node_id, binding in bindings.items():
         status = _http_request_status(binding, None)  # standalone; no service policy to infer
         issue, fields = (None, ()) if status == "configured" else HTTP_REQUEST_PREFLIGHT_ISSUES[status]
@@ -456,13 +468,10 @@ def check_scoped_http_requests(bindings, input_value, *, issue_fields=None):
             if len(mappings) > MAX_WORKFLOW_PREFLIGHT_MAPPINGS:
                 raise ValueError("gate HTTP request check exceeds the per-node mapping limit")
             if mappings:
-                mapped[node_id] = request
-                count += len(mappings)
-    _check_mapping_budget(input_bytes, count)
-    for node_id, request in mapped.items():
-        issue, index = _http_mapping_failure(request, input_value)
+                mapped[node_id] = (request, len(mappings))
+    for node_id, issue, index in _mapping_failures(mapped, input_value, input_bytes):
         issues[node_id] = issue
-        if issue is not None and issue_fields is not None:
+        if issue_fields is not None:
             issue_fields[node_id] = _mapping_failure_field(issue, index)
     return [{"node_id": node_id, "status": "blocked" if issue else "passed", "issue": issue}
             for node_id, issue in issues.items()]
@@ -491,8 +500,7 @@ def build_workflow_release_preflight(workflow: Dict[str, object]) -> Dict[str, o
         "issues": report["issues"],
         "safety": report["safety"],
     }
-    _check_size(result)
-    return result
+    return _check_size(result)
 
 
 def build_workflow_release_request_preflight(
@@ -514,8 +522,7 @@ def build_workflow_release_request_preflight(
         "candidate_checksum": publication_candidate_checksum(workflow),
         "preflight": report,
     }
-    _check_size(result)
-    return result
+    return _check_size(result)
 
 
 def build_workflow_release_target_review(
@@ -550,23 +557,16 @@ def build_workflow_release_target_review(
 
     result: Dict[str, object] = {
         "schema_version": WORKFLOW_RELEASE_TARGET_REVIEW_SCHEMA_VERSION,
-        "workflow": {
-            "id": metadata["id"],
-            "version": metadata["version"],
-        },
+        "workflow": metadata,
         "candidate_checksum": candidate_checksum,
         "target": {
             "state": target_state,
             "published_checksum": published_checksum,
         },
         "publication_ready": target_state in {"new", "idempotent"},
-        "empty_trigger_ready": release_preflight["empty_trigger_ready"],
-        "summary": release_preflight["summary"],
-        "issues": release_preflight["issues"],
-        "safety": release_preflight["safety"],
+        **{key: release_preflight[key] for key in ("empty_trigger_ready", "summary", "issues", "safety")},
     }
-    _check_size(result)
-    return result
+    return _check_size(result)
 
 
 def _validate_target_record(
@@ -933,16 +933,7 @@ def _input_report(schema: object, value: Dict[str, object], provided: bool, *,
     }
 
 
-def _node_preflight(node, input_value):
-    review = NodeReview(node)
-    connector = review.connector_metadata(external_side_effect=review.dispatched)
-    if connector is not None:
-        connector["credentials_resolved"] = False
-    mapping, missing = _mapping_report(review.mappings, input_value)
-    return {"id": node["id"], "type": review.kind, "connector": connector, "input_mapping": mapping}, missing
-
-
-def _mapping_report(mappings, input_value):
+def _mapping_report(mappings, source_present):
     if not isinstance(mappings, list):
         raise ValueError("workflow preflight input mappings must be a list")
     if len(mappings) > MAX_WORKFLOW_PREFLIGHT_MAPPINGS:
@@ -950,15 +941,13 @@ def _mapping_report(mappings, input_value):
             "workflow preflight supports at most "
             f"{MAX_WORKFLOW_PREFLIGHT_MAPPINGS} input mappings per node"
         )
-    root = {"input": input_value}
     missing_required: List[int] = []
     missing_optional = 0
     mapped = 0
     for index, mapping in enumerate(mappings):
         if not isinstance(mapping, dict):
             continue
-        present = _json_pointer_get(root, mapping.get("from", ""))
-        if present is _MISSING:
+        if not source_present(mapping.get("from", "")):
             if mapping.get("required", True):
                 missing_required.append(index)
             else:
@@ -992,5 +981,5 @@ def _safe_path(path: Sequence[object]) -> List[object]:
     return safe or ["input"]
 
 
-def _check_size(result: Dict[str, object]) -> None:
-    bound_report(result, "workflow preflight", MAX_WORKFLOW_PREFLIGHT_BYTES)
+def _check_size(result: Dict[str, object]) -> Dict[str, object]:
+    return bound_report(result, "workflow preflight", MAX_WORKFLOW_PREFLIGHT_BYTES)

@@ -59,6 +59,137 @@ class PublishedSchemaIdentityTests(TestCase):
                                      wire_versions.get(stem, "skill2workflow-" + stem))
 
 
+class PublishedFieldContractTests(TestCase):
+    def check_fields(self, stem, checks, assertion=None):
+        """Check public fragment paths on the exported schema, identifying each failure."""
+        schema = load_schema(stem + ".schema.json")
+        compare = assertion or self.assertEqual
+        for path, expected in checks:
+            with self.subTest(schema=stem, path=path, expected=expected):
+                value = schema
+                for key in path.split("/"):
+                    value = value[int(key)] if isinstance(value, list) else value[key]
+                compare(expected, value)
+
+    def test_closed_objects(self):
+        for stem in (
+            "state-backup-manifest-0.1.0", "workflow-bundle-0.1.0", "workflow-bundle-diff-0.1.0",
+            "workflow-bundle-run-0.1.0", "workflow-bundle-summary-0.1.0", "recurring-schedule-0.2.0",
+            "recurring-schedule-dispatch-review-0.1.0", "local-schedule-list-0.1.0",
+            "local-schedule-dispatch-list-0.1.0", "recurring-schedule-create-0.1.0",
+            "recurring-schedule-update-0.1.0", "recurring-schedule-delete-0.1.0",
+            "recurring-schedule-patch-0.1.0", "recurring-schedule-dispatch-page-0.1.0", "service-config-0.2.0",
+        ):
+            with self.subTest(schema=stem, path="additionalProperties"):
+                self.assertFalse(load_schema(stem + ".schema.json")["additionalProperties"])
+
+    def test_report_windows_and_page_references(self):
+        for stem, path, bound in (
+            ("audit-evidence-0.1.0", "$defs/auditPage/properties/events/maxItems", 100),
+            ("state-backup-list-0.1.0", "properties/backups/maxItems", 1000),
+            ("state-backup-list-0.1.0", "$defs/window/properties/max_items/maximum", 1000),
+            ("control-snapshot-0.1.0", "$defs/window/properties/max_items/minimum", 1),
+            ("local-schedule-list-0.1.0", "$defs/window/properties/max_items/maximum", 1000),
+            ("local-schedule-dispatch-list-0.1.0", "$defs/window/properties/max_items/minimum", 1),
+            ("audit-event-list-0.1.0", "properties/events/maxItems", 100),
+            ("audit-event-list-0.1.0", "$defs/window/properties/max_items/maximum", 100),
+            ("run-detail-0.1.0", "properties/events/maxItems", 50),
+            ("run-detail-0.1.0", "$defs/window/properties/max_events/maximum", 50),
+            ("run-list-0.1.0", "properties/runs/maxItems", 100),
+            ("run-list-0.2.0", "properties/runs/maxItems", 100),
+            ("support-bundle-0.1.0", "$defs/runList/properties/runs/maxItems", 100),
+        ):
+            self.check_fields(stem, [(path, bound)])
+        for stem in ("remote-backup-inventory-0.1.0", "remote-backup-inventory-page-0.1.0"):
+            self.check_fields(stem, [("properties/backups/maxItems", 100), ("properties/window/$ref", "#/$defs/window")])
+
+    def test_required_and_excluded_fields(self):
+        for stem, path, field in (
+            ("state-backup-list-0.1.0", "$defs/backup/properties", "path"),
+            ("backup-retention-plan-0.1.0", "properties", "delete"),
+            ("remote-backup-retention-plan-0.1.0", "properties", "name"),
+            ("control-snapshot-0.1.0", "required", "window"),
+            ("local-schedule-list-0.1.0", "$defs/schedule/properties", "trigger"),
+            ("local-schedule-dispatch-list-0.1.0", "$defs/dispatch/properties", "owner_id"),
+            ("service-config-0.2.0", "properties/runtime/required", "backup_parent_dir"),
+            ("service-config-0.2.0", "properties/runtime/required", "recurring_dispatch_enabled"),
+        ):
+            self.check_fields(stem, [(path, field)], self.assertNotIn)
+        for stem, fields in (
+            ("control-snapshot-0.1.0", ["schema_version"]), ("operational-readiness-0.1.0", ["checks"]),
+            ("retention-readiness-0.1.0", ["eligible", "preserved"]), ("service-probe-0.1.0", ["health", "readiness"]),
+        ):
+            self.check_fields(stem, [("required", field) for field in fields], self.assertIn)
+
+    def test_backup_manifest_inventory_and_retention_plan(self):
+        manifest = "state-backup-manifest-0.1.0"
+        file_properties = "properties/files/items/properties/"
+        self.check_fields(manifest, [
+            ("properties/database_count/enum", [1, 3]),
+            ("properties/state_layout_version/enum", ["skill2workflow-sqlite-layout-legacy-unversioned",
+                                                      "skill2workflow-sqlite-layout-0.1.0", "skill2workflow-sqlite-layout-0.2.0"]),
+            ("properties/scheduler_database_synthesized/type", "boolean"),
+            (file_properties + "sha256/pattern", "^[0-9a-f]{64}$"),
+        ])
+        self.assertTrue(load_schema(manifest + ".schema.json")["properties"]["scheduler_leases_cleared"]["const"])
+        self.check_fields(manifest, [(file_properties + "path/pattern", "workflows/"),
+                                     (file_properties + "kind/enum", "state_layout")], self.assertIn)
+        self.check_fields("state-backup-list-0.1.0", [("$defs/backup/properties/status/enum", ["valid", "invalid"])])
+        self.check_fields("backup-retention-policy-0.1.0", [("properties/retention/properties/minimum_keep/maximum", 1000)])
+        self.check_fields("backup-retention-plan-0.1.0", [("properties/blocking_reasons/items/enum", ["inventory_truncated"])])
+        self.check_fields("remote-backup-retention-plan-0.1.0", [("properties/blocking_reasons/items/const", "inventory_truncated")])
+
+    def test_committed_retention_policy_terminal_boundaries(self):
+        def retention(version):
+            path = ROOT / "schemas" / f"retention-policy-{version}.schema.json"
+            return json.loads(path.read_bytes())["properties"]["retention"]
+
+        with self.subTest(schema="retention-policy-0.1.0"):
+            first = retention("0.1.0")
+            self.assertFalse(first["additionalProperties"])
+            fields = first["properties"]
+            self.assertEqual(fields["terminal_run_statuses"]["prefixItems"][0]["const"], "completed")
+            self.assertEqual(fields["terminal_dispatch_statuses"]["maxItems"], 4)
+        with self.subTest(schema="retention-policy-0.2.0"):
+            cancelled = retention("0.2.0")["properties"]["terminal_run_statuses"]
+            self.assertEqual([item["const"] for item in cancelled["prefixItems"]], ["completed", "failed", "cancelled"])
+            self.assertEqual(cancelled["minItems"], 3)
+            self.assertEqual(cancelled["maxItems"], 3)
+        with self.subTest(schema="retention-policy-0.3.0"):
+            interrupted = retention("0.3.0")["properties"]["terminal_run_statuses"]
+            self.assertEqual(interrupted["maxItems"], 4)
+            self.assertEqual(interrupted["prefixItems"][-1]["const"], "interrupted")
+
+    def test_recurrence_and_idempotency_fields(self):
+        self.check_fields("recurring-schedule-0.2.0", [
+            ("properties/schedule/properties/missed_run_policy/enum", ["latest", "skip"]),
+            ("properties/schedule/properties/interval_seconds/minimum", 1),
+            ("properties/trigger/properties/idempotency_key_prefix/pattern", "^[A-Za-z0-9_.:-]+$"),
+            ("properties/trigger/properties/idempotency_key_prefix/maxLength", 102),
+            ("allOf/0/then/properties/schedule/properties/id/maxLength", 102),
+        ])
+
+    def test_service_and_runtime_policy(self):
+        self.check_fields("workflow", [
+            ("$defs/policies/properties/default_timeout_ms/maximum", 86_400_000),
+            ("$defs/retry_policy/properties/backoff_ms/maximum", 60_000),
+            ("$defs/policies/properties/workflow_timeout_ms/maximum", 2_592_000_000),
+            ("$defs/node/properties/timeout_ms/maximum", 86_400_000),
+        ])
+        self.check_fields("service-probe-0.1.0", [("properties/status/enum", ["ready", "not_ready", "unavailable"])])
+        self.check_fields("service-config-0.2.0", [
+            ("properties/auth/properties/provider/const", "bearer_token_file"),
+            ("properties/credentials/properties/provider/const", "directory"),
+            ("properties/runtime/properties/backup_parent_dir/type", "string"),
+            ("properties/runtime/properties/recurring_dispatch_enabled", {"type": "boolean", "default": True}),
+            ("properties/runtime/properties/http_allowed_origins/type", "array"),
+            ("properties/runtime/properties/http_allowed_origins/maxItems", 32),
+        ])
+        runtime = load_schema("service-config-0.2.0.schema.json")["properties"]["runtime"]["properties"]
+        self.assertTrue(runtime["http_allowed_origins"]["uniqueItems"])
+        self.assertEqual(set(runtime["storage"]["enum"]), {"sqlite", "postgres"})
+
+
 class BundleSummaryContractTests(TestCase):
     def test_standalone_schema_matches_the_saved_summary(self):
         from jsonschema import Draft202012Validator
@@ -71,15 +202,6 @@ class BundleSummaryContractTests(TestCase):
         for key, wrong in (("run_id", "bad/id"), ("status", "other"), ("workflow_version", "")):
             with self.subTest(field=key):
                 self.assertFalse(validate.is_valid({**summary, key: wrong}))
-
-
-class AuditEvidenceContractTests(TestCase):
-    def test_guide_and_public_entry_points_describe_bounded_private_export(self):
-        schema = load_schema("audit-evidence-0.1.0.schema.json")
-        self.assertEqual(
-            schema["$defs"]["auditPage"]["properties"]["events"]["maxItems"],
-            100,
-        )
 
 
 class BackupContractTests(TestCase):
@@ -96,36 +218,6 @@ class BackupContractTests(TestCase):
         self.assertTrue(validate(manifest))
         self.assertFalse(validate({**manifest, "scheduler_database_synthesized": True}))
         self.assertFalse(validate({**manifest, "files": [{**files[0], "kind": "workflow_artifact"}, *files[1:]]}))
-
-    def test_manifest_schema_matches_runtime_contract(self):
-        schema = load_schema("state-backup-manifest-0.1.0.schema.json")
-        self.assertEqual(schema["properties"]["database_count"]["enum"], [1, 3])
-        self.assertEqual(
-            schema["properties"]["state_layout_version"]["enum"],
-            [
-                "skill2workflow-sqlite-layout-legacy-unversioned",
-                "skill2workflow-sqlite-layout-0.1.0",
-                "skill2workflow-sqlite-layout-0.2.0",
-            ],
-        )
-        self.assertTrue(schema["properties"]["scheduler_leases_cleared"]["const"])
-        self.assertEqual(
-            schema["properties"]["scheduler_database_synthesized"]["type"],
-            "boolean",
-        )
-        self.assertEqual(
-            schema["properties"]["files"]["items"]["properties"]["sha256"]["pattern"],
-            "^[0-9a-f]{64}$",
-        )
-        self.assertIn(
-            "workflows/",
-            schema["properties"]["files"]["items"]["properties"]["path"]["pattern"],
-        )
-        self.assertIn(
-            "state_layout",
-            schema["properties"]["files"]["items"]["properties"]["kind"]["enum"],
-        )
-        self.assertFalse(schema["additionalProperties"])
 
     def test_workspace_backup_schema_bounds_members_by_kind(self):
         from jsonschema import Draft202012Validator
@@ -144,92 +236,6 @@ class BackupContractTests(TestCase):
                 self.assertFalse(validate({**member, "path": "schedules/../connectors.json"}))
                 self.assertFalse(validate({**member, "path": "state.sqlite3"}))
 
-    def test_inventory_schema_matches_bounded_value_free_contract(self):
-        schema = load_schema("state-backup-list-0.1.0.schema.json")
-        self.assertEqual(schema["properties"]["backups"]["maxItems"], 1000)
-        self.assertEqual(schema["$defs"]["window"]["properties"]["max_items"]["maximum"], 1000)
-        self.assertEqual(
-            schema["$defs"]["backup"]["properties"]["status"]["enum"],
-            ["valid", "invalid"],
-        )
-        self.assertNotIn("path", schema["$defs"]["backup"]["properties"])
-
-    def test_retention_policy_and_plan_schemas_match_fail_closed_contract(self):
-        policy = load_schema("backup-retention-policy-0.1.0.schema.json")
-        plan = load_schema("backup-retention-plan-0.1.0.schema.json")
-        self.assertEqual(
-            policy["properties"]["retention"]["properties"]["minimum_keep"]["maximum"],
-            1000,
-        )
-        self.assertEqual(
-            plan["properties"]["blocking_reasons"]["items"]["enum"],
-            ["inventory_truncated"],
-        )
-        self.assertNotIn("delete", plan["properties"])
-
-    def test_remote_retention_plan_schema_and_guide_match_redacted_contract(self):
-        schema = load_schema("remote-backup-retention-plan-0.1.0.schema.json")
-        self.assertEqual(
-            schema["properties"]["blocking_reasons"]["items"]["const"],
-            "inventory_truncated",
-        )
-        self.assertNotIn("name", schema["properties"])
-
-
-class WorkflowBundleContractTests(TestCase):
-    def test_bundle_guide_and_manifest_contract_are_present(self):
-        schema = load_schema("workflow-bundle-0.1.0.schema.json")
-        diff_schema = load_schema("workflow-bundle-diff-0.1.0.schema.json")
-        run_schema = load_schema("workflow-bundle-run-0.1.0.schema.json")
-        summary_schema = load_schema("workflow-bundle-summary-0.1.0.schema.json")
-        self.assertFalse(schema["additionalProperties"])
-        self.assertFalse(diff_schema["additionalProperties"])
-        self.assertFalse(run_schema["additionalProperties"])
-        self.assertFalse(summary_schema["additionalProperties"])
-
-
-class CancellationContractTests(TestCase):
-    def test_v2_retention_schema_has_fixed_cancelled_terminal_status(self):
-        schema = json.loads(
-            (ROOT / "schemas/retention-policy-0.2.0.schema.json").read_text(
-                encoding="utf-8"
-            )
-        )
-        statuses = schema["properties"]["retention"]["properties"][
-            "terminal_run_statuses"
-        ]
-        self.assertEqual(
-            [item["const"] for item in statuses["prefixItems"]],
-            ["completed", "failed", "cancelled"],
-        )
-        self.assertEqual(statuses["minItems"], 3)
-        self.assertEqual(statuses["maxItems"], 3)
-
-
-class InterruptedRecoveryContractTests(TestCase):
-    def test_v3_retention_schema_has_exact_interrupted_terminal_contract(self):
-        schema = json.loads(
-            (ROOT / "schemas/retention-policy-0.3.0.schema.json").read_text(
-                encoding="utf-8"
-            )
-        )
-        statuses = schema["properties"]["retention"]["properties"][
-            "terminal_run_statuses"
-        ]
-        self.assertEqual(statuses["maxItems"], 4)
-        self.assertEqual(statuses["prefixItems"][-1]["const"], "interrupted")
-
-
-class LiveControlSnapshotContractTests(TestCase):
-    def test_snapshot_schema_publishes_offline_and_live_window_contract(self):
-        schema = load_schema("control-snapshot-0.1.0.schema.json")
-        self.assertIn("schema_version", schema["required"])
-        self.assertNotIn("window", schema["required"])
-        self.assertEqual(
-            schema["$defs"]["window"]["properties"]["max_items"]["minimum"],
-            1,
-        )
-
 
 class MigrationContractTests(TestCase):
     def test_state_layout_marker_schema_matches_runtime_contract(self):
@@ -243,165 +249,6 @@ class MigrationContractTests(TestCase):
         self.assertEqual(
             schema["properties"]["service_initialized"]["type"],
             "boolean",
-        )
-        self.assertFalse(schema["additionalProperties"])
-
-
-class RecurringScheduleContractTests(TestCase):
-    def test_recurring_schedule_schema_matches_runtime_contract(self):
-        schema = load_schema("recurring-schedule-0.2.0.schema.json")
-        recurrence = schema["properties"]["schedule"]["properties"]
-        trigger = schema["properties"]["trigger"]["properties"]
-        self.assertEqual(recurrence["missed_run_policy"]["enum"], ["latest", "skip"])
-        self.assertEqual(recurrence["interval_seconds"]["minimum"], 1)
-        self.assertEqual(trigger["idempotency_key_prefix"]["pattern"], "^[A-Za-z0-9_.:-]+$")
-        self.assertEqual(trigger["idempotency_key_prefix"]["maxLength"], 102)
-        self.assertEqual(schema["allOf"][0]["then"]["properties"]["schedule"]["properties"]["id"]["maxLength"], 102)
-        self.assertFalse(schema["additionalProperties"])
-
-    def test_operator_guide_defines_delivery_recovery_and_lease_semantics(self):
-        review_schema = load_schema("recurring-schedule-dispatch-review-0.1.0.schema.json")
-        self.assertFalse(review_schema["additionalProperties"])
-
-    def test_bounded_local_schedule_schemas_fix_the_redacted_window_contract(self):
-        schedule_schema = load_schema("local-schedule-list-0.1.0.schema.json")
-        dispatch_schema = load_schema("local-schedule-dispatch-list-0.1.0.schema.json")
-        self.assertEqual(
-            schedule_schema["$defs"]["window"]["properties"]["max_items"]["maximum"],
-            1000,
-        )
-        self.assertEqual(
-            dispatch_schema["$defs"]["window"]["properties"]["max_items"]["minimum"],
-            1,
-        )
-        self.assertNotIn(
-            "trigger", schedule_schema["$defs"]["schedule"]["properties"]
-        )
-        self.assertNotIn(
-            "owner_id", dispatch_schema["$defs"]["dispatch"]["properties"]
-        )
-        self.assertFalse(schedule_schema["additionalProperties"])
-        self.assertFalse(dispatch_schema["additionalProperties"])
-
-    def test_schedule_mutations_have_versioned_closed_responses(self):
-        create_schema = load_schema("recurring-schedule-create-0.1.0.schema.json")
-        self.assertFalse(create_schema["additionalProperties"])
-        update_schema = load_schema("recurring-schedule-update-0.1.0.schema.json")
-        self.assertFalse(update_schema["additionalProperties"])
-        delete_schema = load_schema("recurring-schedule-delete-0.1.0.schema.json")
-        self.assertFalse(delete_schema["additionalProperties"])
-        patch_schema = load_schema("recurring-schedule-patch-0.1.0.schema.json")
-        self.assertFalse(patch_schema["additionalProperties"])
-
-
-class RemoteAuditEventsContractTests(TestCase):
-    def test_schema_and_guide_publish_bounded_redacted_cursor_contract(self):
-        schema = load_schema("audit-event-list-0.1.0.schema.json")
-        self.assertEqual(schema["properties"]["events"]["maxItems"], 100)
-        self.assertEqual(schema["$defs"]["window"]["properties"]["max_items"]["maximum"], 100)
-
-
-class RemoteBackupInventoryContractTests(TestCase):
-    def test_remote_backup_inventory_contract_is_documented_and_schema_bound(self):
-        schema = load_schema("remote-backup-inventory-0.1.0.schema.json")
-        self.assertEqual(schema["properties"]["backups"]["maxItems"], 100)
-        self.assertEqual(
-            schema["properties"]["window"]["$ref"], "#/$defs/window"
-        )
-
-    def test_service_config_schema_keeps_backup_parent_optional(self):
-        schema = load_schema("service-config-0.2.0.schema.json")
-        runtime = schema["properties"]["runtime"]
-        self.assertNotIn("backup_parent_dir", runtime["required"])
-        self.assertEqual(runtime["properties"]["backup_parent_dir"]["type"], "string")
-
-    def test_cursor_paged_remote_backup_inventory_contract_is_documented_and_schema_bound(self):
-        schema = load_schema("remote-backup-inventory-page-0.1.0.schema.json")
-        self.assertEqual(schema["properties"]["backups"]["maxItems"], 100)
-        self.assertEqual(schema["properties"]["window"]["$ref"], "#/$defs/window")
-
-
-class RetentionContractTests(TestCase):
-    def test_policy_schema_matches_fixed_safe_runtime_contract(self):
-        schema = json.loads(
-            (ROOT / "schemas/retention-policy-0.1.0.schema.json").read_text(
-                encoding="utf-8"
-            )
-        )
-        retention = schema["properties"]["retention"]
-        self.assertFalse(retention["additionalProperties"])
-        self.assertEqual(
-            retention["properties"]["terminal_run_statuses"]["prefixItems"][0][
-                "const"
-            ],
-            "completed",
-        )
-        self.assertEqual(
-            retention["properties"]["terminal_dispatch_statuses"]["maxItems"],
-            4,
-        )
-
-    def test_remote_readiness_guide_and_schema_define_quiesced_contract(self):
-        schema = load_schema("retention-readiness-0.1.0.schema.json")
-        self.assertIn("eligible", schema["required"])
-        self.assertIn("preserved", schema["required"])
-
-    def test_operational_readiness_guide_and_schema_define_fixed_aggregate_contract(self):
-        schema = load_schema("operational-readiness-0.1.0.schema.json")
-        self.assertIn("checks", schema["required"])
-
-
-class RunDetailContractTests(TestCase):
-    def test_schema_and_guide_publish_the_redacted_bounded_contract(self):
-        schema = load_schema("run-detail-0.1.0.schema.json")
-        self.assertEqual(schema["properties"]["events"]["maxItems"], 50)
-        self.assertEqual(schema["$defs"]["window"]["properties"]["max_events"]["maximum"], 50)
-
-    def test_run_list_schema_and_guide_publish_discovery_contract(self):
-        schema = load_schema("run-list-0.1.0.schema.json")
-        self.assertEqual(schema["properties"]["runs"]["maxItems"], 100)
-
-    def test_filtered_paged_run_list_contract_is_published(self):
-        schema = load_schema("run-list-0.2.0.schema.json")
-        self.assertEqual(schema["properties"]["runs"]["maxItems"], 100)
-
-    def test_support_bundle_schema_and_guide_publish_safe_incident_contract(self):
-        schema = load_schema("support-bundle-0.1.0.schema.json")
-        self.assertEqual(schema["$defs"]["runList"]["properties"]["runs"]["maxItems"], 100)
-
-
-class RuntimePolicyContractTests(TestCase):
-    def test_timeout_contract_is_documented_and_current(self):
-        schema = load_schema("workflow.schema.json")
-        self.assertEqual(
-            schema["$defs"]["policies"]["properties"]["default_timeout_ms"]["maximum"],
-            86400000,
-        )
-        self.assertEqual(
-            schema["$defs"]["retry_policy"]["properties"]["backoff_ms"]["maximum"],
-            60000,
-        )
-        self.assertEqual(
-            schema["$defs"]["policies"]["properties"]["workflow_timeout_ms"]["maximum"],
-            2_592_000_000,
-        )
-        self.assertEqual(schema["$defs"]["node"]["properties"]["timeout_ms"]["maximum"], 86400000)
-
-
-class SecurityBoundaryContractTests(TestCase):
-    def test_service_config_schema_matches_runtime_security_contract(self):
-        schema = load_schema("service-config-0.2.0.schema.json")
-        self.assertEqual(set(schema["properties"]["runtime"]["properties"]["storage"]["enum"]), {"sqlite", "postgres"})
-        runtime = schema["properties"]["runtime"]
-        self.assertNotIn("recurring_dispatch_enabled", runtime["required"])
-        self.assertEqual(runtime["properties"]["recurring_dispatch_enabled"], {"type": "boolean", "default": True})
-        self.assertEqual(
-            schema["properties"]["auth"]["properties"]["provider"]["const"],
-            "bearer_token_file",
-        )
-        self.assertEqual(
-            schema["properties"]["credentials"]["properties"]["provider"]["const"],
-            "directory",
         )
         self.assertFalse(schema["additionalProperties"])
 
@@ -447,25 +294,6 @@ class ServiceConfigContractTests(TestCase):
         for invalid in ("\r", "\n", "\x00"):
             self.assertRegex("id" + invalid, app_id["not"]["pattern"])
 
-    def test_schema_documents_optional_http_origin_upper_bound(self):
-        schema = load_schema("service-config-0.2.0.schema.json")
-        policy = schema["properties"]["runtime"]["properties"]["http_allowed_origins"]
-        self.assertEqual(policy["type"], "array")
-        self.assertEqual(policy["maxItems"], 32)
-        self.assertTrue(policy["uniqueItems"])
-
-
-class ServiceProbeContractTests(TestCase):
-    def test_service_probe_guide_and_schema_define_the_same_boundary(self):
-        schema = load_schema("service-probe-0.1.0.schema.json")
-        self.assertEqual(
-            schema["properties"]["status"]["enum"],
-            ["ready", "not_ready", "unavailable"],
-        )
-        self.assertIn("health", schema["required"])
-        self.assertIn("readiness", schema["required"])
-
-
 class SkillHttpActionContractTests(TestCase):
     def test_committed_example_places_http_actions_behind_approval(self):
         workflow = json.loads((ROOT / 'examples/workflows/http-action-flow.workflow.json').read_text(encoding='utf-8'))
@@ -506,15 +334,6 @@ class SkillWorkflowVersionContractTests(TestCase):
         next_version = compile_ir_to_workflow(parse_skill_text(source.replace('workflow_version 0.1.0', 'workflow_version 0.2.0')))
         self.assertEqual(next_version['workflow']['id'], workflow['workflow']['id'])
         self.assertEqual(next_version['workflow']['version'], '0.2.0')
-
-
-class TriggerContractTests(TestCase):
-    def test_trigger_ledger_is_not_a_payload_store(self):
-        schema = load_schema("state-layout-marker-0.1.0.schema.json")
-        self.assertEqual(
-            schema["properties"]["state_layout_version"]["enum"],
-            ["skill2workflow-sqlite-layout-0.1.0", "skill2workflow-sqlite-layout-0.2.0"],
-        )
 
 
 class WorkflowExplanationContractTests(TestCase):
@@ -558,13 +377,3 @@ class WorkflowPreflightContractTests(TestCase):
         self.assertTrue(check.is_valid({"node_id": "n", "status": "configured"}))
         self.assertFalse(check.is_valid({"node_id": "n", "status": "unrecognized"}))
         self.assertTrue(issues.is_valid({"node_id": None, "code": "input_invalid", "path": [], "severity": "error"}))
-
-
-class WorkflowReleaseContractTests(TestCase):
-    def test_review_contract_and_cas_boundary_are_published(self):
-        dispatch_page_schema = load_schema("recurring-schedule-dispatch-page-0.1.0.schema.json")
-        create_schema = load_schema("recurring-schedule-create-0.1.0.schema.json")
-        update_schema = load_schema("recurring-schedule-update-0.1.0.schema.json")
-        self.assertFalse(update_schema["additionalProperties"])
-        self.assertFalse(create_schema["additionalProperties"])
-        self.assertFalse(dispatch_page_schema["additionalProperties"])

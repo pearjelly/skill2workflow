@@ -12,7 +12,7 @@ from starlette.responses import JSONResponse
 
 from .identity import bound_identity
 from ..domain.api import WorkspaceRole
-from ..service_routes import ENDPOINTS, request_route
+from ..service_routes import match_route
 from .._json_values import request_json_object
 from ..security.safe_io import read_secret_file
 
@@ -175,29 +175,19 @@ class AccessRegistry:
         return None, reason
 
 
-# Authoring POSTs carry drafts and inputs without writing state.
-_ROLE_ROUTES = {
-    role: tuple((route.method, route.pattern) for route in ENDPOINTS.values()
-                if route.write_role == role or route.viewer_post)
-    for role in ("viewer", "operator", "approver")
-}
-
-
 def permitted(grant, method, path):
-    if grant.role == "admin" or method in ("GET", "HEAD"):
-        return True
-    return any(verb == method and pattern.fullmatch(path) for verb, pattern in _ROLE_ROUTES.get(grant.role, ()))
+    return match_route(method, path).permits(grant.role, method)
 
 
 @asynccontextmanager
-async def request_identity(scope):
+async def request_identity(scope, route):
     """Select the workspace before its telemetry and handlers receive the request."""
     app = scope["app"]
     path = scope["path"]
     if path in ("/healthz", "/readyz", "/openapi.json") or path.startswith(("/web/", "/examples/")):
         yield None
         return
-    if app.state.runtime.rejects_during_drain(scope["method"], request_route(scope)[0]):
+    if app.state.runtime.rejects_during_drain(scope["method"], route.label):
         yield JSONResponse({"error": "service is draining"}, 503, headers={"Retry-After": "1"})
         return
     headers = scope["headers"]
@@ -210,7 +200,7 @@ async def request_identity(scope):
         return
     scope["tenant_runtime"], scope["workers"] = app.state.workspaces[grant.tenant_id]
     scope["grant"] = grant
-    if not permitted(grant, scope["method"], path):
+    if not route.permits(grant.role, scope["method"]):
         yield JSONResponse({"error": "permission denied"}, 403)
         return
     trace = next((value.decode("latin-1") for name, value in headers if name == b"traceparent"), "")

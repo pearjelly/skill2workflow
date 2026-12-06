@@ -67,6 +67,32 @@ class WorkspaceAccessTests(TestCase):
                     self.assertEqual(permitted(grant, route.method, path), route.method == "GET" or operation in writes)
             self.assertFalse(permitted(grant, "POST", "/api/v1/workflow-preflights/workflow/version/unregistered"))
 
+    def test_workspace_role_checks_template_before_binding_path_arguments(self):
+        from contextlib import closing
+        from http.client import HTTPConnection
+        from tests.support.runtime import serving
+        with TemporaryDirectory() as tmp, serving(self.setup_access(Path(tmp))) as runtime:
+            for method, path, role, status, body in (
+                ("POST", "/runs/ordinary/cancel", "operator", 404,
+                 b'{\n  "error": "webhook path must be /webhooks/<workflow_id>/<version>"\n}'),
+                ("POST", "/runs/ordinary/cancel", "viewer", 403, b'{"error":"permission denied"}'),
+                ("POST", "/api/v1/trigger-receipts/wf%2Fname/v1", "admin", 404,
+                 b'{\n  "error": "trigger receipt not found"\n}'),
+                ("GET", "/api/v1/trigger-receipts/wf/v1", "viewer", 405,
+                 b'{\n  "error": "trigger receipt lookup requires POST"\n}'),
+                ("POST", "/api/v1/recurring-schedule-dispatches/absent/run", "admin", 405,
+                 b'{\n  "error": "recurring dispatch run lookup requires GET"\n}'),
+            ):
+                with self.subTest(method=method, path=path, role=role), closing(
+                    HTTPConnection(*runtime.server_address, timeout=3)
+                ) as conn:
+                    token = AUTH_TOKEN if role == "admin" else role * 16
+                    conn.request(method, path, headers={"Authorization": "Bearer " + token})
+                    reply = conn.getresponse()
+                    self.assertEqual((reply.status, reply.read()), (status, body))
+                    if status == 405:
+                        self.assertEqual(reply.headers["Allow"], "POST" if method == "GET" else "GET")
+
     def test_drain_and_authentication_audit_share_write_labels_and_preserve_read_exceptions(self):
         from skill2workflow.service_routes import ENDPOINTS
         writes = {"workflow_trigger", "run_cancel", "run_resume", "run_signal", "run_checkpoint",

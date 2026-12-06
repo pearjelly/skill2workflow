@@ -27,38 +27,36 @@ export interface Workflow {
   [key: string]: unknown;
 }
 
-const transitionKeys = {
-  next: "on_success",
-  failure: "on_failure",
-  fallback: "on_fallback",
-} as const;
-export function ports(node: WorkflowNode): [string, string][] {
+type TargetField = "on_success" | "on_failure" | "on_fallback" | "default" | "body";
+type Port = [label: string, target: string, location: TargetField | number];
+
+export function portLocations(node: WorkflowNode): Port[] {
   if (node.type === "end" || node.type === "failure") return [];
-  const branches: [string, string][] = (node.branches || []).map(
-    (branch, i) => [
-      `${node.type === "parallel" ? "parallel" : "branch"}_${i}`,
-      typeof branch === "string" ? branch : branch.to,
-    ],
-  );
-  if (node.type === "decision")
-    return [...branches, ["default", node.default || ""]];
-  const result: [string, string][] = [["next", node.on_success || ""]];
-  if (node.type !== "start") result.push(["failure", node.on_failure || ""]);
-  if (node.type === "tool_call" || node.on_fallback)
-    result.push(["fallback", node.on_fallback || ""]);
-  if (node.type === "parallel") result.push(...branches);
-  if (node.type === "for_each") result.push(["body", node.body || ""]);
+  const field = (name: string, key: TargetField): Port => [name, node[key] || "", key];
+  const numbered: Port[] = (node.branches || []).map((branch, i) => [
+    (node.type === "parallel" ? "parallel_" : "branch_") + i, typeof branch === "string" ? branch : branch.to, i,
+  ]);
+  if (node.type === "decision") return [...numbered, field("default", "default")];
+  const result = [field("next", "on_success")];
+  if (node.type !== "start") result.push(field("failure", "on_failure"));
+  if (node.type === "tool_call" || node.on_fallback) result.push(field("fallback", "on_fallback"));
+  if (node.type === "parallel") result.push(...numbered);
+  if (node.type === "for_each") result.push(field("body", "body"));
   return result;
 }
-
-function edgePort(edge: Edge, declared: [string, string][], version: string): string {
-  // Historical "next" labels also appear on fallback and failure links.
-  const label = edge.label?.toLowerCase();
-  const named = label === "success" ? "next" : label === "next" && version !== "0.3.0" ? undefined : label;
-  for (const [name] of declared) if (name === named) return name;
-  for (let i = declared.length - 1; i >= 0; i--)
-    if (declared[i][1] === edge.to) return declared[i][0];
-  return declared[0]?.[0] || "next";
+export function ports(node: WorkflowNode): [string, string][] {
+  return portLocations(node).map(([name, target]) => [name, target]);
+}
+function edgePorts(ports: [string, string][], version: string) {
+  const named = new Map(ports.filter(([, target]) => target));
+  // Mixed historical labels resolve shared destinations to the last declared port.
+  const byTarget = new Map(Array.from(named, ([name, target]) => [target, name]));
+  const first = named.keys().next().value || "next";
+  return (edge: Edge) => {
+    const label = edge.label?.toLowerCase();
+    const name = label === "success" ? "next" : label === "next" && version !== "0.3.0" ? undefined : label;
+    return name && named.has(name) ? name : byTarget.get(edge.to) ?? first;
+  };
 }
 function freshId(used: Set<string>, stem: string) {
   let id = stem;
@@ -97,7 +95,7 @@ export function replaceNode(
   if (originalPorts.length === updatedPorts.length && originalPorts.every(
     ([name, target], i) => updatedPorts[i][0] === name && updatedPorts[i][1] === target,
   )) return {...workflow, nodes};
-  const declared = originalPorts.filter(([, target]) => target);
+  const resolvePort = edgePorts(originalPorts, workflow.schema_version);
   const targets = new Map(updatedPorts);
   const edges: Edge[] = [];
   const seen = new Set<string>();
@@ -107,7 +105,7 @@ export function replaceNode(
       edges.push(edge);
       continue;
     }
-    const port = edgePort(edge, declared, workflow.schema_version);
+    const port = resolvePort(edge);
     const target = targets.get(port);
     if (target) {
       seen.add(port);
@@ -134,68 +132,35 @@ export function replaceNode(
   };
 }
 
-function withTarget(
-  node: WorkflowNode,
-  port: string,
-  target: string,
-): WorkflowNode {
-  if (
-    /^(?:branch|parallel)_/.test(port) &&
-    (node.type === "decision" || node.type === "parallel")
-  ) {
-    const index = Number(port.split("_")[1]);
-    return {
-      ...node,
-      branches: node.branches!.map((b, i) =>
-        i === index
-          ? typeof b === "string"
-            ? target
-            : { ...b, to: target }
-          : b,
-      ),
-    };
+function updateTargets(node: WorkflowNode, change: (name: string, current: string) => string | undefined) {
+  let result = node;
+  for (const [name, current, location] of portLocations(node)) {
+    const next = change(name, current);
+    if (next === undefined) continue;
+    if (result === node) result = {...node};
+    if (typeof location === "number") {
+      if (result.branches === node.branches) result.branches = node.branches!.slice();
+      const original = node.branches![location];
+      result.branches![location] = typeof original === "string" ? next : {...original, to: next};
+    } else if (next) result[location] = next;
+    else delete result[location];
   }
-  const key =
-    port === "body"
-      ? "body"
-      : port === "default"
-        ? "default"
-        : transitionKeys[port as keyof typeof transitionKeys];
-  if (!key) throw new Error("Choose a valid output port.");
-  const result = { ...node };
-  if (target) result[key] = target;
-  else delete result[key];
   return result;
 }
 
-export function setTransition(
-  workflow: Workflow,
-  source: string,
-  port: string,
-  target: string,
-): Workflow {
-  const node = workflow.nodes.find((n) => n.id === source);
-  if (
-    !node ||
-    !ports(node).some((p) => p[0] === port) ||
-    (target && !workflow.nodes.some((n) => n.id === target))
-  ) {
-    throw new Error("The selected connection no longer exists.");
-  }
-  return replaceNode(workflow, withTarget(node, port, target));
+export function setTransition(workflow: Workflow, source: string, port: string, target: string): Workflow {
+  const node = workflow.nodes.find(n => n.id === source);
+  const next = node && updateTargets(node, name => name === port ? target : undefined);
+  if (!next || next === node || (target && !workflow.nodes.some(n => n.id === target)))
+    throw Error("The selected connection no longer exists.");
+  return replaceNode(workflow, next);
 }
 export function removeNode(workflow: Workflow, id: string): Workflow {
   return {
     ...workflow,
     entry: workflow.entry === id ? "" : workflow.entry,
-    nodes: workflow.nodes
-      .filter((n) => n.id !== id)
-      .map((node) => {
-        let edited = node;
-        for (const [port, target] of ports(node))
-          if (target === id) edited = withTarget(edited, port, "");
-        return edited;
-      }),
-    edges: workflow.edges.filter((e) => e.from !== id && e.to !== id),
+    nodes: workflow.nodes.filter(n => n.id !== id).map(node =>
+      updateTargets(node, (_, target) => target === id ? "" : undefined)),
+    edges: workflow.edges.filter(edge => edge.from !== id && edge.to !== id),
   };
 }

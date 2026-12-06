@@ -14,6 +14,7 @@ from skill2workflow.preflight import (
     WORKFLOW_RELEASE_TARGET_REVIEW_SCHEMA_VERSION,
     build_workflow_preflight,
     build_workflow_release_target_review,
+    check_scoped_http_requests,
 )
 from tests.support.schemas import load_schema
 from tests.support.cli import invoke_cli
@@ -322,17 +323,53 @@ class WorkflowPreflightTests(unittest.TestCase):
         for mapping_count in (16, 17):
             call['connector']['request']['input_mapping'] = [
                 {'from': '/input/v', 'to': '/body/k' + str(index)} for index in range(mapping_count)]
-            with self.subTest(mapping_count=mapping_count), \
-                    patch('skill2workflow.preflight._mapped_http_request') as mapping:
-                if mapping_count == 16:
-                    report = build_workflow_preflight(workflow, payload, input_present=True, http_mapping_checks=True)
-                    self.assertTrue(report['ready'])
-                    mapping.assert_called_once()
-                else:
-                    with self.assertRaisesRegex(ValueError, 'HTTP mapping preflight exceeds work budget'):
-                        build_workflow_preflight(workflow, payload, input_present=True, http_mapping_checks=True)
-                    mapping.assert_not_called()
-                    self.assertTrue(build_workflow_preflight(workflow, payload, input_present=True)['ready'])
+            checks = {
+                "workflow": lambda: build_workflow_preflight(
+                    workflow, payload, input_present=True, http_mapping_checks=True)["ready"],
+                "gate": lambda: check_scoped_http_requests(
+                    {call["id"]: call["connector"]}, payload)[0]["status"] == "passed",
+            }
+            for scope, check in checks.items():
+                with self.subTest(scope=scope, mapping_count=mapping_count), \
+                        patch('skill2workflow.preflight._mapped_http_request') as mapping:
+                    if mapping_count == 16:
+                        self.assertTrue(check())
+                        mapping.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'HTTP mapping preflight exceeds work budget'):
+                            check()
+                        mapping.assert_not_called()
+            self.assertTrue(build_workflow_preflight(workflow, payload, input_present=True)['ready'])
+
+    def test_repeated_mapping_sources_share_preflight_lookup_without_merging_findings(self):
+        from unittest.mock import patch
+        from skill2workflow.domain.pointers import mapping_value
+
+        call = next(node for node in self.workflow["nodes"] if node["id"] == "call_api")
+        call["connector"]["request"]["input_mapping"] = [
+            {"from": "/input/present", "to": "/body/one"},
+            {"from": "/input/present", "to": "/body/two"},
+            {"from": "/input/absent", "to": "/body/three"},
+            {"from": "/input/absent", "to": "/body/four", "required": False},
+            {"from": "/input/absent", "to": "/body/five"},
+        ]
+        with patch("skill2workflow.preflight._json_pointer_get", wraps=mapping_value) as lookup:
+            report = build_workflow_preflight(self.workflow, {"present": None}, input_present=True)
+        self.assertEqual([issue["path"][-2] for issue in report["issues"]], [2, 4])
+        mapping = next(node["input_mapping"] for node in report["nodes"] if node["id"] == call["id"])
+        self.assertEqual((mapping["mapped_count"], mapping["missing_required_count"], mapping["missing_optional_count"]),
+                         (2, 2, 1))
+        self.assertEqual(lookup.call_count, 2)
+
+    def test_descriptive_connector_metadata_retains_unresolved_nonstrings(self):
+        call = next(node for node in self.workflow["nodes"] if node["id"] == "call_api")
+        call["connector"] = {
+            "id": "external_example",
+            "kind": "external",
+            "request": {"input_mapping": [{"from": ["input"], "to": "/body/value"}]},
+        }
+        report = build_workflow_preflight(self.workflow)
+        self.assertEqual([issue["code"] for issue in report["issues"]], ["required_mapping_input_missing"])
 
     def test_opt_in_http_mapping_preflight_catches_deterministic_failures(self):
         from unittest.mock import patch

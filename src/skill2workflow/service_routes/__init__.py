@@ -60,6 +60,7 @@ class Route:
     key: str = ""
     write_role: str = ""  # Workspace role for a state change. Admins can use every resource.
     viewer_post: bool = False  # Read-only POSTs available to all workspace roles.
+    flag: tuple[str, bool] | None = None
 
     @property
     def operation(self):
@@ -74,25 +75,17 @@ class Route:
         return re.compile(re.sub(r"\{(\w+)\}", r"(?P<\1>[^/]+)", self.path))
 
     def arguments(self, match=None):
-        if self.mode == "all":
-            return ("",), {}
-        if self.mode == "workspace":
-            return (), {"check_workspace": True}
         if self.mode == "trigger_lookup":
-            values = _parameters(match, strict_workflow=True) if match else None
-            return (values,), {"find_run": self.name == "trigger_run_review"}
-        if match is None or self.name == "workflow_trigger":
-            return (), {}
-        values = _parameters(match)
-        if values is None:
-            return None
-        if self.mode == "action":
-            return values, {"enabled": self.path.endswith("/enable")}
-        if self.mode == "review":
-            return values, {"write": self.method == "POST"}
-        if "workflow_id" in match.groupdict():
-            return (values,), {}
-        return values, {}
+            args = (_parameters(match, strict_workflow=True) if match else None,)
+        elif match is None or self.name == "workflow_trigger":
+            args = ("",) if self.mode == "all" else ()
+        else:
+            args = _parameters(match)
+            if args is None:
+                return None
+            if "workflow_id" in match.groupdict():
+                args = (args,)
+        return args, {self.flag[0]: self.flag[1]} if self.flag else {}
 
 
 ROUTES = [
@@ -107,7 +100,7 @@ ROUTES = [
     Route("POST", "/api/v1/backup-retention-plan", "backup_retention_plan"),
     Route("POST", "/api/v1/retention-readiness", "retention_readiness"),
     Route("GET", "/api/v1/operational-readiness", "operational_readiness"),
-    Route("POST", "/api/v1/operational-readiness", "operational_readiness", mode="workspace", key="workspace_readiness"),
+    Route("POST", "/api/v1/operational-readiness", "operational_readiness", flag=("check_workspace", True), key="workspace_readiness"),
     Route("GET", "/api/v1/audit-integrity", "audit_integrity"),
     Route("GET", "/api/v1/runtime-info", "runtime_info"),
     Route("GET", "/api/v1/workflows", "workflow_inventory"),
@@ -133,8 +126,8 @@ ROUTES = [
     Route("PATCH", "/api/v1/recurring-schedules/{schedule_id}", "recurring_schedule_patch", write_role="admin"),
     Route("PUT", "/api/v1/recurring-schedules/{schedule_id}", "recurring_schedule_update", write_role="admin"),
     Route("DELETE", "/api/v1/recurring-schedules/{schedule_id}", "recurring_schedule_delete", write_role="admin"),
-    *[Route("POST", "/api/v1/recurring-schedules/{schedule_id}/" + action, "recurring_schedule_action", mode="action", key="recurring_schedule_" + action, write_role="operator") for action in ("enable", "disable")],
-    *[Route(method, "/api/v1/recurring-schedule-dispatches/{dispatch_id}/review", "recurring_schedule_dispatch_review", mode="review",
+    *[Route("POST", "/api/v1/recurring-schedules/{schedule_id}/" + action, "recurring_schedule_action", flag=("enabled", action == "enable"), key="recurring_schedule_" + action, write_role="operator") for action in ("enable", "disable")],
+    *[Route(method, "/api/v1/recurring-schedule-dispatches/{dispatch_id}/review", "recurring_schedule_dispatch_review", flag=("write", method == "POST"),
             key="record_dispatch_review" if method == "POST" else "read_dispatch_review",
             write_role="admin" if method == "POST" else "") for method in ("GET", "POST")],
     Route("GET", "/api/v1/recurring-schedules/{schedule_id}/dispatches", "recurring_schedule_dispatch_list"),
@@ -146,10 +139,9 @@ ROUTES = [
     Route("POST", "/runs/{run_id}/resume", "run_resume", "resume", write_role="approver"),
     Route("POST", "/runs/{run_id}/cancel", "run_cancel", "cancel", write_role="operator"),
     Route("POST", "/webhooks/{workflow_id}/{version}", "workflow_trigger", "webhook", write_role="operator"),
-    Route("POST", "/api/v1/trigger-receipts/{workflow_id}/{version}", "trigger_receipt", "trigger_lookup", mode="trigger_lookup"),
-    Route("POST", "/api/v1/trigger-run-reviews/{workflow_id}/{version}", "trigger_run_review", "trigger_lookup", mode="trigger_lookup"),
+    Route("POST", "/api/v1/trigger-receipts/{workflow_id}/{version}", "trigger_receipt", "trigger_lookup", mode="trigger_lookup", flag=("find_run", False)),
+    Route("POST", "/api/v1/trigger-run-reviews/{workflow_id}/{version}", "trigger_run_review", "trigger_lookup", mode="trigger_lookup", flag=("find_run", True)),
 ]
-_DYNAMIC = [(r, r.pattern) for r in ROUTES if r.fields]
 JOB_ROUTES = {
     "trigger": Route("POST", "/api/v1/triggers/{workflow_id}/{version}", "workflow_trigger", key="submit_trigger", write_role="operator"),
     "resume": Route("POST", "/api/v1/runs/{run_id}/resume", "run_resume", key="submit_resume", write_role="approver"),
@@ -172,11 +164,9 @@ _AUTHORING = (
     Route("POST", "/api/v1/workflow-validations", "workflow_validation", "_serve_local_workflow_validation", mode="authoring", viewer_post=True),
 )
 DISPATCH_ROUTES = (*ROUTES, *_AUTHORING)
-_EXACT = {(route.method, route.path): route for route in DISPATCH_ROUTES if not route.fields}
-_NATIVE_ROUTES = (*JOB_ROUTES.values(), *(Route("GET", path, name) for name, path in NATIVE_READ_PATHS.items()))
-ENDPOINTS = {route.operation: route for route in (
-    *DISPATCH_ROUTES, *_NATIVE_ROUTES,
-)}
+_NATIVE = {route.operation: route for route in JOB_ROUTES.values()}
+_NATIVE.update({name: Route("GET", path, name) for name, path in NATIVE_READ_PATHS.items()})
+ENDPOINTS = {route.operation: route for route in DISPATCH_ROUTES} | _NATIVE
 
 
 MUTATING_ROUTE_LABELS = frozenset(route.name for route in ENDPOINTS.values() if route.write_role)
@@ -194,49 +184,63 @@ def url_for(operation, /, **parameters):
 
 AUTHORING_ROUTES = {route.path: route.handler for route in _AUTHORING}
 HTTP_ROUTE_LABELS = tuple(sorted({route.name for route in ENDPOINTS.values()} | {"unknown"}))
-_NATIVE_PATTERNS = {
-    method: [(route.name, route.pattern) for route in _NATIVE_ROUTES if route.method == method]
-    for method in ("GET", "POST")
-}
+# Dynamic resources have one literal family prefix, followed by path parameters.
+_FAMILY = re.compile(r"(?:/api/v1)?/[^/]+")
+_EXACT = {(r.method, r.path): r for r in ENDPOINTS.values() if not r.fields}
+_FAMILIES = {}
+for _route in ENDPOINTS.values():
+    if _route.fields:
+        _FAMILIES.setdefault(_route.path.partition("/{")[0], []).append((_route, _route.pattern))
+
+
+@dataclass(frozen=True)
+class RequestRoute:
+    """The template governs access even when its legacy handler rejects a path argument."""
+
+    label: str
+    template: Route | None = None
+    arguments: tuple | None = None
+
+    def permits(self, role, method):
+        if role == "admin" or method in ("GET", "HEAD"):
+            return True
+        route = self.template
+        return bool(route and route.method == method and (route.viewer_post or route.write_role == role))
+
+
+def match_route(method, path):
+    fallback = "workflow_trigger" if path.startswith("/webhooks/") else "unknown"
+    route = _EXACT.get((method, path))
+    match = None
+    if route is None:
+        family = _FAMILY.match(path)
+        for route, pattern in _FAMILIES.get(family[0] if family else "", ()):
+            if route.method == method or route.mode in ("dispatch_run", "trigger_lookup"):
+                match = pattern.fullmatch(path)
+                if match or route.mode == "trigger_lookup":
+                    break
+        else:
+            return RequestRoute(fallback)
+    if route.operation in _NATIVE:
+        return RequestRoute(route.name, route)
+    arguments = route.arguments(match)
+    valid = arguments is not None and (route.mode != "trigger_lookup" or arguments[0][0] is not None)
+    return RequestRoute(route.name if valid and route.method == method else fallback, route, arguments)
 
 
 def resolve(method, path):
-    if route := _EXACT.get((method, path)):
-        return route, route.arguments()
-    for route, pattern in _DYNAMIC:
-        if route.mode == "trigger_lookup":
-            base = route.path.partition("/{")[0]
-            if path == base or path.startswith(base + "/"):
-                return route, route.arguments(pattern.fullmatch(path))
-        elif (route.method == method or route.mode == "dispatch_run") and (match := pattern.fullmatch(path)):
-            arguments = route.arguments(match)
-            if arguments is not None:
-                return route, arguments
-    return None, None
-
-
-def _match_route(method, path):
-    if path.startswith("/api/v1/"):
-        for name, pattern in _NATIVE_PATTERNS.get(method, ()):
-            if pattern.fullmatch(path):
-                return name, None, None
-    route, arguments = resolve(method, path)
-    if route and route.method == method and (route.mode != "trigger_lookup" or arguments[0][0] is not None):
-        return route.name, route, arguments
-    name = "workflow_trigger" if path.startswith("/webhooks/") else "unknown"
-    return name, route, arguments
+    match = match_route(method, path)
+    return (match.template, match.arguments) if match.arguments is not None else (None, None)
 
 
 def route_name(method, path):
-    return _match_route(method, path)[0]
+    return match_route(method, path).label
 
 
 def request_route(scope, path=None):
-    """Share one lookup for equal request paths. Encoded paths retain their own binding."""
-    decoded = scope["path"]
-    if path is not None and path != decoded:
-        return _match_route(scope["method"], path)
-    match = scope.get("skill2workflow_route")
-    if match is None:
-        match = scope["skill2workflow_route"] = _match_route(scope["method"], decoded)
-    return match
+    """Bind each distinct wire or decoded path once during this request."""
+    path = scope["path"] if path is None else path
+    cache = scope.setdefault("skill2workflow_routes", {})
+    if path not in cache:
+        cache[path] = match_route(scope["method"], path)
+    return cache[path]

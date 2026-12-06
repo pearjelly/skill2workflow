@@ -53,6 +53,11 @@ class SmokeCLI:
                 child.stderr.close()
 
 
+def run_source_cli(*args):
+    cli = SmokeCLI([sys.executable, "-m", "skill2workflow.cli"], ROOT, source_environment())
+    return cli.run(*args)
+
+
 def start_service(config_path, *, capture_stdout=False, capture_stderr=True):
     return subprocess.Popen([sys.executable, "-m", "skill2workflow.cli", "service", "--config", str(config_path)],
                             cwd=ROOT, env=source_environment(), text=True,
@@ -125,6 +130,17 @@ def wait_until_ready(port, process, timeout=5):
             conn.close()
         time.sleep(0.05)
     raise RuntimeError("service readiness timed out")
+
+
+@contextmanager
+def ready_service(config_path, port):
+    """Yield a real service after readiness and wait for SIGTERM/exit on every path."""
+    process = start_service(config_path)
+    try:
+        wait_until_ready(port, process)
+        yield process
+    finally:
+        stop_service(process)
 
 
 def linear_workflow(workflow_id, name, version="0.1.0", *, start_title="Start"):
@@ -222,7 +238,7 @@ def write_config(path, state_dir, token_file, credential_dir, port, *, hold_disp
     return path
 
 
-def open_json(request, *, timeout=2):
+def _response_bytes(request, timeout):
     import urllib.error
     import urllib.request
     try:
@@ -230,13 +246,36 @@ def open_json(request, *, timeout=2):
     except urllib.error.HTTPError as error:
         response = error
     with response:
-        return response.status, json.loads(response.read().decode("utf-8"))
+        return response.status, response.read()
 
 
-def request_json(url, method="GET", payload=None, token=None, *, timeout=2):
+def open_json(request, *, timeout=2):
+    status, data = _response_bytes(request, timeout)
+    return status, json.loads(data.decode("utf-8"))
+
+
+def post_webhook(port, workflow_id, key, token):
+    """Return the status and body so each cutover drill checks its own contract."""
+    url = f"http://127.0.0.1:{port}/webhooks/{workflow_id}/0.1.0"
+    return _response_bytes(_request(url, "POST", {"idempotency_key": key}, token), 2)
+
+
+def seed_trigger(workflow_id, key, *, source="", inputs=None):
+    trigger = {"workflow_id": workflow_id, "version": "0.1.0", "idempotency_key": key,
+               "input": {} if inputs is None else inputs}
+    if source:
+        trigger["source"] = source
+    return trigger
+
+
+def _request(url, method, payload, token):
     import urllib.request
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json"} if data is not None else {}
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
-    return open_json(urllib.request.Request(url, data=data, headers=headers, method=method), timeout=timeout)
+    return urllib.request.Request(url, data=data, headers=headers, method=method)
+
+
+def request_json(url, method="GET", payload=None, token=None, *, timeout=2):
+    return open_json(_request(url, method, payload, token), timeout=timeout)
