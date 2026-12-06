@@ -160,6 +160,10 @@ class SqliteRunStore(_SQLiteStore):
 
     split_name = "runs.sqlite3"
 
+    def __init__(self, state_dir: Path, *, read_only: bool = False):
+        super().__init__(state_dir, read_only=read_only)
+        self._begin_write = self._runtime.begin_write
+
     def save(self, state: RunState, *, append_events: bool = False) -> None:
         with self._writer() as connection:
             row = connection.execute(

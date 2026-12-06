@@ -31,12 +31,49 @@ def start_service(config_path, *, capture_stdout=False, capture_stderr=True):
                             stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL)
 
 
-def stop_service(process):
+def _timeout_state(process):
+    child = "running" if process.poll() is None else "exited"
+    wait = "unavailable"
+    if child == "running" and sys.platform.startswith("linux"):
+        try:
+            channel = Path(f"/proc/{process.pid}/wchan").read_text().strip()
+            wait = next((label for fragment, label in (
+                ("futex", "lock"), ("poll", "poll"), ("pipe", "pipe"), ("sock", "socket"),
+                ("io_schedule", "disk"), ("sleep", "sleep"), ("wait", "wait"),
+            ) if fragment in channel), "running_or_hidden" if channel == "0" else "other")
+        except OSError:
+            pass
+    writer, queued = "unavailable", "unavailable"
+    try:
+        import array
+        import fcntl
+        import select
+        import termios
+
+        fd = process.stderr.fileno()
+        pending = array.array("i", [0])
+        fcntl.ioctl(fd, termios.FIONREAD, pending)
+        queued = str(pending[0])
+        poller = select.poll()
+        poller.register(fd, select.POLLHUP)
+        writer = "closed" if any(events & select.POLLHUP for _, events in poller.poll(0)) else "open"
+    except (AttributeError, ImportError, OSError, ValueError):
+        pass
+    return f"child={child} kernel_wait={wait} stderr_writer={writer} queued_stderr_bytes={queued}"
+
+
+def stop_service(process, *, diagnose_timeout=False):
     if process.poll() is None:
         process.terminate()
     try:
         _, stderr = process.communicate(timeout=5)
     except subprocess.TimeoutExpired:
+        if diagnose_timeout:
+            # The five-second deadline already expired. Never read or log the service payload.
+            try:
+                print(f"service stop timeout: {_timeout_state(process)}", file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
         process.kill()
         process.communicate(timeout=5)
         raise RuntimeError("service did not stop after SIGTERM") from None

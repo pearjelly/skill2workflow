@@ -88,6 +88,41 @@ class CancellationTests(TestCase):
             server_thread.join(timeout=3)
         self.assertFalse(server_thread.is_alive())
 
+    def test_service_stop_timeout_reports_only_process_and_pipe_state(self):
+        import io
+        import os
+        from contextlib import redirect_stderr
+        from unittest.mock import Mock, call
+        from scripts.cancellation_smoke import _stop_service
+
+        marker = b"private-output-canary"
+        for status, keep_writer in ((None, True), (0, True), (0, False)):
+            with self.subTest(status=status, keep_writer=keep_writer):
+                read_fd, write_fd = os.pipe()
+                with os.fdopen(read_fd, "rb") as reader:
+                    os.write(write_fd, marker)
+                    if not keep_writer:
+                        os.close(write_fd)
+                    process = Mock(pid=os.getpid(), stderr=reader, returncode=status)
+                    process.poll.return_value = status
+                    process.communicate.side_effect = [subprocess.TimeoutExpired("service", 5), ("", "")]
+                    diagnostic = io.StringIO()
+                    try:
+                        with redirect_stderr(diagnostic), self.assertRaisesRegex(RuntimeError, "did not stop after SIGTERM"):
+                            _stop_service(process)
+                    finally:
+                        if keep_writer:
+                            os.close(write_fd)
+                    report = diagnostic.getvalue()
+                    self.assertIn("child=" + ("running" if status is None else "exited"), report)
+                    self.assertIn("kernel_wait=", report)
+                    if sys.platform.startswith("linux"):
+                        self.assertIn("stderr_writer=" + ("open" if keep_writer else "closed"), report)
+                        self.assertIn(f"queued_stderr_bytes={len(marker)}", report)
+                    self.assertNotIn(marker.decode(), report)
+                    self.assertEqual(process.communicate.call_args_list, [call(timeout=5), call(timeout=5)])
+                    process.kill.assert_called_once_with()
+
     def test_real_process_smoke_proves_concurrent_and_durable_cancellation(self):
         with TemporaryDirectory() as tmp:
             result = subprocess.run(

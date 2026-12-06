@@ -1,5 +1,5 @@
 """Workspace storage factories used by the control plane and executor."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Protocol
 
@@ -12,11 +12,16 @@ class StorageBackend(Protocol):
 
 
 class SQLWorkspaceStore:
+    @staticmethod
+    def _begin_write(connection, cleanup):
+        connection.execute("begin immediate")
+
     @contextmanager
     def _writer(self, guard=None):
         """Acquire this workspace's SQLite writer or PostgreSQL transaction lock before checking ownership."""
-        with self._connection() as connection:
-            connection.execute("begin immediate")
+        # Release any local writer slot after the connection commits or rolls back.
+        with ExitStack() as cleanup, self._connection() as connection:
+            self._begin_write(connection, cleanup)
             if guard is not None:
                 guard()
             yield connection

@@ -1,6 +1,9 @@
 import json
 import sqlite3
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -14,6 +17,84 @@ from skill2workflow.storage import SqliteRunStore
 
 
 class SQLiteRuntimeTests(TestCase):
+    def test_run_writers_wait_before_sqlite_and_recheck_ownership_after_commit(self):
+        with TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as worker:
+            store = SqliteRunStore(Path(directory))
+            started, reached_sqlite = threading.Event(), threading.Event()
+            open_connection = store._connection
+
+            @contextmanager
+            def observe_connection():
+                with open_connection() as db:
+                    db.set_trace_callback(lambda sql: reached_sqlite.set() if sql.lower() == "begin immediate" else None)
+                    try:
+                        yield db
+                    finally:
+                        db.set_trace_callback(None)
+
+            def reject_obsolete_writer():
+                with open_connection() as db:
+                    self.assertEqual(db.execute("select owner from test_lease").fetchone(), ("new",))
+                raise ValueError("ownership changed")
+
+            def write():
+                started.set()
+                with store._writer(reject_obsolete_writer):
+                    self.fail("an obsolete writer reached the transaction body")
+
+            with store._writer() as holder:
+                holder.execute("create table test_lease(owner)")
+                holder.execute("insert into test_lease values ('new')")
+                with patch.object(store, "_connection", observe_connection):
+                    queued = worker.submit(write)
+                    self.assertTrue(started.wait(2))
+                    self.assertFalse(reached_sqlite.wait(.1), "queued sibling entered SQLite's busy handler")
+            with self.assertRaisesRegex(ValueError, "ownership changed"):
+                queued.result(timeout=2)
+            with store._writer() as db:
+                self.assertEqual(db.execute("select owner from test_lease").fetchone(), ("new",))
+
+    def test_local_queue_and_external_writer_share_the_connection_busy_timeout(self):
+        from skill2workflow._sqlite_access import _RuntimeConnection
+
+        with TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as worker:
+            store = SqliteRunStore(Path(directory))
+            opened, execute = store._connection, _RuntimeConnection.execute
+            opening_contender, timeouts = threading.Event(), []
+            main = threading.get_ident()
+            with closing(sqlite3.connect(store.db_path)) as external:
+                @contextmanager
+                def handoff():
+                    with opened() as db:
+                        if threading.get_ident() != main:
+                            db.execute("pragma busy_timeout=1000")
+                            opening_contender.set()
+                        try:
+                            yield db
+                        finally:
+                            if threading.get_ident() != main:
+                                self.assertEqual(db.execute("pragma busy_timeout").fetchone(), (1000,))
+                    if threading.get_ident() == main:
+                        external.execute("begin immediate")
+
+                def observe_begin(db, sql, *args):
+                    if sql.lower() == "begin immediate" and threading.get_ident() != main:
+                        timeouts.append(execute(db, "pragma busy_timeout").fetchone()[0])
+                    return execute(db, sql, *args)
+
+                def write():
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"), store._writer():
+                        self.fail("an external SQLite writer still owns the transaction")
+
+                with patch.object(store, "_connection", handoff), patch.object(_RuntimeConnection, "execute", observe_begin):
+                    with store._writer():
+                        queued = worker.submit(write)
+                        self.assertTrue(opening_contender.wait(2))
+                        time.sleep(.15)
+                    queued.result(timeout=3)
+                self.assertEqual(len(timeouts), 1)
+                self.assertLess(timeouts[0], 950, "the native busy handler restarted the local writer's wait budget")
+
     def test_runtime_reuses_committed_connections_per_thread_and_enforces_foreign_keys(self):
         if _needs_mode_isolation():
             self.skipTest("this SQLite build requires close-on-release mode isolation")

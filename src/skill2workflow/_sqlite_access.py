@@ -184,6 +184,30 @@ class SQLiteRuntimeConnections:
     def __init__(self, path: Path):
         self.path = path
         self._local = threading.local()
+        self._writer = os.getpid(), threading.RLock()
+
+    def begin_write(self, db, cleanup):
+        """Hand off local writers promptly and share SQLite's wait budget with external writers."""
+        pid = os.getpid()
+        if self._writer[0] != pid:
+            self._writer = pid, threading.RLock()
+        lock = self._writer[1]
+        if lock.acquire(blocking=False):
+            cleanup.callback(lock.release)
+            db.execute("begin immediate")
+            return
+
+        timeout_ms = db.execute("pragma busy_timeout").fetchone()[0]
+        started = time.monotonic()
+        if not lock.acquire(timeout=timeout_ms / 1000):
+            raise sqlite3.OperationalError("database is locked")
+        cleanup.callback(lock.release)
+        remaining_ms = max(0, int(timeout_ms - (time.monotonic() - started) * 1000))
+        db.execute(f"pragma busy_timeout={remaining_ms}")
+        try:
+            db.execute("begin immediate")
+        finally:
+            db.execute(f"pragma busy_timeout={timeout_ms}")
 
     def close(self):
         """Drop handles for all threads; active context managers finish their own handle."""

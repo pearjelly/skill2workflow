@@ -46,7 +46,7 @@ def serve(root, origin):
     runtime = RuntimeService(config)
     for name in ("parallel", "slow"):
         runtime.control_plane.publish_workflow(workflow(name, origin))
-    signal.signal(signal.SIGTERM, lambda *_: runtime.begin_shutdown())
+    signal.signal(signal.SIGTERM, runtime.request_shutdown_from_signal)
     runtime.serve(lambda srv: print(srv.server_address[1], flush=True))
 
 
