@@ -1,4 +1,3 @@
-import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -9,6 +8,7 @@ from skill2workflow.artifact_io import (
     encode_workflow_artifact,
     read_workflow_artifact,
 )
+from tests.support.file_races import mutate_on_open
 
 
 class WorkflowArtifactIoTests(TestCase):
@@ -47,20 +47,7 @@ class WorkflowArtifactIoTests(TestCase):
             path.write_text("{}", encoding="utf-8")
             replacement = root / "replacement.json"
             replacement.write_text("{}", encoding="utf-8")
-            real_open = os.open
-            replaced = False
-
-            def replace_before_open(open_path, flags, *args, **kwargs):
-                nonlocal replaced
-                if Path(open_path) == path and not replaced:
-                    replaced = True
-                    replacement.replace(path)
-                return real_open(open_path, flags, *args, **kwargs)
-
-            with patch(
-                "skill2workflow.security.safe_io.os.open",
-                side_effect=replace_before_open,
-            ):
+            with mutate_on_open(path, lambda: replacement.replace(path)):
                 with self.assertRaisesRegex(
                     ValueError, "workflow artifact changed while being read"
                 ):

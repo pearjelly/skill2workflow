@@ -12,8 +12,9 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.cli import main
-from skill2workflow.compiler import validate_workflow
 from skill2workflow.ui import find_ui_root, serve_ui
+from tests.support.workflows import assert_numbered_skill_review, numbered_skill_source
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -259,54 +260,9 @@ class UiTests(TestCase):
     def test_ui_server_compiles_numbered_workflow_and_steps_without_credentials(self):
         for section in ("Workflow", "Steps"):
             with self.subTest(section=section):
-                status, raw = self._post_local_skill_compile(
-                    "---\nname: local-process\n---\n\n"
-                    f"## {section}\n\n"
-                    "1. Prepare output\n"
-                    "2. Ask user for approval\n"
-                    "3. Verify completion\n"
-                )
+                status, raw = self._post_local_skill_compile(numbered_skill_source(section, "local-process"))
                 self.assertEqual(status, 200)
-                compiled = json.loads(raw.decode("utf-8"))
-                workflow = compiled["workflow"]
-                self.assertEqual(validate_workflow(workflow), [])
-                self.assertEqual(
-                    compiled["review"],
-                    {
-                        "schema_version": "skill2workflow-skill-compile-review-0.1.0",
-                        "ordered_step_count": 3,
-                        "executable_node_count": 3,
-                        "human_gate_count": 1,
-                        "verification_node_count": 1,
-                        "hard_gate_count": 0,
-                        "notices": ["inferred_node:1:step:", "inferred_node:2:human_gate:approval", "inferred_node:3:verification:verify"],
-                    },
-                )
-                nodes = workflow["nodes"][1:-2]
-                self.assertEqual(
-                    [node["title"] for node in nodes],
-                    ["Prepare output", "Ask user for approval", "Verify completion"],
-                )
-                self.assertEqual(
-                    [node["type"] for node in nodes],
-                    ["step", "human_gate", "verification"],
-                )
-                self.assertEqual(
-                    [node["metadata"]["source"] for node in nodes],
-                    [
-                        {
-                            "file": "SKILL.md",
-                            "kind": "ordered_step",
-                            "index": index,
-                            "line": index + 6,
-                            "section": section,
-                            "inferred_type": ["step", "human_gate", "verification"][index - 1],
-                            "matched_term": [None, "approval", "verify"][index - 1],
-                        }
-                        for index in range(1, 4)
-                    ],
-                )
-                self.assertNotIn("Review skill guidance", json.dumps(workflow))
+                assert_numbered_skill_review(self, json.loads(raw.decode("utf-8")), section, "SKILL.md")
 
     def test_ui_server_rejects_ambiguous_process_sections_without_echoing_source(self):
         marker = "private source step must not be echoed"

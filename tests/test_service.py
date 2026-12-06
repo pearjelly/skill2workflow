@@ -15,6 +15,7 @@ import urllib.request
 from scripts.skill2workflow_testing.service import approval_workflow, linear_workflow
 from contextlib import closing, contextmanager, ExitStack
 from pathlib import Path
+from tests.support.file_races import mutate_on_open
 from tests.support.smoke import check_workspace_smoke
 from tests.support.workflows import bearer_header, tool_workflow
 from tests.support.http import BlockingConnectorPeer, ConnectorPeer, LoopbackServer, json_peer
@@ -165,17 +166,7 @@ class ServiceConfigTests(StateWorkspaceTestCase):
         config_path.chmod(0o600)
         replacement.write_text(json.dumps(payload), encoding="utf-8")
         replacement.chmod(0o600)
-        real_open = __import__("os").open
-        replaced = False
-
-        def replace_before_open(path, flags, *args):
-            nonlocal replaced
-            if Path(path) == config_path and not replaced:
-                replaced = True
-                replacement.replace(config_path)
-            return real_open(path, flags, *args)
-
-        with patch("skill2workflow.service.os.open", side_effect=replace_before_open):
+        with mutate_on_open(config_path, lambda: replacement.replace(config_path)):
             with self.assertRaisesRegex(ValueError, "changed while being read"):
                 load_service_config(config_path)
 
@@ -2209,17 +2200,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         replacement.write_text("r" * 48, encoding="utf-8")
         token_file.chmod(0o600)
         replacement.chmod(0o600)
-        real_open = __import__("os").open
-        replaced = False
-
-        def replace_before_open(path, flags, *args):
-            nonlocal replaced
-            if Path(path) == token_file and not replaced:
-                replaced = True
-                replacement.replace(token_file)
-            return real_open(path, flags, *args)
-
-        with patch("skill2workflow.service.os.open", side_effect=replace_before_open):
+        with mutate_on_open(token_file, lambda: replacement.replace(token_file)):
             with self.assertRaisesRegex(ValueError, "changed while being read"):
                 FileBearerTokenAuthenticator(token_file)
 

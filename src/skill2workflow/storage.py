@@ -26,7 +26,7 @@ from .visualizer import OVERLAY_DEFAULTS, run_overlay_for_nodes
 from .api.identity import current_identity
 from ._json_values import encode_finite_json, unique_json_object
 from ._sqlite_access import _RuntimeConnection, SQLiteRuntimeConnections, sqlite_connection
-from ._deadlines import DEADLINES
+from ._deadlines import ACTIVE_CLOCK, WORKFLOW_CLOCK, DEADLINES, clear_clocks, expired_deadline, parse_timestamp
 from ._visit_limit import VISIT_LIMIT_CODE, recorded_visit_limit
 from .artifact_io import inspect_workflow_artifact, workflow_artifact_issue
 from .state_layout import UNIFIED_DATABASE, runtime_database, validate_current_state_marker
@@ -2079,35 +2079,16 @@ def _cancel_proposed_checkpoint(connection, state: RunState) -> RunState:
     return _cancel_state(state)
 
 
+def _terminal_markers(state, status, *kinds):
+    events = list(state.get("events", []))
+    for kind in kinds:
+        if not any(isinstance(event, dict) and event.get("type") == kind for event in events):
+            events.append({"type": kind, "node_id": str(state.get("current_node", "")), "timestamp": _utc_now()})
+    return {**state, "events": events, "status": status}
+
+
 def _cancel_state(state: RunState) -> RunState:
-    updated = dict(state)
-    events = list(updated.get("events", []))
-    node_id = str(updated.get("current_node", ""))
-    if not any(
-        isinstance(event, dict) and event.get("type") == "run_cancel_requested"
-        for event in events
-    ):
-        events.append(
-            {
-                "type": "run_cancel_requested",
-                "node_id": node_id,
-                "timestamp": _utc_now(),
-            }
-        )
-    if not any(
-        isinstance(event, dict) and event.get("type") == "run_cancelled"
-        for event in events
-    ):
-        events.append(
-            {
-                "type": "run_cancelled",
-                "node_id": node_id,
-                "timestamp": _utc_now(),
-            }
-        )
-    updated["events"] = events
-    updated["status"] = "cancelled"
-    return updated
+    return _terminal_markers(state, "cancelled", "run_cancel_requested", "run_cancelled")
 
 
 def _interrupted_resume_checkpoint(saved: RunState, expected: RunState, approved: bool) -> str:
@@ -2149,21 +2130,7 @@ def _interrupted_resume_checkpoint(saved: RunState, expected: RunState, approved
 
 
 def _interrupt_state(state: RunState) -> RunState:
-    updated = dict(state)
-    events = list(updated.get("events", []))
-    if not any(
-        isinstance(event, dict) and event.get("type") == "run_interrupted"
-        for event in events
-    ):
-        events.append(
-            {
-                "type": "run_interrupted",
-                "node_id": str(updated.get("current_node", "")),
-                "timestamp": _utc_now(),
-            }
-        )
-    updated["events"] = events
-    updated["status"] = "interrupted"
+    updated = _terminal_markers(state, "interrupted", "run_interrupted")
     if updated["workflow"].get("schema_version") == "0.3.0":
         from .engine.checkpoints import replayable
         updated["execution"] = {**updated["execution"], "recovery": "replayable" if replayable(updated) else "uncertain"}
@@ -2394,59 +2361,22 @@ def _validate_run_list_limit(limit: int) -> None:
 def _expire_waiting_workflow_state(state: RunState, now: str):
     if str(state.get("status", "")) != "waiting":
         return None
-    execution = state.get("execution")
-    if not isinstance(execution, dict):
+    expired = expired_deadline(state.get("execution"), ("workflow_timeout",), lambda: now, suspended=True)
+    if expired is None:
         return None
-    deadline_at = str(execution.get("workflow_deadline_at", ""))
-    if not deadline_at:
-        return None
-    try:
-        current_at = _parse_storage_timestamp(now)
-        deadline = _parse_storage_timestamp(deadline_at)
-        expired = current_at >= deadline
-    except (TypeError, ValueError, OverflowError):
-        expired = True
-    if not expired:
-        return None
+    code, budget, reason = expired
     events = state.get("events", [])
     if not isinstance(events, list):
         events = []
-    events.append(
-        {
-            "type": "run_failed",
-            "node_id": str(state.get("current_node", "")),
-            "timestamp": str(now),
-            "error_code": "workflow_timeout",
-            "timeout_ms": _positive_int(execution.get("workflow_timeout_ms")),
-            "source": "deadline_sweeper",
-        }
-    )
-    state["events"] = events
-    state["status"] = "failed"
-    state["error_code"] = "workflow_timeout"
-    state["error"] = "workflow wall-clock deadline exceeded"
-    execution["started_at"] = ""
-    execution["deadline_at"] = ""
-    execution["workflow_started_at"] = ""
-    execution["workflow_deadline_at"] = ""
+    events.append({"type": "run_failed", "node_id": str(state.get("current_node", "")), "timestamp": str(now),
+                   "error_code": code, "timeout_ms": budget, "source": "deadline_sweeper"})
+    state.update(events=events, status="failed", error_code=code, error=reason)
+    clear_clocks(state, ACTIVE_CLOCK, WORKFLOW_CLOCK)
     return state
 
 
-def _positive_int(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return 0
-    return value
-
-
-def _parse_storage_timestamp(value: object) -> datetime:
-    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        raise ValueError("timestamp must include a timezone")
-    return parsed.astimezone(timezone.utc)
-
-
 def _workflow_deadline_us(value: object) -> int:
-    timestamp = _parse_storage_timestamp(value)
+    timestamp = parse_timestamp(value)
     delta = timestamp - datetime(1, 1, 1, tzinfo=timezone.utc)
     return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
 

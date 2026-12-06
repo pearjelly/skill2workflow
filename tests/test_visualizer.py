@@ -190,6 +190,14 @@ class VisualizerTests(TestCase):
         )
         self.assertNotIn("output", nodes["call_api"]["properties"]["run_overlay"])
         self.assertNotIn("customer_123", str(nodes["call_api"]["properties"]["run_overlay"]))
+        node_view = nodes["call_api"]["properties"]["run_overlay"]
+        summary_view = overlay["nodes"]["call_api"]
+        self.assertEqual(node_view, summary_view)
+        node_view["status"] = "node edit"
+        summary_view["error"] = "summary edit"
+        self.assertEqual(summary_view["status"], "completed")
+        self.assertEqual(node_view["error"], "HTTP 503")
+        self.assertEqual(run_state["node_results"]["call_api"]["last_error"], "HTTP 503")
 
     def test_compact_and_full_overlays_keep_identical_lifecycle_and_provider_evidence(self):
         ids = ["current", "retry", "recovered", "unvisited", "7"]

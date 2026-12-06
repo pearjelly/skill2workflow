@@ -40,6 +40,33 @@ def _plan(origin, code, *, gated=False, retry=False):
 
 
 class DeadlineCheckpointTests(TestCase):
+    def test_waiting_deadline_preserves_the_original_evidence_for_its_writer(self):
+        for writer in ("sweeper", "resume"):
+            with self.subTest(writer=writer), TemporaryDirectory() as tmp:
+                control = LocalControlPlane(Path(tmp), storage="sqlite", execution_owner="lease-owner")
+                self.addCleanup(control.close)
+                clock = _TestClock()
+                control.executor._clock = clock
+                control.publish_workflow(_plan("http://127.0.0.1:1", "workflow_timeout", gated=True))
+                waiting = control.run_published_workflow("slow", "0.1.0")
+                run_id = waiting["run_id"]
+                waiting["execution"].update(node_id="historical", node_timeout_ms=99, node_started_at=clock())
+                control.executor.store.save(waiting)
+                clock.advance(5)
+                if writer == "sweeper":
+                    self.assertEqual(control.expire_workflow_deadlines(now=clock())["expired_count"], 1)
+                else:
+                    control.resume_published_run(run_id, approved=True)
+                saved = control.executor.get_run(run_id)
+                marker = saved["events"][-1]
+                self.assertEqual((saved["status"], marker["type"], marker["error_code"], marker["timeout_ms"]),
+                                 ("failed", "run_failed", "workflow_timeout", 5))
+                self.assertEqual(marker.get("source"), "deadline_sweeper" if writer == "sweeper" else None)
+                execution = saved["execution"]
+                self.assertEqual((execution["workflow_deadline_at"], execution["deadline_at"]), ("", ""))
+                self.assertEqual(execution["node_id"], "historical" if writer == "sweeper" else "")
+                self.assertEqual(control.inspect_run_audit(run_id)["status"], "clean")
+
     def test_node_deadline_before_work_records_no_attempt(self):
         with TemporaryDirectory() as tmp:
             c = LocalControlPlane(Path(tmp), storage="sqlite", execution_owner="lease-owner")

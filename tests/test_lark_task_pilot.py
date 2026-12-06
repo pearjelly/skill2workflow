@@ -1,7 +1,5 @@
 import json
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from unittest import TestCase
+from tests.support.smoke import ArtifactJourneyTests
 
 from scripts.skill2workflow_testing.lark_task_pilot import (
     build_lark_task_pilot_workflow,
@@ -9,7 +7,7 @@ from scripts.skill2workflow_testing.lark_task_pilot import (
 )
 
 
-class LarkTaskPilotTests(TestCase):
+class LarkTaskPilotTests(ArtifactJourneyTests):
     def test_lark_task_pilot_workflow_builder_keeps_dry_run_default(self):
         workflow = build_lark_task_pilot_workflow()
         node = next(item for item in workflow["nodes"] if item["id"] == "create_lark_task")
@@ -46,59 +44,18 @@ class LarkTaskPilotTests(TestCase):
             build_lark_task_pilot_workflow(mode="other")
 
     def test_lark_task_pilot_runs_sales_renewal_flow_with_control_gate(self):
-        repo_root = Path(__file__).resolve().parents[1]
-
-        with TemporaryDirectory() as tmp:
-            work_dir = Path(tmp) / "lark-task-pilot"
-            result = run_lark_task_pilot(repo_root=repo_root, work_dir=work_dir, reset=True)
-
-            workflow_path = Path(result["artifacts"]["workflow"])
-            trigger_path = Path(result["artifacts"]["trigger_response"])
-            run_path = Path(result["artifacts"]["run"])
-            audit_path = Path(result["artifacts"]["audit"])
-            snapshot_path = Path(result["artifacts"]["snapshot"])
-            overlay_path = Path(result["artifacts"]["litegraph_overlay"])
-            connectors_path = Path(result["artifacts"]["connectors"])
-            self.assertTrue(workflow_path.exists())
-            self.assertTrue(trigger_path.exists())
-            self.assertTrue(run_path.exists())
-            self.assertTrue(audit_path.exists())
-            self.assertTrue(snapshot_path.exists())
-            self.assertTrue(overlay_path.exists())
-            self.assertTrue(connectors_path.exists())
-
-            workflow = json.loads(workflow_path.read_text(encoding="utf-8"))
-            run_state = json.loads(run_path.read_text(encoding="utf-8"))
-            audit_events = json.loads(audit_path.read_text(encoding="utf-8"))
-
-        self.assertTrue(result["ok"])
+        result = self.run_journey(run_lark_task_pilot, "lark-task-pilot")
+        docs = self.artifact_documents(result, "workflow", "run", "audit",
+                                       files=("trigger_response", "snapshot", "litegraph_overlay", "connectors"))
+        workflow, run_state, audit_events = docs["workflow"], docs["run"], docs["audit"]
+        self.assert_lark_dry_run(result, "workflow_lark_task_pilot", ["account_name", "due_at", "owner_open_id", "renewal_risk"])
         self.assertEqual(result["scenario"]["id"], "sales_renewal_risk_followup")
-        self.assertEqual(result["workflow_id"], "workflow_lark_task_pilot")
-        self.assertEqual(result["run_status"], "completed")
-        self.assertEqual(result["default_connector_ids"], ["manual", "http", "http_assert"])
-        self.assertEqual(result["connector_ids"], ["manual", "http", "http_assert", "lark_task"])
-
         self.assertEqual(result["gate_summary"], {"node_id": "review_renewal_risk", "resumed": True, "approved": True})
         self.assertEqual(result["trigger_summary"]["source"], "local-webhook")
         self.assertEqual(
             result["trigger_summary"]["input_keys"],
             ["account_id", "account_name", "due_at", "owner_open_id", "renewal_risk"],
         )
-
-        self.assertEqual(result["connector_summary"]["connector_id"], "lark_task")
-        self.assertEqual(result["connector_summary"]["operation"], "create_task")
-        self.assertEqual(result["connector_summary"]["mode"], "dry_run")
-        self.assertEqual(result["connector_summary"]["credential_handles"], ["lark_bot_access_token"])
-        self.assertEqual(
-            result["connector_summary"]["input_mapping_keys"],
-            ["account_name", "due_at", "owner_open_id", "renewal_risk"],
-        )
-        self.assertTrue(result["connector_summary"]["task_title_present"])
-        self.assertTrue(result["connector_summary"]["task_description_present"])
-        self.assertTrue(result["connector_summary"]["assignee_present"])
-        self.assertTrue(result["connector_summary"]["due_at_present"])
-        self.assertEqual(result["snapshot_summary"]["run_status_counts"], {"completed": 1})
-        self.assertEqual(result["snapshot_summary"]["connector_count"], 4)
 
         node_ids = [node["id"] for node in workflow["nodes"]]
         self.assertEqual(node_ids, ["start", "review_renewal_risk", "create_lark_task", "failure", "end"])

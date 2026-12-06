@@ -8,6 +8,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.parser import MAX_SKILL_FILE_BYTES, parse_skill_file, parse_skill_text
+from tests.support.file_races import mutate_on_open
 
 
 class ParserTests(TestCase):
@@ -385,17 +386,7 @@ if status != 1 or out.getvalue() or err.getvalue() != 'SKILL.md changed while be
             path.write_text("# first", encoding="utf-8")
             replacement = root / "replacement.md"
             replacement.write_text("# replacement", encoding="utf-8")
-            real_open = os.open
-            replaced = False
-
-            def replace_before_open(open_path, flags, *args, **kwargs):
-                nonlocal replaced
-                if Path(open_path) == path and not replaced:
-                    replaced = True
-                    replacement.replace(path)
-                return real_open(open_path, flags, *args, **kwargs)
-
-            with patch("os.open", side_effect=replace_before_open):
+            with mutate_on_open(path, lambda: replacement.replace(path)):
                 with self.assertRaisesRegex(ValueError, "changed while being read"):
                     parse_skill_file(path)
 

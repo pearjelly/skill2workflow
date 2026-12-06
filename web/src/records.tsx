@@ -1,5 +1,6 @@
+import type { ComponentChildren } from "preact";
 import { useMemo, useRef, useState } from "preact/hooks";
-import { indexRows, type DisplayRow, type Row } from "./record-index";
+import { indexRows, type Row } from "./record-index";
 export { text, type Row } from "./record-index";
 
 export const runColumns = ["run_id", "workflow_id", "status", "current_node"] as const;
@@ -17,35 +18,26 @@ export function Json({ data }: { data: unknown }) {
   return <pre class="studio-json">{JSON.stringify(data, null, 2)}</pre>;
 }
 
-export function RecordFilter({ label, change }: { label: string; change: (value: string) => void }) {
-  const publish = (value: string) => change(value.trim().toLowerCase());
-  return <input type="search" aria-label={label} placeholder={label}
-    onCompositionEnd={(e) => publish(e.currentTarget.value)}
-    onInput={(e) => { if (!(e as InputEvent).isComposing) publish(e.currentTarget.value); }} />;
-}
-
-export function useRecordFilter(rows: readonly Row[], columns: readonly string[]) {
-  const search = useMemo(() => indexRows(rows, columns), [rows, columns]);
+export function Records({ rows, columns, choose, filter, toolbar, scroll, children }: {
+  rows: readonly Row[]; columns: readonly string[]; choose(row: Row): void;
+  filter?: string; toolbar?: ComponentChildren; scroll?: boolean; children?: ComponentChildren;
+}) {
+  const search = useMemo(() => indexRows(rows, columns, !!filter), [rows, columns, filter]);
   const query = useRef("");
   const [, update] = useState(0);
   const entries = search(query.current);
-  function change(value: string) {
+  function change(raw: string) {
     const before = search(query.current);
-    query.current = value;
+    query.current = raw.trim().toLowerCase();
     // The uncontrolled input displays every keystroke, including refinements with the same matches.
-    if (search(value) !== before) update(revision => revision + 1);
+    if (search(query.current) !== before) update(revision => revision + 1);
   }
-  return { entries, change };
-}
-
-export function Rows({ entries, columns, choose }: {
-  entries: readonly DisplayRow[];
-  columns: readonly string[];
-  choose: (row: Row) => void;
-}) {
+  const field = filter && <input type="search" aria-label={filter} placeholder={filter}
+    onCompositionEnd={e => change(e.currentTarget.value)}
+    onInput={e => { if (!(e as InputEvent).isComposing) change(e.currentTarget.value); }} />;
   const select = useRef(choose);
   select.current = choose;
-  return useMemo(() => <table>
+  const table = useMemo(() => columns.length > 0 && <table>
     <thead><tr>{columns.map(key => <th key={key}>{key.replaceAll("_", " ")}</th>)}</tr></thead>
     <tbody>{entries.map(({ row, key, values }) =>
       <tr key={key}>{values.map((value, i) =>
@@ -53,4 +45,9 @@ export function Rows({ entries, columns, choose }: {
       )}</tr>
     )}</tbody>
   </table>, [entries, columns]);
+  return <>
+    {toolbar ? <div class="studio-viewbar">{toolbar}{field}</div> : field}
+    {children}
+    {scroll ? <div class="studio-table">{table}</div> : table}
+  </>;
 }

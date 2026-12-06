@@ -1,4 +1,5 @@
 """Small DSL fixtures shared by the CLI, HTTP ingress and executor journeys."""
+import json
 from copy import deepcopy
 from unittest.mock import patch
 
@@ -68,3 +69,56 @@ def assert_skill_http_scheme_rules(test, declaration, template, *, title):
     ir['ordered_step_details'][0]['connector']['request']['url'] = upper
     with test.assertRaisesRegex(ValueError, '^Invalid Skill step annotation$'):
         compile_ir_to_workflow(ir)
+
+
+def numbered_skill_source(section, name):
+    return (
+        f"---\nname: {name}\n---\n\n## {section}\n\n"
+        "1. Prepare output\n"
+        "2. Ask user for approval\n"
+        "3. Verify completion\n"
+    )
+
+
+def assert_numbered_skill_review(test, compiled, section, source_path):
+    from skill2workflow.compiler import validate_workflow
+
+    workflow = compiled["workflow"]
+    test.assertEqual(validate_workflow(workflow), [])
+    test.assertEqual(
+        compiled["review"],
+        {
+            "schema_version": "skill2workflow-skill-compile-review-0.1.0",
+            "ordered_step_count": 3,
+            "executable_node_count": 3,
+            "human_gate_count": 1,
+            "verification_node_count": 1,
+            "hard_gate_count": 0,
+            "notices": ["inferred_node:1:step:", "inferred_node:2:human_gate:approval", "inferred_node:3:verification:verify"],
+        },
+    )
+    nodes = workflow["nodes"][1:-2]
+    test.assertEqual(
+        [node["title"] for node in nodes],
+        ["Prepare output", "Ask user for approval", "Verify completion"],
+    )
+    test.assertEqual(
+        [node["type"] for node in nodes],
+        ["step", "human_gate", "verification"],
+    )
+    test.assertEqual(
+        [node["metadata"]["source"] for node in nodes],
+        [
+            {
+                "file": source_path,
+                "kind": "ordered_step",
+                "index": index,
+                "line": index + 6,
+                "section": section,
+                "inferred_type": ["step", "human_gate", "verification"][index - 1],
+                "matched_term": [None, "approval", "verify"][index - 1],
+            }
+            for index in range(1, 4)
+        ],
+    )
+    test.assertNotIn("Review skill guidance", json.dumps(workflow))

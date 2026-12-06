@@ -1,5 +1,4 @@
 import json
-import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -13,6 +12,7 @@ from skill2workflow.credentials import (
     StaticCredentialProvider,
     load_credential_file,
 )
+from tests.support.file_races import mutate_on_open
 
 
 class CredentialTests(TestCase):
@@ -104,20 +104,7 @@ class CredentialTests(TestCase):
             value.chmod(0o600)
             replacement.chmod(0o600)
             provider = DirectoryCredentialProvider(directory)
-            real_open = os.open
-            replaced = False
-
-            def replace_before_open(path, flags, *args, **kwargs):
-                nonlocal replaced
-                if Path(path) in (value, Path(value.name)) and not replaced:
-                    replaced = True
-                    replacement.replace(value)
-                return real_open(path, flags, *args, **kwargs)
-
-            with patch(
-                "os.open",
-                side_effect=replace_before_open,
-            ):
+            with mutate_on_open(value, lambda: replacement.replace(value), allow_basename=True):
                 with self.assertRaisesRegex(CredentialResolutionError, "not found"):
                     provider.resolve("demo_api_token")
 
@@ -198,20 +185,7 @@ class CredentialTests(TestCase):
                 json.dumps({"credentials": {"demo_api_token": "replacement-secret"}}),
                 encoding="utf-8",
             )
-            real_open = os.open
-            replaced = False
-
-            def replace_before_open(open_path, flags, *args, **kwargs):
-                nonlocal replaced
-                if Path(open_path) == path and not replaced:
-                    replaced = True
-                    replacement.replace(path)
-                return real_open(open_path, flags, *args, **kwargs)
-
-            with patch(
-                "os.open",
-                side_effect=replace_before_open,
-            ):
+            with mutate_on_open(path, lambda: replacement.replace(path)):
                 with self.assertRaisesRegex(ValueError, "changed while being read"):
                     load_credential_file(path)
 

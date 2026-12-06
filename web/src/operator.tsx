@@ -1,10 +1,9 @@
 import { ErrorNotice } from "./feedback";
 import { useAction } from "./use-action";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { downloadJson, inputRequest, message, request, reviewedJob, type WorkspaceRole } from "./client";
 
-import { auditColumns, Json, RecordFilter, RecordTabs, Rows, runColumns, text, useRecordFilter, workflowColumns, type Row } from "./records";
-import { indexRows } from "./record-index";
+import { auditColumns, Json, RecordTabs, Records, runColumns, text, workflowColumns, type Row } from "./records";
 import { useReads } from "./use-reads";
 import { Select, TextField } from "./select";
 
@@ -96,7 +95,6 @@ export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id:
   const spec = views[view];
   const { page: data, rows, busy, error, setError, older, reset } = usePages(spec.path, spec.field);
   const bounds = data?.window, bounded = bounds?.truncated || bounds?.has_more;
-  const { entries, change } = useRecordFilter(rows, spec.columns);
   useEffect(() => {
     setSelected(null);
     reset();
@@ -127,22 +125,15 @@ export function Operator({ openRun, role }: { role: WorkspaceRole; openRun: (id:
           Download support bundle
         </button>
       </div>
-      <RecordFilter label="Filter service records" change={change} />
-      <ErrorNotice error={error} />
-      {bounds && <p>{rows.length} loaded of {bounds.total}{bounded && " · bounded window"}</p>}
-      {view === "readiness" ? (
-        <div key={refresh}>
+      <Records rows={rows} columns={spec.columns} choose={choose} filter="Filter service records">
+        <ErrorNotice error={error} />
+        {bounds && <p>{rows.length} loaded of {bounds.total}{bounded && " · bounded window"}</p>}
+        {view === "readiness" && <div key={refresh}>
           <ServiceProbe path="/healthz" title="Service health" />
           <ServiceProbe path="/readyz" title="Service readiness" />
           {data && <Json data={data} />}
-        </div>
-      ) : (
-        <Rows
-          entries={entries}
-          columns={views[view].columns}
-          choose={choose}
-        />
-      )}
+        </div>}
+      </Records>
       {older && <button disabled={busy} onClick={older}>Load older records</button>}
       {data && selected && view === "versions" && (
         <Version role={role}
@@ -303,7 +294,6 @@ function Dispatches({ schedule, mayReview }: { schedule: string; mayReview: bool
       load();
     });
   }
-  const entries = useMemo(() => indexRows(rows, dispatchColumns)(""), [rows]);
   return (
     <article class="studio-operator">
       <h3>{schedule}</h3>
@@ -311,9 +301,7 @@ function Dispatches({ schedule, mayReview }: { schedule: string; mayReview: bool
         Load dispatch evidence
       </button>
       {page && (
-        <Rows
-          entries={entries}
-          columns={dispatchColumns}
+        <Records rows={rows} columns={dispatchColumns}
           choose={(r) => {
             setSelected(r);
             setConfirm(false);

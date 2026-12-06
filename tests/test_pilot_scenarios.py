@@ -1,23 +1,13 @@
 import json
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from unittest import TestCase
+from tests.support.smoke import ArtifactJourneyTests
 
 from scripts.skill2workflow_testing.pilot_scenarios import run_pilot_scenario_pack
 
 
-class PilotScenarioPackTests(TestCase):
+class PilotScenarioPackTests(ArtifactJourneyTests):
     def test_pilot_scenario_pack_runs_multiple_local_scenarios(self):
-        repo_root = Path(__file__).resolve().parents[1]
-
-        with TemporaryDirectory() as tmp:
-            work_dir = Path(tmp) / "pilot-pack"
-            result = run_pilot_scenario_pack(repo_root=repo_root, work_dir=work_dir, reset=True)
-
-            index_path = Path(result["artifacts"]["index"])
-            self.assertTrue(index_path.exists())
-            pack_index = json.loads(index_path.read_text(encoding="utf-8"))
-
+        result = self.run_journey(run_pilot_scenario_pack, "pilot-pack")
+        pack_index = self.artifact_documents(result, "index")["index"]
         self.assertTrue(result["ok"])
         self.assertEqual(result["scenario_count"], 3)
         self.assertEqual(

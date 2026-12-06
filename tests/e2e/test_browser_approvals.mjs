@@ -275,6 +275,23 @@ try {
   await observer.keyboard.press("Enter");
   await observer.locator("pre").filter({hasText: '"run_id": "run_42"'}).waitFor();
 
+  // Refining the table must leave the selected record's separate detail projection alone.
+  await observer.evaluate(() => {
+    const original = JSON.stringify;
+    let projections = 0;
+    JSON.stringify = function (value, ...args) {
+      if (value?.run_id === "run_42") projections++;
+      return original.call(this, value, ...args);
+    };
+    window.finishRecordProbe = () => { JSON.stringify = original; return projections; };
+  });
+  for (const [value, count] of [["run_4",11], ["run_42",1], ["",400]]) {
+    await search.fill(value);
+    await observer.waitForFunction(n => document.querySelector("tbody")?.rows.length === n, count);
+  }
+  assert.equal(await observer.evaluate(() => window.finishRecordProbe()), 0, "filter re-serialized the selected record");
+  await observer.locator("pre").filter({hasText: '"run_id": "run_42"'}).waitFor();
+
   // A late file read must not replace a newer import or clear its error.
   await observer.evaluate(() => {
     const parse = JSON.parse;

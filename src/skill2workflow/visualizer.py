@@ -76,7 +76,15 @@ def workflow_to_litegraph(
         "source_workflow": copy.deepcopy(workflow),
     }
     if isinstance(run_state, dict):
-        extra["run_overlay"] = _run_overlay_summary(run_state, overlay_by_node)
+        # The exported nodes hold their own copies. The summary owns this fresh projection.
+        extra["run_overlay"] = {
+            "run_id": str(run_state.get("run_id", "")),
+            "status": str(run_state.get("status", "")),
+            "current_node": str(run_state.get("current_node", "")),
+            "trigger": _compact_trigger(run_state),
+            "node_count": len(overlay_by_node),
+            "nodes": overlay_by_node,
+        }
 
     return {
         "version": LITEGRAPH_FORMAT_VERSION,
@@ -225,22 +233,6 @@ def _overlay_string(value: object, limit: int = 256) -> str:
     if not isinstance(value, str):
         return ""
     return value[:limit]
-
-
-def _run_overlay_summary(
-    run_state: Optional[RunState],
-    overlay_by_node: Dict[str, Dict[str, object]],
-) -> Dict[str, object]:
-    if not isinstance(run_state, dict):
-        return {}
-    return {
-        "run_id": str(run_state.get("run_id", "")),
-        "status": str(run_state.get("status", "")),
-        "current_node": str(run_state.get("current_node", "")),
-        "trigger": _compact_trigger(run_state),
-        "node_count": len(overlay_by_node),
-        "nodes": copy.deepcopy(overlay_by_node),
-    }
 
 
 def _compact_trigger(run_state: RunState) -> Dict[str, object]:

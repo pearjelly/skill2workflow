@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import sqlite3
-import shutil
 from contextlib import closing
 from pathlib import Path
 from typing import Dict
@@ -12,7 +11,7 @@ from .security.safe_io import existing_directory, new_output_path
 from ._directory_publish import publish_directory, staged_directory
 from .backup import (
     _create_state_backup,
-    create_state_backup,
+    _validate_runtime_state,
     inspect_state_backup_readiness,
     restore_state_backup,
 )
@@ -94,14 +93,10 @@ def upgrade_state(
         )
         if backup_summary["state_layout_version"] != plan["source_layout_version"]:
             raise ValueError("source layout changed during state upgrade")
-        verification_backup = staging_root / "verification-backup"
         split = staging_root / "split"
         restore_state_backup(backup, split)
         _merge_split_state(split, upgraded)
-        current_backup = create_state_backup(upgraded, verification_backup)
-        if current_backup["state_layout_version"] != CURRENT_STATE_LAYOUT_VERSION:
-            raise ValueError("upgraded state did not reach the current layout")
-        shutil.rmtree(verification_backup)
+        _validate_runtime_state(upgraded, expected_layout=CURRENT_STATE_LAYOUT_VERSION)
         publish_directory(upgraded, output, "upgrade output directory")
     return {
         "schema_version": UPGRADE_EVIDENCE_SCHEMA_VERSION,

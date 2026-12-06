@@ -9,11 +9,12 @@ from unittest.mock import patch
 from scripts.skill2workflow_testing.external_connector_smoke import _external_connector_workflow
 from scripts.skill2workflow_testing.service import approval_workflow, linear_workflow
 from skill2workflow.cli import MAX_CLI_JSON_DOCUMENT_BYTES, main
-from skill2workflow.compiler import validate_workflow
 from skill2workflow.schedules import RecurringScheduleStore
 from skill2workflow.state_layout import STATE_LAYOUT_MARKER
 from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES
-from tests.support.workflows import bearer_header, mapped_customer_workflow, tool_workflow
+from tests.support.workflows import (
+    assert_numbered_skill_review, bearer_header, mapped_customer_workflow, numbered_skill_source, tool_workflow,
+)
 from tests.support.http import ConnectorPeer, authenticated_peer, json_peer
 from tests.support.cli import invoke_cli
 from tests.support.service_reports import (
@@ -259,55 +260,9 @@ class CliTests(StateWorkspaceTestCase):
         for section in ("Workflow", "Steps"):
             with self.subTest(section=section), TemporaryDirectory() as temporary:
                 skill = Path(temporary) / "SKILL.md"
-                skill.write_text(
-                    "---\nname: cli-process\n---\n\n"
-                    f"## {section}\n\n"
-                    "1. Prepare output\n"
-                    "2. Ask user for approval\n"
-                    "3. Verify completion\n",
-                    encoding="utf-8",
-                )
+                skill.write_text(numbered_skill_source(section, "cli-process"), encoding="utf-8")
                 reply = self.assert_cli("compile", skill, "--review")
-                compiled = json.loads(reply.stdout)
-                workflow = compiled["workflow"]
-                self.assertEqual(validate_workflow(workflow), [])
-                self.assertEqual(
-                    compiled["review"],
-                    {
-                        "schema_version": "skill2workflow-skill-compile-review-0.1.0",
-                        "ordered_step_count": 3,
-                        "executable_node_count": 3,
-                        "human_gate_count": 1,
-                        "verification_node_count": 1,
-                        "hard_gate_count": 0,
-                        "notices": ["inferred_node:1:step:", "inferred_node:2:human_gate:approval", "inferred_node:3:verification:verify"],
-                    },
-                )
-                nodes = workflow["nodes"][1:-2]
-                self.assertEqual(
-                    [node["title"] for node in nodes],
-                    ["Prepare output", "Ask user for approval", "Verify completion"],
-                )
-                self.assertEqual(
-                    [node["type"] for node in nodes],
-                    ["step", "human_gate", "verification"],
-                )
-                self.assertEqual(
-                    [node["metadata"]["source"] for node in nodes],
-                    [
-                        {
-                            "file": str(skill),
-                            "kind": "ordered_step",
-                            "index": index,
-                            "line": index + 6,
-                            "section": section,
-                            "inferred_type": ["step", "human_gate", "verification"][index - 1],
-                            "matched_term": [None, "approval", "verify"][index - 1],
-                        }
-                        for index in range(1, 4)
-                    ],
-                )
-                self.assertNotIn("Review skill guidance", json.dumps(workflow))
+                assert_numbered_skill_review(self, json.loads(reply.stdout), section, str(skill))
 
     def test_compile_rejects_ambiguous_process_sections_without_writing_output(self):
         skill = self.root / "SKILL.md"

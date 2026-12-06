@@ -12,10 +12,10 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.backup import create_state_backup, restore_state_backup, verify_state_backup
-from skill2workflow.backup import _verify_backup_directory
+from skill2workflow.backup import _backup_database, _validate_runtime_state
 from skill2workflow._directory_publish import publish_directory
 from skill2workflow.control_plane import LocalControlPlane
-from skill2workflow.migration import inspect_state_upgrade, upgrade_state
+from skill2workflow.migration import _merge_split_state, inspect_state_upgrade, upgrade_state
 from skill2workflow.state_layout import (
     CURRENT_STATE_LAYOUT_VERSION,
     LEGACY_STATE_LAYOUT_VERSION,
@@ -28,6 +28,8 @@ from skill2workflow.state_layout import (
     mark_service_state_initialized,
     validate_current_state_marker,
 )
+
+from tests.support.file_races import mutate_on_open
 
 
 class StateMigrationTests(TestCase):
@@ -213,16 +215,16 @@ class StateMigrationTests(TestCase):
             inodes = []
 
             def concurrent_publish(stage, destination, label):
+                validate.assert_called_once_with(stage, expected_layout=CURRENT_STATE_LAYOUT_VERSION)
                 output.mkdir()
                 inodes.append(output.stat().st_ino)
                 publish_directory(stage, destination, label)
 
-            with patch("skill2workflow.backup._verify_backup_directory", wraps=_verify_backup_directory) as scans, \
+            with patch("skill2workflow.migration._validate_runtime_state", wraps=_validate_runtime_state) as validate, \
                     patch("skill2workflow.migration.publish_directory", concurrent_publish):
                 with self.assertRaisesRegex(ValueError, "upgrade output directory must not already exist"):
                     upgrade_state(source, output, backup)
 
-            self.assertEqual(scans.call_count, 3)  # Both verified snapshots plus restore admission.
             self.assertEqual(inodes, [output.stat().st_ino])
             self.assertEqual(list(output.iterdir()), [])
             self.assertEqual(set(root.iterdir()), {source, output, backup})
@@ -317,8 +319,10 @@ class StateMigrationTests(TestCase):
             backup = root / "pre-upgrade-backup"
 
             plan = inspect_state_upgrade(source)
-            result = upgrade_state(source, output, backup)
+            with patch("skill2workflow.backup._backup_database", wraps=_backup_database) as copy_database:
+                result = upgrade_state(source, output, backup)
 
+            self.assertEqual([call.args[0].parent for call in copy_database.call_args_list], [source.resolve()] * 3)
             self.assertEqual(plan["status"], "upgrade_required")
             self.assertEqual(plan["source_layout_version"], LEGACY_STATE_LAYOUT_VERSION)
             self.assertEqual(plan["target_layout_version"], CURRENT_STATE_LAYOUT_VERSION)
@@ -442,25 +446,13 @@ class StateMigrationTests(TestCase):
             replacement = root / "replacement.json"
             replacement.write_bytes(marker_path.read_bytes())
             replacement.chmod(0o600)
-            real_open = os.open
-            swapped = False
+            def swap_to_symlink():
+                marker_path.unlink()
+                marker_path.symlink_to(replacement)
 
-            def swap_before_open(path, flags, *args):
-                nonlocal swapped
-                if Path(path) == marker_path and not swapped:
-                    swapped = True
-                    marker_path.unlink()
-                    marker_path.symlink_to(replacement)
-                return real_open(path, flags, *args)
-
-            with patch(
-                "skill2workflow.state_layout.os.open",
-                side_effect=swap_before_open,
-            ):
+            with mutate_on_open(marker_path, swap_to_symlink):
                 with self.assertRaisesRegex(ValueError, "opened safely"):
                     validate_current_state_marker(state_dir)
-
-        self.assertTrue(swapped)
 
     def test_marker_read_rejects_regular_file_identity_replacement(self):
         with TemporaryDirectory() as tmp:
@@ -471,24 +463,9 @@ class StateMigrationTests(TestCase):
             replacement = root / "replacement.json"
             replacement.write_bytes(marker_path.read_bytes())
             replacement.chmod(0o600)
-            real_open = os.open
-            swapped = False
-
-            def replace_before_open(path, flags, *args):
-                nonlocal swapped
-                if Path(path) == marker_path and not swapped:
-                    swapped = True
-                    os.replace(replacement, marker_path)
-                return real_open(path, flags, *args)
-
-            with patch(
-                "skill2workflow.state_layout.os.open",
-                side_effect=replace_before_open,
-            ):
+            with mutate_on_open(marker_path, lambda: replacement.replace(marker_path)):
                 with self.assertRaisesRegex(ValueError, "opened safely"):
                     validate_current_state_marker(state_dir)
-
-        self.assertTrue(swapped)
 
     def test_marker_read_rejects_oversized_document_before_json_decode(self):
         with TemporaryDirectory() as tmp:
@@ -531,6 +508,32 @@ class StateMigrationTests(TestCase):
             self.assertFalse(output.exists())
             self.assertTrue(backup.exists())
 
+    def test_upgrade_verifies_merged_database_and_artifact_before_publishing(self):
+        for corruption in ("audit", "artifact"):
+            with self.subTest(corruption=corruption), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                source, output, backup = (root / name for name in ("legacy", "new", "rollback"))
+                _populate_state(source, split=True)
+                before = _database_bytes(source)
+
+                def corrupt_merged_state(split, merged, corruption=corruption):
+                    _merge_split_state(split, merged)
+                    with closing(sqlite3.connect(merged / "state.sqlite3")) as db, db:
+                        if corruption == "audit":
+                            db.execute("update audit_events set digest = ''")
+                        else:
+                            artifact = db.execute("select artifact from workflow_versions").fetchone()[0]
+                            (merged / artifact).write_text("{}")
+
+                error = "audit integrity" if corruption == "audit" else "artifact checksum"
+                with patch("skill2workflow.migration._merge_split_state", side_effect=corrupt_merged_state):
+                    with self.assertRaisesRegex(ValueError, error):
+                        upgrade_state(source, output, backup)
+
+                self.assertFalse(output.exists())
+                self.assertEqual(_database_bytes(source), before)
+                self.assertEqual(verify_state_backup(backup)["status"], "valid")
+
     def test_upgrade_rechecks_source_layout_at_backup_boundary(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -566,7 +569,7 @@ class StateMigrationTests(TestCase):
                 return real_rmtree(path, *args, **kwargs)
 
             with patch(
-                "skill2workflow.migration.shutil.rmtree",
+                "skill2workflow._directory_publish.shutil.rmtree",
                 side_effect=fail_only_after_publish,
             ):
                 result = upgrade_state(source, output, backup)

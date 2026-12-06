@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
 import type { Snapshot } from "./client";
 
-import { auditColumns, Json, RecordFilter, RecordTabs, Rows, runColumns, text, useRecordFilter, workflowColumns, type Row } from "./records";
+import { auditColumns, Json, RecordTabs, Records, runColumns, text, workflowColumns, type Row } from "./records";
 const views = {
   runs: { title: "Runs", columns: runColumns },
   workflows: { title: "Registry", columns: workflowColumns },
@@ -54,7 +54,6 @@ export function SnapshotRecords({
   const {columns} = views[tab],
     records = snapshot[tab],
     bounds = snapshot.window?.[tab];
-  const { entries, change } = useRecordFilter(records, columns);
   const summary = useMemo(() => JSON.stringify(
     { summary: snapshot.summary, insights: snapshot.operator_insights }, null, 2,
   ), [snapshot]);
@@ -68,25 +67,15 @@ export function SnapshotRecords({
           </div>
         ))}
       </dl>
-      <div class="studio-viewbar">
-        <RecordTabs views={views} value={tab} change={setTab} />
-        <RecordFilter label="Filter records" change={change} />
-      </div>
-      <details>
-        <summary>Summary and operator insights</summary>
-        <pre class="studio-json">
-          {summary}
-        </pre>
-      </details>
-      {bounds && (
-        <p>
-          {bounds.returned} shown of {bounds.total}
-        </p>
-      )}
-      <div class="studio-table">
-        <Rows entries={entries} columns={columns}
-          choose={(row) => tab === "runs" && openRun ? openRun(text(row, "run_id")) : setSelected(row)} />
-      </div>
+      <Records rows={records} columns={columns} filter="Filter records" scroll
+        toolbar={<RecordTabs views={views} value={tab} change={setTab} />}
+        choose={row => tab === "runs" && openRun ? openRun(text(row, "run_id")) : setSelected(row)}>
+        <details>
+          <summary>Summary and operator insights</summary>
+          <pre class="studio-json">{summary}</pre>
+        </details>
+        {bounds && <p>{bounds.returned} shown of {bounds.total}</p>}
+      </Records>
       {selected && <Json data={selected} />}
     </section>
   );

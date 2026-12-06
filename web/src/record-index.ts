@@ -7,14 +7,13 @@ export function text(row: Row, key: string) {
   return Array.isArray(value) ? value.join(", ") : String(value ?? "");
 }
 
-export function indexRows(rows: readonly Row[], columns: readonly string[]) {
-  const entries = rows.map((row, key) => {
-    const values = columns.map(column => text(row, column));
-    return { row, key, values, search: values.map(value => value.toLowerCase()) };
-  });
+export function indexRows(rows: readonly Row[], columns: readonly string[], searchable = true) {
+  const entries = rows.map((row, key) => ({ row, key, values: columns.map(column => text(row, column)) }));
+  if (!searchable) return () => entries;
+  const terms = entries.map(entry => entry.values.map(value => value.toLowerCase()));
   // Identifiers, versions and statuses often share a prefix across an entire page.
-  const common = [...(entries[0]?.search ?? [])];
-  for (const { search } of entries) {
+  const common = [...(terms[0] ?? [])];
+  for (const search of terms) {
     for (let i = 0; i < common.length; i++) {
       const prefix = common[i];
       if (prefix && !search[i].startsWith(prefix)) {
@@ -33,7 +32,7 @@ export function indexRows(rows: readonly Row[], columns: readonly string[]) {
     } else {
       // Adding characters can only remove matches. A paste or deletion may add them.
       const candidates = query.startsWith(previous) ? result : entries;
-      const matches = candidates.filter(entry => entry.search.some(value => value.includes(query)));
+      const matches = candidates.filter(entry => terms[entry.key].some(value => value.includes(query)));
       if (matches.length === candidates.length) result = candidates;
       else result = matches.length ? matches : empty;
     }

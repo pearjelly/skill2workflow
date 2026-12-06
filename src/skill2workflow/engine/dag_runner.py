@@ -109,12 +109,7 @@ async def _drain(worker_count, consume, pool):
 
 
 def fail(executor, state, code):
-    state.update(status="failed", error_code=code, error=code.replace("_", " "))
-    executor._clear_execution_window(state)
-    executor._clear_workflow_window(state)
-    executor._event(state, "run_failed", state["current_node"], {"error_code": code})
-    executor._save(state)
-    return state
+    return executor._fail_run(state, state["current_node"], code, code.replace("_", " "))
 
 
 def execute_group(executor, state, node):

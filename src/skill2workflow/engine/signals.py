@@ -1,6 +1,7 @@
 """Transactionally record one authenticated vote against a particular gate visit."""
 import json
 
+from .._deadlines import ACTIVE_CLOCK, NODE_CLOCK, clear_clocks
 from ..domain.api import GateVote, RunApproval, TopologyNode
 from .._json_values import json_equal
 from ..input_schema import validate_trigger_input
@@ -158,7 +159,7 @@ def suspend(executor, state, node, *, retry_ms=None):
     state["execution"]["wait"] = wait
     state["status"] = "waiting"
     if retry_ms is None:
-        executor._clear_execution_window(state)
+        clear_clocks(state, ACTIVE_CLOCK, NODE_CLOCK)
     executor._event(state, "signal_waiting" if node["type"] == "wait_signal" else "timer_waiting", node["id"], wait)
     executor._save(state)
     return state
