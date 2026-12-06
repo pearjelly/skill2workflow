@@ -9,7 +9,7 @@ from collections import deque
 from contextlib import closing, contextmanager
 from functools import cached_property, lru_cache
 from pathlib import Path
-from weakref import WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary
 
 
 _AFFECTED_SOURCE_ID = (
@@ -164,7 +164,6 @@ class _RuntimeHandle:
             self.db.execute("pragma synchronous=normal")
             self.db.execute("pragma foreign_keys=on")
             self.db.execute("pragma cache_size=-32000")
-            self.pid = os.getpid()
             info = path.stat()
             self.identity = info.st_dev, info.st_ino
         except BaseException:
@@ -178,12 +177,23 @@ class _RuntimeHandle:
             db.close()
 
 
+class _ThreadHandles:
+    """Track idle and checked-out connections without keeping exited threads alive."""
+
+    def __init__(self):
+        self.pid = os.getpid()
+        self.lock = threading.Lock()
+        self.local = threading.local()
+        self.handles = WeakSet()
+
+
 class SQLiteRuntimeConnections:
     """Keep at most one idle writer per store/thread, outside any transaction."""
 
     def __init__(self, path: Path):
         self.path = path
-        self._local = threading.local()
+        self._filename = os.fspath(path)
+        self._threads = _ThreadHandles()
         self._writer = os.getpid(), threading.RLock()
 
     def begin_write(self, db, cleanup):
@@ -209,9 +219,21 @@ class SQLiteRuntimeConnections:
         finally:
             db.execute(f"pragma busy_timeout={timeout_ms}")
 
+    def _thread_handles(self):
+        # A child must not wait on a lock held by a vanished parent thread.
+        if self._threads.pid != os.getpid():
+            self._threads = _ThreadHandles()
+        return self._threads
+
     def close(self):
-        """Drop handles for all threads; active context managers finish their own handle."""
-        self._local = threading.local()
+        """Close idle connections now; outstanding borrowers close on return."""
+        threads = self._thread_handles()
+        with threads.lock:
+            idle = [handle for handle in threads.handles if not handle.in_use]
+            threads.handles.clear()
+            threads.local = threading.local()
+        for handle in idle:
+            handle.db.close()
 
     @contextmanager
     def connection(self):
@@ -223,28 +245,40 @@ class SQLiteRuntimeConnections:
                 with closing(handle.db), handle.db:
                     yield handle.db
             return
-        local = self._local
-        handle = getattr(local, "handle", None)
-        if handle is not None:
-            try:
-                info = self.path.stat()
-                current = (info.st_dev, info.st_ino) == handle.identity
-            except FileNotFoundError:
-                current = False
-            if not current or handle.pid != os.getpid():
-                local.handle = handle = None
-        if handle is None:
-            local.handle = handle = _RuntimeHandle(self.path)
-        del local
-        if handle.in_use:
-            # A nested call must neither commit nor roll back its caller.
-            nested = _RuntimeHandle(self.path)
-            with closing(nested.db), nested.db:
-                yield nested.db
-            return
-        handle.in_use = True
+        threads = self._thread_handles()
+        with threads.lock:
+            local = threads.local
+            handle = getattr(local, "handle", None)
+            if handle is not None:
+                try:
+                    info = os.stat(self._filename)
+                    current = (info.st_dev, info.st_ino) == handle.identity
+                except FileNotFoundError:
+                    current = False
+                if not current:
+                    threads.handles.discard(handle)
+                    if not handle.in_use:
+                        handle.db.close()
+                    local.handle = handle = None
+            nested = handle is not None and handle.in_use
+            if handle is not None and not nested:
+                handle.in_use = True
+
+        if handle is None or nested:
+            # Opening SQLite can wait for an external writer. Other borrowers
+            # must still be able to return their handles or shut the pool down.
+            handle = _RuntimeHandle(self.path)
+            handle.in_use = True
+            with threads.lock:
+                if local is threads.local and not nested:
+                    local.handle = handle
+                    threads.handles.add(handle)
         try:
             with handle.db:
                 yield handle.db
         finally:
-            handle.in_use = False
+            with threads.lock:
+                handle.in_use = False
+                retired = handle not in threads.handles
+            if retired:
+                handle.db.close()

@@ -181,6 +181,28 @@ class SQLiteRuntimeTests(TestCase):
                         self.assertEqual(len(attempts), 1)
                 pool.close()
 
+    def test_close_releases_a_handle_retained_by_a_failed_commit_traceback(self):
+        from skill2workflow._sqlite_access import SQLiteRuntimeConnections
+        with TemporaryDirectory() as directory:
+            pool = SQLiteRuntimeConnections(Path(directory) / "state.sqlite3")
+            try:
+                with pool.connection() as db:
+                    db.execute("create table parent(id integer primary key)")
+                    db.execute("create table child(pid references parent(id) deferrable initially deferred)")
+                    db.execute("insert into child values (1)")
+            except sqlite3.IntegrityError as exc:
+                failure = exc
+            else:
+                self.fail("the deferred foreign key must fail at commit")
+
+            self.assertIsNotNone(failure.__traceback__)
+            pool.close()
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.execute("select 1")
+            with pool.connection() as reopened:
+                self.assertEqual(reopened.execute("select count(*) from child").fetchone(), (0,))
+            pool.close()
+
     def test_pool_release_closes_idle_connections_on_other_live_threads(self):
         with TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as worker:
             store = SqliteRunStore(Path(directory))

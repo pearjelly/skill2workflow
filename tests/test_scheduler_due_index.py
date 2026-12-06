@@ -8,11 +8,30 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.service import ServiceScheduleLoop
-from skill2workflow.schedules import RecurringScheduleDispatcher, SchedulerLeaseError
+from skill2workflow.schedules import RecurringScheduleDispatcher, SchedulerLeaseError, _normalize_timestamp
 from tests.test_recurring_schedules import _recurring_definition
 
 
 class SchedulerDueIndexTests(TestCase):
+    def test_due_index_utc_keys_validate_dates_and_truncate_fractional_seconds(self):
+        from datetime import datetime
+        for text in ("2028-02-29T00:00:00Z", "2028-02-29T00:00:00+00:00",
+                     "2028-02-29T05:30:00.999999+05:30", "2028-02-28T21:00:00-03:00",
+                     "2028-02-29 00:00:00.800", "2028-02-29"):
+            with self.subTest(text=text):
+                self.assertEqual(_normalize_timestamp(text, "now"), "2028-02-29T00:00:00+00:00")
+        for invalid in ("2027-02-29T00:00:00Z", "2028-02-29T25:00:00+00:00", ""):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "^now must be an ISO-8601 timestamp"):
+                _normalize_timestamp(invalid, "now")
+        end_of_day = "2028-02-29T24:00:00+00:00"
+        try:
+            expected = datetime.fromisoformat(end_of_day)
+        except ValueError:
+            with self.assertRaises(ValueError):
+                _normalize_timestamp(end_of_day, "now")
+        else:
+            self.assertEqual(_normalize_timestamp(end_of_day, "now"), expected.isoformat())
+
     def test_idle_claim_checks_lease_without_loading_inputs_or_taking_writer(self):
         with TemporaryDirectory() as tmp:
             dispatcher = RecurringScheduleDispatcher(Path(tmp))

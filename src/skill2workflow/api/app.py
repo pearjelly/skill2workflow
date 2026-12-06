@@ -103,10 +103,10 @@ def create_app(runtime=None):
                     paths = app.state.access.config.workspaces[tenant_id]
                     config = paths.service_config(runtime.config, tenant_id)
                     workspace = service.RuntimeService(config, event_logger=runtime.event_logger)
-                    stack.callback(workspace.close_storage)
+                    stack.enter_context(service.cleanup_on_exit(workspace.close_storage))
                     workspace._server.server_close()
+                    stack.enter_context(service.cleanup_on_exit(workspace.scheduler.stop))
                     workspace.scheduler.start()
-                    stack.callback(workspace.scheduler.stop)
                     workspace._status = "ready"
                 pool = WorkerPool(workspace.control_plane, workers=workspace.config.worker_concurrency,
                                   guard_factory=None if workspace.backend else workspace.scheduler.capture_execution_guard)
@@ -258,7 +258,6 @@ def serve_asgi(runtime, ready_callback):
     import uvicorn
 
     reader, writer = socket.socketpair()
-    reader.setblocking(False)
 
     class Server(uvicorn.Server):
         callback_error = None
@@ -287,10 +286,11 @@ def serve_asgi(runtime, ready_callback):
                     return
             await asyncio.get_running_loop().sock_recv(reader, 1)
 
-    config = uvicorn.Config(create_app(runtime), lifespan="on", access_log=False, log_config=None,
-                            proxy_headers=False, server_header=False, ws="none")
     try:
         with reader, writer:
+            reader.setblocking(False)
+            config = uvicorn.Config(create_app(runtime), lifespan="on", access_log=False, log_config=None,
+                                    proxy_headers=False, server_header=False, ws="none")
             server = Server(config)
             asyncio.run(server.serve(sockets=[runtime._server.socket]))
             if server.callback_error is not None:

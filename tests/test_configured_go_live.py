@@ -1,9 +1,9 @@
 import json
-import socket
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,15 +25,24 @@ from skill2workflow.service import RuntimeService, load_service_config, mark_ser
 from skill2workflow.service_bootstrap import initialize_service_workspace
 from skill2workflow.service_client import ServiceActionError, fetch_workspace_operational_readiness
 from tests.test_approval_review import _invoke
-from tests.test_http_json_admission import _runtime
+from tests.support.runtime import serving_address as _runtime
 from tests.test_service import AUTH_TOKEN, _get_json, _post_json, _service_config, _workflow
 
 
+@contextmanager
+def _configured_runtime(config_path, *client_config_paths):
+    # Advertise the port allocated to the live listener in every workspace being compared.
+    config = load_service_config(config_path)
+    with _runtime(replace(config, port=0)) as address:
+        for path in (config_path, *client_config_paths):
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload["service"]["port"] = address[1]
+            path.write_text(json.dumps(payload), encoding="utf-8")
+        yield address
+
+
 def _audit_gate_fixture(root):
-    with socket.socket() as reservation:
-        reservation.bind(("127.0.0.1", 0))
-        port = reservation.getsockname()[1]
-    initialized = initialize_service_workspace(root / "workspace", port=port)
+    initialized = initialize_service_workspace(root / "workspace", port=0)
     path = Path(initialized["config_file"])
     config = load_service_config(path)
     control = LocalControlPlane(config.state_dir, storage="sqlite")
@@ -53,11 +62,11 @@ def _readiness_fixture(root):
 class ConfiguredGoLiveTests(TestCase):
     def test_dispatch_hold_gate_checks_loaded_process_not_just_the_edited_config(self):
         with TemporaryDirectory(prefix="private-dispatch-hold-") as tmp:
-            path, config, control, _ = _audit_gate_fixture(Path(tmp))
+            path, _, control, _ = _audit_gate_fixture(Path(tmp))
             base = ["service-go-live-check", "--config", str(path), "--configured-instance"]
             strict = base + ["--require-recurring-dispatch-held", "--require-clean-run-audit"]
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            with _runtime(config):
+            with _configured_runtime(path):
+                payload = json.loads(path.read_text(encoding="utf-8"))
                 payload["runtime"]["recurring_dispatch_enabled"] = False
                 path.write_text(json.dumps(payload), encoding="utf-8")
                 before = control.list_audit_events()
@@ -77,13 +86,14 @@ class ConfiguredGoLiveTests(TestCase):
                 self.assertIn("FAIL  Recurring dispatch hold", text)
                 self.assertIn("restart", text)
                 self.assertEqual(control.list_audit_events(), before)
-            with _runtime(load_service_config(path)):
+            with _configured_runtime(path):
                 code, output, errors = _invoke(strict)
                 self.assertEqual((code, errors), (0, ""))
                 report = json.loads(output)
                 self.assertEqual(report["recurring_dispatch"], {"status": "held"})
                 self.assertEqual(report["run_audit"]["status"], "clean")
                 self.assertEqual(report["configured_instance"], {"status": "matched"})
+                payload = json.loads(path.read_text(encoding="utf-8"))
                 payload["runtime"]["recurring_dispatch_enabled"] = True
                 path.write_text(json.dumps(payload), encoding="utf-8")
                 with patch("skill2workflow.go_live.fetch_service_probe") as probe:
@@ -142,13 +152,13 @@ class ConfiguredGoLiveTests(TestCase):
 
     def test_dispatch_hold_gate_rejects_unsupported_services_without_fallback(self):
         with TemporaryDirectory(prefix="private-hold-gate-") as tmp:
-            path, config, _, _ = _audit_gate_fixture(Path(tmp))
+            path, _, _, _ = _audit_gate_fixture(Path(tmp))
             payload = json.loads(path.read_text(encoding="utf-8"))
             payload["runtime"]["recurring_dispatch_enabled"] = False
             path.write_text(json.dumps(payload), encoding="utf-8")
             args = ["service-go-live-check", "--config", str(path), "--configured-instance",
                     "--require-recurring-dispatch-held"]
-            with _runtime(load_service_config(path)), \
+            with _configured_runtime(path), \
                     patch("skill2workflow.service_client._post_json",
                           side_effect=ServiceActionError("private-transport-canary", status_code=400)) as request:
                 code, output, errors = _invoke(args)
@@ -179,10 +189,10 @@ class ConfiguredGoLiveTests(TestCase):
 
     def test_run_audit_gate_is_opt_in_and_blocks_a_valid_chain_with_missing_events(self):
         with TemporaryDirectory(prefix="private-go-live-audit-") as tmp:
-            path, config, control, run = _audit_gate_fixture(Path(tmp))
+            path, _, control, run = _audit_gate_fixture(Path(tmp))
             base = ["service-go-live-check", "--config", str(path), "--configured-instance"]
             strict = base + ["--require-clean-run-audit"]
-            with _runtime(config):
+            with _configured_runtime(path):
                 code, output, errors = _invoke(strict)
                 self.assertEqual((code, errors), (0, ""))
                 self.assertEqual(json.loads(output)["run_audit"],
@@ -220,7 +230,7 @@ class ConfiguredGoLiveTests(TestCase):
             with closing(sqlite3.connect(database)) as setup:
                 self.assertEqual(setup.execute("pragma journal_mode=wal").fetchone(), ("wal",))
             args = ["service-go-live-check", "--config", str(path), "--configured-instance", "--require-clean-run-audit"]
-            with _runtime(config):
+            with _configured_runtime(path):
                 with patch.object(run_audit_scan, "MAX_LIVE_RUN_AUDIT_BATCHES", 1):
                     code, output, errors = _invoke(args)
                 self.assertEqual((code, errors), (1, ""))
@@ -259,7 +269,7 @@ class ConfiguredGoLiveTests(TestCase):
 
     def test_run_audit_gate_requires_workspace_match_and_reports_interrupt_without_a_pass(self):
         with TemporaryDirectory() as tmp:
-            path, config, _, _ = _audit_gate_fixture(Path(tmp))
+            path, _, _, _ = _audit_gate_fixture(Path(tmp))
             base = ["service-go-live-check", "--config", str(path), "--require-clean-run-audit"]
             output, errors = StringIO(), StringIO()
             with patch("skill2workflow.go_live.fetch_service_probe") as probe, \
@@ -269,7 +279,7 @@ class ConfiguredGoLiveTests(TestCase):
             self.assertIn("--require-clean-run-audit requires --configured-instance", errors.getvalue())
             probe.assert_not_called()
             args = base + ["--configured-instance"]
-            with _runtime(config):
+            with _configured_runtime(path):
                 with patch("skill2workflow.go_live.fetch_workspace_operational_readiness",
                            side_effect=ServiceActionError(status_code=412)), \
                         patch("skill2workflow.go_live.scan_live_run_audit", create=True) as scan:
@@ -284,21 +294,18 @@ class ConfiguredGoLiveTests(TestCase):
     def test_go_live_never_passes_an_authenticated_contradictory_report(self):
         with TemporaryDirectory(prefix='private-readiness-') as tmp:
             root = Path(tmp)
-            with socket.socket() as reservation:
-                reservation.bind(('127.0.0.1', 0))
-                port = reservation.getsockname()[1]
-            initialized = initialize_service_workspace(root / 'workspace', port=port)
+            initialized = initialize_service_workspace(root / 'workspace', port=0)
             config_path = Path(initialized['config_file'])
             config = load_service_config(config_path)
             base = ['service-go-live-check', '--config', str(config_path)]
-            explicit = ['--service-url', f'http://127.0.0.1:{port}', '--auth-token-file', str(config.auth_token_file)]
 
             def contradictory(service):
                 report = build_operational_readiness_report(service)
                 report['checks']['audit_integrity']['status'] = 'invalid'
                 return report
 
-            with _runtime(config):
+            with _configured_runtime(config_path) as (_, port):
+                explicit = ['--service-url', f'http://127.0.0.1:{port}', '--auth-token-file', str(config.auth_token_file)]
                 self.assertEqual(_invoke(base + ['--configured-instance'])[0], 0)
                 with patch('skill2workflow.service.build_operational_readiness_report', side_effect=contradictory):
                     for args in (explicit, ['--configured-instance']):
@@ -443,10 +450,7 @@ class ConfiguredGoLiveTests(TestCase):
     def test_restored_service_matches_its_state_without_accepting_or_changing_original(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            with socket.socket() as reservation:
-                reservation.bind(('127.0.0.1', 0))
-                port = reservation.getsockname()[1]
-            initialized = initialize_service_workspace(root / 'workspace', port=port)
+            initialized = initialize_service_workspace(root / 'workspace', port=0)
             config_path = Path(initialized['config_file'])
             config = load_service_config(config_path)
             workflow_path = root / 'waiting.workflow.json'
@@ -457,7 +461,7 @@ class ConfiguredGoLiveTests(TestCase):
                 self.assertEqual((code, errors), (0, ''))
                 return output
 
-            with _runtime(config):
+            with _configured_runtime(config_path) as (_, port):
                 self.assertEqual(assess_go_live(config_path, configured_instance=True)['status'], 'ready')
                 fixture = _seed_waiting_recovery_run(cli, str(workflow_path), checksum, port, str(config.auth_token_file))
 
@@ -471,11 +475,11 @@ class ConfiguredGoLiveTests(TestCase):
             restored_config.write_text(json.dumps(payload), encoding='utf-8')
             restored_config.chmod(0o600)
 
-            with _runtime(config):
+            with _configured_runtime(config_path) as (_, port):
                 _verify_waiting_recovery_run(cli, fixture, port, str(config.auth_token_file))
             before = _recovery_state_checksums(config.state_dir)
             self.assertTrue(before['databases'])
-            with _runtime(load_service_config(restored_config)):
+            with _configured_runtime(restored_config, config_path) as (_, port):
                 accepted = assess_go_live(restored_config, configured_instance=True)
                 refused = assess_go_live(config_path, configured_instance=True)
                 self.assertEqual((accepted['status'], accepted['configured_instance']['status']), ('ready', 'matched'))
@@ -488,18 +492,16 @@ class ConfiguredGoLiveTests(TestCase):
     def test_same_port_and_token_do_not_hide_a_different_workspace(self):
         with TemporaryDirectory(prefix='private-instance-') as tmp:
             root = Path(tmp)
-            with socket.socket() as reservation:
-                reservation.bind(('127.0.0.1', 0))
-                port = reservation.getsockname()[1]
-            first = initialize_service_workspace(root / 'first', port=port)
-            other = initialize_service_workspace(root / 'other', port=port)
+            first = initialize_service_workspace(root / 'first', port=0)
+            other = initialize_service_workspace(root / 'other', port=0)
             config_path = Path(first['config_file'])
+            other_path = Path(other['config_file'])
             token_file = Path(first['token_file'])
             token = token_file.read_text(encoding='utf-8')
             Path(other['token_file']).write_text(token, encoding='utf-8')
-            url = f'http://127.0.0.1:{port}'
             args = ['service-go-live-check', '--config', str(config_path), '--configured-instance']
-            with _runtime(load_service_config(Path(other['config_file']))):
+            with _configured_runtime(other_path, config_path) as (_, port):
+                url = f'http://127.0.0.1:{port}'
                 self.assertEqual(assess_go_live(config_path, url, token_file)['status'], 'ready')
                 code, stdout, stderr = _invoke(args)
                 self.assertEqual((code, stderr), (1, ''))
@@ -517,7 +519,7 @@ class ConfiguredGoLiveTests(TestCase):
                 self.assertNotIn(str(root), stdout)
                 self.assertNotIn(token.strip(), stdout)
 
-            with _runtime(load_service_config(config_path)):
+            with _configured_runtime(config_path, other_path) as (_, port):
                 code, stdout, stderr = _invoke(args)
                 self.assertEqual((code, stderr), (0, ''))
                 accepted = json.loads(stdout)
@@ -533,7 +535,7 @@ class ConfiguredGoLiveTests(TestCase):
                 self.assertIn('PASS  Operational readiness', stdout)
                 self.assertNotIn(str(root), stdout)
                 self.assertNotIn(token.strip(), stdout)
-                endpoint = url + '/api/v1/operational-readiness'
+                endpoint = f'http://127.0.0.1:{port}/api/v1/operational-readiness'
                 proof = {'challenge': 'a' * 32, 'workspace_proof': '0' * 64}
                 self.assertEqual(_post_json(endpoint, proof)[0], 401)
                 self.assertEqual(_post_json(endpoint, proof, token=token.strip()),

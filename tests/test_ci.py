@@ -1,7 +1,10 @@
 """Check the executable verification matrix and the release evidence boundary."""
+from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatchcase
 from pathlib import Path
+from threading import Event
 from unittest import TestCase
+from unittest.mock import patch
 
 import yaml
 
@@ -16,6 +19,12 @@ def commands(job):
     return "\n".join(step["run"] for step in job["steps"] if "run" in step)
 
 
+def _report_then_exit(result, module, count, coverage_file):
+    with result:
+        result.send((count, 0, ""))
+    raise SystemExit(int(module))
+
+
 class ContinuousIntegrationContractTests(TestCase):
     def test_unit_shards_partition_the_same_modules_independently_of_discovery_order(self):
         from collections import Counter
@@ -27,6 +36,40 @@ class ContinuousIntegrationContractTests(TestCase):
         self.assertEqual(left + right, modules)
         self.assertEqual(select_shard(reverse, 1, 2), left)
         self.assertLessEqual(abs(sum(left.values()) - sum(right.values())), 2)
+
+    def test_forkserver_workers_read_each_exit_status_once(self):
+        from scripts import test_suite
+        if test_suite.CONTEXT.get_start_method() != "forkserver":
+            self.skipTest("requires the forkserver status pipe")
+        from multiprocessing import forkserver
+
+        # forkserver sends the PID and later the exit status through the same fd.
+        read = forkserver.read_signed
+        first_fd = []
+        joining, starting, consumed = Event(), Event(), Event()
+
+        def observe(fd):
+            if not first_fd:
+                first_fd.append(fd)
+            elif first_fd[0] == fd:
+                if not joining.is_set():
+                    joining.set()
+                    self.assertTrue(starting.wait(10))
+                    consumed.wait(.25)
+                else:
+                    value = read(fd)
+                    consumed.set()
+                    return value
+            return read(fd)
+
+        with patch.object(forkserver, "read_signed", observe), patch.object(test_suite, "_child", _report_then_exit), \
+                ThreadPoolExecutor(max_workers=1) as thread:
+            first = thread.submit(test_suite.isolated_module, "0", 1, None)
+            self.assertTrue(joining.wait(10))
+            starting.set()
+            second = test_suite.isolated_module("9", 1, None)
+            self.assertEqual(first.result(), (1, 0, ""))
+            self.assertEqual(second, (0, 0, "9 exited with code 9"))
 
     def test_supported_interpreters_run_the_contracts_and_boundary_drills(self):
         job = workflow("ci.yml")["jobs"]["test"]

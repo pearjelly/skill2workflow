@@ -12,7 +12,154 @@ from skill2workflow.service import RuntimeService
 from tests.test_service import _service_config, AUTH_TOKEN
 
 
+def _startup_failure(operation):
+    try:
+        operation()
+    except BaseException as error:
+        return error  # Keep the traceback and partially initialized runtime alive.
+    raise AssertionError("startup unexpectedly succeeded")
+
+
 class ASGICompatibilityTests(TestCase):
+    def test_listener_bind_failure_releases_sqlite_handles_with_a_live_traceback(self):
+        import errno
+        import socket
+        import sqlite3
+        from dataclasses import replace
+        from unittest.mock import patch
+        from skill2workflow._sqlite_access import _RuntimeHandle
+
+        handles = []
+        initialize = _RuntimeHandle.__init__
+        def observe(handle, *args, **options):
+            initialize(handle, *args, **options)
+            handles.append(handle.db)
+
+        with TemporaryDirectory() as root, socket.create_server(("127.0.0.1", 0)) as occupied:
+            config = replace(_service_config(Path(root)), port=occupied.getsockname()[1])
+            with patch.object(_RuntimeHandle, "__init__", observe):
+                error = _startup_failure(lambda: RuntimeService(config))
+            self.assertIsInstance(error, OSError)
+            self.assertEqual(error.errno, errno.EADDRINUSE)
+            self.assertIsNotNone(error.__traceback__)
+            for db in handles:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    db.execute("select 1")
+
+    def test_early_initialization_failure_closes_an_acquired_postgres_backend(self):
+        from dataclasses import replace
+        from unittest.mock import Mock, patch
+        from skill2workflow.persistence.postgres import PostgresBackend
+
+        backend, failure = Mock(spec=PostgresBackend), RuntimeError("telemetry initialization")
+        with TemporaryDirectory() as directory:
+            config = replace(_service_config(Path(directory)), storage="postgres")
+            with patch("skill2workflow.persistence.postgres.inspect_workspace"), \
+                    patch.object(PostgresBackend, "from_config", return_value=backend), \
+                    patch("skill2workflow.service.RuntimeTelemetry", side_effect=failure):
+                self.assertIs(_startup_failure(lambda: RuntimeService(config)), failure)
+        backend.close.assert_called_once_with()
+
+    def test_partial_signal_setup_restores_handlers_and_releases_listener(self):
+        import signal
+        import socket
+        from unittest.mock import patch
+        from skill2workflow.service import serve_runtime_service
+
+        install, bind = signal.signal, socket.create_server
+        previous = signal.getsignal(signal.SIGINT)
+        failure, listeners = RuntimeError("cannot install SIGTERM"), []
+        def capture(*args, **options):
+            sock = bind(*args, **options)
+            listeners.append(sock)
+            return sock
+        def refuse(signum, handler):
+            if signum == signal.SIGTERM:
+                raise failure
+            return install(signum, handler)
+
+        try:
+            with TemporaryDirectory() as directory, patch.object(socket, "create_server", capture), \
+                    patch.object(signal, "signal", refuse):
+                config = _service_config(Path(directory))
+                self.assertIs(_startup_failure(lambda: serve_runtime_service(config)), failure)
+                self.assertEqual([sock.fileno() for sock in listeners], [-1])
+                self.assertIs(signal.getsignal(signal.SIGINT), previous)
+        finally:
+            install(signal.SIGINT, previous)
+            for listener in listeners:
+                listener.close()
+
+    def test_asgi_configuration_failure_releases_wakeup_sockets(self):
+        import socket
+        from unittest.mock import patch
+        import uvicorn
+
+        pair, sockets = socket.socketpair, []
+        def capture():
+            result = pair()
+            sockets.extend(result)
+            return result
+
+        with TemporaryDirectory() as directory, patch.object(socket, "socketpair", capture):
+            runtime = RuntimeService(_service_config(Path(directory)))
+            failure = ValueError("invalid server configuration")
+            close_storage = runtime.close_storage
+            def close_with_error():
+                close_storage()
+                raise OSError("storage close diagnostic")
+            with patch.object(uvicorn, "Config", side_effect=failure), patch.object(runtime, "close_storage", close_with_error):
+                self.assertIs(_startup_failure(runtime.serve), failure)
+            self.assertTrue(all(sock.fileno() == -1 for sock in sockets))
+
+    def test_tenant_partial_scheduler_start_releases_heartbeat_and_lease(self):
+        import threading
+        from dataclasses import replace
+        from unittest.mock import patch
+        from skill2workflow.service import ServiceScheduleLoop
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = _service_config(root)
+            tenant_state = root / "tenant"
+            tenant_state.mkdir(mode=0o700)
+            tenant_credentials = root / "tenant-credentials"
+            tenant_credentials.mkdir(mode=0o700)
+            access = root / "access.json"
+            access.write_text(json.dumps({"workspaces": {"tenant": {
+                "state_dir": str(tenant_state), "credential_dir": str(tenant_credentials),
+            }}}))
+            access.chmod(0o600)
+            runtime = RuntimeService(replace(config, access_file=access))
+            failure = RuntimeError("tenant deadline thread unavailable")
+            start = ServiceScheduleLoop._start_worker
+            stop = ServiceScheduleLoop.stop
+            schedulers = []
+            def stop_with_error(loop):
+                stop(loop)
+                raise OSError("tenant stop diagnostic")
+            def fail_deadline(target, name):
+                if name == "deadlines":
+                    schedulers.append(target.__self__)
+                    raise failure
+                return start(target, name)
+            try:
+                with patch.object(ServiceScheduleLoop, "_start_worker", staticmethod(fail_deadline)), \
+                        patch.object(ServiceScheduleLoop, "stop", stop_with_error):
+                    def activate():
+                        with TestClient(create_app(runtime)):
+                            self.fail("tenant startup must fail")
+                    self.assertIs(_startup_failure(activate), failure)
+                scheduler, = schedulers
+                self.assertIsInstance(scheduler._heartbeat_thread, threading.Thread)
+                self.assertFalse(scheduler._heartbeat_thread.is_alive())
+                self.assertFalse(scheduler.dispatcher.has_current_lease())
+            finally:
+                for scheduler in schedulers:
+                    scheduler.stop()
+                runtime._server.server_close()
+                runtime.close_storage()
+
     def test_sigterm_during_lifecycle_log_drains_after_the_write(self):
         import signal
         import subprocess

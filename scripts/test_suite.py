@@ -4,8 +4,10 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import StringIO
 import multiprocessing
+from multiprocessing.connection import wait
 from pathlib import Path
 import sys
+from threading import Lock
 import time
 import unittest
 
@@ -13,6 +15,11 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 CONTEXT = multiprocessing.get_context("forkserver" if "forkserver" in multiprocessing.get_all_start_methods() else "spawn")
+
+
+# Process.start() reaps previously started children. Serialize its status reads
+# with each worker's join so two threads cannot consume the same forkserver pipe.
+_PROCESS_LIFECYCLE = Lock()
 
 
 def discovered_modules():
@@ -73,22 +80,27 @@ def isolated_module(module, count, coverage_file):
     receiver, sender = CONTEXT.Pipe(duplex=False)
     child = CONTEXT.Process(target=_child, args=(sender, module, count, coverage_file))
     try:
-        child.start()
+        with _PROCESS_LIFECYCLE:
+            child.start()
         sender.close()
         try:
             outcome = receiver.recv()
         except EOFError:
             outcome = (0, 0, module + " exited without reporting its results")
-        child.join()
-        return outcome if child.exitcode == 0 else (0, 0, f"{module} exited with code {child.exitcode}")
+        wait([child.sentinel])
+        with _PROCESS_LIFECYCLE:
+            child.join()
+            code = child.exitcode
+        return outcome if code == 0 else (0, 0, f"{module} exited with code {code}")
     finally:
         sender.close()
         receiver.close()
-        if child.pid is not None:
-            if child.is_alive():
-                child.terminate()
-                child.join()
-            child.close()
+        with _PROCESS_LIFECYCLE:
+            if child.pid is not None:
+                if child.is_alive():
+                    child.terminate()
+                    child.join()
+                child.close()
 
 
 def main():

@@ -79,6 +79,10 @@ _SCHEDULE_UPSERT = schema.projection_upsert("recurring_schedule_summaries", "sch
 _CALENDAR_UPSERT = schema.projection_upsert("schedule_calendars", "schedule_id", _CALENDAR_FIELDS)
 _LEASE_UPSERT = schema.projection_upsert("scheduler_leases", "lease_name", ("owner_id", "expires_at"))
 _REVISION_UPSERT = schema.projection_upsert("recurring_schedule_revisions", "schedule_id", ("revision",))
+_DUE_SCHEDULE_IDS = "select schedule_id from recurring_schedule_summaries where enabled = 1 and next_run_at <= ?"
+_DUE_PROBE = f"select owner_id, expires_at, exists({_DUE_SCHEDULE_IDS}) from scheduler_leases where lease_name = ?"
+_DUE_DEFINITIONS = ("select schedule_id, definition_json from recurring_schedules "
+                    f"where schedule_id in ({_DUE_SCHEDULE_IDS}) order by schedule_id")
 
 
 class SchedulerLeaseError(ValueError):
@@ -649,12 +653,19 @@ def _is_due(schedule: Schedule, now_at: str) -> bool:
     return _parse_timestamp(str(schedule_meta["run_at"])) <= _parse_timestamp(now_at)
 
 
+_WHOLE_UTC_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:Z|\+00:00)")
+
+
 def _normalize_timestamp(value: str, field: str) -> str:
     try:
-        parsed = _parse_timestamp(value)
+        text = str(value)
+        parsed = _parse_timestamp(text)
     except ValueError as error:
         raise ValueError(f"{field} must be an ISO-8601 timestamp: {error}") from error
-    return parsed.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+    # Already validated whole-second UTC values need only the index's offset spelling.
+    if _WHOLE_UTC_TIMESTAMP.fullmatch(text):
+        return text[:19] + "+00:00" if text.endswith("Z") else text
+    return parsed.isoformat("T", "seconds")
 
 
 def _parse_timestamp(value: str) -> datetime:
@@ -1511,15 +1522,8 @@ class RecurringScheduleDispatcher(_SchedulerLease):
         now_at = _normalize_timestamp(now, "now")
         if max_items is not None:
             _validate_dispatch_limit(max_items)
-        due_ids = (
-            "select schedule_id from recurring_schedule_summaries "
-            "where enabled = 1 and next_run_at <= ?"
-        )
         with self.store._connection() as connection:
-            probe = connection.execute(
-                f"select owner_id, expires_at, exists({due_ids}) from scheduler_leases where lease_name = ?",
-                (now_at, self.LEASE_NAME),
-            ).fetchone()
+            probe = connection.execute(_DUE_PROBE, (now_at, self.LEASE_NAME)).fetchone()
             if probe is None or not probe[2]:
                 if claim_guard is not None:
                     claim_guard()
@@ -1534,10 +1538,7 @@ class RecurringScheduleDispatcher(_SchedulerLease):
             now_value = _scheduler_epoch(now_epoch)
             if not self._owns_lease(connection, now_value):
                 raise SchedulerLeaseError("scheduler lease is not held by this dispatcher")
-            rows = connection.execute(
-                f"select schedule_id, definition_json from recurring_schedules "
-                f"where schedule_id in ({due_ids}) order by schedule_id", (now_at,),
-            )
+            rows = connection.execute(_DUE_DEFINITIONS, (now_at,))
             current_at = _parse_timestamp(now_at)
             claimed = []
             for schedule_id, raw_definition in rows:

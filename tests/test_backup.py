@@ -129,8 +129,8 @@ class StateBackupTests(StateWorkspaceTestCase):
         backup = parent / "copy"
         create_state_backup(state, backup)
         manifest = backup / "manifest.json"
-        read = backup_module._read_backup_manifest
-        with patch.object(backup_module, "_read_backup_manifest", wraps=read) as opened:
+        parse = backup_module._parse_backup_manifest
+        with patch.object(backup_module, "_parse_backup_manifest", wraps=parse) as opened:
             self.assertEqual(list_state_backups(parent)["backups"][0]["status"], "valid")
             self.assertLessEqual(opened.call_count, 2)
         document = json.loads(manifest.read_bytes())
@@ -147,6 +147,60 @@ class StateBackupTests(StateWorkspaceTestCase):
         with patch.object(backup_module, "_verify_backup_member", side_effect=change_manifest):
             self.assertEqual(list_state_backups(parent)["backups"][0]["status"], "invalid")
         self.assertEqual(list_state_backups(parent)["backups"][0]["status"], "invalid")
+
+    def test_inventory_binds_same_size_manifest_edits_when_file_timestamps_coincide(self):
+        parent = self.root / "backups"
+        parent.mkdir(mode=0o700)
+        backup = parent / "copy"
+        _fixture_backup(self.root).rename(backup)
+        path = backup / "manifest.json"
+        document = json.loads(path.read_bytes())
+        first, second, third = (f"2026-01-0{day}T00:00:00Z" for day in range(1, 4))
+
+        def change_timestamp(value):
+            document["created_at"] = value
+            path.write_text(json.dumps(document))
+
+        change_timestamp(first)
+        info = path.stat()
+        identity = backup_module.file_identity
+
+        def coarse_identity(stat_result):
+            key = identity(stat_result)
+            if os.path.samestat(info, stat_result):
+                return (*key[:2], info.st_mtime_ns, info.st_ctime_ns)
+            return key
+
+        def inventory():
+            return list_state_backups(parent)["backups"][0]
+
+        verify = backup_module._verify_backup_member
+
+        def change_during_check(*args):
+            verify(*args)
+            if document["created_at"] == first:
+                change_timestamp(second)
+
+        fingerprint = backup_module._inventory_fingerprint
+
+        def change_during_cache_lookup(*args):
+            result = fingerprint(*args)
+            change_timestamp(third)
+            return result
+
+        with patch.object(backup_module, "file_identity", coarse_identity):
+            with patch.object(backup_module, "_verify_backup_member", side_effect=change_during_check):
+                self.assertEqual(inventory()["status"], "invalid")
+            item = inventory()
+            self.assertEqual((item["status"], item["created_at"]), ("valid", second))
+            with patch.object(backup_module, "_inventory_fingerprint", side_effect=change_during_cache_lookup):
+                self.assertEqual(inventory()["status"], "invalid")
+            item = inventory()
+            self.assertEqual((item["status"], item["created_at"]), ("valid", third))
+            document["files"][0]["sha256"] = "0" * 64
+            path.write_text(json.dumps(document))
+            self.assertEqual(path.stat().st_size, info.st_size)
+            self.assertEqual(inventory()["status"], "invalid")
 
     def test_offline_fence_preserves_uncheckpointed_wal_on_older_python(self):
         from contextlib import ExitStack
@@ -1199,12 +1253,23 @@ class StateBackupTests(StateWorkspaceTestCase):
             child.mkdir()
             child.chmod(0o700)
 
-        with patch(
-            "skill2workflow.backup._verify_backup_directory",
-            side_effect=ValueError("synthetic invalid backup"),
-        ):
+        scandir = os.scandir
+        canonical_parent = parent.resolve()
+        visited = 0
+
+        def bounded_entries():
+            nonlocal visited
+            with scandir(parent) as entries:
+                for entry in entries:
+                    visited += 1
+                    self.assertLessEqual(visited, 1001, "scan read past the first over-budget directory")
+                    yield entry
+
+        with patch.object(os, "scandir", side_effect=lambda path: (
+                closing(bounded_entries()) if path in (canonical_parent, str(canonical_parent)) else scandir(path))):
             result = list_state_backups(parent, limit=1000, scan_limit=1000)
 
+        self.assertEqual(visited, 1001)
         self.assertEqual(result["total"], 1001)
         self.assertEqual(
             result["window"],

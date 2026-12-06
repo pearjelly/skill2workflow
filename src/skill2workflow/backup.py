@@ -325,8 +325,8 @@ def _inventory_report(parent_dir, limit, model, version, *, scan_limit=None, bef
     local = model is LocalBackupInventory
     backups = []
     ordered = reversed(rows) if local else rows
-    for _, path, metadata in ordered:
-        item = _checked_backup_item(path, metadata)
+    for _, path, metadata, signature in ordered:
+        item = _checked_backup_item(path, metadata, signature)
         if local:
             item["name"] = path.name
         backups.append(item)
@@ -346,28 +346,33 @@ def _select_backups(parent_dir, limit, *, scan_limit=None, paged=False, before=N
 
     def candidates():
         nonlocal total
-        for path in parent.iterdir():
-            if path.is_symlink() or not path.is_dir():
-                continue
-            total += 1
-            if scan_limit is not None and total > scan_limit:
-                return
-            metadata, key = _backup_inventory_metadata(path)
-            if paged:
-                name_digest = hashlib.sha256(path.name.encode("utf-8")).hexdigest()
-                key = (key[0], key[1], name_digest)
-            if before is None or key < before:
-                yield key, path, metadata
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                if path.is_symlink() or not path.is_dir():
+                    continue
+                total += 1
+                if scan_limit is not None and total > scan_limit:
+                    return
+                metadata, key, signature = _backup_inventory_metadata(path)
+                if paged:
+                    name_digest = hashlib.sha256(path.name.encode("utf-8")).hexdigest()
+                    key = (key[0], key[1], name_digest)
+                if before is None or key < before:
+                    yield key, path, metadata, signature
 
     selected = heapq.nlargest(limit, candidates(), key=lambda item: (item[0], item[1].name))
     return total, selected
 
 
-def _checked_backup_item(path, metadata):
-    try:
-        return {"status": "valid", **_inventory_verified_summary(path)}
-    except (OSError, ValueError, sqlite3.Error):
-        return {**metadata, "status": "invalid"}
+def _checked_backup_item(path, metadata, signature):
+    if signature is not None:
+        try:
+            _verify_inventory_snapshot(path, signature)
+            return {**metadata, "status": "valid"}
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+    return metadata
 
 
 def _encode_remote_backup_inventory_cursor(
@@ -766,31 +771,39 @@ _verified_inventory = OrderedDict()
 _inventory_lock = Lock()
 
 
-def _inventory_verified_summary(backup):
-    # Bind the decoded manifest to the tree fingerprint, including across a
-    # rename between reading the manifest and walking its declared members.
-    manifest_path = backup / "manifest.json"
-    identity = file_identity(manifest_path.lstat())
-    manifest = _read_backup_manifest(backup)
+def _inventory_manifest(backup, expected=None):
+    require_private_directory(backup, "backup directory")
+    path = backup / "manifest.json"
+    identity = file_identity(path.lstat())
+    payload = _read_manifest_bytes(path)
+    signature = identity, hashlib.sha256(payload).digest()
+    if identity != file_identity(path.lstat()) or (expected is not None and signature != expected):
+        raise ValueError("backup changed during inventory verification")
+    return payload, signature
+
+
+def _verify_inventory_snapshot(backup, signature):
+    payload, _ = _inventory_manifest(backup, signature)
+    manifest = _parse_backup_manifest(payload)
     declared = _declared_members(manifest)
     fingerprint = _inventory_fingerprint(backup, declared)
-    changed = "backup changed during inventory verification"
-    if file_identity(manifest_path.lstat()) != identity:
-        raise ValueError(changed)
-    key = (backup, fingerprint)
+    key = (backup, signature, fingerprint)
     with _inventory_lock:
-        if key in _verified_inventory:
+        cached = key in _verified_inventory
+        if cached:
             _verified_inventory.move_to_end(key)
-            return _verified_inventory[key]
-    _verify_backup_payload(backup, manifest)
-    if _inventory_fingerprint(backup, declared) != fingerprint:
-        raise ValueError(changed)
-    summary = _backup_inventory_summary(manifest)
-    with _inventory_lock:
-        _verified_inventory[key] = summary
-        if len(_verified_inventory) > 128:
-            _verified_inventory.popitem(last=False)
-    return summary
+    if not cached:
+        _verify_backup_payload(backup, manifest)
+        if _inventory_fingerprint(backup, declared) != fingerprint:
+            raise ValueError("backup changed during inventory verification")
+    # Timestamps on the same inode can coincide even across two writes.
+    # Compare the actual selected document after checking the payload or cache.
+    _inventory_manifest(backup, signature)
+    if not cached:
+        with _inventory_lock:
+            _verified_inventory[key] = None
+            if len(_verified_inventory) > 128:
+                _verified_inventory.popitem(last=False)
 
 
 def _stream_backup_member(
@@ -1063,15 +1076,16 @@ def _backup_inventory_metadata(backup: Path):
         "total_bytes": 0,
     }
     try:
-        manifest = _read_backup_manifest(backup)
+        payload, signature = _inventory_manifest(backup)
+        manifest = _parse_backup_manifest(payload)
         metadata.update(_backup_inventory_summary(manifest))
-        return metadata, (1, utc_timestamp(manifest["created_at"]), backup.name)
+        return metadata, (1, utc_timestamp(manifest["created_at"]), backup.name), signature
     except (OSError, ValueError):
         try:
             fallback = f"{backup.stat().st_mtime_ns:020d}"
         except OSError:
             fallback = ""
-        return metadata, (0, fallback, backup.name)
+        return metadata, (0, fallback, backup.name), None
 
 
 def _require_manifest_size(size: int) -> None:
@@ -1116,7 +1130,10 @@ def _reject_manifest_number(_value: str):
 
 def _read_backup_manifest(backup: Path) -> Dict[str, object]:
     require_private_directory(backup, "backup directory")
-    payload = _read_manifest_bytes(backup / "manifest.json")
+    return _parse_backup_manifest(_read_manifest_bytes(backup / "manifest.json"))
+
+
+def _parse_backup_manifest(payload: bytes) -> Dict[str, object]:
     try:
         manifest = json.loads(
             payload.decode("utf-8"),

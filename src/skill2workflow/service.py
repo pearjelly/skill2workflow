@@ -13,6 +13,7 @@ import socketserver
 import sqlite3
 import threading
 import time
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
@@ -338,14 +339,34 @@ class FileBearerTokenAuthenticator:
                 raise ValueError("service auth token file is unavailable") from error
 
 
+@contextmanager
+def cleanup_on_exit(cleanup):
+    """Run cleanup on every exit while preserving an earlier startup or serving error."""
+    try:
+        yield
+    except BaseException:
+        with suppress(BaseException):
+            cleanup()
+        raise
+    else:
+        cleanup()
+
+
 class RuntimeService:
     """Own one local HTTP server and its readiness lifecycle."""
 
     def __init__(self, config: ServiceConfig, event_logger=None):
         self.config = config
+        self.backend = self.scheduler = self.control_plane = self._server = None
+        try:
+            self._initialize(config, event_logger)
+        except BaseException:
+            self._abort_startup()
+            raise
+
+    def _initialize(self, config, event_logger):
         validate_service_runtime_environment(config)
         self._workspace_identity = _workspace_directory_identity(config.state_dir)
-        self.backend = None
         if config.storage == "postgres":
             from .persistence.postgres import PostgresBackend
             self.backend = PostgresBackend.from_config(config)
@@ -458,42 +479,35 @@ class RuntimeService:
                         self._shutdown_writer.close()
 
     def serve(self, ready_callback: Optional[Callable[["RuntimeService"], None]] = None) -> None:
-        had_primary_error = False
-        try:
-            try:
-                self.scheduler.start()
-                from .api.app import serve_asgi
-                serve_asgi(self, ready_callback)
-            except BaseException:
-                had_primary_error = True
-                raise
-        finally:
-            cleanup_error = None
-            try:
-                self._server.server_close()
-            except BaseException as error:
-                cleanup_error = error
-            try:
-                self.scheduler.stop()
-            except BaseException as error:
-                if cleanup_error is None:
-                    cleanup_error = error
-            finally:
-                with self._lifecycle_lock:
-                    self._status = "stopped"
-                    self._log_lifecycle("stopped")
-                    self.close_storage()
-            if cleanup_error is not None and not had_primary_error:
-                raise cleanup_error
+        with cleanup_on_exit(self._mark_stopped), cleanup_on_exit(self.scheduler.stop), cleanup_on_exit(self._server.server_close):
+            self.scheduler.start()
+            from .api.app import serve_asgi
+            serve_asgi(self, ready_callback)
+
+    def _mark_stopped(self):
+        with self._lifecycle_lock, cleanup_on_exit(self.close_storage):
+            self._status = "stopped"
+            self._log_lifecycle("stopped")
 
     def close_storage(self):
         if self.backend is not None:
             self.backend.close()
             return
-        dispatcher = self.scheduler.dispatcher
-        dispatcher.store._connections.close()
-        self.control_plane.close()
-        dispatcher.control_plane.close()
+        with ExitStack() as cleanup:
+            if self.scheduler is not None:
+                cleanup.callback(self.scheduler.dispatcher.control_plane.close)
+            if self.control_plane is not None:
+                cleanup.callback(self.control_plane.close)
+            if self.scheduler is not None:
+                self.scheduler.dispatcher.store._connections.close()
+
+    def _abort_startup(self):
+        # Construction or signal setup failed before serve() took ownership.
+        if self._server is not None:
+            with suppress(Exception):
+                self._server.server_close()
+        with suppress(Exception):
+            self.close_storage()
 
     def _log_lifecycle(self, status: str) -> None:
         if self.event_logger is None:
@@ -919,7 +933,11 @@ def serve_runtime_service(
     from .api.tracing import service_exporter
     with service_exporter():
         service = RuntimeService(config, event_logger=event_logger)
-        previous_handlers = _install_signal_handlers(service)
+        try:
+            previous_handlers = _install_signal_handlers(service)
+        except BaseException:
+            service._abort_startup()
+            raise
         try:
             service.serve(ready_callback=ready_callback)
         finally:
@@ -930,9 +948,13 @@ def _install_signal_handlers(service: RuntimeService):
     if threading.current_thread() is not threading.main_thread():
         return {}
     previous = {}
-    for signum in (signal.SIGINT, signal.SIGTERM):
-        previous[signum] = signal.getsignal(signum)
-        signal.signal(signum, service.request_shutdown_from_signal)
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous[signum] = signal.signal(signum, service.request_shutdown_from_signal)
+    except BaseException:
+        with suppress(Exception):
+            _restore_signal_handlers(previous)
+        raise
     return previous
 
 
