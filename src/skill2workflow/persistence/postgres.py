@@ -4,11 +4,10 @@ from contextvars import ContextVar
 from functools import lru_cache
 import hashlib
 import hmac
-import json
 import re
 import struct
 
-from ..artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES, workflow_content_checksum
+from ..artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES, inspect_workflow_document, require_matching_publication
 from ..storage import SqliteControlStore, SqliteRunStore
 from .pg_schema import SCHEMA
 from .schema import _POSTGRES
@@ -278,34 +277,29 @@ class PostgresControlStore(SqliteControlStore):
         self.read_only = False
         self._checkpoint_transaction = ContextVar("pg_checkpoint_connection", default=None)
 
-    def publish_document(self, record, workflow, *, audit_event):
+    def publish_document(self, record, payload, *, topology, audit_event):
+        key = record["workflow_id"] + "@" + record["version"]
         with self._connection() as db, self.join_checkpoint(db):
-            saved = super().publish_workflow_record(record, topology=(len(workflow["nodes"]), len(workflow["edges"])),
-                                                    audit_event=audit_event)
-            db.execute("""insert into workflow_artifacts(record_key,document) values(?,?)
-                       on conflict(record_key) do nothing""",
-                       (record["workflow_id"] + "@" + record["version"], json.dumps(workflow, ensure_ascii=False)))
-        return saved
+            saved = super().publish_workflow_record(record, topology=topology, audit_event=audit_event)
+            inserted = db.execute("""insert into workflow_artifacts(record_key,document) values(?,?)
+                                  on conflict(record_key) do nothing""", (key, payload.decode("utf-8")))
+            if not inserted.rowcount:
+                # The writer holds the workspace transaction lock. Check even older
+                # JSON layouts without requiring UPDATE privileges on immutable bodies.
+                _, issue = self.inspect_document(record)
+                require_matching_publication(issue, key)
+            return saved
 
-    def read_workflow(self, record):
+    def inspect_document(self, record):
+        key = record["workflow_id"] + "@" + record["version"]
         with self._connection() as db:
-            row = db.execute("select document from workflow_artifacts where record_key=? and octet_length(document)<=?",
-                             (record["workflow_id"] + "@" + record["version"], MAX_WORKFLOW_ARTIFACT_BYTES)).fetchone()
+            row = db.execute("""select case when octet_length(document)<=? then document end
+                                from workflow_artifacts where record_key=?""", (MAX_WORKFLOW_ARTIFACT_BYTES, key)).fetchone()
         if row is None:
-            raise ValueError("published workflow artifact unavailable")
-        workflow = json.loads(row[0])
-        if workflow_content_checksum(workflow) != record["checksum"]:
-            raise ValueError("published workflow artifact checksum mismatch")
-        return workflow
-
-    def artifact_issue(self, record):
-        try:
-            self.read_workflow(record)
-        except json.JSONDecodeError:
-            return "invalid_json"
-        except ValueError as exc:
-            return "checksum_mismatch" if "checksum" in str(exc) else "missing"
-        return None
+            return None, "missing"
+        if row[0] is None:
+            return None, "oversized"
+        return inspect_workflow_document(row[0], record.get("checksum", ""))
 
     def _existing_connection(self):
         return self._connection()

@@ -6,6 +6,13 @@ publication time. Before a published version is inspected, promoted, run, or
 triggered, the runtime reloads the artifact and compares its canonical checksum
 with the registry value.
 
+SQLite and PostgreSQL also verify the stored document when a caller republishes
+the same version. A valid document can use different JSON whitespace or key
+order. Duplicate object keys, a document over the byte limit, or a checksum
+mismatch cause publication to fail before it can acknowledge the release.
+Republishing the original candidate can restore a missing document for its
+existing registry record and keeps the original publication audit event.
+
 ## Failure Boundary
 
 If the artifact is missing, unreadable, malformed, missing its registry

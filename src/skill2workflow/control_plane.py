@@ -27,7 +27,8 @@ from .artifact_io import (
     workflow_artifact_issue,
     WorkflowCandidateMismatch,
     encode_workflow_artifact,
-    inspect_workflow_artifact,
+    publication_candidate,
+    require_matching_publication,
     validate_expected_candidate_checksum,
     workflow_content_checksum,
 )
@@ -203,12 +204,8 @@ class LocalControlPlane:
         if errors:
             raise ValueError("; ".join(errors))
 
-        published = copy.deepcopy(workflow)
+        published = publication_candidate(copy.deepcopy(workflow))
         workflow_id, version = _workflow_identity(published)
-        workflow_meta = published.setdefault("workflow", {})
-        if not isinstance(workflow_meta, dict):
-            raise ValueError("workflow.workflow must be an object")
-        workflow_meta["status"] = "published"
         checksum = workflow_content_checksum(published)
         if expected_candidate_checksum is not None and checksum != expected_candidate_checksum:
             raise WorkflowCandidateMismatch()
@@ -217,7 +214,7 @@ class LocalControlPlane:
         now = _now()
         record = {
             "workflow_id": workflow_id,
-            "name": workflow_meta.get("name", workflow_id),
+            "name": published["workflow"].get("name", workflow_id),
             "version": version,
             "status": "published",
             "checksum": checksum,
@@ -226,9 +223,9 @@ class LocalControlPlane:
         }
         event = {"type": "workflow_published", "workflow_id": workflow_id, "workflow_version": version,
                  "checksum": checksum, "timestamp": now}
+        topology = len(published["nodes"]), len(published["edges"])
         if hasattr(self.store, "publish_document"):
-            encode_workflow_artifact(published)  # Enforce the same published document byte budget.
-            return self.store.publish_document(record, published, audit_event=event)
+            return self.store.publish_document(record, encode_workflow_artifact(published), topology=topology, audit_event=event)
         artifact_path.parent.mkdir(parents=True, exist_ok=True)
         artifact_created = _ensure_immutable_artifact(
             artifact_path,
@@ -241,7 +238,7 @@ class LocalControlPlane:
         try:
             return self.store.publish_workflow_record(
                 record, artifact_path=artifact_path,
-                topology=(len(published["nodes"]), len(published["edges"])), audit_event=event,
+                topology=topology, audit_event=event,
             )
         except BaseException:
             if artifact_created:
@@ -368,11 +365,7 @@ class LocalControlPlane:
                     )
                 )
                 continue
-            path = self.state_dir.joinpath(*PurePosixPath(relative).parts)
-            if hasattr(self.store, "artifact_issue"):
-                issue_kind = self.store.artifact_issue(record)
-            else:
-                issue_kind = workflow_artifact_issue(self.state_dir, path, str(record.get("checksum", "")))
+            _, issue_kind = self.store.inspect_document(record)
             if issue_kind:
                 record_issue(_artifact_issue(issue_kind, relative, workflow_id, version))
             else:
@@ -525,15 +518,11 @@ class LocalControlPlane:
     def _read_recorded_workflow(
         self, record: WorkflowRecord, workflow_id: str, version: str,
     ) -> Workflow:
-        if hasattr(self.store, "read_workflow"):
-            return self.store.read_workflow(record)
-        artifact_path = self.state_dir / str(record.get("artifact", ""))
-        checksum = str(record.get("checksum", ""))
-        workflow, issue = inspect_workflow_artifact(self.state_dir, artifact_path, checksum)
+        workflow, issue = self.store.inspect_document(record)
         if issue:
             reason = "unavailable"
             if issue == "checksum_mismatch":
-                reason = "checksum mismatch" if checksum else "checksum unavailable"
+                reason = "checksum mismatch" if str(record.get("checksum", "")) else "checksum unavailable"
             raise ValueError(f"published workflow artifact {reason}: {workflow_id}@{version}")
         return workflow
 
@@ -1398,10 +1387,7 @@ def _ensure_immutable_artifact(
     unavailable = f"published workflow artifact unavailable: {workflow_id}@{version}"
 
     def verify(issue):
-        if issue == "checksum_mismatch":
-            raise ValueError(f"published workflow version is immutable: {workflow_id}@{version}")
-        if issue is not None:
-            raise ValueError(unavailable)
+        require_matching_publication(issue, _record_key(workflow_id, version))
         return False
 
     issue = workflow_artifact_issue(root, path, checksum)

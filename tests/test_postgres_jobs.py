@@ -67,6 +67,50 @@ class PostgresJobsTests(TestCase):
                     again = build_control_snapshot_from_control(control, max_items=limit)
                     self.assertNotEqual(again["runs"][-1]["node_overlays"]["start"]["status"], "changed")
 
+    def test_republication_verifies_existing_postgres_artifact_and_rolls_back_a_rejected_insert(self):
+        import psycopg
+        from contextlib import closing
+        from dataclasses import replace
+        from tests.support.runtime import serving_address
+        from tests.test_service import _service_config
+        from tests.test_guarded_workflow_publication import check_existing_publication, _publication_events
+        from tests.test_http_request_preflight import _example
+
+        dsn = os.environ["HALFBEAK_TEST_POSTGRES_DSN"]
+        name = uuid.uuid4().hex
+        with TemporaryDirectory() as tmp, closing(PostgresBackend(dsn, workspace=name)) as backend:
+            try:
+                control = LocalControlPlane(Path(tmp), storage=backend)
+                def replace_body(record, body):
+                    key = record["workflow_id"] + "@" + record["version"]
+                    with backend.connection() as db:
+                        if body is None:
+                            db.execute("delete from workflow_artifacts where record_key=?", (key,))
+                        else:
+                            db.execute("update workflow_artifacts set document=? where record_key=?", (body, key))
+                secret = Path(tmp) / "dsn"
+                secret.write_text(dsn)
+                secret.chmod(0o600)
+                config = replace(_service_config(Path(tmp)), storage="postgres", postgres_dsn_file=secret,
+                                 postgres_workspace=name)
+                with serving_address(config) as address:
+                    check_existing_publication(self, control, replace_body, address)
+                events = _publication_events(control)
+                registry = control.list_workflows()
+                with backend.connection() as db:
+                    db.execute("alter table workflow_artifacts add check (record_key not like 'rollback_doc@%')")
+                other = _example()
+                other["workflow"]["id"] = "rollback_doc"
+                with self.assertRaises(OSError):
+                    control.publish_workflow(other)
+                self.assertEqual(_publication_events(control), events)
+                self.assertEqual(control.list_workflows(), registry)
+                with backend.connection() as db:
+                    self.assertIsNone(db.execute("select 1 from workflow_topology_counts where record_key like 'rollback_doc@%'").fetchone())
+            finally:
+                with psycopg.connect(dsn) as db:
+                    db.execute(f"drop schema {backend.namespace} cascade")
+
     def test_recovered_trigger_replays_only_its_bound_receipt(self):
         import asyncio
         from contextlib import closing
@@ -217,6 +261,23 @@ class PostgresJobsTests(TestCase):
                         rights = tx.db.execute("""select rolsuper,pg_has_role(current_user,'pg_monitor','member'),
                             has_database_privilege(current_database(),'CREATE') from pg_roles where rolname=current_user""").fetchone()
                         self.assertEqual(rights, (False, False, False))
+                    # The service can own its workspace while a provisioner owns the immutable bodies.
+                    table = sql.Identifier(namespace, "workflow_artifacts")
+                    admin.execute(sql.SQL("alter table {} owner to current_user").format(table))
+                    admin.execute(sql.SQL("grant select,insert on {} to {}").format(table, sql.Identifier(role)))
+                    with backend.connection() as tx:
+                        self.assertEqual(tx.db.execute("""select has_table_privilege('workflow_artifacts','INSERT'),
+                            has_any_column_privilege('workflow_artifacts','UPDATE')""").fetchone(), (True, False))
+                    from tests.test_http_request_preflight import _example
+                    control = LocalControlPlane(Path(tmp), storage=backend)
+                    workflow = _example()
+                    record = control.publish_workflow(workflow)
+                    with backend.connection():
+                        self.assertEqual(control.publish_workflow(workflow), record)
+                        self.assertFalse(admin.execute("select pg_try_advisory_xact_lock(hashtext(%s))", (namespace,)).fetchone()[0])
+                    admin.execute(sql.SQL("delete from {}").format(table))
+                    self.assertEqual(control.publish_workflow(workflow), record)
+                    self.assertEqual(len(control.list_audit_events()), 1)
                     secret = Path(tmp)/"dsn"
                     secret.write_text(make_conninfo(target, application_name="same target through alternate DSN"))
                     secret.chmod(0o600)

@@ -28,7 +28,7 @@ from ._json_values import encode_finite_json, unique_json_object
 from ._sqlite_access import _RuntimeConnection, SQLiteRuntimeConnections, sqlite_connection
 from ._deadlines import DEADLINES
 from ._visit_limit import VISIT_LIMIT_CODE, recorded_visit_limit
-from .artifact_io import workflow_artifact_issue
+from .artifact_io import inspect_workflow_artifact, workflow_artifact_issue
 from .state_layout import UNIFIED_DATABASE, runtime_database, validate_current_state_marker
 
 
@@ -1237,6 +1237,10 @@ class SqliteControlStore(_SQLiteStore):
                     ):
                         result[key] = (nodes, edges)
         return result
+
+    def inspect_document(self, record):
+        path = self.state_dir / str(record.get("artifact", ""))
+        return inspect_workflow_artifact(self.state_dir, path, str(record.get("checksum", "")))
 
     def cleanup_unregistered_artifact(
         self,
