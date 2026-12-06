@@ -1,12 +1,18 @@
 # 架构重构验收记录
 
-前一版托管堆栈指向 `tests.test_dispatch_timers`。追加回归在 macOS Python 3.10.19 与 Linux Python 3.10.22 均复现了同时唤醒和取消时，工作进程的调度任务仍滞留在 `asyncio.wait_for`。调度任务改为直接等待事件，由现有事件循环定时器发出唤醒，取消时回收该定时器。Linux 上的同一回归已通过。该竞态与托管堆栈一致，托管堆栈未记录具体测试方法。[旧版托管作业](https://github.com/pearjelly/skill2workflow/actions/runs/47708577458/job/146268841297) · [CPython 问题记录](https://github.com/python/cpython/issues/86296)
+提交 `ae8b1569` 的 GitHub Actions 首次 21/21 通过。从 22:49:51 至 22:51:58 UTC 共 127 秒，较 297 秒基线缩短 57.2%。连续三次快照的首跑均超过 50% 的提速门槛。托管分支覆盖率为 83.511%（7,668/9,182）。Python 3.10 第二分片继续使用 `spawn`，执行 1,474 项，3 项条件跳过，其余通过，用时 54.39 秒。下载安装回执后复核了发行包的 215 项文件摘要、26 份依赖、两种 SBOM、安装态运行时和操作资格、97 份 Schema、OpenAPI 及两份浏览器制品。[本次 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47712463553) · [基线 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47527955380) · [覆盖率](https://github.com/pearjelly/skill2workflow/actions/runs/47712463553/job/146281683814)
+
+前一版托管堆栈指向 `tests.test_dispatch_timers`。追加回归在 macOS Python 3.10.19 与 Linux Python 3.10.22 均复现了同时唤醒和取消时，工作进程的调度任务仍滞留在 `asyncio.wait_for`。提交 `ae8b1569` 让调度任务直接等待事件，由现有事件循环定时器发出唤醒，取消时回收该定时器。修复后两处回归均通过。该竞态与托管堆栈一致，托管堆栈未记录具体测试方法。[旧版托管作业](https://github.com/pearjelly/skill2workflow/actions/runs/47708577458/job/146268841297) · [CPython 问题记录](https://github.com/python/cpython/issues/86296)
+
+该提交本地全量执行 2,947 项，29 项条件跳过，其余通过，用时 83.64 秒，分支覆盖率 83.577%（7,674/9,182）。采用原 `forkserver` 的 Linux Python 3.10.22 第二分片执行 1,474 项，3 项条件跳过，其余通过，用时 47.60 秒。两次断网构建的 wheel 逐字节一致。该 wheel 通过本地断网运行时资格和真实进程 Quickstart，SHA-256 为 `64a2740686ff690aa1a5da65bd57d08427811d9e14a2f379c3e40711b5388cb6`。核心代码为 45,977 行，五目录为 133,439 行。[本次托管 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47712463553)
 
 提交 `7d64099c` 的 GitHub Actions 首次 21/21 通过。从 22:38:48 至 22:41:12 UTC 共 144 秒，较 297 秒基线缩短 51.5%。这是 Python 3.10 第二分片改用 `spawn` 后连续第二个达到门槛的快照。本次该分片执行 1,473 项，3 项条件跳过，其余通过，用时 53.56 秒。最后完成的测试分片改为 Python 3.14 第一分片。托管分支覆盖率 83.533%（7,670/9,182）。[本次 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47711357838) · [覆盖率](https://github.com/pearjelly/skill2workflow/actions/runs/47711357838/job/146278229172)
 
 该版本地全量执行 2,946 项，29 项条件跳过，其余通过，用时 82.43 秒，分支覆盖率 83.555%（7,672/9,182）。创作交付演练的批准与拒绝复用同一套触发、审批和审计步骤，九份报告的写入路径与回执路径使用同一份定义，脚本净减 20 行。固定时钟与运行 ID 的真实工作区对照中，命令回执、Bundle 及九份私有报告逐字节一致，8 项相关测试通过。核心代码 45,974 行，五目录共 133,410 行。托管与两次本地断网构建的 wheel、215 项文件摘要、26 份依赖、两种 SBOM、两份资格回执、两份浏览器制品和全部接口契约复核一致。
 
-在隔离候选中，默认 seccomp、移除全部 capabilities 的 Docker 服务使用 ext4 工作区。在 100 个未来计划的空载对照中，四次续租后的两类定时器队首查询各从 4 次降至 0。每次续租仍读取一次 SQLite `data_version`，旧版写入和提交后异常退出由下次续租发现。独立新版写入实测约 1.8 ms 唤醒。38 项专项中 33 项通过、5 项按平台和数据库条件跳过。15 步持久化不触发标记文件操作。长样本候选中位数为 1,285.70 runs/s，五轮中有一轮低于 1,200 runs/s，短样本中位下降 5.7%。回调故障还暴露出连接池归还顺序的问题。该候选尚在隔离验证。
+在隔离候选中，默认 seccomp、移除全部 capabilities 的 Docker 服务使用 ext4 工作区。在 100 个未来计划的空载对照中，四次续租后的两类定时器队首查询各从 4 次降至 0。每次续租仍读取一次 SQLite `data_version`，旧版写入和提交后异常退出由下次续租发现。独立新版写入实测约 1.8 ms 唤醒。15 步持久化不触发标记文件操作。长样本候选中位数为 1,285.70 runs/s，五轮中有一轮低于 1,200 runs/s，短样本中位下降 5.7%。
+
+回调故障测试发现连接池归还顺序的问题。修订后在归还连接之后发送提示，保留事务原始异常。Debian 与 Alpine 各执行 40 项，35 项通过、5 项按平台和数据库条件跳过。Alpine 的四个冷启动覆盖原生通知、缺少 libc 符号、无法加载 libc 和缺少 ctypes，`/readyz` 均返回 200。叠加异步取消修复后的 macOS 专项执行 39 项，其中 33 项通过、6 项跳过。该候选仍在隔离验证。
 
 提交 `bc43dbb9` 的 GitHub Actions 首次 21/21 通过。从 22:28:10 至 22:30:28 UTC 共 138 秒，较同仓库的 297 秒基线缩短 53.5%，达到 50% 门槛。仅 Python 3.10 第二分片改用 `spawn`。该分片托管执行 1,473 项，3 项条件跳过，其余通过，用时 82.24 秒。本地 Linux CPython 3.10.22 的同分片用时 56.84 秒。[本次 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47710275501) · [基线 CI](https://github.com/pearjelly/skill2workflow/actions/runs/47527955380) · [Python 3.10 第二分片](https://github.com/pearjelly/skill2workflow/actions/runs/47710275501/job/146274161217)
 

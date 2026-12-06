@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 from collections import deque
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from functools import cached_property, lru_cache
 from pathlib import Path
 from weakref import WeakSet, WeakValueDictionary
@@ -117,6 +117,8 @@ def sqlite_connection(path: Path, *, mode: str = "rwc", timeout: float = 5):
 
 
 class _RuntimeConnection(sqlite3.Connection):
+    timer_wakes = None
+
     def __del__(self):
         # Cyclic GC may finalize the native connection before its pool handle.
         # The handle still closes idle connections immediately when released.
@@ -168,7 +170,7 @@ class _RuntimeHandle:
             self.db.execute("pragma foreign_keys=on")
             self.db.execute("pragma cache_size=-32000")
             info = path.stat()
-            self.identity = info.st_dev, info.st_ino
+            self.db.file_identity = self.identity = info.st_dev, info.st_ino
         except BaseException:
             self.close()
             raise
@@ -196,6 +198,53 @@ class _ThreadHandles:
         self.lock = threading.Lock()
         self.local = threading.local()
         self.handles = WeakSet()
+
+
+# Most workspaces have no registered clock. Keep their connection/commit path unchanged.
+_clock_subscribers = {}
+_clock_registry_lock = threading.Lock()
+
+
+def _reset_clock_registry():
+    # A child owns neither the parent's FSEvents streams nor its registry lock.
+    global _clock_subscribers, _clock_registry_lock
+    _clock_subscribers = {}
+    _clock_registry_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_clock_registry)
+
+
+def observe_timer_writes(key, clock):
+    with _clock_registry_lock:
+        _clock_subscribers[key] = (*_clock_subscribers.get(key, ()), clock)
+
+    def unregister():
+        with _clock_registry_lock:
+            others = tuple(item for item in _clock_subscribers.get(key, ()) if item is not clock)
+            if others:
+                _clock_subscribers[key] = others
+            else:
+                _clock_subscribers.pop(key, None)
+    return unregister
+
+
+def timer_written(db):
+    """Hand this transaction's timer hint to registered workers when the handle returns."""
+    if isinstance(db, _RuntimeConnection) and (_clock_subscribers or sys.platform == "linux"):
+        db.timer_wakes = _clock_subscribers.get(getattr(db, "file_identity", None), ())
+
+
+def _notify_timers(path, pending):
+    # Hints are best-effort. The next owned lease renewal reconciles any misses.
+    if sys.platform == "linux":
+        with suppress(Exception):
+            from .persistence._inotify_timer import pulse
+            pulse(path)
+    for clock in pending:
+        with suppress(Exception):
+            clock.scheduler._clock_hint.set()
 
 
 class SQLiteRuntimeConnections:
@@ -284,12 +333,26 @@ class SQLiteRuntimeConnections:
                 if local is threads.local and not nested:
                     local.handle = handle
                     threads.handles.add(handle)
+        failed = False
         try:
             with handle.db:
                 yield handle.db
+        except BaseException:
+            failed = True
+            raise
         finally:
+            pending = handle.db.timer_wakes
+            if pending is not None:
+                handle.db.timer_wakes = None
             with threads.lock:
                 handle.in_use = False
                 retired = handle not in threads.handles
             if retired:
                 handle.close()
+            if pending is not None:
+                # An explicit commit may have succeeded before a later error.
+                try:
+                    _notify_timers(self.path, pending)
+                except BaseException:
+                    if not failed:
+                        raise

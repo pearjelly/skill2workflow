@@ -25,7 +25,7 @@ from .persistence import SQLWorkspaceStore, schema
 from .persistence.windows import read_snapshot, status_counts as count_statuses, status_inventory, status_page, validate_limit
 from .security.safe_io import read_stable_regular_file
 from .state_layout import runtime_database
-from ._sqlite_access import SQLiteRuntimeConnections, sqlite_connection, sqlite_mode_guard
+from ._sqlite_access import SQLiteRuntimeConnections, sqlite_connection, sqlite_mode_guard, timer_written
 from .control_plane import LocalControlPlane
 from .domain import recurring
 from .domain.recurring import MAX_SCHEDULE_FILE_BYTES as MAX_SCHEDULE_FILE_BYTES
@@ -971,6 +971,7 @@ class RecurringScheduleStore(SQLWorkspaceStore):
                 "delete from recurring_schedule_summaries where schedule_id = ?",
                 (normalized_id,),
             )
+            timer_written(connection)
             connection.execute("delete from recurring_schedule_revisions where schedule_id = ?", (normalized_id,))
             connection.execute(
                 "delete from recurring_schedules where schedule_id = ?",
@@ -1275,9 +1276,11 @@ class RecurringScheduleStore(SQLWorkspaceStore):
         schema.install(connection, schema.SCHEDULES)
         connection.execute("insert or ignore into schedule_changes values(1, 0)")
         _initialize_recurring_revisions(connection)
-        connection.execute(
+        removed = connection.execute(
             "delete from recurring_schedule_summaries where schedule_id not in (select schedule_id from recurring_schedules)"
         )
+        if removed.rowcount:
+            timer_written(connection)
         rows = connection.execute(
             "select d.schedule_id, d.definition_json from recurring_schedules d left join recurring_schedule_summaries s "
             "using (schedule_id) where s.schedule_id is null order by d.schedule_id"
@@ -1348,11 +1351,20 @@ class _SchedulerLease:
             return db.execute(_ACQUIRE_LEASE, (self.LEASE_NAME, self.owner_id, now + self.lease_seconds, now)).rowcount == 1
 
     def renew(self, now_epoch: Optional[float] = None) -> bool:
+        tracker = self.store.timer_listening
+        track = getattr(tracker, "renew_lease", None)
+        generation = tracker.generation if track else None
         with self.store._writer() as db:
             now = _scheduler_epoch(now_epoch)
-            held = db.execute("update scheduler_leases set expires_at=? where lease_name=? and owner_id=? and expires_at>?",
-                              (now + self.lease_seconds, self.LEASE_NAME, self.owner_id, now)).rowcount == 1
+            args = (now + self.lease_seconds, self.LEASE_NAME, self.owner_id, now)
+            update = "update scheduler_leases set expires_at=? where lease_name=? and owner_id=? and expires_at>?"
+            if track and not tracker.stopped:
+                held, stamp = track(db, update, args)
+            else:
+                held, stamp = db.execute(update, args).rowcount == 1, None
             wake = held and self.store._timer_moved(db)
+        if track and stamp is not None:
+            tracker.observe(stamp, generation, args[0])
         if wake:
             self.store.changed.set()
         return held
@@ -1995,6 +2007,7 @@ def _upsert_recurring_schedule_summary(connection, definition: Schedule) -> None
     summary = _compact_schedule(definition, "recurring")
     summary["enabled"] = int(summary["enabled"])
     connection.execute(_SCHEDULE_UPSERT, (meta["id"], *(summary[field] for field in _SCHEDULE_FIELDS), _utc_now()))
+    timer_written(connection)
 
 
 def _utc_now() -> str:

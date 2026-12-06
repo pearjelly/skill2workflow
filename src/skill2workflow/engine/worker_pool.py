@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import heapq
 import json
+import sys
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -71,6 +72,7 @@ class WorkerPool:
         self.queue = queue if queue is not None else (control.backend.job_queue() if control.storage == "postgres"
                                                       else SQLiteJobQueue(control.executor.store.db_path))
         self.scheduler = scheduler
+        self._sqlite_clock = None
         self._scheduled_work = False
         self._schedule_took_last_slot = False
         self.workers = workers
@@ -104,6 +106,12 @@ class WorkerPool:
                 self.queue.watch(lambda payload: loop.call_soon_threadsafe(self._notify, payload))
             if self.scheduler is not None:
                 loop = asyncio.get_running_loop()
+                if isinstance(self.queue, SQLiteJobQueue) and sys.platform in ("darwin", "linux"):
+                    from ..persistence.sqlite_clock import SQLiteTimerWatch
+                    self._sqlite_clock = SQLiteTimerWatch.attach(
+                        self.queue._connections.path, self.scheduler, lambda hint: loop.call_soon_threadsafe(self._notify, hint),
+                    )
+                    self._timer_listening = self._sqlite_clock
                 self.scheduler.set_worker_wakeup(
                     lambda: loop.call_soon_threadsafe(self._notify_schedules),
                     arm_timer=lambda when: loop.call_soon_threadsafe(self._arm_timer, "recurring", when),
@@ -155,7 +163,10 @@ class WorkerPool:
             errors.extend(result for result in results if isinstance(result, BaseException))
         except BaseException as error:
             errors.append(error)
-        for close in (self._io.shutdown, self._execution.shutdown, self._branches.shutdown, self.queue.close):
+        cleanup = (self._io.shutdown, self._execution.shutdown, self._branches.shutdown, self.queue.close)
+        if self._sqlite_clock is not None:
+            cleanup = (self._sqlite_clock.close, *cleanup)
+        for close in cleanup:
             try:
                 close()
             except BaseException as error:

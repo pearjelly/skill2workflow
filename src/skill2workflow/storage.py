@@ -26,7 +26,7 @@ from .visualizer import OVERLAY_DEFAULTS, run_overlay_for_nodes
 from .api.identity import current_identity
 from ._gate_evidence import gate_decision, gate_markers
 from ._json_values import encode_finite_json, unique_json_object
-from ._sqlite_access import _RuntimeConnection, SQLiteRuntimeConnections, sqlite_connection
+from ._sqlite_access import _RuntimeConnection, SQLiteRuntimeConnections, sqlite_connection, timer_written
 from ._deadlines import ACTIVE_CLOCK, WORKFLOW_CLOCK, DEADLINES, clear_clocks, expired_deadline, parse_timestamp
 from ._visit_limit import VISIT_LIMIT_CODE, recorded_visit_limit
 from .artifact_io import inspect_workflow_artifact, workflow_artifact_issue
@@ -2558,10 +2558,12 @@ def _project_run(connection, state):
         execution = state.get("execution", {})
         wait = scheduled_timer(execution)
         if state["status"] == "waiting" and wait and not execution.get("parent_run_id"):
-            connection.execute(_TIMER_UPSERT,
+            changed = connection.execute(_TIMER_UPSERT,
                                (state["run_id"], wait["sequence"], wait["due_at"], json.dumps(execution.get("identity", {}))))
         else:
-            connection.execute("delete from run_timers where run_id=?", (state["run_id"],))
+            changed = connection.execute("delete from run_timers where run_id=?", (state["run_id"],))
+        if changed.rowcount:
+            timer_written(connection)
     _upsert_sqlite_summary(connection, state)
     _sync_workflow_deadline_index(connection, state)
 

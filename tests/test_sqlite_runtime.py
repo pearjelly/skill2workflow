@@ -1,11 +1,13 @@
 import json
 import sqlite3
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -226,6 +228,65 @@ class SQLiteRuntimeTests(TestCase):
                             pass
                         self.assertEqual(len(attempts), 1)
                 pool.close()
+
+    def test_timer_hint_faults_preserve_the_transaction_result_and_return_the_handle(self):
+        from skill2workflow._sqlite_access import observe_timer_writes, timer_written
+        from skill2workflow.schedules import RecurringScheduleStore
+
+        def read_from_another_writer(store):
+            with store._writer() as db:
+                return db.execute("select count(*) from row_value").fetchone()[0]
+
+        if _needs_mode_isolation():
+            self.skipTest("the mode-isolated pool uses neither native timer side channel")
+        cases = [(None, RuntimeError("hint"), False, False), (None, KeyboardInterrupt(), False, False),
+                 (ValueError("write failed"), RuntimeError("hint"), False, False),
+                 (ValueError("write failed"), KeyboardInterrupt(), True, False),
+                 (ValueError("after commit"), RuntimeError("hint"), True, True)]
+        for site in (("clock", "marker") if sys.platform == "linux" else ("clock",)):
+            for write_error, hint_error, retire, commit_first in cases:
+                with self.subTest(site=site, write=write_error, hint=hint_error, retire=retire), TemporaryDirectory() as tmp, ExitStack() as cleanup:
+                    store = RecurringScheduleStore(Path(tmp))
+                    pool = store._connections
+                    cleanup.callback(pool.close)
+                    with pool.connection() as db:
+                        db.execute("create table row_value(x)")
+                    handle = pool._threads.local.handle
+                    busy_at_callback = []
+                    def failed_hint(*args, busy_at_callback=busy_at_callback, handle=handle, hint_error=hint_error):
+                        busy_at_callback.append(handle.in_use)
+                        raise hint_error
+                    if site == "clock":
+                        clock = SimpleNamespace(scheduler=SimpleNamespace(_clock_hint=SimpleNamespace(set=failed_hint)))
+                        cleanup.callback(observe_timer_writes(db.file_identity, clock))
+                    else:
+                        cleanup.enter_context(patch("skill2workflow.persistence._inotify_timer.pulse", failed_hint))
+                    caught = None
+                    try:
+                        with store._writer() as borrowing:
+                            borrowing.execute("insert into row_value values (1)")
+                            timer_written(borrowing)
+                            if commit_first:
+                                borrowing.commit()
+                                borrowing.execute("insert into row_value values (2)")
+                            if retire:
+                                pool.close()
+                            if write_error:
+                                raise write_error
+                    except BaseException as error:
+                        caught = error
+                    expected = write_error or (hint_error if isinstance(hint_error, KeyboardInterrupt) else None)
+                    self.assertIs(caught, expected)
+                    self.assertEqual(busy_at_callback, [False])
+                    if retire:
+                        with self.assertRaises(sqlite3.ProgrammingError):
+                            borrowing.execute("select 1")
+                    with pool.connection() as reused:
+                        if not retire:
+                            self.assertIs(reused, borrowing)
+                    with ThreadPoolExecutor(max_workers=1) as peer:
+                        self.assertEqual(peer.submit(read_from_another_writer, store).result(timeout=2),
+                                         int(write_error is None or commit_first))
 
     def test_close_releases_a_handle_retained_by_a_failed_commit_traceback(self):
         from skill2workflow._sqlite_access import SQLiteRuntimeConnections

@@ -72,7 +72,24 @@ The first occurrence is the first matching instant at or after `starts_at`. The 
 
 `concurrency_policy` defaults to `allow`. With `forbid`, an earlier active run skips the new occurrence. With `replace`, the dispatcher requests cancellation of the earlier runs and admits the replacement once all have reached a terminal state. A cancellation still in progress skips that occurrence. Both guarded policies fence an unresolved earlier claim with unknown effects.
 
-The HTTP service waits for the earlier of the next enabled recurring occurrence and the next durable workflow timer, including retry backoff. The worker loop keeps only the earliest indexed deadline from each source in its wakeup heap. Operator edits wake the local scheduler after commit. On SQLite, lease renewal checks the indexed recurring deadline for changes from another process, and worker maintenance checks for newly persisted workflow timers.
+The HTTP service waits for the earlier of the next enabled recurring occurrence and the next durable workflow timer, including retry backoff. The worker loop keeps only the earliest indexed deadline from each source in its wakeup heap. Operator edits wake the local scheduler after commit. SQLite normally checks the indexed recurring deadline during lease renewal and the workflow timer deadline during worker maintenance.
+
+On macOS, a service using a unified WAL database and compatible SQLite can watch its workspace with FSEvents. A filesystem hint waits for the writer to finish. In-process timer updates also signal after commit. The heartbeat checks SQLite’s connection-local `data_version` before refreshing both indexed deadlines. Each renewal samples the same version, which recovers a missed notification. A healthy, idle owner makes no deadline-index queries. A commit from another connection can refresh both deadlines even if a logical timer value stayed the same. The database schema and offline JSON archives keep their existing format.
+
+On Linux with a unified SQLite WAL on local ext4, the service watches an owner-only,
+empty `.skill2workflow-timer-notice` file with inotify. A compatible process that
+changes a recurring deadline or a workflow timer signals by closing this file after
+the database transaction. Services sharing the workspace can then refresh their
+deadlines. The file stays in the workspace across service restarts. Older writers,
+raw SQL, and writers that exit after commit but before notification are detected
+during the next successful scheduler lease renewal, normally one third of the lease
+duration. Each renewal performs a SQLite `data_version` read. A quiet trusted owner
+reads neither deadline index. If the watch is lost or the file disappears, the
+service resumes indexed maintenance. Split databases, unverified file systems, and
+systems without the required native interfaces use indexed maintenance throughout.
+
+
+Standbys, split databases and platforms without the native watcher use indexed maintenance. Dropped events, a replaced file or a failed writer barrier restore that fallback. Restarting the service reconnects a failed watcher.
 
 PostgreSQL sends workspace notifications when transactions commit changes to either timer index. With psycopg 3.2.4 or later, each committed renewal of the recurring scheduler lease also sends its expiry through the same channel. While that delivery is current, service and worker maintenance continue with zero idle timer-index reads. The worker bounds confirmation by the lease expiry and by ten seconds on its local monotonic clock.
 

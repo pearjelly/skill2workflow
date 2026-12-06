@@ -6,7 +6,7 @@ import time
 import uuid
 from contextlib import contextmanager
 
-from .._sqlite_access import SQLiteRuntimeConnections
+from .._sqlite_access import SQLiteRuntimeConnections, timer_written
 from ..persistence import schema
 from ..storage import ExecutionFencedError
 from ..triggers import TriggerIdempotencyError
@@ -153,6 +153,8 @@ class JobQueue:
                            "values(?,?,'timer',?,?,?,'queued') on conflict(request_key) do nothing",
                            ("job_" + uuid.uuid4().hex, run_id, request_key, request_key, payload))
                 db.execute("delete from run_timers where run_id=? and sequence=?", (run_id, seq))
+            if due:
+                timer_written(db)
             return self._first_timer(db)
 
     def cancel_queued(self, run_id):

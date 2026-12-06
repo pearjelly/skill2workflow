@@ -560,6 +560,7 @@ class ServiceScheduleLoop:
         self.telemetry = telemetry
         self._dispatch_stop = threading.Event()
         self._heartbeat_stop = threading.Event()
+        self._clock_hint = threading.Event()
         # A newly held lease is not an activation signal: takeover must first
         # finish fencing interrupted work and reconciling its audit evidence.
         self._recovery_complete = threading.Event()
@@ -616,6 +617,7 @@ class ServiceScheduleLoop:
         if self._deadline_thread:
             self._deadline_thread.join()
         self._heartbeat_stop.set()
+        self._clock_hint.set()
         if self._heartbeat_thread:
             self._heartbeat_thread.join()
         self.dispatcher.release()
@@ -699,7 +701,12 @@ class ServiceScheduleLoop:
             except Exception as error:
                 self._record_failure(error)
                 delay = 0.2
-            self._heartbeat_stop.wait(delay)
+            clock = self.dispatcher.store.timer_listening
+            wait = getattr(clock, "wait_for_heartbeat", None)
+            if wait is None or clock.stopped:
+                self._heartbeat_stop.wait(delay)
+            else:
+                wait(delay)
 
     def _dispatch(self) -> None:
         wake = self.dispatcher.store.changed
@@ -807,6 +814,9 @@ class ServiceScheduleLoop:
         with self._dispatch_gate_lock:
             if not self._dispatch_stop.is_set() and not self._last_error:
                 self._recovery_generation += 1
+                reset_clock = getattr(self.dispatcher.store.timer_listening, "reset", None)
+                if reset_clock is not None:
+                    reset_clock()
                 self._recovery_complete.set()
                 self.dispatcher.store.changed.set()
                 self._notify_workers()  # A previous leader may already have advanced every due cursor.
