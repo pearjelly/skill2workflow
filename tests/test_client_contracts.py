@@ -113,6 +113,20 @@ class ClientContractTests(TestCase):
                     sdk.resume("run_x", vote, wait_ms=1000)
                 post.assert_called_once()
 
+    def test_sdk_rejects_requests_that_exceed_each_http_resources_byte_limit_before_sending(self):
+        from skill2workflow._skill_source import MAX_SKILL_FILE_BYTES
+        from skill2workflow.domain.api import SkillCompile, Trigger
+        from skill2workflow.webhooks import MAX_REQUEST_BODY_BYTES
+        sdk = WorkflowClient("http://127.0.0.1", Path("unused"))
+        with patch("skill2workflow.client.sdk._request_json") as send:
+            for submit in (lambda: sdk.trigger("demo", "1", Trigger(input={"text": "x" * MAX_REQUEST_BODY_BYTES})),
+                           lambda: sdk.compile(SkillCompile(skill_markdown="x" * (MAX_SKILL_FILE_BYTES + 1024)))):
+                with self.subTest(submit=submit):
+                    with self.assertRaises(ServiceActionError) as error:
+                        submit()
+                    self.assertEqual(error.exception.status_code, 413)
+            send.assert_not_called()
+
     def test_openapi_uses_domain_types_without_reading_schema_files(self):
         from skill2workflow.api.app import create_app
         from skill2workflow.domain.api import HTTP_RESPONSES

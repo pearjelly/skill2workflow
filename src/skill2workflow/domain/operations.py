@@ -201,6 +201,10 @@ class ServiceProbe(APIModel):
     health: HealthProbe
     readiness: ReadinessProbe
 
+    @staticmethod
+    def probe_status(health, readiness):
+        return readiness if health == "ok" else "unavailable"
+
     @model_validator(mode="after")
     def check_probe(self):
         health = self.health.status == "ok"
@@ -209,7 +213,7 @@ class ServiceProbe(APIModel):
         codes = {"ready": 200, "not_ready": 503}
         if self.readiness.status in codes and self.readiness.http_status != codes[self.readiness.status]:
             raise ValueError("inconsistent readiness status")
-        if self.status != (self.readiness.status if health else "unavailable"):
+        if self.status != self.probe_status(self.health.status, self.readiness.status):
             raise ValueError("inconsistent service status")
         return self
 

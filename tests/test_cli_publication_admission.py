@@ -2,25 +2,18 @@
 
 import copy
 import json
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
+
+from tests.support.cli import invoke_cli
 
 from skill2workflow import cli
 from skill2workflow.control_plane import LocalControlPlane
 
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def invoke(arguments):
-    output, error = StringIO(), StringIO()
-    with redirect_stdout(output), redirect_stderr(error):
-        status = cli.main(arguments)
-    return status, output.getvalue(), error.getvalue()
 
 
 def snapshot(root):
@@ -53,10 +46,10 @@ class CliPublicationAdmissionTests(TestCase):
     def reviewed_sources(self, root):
         package, bundle = root / "authoring", root / "review.s2w"
         skill = ROOT / "examples/skills/approval-flow/SKILL.md"
-        self.assertEqual(invoke(["authoring-export", str(skill), "--output-dir", str(package)])[0], 0)
+        self.assertEqual(invoke_cli("authoring-export", str(skill), "--output-dir", str(package))[0], 0)
         source = package / "workflow.json"
-        self.assertEqual(invoke(["bundle-create", str(source), "--output", str(bundle)])[0], 0)
-        status, review, error = invoke(["diff", str(source), str(source)])
+        self.assertEqual(invoke_cli("bundle-create", str(source), "--output", str(bundle))[0], 0)
+        status, review, error = invoke_cli("diff", str(source), str(source))
         self.assertEqual((status, error), (0, ""))
         return json.loads(review)["to"]["candidate_checksum"], [
             ["publish", str(source)], ["authoring-publish", str(package)], ["bundle-publish", str(bundle)],
@@ -78,8 +71,8 @@ class CliPublicationAdmissionTests(TestCase):
                                                 ("not-a-digest", "expected candidate checksum must be a lowercase SHA-256 hex digest")):
                             with self.subTest(command=args[0], storage=storage, state=state.name, reason=reason), \
                                  patch.object(cli, "LocalControlPlane", side_effect=AssertionError("opened state before pin check")):
-                                result = invoke([*args, "--storage", storage, "--state-dir", str(state),
-                                                 "--expected-candidate-checksum", invalid])
+                                result = invoke_cli(*args, "--storage", storage, "--state-dir", str(state),
+                                                 "--expected-candidate-checksum", invalid)
                                 self.assertEqual(result, (1, "", reason + "\n"))
             self.assertEqual(snapshot(root), before)
 
@@ -92,7 +85,7 @@ class CliPublicationAdmissionTests(TestCase):
                 flags = ["--state-dir", str(state), "--storage", storage, "--expected-candidate-checksum", pin]
                 for args in commands:
                     with self.subTest(storage=storage, command=args[0]):
-                        code, out, err = invoke([*args, *flags])
+                        code, out, err = invoke_cli(*args, *flags)
                         self.assertEqual((code, err), (0, ""))
                         self.assertEqual(json.loads(out)["checksum"], pin)
                 control = LocalControlPlane(state, storage=storage)
@@ -105,14 +98,14 @@ class CliPublicationAdmissionTests(TestCase):
             root = Path(tmp)
             pin, commands = self.reviewed_sources(root)
             command = commands[-1]
-            code, review, err = invoke(["bundle-verify", command[1]])
+            code, review, err = invoke_cli("bundle-verify", command[1])
             self.assertEqual((code, err), (0, ""))
             digest = json.loads(review)["bundle_sha256"]
             self.assertNotEqual(pin, digest)
             state = root / "state"
             def publish(candidate, archive):
-                return invoke([*command, "--state-dir", str(state), "--expected-candidate-checksum", candidate,
-                               "--expected-bundle-sha256", archive])
+                return invoke_cli(*command, "--state-dir", str(state), "--expected-candidate-checksum", candidate,
+                               "--expected-bundle-sha256", archive)
             for candidate, archive in ((pin, pin), (digest, digest)):
                 code, out, err = publish(candidate, archive)
                 self.assertEqual((code, out), (1, ""))
@@ -133,19 +126,19 @@ class CliPublicationAdmissionTests(TestCase):
             draft.write_text(json.dumps(doc, sort_keys=True), encoding="utf-8")
             args = ["publish", str(draft), "--state-dir", str(state), "--storage", "sqlite",
                     "--expected-candidate-checksum"]
-            code, out, err = invoke([*args, original_pin])
+            code, out, err = invoke_cli(*args, original_pin)
             self.assertEqual((code, err, json.loads(out)["checksum"]), (0, "", original_pin))
             doc["workflow"]["name"] += " - revised"
             draft.write_text(json.dumps(doc), encoding="utf-8")
             saved = snapshot(state)
-            self.assertEqual(invoke([*args, original_pin]),
+            self.assertEqual(invoke_cli(*args, original_pin),
                              (1, "", "workflow candidate checksum does not match the reviewed draft\n"))
             self.assertEqual(snapshot(state), saved)
-            code, review, err = invoke(["diff", str(reviewed), str(draft)])
+            code, review, err = invoke_cli("diff", str(reviewed), str(draft))
             self.assertEqual((code, err), (0, ""))
             new_pin = json.loads(review)["to"]["candidate_checksum"]
             self.assertNotEqual(new_pin, original_pin)
-            code, out, err = invoke([*args, new_pin])
+            code, out, err = invoke_cli(*args, new_pin)
             self.assertEqual((code, out), (1, ""))
             self.assertIn("immutable", err)
             control = LocalControlPlane(state, storage="sqlite")
@@ -165,7 +158,7 @@ class CliPublicationAdmissionTests(TestCase):
                 return LocalControlPlane(*args, **kwargs)
             with patch.object(cli, "_load_json", return_value=workflow) as read, \
                  patch.object(cli, "LocalControlPlane", side_effect=open_publisher):
-                self.assertEqual(invoke([*raw, "--state-dir", str(state), "--expected-candidate-checksum", pin]),
+                self.assertEqual(invoke_cli(*raw, "--state-dir", str(state), "--expected-candidate-checksum", pin),
                                  (1, "", "workflow candidate checksum does not match the reviewed draft\n"))
             read.assert_called_once_with(Path(raw[1]))
             control = LocalControlPlane(state)
@@ -180,7 +173,7 @@ class CliPublicationAdmissionTests(TestCase):
                     with self.subTest(storage=storage, source=source.name):
                         state = root / (source.stem + "-state")
                         before = snapshot(root)
-                        status, output, error = invoke(["publish", str(source), "--state-dir", str(state), "--storage", storage])
+                        status, output, error = invoke_cli("publish", str(source), "--state-dir", str(state), "--storage", storage)
                         self.assertEqual(status, 1)
                         self.assertEqual(output, "")
                         self.assertIn(message, error)
@@ -200,7 +193,7 @@ class CliPublicationAdmissionTests(TestCase):
                     with self.subTest(storage=storage, source=source.name):
                         before = snapshot(state)
                         with patch.object(cli, "LocalControlPlane", side_effect=AssertionError("publisher constructed before admission")) as control:
-                            status, output, error = invoke(["publish", str(source), "--state-dir", str(state), "--storage", storage])
+                            status, output, error = invoke_cli("publish", str(source), "--state-dir", str(state), "--storage", storage)
                         control.assert_not_called()
                         self.assertEqual(status, 1)
                         self.assertEqual(output, "")
@@ -213,15 +206,15 @@ class CliPublicationAdmissionTests(TestCase):
                 root, package, state = Path(tmp), Path(tmp) / "authoring", Path(tmp) / "state"
                 skill = root / "SKILL.md"
                 skill.write_text("## Checklist\n1. Review draft\n", encoding="utf-8")
-                self.assertEqual(invoke(["authoring-export", str(skill), "--output-dir", str(package)])[0], 0)
+                self.assertEqual(invoke_cli("authoring-export", str(skill), "--output-dir", str(package))[0], 0)
                 (package / "workflow.json").write_text("{}", encoding="utf-8")
                 before = snapshot(package)
-                status, output, error = invoke(["authoring-publish", str(package), "--state-dir", str(state), "--storage", storage])
+                status, output, error = invoke_cli("authoring-publish", str(package), "--state-dir", str(state), "--storage", storage)
                 self.assertEqual((status, output, error), (1, "", "authoring artifact verification failed\n"))
                 self.assertFalse(state.exists())
                 self.assertEqual(snapshot(package), before)
                 with patch.object(cli, "LocalControlPlane", side_effect=AssertionError("publisher constructed before verification")) as control:
-                    self.assertEqual(invoke(["authoring-publish", str(package), "--state-dir", str(state), "--storage", storage])[0], 1)
+                    self.assertEqual(invoke_cli("authoring-publish", str(package), "--state-dir", str(state), "--storage", storage)[0], 1)
                 control.assert_not_called()
 
     def test_bundle_verification_keeps_its_existing_preinitialization_refusal(self):
@@ -230,7 +223,7 @@ class CliPublicationAdmissionTests(TestCase):
                 bundle, state = Path(tmp) / "broken.s2w", Path(tmp) / "state"
                 bundle.write_bytes(b"invalid-public-bundle-example")
                 with patch.object(cli, "LocalControlPlane", side_effect=AssertionError("publisher constructed before verification")) as control:
-                    status, output, error = invoke(["bundle-publish", str(bundle), "--state-dir", str(state), "--storage", storage])
+                    status, output, error = invoke_cli("bundle-publish", str(bundle), "--state-dir", str(state), "--storage", storage)
                 self.assertEqual(status, 1)
                 self.assertEqual(output, "")
                 self.assertIn("verification failed", error)
@@ -243,21 +236,21 @@ class CliPublicationAdmissionTests(TestCase):
             with TemporaryDirectory() as tmp:
                 root, package = Path(tmp), Path(tmp) / "authoring"
                 skill = ROOT / "examples/skills/approval-flow/SKILL.md"
-                self.assertEqual(invoke(["authoring-export", str(skill), "--output-dir", str(package)])[0], 0)
+                self.assertEqual(invoke_cli("authoring-export", str(skill), "--output-dir", str(package))[0], 0)
                 source = package / "workflow.json"
                 original = source.read_bytes()
                 workflow = json.loads(original)
                 bundle = root / "workflow.s2w"
-                self.assertEqual(invoke(["bundle-create", str(source), "--output", str(bundle)])[0], 0)
+                self.assertEqual(invoke_cli("bundle-create", str(source), "--output", str(bundle))[0], 0)
                 for command, location in (("publish", source), ("authoring-publish", package), ("bundle-publish", bundle)):
                     with self.subTest(storage=storage, command=command):
                         state = root / command
                         arguments = [command, str(location), "--state-dir", str(state), "--storage", storage]
-                        status, output, error = invoke(arguments)
+                        status, output, error = invoke_cli(*arguments)
                         self.assertEqual((status, error), (0, ""))
                         first = json.loads(output)
                         self.assertEqual(first["status"], "published")
-                        again, output, error = invoke(arguments)
+                        again, output, error = invoke_cli(*arguments)
                         self.assertEqual((again, error), (0, ""))
                         self.assertEqual(json.loads(output), first)
                         control = LocalControlPlane(state, storage=storage)
@@ -280,7 +273,7 @@ class CliPublicationAdmissionTests(TestCase):
 
             with patch.object(cli, "_load_json", return_value=workflow), \
                  patch.object(cli, "LocalControlPlane", side_effect=create_control):
-                status, output, error = invoke(["publish", "synthetic.json", "--state-dir", str(state), "--storage", "sqlite"])
+                status, output, error = invoke_cli("publish", "synthetic.json", "--state-dir", str(state), "--storage", "sqlite")
             self.assertEqual(status, 1)
             self.assertEqual(output, "")
             self.assertIn("entry must reference", error)

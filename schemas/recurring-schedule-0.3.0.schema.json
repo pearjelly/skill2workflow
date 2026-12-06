@@ -1,75 +1,142 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://skill2workflow.dev/schemas/recurring-schedule-0.3.0.schema.json",
-  "title": "skill2workflow durable calendar schedule",
-  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "required": ["schema_version", "schedule", "trigger"],
   "allOf": [
     {
-      "if": {"properties": {"trigger": {"not": {"required": ["idempotency_key_prefix"]}}}},
-      "then": {"properties": {"schedule": {"properties": {"id": {"maxLength": 102}}}}}
+      "if": {
+        "properties": {
+          "trigger": {
+            "not": {
+              "required": [
+                "idempotency_key_prefix"
+              ]
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "schedule": {
+            "properties": {
+              "id": {
+                "maxLength": 102,
+                "pattern": "^[A-Za-z0-9_.-]+$"
+              }
+            }
+          }
+        }
+      }
     }
   ],
   "properties": {
-    "schema_version": {
-      "const": "skill2workflow-schedule-0.3.0"
-    },
     "schedule": {
-      "type": "object",
       "additionalProperties": false,
+      "properties": {
+        "concurrency_policy": {
+          "enum": [
+            "allow",
+            "forbid",
+            "replace"
+          ],
+          "title": "Concurrency Policy",
+          "type": "string"
+        },
+        "cron": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Cron",
+          "type": "string"
+        },
+        "enabled": {
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "id": {
+          "minLength": 1,
+          "pattern": "^(?:[A-Za-z0-9_.-]|[^\\x00-\\x7f])+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "jitter_seconds": {
+          "maximum": 59,
+          "minimum": 0,
+          "title": "Jitter Seconds",
+          "type": "integer"
+        },
+        "missed_run_policy": {
+          "enum": [
+            "latest",
+            "skip"
+          ],
+          "title": "Missed Run Policy",
+          "type": "string"
+        },
+        "starts_at": {
+          "format": "date-time",
+          "minLength": 1,
+          "title": "Starts At",
+          "type": "string"
+        },
+        "timezone": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Timezone",
+          "type": "string"
+        },
+        "version": {
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        },
+        "workflow_id": {
+          "minLength": 1,
+          "title": "Workflow Id",
+          "type": "string"
+        }
+      },
       "required": [
         "id",
         "workflow_id",
         "version",
         "starts_at",
+        "missed_run_policy",
         "cron",
-        "timezone",
-        "missed_run_policy"
+        "timezone"
       ],
-      "properties": {
-        "id": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_.-]+$"
-        },
-        "workflow_id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "version": {
-          "type": "string",
-          "minLength": 1
-        },
-        "starts_at": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "jitter_seconds": {"type": "integer", "minimum": 0, "maximum": 59},
-        "concurrency_policy": {"enum": ["allow", "forbid", "replace"]},
-        "cron": {"type": "string", "minLength": 1, "maxLength": 256},
-        "timezone": {"type": "string", "minLength": 1, "maxLength": 128},
-        "missed_run_policy": {
-          "enum": ["latest", "skip"]
-        },
-        "enabled": {
-          "type": "boolean"
-        }
-      }
+      "title": "CalendarFields",
+      "type": "object"
+    },
+    "schema_version": {
+      "const": "skill2workflow-schedule-0.3.0",
+      "title": "Schema Version",
+      "type": "string"
     },
     "trigger": {
-      "type": "object",
       "additionalProperties": false,
       "properties": {
         "idempotency_key_prefix": {
-          "type": "string",
-          "minLength": 1,
           "maxLength": 102,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_.:-]+$",
+          "title": "Idempotency Key Prefix",
+          "type": "string"
         },
         "input": {
+          "additionalProperties": true,
+          "title": "Input",
           "type": "object"
         }
-      }
+      },
+      "title": "ScheduleTrigger",
+      "type": "object"
     }
-  }
+  },
+  "required": [
+    "schema_version",
+    "schedule",
+    "trigger"
+  ],
+  "title": "skill2workflow durable calendar schedule",
+  "type": "object"
 }

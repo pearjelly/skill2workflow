@@ -10,6 +10,43 @@ from tests.test_service import _approval_workflow
 
 
 class WorkerPoolTests(IsolatedAsyncioTestCase):
+    async def test_successive_parallel_jobs_reuse_branch_workers_and_bind_each_jobs_actor(self):
+        from threading import current_thread
+        from skill2workflow.api.identity import bound_identity, current_identity
+        from tests.test_dag_runner import ConcurrentEffects, dag
+
+        observed = {}
+        class Effects(ConcurrentEffects):
+            def execute_connector(self, node, **options):
+                observed.setdefault(current_identity()["actor_id"], set()).add(current_thread())
+                return super().execute_connector(node, **options)
+
+        self.control.executor.connector_runtime = Effects()
+        self.control.publish_workflow(dag())
+        await self.pool.start()
+        for actor in ("alice", "bob"):
+            with bound_identity(actor_id=actor):
+                job = await self.pool.submit_trigger({"workflow_id": "fan", "version": "1"})
+            result = await self.pool.wait(job["job_id"], 3000)
+            self.assertEqual(result["result"]["run_status"], "completed")
+        self.assertEqual(len(observed["alice"]), 2)
+        self.assertEqual(observed["alice"], observed["bob"])
+        # A group nested under a waiting parent must be able to make progress independently.
+        parent = dag()
+        parent["workflow"]["id"] = "nested"
+        for node in parent["nodes"]:
+            if node["type"] == "tool_call":
+                del node["connector"]
+                node.update(type="sub_workflow", workflow_id="fan", version="1")
+        self.control.publish_workflow(parent)
+        with bound_identity(actor_id="carol"):
+            job = await self.pool.submit_trigger({"workflow_id": "nested", "version": "1"})
+        result = await self.pool.wait(job["job_id"], 3000)
+        self.assertEqual(result["result"]["run_status"], "completed")
+        self.assertTrue(observed["carol"].isdisjoint(observed["alice"]))
+        await self.pool.close()
+        self.assertFalse(any(worker.is_alive() for worker in observed["alice"]))
+
     async def asyncSetUp(self):
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

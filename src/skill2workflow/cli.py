@@ -227,11 +227,6 @@ def _main(argv=None) -> int:
     return args.func(args)
 
 
-def cmd_parse(args: argparse.Namespace) -> int:
-    _print_json(runtime.parser.parse_skill_file(args.skill))
-    return 0
-
-
 def cmd_compile(args: argparse.Namespace) -> int:
     if args.assist_llm:
         from .adapters.assist import make_draft
@@ -266,17 +261,6 @@ def cmd_accept_draft(args):
     if not _write_authoring_json(args, workflow, ("assisted draft", args.draft)):
         _print_json(workflow)
     return 0
-
-
-def cmd_authoring_export(args: argparse.Namespace) -> int:
-    _print_json(runtime.authoring_artifacts.create_authoring_artifacts(args.skill, args.output_dir))
-    return 0
-
-
-def cmd_authoring_verify(args: argparse.Namespace) -> int:
-    report = runtime.authoring_artifacts.verify_authoring_artifacts(args.output_dir)
-    _print_json(report)
-    return 0 if report["valid"] else 1
 
 
 def cmd_authoring_repair(args: argparse.Namespace) -> int:
@@ -420,27 +404,6 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     else:
         _print_json(report)
     return 0 if report["ready"] else 1
-
-
-def cmd_bundle_create(args: argparse.Namespace) -> int:
-    result = runtime.bundles.create_workflow_bundle(
-        _load_json(args.workflow),
-        args.output,
-        overwrite=args.force,
-    )
-    _print_json(result)
-    return 0
-
-
-def cmd_bundle_verify(args: argparse.Namespace) -> int:
-    report = runtime.bundles.verify_workflow_bundle(args.bundle)
-    _print_json(report)
-    return 0 if report["valid"] else 1
-
-
-def cmd_bundle_export_dsl(args: argparse.Namespace) -> int:
-    _print_json(runtime.bundles.export_bundle_dsl(args.bundle, args.output, expected_bundle_sha256=args.expected_bundle_sha256))
-    return 0
 
 
 def cmd_bundle_diff(args: argparse.Namespace) -> int:
@@ -640,31 +603,21 @@ def cmd_show(args: argparse.Namespace) -> int:
             from .gate_history import build_gate_history, render_gate_history
 
             report = build_gate_history(state, before=args.before_waiting_sequence)
-            if args.format == "text":
-                print(render_gate_history(report), end="")
-            else:
-                _print_json(report)
+            render = render_gate_history
         elif args.gate_trace is not None:
             from .gate_trace import build_gate_trace, render_gate_trace
 
             report = build_gate_trace(state, args.gate_trace)
-            if args.format == "text":
-                print(render_gate_trace(report, events=state["events"]), end="")
-            else:
-                _print_json(report)
+            render = partial(render_gate_trace, events=state["events"])
         elif args.http_results:
             from .run_http_results import build_run_http_results, render_run_http_results
 
             report = build_run_http_results(state)
-            if args.format == "text":
-                print(render_run_http_results(report, events=state["events"]), end="")
-            else:
-                _print_json(report)
+            render = partial(render_run_http_results, events=state["events"])
         else:
-            _print_json(runtime.bundle_runs.bundle_run_summary(state))
-        return 0
-    _print_json(runtime.executor.LocalExecutor(args.state_dir, storage=args.storage).get_run(args.run_id))
-    return 0
+            return _report(runtime.bundle_runs.bundle_run_summary(state))
+        return _report(report, render if args.format == "text" else None)
+    return _report(runtime.executor.LocalExecutor(args.state_dir, storage=args.storage).get_run(args.run_id))
 
 
 def cmd_publish(args: argparse.Namespace) -> int:
@@ -766,15 +719,6 @@ def cmd_service(args: argparse.Namespace) -> int:
         runtime.service.load_service_config(args.config), event_logger=runtime.telemetry.OperationalEventLogger()))
 
 
-def cmd_service_doctor(args: argparse.Namespace) -> int:
-    result = runtime.service_doctor.diagnose_service(args.config)
-    if args.format == "text":
-        print(runtime.service_doctor.render_service_doctor_text(result), end="")
-    else:
-        _print_json(result)
-    return 0 if result["status"] == "ready" else 1
-
-
 def cmd_sqlite_lock_probe(args: argparse.Namespace) -> int:
     result = (runtime.sqlite_lock_probe.probe_wal_read(temp_dir=args.temp_dir) if args.wal_read
               else runtime.sqlite_lock_probe.probe(args.iterations or 1000, temp_dir=args.temp_dir))
@@ -789,57 +733,19 @@ def cmd_service_go_live_check(args: argparse.Namespace) -> int:
             args.service_url,
             args.auth_token_file,
             verify_lark_tenant_credential=args.verify_lark_tenant_credential,
-            **({"configured_instance": True} if args.configured_instance else {}),
-            **({"require_clean_run_audit": True} if args.require_clean_run_audit else {}),
-            **({"require_recurring_dispatch_held": True} if args.require_recurring_dispatch_held else {}),
+            **_enabled(args, "configured_instance", "require_clean_run_audit", "require_recurring_dispatch_held"),
         )
     except KeyboardInterrupt:
         if not (args.require_clean_run_audit or args.require_recurring_dispatch_held):
             raise
         print("go-live check interrupted", file=sys.stderr)
         return 130
-    if args.format == "text":
-        print(runtime.go_live.render_go_live_text(result), end="")
-    else:
-        _print_json(result)
-    return 0 if result["status"] == "ready" else 1
-
-
-def cmd_service_lark_tenant_credential_check(args: argparse.Namespace) -> int:
-    result = runtime.tenant_credentials.check_lark_tenant_credential(args.config)
-    _print_json(result)
-    return 0 if result["status"] == "ready" else 1
-
-
-def cmd_service_init(args: argparse.Namespace) -> int:
-    return _service_bootstrap_action(
-        lambda: runtime.service_bootstrap.initialize_service_workspace(
-            args.root,
-            host=args.host,
-            port=args.port,
-            http_allowed_origins=args.http_allowed_origins,
-            lark_app_id=args.lark_app_id,
-            lark_app_secret_handle=args.lark_app_secret_handle,
-        ),
-        interrupt_message="service bootstrap interrupted",
-    )
+    return _report(result, runtime.go_live.render_go_live_text if args.format == "text" else None, success=("status", "ready"))
 
 
 def cmd_service_token_rotate(args: argparse.Namespace) -> int:
     return _service_bootstrap_action(
         lambda: runtime.service_bootstrap.rotate_service_token(runtime.service.load_service_config(args.config).auth_token_file)
-    )
-
-
-def cmd_systemd_unit(args: argparse.Namespace) -> int:
-    return _systemd_unit_action(
-        lambda: runtime.systemd_service.write_systemd_service_unit(
-            args.config,
-            args.output,
-            service_user=args.service_user,
-            service_group=args.service_group,
-            executable=args.executable,
-        )
     )
 
 
@@ -887,16 +793,6 @@ def cmd_restore(args: argparse.Namespace) -> int:
     return _state_action("backup",
         lambda: runtime.backup.restore_state_backup(args.backup_dir, args.state_dir)
     )
-
-
-def cmd_state_import_json(args):
-    from .persistence.json_exchange import import_json
-    return _state_action("upgrade", lambda: import_json(args.state_dir, args.output_dir))
-
-
-def cmd_state_export_json(args):
-    from .persistence.json_exchange import export_json
-    return _state_action("upgrade", lambda: export_json(args.state_dir, args.output_dir))
 
 
 def cmd_state_retention_apply(args: argparse.Namespace) -> int:
@@ -1027,10 +923,6 @@ def _workflow_client(args):
     return WorkflowClient(args.service_url, args.auth_token_file)
 
 
-def cmd_service_job(args):
-    return _service_action(lambda: _workflow_client(args).job(args.job_id).model_dump(exclude_unset=True))
-
-
 def cmd_service_signal(args):
     from .domain.api import Signal
     def submit():
@@ -1041,11 +933,6 @@ def cmd_service_signal(args):
         result = _workflow_client(args).signal(args.run_id, signal, wait_ms=args.wait_ms or 0)
         return result.model_dump(exclude_unset=True)
     return _service_action(submit)
-
-
-def cmd_service_resume_from_checkpoint(args):
-    return _service_action(lambda: _workflow_client(args).resume_from_checkpoint(
-        args.run_id, wait_ms=args.wait_ms or 0).model_dump(exclude_unset=True))
 
 
 def cmd_service_run_events(args: argparse.Namespace) -> int:
@@ -1072,16 +959,6 @@ def cmd_service_approval_review(args: argparse.Namespace) -> int:
     )
 
 
-def cmd_service_recurring_dispatch_find_run(args: argparse.Namespace) -> int:
-    renderer = None
-    if args.format == "text":
-        from .triggers import render_recurring_dispatch_run_review_text
-        renderer = render_recurring_dispatch_run_review_text
-    return _service_action(lambda: runtime.service_client.fetch_recurring_dispatch_run_review(
-        args.service_url, args.auth_token_file, args.dispatch_id,
-    ), text_renderer=renderer)
-
-
 def cmd_service_probe(args: argparse.Namespace) -> int:
     return _probe_result(lambda: runtime.service_client.fetch_service_probe(args.service_url))
 
@@ -1104,11 +981,6 @@ def cmd_service_wait(args: argparse.Namespace) -> int:
 
 
 def cmd_service_workflow_preflight(args: argparse.Namespace) -> int:
-    profile = {}
-    if args.http_request_checks:
-        profile["http_request_checks"] = True
-    elif args.http_mapping_checks:
-        profile["http_mapping_checks"] = True
     return _service_preflight_action(
         lambda: runtime.service_client.fetch_workflow_preflight(
             args.service_url,
@@ -1117,28 +989,23 @@ def cmd_service_workflow_preflight(args: argparse.Namespace) -> int:
             args.version,
             input_value=_load_json(args.input) if args.input else None,
             input_present=args.input is not None,
-            **profile,
+            **_enabled(args, "http_request_checks", "http_mapping_checks"),
         ),
         output_format=args.format,
     )
 
 
-def cmd_service_workflow_publish(args: argparse.Namespace) -> int:
-    def publish_candidate():
-        workflow = _load_service_release_candidate(args)
-        options = {}
-        if args.expected_candidate_checksum is not None:
-            options["expected_candidate_checksum"] = args.expected_candidate_checksum
-        return runtime.service_client.post_workflow_release(args.service_url, args.auth_token_file, workflow, **options)
+def _release_action(args, operation, **options):
+    return _service_action(lambda: operation(args.service_url, args.auth_token_file, _load_service_release_candidate(args), **options))
 
-    return _service_action(publish_candidate)
+
+def cmd_service_workflow_publish(args: argparse.Namespace) -> int:
+    return _release_action(args, runtime.service_client.post_workflow_release, **_supplied(args, "expected_candidate_checksum"))
 
 
 def cmd_service_workflow_release_preflight(args: argparse.Namespace) -> int:
     if not args.http_request_checks:
-        return _service_action(lambda: runtime.service_client.post_workflow_release_preflight(
-            args.service_url, args.auth_token_file, _load_service_release_candidate(args),
-        ))
+        return _release_action(args, runtime.service_client.post_workflow_release_preflight)
 
     hints = {} if args.format == "text" else None
 
@@ -1155,13 +1022,7 @@ def cmd_service_workflow_release_preflight(args: argparse.Namespace) -> int:
 
 
 def cmd_service_workflow_release_target_review(args: argparse.Namespace) -> int:
-    return _service_action(
-        lambda: runtime.service_client.post_workflow_release_target_review(
-            args.service_url,
-            args.auth_token_file,
-            _load_service_release_candidate(args),
-        )
-    )
+    return _release_action(args, runtime.service_client.post_workflow_release_target_review)
 
 
 def cmd_service_workflow_deprecate(args: argparse.Namespace) -> int:
@@ -1183,15 +1044,7 @@ def cmd_service_workflow_deprecate(args: argparse.Namespace) -> int:
 
 
 def cmd_service_trigger(args: argparse.Namespace) -> int:
-    options = {}
-    if args.require_ready_input:
-        options["require_ready_input"] = True
-    elif args.require_ready_http_request:
-        options["require_ready_http_request"] = True
-    elif args.receipt_only:
-        options["receipt_only"] = True
-    elif args.find_run:
-        options["find_run"] = True
+    options = _enabled(args, "require_ready_input", "require_ready_http_request", "receipt_only", "find_run")
     lookup = args.receipt_only or args.find_run
 
     def trigger_workflow():
@@ -1236,33 +1089,14 @@ def cmd_service_support_bundle(args: argparse.Namespace) -> int:
 
 
 def cmd_service_audit_consistency(args: argparse.Namespace) -> int:
+    service = (args.service_url, args.auth_token_file)
     if args.scan:
-        return _audit_scan_action(args, lambda **options: runtime.service_client.scan_run_audit(args.service_url, args.auth_token_file, **options))
+        return _audit_scan_action(args, partial(runtime.service_client.scan_run_audit, *service))
     if args.page:
-        page_options = {"cursor": args.cursor} if args.cursor is not None else {}
-        if args.max_items is not None:
-            page_options["max_items"] = args.max_items
-        return _service_action(
-            lambda: runtime.service_client.fetch_run_audit_page(args.service_url, args.auth_token_file, **page_options)
-        )
-    if args.summary:
-        return _service_action(
-            lambda: runtime.service_client.fetch_audit_consistency(args.service_url, args.auth_token_file, summary_only=True)
-        )
-    if args.run_id:
-        return _service_action(
-            lambda: runtime.service_client.fetch_audit_consistency(
-                args.service_url,
-                args.auth_token_file,
-                args.run_id,
-            )
-        )
-    return _service_action(
-        lambda: runtime.service_client.fetch_audit_consistency(
-            args.service_url,
-            args.auth_token_file,
-        )
-    )
+        return _service_action(lambda: runtime.service_client.fetch_run_audit_page(*service, **_supplied(args, "cursor", "max_items")))
+    run = (args.run_id,) if args.run_id else ()
+    options = {"summary_only": True} if args.summary else {}
+    return _service_action(lambda: runtime.service_client.fetch_audit_consistency(*service, *run, **options))
 
 
 def cmd_control_run_page(args: argparse.Namespace) -> int:
@@ -1311,25 +1145,6 @@ def cmd_audit_verify(args: argparse.Namespace) -> int:
     result = runtime.control_plane.LocalControlPlane(args.state_dir, storage=args.storage).verify_audit_integrity()
     _print_json(result)
     return 0 if result.get("status") == "valid" else 1
-
-
-def cmd_audit_evidence(args: argparse.Namespace) -> int:
-    result = runtime.audit_evidence.export_audit_evidence(
-        args.state_dir,
-        args.output,
-        max_items=args.max_items,
-        workflow_id=args.workflow_id,
-        workflow_version=args.workflow_version,
-        run_id=args.run_id,
-        event_type=args.event_type,
-    )
-    _print_json(result)
-    return 0
-
-
-def cmd_audit_evidence_verify(args: argparse.Namespace) -> int:
-    _print_json(runtime.audit_evidence.verify_audit_evidence_file(args.path, check_page_consistency=args.check_page_consistency))
-    return 0
 
 
 def cmd_connectors(args: argparse.Namespace) -> int:
@@ -1516,6 +1331,22 @@ def _print_json(value) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
+def _report(value, renderer=None, *, success=None):
+    if renderer:
+        print(renderer(value), end="")
+    else:
+        _print_json(value)
+    return int(success is not None and value.get(success[0]) != success[1])
+
+
+def _supplied(args, *names):
+    return {name: getattr(args, name) for name in names if getattr(args, name) is not None}
+
+
+def _enabled(args, *names):
+    return {name: True for name in names if getattr(args, name)}
+
+
 def _write_authoring_json(args, value, *protected_inputs) -> bool:
     output = args.atomic_output or args.output
     if output is None:
@@ -1563,9 +1394,7 @@ def _publish_workflow(workflow, state_dir: Path, storage: str, *, expected_candi
 
 def _control_action(callback, *, success_status=None) -> int:
     try:
-        report = callback()
-        _print_json(report)
-        return 0 if success_status is None or report.get("status") == success_status else 1
+        return _report(callback(), success=("status", success_status) if success_status is not None else None)
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 1
@@ -1575,8 +1404,7 @@ def _control_action(callback, *, success_status=None) -> int:
 
 
 def _audit_scan_action(args, callback) -> int:
-    options = {name: getattr(args, name) for name in ("cursor", "max_items", "max_pages")
-               if getattr(args, name) is not None}
+    options = _supplied(args, "cursor", "max_items", "max_pages")
     try:
         report = callback(**options)
         _print_json(report)
@@ -1589,44 +1417,49 @@ def _audit_scan_action(args, callback) -> int:
 
 
 def _invoke_operation(operation, args):
-    state_action = {"backup": "backup", "migration": "upgrade", "retention": "retention"}.get(operation.target)
+    from importlib import import_module
+    target = operation.target
+    state_actions = {"backup": "backup", "migration": "upgrade", "persistence.json_exchange": "upgrade", "retention": "retention"}
+    factories = {"control": ("control_plane", "LocalControlPlane"), "schedules": ("schedules", "LocalScheduleRunner"),
+                 "executor": ("executor", "LocalExecutor")}
 
     def invoke():
         prefix = ()
-        if state_action:
-            method = getattr(getattr(runtime, operation.target), operation.name)
-        elif operation.target == "service":
-            method = getattr(runtime.service_client, operation.name)
+        if target in factories:
+            module, name = factories[target]
+            factory = getattr(getattr(runtime, module), name)
+            owner = factory(args.state_dir, storage=args.storage)
+        elif target == "service":
+            owner = runtime.service_client
             prefix = (args.service_url, args.auth_token_file)
+        elif target == "sdk":
+            owner = _workflow_client(args)
         else:
-            if operation.target == "control":
-                factory = runtime.control_plane.LocalControlPlane
-            elif operation.target == "schedules":
-                factory = runtime.schedules.LocalScheduleRunner
-            else:
-                factory = runtime.executor.LocalExecutor
-            method = getattr(factory(args.state_dir, storage=args.storage), operation.name)
-        values = vars(args)
-        arguments = [_load_json(values[key]) if key in operation.json_files else values[key]
-                     for key in operation.positional]
-        options = {key: values[key] for key in operation.keywords}
-        options.update({key: values[key] for key in operation.optional if values[key] is not None})
-        return method(*prefix, *arguments, **options, **operation.constants)
+            owner = getattr(runtime, target, None) or import_module("." + target, __package__)
+        arguments, options = operation.arguments(vars(args), _load_json)
+        result = getattr(owner, operation.name)(*prefix, *arguments, **options)
+        return result.model_dump(exclude_unset=True) if target == "sdk" else result
 
-    if state_action:
-        return _state_action(state_action, invoke)
-    action = _service_action if operation.target == "service" else _control_action
-    return action(invoke)
+    renderer = None
+    if operation.renderer and args.format == "text":
+        module, name = operation.renderer
+        renderer = getattr(getattr(runtime, module, None), name, None)
+        if renderer is None:
+            renderer = getattr(import_module("." + module, __package__), name)
+    if target in state_actions:
+        return _state_action(state_actions[target], invoke)
+    if target in {"service", "sdk"}:
+        return _service_action(invoke, text_renderer=renderer)
+    if target in factories:
+        return _control_action(invoke)
+    if target == "service_bootstrap":
+        return _service_bootstrap_action(invoke, interrupt_message="service bootstrap interrupted")
+    return _report(invoke(), renderer, success=operation.success)
 
 
 def _service_action(callback, *, success_status=None, text_renderer=None) -> int:
     try:
-        report = callback()
-        if text_renderer is None:
-            _print_json(report)
-        else:
-            print(text_renderer(report), end="")
-        return 0 if success_status is None or report.get("status") == success_status else 1
+        return _report(callback(), text_renderer, success=("status", success_status) if success_status is not None else None)
     except runtime.service_client.TriggerPreflightError as error:
         print(str(error), file=sys.stderr)
         if error.report is not None:
@@ -1778,11 +1611,7 @@ def _local_backup_readiness(state_dir: Path, *, output_format: str = "json") -> 
     except KeyboardInterrupt:
         print("backup readiness interrupted", file=sys.stderr)
         return 130
-    if output_format == "text":
-        print(render_state_backup_readiness_text(report), end="")
-    else:
-        _print_json(report)
-    return 0 if report["backup_allowed"] else 1
+    return _report(report, render_state_backup_readiness_text if output_format == "text" else None, success=("backup_allowed", True))
 
 
 def _service_bootstrap_action(callback, *, interrupt_message: Optional[str] = None) -> int:
@@ -1845,20 +1674,19 @@ def _warn_unconfirmed_workspace_cleanup(error: BaseException) -> None:
 
 
 def _trigger_workflow(args):
-    trigger_input = _load_trigger_input(args.input)
+    from .triggers import normalize_trigger_request
+    trigger = normalize_trigger_request({
+        "workflow_id": args.workflow_id,
+        "version": args.version,
+        "source": args.source,
+        "idempotency_key": args.idempotency_key,
+        "input": _load_trigger_input(args.input),
+    })
     return runtime.control_plane.LocalControlPlane(
         args.state_dir,
         storage=args.storage,
         credential_provider=_credential_provider(args),
-    ).trigger_workflow(
-        {
-            "workflow_id": args.workflow_id,
-            "version": args.version,
-            "source": args.source,
-            "idempotency_key": args.idempotency_key,
-            "input": trigger_input,
-        }
-    )
+    )._trigger_normalized(trigger)
 
 
 def _cancel_run(args):
@@ -1881,15 +1709,6 @@ def _serve(start_server) -> int:
         return 1
     except KeyboardInterrupt:
         return 130
-
-
-def _systemd_unit_action(action) -> int:
-    try:
-        _print_json(action())
-        return 0
-    except ValueError as error:
-        print(str(error), file=sys.stderr)
-        return 1
 
 
 def _credential_provider(args):

@@ -80,6 +80,28 @@ these trusted files unchanged between precheck and build. This is a build
 tool availability check, not wheel authentication or a replacement for the
 installed product checks. Unset the variable to restore normal pip behavior.
 
+### Share one release across independent runners
+
+CI compares two fixed-epoch builds, then uses the first verified wheel to
+prepare the release. The artifact contains `wheelhouse/`, the release manifest
+and the SPDX inventory. The wheelhouse includes the runtime lock and CycloneDX
+inventory. Each consumer checks the project sources and public assets against
+the wheel, verifies the supplied receipts, and installs into a fresh environment
+with disabled indexes and cache.
+
+```bash
+python scripts/package_smoke.py --prepare-wheel /path/to/product.whl --work-dir /tmp/prepared-release
+python scripts/package_smoke.py --from-release /tmp/prepared-release --work-dir /tmp/full-qualification
+python scripts/package_smoke.py --from-release /tmp/prepared-release --install-only --work-dir /tmp/installed-drills
+```
+
+Full qualification executes the installed CLI, recovery, artifact, and static
+asset checks. The shorter installation path provides the same wheel and locked
+dependencies to independent browser and enterprise tests. Set
+`SKILL2WORKFLOW_QUICKSTART_RELEASE` to the prepared directory to run full
+qualification and the installed quickstart against that release. Each consumer
+needs its own writable work directory and a matching platform and interpreter.
+
 ### Installed evidence
 
 The qualifier builds the application wheel in `build-venv` and downloads

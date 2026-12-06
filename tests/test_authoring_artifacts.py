@@ -158,6 +158,19 @@ class AuthoringArtifactTests(TestCase):
         self.assertEqual(report["errors"], [{"code": "artifact_graph_mismatch"}])
         self.assertNotIn("private-tampered-graph-value", json.dumps(report))
 
+    def test_graph_node_ids_must_retain_their_json_type(self):
+        skill = Path(__file__).resolve().parents[1] / "examples/skills/approval-flow/SKILL.md"
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary) / "authoring"
+            create_authoring_artifacts(skill, directory)
+            path = directory / "workflow.litegraph.json"
+            graph = json.loads(path.read_bytes())
+            self.assertEqual(graph["nodes"][0]["id"], 1)
+            graph["nodes"][0]["id"] = True
+            path.write_text(json.dumps(graph), encoding="utf-8")
+            self._refresh_manifest_file_digest(directory, path.name)
+            self.assertEqual(verify_authoring_artifacts(directory)["errors"], [{"code": "artifact_graph_mismatch"}])
+
     def test_verification_requires_owner_only_artifacts(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)

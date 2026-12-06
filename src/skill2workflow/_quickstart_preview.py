@@ -2,7 +2,7 @@
 import hashlib
 import os
 
-from ._json_values import encode_finite_json
+from ._json_values import encode_finite_json, is_sha256
 from .artifact_io import workflow_content_checksum
 
 
@@ -10,7 +10,7 @@ PREVIEW_VERSION = "skill2workflow-quickstart-preview-0.1.0"
 
 
 def validate_preview_checksum(value):
-    if not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+    if not is_sha256(value):
         raise ValueError("expected preview checksum must be a lowercase SHA-256 hex digest")
     return value
 

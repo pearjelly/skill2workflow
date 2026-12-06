@@ -7,6 +7,18 @@ from scripts.skill2workflow_testing.pilot import run_pilot_playbook
 
 
 class PilotPlaybookTests(TestCase):
+    def test_pilot_reset_rejects_repository_ancestors_before_cleanup(self):
+        from unittest.mock import patch
+        from scripts.skill2workflow_testing.pilot_scenarios import run_pilot_scenario_pack
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp) / "workspace"
+            repository = work / "checkout"
+            repository.mkdir(parents=True)
+            for run in (run_pilot_playbook, run_pilot_scenario_pack):
+                with self.subTest(run=run.__name__), patch("shutil.rmtree", side_effect=AssertionError("unexpected cleanup")):
+                    with self.assertRaisesRegex(ValueError, "outside the repository"):
+                        run(repository, work, reset=True)
+
     def test_pilot_playbook_generates_runnable_local_pilot_artifacts(self):
         repo_root = Path(__file__).resolve().parents[1]
 

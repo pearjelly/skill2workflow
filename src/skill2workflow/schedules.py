@@ -21,11 +21,12 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .persistence import SQLWorkspaceStore, schema
-from .persistence.windows import read_snapshot, status_counts as count_statuses, status_page
+from .persistence.windows import read_snapshot, status_counts as count_statuses, status_page, validate_limit
 from .security.safe_io import read_stable_regular_file
 from .state_layout import runtime_database
 from ._sqlite_access import SQLiteRuntimeConnections, sqlite_connection, sqlite_mode_guard
 from .control_plane import LocalControlPlane
+from .domain import recurring
 from .scheduler import calendar_fields
 from .triggers import (
     MAX_IDEMPOTENCY_KEY_BYTES, normalize_trigger_input, trigger_request_fingerprint,
@@ -34,8 +35,8 @@ from .triggers import (
 
 
 SCHEDULE_SCHEMA_VERSION = "skill2workflow-schedule-0.1.0"
-RECURRING_SCHEDULE_SCHEMA_VERSION = "skill2workflow-schedule-0.2.0"
-CRON_SCHEDULE_SCHEMA_VERSION = "skill2workflow-schedule-0.3.0"
+RECURRING_SCHEDULE_SCHEMA_VERSION = recurring.INTERVAL_VERSION
+CRON_SCHEDULE_SCHEMA_VERSION = recurring.CALENDAR_VERSION
 LOCAL_SCHEDULE_LIST_SCHEMA_VERSION = "skill2workflow-local-schedule-list-0.1.0"
 LOCAL_SCHEDULE_DISPATCH_LIST_SCHEMA_VERSION = "skill2workflow-local-schedule-dispatch-list-0.1.0"
 RECURRING_DISPATCH_RUN_REVIEW_SCHEMA_VERSION = "skill2workflow-recurring-dispatch-run-review-0.1.0"
@@ -44,17 +45,14 @@ MAX_RECURRING_SCHEDULE_EDIT_STATE_BYTES = 16 * 1024
 RECURRING_SCHEDULE_UPDATE_RECEIPT_SCHEMA_VERSION = "skill2workflow-recurring-schedule-update-receipt-0.1.0"
 MAX_RECURRING_SCHEDULE_UPDATE_RECEIPT_BYTES = 4096
 MAX_RECURRING_SCHEDULE_UPDATE_RECEIPTS = 1024
-SCHEDULE_PATCH_FIELDS = frozenset({
-    "workflow_id", "version", "starts_at", "interval_seconds", "cron", "timezone",
-    "jitter_seconds", "concurrency_policy", "missed_run_policy", "enabled",
-})
+SCHEDULE_PATCH_FIELDS = frozenset(recurring.EDITABLE)
 _RECURRING_REVISION = re.compile(r"schedrev_[0-9a-f]{32}")
 _RECURRING_UPDATE_OPERATION = re.compile(r"schedop_[0-9a-f]{32}")
 MAX_LOCAL_SCHEDULE_LIST_ITEMS = 1000
 MAX_LOCAL_SCHEDULE_DISPATCH_LIST_ITEMS = 1000
 MAX_SCHEDULE_RUN_DUE_ITEMS = 100
 # The recurring formatter emits whole-second UTC with a +00:00 offset.
-MAX_RECURRING_KEY_PREFIX_BYTES = MAX_IDEMPOTENCY_KEY_BYTES - len(":2000-01-01T00:00:00+00:00")
+MAX_RECURRING_KEY_PREFIX_BYTES = recurring.MAX_PREFIX
 # An uncertain dispatch is never replayed automatically.  These fixed labels
 # let an operator persist what they learned while keeping the scheduler state
 # explicitly uncertain and requiring any follow-up action to remain manual.
@@ -71,7 +69,6 @@ MAX_SCHEDULE_FILE_BYTES = 2 * 1024 * 1024
 
 Schedule = Dict[str, object]
 ScheduleRunResult = Dict[str, object]
-
 
 
 _SCHEDULE_FIELDS = ("workflow_id", "workflow_version", "status", "enabled", "starts_at", "next_run_at",
@@ -545,26 +542,11 @@ def normalize_schedule_definition(definition: object, *, persisted: bool = False
 
 
 def _validate_local_window(value: object, label: str) -> None:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or not 1 <= value <= MAX_LOCAL_SCHEDULE_LIST_ITEMS
-    ):
-        raise ValueError(
-            f"{label} must be an integer from 1 through {MAX_LOCAL_SCHEDULE_LIST_ITEMS}"
-        )
+    validate_limit(value, MAX_LOCAL_SCHEDULE_LIST_ITEMS, label)
 
 
 def _validate_dispatch_limit(value: object) -> None:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or not 1 <= value <= MAX_SCHEDULE_RUN_DUE_ITEMS
-    ):
-        raise ValueError(
-            "schedule run limit must be an integer from 1 through "
-            f"{MAX_SCHEDULE_RUN_DUE_ITEMS}"
-        )
+    validate_limit(value, MAX_SCHEDULE_RUN_DUE_ITEMS, "schedule run limit")
 
 
 def _empty_schedule_status_counts() -> Dict[str, int]:
@@ -633,26 +615,17 @@ def _compact_schedule(schedule: Schedule, kind: str):
 def _compact_recurring_summary(row) -> Dict[str, object]:
     """Convert one durable recurring summary row to the public compact shape."""
 
-    return {
-        "kind": "recurring",
-        "schedule_id": str(row[0]),
-        "workflow_id": str(row[1]),
-        "workflow_version": str(row[2]),
-        "status": str(row[3]),
-        "enabled": bool(row[4]),
-        "run_at": "",
-        "starts_at": str(row[5]),
-        "next_run_at": str(row[6]),
-        "interval_seconds": max(0, int(row[7])),
-        **({"cron": row[-4], "timezone": row[-3], "jitter_seconds": row[-2], "concurrency_policy": row[-1]}
-           if row[-4] is not None else {}),
-        "missed_run_policy": str(row[8]),
-        "last_activity_at": str(row[9]),
-        "last_run_at": "",
-        "last_scheduled_for": str(row[10]),
-        "last_run_id": str(row[11]),
-        "last_trigger_id": str(row[12]),
-    }
+    fields = ("schedule_id", *_SCHEDULE_FIELDS)
+    raw = dict(zip(fields, row[:len(fields)], strict=True))
+    result = {name: str(value) for name, value in raw.items()}
+    result.update(kind="recurring", enabled=bool(raw["enabled"]), run_at="", last_run_at="",
+                  interval_seconds=max(0, int(raw["interval_seconds"])))
+    result.update(_calendar_projection(row))
+    return result
+
+
+def _calendar_projection(row):
+    return dict(zip(_CALENDAR_FIELDS, row[-4:], strict=True)) if row[-4] is not None else {}
 
 
 def _compact_dispatch(record: object) -> Dict[str, object]:
@@ -722,10 +695,7 @@ def _schedule_source(schedule_id: str, source: str) -> str:
 
 
 def _required_text(mapping: Dict[str, object], key: str, label: str) -> str:
-    value = mapping.get(key)
-    if value is None or str(value).strip() == "":
-        raise ValueError(f"{label} is required")
-    return str(value)
+    return recurring.checked_field(recurring.Text, mapping.get(key), f"{label} is required")
 
 
 def _optional_text(mapping: Dict[str, object], key: str) -> str:
@@ -807,10 +777,8 @@ def _dispatch_review_projection(
 
 
 def _safe_schedule_id(schedule_id: str) -> str:
-    safe = "".join(char if char.isalnum() or char in {"-", "_", "."} else "_" for char in str(schedule_id))
-    if not safe or safe != str(schedule_id):
-        raise ValueError("schedule.id may only contain letters, numbers, '-', '_', and '.'")
-    return safe
+    return recurring.checked_field(recurring.Identifier, str(schedule_id),
+                                   "schedule.id may only contain letters, numbers, '-', '_', and '.'")
 
 
 def _expected_schedule_cursor(value):
@@ -825,7 +793,7 @@ def _stored_schedule(connection, schedule_id):
     ).fetchone()
     if row is None:
         raise ValueError(f"recurring schedule not found: {schedule_id}")
-    return _load_recurring_definition(row[0])
+    return _load_recurring_definition(row[0], schedule_id)
 
 
 def _schedule_for_edit(connection, schedule_id, expected, revision, action):
@@ -888,7 +856,7 @@ class RecurringScheduleStore(SQLWorkspaceStore):
                 (schedule_id,),
             ).fetchone()
             if row is not None:
-                existing = _load_recurring_definition(row[0])
+                existing = _load_recurring_definition(row[0], schedule_id)
                 # Creation compares author-controlled fields. An admitted
                 # dispatch may already have advanced the cursor before retry.
                 _retain_dispatch_progress(normalized, existing)
@@ -1101,8 +1069,7 @@ class RecurringScheduleStore(SQLWorkspaceStore):
             return None
         report = dict(zip(("schedule_id", "workflow_id", "workflow_version", "status", "enabled",
                            "starts_at", "next_run_at", "interval_seconds", "missed_run_policy", "revision"), row[:10], strict=True))
-        if row[-4] is not None:
-            report.update(cron=row[-4], timezone=row[-3], jitter_seconds=row[-2], concurrency_policy=row[-1])
+        report.update(_calendar_projection(row))
         validate_recurring_schedule_revision(report["revision"])
         if report["enabled"] not in (0, 1):
             raise ValueError("recurring schedule edit state is invalid")
@@ -1142,9 +1109,9 @@ class RecurringScheduleStore(SQLWorkspaceStore):
     def list(self) -> List[Schedule]:
         with self._connection() as connection:
             rows = connection.execute(
-                "select definition_json from recurring_schedules order by schedule_id"
+                "select definition_json, schedule_id from recurring_schedules order by schedule_id"
             ).fetchall()
-        return [_load_recurring_definition(row[0]) for row in rows]
+        return [_load_recurring_definition(*row) for row in rows]
 
     def list_bounded(self, max_items: int) -> Dict[str, object]:
         """Stream definitions and retain only a bounded tail for read-only projections."""
@@ -1156,10 +1123,10 @@ class RecurringScheduleStore(SQLWorkspaceStore):
         status_counts = {"active": 0, "disabled": 0, "other": 0}
         with self._connection() as connection:
             rows = connection.execute(
-                "select definition_json from recurring_schedules order by schedule_id"
+                "select definition_json, schedule_id from recurring_schedules order by schedule_id"
             )
             for row in rows:
-                definition = _load_recurring_definition(row[0])
+                definition = _load_recurring_definition(*row)
                 total += 1
                 status = str(definition["schedule"].get("status", ""))
                 status_counts[status if status in {"active", "disabled"} else "other"] += 1
@@ -1408,12 +1375,12 @@ class RecurringScheduleStore(SQLWorkspaceStore):
             "delete from recurring_schedule_summaries where schedule_id not in (select schedule_id from recurring_schedules)"
         )
         rows = connection.execute(
-            "select d.definition_json from recurring_schedules d left join recurring_schedule_summaries s "
+            "select d.schedule_id, d.definition_json from recurring_schedules d left join recurring_schedule_summaries s "
             "using (schedule_id) where s.schedule_id is null order by d.schedule_id"
         )
-        for (raw_definition,) in rows:
+        for schedule_id, raw_definition in rows:
             try:
-                definition = _load_recurring_definition(raw_definition)
+                definition = _load_recurring_definition(raw_definition, schedule_id)
             except (TypeError, ValueError) as error:
                 raise ValueError("SQLite recurring schedule is not valid JSON") from error
             _upsert_recurring_schedule_summary(connection, definition)
@@ -1599,7 +1566,7 @@ class RecurringScheduleDispatcher(_SchedulerLease):
             current_at = _parse_timestamp(now_at)
             claimed = []
             for schedule_id, raw_definition in rows:
-                definition = _load_recurring_definition(raw_definition)
+                definition = _load_recurring_definition(raw_definition, schedule_id)
                 schedule = definition["schedule"]
                 if not schedule["enabled"] or schedule["status"] != "active":
                     continue
@@ -1878,8 +1845,7 @@ class RecurringScheduleDispatcher(_SchedulerLease):
                 _update_recurring_definition(connection, definition)
 
 def _valid_recurring_key_prefix(prefix: object) -> bool:
-    return (isinstance(prefix, str) and len(prefix) <= MAX_RECURRING_KEY_PREFIX_BYTES
-            and "+" not in prefix and valid_trigger_idempotency_key(prefix))
+    return recurring.valid_field(recurring.KeyPrefix, prefix)
 
 
 def validate_recurring_key_prefix(prefix: object) -> None:
@@ -1895,7 +1861,7 @@ def normalize_recurring_schedule_definition(definition: object, persisted: bool 
 
     if not isinstance(definition, dict):
         raise ValueError("recurring schedule definition must be a JSON object")
-    if set(definition) != {"schema_version", "schedule", "trigger"}:
+    if definition.keys() != recurring.IntervalDefinition.__required_keys__:
         raise ValueError("recurring schedule requires only schema_version, schedule, and trigger")
     schema_version = definition.get("schema_version")
     calendar = schema_version == CRON_SCHEDULE_SCHEMA_VERSION
@@ -1907,27 +1873,14 @@ def normalize_recurring_schedule_definition(definition: object, persisted: bool 
         raise ValueError("recurring schedule.schedule must be an object")
     if not isinstance(trigger, dict):
         raise ValueError("recurring schedule.trigger must be an object")
-    base_keys = {
-        "id", "workflow_id", "version", "starts_at", "interval_seconds",
-        "missed_run_policy", "enabled",
-    }
-    state_keys = {"status", "next_run_at", "last_scheduled_for", "last_run_id", "last_trigger_id"}
-    if calendar:
-        base_keys.remove("interval_seconds")
-        base_keys.update(("cron", "timezone"))
-    allowed_schedule_keys = base_keys | (state_keys if persisted else set())
-    if calendar:
-        allowed_schedule_keys.update(("jitter_seconds", "concurrency_policy"))
-    unknown_schedule = set(schedule) - allowed_schedule_keys
-    required_schedule = base_keys - {"enabled"}
+    fields = recurring.CalendarFields if calendar else recurring.IntervalFields
+    state_keys = {"status", "next_run_at", "last_scheduled_for", "last_run_id", "last_trigger_id"} if persisted else set()
+    unknown_schedule = set(schedule) - fields.__annotations__.keys() - state_keys
     if unknown_schedule:
         raise ValueError(f"recurring schedule.schedule has unknown fields: {sorted(unknown_schedule)}")
-    if not required_schedule.issubset(schedule):
+    if not fields.__required_keys__.issubset(schedule):
         raise ValueError("recurring schedule.schedule is missing required fields")
-    allowed_trigger_keys = {"idempotency_key_prefix", "input"}
-    if persisted:
-        allowed_trigger_keys.add("source")
-    if set(trigger) - allowed_trigger_keys:
+    if set(trigger) - recurring.ScheduleTrigger.__annotations__.keys() - ({"source"} if persisted else set()):
         raise ValueError("recurring schedule.trigger has unknown fields")
 
     schedule_id = _required_text(schedule, "id", "schedule.id")
@@ -1942,14 +1895,10 @@ def normalize_recurring_schedule_definition(definition: object, persisted: bool 
         options = {**calendar_fields(schedule), "jitter_seconds": schedule.get("jitter_seconds", 0),
                    "concurrency_policy": schedule.get("concurrency_policy", "allow")}
         validate_calendar(options["cron"], options["timezone"], options["jitter_seconds"], options["concurrency_policy"])
-    elif isinstance(interval, bool) or not isinstance(interval, int) or not 1 <= interval <= 31536000:
-        raise ValueError("schedule.interval_seconds must be an integer from 1 through 31536000")
-    policy = str(schedule.get("missed_run_policy") or "")
-    if policy not in {"latest", "skip"}:
-        raise ValueError("schedule.missed_run_policy must be latest or skip")
-    enabled = schedule.get("enabled", True)
-    if not isinstance(enabled, bool):
-        raise ValueError("schedule.enabled must be a boolean")
+    else:
+        recurring.checked_field(recurring.Interval, interval, "schedule.interval_seconds must be an integer from 1 through 31536000")
+    policy = recurring.checked_field(recurring.MissedRunPolicy, schedule["missed_run_policy"], "schedule.missed_run_policy must be latest or skip")
+    enabled = recurring.checked_field(bool, schedule.get("enabled", True), "schedule.enabled must be a boolean")
     starts_at = _normalize_aware_timestamp(
         _required_text(schedule, "starts_at", "schedule.starts_at"),
         "schedule.starts_at",
@@ -2049,9 +1998,11 @@ def _iter_stale_claim_rows(connection, now_epoch: float, *, after_acquire: bool 
     )
 
 
-def _load_recurring_definition(value: object) -> Schedule:
-    payload = json.loads(str(value))
-    return normalize_recurring_schedule_definition(payload, persisted=True)
+def _load_recurring_definition(value: object, schedule_id: str) -> Schedule:
+    definition = normalize_recurring_schedule_definition(json.loads(str(value)), persisted=True)
+    if definition["schedule"]["id"] != schedule_id:
+        raise ValueError("recurring schedule definition identity is inconsistent")
+    return definition
 
 
 def _normalize_aware_timestamp(value: str, field: str) -> str:
@@ -2203,35 +2154,15 @@ def _upsert_recurring_schedule_summary(connection, definition: Schedule) -> None
     """Maintain the compact recurring projection in the same transaction as its definition."""
 
     meta = definition["schedule"]
-    last_scheduled_for = str(meta.get("last_scheduled_for", ""))
-    last_activity_at = last_scheduled_for or str(meta.get("next_run_at", "")) or str(
-        meta.get("starts_at", "")
-    )
     if "cron" in meta:
         connection.execute(
             _CALENDAR_UPSERT, (meta["id"], *(meta[field] for field in _CALENDAR_FIELDS)),
         )
     else:
         connection.execute("delete from schedule_calendars where schedule_id = ?", (meta["id"],))
-    connection.execute(
-        _SCHEDULE_UPSERT,
-        (
-            str(meta["id"]),
-            str(meta["workflow_id"]),
-            str(meta["version"]),
-            str(meta["status"]),
-            1 if bool(meta["enabled"]) else 0,
-            str(meta["starts_at"]),
-            str(meta["next_run_at"]),
-            int(meta.get("interval_seconds", 0)),
-            str(meta["missed_run_policy"]),
-            last_activity_at,
-            last_scheduled_for,
-            str(meta.get("last_run_id", "")),
-            str(meta.get("last_trigger_id", "")),
-            _utc_now(),
-        ),
-    )
+    summary, _ = _compact_schedule(definition, "recurring")
+    summary["enabled"] = int(summary["enabled"])
+    connection.execute(_SCHEDULE_UPSERT, (meta["id"], *(summary[field] for field in _SCHEDULE_FIELDS), _utc_now()))
 
 
 def _utc_now() -> str:

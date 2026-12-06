@@ -6,14 +6,17 @@ from uuid import uuid4
 
 
 active_job = ContextVar("workflow_job_id", default="")
+branch_workers = ContextVar("workflow_branch_workers", default=None)
 
 
 @contextmanager
-def job_scope(job_id):
+def job_scope(job_id, workers):
     token = active_job.set(job_id)
+    branch_token = branch_workers.set(workers)
     try:
         yield
     finally:
+        branch_workers.reset(branch_token)
         active_job.reset(token)
 
 

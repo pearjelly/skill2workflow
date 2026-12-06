@@ -13,6 +13,7 @@ from typing import Dict, Optional
 
 from .ops.bootstrap import write_new_file as _write_private_file
 from ._directory_publish import publish_directory
+from ._json_values import json_equal
 from .ops.bundle import file_manifest, parse_member, workflow_manifest
 from .security.safe_io import read_stable_regular_file
 from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
@@ -175,7 +176,7 @@ def _repair(skill, output_dir, backup_dir, *, apply):
         "status": "repaired" if apply else "ready",
         "valid": True,
         "previous_valid": previous.get("valid") is True,
-        "previous_errors": _verification_error_codes(previous),
+        "previous_errors": [issue["code"] for issue in previous["errors"]],
         "workflow_id": rebuilt["workflow_id"],
         "workflow_version": rebuilt["workflow_version"],
         "output_dir": str(destination),
@@ -192,12 +193,14 @@ def verify_authoring_artifacts(output_dir: Path) -> Dict[str, object]:
     or untrusted modification, but are not an authenticity signature.
     """
 
+    report = {"schema_version": AUTHORING_ARTIFACT_VERIFICATION_SCHEMA_VERSION, "valid": False,
+              "files": 0, "workflow": None, "errors": []}
     try:
         workflow, members = _load_verified_authoring_artifacts(output_dir)
     except _ArtifactVerificationError as error:
-        return _invalid(_new_verification_report(), error.code)
+        report["errors"] = [{"code": error.code}]
+        return report
 
-    report = _new_verification_report()
     report["valid"] = True
     report["files"] = len(_ARTIFACT_FILENAMES)
     report["workflow"] = {
@@ -256,7 +259,7 @@ def _load_verified_authoring_artifacts(
         raise _ArtifactVerificationError("artifact_workflow_invalid") from error
     if secret_findings:
         raise _ArtifactVerificationError("artifact_secret_like_value")
-    if graph != workflow_to_litegraph(workflow):
+    if not json_equal(graph, workflow_to_litegraph(workflow)):
         raise _ArtifactVerificationError("artifact_graph_mismatch")
     if not _review_matches_workflow(review, workflow):
         raise _ArtifactVerificationError("artifact_review_mismatch")
@@ -272,32 +275,6 @@ class _ArtifactVerificationError(ValueError):
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
-
-
-def _new_verification_report() -> Dict[str, object]:
-    return {
-        "schema_version": AUTHORING_ARTIFACT_VERIFICATION_SCHEMA_VERSION,
-        "valid": False,
-        "files": 0,
-        "workflow": None,
-        "errors": [],
-    }
-
-
-def _invalid(report: Dict[str, object], code: str) -> Dict[str, object]:
-    report["errors"] = [{"code": code}]
-    return report
-
-
-def _verification_error_codes(report: Dict[str, object]) -> list:
-    errors = report.get("errors") if isinstance(report, dict) else None
-    if not isinstance(errors, list):
-        return []
-    codes = []
-    for error in errors:
-        if isinstance(error, dict) and isinstance(error.get("code"), str):
-            codes.append(error["code"])
-    return codes
 
 
 def _validate_repair_locations(destination: Path, backup: Path) -> None:
@@ -413,15 +390,15 @@ def _validate_manifest(
         return "artifact_manifest_invalid"
     if manifest.get("schema_version") != AUTHORING_ARTIFACT_SCHEMA_VERSION:
         return "artifact_manifest_invalid"
-    if manifest.get("review") != review:
+    if not json_equal(manifest.get("review"), review):
         return "artifact_manifest_invalid"
     expected_files = [file_manifest(name, members[name]) for name in _DATA_FILENAMES]
-    if manifest.get("files") != expected_files:
+    if not json_equal(manifest.get("files"), expected_files):
         return "artifact_file_digest_mismatch"
     if not isinstance(workflow.get("workflow"), dict):
         return "artifact_workflow_invalid"
     expected_workflow = workflow_manifest(workflow, expected_files[0])
-    if manifest.get("workflow") != expected_workflow:
+    if not json_equal(manifest.get("workflow"), expected_workflow):
         return "artifact_file_digest_mismatch"
     return None
 

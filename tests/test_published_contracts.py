@@ -94,7 +94,9 @@ class BackupContractTests(TestCase):
         self.assertFalse(schema["additionalProperties"])
 
     def test_inventory_schema_matches_bounded_value_free_contract(self):
+        from scripts.response_schemas import responses
         schema = load_schema("state-backup-list-0.1.0.schema.json")
+        self.assertEqual(schema, responses()["state-backup-list-0.1.0.schema.json"])
         self.assertEqual(
             schema["properties"]["schema_version"]["const"],
             "skill2workflow-state-backup-list-0.1.0",
@@ -108,8 +110,10 @@ class BackupContractTests(TestCase):
         self.assertNotIn("path", schema["$defs"]["backup"]["properties"])
 
     def test_retention_policy_and_plan_schemas_match_fail_closed_contract(self):
+        from scripts.response_schemas import responses
         policy = load_schema("backup-retention-policy-0.1.0.schema.json")
         plan = load_schema("backup-retention-plan-0.1.0.schema.json")
+        self.assertEqual(plan, responses()["backup-retention-plan-0.1.0.schema.json"])
         self.assertEqual(
             policy["properties"]["schema_version"]["const"],
             "skill2workflow-backup-retention-policy-0.1.0",

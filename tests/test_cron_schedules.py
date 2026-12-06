@@ -20,6 +20,22 @@ def _calendar(expr, zone, starts_at, policy="latest"):
 
 
 class CronScheduleTests(TestCase):
+    def test_calendar_insert_and_update_bind_named_columns_in_a_reordered_table(self):
+        with TemporaryDirectory() as tmp:
+            runner = LocalScheduleRunner(Path(tmp))
+            store = runner.recurring_store
+            with store._connection() as db:
+                db.execute("drop table schedule_calendars")
+                db.execute("""create table schedule_calendars(
+                    timezone text not null, concurrency_policy text not null, schedule_id text primary key
+                    references recurring_schedules(schedule_id) on delete cascade, jitter_seconds integer not null,
+                    cron text not null)""")
+            saved = runner.add_schedule(_calendar("15 9 * * MON", "Asia/Shanghai", "2099-01-01T00:00:00Z"))["schedule"]
+            store.patch_with_result(saved["id"], {"concurrency_policy": "forbid"}, expected_next_run_at=saved["next_run_at"])
+            item, = store.list_compact_bounded(1)["items"]
+            self.assertEqual((item["cron"], item["timezone"], item["jitter_seconds"], item["concurrency_policy"]),
+                             ("15 9 * * MON", "Asia/Shanghai", 0, "forbid"))
+
     def test_reopened_dispatch_observes_both_fall_back_occurrences(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

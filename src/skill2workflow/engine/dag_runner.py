@@ -7,6 +7,7 @@ from contextvars import copy_context
 
 from ..decisions import data_context, predicate_context
 from ..domain.graph import child_routes
+from ..domain.dsl import MAX_DAG_CONCURRENCY
 from ..domain.expr import condition_matches, valid_data_pointer
 from ..domain.pointers import lookup, tokens
 from ..storage import ExecutionFencedError
@@ -55,7 +56,7 @@ def validate_dag(workflow, nodes, successors, edges):
         if key not in ("parallel", "for_each"):
             continue
         limit = node.get("max_concurrency", 16 if key == "parallel" else None)
-        if type(limit) is not int or not 1 <= limit <= 64:
+        if type(limit) is not int or not 1 <= limit <= MAX_DAG_CONCURRENCY:
             issue(index, "max_concurrency", "dag_concurrency_invalid")
         targets = entries(node)
         if key == "for_each":
@@ -102,16 +103,17 @@ def _blocking(coro):
         return pool.submit(copy_context().run, asyncio.run, coro).result()
 
 
-async def _drain(count, limit, invoke):
+async def _drain(count, limit, invoke, pool):
     ready = asyncio.Queue()
     for index in range(count):
         ready.put_nowait(index)
     outcomes = [None] * count
+    loop = asyncio.get_running_loop()
 
     async def worker():
         while not ready.empty():
             index = ready.get_nowait()
-            outcomes[index] = await asyncio.to_thread(invoke, index)
+            outcomes[index] = await loop.run_in_executor(pool, copy_context().run, invoke, index)
 
     tasks = [asyncio.create_task(worker()) for _ in range(min(limit, count))]
     # Every admitted branch must settle before the join can admit successors.
@@ -132,6 +134,7 @@ def fail(executor, state, code):
 
 
 def execute_group(executor, state, node):
+    from .checkpoints import branch_workers
     key, kind = node["id"], node["type"]
     cursor = state["execution"]
     if cursor.get("depth", 0) >= 16:
@@ -205,7 +208,9 @@ def execute_group(executor, state, node):
                             entry=starts[index] or workflow["entry"])
 
     try:
-        children = _blocking(_drain(len(starts), node.get("max_concurrency", 16), invoke))
+        # Nested groups need independent workers while their parent branches wait at the join.
+        pool = None if cursor.get("depth", 0) else branch_workers.get()
+        children = _blocking(_drain(len(starts), node.get("max_concurrency", 16), invoke, pool))
     except ExecutionFencedError:
         raise
     except (FileNotFoundError, ValueError):

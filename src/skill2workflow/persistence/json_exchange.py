@@ -19,7 +19,7 @@ from ..control_plane import LocalControlPlane, _safe_artifact_reference
 from ..schedules import MAX_SCHEDULE_FILE_BYTES, RecurringScheduleStore, normalize_schedule_definition
 from ..security.safe_io import read_stable_regular_file, stable_descriptor
 from ..state_layout import CURRENT_STATE_LAYOUT_VERSION, UNIFIED_DATABASE
-from ..storage import (_read_json_control_index, _read_json_run_state, _iter_bounded_audit_lines,
+from ..storage import (MAX_JSON_CONTROL_INDEX_BYTES, MAX_JSON_RUN_STATE_BYTES, MAX_AUDIT_EVENT_BYTES,
                        _decode_audit_event, _retention_links, upgrade_run_checkpoints, validate_run_checkpoints)
 
 FORMAT = "skill2workflow-json-exchange-1"
@@ -159,6 +159,30 @@ def _restore_stream(root, stage, control):
             raise ValueError("inconsistent state exchange references")
 
 
+def _legacy_document(path, label, maximum, *, reject_duplicates=False):
+    raw = read_stable_regular_file(path, label=label, max_bytes=maximum, oversized_message=f"{label} exceeds {maximum} bytes",
+                                   owner_only=False, preserve_os_errors=True)
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json_object if reject_duplicates else None)
+
+
+def read_legacy_run(path, *, reject_duplicates=False):
+    return _legacy_document(path, "JSON run state", MAX_JSON_RUN_STATE_BYTES, reject_duplicates=reject_duplicates)
+
+
+def read_legacy_index(path, *, reject_duplicates=False):
+    return _legacy_document(path, "workflow index", MAX_JSON_CONTROL_INDEX_BYTES, reject_duplicates=reject_duplicates)
+
+
+def legacy_audit_events(handle):
+    """Bound the line before allocation and enforce the UTF-8 payload budget when decoding."""
+    for line in iter(lambda: handle.readline(MAX_AUDIT_EVENT_BYTES + 2), ""):
+        payload = line.removesuffix("\r\n") if line.endswith("\r\n") else line.removesuffix("\n")
+        if len(payload) > MAX_AUDIT_EVENT_BYTES:
+            raise ValueError(f"audit event exceeds {MAX_AUDIT_EVENT_BYTES} bytes")
+        if payload.strip():
+            yield _decode_audit_event(line)
+
+
 def _file_records(root):
     schedules = root / "schedules"
     if schedules.is_symlink():
@@ -199,7 +223,7 @@ def _restore_legacy(root, stage, control):
     if not (runs.is_dir() or (workflows/"index.json").is_file() or audit.is_file() or (root/"schedules").is_dir() or (root/"connectors.json").is_file()):
         raise ValueError("legacy workspace has no workflow, run or audit documents")
     if (workflows/"index.json").is_file():
-        index = _read_json_control_index(workflows/"index.json", reject_duplicates=True)
+        index = read_legacy_index(workflows/"index.json", reject_duplicates=True)
         if not isinstance(index, dict):
             raise ValueError("invalid legacy workflow index")
         for key, record in index.items():
@@ -217,7 +241,7 @@ def _restore_legacy(root, stage, control):
             path.chmod(0o600)
         control.store.save_index(index)
     for path in sorted(runs.glob("*.json")):
-        state = _read_json_run_state(path, reject_duplicates=True)
+        state = read_legacy_run(path, reject_duplicates=True)
         if not isinstance(state, dict) or state.get("run_id") != path.stem or not re.fullmatch(r"run_[A-Za-z0-9_-]{1,123}", path.stem):
             raise ValueError("legacy run identity mismatch")
         control.executor.store.save(state)
@@ -228,9 +252,8 @@ def _restore_legacy(root, stage, control):
         _restore_file(stage, kind, key, value)
     if audit.is_file():
         with stable_descriptor(audit, "legacy audit", owner_only=False) as (fd, _), os.fdopen(os.dup(fd), encoding="utf-8") as handle:
-            for line in _iter_bounded_audit_lines(handle):
-                if line.strip():
-                    control.store.append_audit(_decode_audit_event(line))
+            for event in legacy_audit_events(handle):
+                control.store.append_audit(event)
 
 
 def import_json(source, destination):

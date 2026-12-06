@@ -77,9 +77,9 @@ def upgrade_state(
         raise ValueError("state layout is already current; no upgrade is required")
     output = new_output_path(output_dir, "upgrade output directory")
     backup = new_output_path(backup_dir, "pre-upgrade backup directory")
-    if _is_within(output, source) or _is_within(backup, source):
+    if output.is_relative_to(source) or backup.is_relative_to(source):
         raise ValueError("upgrade output and backup directories must be outside the source state")
-    if _is_within(output, backup) or _is_within(backup, output):
+    if output.is_relative_to(backup) or backup.is_relative_to(output):
         raise ValueError("upgrade output and backup directories must be separate")
 
     backup_summary = create_state_backup(source, backup, now_epoch=now_epoch)
@@ -189,11 +189,3 @@ def _existing_directory(path: Path, label: str) -> Path:
     if value.is_symlink() or not value.exists() or not value.is_dir():
         raise ValueError(f"{label} must be an existing non-symlink directory")
     return value.resolve()
-
-
-def _is_within(path: Path, parent: Path) -> bool:
-    try:
-        path.relative_to(parent)
-        return True
-    except ValueError:
-        return False

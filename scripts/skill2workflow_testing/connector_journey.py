@@ -3,6 +3,7 @@ import argparse
 import json
 import shutil
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from skill2workflow.compiler import validate_workflow
 from skill2workflow.connectors import ConnectorRuntime
@@ -13,16 +14,34 @@ from skill2workflow.external_connectors import load_external_connector
 from skill2workflow.visualizer import workflow_to_litegraph
 
 
+def reset_fixture(root, work, label):
+    if work == Path(work.anchor):
+        raise ValueError(f"{label} work_dir cannot be a filesystem root")
+    if work.is_relative_to(root) or root.is_relative_to(work):
+        raise ValueError(f"{label} work_dir must be outside the repository when reset is enabled")
+    if work.exists():
+        shutil.rmtree(work)
+
+
+def write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def saved_connector_port(workflow_path, node_id):
+    try:
+        workflow = json.loads(workflow_path.read_bytes())
+        node = next(node for node in workflow["nodes"] if node.get("id") == node_id)
+        return urlsplit(node["connector"]["request"]["url"]).port or 0
+    except (OSError, TypeError, ValueError, AttributeError, KeyError, StopIteration):
+        return 0
+
+
 def publish_fixture(repo_root, work_dir, reset, *, label, fixture, credentials, workflow):
     root = Path(repo_root).resolve()
     work = Path(work_dir).resolve()
     if reset:
-        if work == Path(work.anchor):
-            raise ValueError(f"{label} work_dir cannot be a filesystem root")
-        if work == root or root in work.parents or work in root.parents:
-            raise ValueError(f"{label} work_dir must be outside the repository when reset is enabled")
-        if work.exists():
-            shutil.rmtree(work)
+        reset_fixture(root, work, label)
     (work / "artifacts").mkdir(parents=True, exist_ok=True)
     runtime = ConnectorRuntime([load_external_connector(root / "examples" / "connectors" / fixture)])
     errors = validate_workflow(workflow)
@@ -66,7 +85,7 @@ def journey_report(control, workflow, trigger, *, command, script, lark=False, o
     artifacts = {}
     for key, (filename, document) in documents.items():
         path = work / "artifacts" / filename
-        path.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_json(path, document)
         artifacts[key] = str(path)
     return {
         "ok": True, "work_dir": str(work), "state_dir": str(control.state_dir),

@@ -115,3 +115,87 @@ def audit_page(run_id):
             "next_cursor": "",
         },
     }
+
+
+def runtime_info():
+    return {
+        "schema_version": "skill2workflow-runtime-info-0.1.0",
+        "package_version": "0.1.0",
+        "compatibility_line": "0.1.x",
+        "service_schema_version": "skill2workflow-service-0.2.0",
+        "workflow_dsl_schema_version": "0.1.0",
+        "storage": "sqlite",
+        "state_layout_version": "skill2workflow-sqlite-layout-0.1.0",
+        "service_status": "ready",
+        "service_ready": True,
+        "scheduler_lease_owned": True,
+    }
+
+
+def audit_integrity():
+    return {
+        "schema_version": "skill2workflow-audit-integrity-0.1.0",
+        "status": "valid",
+        "algorithm": "sha256-chain-v1",
+        "event_count": 3,
+        "head_digest": "a" * 64,
+        "first_invalid_sequence": 0,
+        "reason": "",
+    }
+
+
+def trigger_receipt():
+    return {
+        "trigger_id": "trigger_remote_001",
+        "workflow_id": "workflow_remote",
+        "workflow_version": "0.1.0",
+        "run_id": "run_remote_001",
+        "run_status": "waiting",
+        "source": "service-cli",
+        "idempotency_key": "remote-001",
+        "input_keys": ["customer_id"],
+    }
+
+
+def disabled_schedule():
+    return {
+        "schema_version": "skill2workflow-recurring-schedule-action-0.1.0",
+        "schedule_id": "schedule_hourly_report",
+        "enabled": False,
+        "status": "disabled",
+        "changed": True,
+    }
+
+
+def ready_probe():
+    return {
+        "schema_version": "skill2workflow-service-probe-0.1.0",
+        "status": "ready",
+        "health": {"status": "ok", "http_status": 200},
+        "readiness": {"status": "ready", "http_status": 200},
+    }
+
+
+def _release_checks(workflow_id, version, node_count, issue_count):
+    return {
+        "workflow": {"id": workflow_id, "version": version},
+        "empty_trigger_ready": issue_count == 0,
+        "summary": {
+            "node_count": node_count, "connector_node_count": 0, "side_effecting_node_count": 0,
+            "mapping_count": 0, "blocked_node_count": 0, "issue_count": issue_count,
+        },
+        "issues": [],
+        "safety": {"side_effect_free": True, "connector_calls": False,
+                   "credentials_resolved": False, "raw_values_included": False},
+    }
+
+
+def release_preflight(workflow_id, version, *, nodes, issues=0):
+    return {"schema_version": "skill2workflow-workflow-release-preflight-0.1.0", "document_valid": True,
+            **_release_checks(workflow_id, version, nodes, issues)}
+
+
+def release_target_review(workflow_id, version, *, nodes, checksum, issues=0):
+    return {"schema_version": "skill2workflow-workflow-release-target-review-0.1.0",
+            "candidate_checksum": checksum, "target": {"state": "new", "published_checksum": None},
+            "publication_ready": True, **_release_checks(workflow_id, version, nodes, issues)}

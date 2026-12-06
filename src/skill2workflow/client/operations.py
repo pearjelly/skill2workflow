@@ -65,7 +65,7 @@ from ..scheduler import calendar_fields
 from ..schedules import (
     MAX_RECURRING_SCHEDULE_EDIT_STATE_BYTES as MAX_RECURRING_SCHEDULE_EDIT_STATE_BYTES, SCHEDULE_PATCH_FIELDS,
     MAX_RECURRING_SCHEDULE_UPDATE_RECEIPT_BYTES as MAX_RECURRING_SCHEDULE_UPDATE_RECEIPT_BYTES,
-    normalize_recurring_schedule_definition, validate_recurring_key_prefix,
+    _validate_dispatch_review_outcome, normalize_recurring_schedule_definition, validate_recurring_key_prefix,
     validate_recurring_schedule_update_operation_id,
 )
 from ..webhooks import MAX_REQUEST_BODY_BYTES
@@ -233,20 +233,12 @@ def _fetch_service_probe(
 def _service_probe_report(
     health: Dict[str, object], readiness: Dict[str, object],
 ) -> Dict[str, object]:
-    if health["status"] == "ok" and readiness["status"] == "ready":
-        status = "ready"
-    elif health["status"] == "ok" and readiness["status"] == "not_ready":
-        status = "not_ready"
-    else:
-        status = "unavailable"
-    payload = {
+    return _checked_response({
         "schema_version": SERVICE_PROBE_SCHEMA_VERSION,
-        "status": status,
+        "status": operations.ServiceProbe.probe_status(health["status"], readiness["status"]),
         "health": health,
         "readiness": readiness,
-    }
-    _checked_response(payload, operations.ServiceProbe)
-    return payload
+    }, operations.ServiceProbe)
 
 
 def wait_for_service_ready(
@@ -1249,24 +1241,10 @@ def post_recurring_schedule_dispatch_review(
     """Persist one explicit review of an uncertain recurring dispatch."""
 
     normalized_dispatch_id = schedule_identifier(dispatch_id, "dispatch_id")
-    if (
-        not isinstance(expected_completed_at, str)
-        or not expected_completed_at
-        or len(expected_completed_at) > 64
-        or any(ord(char) < 0x20 or ord(char) == 0x7F for char in expected_completed_at)
-    ):
-        raise ValueError("expected_completed_at must be a non-empty timestamp")
-    if not isinstance(outcome, str) or outcome not in {
-        "effect_confirmed", "effect_not_observed", "no_conclusion"
-    }:
-        raise ValueError(
-            "outcome must be effect_confirmed, effect_not_observed, or no_conclusion"
-        )
-    payload = _exchange(service_url, token_file, "record_dispatch_review",
-                        {"expected_completed_at": expected_completed_at, "outcome": outcome}, dispatch_id=normalized_dispatch_id)
-    _checked_response(payload, mutations.DispatchReview, dispatch_id=normalized_dispatch_id,
-                      expected_completed_at=expected_completed_at, outcome=outcome)
-    return payload
+    fields = {"expected_completed_at": progress_timestamp(expected_completed_at, "expected_completed_at"),
+              "outcome": _validate_dispatch_review_outcome(outcome)}
+    payload = _exchange(service_url, token_file, "record_dispatch_review", fields, dispatch_id=normalized_dispatch_id)
+    return _checked_response(payload, mutations.DispatchReview, dispatch_id=normalized_dispatch_id, **fields)
 
 
 def fetch_recurring_schedule_dispatch_review(

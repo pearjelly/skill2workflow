@@ -45,7 +45,8 @@ def schedule_mutation(operation, required_body):
                 payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=service_module.request_json_object) if body else None
                 message = label + " " + required_body
                 try:
-                    payload = contract.request.parse(payload, message)
+                    # The store validates nested author fields after the operation's guards.
+                    payload = contract.request.parse(payload, message, context={"schedule_envelope": True})
                 except ValueError:
                     raise service_module.WebhookError(message) from None
                 reply = handler(resource, *args, payload=payload, lease_guard=lease_guard, **route_parameters)

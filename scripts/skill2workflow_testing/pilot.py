@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import tempfile
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Dict
-from urllib.parse import urlsplit
+
+from scripts.smoke_http_fixture import recorded_posts
+from .connector_journey import reset_fixture, saved_connector_port, write_json
 
 from skill2workflow.compiler import validate_workflow
 from skill2workflow.control_plane import LocalControlPlane
@@ -30,7 +29,7 @@ def run_pilot_playbook(repo_root: Path, work_dir: Path = DEFAULT_WORK_DIR, reset
     repo_root = Path(repo_root).resolve()
     work_dir = Path(work_dir).resolve()
     if reset:
-        _reset_work_dir(repo_root, work_dir)
+        reset_fixture(repo_root, work_dir, "pilot")
 
     artifacts_dir = work_dir / "artifacts"
     state_dir = work_dir / "state"
@@ -38,10 +37,9 @@ def run_pilot_playbook(repo_root: Path, work_dir: Path = DEFAULT_WORK_DIR, reset
     state_dir.mkdir(parents=True, exist_ok=True)
 
     workflow_path = artifacts_dir / "workflow.json"
-    receiver = _PilotConnectorReceiver(port=_existing_connector_port(workflow_path) if not reset else 0)
-    receiver.start()
-    try:
-        workflow = _pilot_workflow(receiver.url)
+    port = saved_connector_port(workflow_path, "call_support_api") if not reset else 0
+    with recorded_posts("/support/escalations", port) as (url, requests):
+        workflow = _pilot_workflow(url)
         errors = validate_workflow(workflow)
         if errors:
             raise ValueError("; ".join(errors))
@@ -79,13 +77,13 @@ def run_pilot_playbook(repo_root: Path, work_dir: Path = DEFAULT_WORK_DIR, reset
         snapshot_path = artifacts_dir / "control-plane-snapshot.json"
         overlay_path = artifacts_dir / "workflow.overlay.litegraph.json"
 
-        _write_json(workflow_path, workflow)
-        _write_json(trigger_path, trigger_response)
-        _write_json(run_path, run_state)
-        _write_json(snapshot_path, snapshot)
-        _write_json(overlay_path, litegraph_overlay)
+        write_json(workflow_path, workflow)
+        write_json(trigger_path, trigger_response)
+        write_json(run_path, run_state)
+        write_json(snapshot_path, snapshot)
+        write_json(overlay_path, litegraph_overlay)
 
-        connector_request = receiver.last_request()
+        connector_request = requests[-1] if requests else {}
         return {
             "ok": True,
             "work_dir": str(work_dir),
@@ -110,8 +108,6 @@ def run_pilot_playbook(repo_root: Path, work_dir: Path = DEFAULT_WORK_DIR, reset
                 "ui_url": DEFAULT_UI_URL,
             },
         }
-    finally:
-        receiver.close()
 
 
 def main(argv=None) -> int:
@@ -251,82 +247,3 @@ def _connector_request_summary(request: Dict[str, object]) -> Dict[str, object]:
         "mapped_input_keys": sorted(expected_body.keys()),
         "mapped_body_matched": all(body.get(key) == value for key, value in expected_body.items()),
     }
-
-
-def _reset_work_dir(repo_root: Path, work_dir: Path) -> None:
-    if work_dir == repo_root or repo_root in work_dir.parents:
-        raise ValueError("pilot work_dir must be outside the repository when reset is enabled")
-    if work_dir == Path(work_dir.anchor):
-        raise ValueError("pilot work_dir cannot be a filesystem root")
-    if work_dir.exists():
-        shutil.rmtree(work_dir)
-
-
-def _write_json(path: Path, value: object) -> None:
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def _existing_connector_port(workflow_path: Path) -> int:
-    if not workflow_path.exists():
-        return 0
-    try:
-        workflow = json.loads(workflow_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return 0
-    for node in workflow.get("nodes", []):
-        if not isinstance(node, dict) or node.get("id") != "call_support_api":
-            continue
-        connector = node.get("connector", {})
-        request = connector.get("request", {}) if isinstance(connector, dict) else {}
-        url = str(request.get("url") or "") if isinstance(request, dict) else ""
-        parsed = urlsplit(url)
-        return int(parsed.port or 0)
-    return 0
-
-
-class _PilotConnectorReceiver:
-    def __init__(self, port: int = 0):
-        self._server = HTTPServer(("127.0.0.1", int(port)), _PilotConnectorHandler)
-        self._server.requests = []
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-
-    @property
-    def url(self) -> str:
-        host, port = self._server.server_address
-        return f"http://{host}:{port}/support/escalations"
-
-    def start(self) -> None:
-        self._thread.start()
-
-    def last_request(self) -> Dict[str, object]:
-        requests = getattr(self._server, "requests", [])
-        return requests[-1] if requests else {}
-
-    def close(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2)
-
-
-class _PilotConnectorHandler(BaseHTTPRequestHandler):
-    def do_POST(self):
-        content_length = int(self.headers.get("Content-Length", "0") or "0")
-        body_bytes = self.rfile.read(content_length)
-        body = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
-        self.server.requests.append(
-            {
-                "method": "POST",
-                "path": self.path,
-                "headers": dict(self.headers.items()),
-                "body": body,
-            }
-        )
-        payload = json.dumps({"ok": True, "received": True}).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def log_message(self, format, *args):
-        return

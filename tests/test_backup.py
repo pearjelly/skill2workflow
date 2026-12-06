@@ -1287,6 +1287,10 @@ class StateBackupTests(StateWorkspaceTestCase):
         self.assertNotIn("preserved", result)
         self.assertNotIn("private-old", json.dumps(result))
         self.assertNotIn("private-new", json.dumps(result))
+        local = build_backup_retention_plan(parent, policy)
+        local["minimum_keep"] = True
+        with patch.object(backup_module, "build_backup_retention_plan", return_value=local), self.assertRaises(ValueError):
+            build_remote_backup_retention_plan(parent, policy)
 
 
 def _remove_after_schema_check(target):

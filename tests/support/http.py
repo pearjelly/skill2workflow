@@ -66,20 +66,39 @@ def send_json(handler, status, value):
 
 
 @contextmanager
-def authenticated_peer(handler, token):
-    with TemporaryDirectory() as directory, HTTPServer(("127.0.0.1", 0), handler) as server:
+def bearer_file(token):
+    with TemporaryDirectory() as directory:
         path = Path(directory) / "token"
         path.write_text(token, encoding="utf-8")
         path.chmod(0o600)
+        yield path
+
+
+@contextmanager
+def authenticated_peer(handler, token, *next_handlers):
+    """Serve each expected request on the same loopback port in protocol order."""
+    handlers = (handler, *next_handlers)
+    following = iter(handlers)
+
+    def dispatch(*args):
+        next(following)(*args)
+
+    with bearer_file(token) as path, HTTPServer(("127.0.0.1", 0), dispatch) as server:
         server.timeout = 2
-        thread = Thread(target=server.handle_request, daemon=True)
+
+        def serve():
+            for _ in handlers:
+                server.handle_request()
+
+        thread = Thread(target=serve, daemon=True)
         thread.start()
         try:
             yield f"http://127.0.0.1:{server.server_port}", path
         finally:
-            thread.join(3)
+            thread.join(2 * len(handlers) + 1)
             if thread.is_alive():
-                raise TimeoutError("loopback peer did not finish its request")
+                raise TimeoutError("loopback peer did not finish its requests")
+
 
 @contextmanager
 def workspace_gateway(peer=None, *, service_url=None, token_file=None, once=True):

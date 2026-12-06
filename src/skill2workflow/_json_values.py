@@ -3,6 +3,15 @@
 import hashlib
 import json
 import math
+import re
+
+
+SHA256_PATTERN = r"^[0-9a-f]{64}$"
+_DIGEST = re.compile(SHA256_PATTERN)
+
+
+def is_sha256(value):
+    return isinstance(value, str) and _DIGEST.fullmatch(value) is not None
 
 
 def json_equal(left, right):

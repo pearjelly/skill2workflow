@@ -21,6 +21,7 @@ from typing import Dict, Optional, Tuple
 from ._atomic_publish import publish_new_file, staged_file
 from .ops.bundle import file_manifest, parse_member, workflow_manifest
 from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
+from ._json_values import is_sha256, json_equal
 from .compiler import validate_workflow_structured
 from .secret_hygiene import scan_json_value
 from .workflow_diff import render_bundle_diff_text, workflow_diff_changes
@@ -93,57 +94,31 @@ def create_workflow_bundle(
     }
 
 
-def _new_verification_report() -> Dict[str, object]:
-    return {
-        "schema_version": BUNDLE_VERIFICATION_SCHEMA_VERSION,
-        "valid": False,
-        "bundle_bytes": 0,
-        "bundle_sha256": "",
-        "members": 0,
-        "workflow": None,
-        "errors": [],
+def _read_bundle(bundle, *, draft_review=False):
+    """Inspect one bounded read and keep the verified bytes beside the public report."""
+    report = {
+        "schema_version": BUNDLE_VERIFICATION_SCHEMA_VERSION, "valid": False,
+        "bundle_bytes": 0, "bundle_sha256": "", "members": 0, "workflow": None, "errors": [],
     }
-
-
-def _finalize_verification_report(
-    report: Dict[str, object], workflow: Dict[str, object]
-) -> Dict[str, object]:
-    report["workflow"] = workflow_manifest(workflow, report.pop("_member"))
-    report["valid"] = True
-    report["errors"] = []
-    return report
-
-
-def verify_workflow_bundle(bundle: Path) -> Dict[str, object]:
-    """Verify one bundle without extracting or executing it.
-
-    Malformed archives return a stable ``valid: false`` report.  Values from
-    the archive are never copied into errors, which keeps verification safe to
-    use in CI and on untrusted shared artifacts.
-    """
-
-    report = _new_verification_report()
     try:
         raw = _read_bundle_bytes(Path(bundle))
     except (OSError, ValueError, zipfile.BadZipFile):
-        report["errors"] = [{"code": "bundle_unreadable", "path": "$"}]
-        return report
+        return _invalid(report, "bundle_unreadable", "$"), report
     report["bundle_bytes"] = len(raw)
-    report["bundle_sha256"] = _sha256(raw)
+    report["bundle_sha256"] = hashlib.sha256(raw).hexdigest()
     try:
-        inspected = _inspect_bundle(raw, report)
+        inspected = _inspect_bundle(raw, report, draft_review=draft_review)
     except _BundleUnreadable:
-        _invalid(report, "bundle_unreadable", "$")
-        return report
+        inspected = _invalid(report, "bundle_unreadable", "$")
     except _ARCHIVE_ERRORS:
-        _invalid(report, "invalid_archive", "$")
-        return report
+        inspected = _invalid(report, "invalid_archive", "$")
+    return inspected, report
 
-    if inspected is None:
-        return report
 
-    workflow, _ = inspected
-    return _finalize_verification_report(report, workflow)
+def verify_workflow_bundle(bundle: Path) -> Dict[str, object]:
+    """Verify without extraction, returning fixed error codes for malformed archives."""
+    _, report = _read_bundle(bundle)
+    return report
 
 
 def load_verified_workflow_bundle(
@@ -173,22 +148,13 @@ def load_verified_workflow_bundle_with_report(
     without reopening the path. It is not a signature or execution approval.
     """
 
-    workflow, _, report = _load_verified_contents(bundle, expected_bundle_sha256)
+    workflow, _, report = _read_inspected_contents(bundle, expected_bundle_sha256)
     return workflow, report
 
 
 def _validate_bundle_pin(pin: Optional[str], prefix: str = "") -> None:
-    if pin is not None and (
-        not isinstance(pin, str) or len(pin) != 64 or any(c not in "0123456789abcdef" for c in pin)
-    ):
+    if pin is not None and not is_sha256(pin):
         raise ValueError(prefix + "expected bundle SHA-256 must be 64 lowercase hexadecimal characters")
-
-
-def _load_verified_contents(
-    bundle: Path, expected_bundle_sha256: Optional[str],
-) -> Tuple[Dict[str, object], bytes, Dict[str, object]]:
-    workflow, payload, report = _read_inspected_contents(bundle, expected_bundle_sha256)
-    return workflow, payload, _finalize_verification_report(report, workflow)
 
 
 def load_bundle_for_draft_review(
@@ -203,14 +169,7 @@ def _read_inspected_contents(
     bundle: Path, expected_bundle_sha256: Optional[str], *, draft_review: bool = False,
 ) -> Tuple[Dict[str, object], bytes, Dict[str, object]]:
     _validate_bundle_pin(expected_bundle_sha256)
-    report = _new_verification_report()
-    try:
-        raw = _read_bundle_bytes(Path(bundle))
-        report["bundle_bytes"] = len(raw)
-        report["bundle_sha256"] = _sha256(raw)
-        inspected = _inspect_bundle(raw, report, draft_review=draft_review)
-    except _ARCHIVE_ERRORS as error:
-        raise ValueError("workflow bundle verification failed") from error
+    inspected, report = _read_bundle(bundle, draft_review=draft_review)
     if inspected is None:
         raise ValueError("workflow bundle verification failed")
     if expected_bundle_sha256 is not None and report["bundle_sha256"] != expected_bundle_sha256:
@@ -223,7 +182,7 @@ def export_bundle_dsl(
     bundle: Path, output: Path, *, expected_bundle_sha256: Optional[str] = None,
 ) -> Dict[str, object]:
     """Publish only the verified workflow.json bytes to a new, explicit file."""
-    _, payload, report = _load_verified_contents(bundle, expected_bundle_sha256)
+    _, payload, report = _read_inspected_contents(bundle, expected_bundle_sha256)
     destination = Path(output)
     try:
         with staged_file(destination, payload) as staged:
@@ -372,7 +331,8 @@ def _inspect_bundle(raw: bytes, report: Dict[str, object], *, draft_review: bool
         if findings:
             return _invalid(report, "secret_like_value", "$.workflow")
 
-        report["_member"] = member
+        report["workflow"] = workflow_manifest(workflow, member)
+        report["valid"] = True
         return workflow, member_data["workflow.json"]
 
 
@@ -458,43 +418,26 @@ def _read_member_bounded(archive: zipfile.ZipFile, info: zipfile.ZipInfo, limit:
 def _validate_manifest(
     manifest: Dict[str, object], workflow: Dict[str, object], member: dict
 ) -> Optional[Tuple[str, str]]:
-    if set(manifest) != {
-        "schema_version",
-        "workflow",
-        "files",
-        "connectors",
-        "secret_hygiene",
-    }:
+    if set(manifest) != {"schema_version", "workflow", "files", "connectors", "secret_hygiene"}:
         return "manifest_fields", "$.manifest"
     if manifest.get("schema_version") != BUNDLE_SCHEMA_VERSION:
         return "manifest_schema", "$.manifest.schema_version"
     workflow_meta = manifest.get("workflow")
     if not isinstance(workflow_meta, dict):
         return "manifest_workflow", "$.manifest.workflow"
-    if set(workflow_meta) != {
-        "id",
-        "version",
-        "schema_version",
-        "status",
-        "bytes",
-        "sha256",
-    }:
+    if set(workflow_meta) != {"id", "version", "schema_version", "status", "bytes", "sha256"}:
         return "manifest_workflow_fields", "$.manifest.workflow"
     actual_meta = workflow.get("workflow")
     if not isinstance(actual_meta, dict):
         return "invalid_workflow", "$.workflow"
-    if workflow_meta != workflow_manifest(workflow, member):
+    if not json_equal(workflow_meta, workflow_manifest(workflow, member)):
         return "manifest_workflow_mismatch", "$.manifest.workflow"
-    if manifest.get("files") != [member]:
+    if not json_equal(manifest.get("files"), [member]):
         return "manifest_files_mismatch", "$.manifest.files"
     expected_connectors = _connector_ids(workflow)
     if manifest.get("connectors") != expected_connectors:
         return "manifest_connectors_mismatch", "$.manifest.connectors"
-    if not isinstance(manifest.get("connectors"), list) or not all(
-        isinstance(item, str) and item for item in manifest["connectors"]
-    ):
-        return "manifest_connectors", "$.manifest.connectors"
-    if manifest.get("secret_hygiene") != {"status": "passed", "findings": 0}:
+    if not json_equal(manifest.get("secret_hygiene"), {"status": "passed", "findings": 0}):
         return "manifest_secret_hygiene", "$.manifest.secret_hygiene"
     return None
 
@@ -507,10 +450,6 @@ def _invalid(report: Dict[str, object], code: str, path: str):
 def _is_symlink(info: zipfile.ZipInfo) -> bool:
     mode = (info.external_attr >> 16) & 0xFFFF
     return stat.S_ISLNK(mode)
-
-
-def _sha256(raw: bytes) -> str:
-    return hashlib.sha256(raw).hexdigest()
 
 
 def _connector_ids(workflow: Dict[str, object]):

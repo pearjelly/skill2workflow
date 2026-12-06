@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import croniter
 
+from ..domain import recurring
+
 
 @lru_cache(maxsize=128)
 def _calendar(expr, zone):
@@ -35,14 +37,10 @@ def _calendar(expr, zone):
 
 
 def validate_calendar(expr, zone, jitter=0, policy="allow"):
-    if type(jitter) is not int or not 0 <= jitter <= 59:
-        raise ValueError("schedule.jitter_seconds must be an integer between 0 and 59")
-    if policy not in ("allow", "forbid", "replace"):
-        raise ValueError("schedule.concurrency_policy must be allow, forbid, or replace")
-    if not isinstance(expr, str) or not 1 <= len(expr) <= 256:
-        raise ValueError("schedule.cron must be a bounded string")
-    if not isinstance(zone, str) or not 1 <= len(zone) <= 128:
-        raise ValueError("schedule.timezone must be an IANA time zone")
+    recurring.checked_field(recurring.Jitter, jitter, "schedule.jitter_seconds must be an integer between 0 and 59")
+    recurring.checked_field(recurring.Concurrency, policy, "schedule.concurrency_policy must be allow, forbid, or replace")
+    recurring.checked_field(recurring.Expression, expr, "schedule.cron must be a bounded string")
+    recurring.checked_field(recurring.Timezone, zone, "schedule.timezone must be an IANA time zone")
     _calendar(expr, zone)
 
 

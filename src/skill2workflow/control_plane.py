@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-import stat
 import tempfile
 import uuid
 from collections import Counter
@@ -16,6 +15,7 @@ from pathlib import Path
 from pathlib import PurePosixPath
 from typing import Callable, Dict, List, Optional, Tuple
 
+from .persistence.windows import validate_limit
 from .security.safe_io import path_has_symlink_component
 from ._json_values import canonical_json_checksum, unique_json_object
 from ._deadlines import DEADLINES
@@ -23,7 +23,7 @@ from ._visit_limit import VISIT_LIMIT_CODE
 from .connectors import default_connectors
 from .compiler import validate_workflow
 from .artifact_io import (
-    MAX_WORKFLOW_ARTIFACT_BYTES,
+    workflow_artifact_issue,
     WorkflowCandidateMismatch,
     encode_workflow_artifact,
     read_workflow_artifact,
@@ -387,7 +387,7 @@ class LocalControlPlane:
             if hasattr(self.store, "artifact_issue"):
                 issue_kind = self.store.artifact_issue(record)
             else:
-                issue_kind = _inspect_artifact_file(self.state_dir, path, str(record.get("checksum", "")))
+                issue_kind = workflow_artifact_issue(self.state_dir, path, str(record.get("checksum", "")))
             if issue_kind:
                 record_issue(_artifact_issue(issue_kind, relative, workflow_id, version))
             else:
@@ -584,35 +584,30 @@ class LocalControlPlane:
 
     def run_published_workflow(self, workflow_id: str, version: str, trigger: Dict[str, object] = None, *,
                                trigger_fingerprint: str = "", assigned_run_id: str = "") -> RunState:
-        record = self._workflow_record(workflow_id, version)
-        if record.get("status") != "published":
-            raise ValueError(f"workflow version is not published: {workflow_id}@{version}")
-
-        workflow = self.get_workflow(workflow_id, version)
-        if trigger:
-            try:
-                validate_trigger_input(workflow.get("input_schema"), trigger.get("input", {}))
-            except InputSchemaValidationError as error:
-                raise ValueError(str(error)) from error
-
+        workflow = self._checked_workflow(workflow_id, version, trigger)
         started_at = _now()
         context = trigger_run_context(trigger) if trigger else None
         options = {"trigger_fingerprint": trigger_fingerprint} if trigger_fingerprint else {}
+
+        def emit(state, first, *, started, settled):
+            events = [] if started else [self._run_started_event(state, workflow_id, version, trigger, started_at)]
+            events.extend(self._runtime_audit_events(state, workflow_id, version, start_index=first))
+            if settled:
+                events.append(self._run_terminal_event(state, workflow_id, version))
+            if settled and state.get("error_code") == "workflow_timeout":
+                self._append_missing_audit_events(events)
+            else:
+                self._append_audit_batch(events)
+
         if self._unified:
             run_id = assigned_run_id or "run_" + uuid.uuid4().hex[:12]
             started = False
-            def project(db, state, start_index):
+
+            def project(db, state, first):
                 nonlocal started
                 with self.store.join_checkpoint(db):
-                    events = [] if started else [self._run_started_event(state, workflow_id, version, trigger, started_at)]
-                    events.extend(self._runtime_audit_events(state, workflow_id, version, start_index=start_index))
                     settled = state["status"] not in {"created", "running"}
-                    if settled:
-                        events.append(self._run_terminal_event(state, workflow_id, version))
-                    if settled and state.get("error_code") == "workflow_timeout":
-                        self._append_missing_audit_events(events)
-                    else:
-                        self._append_audit_batch(events)
+                    emit(state, first, started=started, settled=settled)
                     if settled and trigger_fingerprint:
                         self.store.complete_trigger_idempotency(
                             workflow_id, str(trigger.get("idempotency_version", version)), str(trigger["idempotency_key"]),
@@ -622,15 +617,10 @@ class LocalControlPlane:
 
             with observe_run_checkpoints(run_id, project, descendants=self._audit_child_checkpoint):
                 return self.executor.run(workflow, context=context, assigned_run_id=run_id, **options)
-        state = self.executor.run(workflow, context=context,
-                                  **({"assigned_run_id": assigned_run_id} if assigned_run_id else {}), **options)
-        events = [self._run_started_event(state, workflow_id, version, trigger, started_at)]
-        events.extend(self._runtime_audit_events(state, workflow_id, version))
-        events.append(self._run_terminal_event(state, workflow_id, version))
-        if state.get("error_code") == "workflow_timeout":
-            self._append_missing_audit_events(events)
-        else:
-            self._append_audit_batch(events)
+        if assigned_run_id:
+            options["assigned_run_id"] = assigned_run_id
+        state = self.executor.run(workflow, context=context, **options)
+        emit(state, 0, started=False, settled=True)
         return state
 
     @staticmethod
@@ -702,6 +692,10 @@ class LocalControlPlane:
         """Trigger a published workflow through the local control-plane boundary."""
 
         trigger = normalize_trigger_request(request)
+        return self._trigger_normalized(trigger, pinned_version=pinned_version, assigned_run_id=assigned_run_id)
+
+    def _trigger_normalized(self, trigger, *, pinned_version="", assigned_run_id=""):
+        """Execute a request already admitted by normalize_trigger_request."""
         workflow_id = str(trigger["workflow_id"])
         requested_version = str(trigger["version"])
         workflow_version = pinned_version or self.resolve_workflow_version(workflow_id, requested_version)
@@ -720,27 +714,21 @@ class LocalControlPlane:
             )
         request_fingerprint = trigger_request_fingerprint(trigger)
         idempotency_version = str(trigger.get("idempotency_version", workflow_version))
-        def lookup_existing():
-            return self._lookup_trigger_claim(workflow_id, idempotency_version, idempotency_key)
+        claim_key = (workflow_id, idempotency_version, idempotency_key)
 
-        existing = lookup_existing()
+        existing = self._lookup_trigger_claim(*claim_key)
         if existing is not None:
             return _replay_trigger_claim(existing, request_fingerprint, trigger)
         try:
             self._validate_trigger_input(workflow_id, workflow_version, trigger.get("input", {}))
         except ValueError:
             # Another request may have claimed this key after the first read.
-            existing = lookup_existing()
+            existing = self._lookup_trigger_claim(*claim_key)
             if existing is not None:
                 return _replay_trigger_claim(existing, request_fingerprint, trigger)
             raise
         try:
-            claim = self.store.claim_trigger_idempotency(
-                workflow_id,
-                idempotency_version,
-                idempotency_key,
-                request_fingerprint,
-            )
+            claim = self.store.claim_trigger_idempotency(*claim_key, request_fingerprint)
         except (TypeError, ValueError, json.JSONDecodeError) as error:
             # A completed ledger row with an invalid replay document is not
             # safe to execute again. Keep the public idempotency contract
@@ -754,21 +742,10 @@ class LocalControlPlane:
         try:
             response = self._execute_trigger(trigger, trigger_fingerprint=request_fingerprint, **allocation)
             if not self._unified:
-                self.store.complete_trigger_idempotency(
-                    workflow_id,
-                    idempotency_version,
-                    idempotency_key,
-                    request_fingerprint,
-                    response,
-                )
+                self.store.complete_trigger_idempotency(*claim_key, request_fingerprint, response)
             return response
         except BaseException:
-            self.store.mark_trigger_idempotency_unresolved(
-                workflow_id,
-                idempotency_version,
-                idempotency_key,
-                request_fingerprint,
-            )
+            self.store.mark_trigger_idempotency_unresolved(*claim_key, request_fingerprint)
             raise
 
     def resolve_workflow_version(self, workflow_id: str, version: str) -> str:
@@ -787,14 +764,19 @@ class LocalControlPlane:
         return trigger_response(trigger, state)
 
     def _validate_trigger_input(self, workflow_id: str, version: str, value: object) -> None:
+        self._checked_workflow(workflow_id, version, {"input": value})
+
+    def _checked_workflow(self, workflow_id, version, trigger):
         record = self._workflow_record(workflow_id, version)
         if record.get("status") != "published":
             raise ValueError(f"workflow version is not published: {workflow_id}@{version}")
-        workflow = self.get_workflow(workflow_id, version)
-        try:
-            validate_trigger_input(workflow.get("input_schema"), value)
-        except InputSchemaValidationError as error:
-            raise ValueError(str(error)) from error
+        workflow = self._read_recorded_workflow(record, workflow_id, version)
+        if trigger:
+            try:
+                validate_trigger_input(workflow.get("input_schema"), trigger.get("input", {}))
+            except InputSchemaValidationError as error:
+                raise ValueError(str(error)) from error
+        return workflow
 
     def _audit_child_checkpoint(self, db, state, first):
         run_id, workflow, version = state["run_id"], state["workflow_id"], state["workflow_version"]
@@ -1133,7 +1115,7 @@ class LocalControlPlane:
     ) -> Tuple[int, int, str]:
         """Repair one bounded cursor page of interrupted-run audit evidence."""
 
-        _validate_interrupted_reconciliation_limit(max_items)
+        validate_limit(max_items, MAX_INTERRUPTED_RECOVERY_BATCH, "interrupted reconciliation limit")
         repaired_events = []
         processed = 0
         next_run_id = str(after_run_id or "")
@@ -1429,22 +1411,6 @@ class LocalControlPlane:
                 missing.append(event)
         self._append_missing_audit_events(missing)
 
-    def _append_runtime_audit_events(
-        self,
-        state: RunState,
-        workflow_id: str,
-        workflow_version: str,
-        start_index: int = 0,
-    ) -> None:
-        self._append_audit_batch(
-            self._runtime_audit_events(
-                state,
-                workflow_id,
-                workflow_version,
-                start_index=start_index,
-            )
-        )
-
     def _runtime_audit_events(
         self,
         state: RunState,
@@ -1572,14 +1538,7 @@ def _record_aliases(record: WorkflowRecord) -> List[str]:
     value = record.get("aliases", [])
     if not isinstance(value, list):
         return []
-    aliases = []
-    seen = set()
-    for alias in value:
-        text = str(alias)
-        if text and text not in seen:
-            aliases.append(text)
-            seen.add(text)
-    return aliases
+    return list(dict.fromkeys(text for text in map(str, value) if text))
 
 
 def _workflow_diff_record(record: WorkflowRecord) -> Dict[str, object]:
@@ -1680,28 +1639,6 @@ def _safe_artifact_reference(value: object):
     return normalized
 
 
-def _inspect_artifact_file(state_dir: Path, path: Path, checksum: str):
-    if path_has_symlink_component(state_dir, path):
-        return "unsafe_artifact"
-    try:
-        details = path.lstat()
-    except FileNotFoundError:
-        return "missing"
-    except (OSError, ValueError):
-        return "unsafe_artifact"
-    if not stat.S_ISREG(details.st_mode):
-        return "unsafe_artifact"
-    if details.st_size > MAX_WORKFLOW_ARTIFACT_BYTES:
-        return "oversized"
-    try:
-        workflow = read_workflow_artifact(path)
-    except (OSError, TypeError, ValueError, json.JSONDecodeError):
-        return "invalid_json"
-    if not checksum or canonical_json_checksum(workflow) != checksum:
-        return "checksum_mismatch"
-    return None
-
-
 def _iter_workflow_artifacts(root: Path, state_dir: Path):
     if not root.exists() or root.is_symlink():
         return
@@ -1740,18 +1677,6 @@ def _validate_artifact_issue_limit(max_issues: object) -> None:
         raise ValueError("max_issues must be a positive bounded integer")
 
 
-def _validate_interrupted_reconciliation_limit(max_items: object) -> None:
-    if (
-        isinstance(max_items, bool)
-        or not isinstance(max_items, int)
-        or not 1 <= max_items <= MAX_INTERRUPTED_RECOVERY_BATCH
-    ):
-        raise ValueError(
-            "interrupted reconciliation limit must be an integer from 1 through "
-            f"{MAX_INTERRUPTED_RECOVERY_BATCH}"
-        )
-
-
 def _retain_artifact_issue(
     issues: List[Dict[str, object]],
     issue: Dict[str, object],
@@ -1762,19 +1687,11 @@ def _retain_artifact_issue(
     if len(issues) < max_issues:
         issues.append(issue)
         return
-    candidate_key = (str(issue.get("kind", "")), str(issue.get("artifact", "")))
-    worst_index, worst_issue = max(
-        enumerate(issues),
-        key=lambda item: (
-            str(item[1].get("kind", "")),
-            str(item[1].get("artifact", "")),
-        ),
-    )
-    worst_key = (
-        str(worst_issue.get("kind", "")),
-        str(worst_issue.get("artifact", "")),
-    )
-    if candidate_key < worst_key:
+    def issue_key(candidate):
+        return str(candidate.get("kind", "")), str(candidate.get("artifact", ""))
+
+    worst_index = max(range(len(issues)), key=lambda index: issue_key(issues[index]))
+    if issue_key(issue) < issue_key(issues[worst_index]):
         issues[worst_index] = issue
 
 

@@ -1,4 +1,5 @@
 """Load individual CLI operations while preserving the historical patchable bindings."""
+from functools import cache
 from importlib import import_module
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -42,110 +43,78 @@ if TYPE_CHECKING:
     )
 
 
-_OWNERS = {
-    "audit_evidence": (
-        "export_audit_evidence", "verify_audit_evidence_file",
+# Additional historical exports used by commands with their own handlers.
+_EXTRA_EXPORTS = {
+    'authoring_artifacts': (
+        'load_verified_authoring_workflow', 'preflight_authoring_repair', 'repair_authoring_artifacts',
     ),
-    "authoring_artifacts": (
-        "create_authoring_artifacts", "load_verified_authoring_workflow", "preflight_authoring_repair",
-        "repair_authoring_artifacts", "verify_authoring_artifacts",
+    'backup': ('restore_state_backup',),
+    'bundle_runs': (
+        'BUNDLE_RUN_SUMMARY_SCHEMA_VERSION', '_bundle_run_summary', 'resume_reviewed_bundle',
     ),
-    "backup": (
-        "build_backup_retention_plan", "create_state_backup", "list_state_backups", "restore_state_backup",
-        "verify_state_backup",
+    'bundles': (
+        'diff_workflow_bundles', 'diff_workflow_bundles_text', 'load_verified_workflow_bundle',
+        'load_verified_workflow_bundle_with_report',
     ),
-    "bundle_runs": (
-        "BUNDLE_RUN_SUMMARY_SCHEMA_VERSION", "_bundle_run_summary", "resume_reviewed_bundle",
+    'compiler': (
+        'compile_ir_to_workflow', 'summarize_skill_compile', 'validate_workflow', 'validate_workflow_notices',
+        'validate_workflow_structured',
     ),
-    "bundles": (
-        "diff_workflow_bundles", "diff_workflow_bundles_text", "create_workflow_bundle", "export_bundle_dsl",
-        "load_verified_workflow_bundle", "load_verified_workflow_bundle_with_report", "verify_workflow_bundle",
+    'connectors': ('ConnectorRuntime',),
+    'control_plane': ('LocalControlPlane',),
+    'credentials': ('load_credential_file',),
+    'dashboard': (
+        'build_control_snapshot', 'build_local_run_page', 'build_local_run_review',
+        'build_workflow_inventory_from_control',
     ),
-    "compiler": (
-        "compile_ir_to_workflow", "summarize_skill_compile", "validate_workflow", "validate_workflow_notices",
-        "validate_workflow_structured",
+    'executor': ('LocalExecutor',),
+    'explain': (
+        'build_workflow_explanation', 'render_workflow_explanation_text', 'render_workflow_execution_notes',
     ),
-    "connectors": ("ConnectorRuntime",),
-    "control_plane": ("LocalControlPlane",),
-    "credentials": ("load_credential_file",),
-    "dashboard": (
-        "build_control_snapshot", "build_local_run_page", "build_local_run_review",
-        "build_workflow_inventory_from_control",
+    'external_connectors': ('load_external_connector',),
+    'go_live': ('assess_go_live', 'render_go_live_text',),
+    'live_snapshot': ('fetch_live_control_snapshot', 'write_private_snapshot',),
+    'preflight': ('build_workflow_preflight', 'render_workflow_preflight_text',),
+    'quickstart': (
+        'initialize_quickstart_workspace', 'preview_quickstart_text', 'render_quickstart_text',
     ),
-    "executor": ("LocalExecutor",),
-    "explain": (
-        "build_workflow_explanation", "render_workflow_explanation_text", "render_workflow_execution_notes",
+    'retention': ('apply_state_retention',),
+    'schedules': ('LocalScheduleRunner',),
+    'service': ('load_service_config', 'serve_runtime_service',),
+    'service_bootstrap': ('rotate_service_token',),
+    'service_client': (
+        'ApprovalOutcomeUnconfirmed', 'TriggerOutcomeUnconfirmed', 'TriggerPreparationInterrupted',
+        'TriggerPreflightError', 'fetch_audit_consistency', 'fetch_run_audit_page', 'scan_run_audit',
+        'fetch_service_probe', 'wait_for_service_ready', 'fetch_workflow_preflight', 'fetch_support_bundle',
+        'post_run_resume', 'post_workflow_release', 'post_workflow_release_preflight',
+        'post_workflow_release_target_review', 'post_workflow_deprecation', 'post_workflow_trigger',
     ),
-    "external_connectors": ("load_external_connector",),
-    "go_live": (
-        "assess_go_live", "render_go_live_text",
-    ),
-    "live_snapshot": (
-        "fetch_live_control_snapshot", "write_private_snapshot",
-    ),
-    "migration": (
-        "inspect_state_upgrade", "upgrade_state",
-    ),
-    "parser": ("parse_skill_file",),
-    "preflight": (
-        "build_workflow_preflight", "render_workflow_preflight_text",
-    ),
-    "quickstart": (
-        "initialize_quickstart_workspace", "preview_quickstart_text", "render_quickstart_text",
-    ),
-    "retention": (
-        "apply_state_retention", "inspect_state_retention",
-    ),
-    "schedules": ("LocalScheduleRunner",),
-    "service": (
-        "load_service_config", "serve_runtime_service",
-    ),
-    "service_bootstrap": (
-        "initialize_service_workspace", "rotate_service_token",
-    ),
-    "service_client": (
-        "ApprovalOutcomeUnconfirmed", "TriggerOutcomeUnconfirmed", "TriggerPreparationInterrupted",
-        "TriggerPreflightError", "fetch_audit_consistency", "fetch_run_audit_page", "scan_run_audit",
-        "fetch_audit_events", "fetch_recurring_schedule_list", "fetch_recurring_schedule_edit_state",
-        "fetch_recurring_schedule_update_receipt", "fetch_recurring_schedule_dispatches",
-        "fetch_recurring_schedule_dispatch_page", "fetch_recurring_schedule_dispatch_review",
-        "fetch_recurring_dispatch_run_review", "fetch_workflow_artifact_report", "fetch_workflow_inventory",
-        "fetch_backup_readiness", "fetch_backup_inventory", "fetch_backup_inventory_page",
-        "fetch_backup_retention_plan", "fetch_retention_readiness", "fetch_operational_readiness",
-        "fetch_service_probe", "wait_for_service_ready", "fetch_audit_integrity", "fetch_runtime_info",
-        "fetch_workflow_diff", "fetch_workflow_explanation", "fetch_workflow_preflight", "fetch_run_detail",
-        "fetch_run_list", "fetch_run_page", "fetch_support_bundle", "post_recurring_schedule_state",
-        "post_recurring_schedule_create", "post_recurring_schedule_dispatch_review", "put_recurring_schedule_update",
-        "patch_recurring_schedule", "delete_recurring_schedule", "post_run_cancel", "post_run_resume",
-        "post_workflow_release", "post_workflow_release_preflight", "post_workflow_release_target_review",
-        "post_workflow_promotion", "post_workflow_deprecation", "post_workflow_trigger",
-    ),
-    "service_doctor": (
-        "diagnose_service", "render_service_doctor_text",
-    ),
-    "sqlite_lock_probe": (
-        "probe_sqlite_locks", "probe_wal_read",
-    ),
-    "systemd_service": ("write_systemd_service_unit",),
-    "telemetry": ("OperationalEventLogger",),
-    "tenant_credentials": ("check_lark_tenant_credential",),
-    "triggers": ("normalize_trigger_input",),
-    "ui": ("serve_ui",),
-    "visualizer": (
-        "apply_litegraph_edits_to_workflow", "workflow_to_litegraph",
-    ),
-    "webhooks": ("serve_webhook_requests",),
-    "workflow_diff": (
-        "build_draft_diff", "render_draft_diff",
-    ),
+    'service_doctor': ('render_service_doctor_text',),
+    'sqlite_lock_probe': ('probe_sqlite_locks', 'probe_wal_read',),
+    'telemetry': ('OperationalEventLogger',),
+    'triggers': ('normalize_trigger_input',),
+    'ui': ('serve_ui',),
+    'visualizer': ('apply_litegraph_edits_to_workflow', 'workflow_to_litegraph',),
+    'webhooks': ('serve_webhook_requests',),
+    'workflow_diff': ('build_draft_diff', 'render_draft_diff',),
 }
-_MODULES = {name: owner for owner, names in _OWNERS.items() for name in names}
-_ALIASES = {'_bundle_run_summary': 'bundle_run_summary', 'probe_sqlite_locks': 'probe'}
+_ALIASES = {"_bundle_run_summary": "bundle_run_summary", "probe_sqlite_locks": "probe"}
+
+
+@cache
+def _export_owners():
+    from .command_spec import COMMANDS
+    owners = {name: owner for owner, names in _EXTRA_EXPORTS.items() for name in names}
+    for command in COMMANDS.values():
+        op = command.operation
+        if op and op.target not in {"control", "schedules", "executor", "sdk", "persistence.json_exchange"}:
+            owners[op.name] = "service_client" if op.target == "service" else op.target
+    return owners
 
 
 def legacy_binding(name, namespace):
     """Resolve a patchable CLI attribute without importing unrelated operations."""
-    owner = _MODULES.get(name)
+    owner = _export_owners().get(name)
     if owner is None:
         raise AttributeError(name)
     if name not in namespace:
@@ -166,4 +135,7 @@ class _BoundModule:
 
 
 def bound_modules(namespace):
-    return SimpleNamespace(**{owner: _BoundModule(names, namespace) for owner, names in _OWNERS.items()})
+    exports = {}
+    for name, owner in _export_owners().items():
+        exports.setdefault(owner, []).append(name)
+    return SimpleNamespace(**{owner: _BoundModule(names, namespace) for owner, names in exports.items()})

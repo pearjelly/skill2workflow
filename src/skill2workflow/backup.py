@@ -18,12 +18,16 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from .domain.retention import (BACKUP_POLICY, MAX_BACKUP_LIST_ITEMS, normalize, utc_timestamp,
                                BACKUP_RETENTION_POLICY_SCHEMA_VERSION as BACKUP_RETENTION_POLICY_SCHEMA_VERSION)
-from .domain.backup import BACKUP_SCHEMA_VERSION, BackupManifest, workflow_artifact_path
+from .domain.backup import (
+    BACKUP_SCHEMA_VERSION, BACKUP_LIST_SCHEMA_VERSION, BACKUP_RETENTION_PLAN_SCHEMA_VERSION,
+    BackupManifest, LocalBackupInventory, LocalBackupPlan, workflow_artifact_path,
+)
+from .domain.operations import BackupPlanCounts, BackupRetentionPlan
 from .persistence import schema
 from .security.safe_io import file_identity, new_output_path, read_stable_regular_file, stable_descriptor
 from ._directory_publish import publish_directory
 from ._cursors import decode_cursor, encode_cursor
-from ._json_values import canonical_json_checksum, unique_json_object
+from ._json_values import canonical_json_checksum, is_sha256, unique_json_object
 from ._sqlite_access import sqlite_connection
 from .artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES as MAX_WORKFLOW_ARTIFACT_BYTES, read_workflow_artifact_bytes
 from .state_layout import (
@@ -42,8 +46,6 @@ from .storage import _verify_audit_integrity_connection
 
 
 BACKUP_READINESS_SCHEMA_VERSION = "skill2workflow-backup-readiness-0.1.0"
-BACKUP_LIST_SCHEMA_VERSION = "skill2workflow-state-backup-list-0.1.0"
-BACKUP_RETENTION_PLAN_SCHEMA_VERSION = "skill2workflow-backup-retention-plan-0.1.0"
 REMOTE_BACKUP_RETENTION_PLAN_SCHEMA_VERSION = (
     "skill2workflow-remote-backup-retention-plan-0.1.0"
 )
@@ -210,7 +212,7 @@ def create_state_backup(
     if online and source_layout != CURRENT_STATE_LAYOUT_VERSION:
         raise ValueError("online backup requires a unified SQLite state layout")
     output = new_output_path(output_dir, "backup output directory")
-    if _is_within(output, source):
+    if output.is_relative_to(source):
         raise ValueError("backup output directory must be outside the state directory")
     scheduler_synthesized = source_databases.get("scheduler.sqlite3", False) is None
     with _publish_backup_directory(output, "backup output directory", "tmp") as staging:
@@ -295,17 +297,10 @@ def list_state_backups(
         raise ValueError("backup scan limit must be a positive integer")
     total, selected = _select_backups(parent_dir, limit, scan_limit=scan_limit)
     backups = [{"name": path.name, **_checked_backup_item(path, metadata)} for _, path, metadata in reversed(selected)]
-    return {
-        "schema_version": BACKUP_LIST_SCHEMA_VERSION,
-        "status": "ok",
-        "total": total,
-        "backups": backups,
-        "window": {
-            "max_items": limit,
-            "returned": len(backups),
-            "truncated": total > len(backups),
-        },
-    }
+    return LocalBackupInventory(
+        schema_version=BACKUP_LIST_SCHEMA_VERSION, status="ok", total=total, backups=backups,
+        window={"max_items": limit, "returned": len(backups), "truncated": total > len(backups)},
+    ).model_dump()
 
 
 def build_remote_backup_inventory(
@@ -435,9 +430,7 @@ def _decode_remote_backup_inventory_cursor(cursor):
         or not isinstance(sort_value, str)
         or not sort_value
         or len(sort_value) > 128
-        or not isinstance(name_digest, str)
-        or len(name_digest) != 64
-        or any(character not in "0123456789abcdef" for character in name_digest)
+        or not is_sha256(name_digest)
     ):
         raise ValueError("remote backup inventory cursor is invalid")
     return rank, sort_value, name_digest
@@ -474,19 +467,10 @@ def build_backup_retention_plan(
         "preserved": [],
     }
     if inventory["window"]["truncated"]:
-        return {
-            **base,
-            "status": "blocked",
-            "blocking_reasons": ["inventory_truncated"],
-            "summary": {
-                "valid_backups": None,
-                "invalid_backups": None,
-                "eligible_backups": None,
-                "eligible_bytes": None,
-                "preserved_backups": None,
-                "preserved_bytes": None,
-            },
-        }
+        return LocalBackupPlan(
+            **base, status="blocked", blocking_reasons=["inventory_truncated"],
+            summary=dict.fromkeys(BackupPlanCounts.model_fields),
+        ).model_dump()
 
     expire_before = str(normalized["retention"]["expire_before"])
     minimum_keep = int(normalized["retention"]["minimum_keep"])
@@ -528,7 +512,7 @@ def build_backup_retention_plan(
             entry["reason"] = "newer_than_expire_before"
             preserved.append(entry)
 
-    return {
+    return LocalBackupPlan.model_validate({
         **base,
         "status": "ready",
         "blocking_reasons": [],
@@ -542,7 +526,7 @@ def build_backup_retention_plan(
         },
         "candidates": candidates,
         "preserved": preserved,
-    }
+    }).model_dump()
 
 
 def build_remote_backup_retention_plan(
@@ -559,33 +543,9 @@ def build_remote_backup_retention_plan(
     """
 
     plan = build_backup_retention_plan(parent_dir, policy, limit=limit)
-    inventory = dict(plan["inventory"])
-    inventory.pop("backups", None)
-    summary = dict(plan["summary"])
-    return {
-        "schema_version": REMOTE_BACKUP_RETENTION_PLAN_SCHEMA_VERSION,
-        "status": str(plan["status"]),
-        "storage": "filesystem",
-        "policy_sha256": str(plan["policy_sha256"]),
-        "expire_before": str(plan["expire_before"]),
-        "minimum_keep": int(plan["minimum_keep"]),
-        "inventory": {
-            "max_items": int(inventory["max_items"]),
-            "returned": int(inventory["returned"]),
-            "truncated": bool(inventory["truncated"]),
-        },
-        "summary": {
-            "valid_backups": summary["valid_backups"],
-            "invalid_backups": summary["invalid_backups"],
-            "eligible_backups": summary["eligible_backups"],
-            "eligible_bytes": summary["eligible_bytes"],
-            "preserved_backups": summary["preserved_backups"],
-            "preserved_bytes": summary["preserved_bytes"],
-        },
-        "blocking_reasons": [
-            str(reason) for reason in plan.get("blocking_reasons", [])
-        ],
-    }
+    public = {field: plan[field] for field in BackupRetentionPlan.model_fields}
+    public["schema_version"] = REMOTE_BACKUP_RETENTION_PLAN_SCHEMA_VERSION
+    return BackupRetentionPlan.model_validate(public).model_dump()
 
 
 def restore_state_backup(backup_dir: Path, state_dir: Path, *, require_clean_run_audit: bool = False) -> Dict[str, object]:
@@ -598,7 +558,7 @@ def restore_state_backup(backup_dir: Path, state_dir: Path, *, require_clean_run
     if require_clean_run_audit and manifest["state_layout_version"] not in VERSIONED_LAYOUTS:
         raise ValueError("restore run audit check requires current SQLite layout; destination not published")
     destination = new_output_path(state_dir, "restore state directory")
-    if _is_within(destination, backup):
+    if destination.is_relative_to(backup):
         raise ValueError("restore state directory must be outside the backup directory")
     with _publish_backup_directory(destination, "restore state directory", "restore") as staging:
         for entry in manifest["files"]:
@@ -720,7 +680,7 @@ def _iter_workflow_artifact_records(connection):
         workflow_artifact_path(path)
         if path == previous_path:
             continue
-        if len(checksum) != 64 or any(char not in "0123456789abcdef" for char in checksum):
+        if not is_sha256(checksum):
             raise ValueError("workflow record has an invalid checksum")
         previous_path = path
         yield path, checksum
@@ -1185,22 +1145,10 @@ def _require_regular_no_symlink(path: Path, label: str) -> None:
         raise ValueError(f"{label} must be a regular non-symlink file")
 
 
-def _require_owner_only_file(path: Path, label: str) -> None:
-    if stat.S_IMODE(path.stat().st_mode) & 0o077:
-        raise ValueError(f"{label} must not be accessible by group or others")
-
-
 def _require_owner_only_directory(path: Path, label: str) -> None:
     if stat.S_IMODE(path.stat().st_mode) & 0o077:
         raise ValueError(f"{label} must not be accessible by group or others")
 
-
-def _is_within(path: Path, parent: Path) -> bool:
-    try:
-        path.relative_to(parent)
-        return True
-    except ValueError:
-        return False
 
 
 def _file_checksum(path: Path) -> str:

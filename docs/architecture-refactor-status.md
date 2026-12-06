@@ -1,14 +1,14 @@
 # 架构重构验收记录
 
-本次重构以 `2a432eb` 为基线。固定快照已通过 macOS 与 Linux 全量测试、覆盖率、离线发行和浏览器验收。计划中的代码规模和整条 CI 耗时仍待达标。
+本次重构以 `2a432eb` 为基线。提交 `782334b` 的 18 项 GitHub Actions 作业全部通过，整条 push CI 用时 139 秒，比基线缩短 53.2%。代码规模仍超过计划限额，浏览器逐键可见延迟改善为 2.34 倍。
 
 | 检查项 | 计划目标 | 本机结果与复测入口 |
 | --- | --- | --- |
-| 15 步工作流持久化 | ≥1,200 runs/s | 启用可回放的状态日志后连续五轮均通过，中位数 1,258.63 runs/s，范围 1,246.09–1,268.98。运行 `python scripts/bench_runtime.py --check final`，使用磁盘 SQLite、2 KiB 输入和 50 次顺序执行 |
-| 50 个运行的看板快照 | ≤0.5 ms | 同五轮的中位数为 0.386 ms。另测 50 个已发布版本时，持久化拓扑计数将中位数从 7.147 ms 降到 0.471 ms |
-| 100 个未到期调度 | ≤0.01 ms | 同五轮的中位数为 0.00938 ms。此前共享主机七轮曾测得 0.00992–0.01008 ms |
-| 触发接入 | ≥1,000 req/s | 启用状态日志后为 1,625 req/s。运行 `python scripts/bench_service.py --check`，在已有 100 个阻塞外部请求时额外提交了 500 个作业 |
-| 读取和取消 | P99 <30 ms，无 429 | 同轮读取 P99 为 3.34 ms，取消为 15.53 ms，429 为 0。四个 100 ms HTTP 分支并行执行的端到端中位数为 139.25 ms |
+| 15 步工作流持久化 | ≥1,200 runs/s | 共享存储查询合并后连续五轮均通过，中位数 1,254.39 runs/s，范围 1,236.02–1,258.76。运行 `python scripts/bench_runtime.py --check final`，使用磁盘 SQLite、2 KiB 输入和 50 次顺序执行 |
+| 50 个运行的看板快照 | ≤0.5 ms | 同五轮的中位数为 0.38683 ms。另测 50 个已发布版本时，持久化拓扑计数将中位数从 7.147 ms 降到 0.471 ms |
+| 100 个未到期调度 | ≤0.01 ms | 同五轮的中位数为 0.00963 ms。此前共享主机七轮曾测得 0.00992–0.01008 ms |
+| 触发接入 | ≥1,000 req/s | 工作线程复用并行分支线程池后，两次实测均 ≥1,423.94 req/s。运行 `python scripts/bench_service.py --check`，在已有 100 个阻塞外部请求时额外提交了 500 个作业 |
+| 读取和取消 | P99 <30 ms，无 429 | 其中一轮读取 P99 为 3.07 ms，取消为 15.30 ms，两轮均无 429。四个 100 ms HTTP 分支并行执行的端到端中位数分别为 124.69 和 125.39 ms |
 | 跨进程工作流 | 从辅助编译到崩溃恢复的全链路 | `tests.e2e.test_assisted_workflow` 从真实 CLI 编译、审阅、发布，经并行 MCP/HTTP、模型决策和双人审批，在最终读取期间强杀服务。恢复后检查调用次数、表单、审计链及 trace 父子关系 |
 | PostgreSQL 多实例 | 异机抢占、接管、隔离 | `tests.test_postgres_jobs` 用两个独立服务实例、连接池和本地目录检验工作区隔离、调度接管、LISTEN/NOTIFY、通知游标与分批保留 |
 | Linux Docker | 从镜像安装至持久化恢复 | 固定快照 `e75ccdd` 在独立 Linux VM 内通过 19 项检查，含断网导出 OpenAPI、恢复后审批、定时任务暂停与恢复 |
@@ -34,13 +34,15 @@
 | 离线 wheel，Git tree `29c945c` | SHA-256 为 `32c5ed3e1d02c5363a73cc553b5858ee9c02ce7d95775cde2a1bb0041ebc7029`。同包通过 quickstart 23 项、安装态浏览器与企业 E2E 两项、Docker 19 项。断网且禁用构建缓存时，Linux 仅使用本地 wheel 完成安装，导出的 OpenAPI 与发行指纹一致 |
 | macOS Python 3.10 与 Linux Python 3.12，Git tree `e75ccdd` | 两端各通过 2,747 项，分别用时 62.27 秒和 93.13 秒，各跳过 8 项 |
 | 离线 wheel 与 Docker，Git tree `e75ccdd` | SHA-256 为 `19e3ffa265eda37814f41f2610e72d1dc0d1963000cfc51a0979f18f485869f3`。资格验收 65.52 秒，SBOM 含 26 项依赖。Quickstart 23/23，Docker 19/19，安装态浏览器与企业 E2E 均通过。使用同一 wheel 断网重建并启动的镜像，导出 OpenAPI 的 SHA-256 与本地安装结果一致 |
+| macOS 与 GitHub Actions，提交 `31a53b6` | macOS Python 3.14 全套执行 2,738 项，跳过 5 项，共 71.33 秒。托管环境的两个 Python 3.14 分片均通过，合并其下载的覆盖率文件得到 7,681/9,436 个分支（81.401%）。发行包、安装态浏览器、PostgreSQL 和 Docker 检查通过。Python 3.12 的一个强杀恢复用例达到 30 秒总期限，整轮失败。[任务与日志](https://github.com/pearjelly/skill2workflow/actions/runs/47602004793) |
+| GitHub Actions，提交 `782334b` | 18/18，含 Python 3.10、3.12、3.14、真实 PostgreSQL、Linux Docker、安装态浏览器和企业场景。两份分片合并后，覆盖 7,657/9,402 个分支（81.440%）。发行资格、浏览器和企业场景各自使用本地 wheelhouse 和 `--no-index` 安装同一只 wheel，其 SHA-256 为 `05ac29ffa6a8e73ae37a889adbe2f224f8328011ebcf984b0a9582e000ea99e3`。该 wheel 含 209 个文件，wheelhouse 含 26 项依赖。[CI 运行](https://github.com/pearjelly/skill2workflow/actions/runs/47602902099) |
 | PostgreSQL | 两个独立服务进程或实例使用同一 PostgreSQL，验证主备触发与审批、相互取消、工作区隔离、接管与在线保留。对应专项 5 项全过 |
 
 E2E 模型与 MCP 使用本地协议对端。进程强杀、网络、数据库、浏览器、审计和 trace 均在实际运行中验证。对锁争用或机器负载敏感的微基准应保留原始多轮结果。
 
 ## 规模与整条 CI 耗时
 
-在 `e75ccdd`，`src` 44,474 行、`web` 9,221 行、`schemas` 17,210 行、`scripts` 14,302 行、`tests` 76,094 行。源码较基线净减 2,974 行，目标为 16,000 行。核心合计 53,695 行，限额 18,500 行。五个目录合计 161,301 行，限额 50,000 行。运行 `python scripts/refactor_gates.py --require-size` 可复查，同一命令附加 `--coverage coverage.json` 可验证分支比例。
+在 `782334b`，`src` 43,829 行、`web` 9,261 行、`schemas` 17,449 行、`scripts` 14,241 行、`tests` 74,798 行。源码较基线净减 3,619 行，目标为 16,000 行。核心合计 53,090 行，限额 18,500 行。五个目录合计 159,578 行，限额 50,000 行。运行 `python scripts/refactor_gates.py --require-size` 可复查，同一命令附加 `--coverage coverage.json` 可验证分支比例。
 
 
 同一计数口径下，工作区前端的构成如下。浏览器使用本地构建产物，wheel 随附 7 个前端文件。安装后可离线打开工作区。
@@ -58,4 +60,4 @@ E2E 模型与 MCP 使用本地协议对端。进程强杀、网络、数据库�
 
 `2066850` 的节点菜单从各版本 DSL schema 生成。安装版 Chromium 验证了 0.1、0.2、0.3 三版菜单，在控制台入口确认只请求监控数据，随后编辑、预检并验证原稿、HTTP 修订、拓扑修订和坏图恢复四对下载。选择保留现稿时，新增的节点仍可继续编辑。
 
-`2a432eb` 的 GitHub Actions push CI 历时 297 秒，对应提速 50% 的上限为 148.5 秒。合入前的 PR 另跑 release-preflight，两个工作流从同时创建到最后完成共 309 秒。全量测试的本地墙钟时间单独报告，整条 CI 的比较需要相同触发类型和成功的托管运行记录。[基线 push](https://github.com/pearjelly/skill2workflow/actions/runs/47527955380) · [基线 PR CI](https://github.com/pearjelly/skill2workflow/actions/runs/47527472402) · [基线 PR 发行检查](https://github.com/pearjelly/skill2workflow/actions/runs/47527472530)
+`2a432eb` 的 GitHub Actions push CI 历时 297 秒，对应提速 50% 的上限为 148.5 秒。合入前的 PR 另跑 release-preflight，两个工作流从同时创建到最后完成共 309 秒。`782334b` 的 push CI 从 03:22:17 UTC 创建至 03:24:36 完成，共 139 秒，较基线缩短 158 秒（53.2%）。两个快照均取整条成功工作流的创建到完成时间。[重构后 push](https://github.com/pearjelly/skill2workflow/actions/runs/47602902099) · [基线 push](https://github.com/pearjelly/skill2workflow/actions/runs/47527955380) · [基线 PR CI](https://github.com/pearjelly/skill2workflow/actions/runs/47527472402) · [基线 PR 发行检查](https://github.com/pearjelly/skill2workflow/actions/runs/47527472530)

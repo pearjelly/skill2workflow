@@ -7,14 +7,11 @@ from typing import Dict, List
 import heapq
 import json
 
+from skill2workflow.persistence.json_exchange import legacy_audit_events, read_legacy_index, read_legacy_run
 from skill2workflow import storage
 from skill2workflow.storage import (
     _attributed_event,
-    _decode_audit_event,
     _encode_audit_event,
-    _iter_bounded_audit_lines,
-    _read_json_control_index,
-    _read_json_run_state,
     _validate_audit_event_limit,
     _validate_run_list_limit,
     _validate_snapshot_limit,
@@ -101,7 +98,7 @@ class JsonRunStore:
     def load(self, run_id: str) -> RunState:
         path = self.runs_dir / f"{run_id}.json"
         try:
-            return _read_json_run_state(path)
+            return read_legacy_run(path)
         except FileNotFoundError as error:
             raise FileNotFoundError(f"run not found: {run_id}") from error
 
@@ -111,7 +108,7 @@ class JsonRunStore:
         return sum(1 for path in self.runs_dir.glob("*.json") if path.is_file())
 
     def list(self) -> List[RunState]:
-        return [_read_json_run_state(path) for path in sorted(self.runs_dir.glob("*.json"))]
+        return [read_legacy_run(path) for path in sorted(self.runs_dir.glob("*.json"))]
 
     def list_bounded(self, limit: int) -> List[RunState]:
         """Read only the newest bounded run summaries' source states."""
@@ -135,7 +132,7 @@ class JsonRunStore:
         selected = []
         total = 0
         for path in self.runs_dir.glob("*.json"):
-            state = _read_json_run_state(path)
+            state = read_legacy_run(path)
             total += 1
             if status_counts is not None:
                 status_counts[str(state.get("status", "other"))] += 1
@@ -162,7 +159,7 @@ class JsonControlStore:
 
     def load_index(self) -> Dict[str, WorkflowRecord]:
         try:
-            index = _read_json_control_index(self.index_path)
+            index = read_legacy_index(self.index_path)
         except FileNotFoundError:
             return {}
         if not isinstance(index, dict):
@@ -210,6 +207,4 @@ class JsonControlStore:
         if not self.audit_path.exists():
             return
         with self.audit_path.open("r", encoding="utf-8") as handle:
-            for line in _iter_bounded_audit_lines(handle):
-                if line.strip():
-                    yield _decode_audit_event(line)
+            yield from legacy_audit_events(handle)

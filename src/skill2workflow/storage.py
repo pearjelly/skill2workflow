@@ -15,16 +15,15 @@ from itertools import chain, islice
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from .security.safe_io import path_has_symlink_component
 from .persistence import SQLWorkspaceStore, create_store, schema
-from .persistence.windows import read_snapshot as _sqlite_read_snapshot, status_page
+from .persistence.windows import read_snapshot as _sqlite_read_snapshot, status_page, validate_limit
 from . import _retention_links, _run_checkpoint
 from .api.identity import current_identity
 from ._json_values import encode_finite_json, unique_json_object
 from ._sqlite_access import SQLiteRuntimeConnections, sqlite_connection
 from ._deadlines import DEADLINES
 from ._visit_limit import VISIT_LIMIT_CODE, recorded_visit_limit
-from .artifact_io import read_workflow_artifact
+from .artifact_io import workflow_artifact_issue
 from .state_layout import UNIFIED_DATABASE, runtime_database, validate_current_state_marker
 
 
@@ -50,9 +49,7 @@ MAX_WORKFLOW_DEADLINE_SWEEP_RUNS = 256
 MAX_EXPECTED_WAITING_SEQUENCE = 1_000_000_000
 _MAX_APPROVAL_EVENT_BYTES = 16 * 1024
 MAX_JSON_RUN_STATE_BYTES = 8 * 1024 * 1024
-# Keep the SQLite run document on the same fixed persistence boundary as the
-# dependency-light JSON backend.  SQLite is the production path, so it must
-# not become an unbounded escape hatch for workflow/context/result state.
+# Historical JSON interchange and live checkpoints use the same byte limit.
 MAX_SQLITE_RUN_STATE_BYTES = MAX_JSON_RUN_STATE_BYTES
 MAX_JSON_CONTROL_INDEX_BYTES = 8 * 1024 * 1024
 # A registry row carries only published-version metadata, but it is still a
@@ -66,7 +63,6 @@ MAX_SQLITE_TRIGGER_RESPONSE_BYTES = 64 * 1024
 # Audit events are compact metadata by contract. Keep both local backends on
 # one fixed UTF-8 envelope so JSONL and SQLite cannot become unbounded sinks.
 MAX_AUDIT_EVENT_BYTES = 1 * 1024 * 1024
-_JSON_RUN_STATE_READ_CHUNK_BYTES = 64 * 1024
 _AUDIT_GENESIS_DIGEST = ""
 _LEGACY_AUDIT_COLUMNS = {
     "sequence",
@@ -78,7 +74,6 @@ _LEGACY_AUDIT_COLUMNS = {
     "payload_json",
 }
 _CURRENT_AUDIT_COLUMNS = _LEGACY_AUDIT_COLUMNS | {"prev_digest", "digest"}
-
 
 _RUN_HEADER = ("run_id", "workflow_id", "workflow_version", "status", "current_node")
 _RUN_SUMMARY_FIELDS = (*_RUN_HEADER, "event_count", "node_result_count")
@@ -120,17 +115,8 @@ class ExecutionFencedError(ValueError):
 
 
 def _validate_audit_event_limit(limit: object) -> None:
-    if limit is None:
-        return
-    if (
-        isinstance(limit, bool)
-        or not isinstance(limit, int)
-        or limit < 1
-        or limit > MAX_AUDIT_LIST_ITEMS
-    ):
-        raise ValueError(
-            f"audit event limit must be an integer from 1 to {MAX_AUDIT_LIST_ITEMS}"
-        )
+    if limit is not None:
+        validate_limit(limit, MAX_AUDIT_LIST_ITEMS, "audit event limit", through="to")
 
 
 _checkpoint_observer = ContextVar("checkpoint_observer", default=None)
@@ -1053,10 +1039,11 @@ def read_existing_run_state(state_dir: Path, storage: str, run_id: str, *, rejec
         if storage == "json" and (root / "state-layout.json").exists():
             storage = "sqlite"
         if storage == "json":
+            from .persistence.json_exchange import read_legacy_run
             runs = root / "runs"
             if root.is_symlink() or runs.is_symlink():
                 raise ValueError("invalid run directory")
-            state = _read_json_run_state(runs / (run_id + ".json"), reject_duplicates=reject_duplicates)
+            state = read_legacy_run(runs / (run_id + ".json"), reject_duplicates=reject_duplicates)
         elif storage == "sqlite":
             db_path = runtime_database(root, "runs.sqlite3")
             _validate_read_only_database(root, db_path)
@@ -1267,9 +1254,7 @@ class SqliteControlStore(_SQLiteStore):
             ).fetchone()
             if row is not None:
                 return False
-            if not _publish_artifact_matches(
-                artifact_path, checksum, root=self.state_dir
-            ):
+            if workflow_artifact_issue(self.state_dir, artifact_path, checksum) is not None:
                 return False
             try:
                 artifact_path.unlink()
@@ -1766,23 +1751,8 @@ def _workflow_record_key(workflow_id: str, version: str) -> str:
 
 
 def _require_publish_artifact(path: Path, checksum: str, *, root: Path) -> None:
-    if not _publish_artifact_matches(path, checksum, root=root):
+    if workflow_artifact_issue(root, path, checksum) is not None:
         raise ValueError("published workflow artifact unavailable")
-
-
-def _publish_artifact_matches(path: Path, checksum: str, *, root: Path) -> bool:
-    value = Path(path)
-    if path_has_symlink_component(Path(root), value):
-        return False
-    try:
-        details = value.lstat()
-        if stat.S_ISLNK(details.st_mode) or not stat.S_ISREG(details.st_mode):
-            return False
-        payload = read_workflow_artifact(value)
-    except (OSError, UnicodeDecodeError, TypeError, ValueError, json.JSONDecodeError):
-        return False
-    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return bool(checksum) and hashlib.sha256(canonical.encode("utf-8")).hexdigest() == str(checksum)
 
 
 def _sqlite_record_aliases(record: WorkflowRecord) -> List[str]:
@@ -2173,23 +2143,10 @@ def _iter_foreign_active_execution_rows(connection, current_owner: str, max_item
 def _iter_interrupted_run_rows(connection, after_run_id: str = ""):
     """Return a cursor for interrupted states in stable cursor order."""
 
-    if after_run_id:
-        return connection.execute(
-            """
-            select state_json
-            from runs
-            where status = 'interrupted' and run_id > ?
-            order by run_id
-            """,
-            (str(after_run_id),),
-        )
+    predicate = " and run_id > ?" if after_run_id else ""
     return connection.execute(
-        """
-        select state_json
-        from runs
-        where status = 'interrupted'
-        order by run_id
-        """
+        "select state_json from runs where status = 'interrupted'" + predicate + " order by run_id",
+        (str(after_run_id),) if after_run_id else (),
     )
 
 
@@ -2201,8 +2158,7 @@ def _required_execution_value(value: str, field: str) -> str:
 
 
 def _validate_sweep_limit(limit: int) -> None:
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_WORKFLOW_DEADLINE_SWEEP_RUNS:
-        raise ValueError("workflow deadline sweep limit must be an integer from 1 through 256")
+    validate_limit(limit, MAX_WORKFLOW_DEADLINE_SWEEP_RUNS, "workflow deadline sweep limit")
 
 
 def _encode_stored_object(document, label, maximum, *, compact=False):
@@ -2233,26 +2189,6 @@ def _encode_sqlite_trigger_response(response: Dict[str, object]) -> str:
 
 def _encode_audit_event(event: AuditEvent) -> str:
     return _encode_stored_object(event, "audit event", MAX_AUDIT_EVENT_BYTES)
-
-
-def _iter_bounded_audit_lines(handle):
-    """Yield JSONL audit lines without allocating an oversized line."""
-
-    while True:
-        line = handle.readline(MAX_AUDIT_EVENT_BYTES + 2)
-        if not line:
-            return
-        # A writer emits one LF byte. Permit a legacy CRLF line only when the
-        # event payload itself still fits the shared bound.
-        if len(line) > MAX_AUDIT_EVENT_BYTES + 1:
-            if not (
-                len(line) == MAX_AUDIT_EVENT_BYTES + 2
-                and line.endswith("\r\n")
-            ):
-                raise ValueError(f"audit event exceeds {MAX_AUDIT_EVENT_BYTES} bytes")
-        elif len(line) == MAX_AUDIT_EVENT_BYTES + 1 and not line.endswith("\n"):
-            raise ValueError(f"audit event exceeds {MAX_AUDIT_EVENT_BYTES} bytes")
-        yield line
 
 
 def _decode_stored_object(raw, label, maximum, *, json_lines=False):
@@ -2356,56 +2292,20 @@ def _decode_sqlite_trigger_response(raw_response: object) -> Dict[str, object]:
     return _decode_stored_object(raw_response, "SQLite trigger response", MAX_SQLITE_TRIGGER_RESPONSE_BYTES)
 
 
-def _read_bounded_json_document(path: Path, max_bytes: int, label: str, *, reject_duplicates=False):
-    """Read one local JSON document through an identity-bound descriptor."""
-
-    from .security.safe_io import read_stable_regular_file
-    raw = read_stable_regular_file(path, label=label, max_bytes=max_bytes, oversized_message=f"{label} exceeds {max_bytes} bytes",
-                                   owner_only=False, preserve_os_errors=True)
-    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json_object if reject_duplicates else None)
-
-
-def _read_json_run_state(path: Path, *, reject_duplicates=False) -> RunState:
-    """Read one JSON run state through a bounded, identity-bound descriptor."""
-
-    return _read_bounded_json_document(
-        path, MAX_JSON_RUN_STATE_BYTES, "JSON run state", reject_duplicates=reject_duplicates
-    )
-
-
-def _read_json_control_index(path: Path, *, reject_duplicates=False):
-    """Read the JSON workflow index through the bounded file contract."""
-
-    return _read_bounded_json_document(
-        path, MAX_JSON_CONTROL_INDEX_BYTES, "workflow index", reject_duplicates=reject_duplicates
-    )
-
-
 def _validate_interrupted_recovery_limit(limit: int) -> None:
-    if (
-        isinstance(limit, bool)
-        or not isinstance(limit, int)
-        or not 1 <= limit <= MAX_INTERRUPTED_RECOVERY_BATCH
-    ):
-        raise ValueError(
-            "interrupted recovery limit must be an integer from 1 through "
-            f"{MAX_INTERRUPTED_RECOVERY_BATCH}"
-        )
+    validate_limit(limit, MAX_INTERRUPTED_RECOVERY_BATCH, "interrupted recovery limit")
 
 
 def _validate_page_limit(limit: int) -> None:
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
-        raise ValueError("run page limit must be an integer from 1 through 100")
+    validate_limit(limit, 100, "run page limit")
 
 
 def _validate_snapshot_limit(limit: int) -> None:
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
-        raise ValueError("control snapshot limit must be an integer from 1 through 1000")
+    validate_limit(limit, 1000, "control snapshot limit")
 
 
 def _validate_run_list_limit(limit: int) -> None:
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_RUN_LIST_ITEMS:
-        raise ValueError(f"run list limit must be an integer from 1 through {MAX_RUN_LIST_ITEMS}")
+    validate_limit(limit, MAX_RUN_LIST_ITEMS, "run list limit")
 
 
 def _expire_waiting_workflow_state(state: RunState, now: str):

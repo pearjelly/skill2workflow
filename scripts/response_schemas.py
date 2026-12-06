@@ -1,5 +1,6 @@
 """Export standalone schemas with the identifiers and fragments of the public 0.1 API."""
 from skill2workflow.api.contracts import PUBLISHED_MODELS, published_name
+from skill2workflow.domain.backup import LocalBackupInventory, LocalBackupPlan
 
 # Older schemas use two historical $id spellings independently of the filename.
 _SHORT_IDS = {
@@ -24,6 +25,8 @@ _ALIASES = {
     "RunPage": {**_RUN_ALIASES, "RunCursorWindow": "window", "RunFilters": "filters"},
     "AuditEventList": {"AuditFilters": "filters", "AuditEvent": "event", "AuditWindow": "window"},
     "BackupInventory": {"Backup": "backup", "TruncatedWindow": "window"},
+    "LocalBackupInventory": {"NamedBackup": "backup", "LocalBackupWindow": "window"},
+    "LocalBackupPlan": {"BackupPlanCounts": "summary", "RetentionEntry": "entry", "LocalBackupWindow": "window"},
     "BackupPage": {"Backup": "backup", "BackupCursorWindow": "window"},
     "RetentionReadiness": {"EligibleCounts": "counts"},
     "ServiceProbe": {"HealthProbe": "health", "ReadinessProbe": "readiness"},
@@ -62,7 +65,7 @@ def _rename_refs(value, aliases):
 
 def responses():
     result = {}
-    for model in PUBLISHED_MODELS:
+    for model in (*PUBLISHED_MODELS, LocalBackupInventory, LocalBackupPlan):
         filename = published_name(model) + ".schema.json"
         name = model.__name__
         schema = model.model_json_schema(by_alias=True)
@@ -80,5 +83,9 @@ def responses():
         if name == "LiveSnapshot":
             # The standalone artifact contract also covers unpaginated offline snapshots.
             schema["required"].remove("window")
+        if model is LocalBackupPlan:
+            # Keep the published enum fragment used by offline policy tooling.
+            reason = schema["properties"]["blocking_reasons"]["items"]
+            reason["enum"] = [reason.pop("const")]
         result[filename] = schema
     return result

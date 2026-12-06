@@ -11,6 +11,7 @@ Name = Annotated[str, Field(min_length=1)]
 Object = dict[str, Any]
 LegacyType = Literal["start", "step", "human_gate", "tool_call", "verification", "instruction", "decision", "failure", "end"]
 ExtendedType = Literal["parallel", "for_each", "sub_workflow", "wait_signal", "timer"]
+MAX_DAG_CONCURRENCY = 64
 
 
 class ExtensionModel(BaseModel):
@@ -139,7 +140,7 @@ class DecisionNode(ExtendedNode):
 class ParallelNode(ExtendedNode):
     type: Literal["parallel"]
     branches: Annotated[list[Name], Field(min_length=1, max_length=64)]
-    max_concurrency: Annotated[int, Field(ge=1, le=64)] = 16
+    max_concurrency: Annotated[int, Field(ge=1, le=MAX_DAG_CONCURRENCY)] = 16
     on_success: Name
 
 
@@ -148,7 +149,7 @@ class ForEachNode(ExtendedNode):
     body: Name
     items: Annotated[str, Field(pattern=r"^(?:/input(?:/.*)?|/nodes/[^/]+/output(?:/.*)?)$", max_length=1024)]
     max_items: Annotated[int, Field(ge=1, le=1024)]
-    max_concurrency: Annotated[int, Field(ge=1, le=64)]
+    max_concurrency: Annotated[int, Field(ge=1, le=MAX_DAG_CONCURRENCY)]
     on_success: Name
 
 

@@ -18,6 +18,7 @@ from ._http_target_review import http_review_document, local_url_correction, rev
 from ._skill_source import recorded_skill_line, source_field_hint
 from ._operator_text import operator_text as _operator_text
 from .artifact_io import publication_candidate_checksum
+from ._json_values import is_sha256
 from .compiler import validate_workflow_structured
 from .connectors import (
     ConnectorExecutionError, _HttpRequestBodyTooLarge,
@@ -597,9 +598,7 @@ def _validate_target_record(
     if (
         record.get("workflow_id") != workflow_id
         or record.get("version") != version
-        or not isinstance(checksum, str)
-        or len(checksum) != 64
-        or any(char not in "0123456789abcdef" for char in checksum)
+        or not is_sha256(checksum)
     ):
         raise ValueError("publication target record is invalid")
     return checksum

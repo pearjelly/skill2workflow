@@ -1,7 +1,7 @@
 """Command grammar shared by group spellings, flat aliases, root help and shell parsing."""
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from .example_skills import EXAMPLE_INPUTS, EXAMPLE_SKILL_NAMES
 
@@ -17,6 +17,20 @@ class Argument:
 
 def arg(*names, **options):
     return Argument(names, options)
+
+
+def flag(name, help=None):
+    return arg(name, action="store_true", help=help)
+
+
+def path_arg(*names, **options):
+    return arg(*names, type=Path, **options)
+
+
+def format_arg(help=None, *, default="json", choices=None):
+    if choices is None:
+        choices = ["text", "json"] if default == "text" else ["json", "text"]
+    return arg("--format", choices=choices, default=default, help=help)
 
 
 @dataclass(frozen=True)
@@ -39,18 +53,34 @@ class CommandOperation:
     target: str
     name: str
     positional: tuple[str, ...]
-    keywords: tuple[str, ...]
     json_files: tuple[str, ...]
     optional: tuple[str, ...]
     constants: dict
+    rename: dict = field(default_factory=dict)
+    success: tuple | None = None
+    renderer: tuple | None = None
+
+    def arguments(self, values, load_json):
+        """Bind parser destinations to the operation. Optional guards retain omission semantics."""
+        consumed = {"command", "func", "help", *self.positional}
+        if self.target in {"control", "schedules", "executor"}:
+            consumed.update(("state_dir", "storage"))
+        if self.target in {"service", "sdk"}:
+            consumed.update(("service_url", "auth_token_file"))
+        if self.renderer:
+            consumed.add("format")
+        args = [load_json(values[name]) if name in self.json_files else values[name] for name in self.positional]
+        kwargs = {self.rename.get(name, name): value for name, value in values.items()
+                  if name not in consumed and not (name in self.optional and value is None)}
+        return args, kwargs | self.constants
 
 
-def local(target, name, *positional, keywords=(), json_files=(), **constants):
-    return CommandOperation(target, name, positional, keywords, json_files, (), constants)
+def local(target, name, *positional, optional=(), json_files=(), rename=None, success=None, renderer=None, **constants):
+    return CommandOperation(target, name, positional, json_files, optional, constants, rename or {}, success, renderer)
 
 
-def remote(name, *positional, keywords=(), json_files=(), optional=(), **constants):
-    return CommandOperation("service", name, positional, keywords, json_files, optional, constants)
+def remote(name, *positional, **options):
+    return local("service", name, *positional, **options)
 
 
 @dataclass(frozen=True)
@@ -126,38 +156,34 @@ def _preview_checksum_arg(value):
 
 
 ALIAS = arg('--alias', default='production')
-ATOMIC_OUTPUT = arg(
-    '--atomic-output', type=Path, metavar='FILE',
+ATOMIC_OUTPUT = path_arg(
+    '--atomic-output', metavar='FILE',
     help=(
         'Stage then atomically install a private artifact in an existing single-writer '
         'directory'
     ),
 )
 AUDIT_PAGE_SIZE = arg('--max-items', type=int, help='Page size, from 1 through 32 (default: 32)')
-AUTH_TOKEN_FILE = arg('--auth-token-file', type=Path, required=True)
-BACKUP_DIR = arg('--backup-dir', type=Path, required=True)
-BUNDLE = arg('bundle', type=Path)
-CONFIG = arg('--config', type=Path, required=True)
-CONNECTOR_CONFIG = arg('--connector-config', type=Path, help='Operator-owned native adapter profiles')
-CONNECTOR_FIXTURE = arg(
-    '--connector-fixture', type=Path,
+AUTH_TOKEN_FILE = path_arg('--auth-token-file', required=True)
+BACKUP_DIR = path_arg('--backup-dir', required=True)
+BUNDLE = path_arg('bundle')
+CONFIG = path_arg('--config', required=True)
+CONNECTOR_CONFIG = path_arg('--connector-config', help='Operator-owned native adapter profiles')
+CONNECTOR_FIXTURE = path_arg(
+    '--connector-fixture',
     help='Explicitly load one local connector fixture for this process',
 )
-CREDENTIAL_FILE = arg('--credential-file', type=Path)
+CREDENTIAL_FILE = path_arg('--credential-file')
 CURSOR = arg('--cursor', default='')
 DISPATCH_ID = arg('dispatch_id')
-DRAFT_REVIEW = arg(
-    '--draft-review', action='store_true', help='Read a legacy draft with an omitted HTTP request',
-)
+DRAFT_REVIEW = flag('--draft-review', 'Read a legacy draft with an omitted HTTP request')
 EVENT_TYPE = arg('--event-type', default='')
 EXAMPLE = arg(
     '--example', type=_bundled_example_name, metavar='NAME',
     help='Review a bundled Skill; list Skills with example-skill and sample inputs with example-input',
 )
-EXECUTION_NOTES = arg(
-    '--execution-notes', action='store_true',
-    help='Explain recording-only steps and connector dispatch (requires --format text)',
-)
+EXECUTION_NOTES = flag('--execution-notes',
+                       'Explain recording-only steps and connector dispatch (requires --format text)')
 EXPECTED_BUNDLE_SHA256 = arg(
     '--expected-bundle-sha256', metavar='HEX',
     help="Require the reviewed archive's bundle_sha256 (64 lowercase hex characters)",
@@ -181,65 +207,54 @@ FILTER_SCHEDULE_ID = arg('--schedule-id', default='')
 FILTER_WORKFLOW_ID = arg('--workflow-id', default='')
 FROM_VERSION = arg('--from-version', required=True)
 HOST = arg('--host', default='127.0.0.1')
-HTTP_MAPPING_CHECKS = arg(
-    '--http-mapping-checks', action='store_true',
-    help='Opt into detailed HTTP mapping readiness checks',
-)
-HTTP_REQUEST_CHECKS = arg(
-    '--http-request-checks', action='store_true',
-    help='Check HTTP request configuration as well as input mappings',
-)
-FORM_FILE = arg('--form-file', type=Path, metavar='FILE', help='Use this JSON object for the observed approval form')
+HTTP_MAPPING_CHECKS = flag('--http-mapping-checks', 'Opt into detailed HTTP mapping readiness checks')
+HTTP_REQUEST_CHECKS = flag('--http-request-checks',
+                           'Check HTTP request configuration as well as input mappings')
+FORM_FILE = path_arg('--form-file', metavar='FILE', help='Use this JSON object for the observed approval form')
 WAIT_MS = arg('--wait-ms', type=int, metavar='MS', help='Wait up to 30000 ms for a durable job receipt')
-INPUT_FILE = arg('--input', type=Path)
-INPUT_STDIN = arg(
-    '--input-stdin', action='store_true',
-    help='Read one non-secret UTF-8 JSON object from a pipe or redirection (at most 1 MiB)',
-)
-JSON_FORMAT = arg('--format', default='json', choices=['json', 'text'])
-LEGACY_INFERENCE = arg(
-    '--legacy-inference', action='store_true',
-    help='Compile the selected Skill with the original substring-based inference rules',
-)
+INPUT_FILE = path_arg('--input')
+INPUT_STDIN = flag('--input-stdin',
+                   'Read one non-secret UTF-8 JSON object from a pipe or redirection (at most 1 MiB)')
+JSON_FORMAT = format_arg()
+LEGACY_INFERENCE = flag('--legacy-inference',
+                        'Compile the selected Skill with the original substring-based inference rules')
 MAX_ITEMS = arg('--max-items', type=int, default=100)
 MAX_PAGES = arg('--max-pages', type=int, help='Scan page budget, from 1 through 100 (default: 32)')
-ONCE = arg('--once', action="store_true", help='Handle one request and then exit')
+ONCE = flag('--once', 'Handle one request and then exit')
 OPERATION_ID = arg('--operation-id', help='Fresh schedop_ identifier for read-only outcome lookup')
-OPTIONAL_AUTH_TOKEN_FILE = arg('--auth-token-file', type=Path)
+OPTIONAL_AUTH_TOKEN_FILE = path_arg('--auth-token-file')
 OPTIONAL_SERVICE_URL = arg('--service-url')
 OUTCOME = arg('--outcome', choices=['effect_confirmed', 'effect_not_observed', 'no_conclusion'], required=True)
-OUTPUT_DIR = arg('output_dir', type=Path)
-OUTPUT_DIR_FLAG = arg('--output-dir', type=Path, required=True)
-OUTPUT_FILE = arg('-o', '--output', type=Path, required=True)
-OUTPUT_PATH = arg('--output', type=Path, required=True)
-PARENT_DIR = arg('--parent-dir', type=Path, required=True)
-POLICY = arg('policy', type=Path)
+OUTPUT_DIR = path_arg('output_dir')
+OUTPUT_DIR_FLAG = path_arg('--output-dir', required=True)
+OUTPUT_FILE = path_arg('-o', '--output', required=True)
+OUTPUT_PATH = path_arg('--output', required=True)
+PARENT_DIR = path_arg('--parent-dir', required=True)
+POLICY = path_arg('policy')
 PORT = arg('--port', type=int, default=8080)
-REJECT = arg('--reject', action="store_true")
-RELEASE_HTTP_CHECKS = arg(
-    '--http-request-checks', action='store_true',
-    help='Review HTTP request readiness under the service policy without publishing',
-)
-RELEASE_INPUT = arg('--input', type=Path, help='Non-secret trigger JSON for HTTP request checks')
-REQUIRED_STATE_DIR = arg('--state-dir', type=Path, required=True)
-REVIEW_SKILL = arg('--skill', type=Path, metavar='SKILL.md', help='Compile a local Skill in memory for review')
-REVIEW_WORKFLOW = arg('workflow', type=Path, nargs='?', help='Saved Workflow DSL JSON')
-ROOT = arg('--root', type=Path, required=True)
+REJECT = flag('--reject')
+RELEASE_HTTP_CHECKS = flag('--http-request-checks',
+                           'Review HTTP request readiness under the service policy without publishing')
+RELEASE_INPUT = path_arg('--input', help='Non-secret trigger JSON for HTTP request checks')
+REQUIRED_STATE_DIR = path_arg('--state-dir', required=True)
+REVIEW_SKILL = path_arg('--skill', metavar='SKILL.md', help='Compile a local Skill in memory for review')
+REVIEW_WORKFLOW = path_arg('workflow', nargs='?', help='Saved Workflow DSL JSON')
+ROOT = path_arg('--root', required=True)
 RUN_ID = arg('run_id')
 RUN_LIMIT = arg('--limit', type=int, help='Return the newest bounded run window (1-1000)')
-SCHEDULE = arg('schedule', type=Path)
+SCHEDULE = path_arg('schedule')
 SCHEDULE_ID = arg('schedule_id')
 SCHEDULE_LIMIT = arg('--limit', type=int, help='Return a compact newest window (1-1000)')
 SERVICE_URL = arg('--service-url', required=True)
-SKILL = arg('skill', type=Path)
+SKILL = path_arg('skill')
 SQLITE_ONLY = arg('--storage', default='sqlite', choices=['sqlite'])
-STATE_DIR = arg('--state-dir', type=Path, default=Path('.skill2workflow'))
+STATE_DIR = path_arg('--state-dir', default=Path('.skill2workflow'))
 STORAGE = arg('--storage', default='sqlite', choices=['json', 'sqlite'])
-TEST_INPUT = arg('--input', type=Path, help='Read test input from a JSON file')
-TEXT_FORMAT = arg('--format', default='text', choices=['text', 'json'])
+TEST_INPUT = path_arg('--input', help='Read test input from a JSON file')
+TEXT_FORMAT = format_arg(default='text')
 TO_VERSION = arg('--to-version', required=True)
 VERSION = arg('--version', required=True)
-WORKFLOW = arg('workflow', type=Path)
+WORKFLOW = path_arg('workflow')
 WORKFLOW_ID = arg('workflow_id')
 WORKFLOW_VERSION = arg('--workflow-version', default='')
 
@@ -292,52 +307,45 @@ DECLARATIONS = (
             help='Synthetic GET result for http-action-flow only (default: ready)',
         ),
     ),
-    command('parse', 'Parse SKILL.md into Skill IR', SKILL),
+    command('parse', 'Parse SKILL.md into Skill IR', SKILL,
+        operation=local('parser', 'parse_skill_file', 'skill')),
     command('compile', 'Compile SKILL.md into Workflow DSL',
         SKILL,
         arg(
             '--assist-llm', nargs='?', const='default', metavar='PROFILE',
             help='Produce a source-linked model draft for separate review',
         ),
-        arg('--connector-config', type=Path),
+        path_arg('--connector-config'),
         CREDENTIAL_FILE,
-        arg(
-            '--legacy-inference', action='store_true',
-            help='Use the original substring-based step inference rules',
-        ),
+        flag('--legacy-inference', 'Use the original substring-based step inference rules'),
         exclusive(
-            arg('-o', '--output', type=Path, help='Write Workflow DSL to a file distinct from the Skill'),
+            path_arg('-o', '--output', help='Write Workflow DSL to a file distinct from the Skill'),
             ATOMIC_OUTPUT,
         ),
-        arg(
-            '--require-ordered-steps', action='store_true',
-            help='Refuse a Skill with no selected list items before emitting DSL or touching the output file',
-        ),
-        arg(
-            '--review', action='store_true',
-            help='Emit a source-free compiler-inference review (with a file output, print only the review)',
-        ),
+        flag('--require-ordered-steps',
+             'Refuse a Skill with no selected list items before emitting DSL or touching the output file'),
+        flag('--review',
+             'Emit a source-free compiler-inference review (with a file output, print only the review)'),
     ),
     command('accept-draft', 'Extract the exact reviewed assisted draft',
-        arg('draft', type=Path),
+        path_arg('draft'),
         arg('--expected-candidate-checksum', required=True),
-        exclusive(arg('-o', '--output', type=Path, help='Write reviewed DSL'), ATOMIC_OUTPUT),
+        exclusive(path_arg('-o', '--output', help='Write reviewed DSL'), ATOMIC_OUTPUT),
     ),
     command('authoring-export', 'Compile SKILL.md into a private workflow, review, and LiteGraph artifact set',
-        SKILL, OUTPUT_DIR_FLAG),
+        SKILL, OUTPUT_DIR_FLAG,
+        operation=local('authoring_artifacts', 'create_authoring_artifacts', 'skill', 'output_dir')),
     command('authoring-verify', 'Verify a private local workflow, review, and LiteGraph artifact set',
-        OUTPUT_DIR),
+        OUTPUT_DIR,
+        operation=local('authoring_artifacts', 'verify_authoring_artifacts', 'output_dir', success=('valid', True))),
     command(
         'authoring-repair', 'Rebuild a local authoring set from SKILL.md after making an explicit sibling backup',
         SKILL, OUTPUT_DIR, BACKUP_DIR,
-        arg(
-            '--dry-run', action='store_true',
-            help='Compile and verify a replacement without changing either directory',
-        ),
+        flag('--dry-run', 'Compile and verify a replacement without changing either directory'),
     ),
     command('authoring-bundle', 'Verify a private local authoring set, then create a portable Workflow Bundle',
         OUTPUT_DIR, OUTPUT_FILE,
-        arg('--force', action='store_true', help='Atomically replace an existing regular output bundle'),
+        flag('--force', 'Atomically replace an existing regular output bundle'),
     ),
     command(
         'authoring-publish', 'Verify a private local authoring set, then publish it to a local control plane',
@@ -345,19 +353,14 @@ DECLARATIONS = (
     ),
     command('validate', 'Validate a Workflow DSL JSON file',
         WORKFLOW,
-        arg(
-            '--legacy-diagnostics', action='store_true',
-            help='Use legacy metadata and graph field diagnostics for the same validation result',
-        ),
+        flag('--legacy-diagnostics',
+             'Use legacy metadata and graph field diagnostics for the same validation result'),
         TEXT_FORMAT,
     ),
     command('diff', 'Compare two local Workflow DSL drafts or Skill revisions without publishing',
-        arg('from_workflow', type=Path, metavar='BEFORE'),
-        arg('to_workflow', type=Path, metavar='AFTER'),
-        arg(
-            '--skills', action='store_true',
-            help='Both files are Markdown Skills; compile in memory and show source lines in text mode',
-        ),
+        path_arg('from_workflow', metavar='BEFORE'),
+        path_arg('to_workflow', metavar='AFTER'),
+        flag('--skills', 'Both files are Markdown Skills; compile in memory and show source lines in text mode'),
         JSON_FORMAT,
     ),
     command('explain', 'Explain a Workflow DSL file, local Skill or bundled example without executing it',
@@ -383,10 +386,8 @@ DECLARATIONS = (
         exclusive(TEST_INPUT, INPUT_STDIN),
         JSON_FORMAT,
         exclusive(HTTP_MAPPING_CHECKS, HTTP_REQUEST_CHECKS),
-        arg(
-            '--require-ordered-steps', action='store_true',
-            help='With --skill or --example, refuse a generated fallback before reading test input',
-        ),
+        flag('--require-ordered-steps',
+             'With --skill or --example, refuse a generated fallback before reading test input'),
         description=(
             'Choose one source: a saved Workflow DSL, --skill, or --example. Add --http-request-checks to '
             'check endpoints and mappings without sending requests.'
@@ -394,31 +395,26 @@ DECLARATIONS = (
     ),
     command('bundle-create', 'Create a deterministic, secret-checked Workflow DSL bundle',
         WORKFLOW, OUTPUT_FILE,
-        arg('--force', action='store_true', help='Atomically replace an existing regular output file'),
-    ),
-    command('bundle-verify', 'Verify a Workflow DSL bundle without extracting or executing it', BUNDLE),
+        flag('--force', 'Atomically replace an existing regular output file'),
+        operation=local('bundles', 'create_workflow_bundle', 'workflow', 'output', json_files=('workflow',), rename={'force': 'overwrite'})),
+    command('bundle-verify', 'Verify a Workflow DSL bundle without extracting or executing it', BUNDLE,
+        operation=local('bundles', 'verify_workflow_bundle', 'bundle', success=('valid', True))),
     command('bundle-export-dsl', 'Copy the verified Workflow DSL from a bundle into a new file',
         BUNDLE,
-        arg('-o', '--output', type=Path, required=True, help='New DSL file in an existing directory'),
+        path_arg('-o', '--output', required=True, help='New DSL file in an existing directory'),
         EXPECTED_BUNDLE_SHA256,
-    ),
+        operation=local('bundles', 'export_bundle_dsl', 'bundle', 'output')),
     command('bundle-explain', 'Explain the execution plan in a verified Workflow DSL bundle without running it',
         BUNDLE, DRAFT_REVIEW, JSON_FORMAT, EXECUTION_NOTES, EXPECTED_BUNDLE_SHA256),
     command('bundle-publish', 'Verify a Workflow DSL bundle, then publish it to a local control plane',
         BUNDLE, *LOCAL, EXPECTED_BUNDLE_SHA256, EXPECTED_CANDIDATE_CHECKSUM),
     command('bundle-diff', 'Compare two verified Workflow DSL bundles without printing values',
-        arg('from_bundle', type=Path),
-        arg('to_bundle', type=Path),
-        arg(
-            '--format', default='json', choices=['json', 'text'],
-            help='Use text to review changed node and HTTP request fields',
-        ),
+        path_arg('from_bundle'),
+        path_arg('to_bundle'),
+        format_arg('Use text to review changed node and HTTP request fields'),
         arg('--expected-from-bundle-sha256', metavar='HEX', help='Require this reviewed baseline archive digest'),
         arg('--expected-to-bundle-sha256', metavar='HEX', help='Require this reviewed candidate archive digest'),
-        arg(
-            '--include-archive-digests', action='store_true',
-            help="Also report each archive's SHA-256 and whether its bytes changed",
-        ),
+        flag('--include-archive-digests', "Also report each archive's SHA-256 and whether its bytes changed"),
     ),
     command('bundle-preflight', 'Verify a Workflow DSL bundle and check trigger input without side effects',
         BUNDLE,
@@ -429,119 +425,78 @@ DECLARATIONS = (
     ),
     command('bundle-run', 'Verify a Workflow DSL bundle, then run it through the local executor',
         BUNDLE, EXPECTED_BUNDLE_SHA256, *LOCAL, INPUT_FILE,
-        arg(
-            '--require-ready-http-request', action='store_true',
-            help=(
-                'Require static HTTP request and input mapping checks before starting the run; does not grant '
-                'side-effect consent'
-            ),
-        ),
-        arg(
-            '--allow-side-effects', action='store_true',
-            help='Explicitly authorize connector side effects for this local run',
-        ),
-        arg(
-            '--format', choices=['json', 'text'],
-            help='Format admission failures (JSON is stable for automation)',
-        ),
-        arg(
-            '--summary', action='store_true',
-            help='Print a value-free run summary instead of the complete run state',
-        ),
+        flag('--require-ready-http-request',
+             'Require static HTTP request and input mapping checks before starting the run; does not grant side-effect consent'),
+        flag('--allow-side-effects', 'Explicitly authorize connector side effects for this local run'),
+        format_arg('Format admission failures (JSON is stable for automation)', default=None),
+        flag('--summary', 'Print a value-free run summary instead of the complete run state'),
         CREDENTIAL_FILE, CONNECTOR_FIXTURE, CONNECTOR_CONFIG,
     ),
     command('visualize', 'Convert Workflow DSL JSON into LiteGraph JSON',
         WORKFLOW,
-        arg('--run-state', type=Path),
+        path_arg('--run-state'),
         exclusive(
-            arg('-o', '--output', type=Path, help='Write LiteGraph JSON to a file distinct from both inputs'),
+            path_arg('-o', '--output', help='Write LiteGraph JSON to a file distinct from both inputs'),
             ATOMIC_OUTPUT,
         ),
     ),
     command('write-back', 'Apply safe LiteGraph edits back to Workflow DSL',
         WORKFLOW,
-        arg('litegraph', type=Path),
+        path_arg('litegraph'),
         exclusive(
-            arg(
-                '-o', '--output', type=Path,
+            path_arg(
+                '-o', '--output',
                 help='Write edited DSL; may update the workflow, never the LiteGraph input',
             ),
             ATOMIC_OUTPUT,
-            arg(
-                '--check-export', type=Path, metavar='SAVED_DSL',
+            path_arg(
+                '--check-export', metavar='SAVED_DSL',
                 help='Check the Save Graph and Save DSL exports against the original without writing',
             ),
         ),
-        arg(
-            '--export-draft', action='store_true',
-            help='Export existing ill-typed HTTP fields to a new recovery draft',
-        ),
-        arg(
-            '--explain-mismatch', action='store_true',
-            help='With --check-export, locate a mismatch without printing workflow values',
-        ),
+        flag('--export-draft', 'Export existing ill-typed HTTP fields to a new recovery draft'),
+        flag('--explain-mismatch', 'With --check-export, locate a mismatch without printing workflow values'),
     ),
     command('run', 'Run a Workflow DSL JSON file',
         WORKFLOW, *LOCAL, CREDENTIAL_FILE, CONNECTOR_FIXTURE, CONNECTOR_CONFIG),
     command('resume-from-checkpoint', 'Resume a fenced, replayable DSL 0.3 checkpoint',
-        RUN_ID, STATE_DIR, CREDENTIAL_FILE, arg('--connector-fixture', type=Path), CONNECTOR_CONFIG),
+        RUN_ID, STATE_DIR, CREDENTIAL_FILE, path_arg('--connector-fixture'), CONNECTOR_CONFIG),
     command('resume', 'Resume a waiting run',
         RUN_ID, *LOCAL, CREDENTIAL_FILE, REJECT,
-        arg(
-            '--reviewed-bundle-summary', type=Path, metavar='FILE',
+        path_arg(
+            '--reviewed-bundle-summary', metavar='FILE',
             help='Decide only the waiting local Bundle gate in this summary; print a new summary',
         ),
         exclusive(
-            arg(
-                '--outcome-only', action='store_true',
-                help='Read the decision at the reviewed Bundle gate without submitting it again',
-            ),
-            arg(
-                '--dry-run', action='store_true',
-                help='Compare both routes up to the next approval, without deciding',
-            ),
+            flag('--outcome-only', 'Read the decision at the reviewed Bundle gate without submitting it again'),
+            flag('--dry-run', 'Compare both routes up to the next approval, without deciding'),
         ),
-        arg('--format', choices=['json', 'text'], help='Format a --dry-run preview (default: json)'),
-        arg(
-            '--http-request-checks', action='store_true',
-            help="With --dry-run, check this gate's HTTP configurations and mappings against saved input",
-        ),
-        arg(
-            '--require-ready-http-request', action='store_true',
-            help='Submit a reviewed decision only if local HTTP checks pass on its selected branch',
-        ),
+        format_arg('Format a --dry-run preview (default: json)', default=None),
+        flag('--http-request-checks',
+             "With --dry-run, check this gate's HTTP configurations and mappings against saved input"),
+        flag('--require-ready-http-request',
+             'Submit a reviewed decision only if local HTTP checks pass on its selected branch'),
         CONNECTOR_FIXTURE, CONNECTOR_CONFIG,
     ),
     command('runs', 'List local runs', *LOCAL, RUN_LIMIT,
-        operation=local('executor', 'list_runs', keywords=('limit',))),
+        operation=local('executor', 'list_runs')),
     command('show', 'Show a local run detail',
         RUN_ID, *LOCAL,
         exclusive(
-            arg(
-                '--bundle-summary', action='store_true',
-                help="Read only the saved Bundle run's status, counts and provenance",
-            ),
-            arg(
-                '--http-results', action='store_true',
-                help='Read saved HTTP response and assertion outcomes without business data',
-            ),
+            flag('--bundle-summary', "Read only the saved Bundle run's status, counts and provenance"),
+            flag('--http-results', 'Read saved HTTP response and assertion outcomes without business data'),
             arg(
                 '--gate-trace', type=_expected_waiting_sequence_arg, metavar='WAITING_SEQUENCE',
                 help='Trace recorded connector attempts for this exact decision, up to the next gate or stop',
             ),
-            arg(
-                '--list-gates', action='store_true',
-                help="Find the waiting-event numbers and recorded choices of this run's gate visits",
-            ),
+            flag('--list-gates',
+                 "Find the waiting-event numbers and recorded choices of this run's gate visits"),
         ),
         arg(
             '--before-waiting-sequence', type=_expected_waiting_sequence_arg, metavar='N',
             help='With --list-gates, list older visits strictly before event N',
         ),
-        arg(
-            '--format', choices=['json', 'text'],
-            help='Format --http-results, --gate-trace or --list-gates (default: json)',
-        ),
+        format_arg('Format --http-results, --gate-trace or --list-gates (default: json)', default=None),
     ),
     command('publish', 'Publish an immutable Workflow DSL version',
         WORKFLOW, *LOCAL, EXPECTED_CANDIDATE_CHECKSUM),
@@ -549,7 +504,7 @@ DECLARATIONS = (
         operation=local('control', 'deprecate_workflow', 'workflow_id', 'version')),
     command('promote', 'Point a stable alias at a published workflow version',
         WORKFLOW_ID, VERSION, ALIAS, EXPECTED_CURRENT_VERSION, *LOCAL,
-        operation=local('control', 'promote_workflow', 'workflow_id', 'version', keywords=('alias', 'expected_current_version'))),
+        operation=local('control', 'promote_workflow', 'workflow_id', 'version')),
     command('workflows', 'List published workflow versions',
         *LOCAL, arg('--limit', type=int, help='Return a compact redacted inventory window (1-100)')),
     command('workflow-artifacts', 'Inspect published workflow registry and artifact consistency', *LOCAL,
@@ -564,7 +519,7 @@ DECLARATIONS = (
         WORKFLOW_ID, VERSION, *LOCAL,
         arg('--source', default='local-cli'),
         arg('--idempotency-key', default=''),
-        arg('--input', type=Path, help='JSON object with trigger input metadata'),
+        path_arg('--input', help='JSON object with trigger input metadata'),
         CREDENTIAL_FILE,
     ),
     command('schedule-add', 'Add or replace a local schedule definition', SCHEDULE, *LOCAL,
@@ -573,13 +528,13 @@ DECLARATIONS = (
     command('schedule-dispatches', 'List durable recurring-schedule dispatch records',
         *LOCAL, FILTER_SCHEDULE_ID, SCHEDULE_LIMIT,
         exclusive(
-            arg('--dead-letters', action='store_true', help='List unacknowledged failed dispatches'),
+            flag('--dead-letters', 'List unacknowledged failed dispatches'),
             arg('--acknowledge', metavar='DISPATCH_ID', help='Acknowledge a failed dispatch'),
         ),
     ),
     command('schedule-dispatch-review', 'Record an explicit review of one uncertain recurring dispatch',
         DISPATCH_ID, EXPECTED_COMPLETED_AT, OUTCOME, STATE_DIR, SQLITE_ONLY,
-        operation=local('schedules', 'review_uncertain_dispatch', 'dispatch_id', keywords=('expected_completed_at', 'outcome'))),
+        operation=local('schedules', 'review_uncertain_dispatch', 'dispatch_id')),
     command('schedule-dispatch-review-get', 'Read one persisted uncertain recurring dispatch review',
         DISPATCH_ID, STATE_DIR, SQLITE_ONLY,
         operation=local('schedules', 'get_dispatch_review', 'dispatch_id')),
@@ -600,54 +555,39 @@ DECLARATIONS = (
         arg('--port', type=int, default=4173),
         ONCE,
         arg('--service-url', help='Optional service origin for the read-only live control snapshot proxy'),
-        arg(
-            '--auth-token-file', type=Path,
+        path_arg(
+            '--auth-token-file',
             help='Owner-only service Bearer token file used only by the live snapshot proxy',
         ),
     ),
     command('service', 'Run the validated self-hosted single-tenant service boundary', CONFIG),
     command('service-doctor', 'Check self-hosted service readiness without starting it',
         CONFIG,
-        arg(
-            '--format', default='json', choices=['json', 'text'],
-            help='Show JSON (default) or a terminal checklist',
-        ),
-    ),
+        format_arg('Show JSON (default) or a terminal checklist'),
+        operation=local('service_doctor', 'diagnose_service', 'config', success=('status', 'ready'), renderer=('service_doctor', 'render_service_doctor_text'))),
     command('sqlite-lock-probe', 'Run an advisory SQLite concurrency probe using disposable synthetic data',
         arg(
             '--iterations', type=sqlite_probe_iterations,
             help='Iterations per worker for the mixed-mode probe (default: 1000)',
         ),
-        arg('--wal-read', action='store_true', help='Compare cold WAL access and a live read-only snapshot'),
-        arg('--temp-dir', type=Path, help='Existing writable parent for the disposable database'),
+        flag('--wal-read', 'Compare cold WAL access and a live read-only snapshot'),
+        path_arg('--temp-dir', help='Existing writable parent for the disposable database'),
     ),
     command('service-go-live-check', 'Compose local Doctor, service probe, and protected operational readiness',
         CONFIG, OPTIONAL_SERVICE_URL, OPTIONAL_AUTH_TOKEN_FILE,
-        arg(
-            '--format', default='json', choices=['json', 'text'],
-            help='Show JSON (default) or an operator checklist',
-        ),
-        arg(
-            '--configured-instance', action='store_true',
-            help='Check the configured local address, token, and running workspace',
-        ),
-        arg(
-            '--require-clean-run-audit', action='store_true',
-            help='Require complete run audit coverage on the matched local SQLite workspace',
-        ),
-        arg(
-            '--require-recurring-dispatch-held', action='store_true',
-            help='Require the matched running process to confirm recurring dispatch is held',
-        ),
-        arg(
-            '--verify-lark-tenant-credential', action='store_true',
-            help='Explicitly perform one value-free Feishu China credential preflight after local Doctor passes',
-        ),
+        format_arg('Show JSON (default) or an operator checklist'),
+        flag('--configured-instance', 'Check the configured local address, token, and running workspace'),
+        flag('--require-clean-run-audit',
+             'Require complete run audit coverage on the matched local SQLite workspace'),
+        flag('--require-recurring-dispatch-held',
+             'Require the matched running process to confirm recurring dispatch is held'),
+        flag('--verify-lark-tenant-credential',
+             'Explicitly perform one value-free Feishu China credential preflight after local Doctor passes'),
     ),
     command(
         'service-lark-tenant-credential-check', 'Explicitly validate configured Feishu China tenant credentials',
         CONFIG,
-    ),
+        operation=local('tenant_credentials', 'check_lark_tenant_credential', 'config', success=('status','ready'))),
     command('service-init', 'Create a secure non-overwriting self-hosted service workspace',
         ROOT, HOST, PORT,
         arg('--lark-app-id', help='Optional Feishu China App ID; requires --lark-app-secret-handle'),
@@ -659,19 +599,19 @@ DECLARATIONS = (
             '--http-allowed-origin', dest='http_allowed_origins', action='append', metavar='ORIGIN',
             help='Allow one exact built-in HTTP origin; repeat for multiple origins',
         ),
-    ),
+        operation=local('service_bootstrap', 'initialize_service_workspace', 'root')),
     command('service-token-rotate', 'Atomically rotate the local self-hosted service ingress token', CONFIG),
     command('systemd-unit', 'Write a hardened non-overwriting Linux systemd service unit',
         CONFIG, OUTPUT_PATH,
         arg('--service-user', required=True),
         arg('--service-group'),
-        arg('--executable', type=Path, required=True),
-    ),
+        path_arg('--executable', required=True),
+        operation=local('systemd_service', 'write_systemd_service_unit', 'config', 'output')),
     command('quickstart', 'Create a secure service workspace with one waiting example workflow',
         ROOT, HOST, PORT,
         exclusive(
-            arg(
-                '--skill', type=Path, help='Optional local SKILL.md to compile into the new controlled workspace',
+            path_arg(
+                '--skill', help='Optional local SKILL.md to compile into the new controlled workspace',
             ),
             arg(
                 '--example', type=_bundled_example_name, metavar='NAME',
@@ -682,63 +622,48 @@ DECLARATIONS = (
             ),
         ),
         exclusive(
-            arg('--input', type=Path, help='Non-secret JSON object for the initial controlled run'),
+            path_arg('--input', help='Non-secret JSON object for the initial controlled run'),
             INPUT_STDIN,
         ),
-        arg(
-            '--dry-run', action='store_true',
-            help='Preview input and mapping readiness without creating a workspace',
-        ),
-        arg(
-            '--show-preview-checksum', action='store_true',
-            help='With --dry-run, bind a ready preview to its Skill, compiled DSL, input and workspace settings',
-        ),
+        flag('--dry-run', 'Preview input and mapping readiness without creating a workspace'),
+        flag('--show-preview-checksum',
+             'With --dry-run, bind a ready preview to its Skill, compiled DSL, input and workspace settings'),
         arg(
             '--expected-preview-checksum', type=_preview_checksum_arg, metavar='SHA256',
             help='Initialize only the first run matching the reviewed quickstart preview',
         ),
-        arg(
-            '--format', default='json', choices=['json', 'text'],
-            help='Show JSON (default) or a guided terminal handoff',
-        ),
-        arg(
-            '--execution-notes', action='store_true',
-            help='Explain built-in node behavior; requires --dry-run --format text',
-        ),
+        format_arg('Show JSON (default) or a guided terminal handoff'),
+        flag('--execution-notes', 'Explain built-in node behavior; requires --dry-run --format text'),
     ),
     command('backup', 'Create a verified offline backup of self-hosted SQLite state',
         REQUIRED_STATE_DIR, OUTPUT_DIR_FLAG,
-        arg('--online', action='store_true', help='Snapshot a running unified SQLite database'),
-        operation=local('backup', 'create_state_backup', 'state_dir', 'output_dir', keywords=('online',)),
+        flag('--online', 'Snapshot a running unified SQLite database'),
+        operation=local('backup', 'create_state_backup', 'state_dir', 'output_dir'),
     ),
     command('backup-readiness', 'Check local SQLite backup readiness without starting the service',
         REQUIRED_STATE_DIR,
-        arg(
-            '--format', default='json', choices=('json', 'text'),
-            help='Show JSON (default) or offline backup guidance',
-        ),
+        format_arg('Show JSON (default) or offline backup guidance', choices=('json', 'text')),
     ),
     command('backup-verify', 'Verify a self-hosted SQLite state backup', BACKUP_DIR,
         operation=local('backup', 'verify_state_backup', 'backup_dir')),
     command('backup-list', 'List bounded local SQLite backup integrity summaries',
         PARENT_DIR,
         arg('--limit', type=int, default=100, help='Return the newest backup summaries (1-1000; default 100)'),
-        operation=local('backup', 'list_state_backups', 'parent_dir', keywords=('limit',)),
+        operation=local('backup', 'list_state_backups', 'parent_dir'),
     ),
     command('backup-retention-plan', 'Plan bounded local backup expiration without deleting backups',
         POLICY, PARENT_DIR,
         arg('--limit', type=int, default=1000, help='Inspect up to 1000 backup sets; truncation blocks the plan'),
-        operation=local('backup', 'build_backup_retention_plan', 'parent_dir', 'policy', keywords=('limit',), json_files=('policy',)),
+        operation=local('backup', 'build_backup_retention_plan', 'parent_dir', 'policy', json_files=('policy',)),
     ),
     command('restore', 'Restore a verified backup into a new state directory',
         BACKUP_DIR, REQUIRED_STATE_DIR,
-        arg(
-            '--require-clean-run-audit', action='store_true',
-            help='Publish only if every staged SQLite run matches its audit counts',
-        ),
+        flag('--require-clean-run-audit', 'Publish only if every staged SQLite run matches its audit counts'),
     ),
-    command('state-import-json', 'Import JSON into a new unified workspace', REQUIRED_STATE_DIR, OUTPUT_DIR_FLAG),
-    command('state-export-json', 'Export a stopped unified workspace as JSON', REQUIRED_STATE_DIR, OUTPUT_DIR_FLAG),
+    command('state-import-json', 'Import JSON into a new unified workspace', REQUIRED_STATE_DIR, OUTPUT_DIR_FLAG,
+        operation=local('persistence.json_exchange', 'import_json', 'state_dir', 'output_dir')),
+    command('state-export-json', 'Export a stopped unified workspace as JSON', REQUIRED_STATE_DIR, OUTPUT_DIR_FLAG,
+        operation=local('persistence.json_exchange', 'export_json', 'state_dir', 'output_dir')),
     command('state-upgrade-plan', 'Inspect whether self-hosted SQLite state requires an upgrade',
         REQUIRED_STATE_DIR, operation=local('migration', 'inspect_state_upgrade', 'state_dir')),
     command('state-upgrade', 'Back up and copy legacy SQLite state into the current layout',
@@ -746,30 +671,20 @@ DECLARATIONS = (
     command('state-retention-plan', 'Inspect aggregate data eligible for copy-on-write retention',
         POLICY, REQUIRED_STATE_DIR, operation=local('retention', 'inspect_state_retention', 'state_dir', 'policy', json_files=('policy',))),
     command('state-retention-apply', 'Prune eligible records or publish a retained SQLite copy',
-        POLICY, exclusive(arg('--state-dir', type=Path), arg('--config', type=Path), required=True),
+        POLICY, exclusive(path_arg('--state-dir'), path_arg('--config'), required=True),
         exclusive(
-            arg('--output-dir', type=Path),
-            arg('--online', action='store_true', help='Prune the live workspace in batches'),
+            path_arg('--output-dir'),
+            flag('--online', 'Prune the live workspace in batches'),
             required=True,
         ),
     ),
     command('resume-published', 'Resume a waiting published run',
         RUN_ID, *LOCAL, CREDENTIAL_FILE, REJECT,
-        arg(
-            '--require-ready-http-request', action='store_true',
-            help=(
-                'Refuse the selected branch before deciding if its saved-input HTTP checks fail (requires '
-                'SQLite and the observed waiting sequence)'
-            ),
-        ),
-        arg(
-            '--outcome-only', action='store_true',
-            help='Look up the recorded decision for an observed SQLite waiting event without deciding',
-        ),
-        arg(
-            '--summary', action='store_true',
-            help='Print only a fixed, value-free result status after a successful decision',
-        ),
+        flag('--require-ready-http-request',
+             'Refuse the selected branch before deciding if its saved-input HTTP checks fail (requires SQLite and the observed waiting sequence)'),
+        flag('--outcome-only',
+             'Look up the recorded decision for an observed SQLite waiting event without deciding'),
+        flag('--summary', 'Print only a fixed, value-free result status after a successful decision'),
         arg(
             '--expected-waiting-sequence', type=_expected_waiting_sequence_arg,
             help='Require the reviewed one-based human_gate_waiting event position (1-1000000000)',
@@ -778,10 +693,8 @@ DECLARATIONS = (
     command('cancel-run', 'Request idempotent cancellation of a published run', RUN_ID, STATE_DIR, SQLITE_ONLY),
     command('service-resume', 'Approve or reject one waiting run through the authenticated service',
         RUN_ID, *REMOTE, REJECT, FORM_FILE, WAIT_MS,
-        arg(
-            '--outcome-only', action='store_true',
-            help='Look up the recorded decision for the observed waiting event without submitting one',
-        ),
+        flag('--outcome-only',
+             'Look up the recorded decision for the observed waiting event without submitting one'),
         arg(
             '--expected-waiting-sequence', type=_expected_waiting_sequence_arg,
             help='Require the observed human_gate_waiting sequence from service-show (1-1000000000)',
@@ -794,7 +707,7 @@ DECLARATIONS = (
         RUN_ID,
         arg('--detail-version', choices=('0.1.0', '0.2.0'), help='Require this version of the run detail report'),
         *REMOTE, description='Show the latest run detail. For earlier numbered events, use service-run-events.',
-        operation=remote('fetch_run_detail', 'run_id', keywords=('detail_version',)),
+        operation=remote('fetch_run_detail', 'run_id'),
     ),
     command('service-run-events', 'Read a page of redacted events for one run',
         RUN_ID, *REMOTE,
@@ -804,23 +717,23 @@ DECLARATIONS = (
             help='Read events strictly before this run event number',
         ),
         JSON_FORMAT,
-        arg(
-            '--explain-stop', action='store_true',
-            help='Include a recorded runtime deadline or visit limit if this page contains the final failure',
-        ),
+        flag('--explain-stop',
+             'Include a recorded runtime deadline or visit limit if this page contains the final failure'),
     ),
     command('service-approval-review', 'Show guarded decision commands from authenticated run evidence',
         RUN_ID, *REMOTE, FORM_FILE, TEXT_FORMAT),
-    command('service-job', 'Read the state and receipt of a durable service job', arg('job_id'), *REMOTE),
+    command('service-job', 'Read the state and receipt of a durable service job', arg('job_id'), *REMOTE,
+        operation=local('sdk', 'job', 'job_id')),
     command('service-signal', 'Deliver a named signal to an observed waiting run',
-        RUN_ID, *REMOTE, arg('--signal', required=True), arg('--payload-file', type=Path, metavar='FILE'),
+        RUN_ID, *REMOTE, arg('--signal', required=True), path_arg('--payload-file', metavar='FILE'),
         arg('--expected-waiting-sequence', required=True, type=_expected_waiting_sequence_arg), WAIT_MS),
-    command('service-resume-from-checkpoint', 'Submit a durable restart for an interrupted run', RUN_ID, *REMOTE, WAIT_MS),
+    command('service-resume-from-checkpoint', 'Submit a durable restart for an interrupted run', RUN_ID, *REMOTE, WAIT_MS,
+        operation=local('sdk', 'resume_from_checkpoint', 'run_id', optional=('wait_ms',))),
     command('service-runs', 'List bounded redacted run summaries through the authenticated service', *REMOTE,
         operation=remote('fetch_run_list')),
     command('service-run-page', 'List filtered cursor-paged redacted runs through the authenticated service',
         *REMOTE, arg('--status', default=''), FILTER_WORKFLOW_ID, CURSOR, MAX_ITEMS,
-        operation=remote('fetch_run_page', keywords=('max_items', 'cursor', 'status', 'workflow_id'))),
+        operation=remote('fetch_run_page')),
     command('service-recurring-schedules', 'List bounded recurring schedules through the authenticated service',
         *REMOTE,
         operation=remote('fetch_recurring_schedule_list')),
@@ -838,13 +751,13 @@ DECLARATIONS = (
     command(
         'service-recurring-dispatch-page', 'Page recurring dispatch evidence through the authenticated service',
         *REMOTE, FILTER_SCHEDULE_ID, CURSOR, MAX_ITEMS,
-        operation=remote('fetch_recurring_schedule_dispatch_page', keywords=('schedule_id', 'max_items', 'cursor')),
+        operation=remote('fetch_recurring_schedule_dispatch_page'),
     ),
     command(
         'service-recurring-dispatch-review',
         'Record an explicit review of one uncertain recurring dispatch through the authenticated service',
         DISPATCH_ID, EXPECTED_COMPLETED_AT, OUTCOME, *REMOTE,
-        operation=remote('post_recurring_schedule_dispatch_review', 'dispatch_id', keywords=('expected_completed_at', 'outcome')),
+        operation=remote('post_recurring_schedule_dispatch_review', 'dispatch_id'),
     ),
     command(
         'service-recurring-dispatch-review-get',
@@ -854,11 +767,8 @@ DECLARATIONS = (
     ),
     command('service-recurring-dispatch-find-run', 'Find an existing recurring dispatch run without retrying',
         DISPATCH_ID, *REMOTE,
-        arg(
-            '--format', default='json', choices=['json', 'text'],
-            help='Show JSON (default) or read-only recovery guidance',
-        ),
-    ),
+        format_arg('Show JSON (default) or read-only recovery guidance'),
+        operation=remote('fetch_recurring_dispatch_run_review', 'dispatch_id', renderer=('triggers', 'render_recurring_dispatch_run_review_text'))),
     command(
         'service-workflow-artifacts',
         'Inspect bounded workflow artifact consistency through the authenticated service', *REMOTE,
@@ -872,11 +782,11 @@ DECLARATIONS = (
     command(
         'service-backup-inventory', 'List bounded redacted offline backups through the authenticated service',
         *REMOTE, MAX_ITEMS,
-        operation=remote('fetch_backup_inventory', keywords=('max_items',)),
+        operation=remote('fetch_backup_inventory'),
     ),
     command('service-backup-inventory-page', 'Page redacted offline backups through the authenticated service',
         *REMOTE, CURSOR, MAX_ITEMS,
-        operation=remote('fetch_backup_inventory_page', keywords=('max_items', 'cursor'))),
+        operation=remote('fetch_backup_inventory_page')),
     command('service-retention-readiness', 'Check retention policy readiness through the authenticated service',
         POLICY, *REMOTE,
         operation=remote('fetch_retention_readiness', 'policy', json_files=('policy',))),
@@ -892,7 +802,7 @@ DECLARATIONS = (
     command('service-wait', 'Wait for service readiness for deployment cutover',
         exclusive(
             arg('--service-url', help='Explicit HTTPS or loopback HTTP origin'),
-            arg('--config', type=Path, help='Read the loopback target from a local service configuration'),
+            path_arg('--config', help='Read the loopback target from a local service configuration'),
             required=True,
         ),
         arg(
@@ -930,7 +840,7 @@ DECLARATIONS = (
     command('service-workflow-preflight', 'Check trigger input and mappings through the authenticated service',
         WORKFLOW_ID, VERSION, INPUT_FILE, JSON_FORMAT,
         exclusive(
-            arg('--http-mapping-checks', action='store_true', help='Opt into detailed HTTP mapping checks'),
+            flag('--http-mapping-checks', 'Opt into detailed HTTP mapping checks'),
             HTTP_REQUEST_CHECKS,
         ),
         *REMOTE,
@@ -940,7 +850,7 @@ DECLARATIONS = (
         'service-workflow-promote',
         'Promote one published Workflow DSL version through the authenticated service', WORKFLOW_ID, VERSION,
         ALIAS, EXPECTED_CURRENT_VERSION, *REMOTE,
-        operation=remote('post_workflow_promotion', 'workflow_id', 'version', keywords=('alias', 'expected_current_version')),
+        operation=remote('post_workflow_promotion', 'workflow_id', 'version'),
     ),
     command(
         'service-workflow-deprecate',
@@ -962,32 +872,16 @@ DECLARATIONS = (
             help='Stable retry key; required to prevent duplicate remote runs',
         ),
         arg('--source', default='service-cli'),
-        arg('--input', type=Path, help='JSON object with bounded non-secret trigger input metadata'),
+        path_arg('--input', help='JSON object with bounded non-secret trigger input metadata'),
         exclusive(
-            arg(
-                '--require-ready-input', action='store_true',
-                help='Check input and HTTP mappings for the exact published version before triggering',
-            ),
-            arg(
-                '--require-ready-http-request', action='store_true',
-                help=(
-                    'Check input, mappings, and HTTP request configuration for the exact published version '
-                    'before triggering'
-                ),
-            ),
-            arg(
-                '--receipt-only', action='store_true',
-                help='Look up a matching saved receipt without starting or replaying a run',
-            ),
-            arg(
-                '--find-run', action='store_true',
-                help='Find an existing run bound to the original trigger without executing it',
-            ),
+            flag('--require-ready-input',
+                 'Check input and HTTP mappings for the exact published version before triggering'),
+            flag('--require-ready-http-request',
+                 'Check input, mappings, and HTTP request configuration for the exact published version before triggering'),
+            flag('--receipt-only', 'Look up a matching saved receipt without starting or replaying a run'),
+            flag('--find-run', 'Find an existing run bound to the original trigger without executing it'),
         ),
-        arg(
-            '--format', default='json', choices=['json', 'text'],
-            help='Show JSON (default) or read-only guidance with --find-run',
-        ),
+        format_arg('Show JSON (default) or read-only guidance with --find-run'),
     ),
     command('service-schedule-enable', 'Enable one recurring schedule through the authenticated service',
         SCHEDULE_ID, EXPECTED_NEXT_RUN_AT, EXPECTED_REVISION, OPERATION_ID, *REMOTE,
@@ -1010,14 +904,14 @@ DECLARATIONS = (
             help='Last observed next_run_at; prevents stale updates from overwriting progress',
         ),
         SERVICE_URL, EXPECTED_REVISION, OPERATION_ID, AUTH_TOKEN_FILE,
-        operation=remote('put_recurring_schedule_update', 'schedule_id', 'schedule', keywords=('expected_next_run_at',),
+        operation=remote('put_recurring_schedule_update', 'schedule_id', 'schedule',
                          optional=('expected_revision', 'operation_id'), json_files=('schedule',)),
     ),
     command(
         'service-recurring-schedule-patch',
         'Patch recurring schedule fields or repair an unusable key prefix without replacing input', SCHEDULE_ID,
-        arg(
-            'schedule', type=Path,
+        path_arg(
+            'schedule',
             help=(
                 'JSON object with repair_key_prefix alone, or safe schedule fields: workflow_id, version, '
                 'starts_at, interval_seconds, missed_run_policy, enabled'
@@ -1028,7 +922,7 @@ DECLARATIONS = (
             help='Last observed next_run_at; prevents stale patches from overwriting progress',
         ),
         SERVICE_URL, EXPECTED_REVISION, OPERATION_ID, AUTH_TOKEN_FILE,
-        operation=remote('patch_recurring_schedule', 'schedule_id', 'schedule', keywords=('expected_next_run_at',),
+        operation=remote('patch_recurring_schedule', 'schedule_id', 'schedule',
                          optional=('expected_revision', 'operation_id'), json_files=('schedule',)),
     ),
     command(
@@ -1039,7 +933,7 @@ DECLARATIONS = (
             help='Last observed next_run_at; prevents stale deletion from removing a changed schedule',
         ),
         SERVICE_URL, EXPECTED_REVISION, AUTH_TOKEN_FILE,
-        operation=remote('delete_recurring_schedule', 'schedule_id', keywords=('expected_next_run_at',), optional=('expected_revision',)),
+        operation=remote('delete_recurring_schedule', 'schedule_id', optional=('expected_revision',)),
     ),
     command(
         'service-support-bundle', 'Write a bounded redacted support bundle through the authenticated service',
@@ -1049,12 +943,9 @@ DECLARATIONS = (
         *REMOTE,
         exclusive(
             arg('--run-id', default='', help='Inspect one run when the global bounded report is truncated'),
-            arg(
-                '--summary', action='store_true',
-                help='Print only coverage and audit difference counts, without run identifiers',
-            ),
-            arg('--page', action='store_true', help='Inspect a bounded page ordered by run ID'),
-            arg('--scan', action='store_true', help='Check multiple pages and report their combined coverage'),
+            flag('--summary', 'Print only coverage and audit difference counts, without run identifiers'),
+            flag('--page', 'Inspect a bounded page ordered by run ID'),
+            flag('--scan', 'Check multiple pages and report their combined coverage'),
         ),
         AUDIT_PAGE_SIZE,
         arg('--cursor', help='Continue a page with its returned next_cursor'),
@@ -1062,9 +953,9 @@ DECLARATIONS = (
     ),
     command('service-audit-events', 'List bounded redacted audit events through the authenticated service',
         *REMOTE, MAX_ITEMS, CURSOR, FILTER_WORKFLOW_ID, WORKFLOW_VERSION, FILTER_RUN_ID, EVENT_TYPE,
-        operation=remote('fetch_audit_events', keywords=('max_items', 'cursor', 'workflow_id', 'workflow_version', 'run_id', 'event_type'))),
+        operation=remote('fetch_audit_events')),
     command('control-runs', 'List control-plane run summaries', *LOCAL, RUN_LIMIT,
-        operation=local('control', 'list_runs', keywords=('limit',))),
+        operation=local('control', 'list_runs')),
     command('control-run-page', 'Page redacted run summaries from existing read-only SQLite state',
         STATE_DIR,
         arg('--status', default='', help='Filter by an exact run status'),
@@ -1074,34 +965,27 @@ DECLARATIONS = (
     ),
     command('control-run', 'Show a control-plane run detail',
         RUN_ID, *LOCAL,
-        arg(
-            '--redacted', action='store_true',
-            help='Read bounded status and numbered events from existing SQLite state without business payloads',
-        ),
+        flag('--redacted',
+             'Read bounded status and numbered events from existing SQLite state without business payloads'),
     ),
     command('approval-review', 'Show guarded decision commands for a reviewed local SQLite gate',
         RUN_ID, STATE_DIR, TEXT_FORMAT,
-        arg(
-            '--show-effects', action='store_true',
-            help='Include actions, attempt limits and next gates on both saved DSL branches',
-        ),
-        arg(
-            '--http-request-checks', action='store_true',
-            help='Show effects and check reachable HTTP requests against saved input offline',
-        ),
+        flag('--show-effects', 'Include actions, attempt limits and next gates on both saved DSL branches'),
+        flag('--http-request-checks',
+             'Show effects and check reachable HTTP requests against saved input offline'),
     ),
     command('audit', 'List control plane audit events',
         *LOCAL, FILTER_WORKFLOW_ID,
         arg('--version', default=''),
         FILTER_RUN_ID, EVENT_TYPE,
         arg('--limit', type=int, help='Return only the newest matching events (1-1000)'),
-        operation=local('control', 'list_audit_events', keywords=('workflow_id', 'version', 'run_id', 'event_type', 'limit')),
+        operation=local('control', 'list_audit_events'),
     ),
     command('audit-consistency', 'Compare durable run state with control-plane audit evidence',
         *LOCAL,
         exclusive(
             FILTER_RUN_ID,
-            arg('--scan', action='store_true', help='Scan stopped SQLite state without initializing it'),
+            flag('--scan', 'Scan stopped SQLite state without initializing it'),
         ),
         AUDIT_PAGE_SIZE,
         arg('--cursor', help='Continue a scan with its returned next_cursor'),
@@ -1109,28 +993,27 @@ DECLARATIONS = (
     ),
     command('audit-verify', 'Verify the SQLite audit evidence chain without printing events', *LOCAL),
     command('audit-evidence', 'Export one bounded redacted audit page after SQLite chain verification',
-        STATE_DIR, OUTPUT_PATH, MAX_ITEMS, FILTER_WORKFLOW_ID, WORKFLOW_VERSION, FILTER_RUN_ID, EVENT_TYPE),
+        STATE_DIR, OUTPUT_PATH, MAX_ITEMS, FILTER_WORKFLOW_ID, WORKFLOW_VERSION, FILTER_RUN_ID, EVENT_TYPE,
+        operation=local('audit_evidence', 'export_audit_evidence', 'state_dir', 'output')),
     command(
         'audit-evidence-verify', 'Validate one private bounded audit-evidence envelope without printing events',
-        arg('path', type=Path),
-        arg(
-            '--check-page-consistency', action='store_true',
-            help='Check first-page counts and cursor against the declared chain count; not a provenance proof',
-        ),
-    ),
+        path_arg('path'),
+        flag('--check-page-consistency',
+             'Check first-page counts and cursor against the declared chain count; not a provenance proof'),
+        operation=local('audit_evidence', 'verify_audit_evidence_file', 'path')),
     command('connectors', 'List connector manifests',
         STATE_DIR,
-        arg(
-            '--connector-fixture', type=Path,
+        path_arg(
+            '--connector-fixture',
             help='Explicitly load one local connector fixture for manifest inspection',
         ),
         CONNECTOR_CONFIG,
     ),
     command('control-snapshot', 'Export a read-only control-plane snapshot for the local UI',
-        arg('--state-dir', type=Path),
+        path_arg('--state-dir'),
         STORAGE, OPTIONAL_SERVICE_URL, OPTIONAL_AUTH_TOKEN_FILE,
         arg('--max-items', type=int, help='Bound an offline snapshot to the newest items (1-1000)'),
-        arg('-o', '--output', type=Path),
+        path_arg('-o', '--output'),
     ),
 )
 

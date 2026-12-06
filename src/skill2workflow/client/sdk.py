@@ -8,6 +8,7 @@ from ..service_routes import MAX_WAIT_MS, run_identifier, url_for, workflow_iden
 from ..service_routes.pagination import ExplanationQuery
 
 from ..domain.resources import Discovery, Result, SNAPSHOT
+from ..domain.requests import MAX_GRAPH_DOCUMENT_BYTES, REQUESTS
 from ..domain import mutations, reviews, run_detail
 from ..domain.snapshot import LiveSnapshot
 from ..domain.explanation_page import WorkflowExplanationPage
@@ -18,6 +19,7 @@ from ..domain.api import (
     RunApproval, Signal, SkillCompile, Trigger, TriggerReceipt, WorkflowValidation, WorkspaceAccess,
 )
 from ..control_plane import _WORKFLOW_ALIAS_PATTERN, normalize_expected_waiting_sequence
+from ..webhooks import MAX_REQUEST_BODY_BYTES
 from .operations import (
     ServiceActionError, _encode_request_body, _request_json, trigger_receipt,
     approval_confirmation, approval_receipt, cancel_run, compare_workflows, deprecate_workflow, explain_workflow, read_run_detail, preflight_workflow, promote_workflow,
@@ -34,14 +36,14 @@ class WorkflowClient:
         self.service_url = service_url
         self.token_file = Path(token_file)
 
-    def _call(self, path, *, body=None, wait_ms=0, limit=MAX_WORKFLOW_ARTIFACT_BYTES, responses=None):
+    def _call(self, path, *, body=None, wait_ms=0, limit=MAX_WORKFLOW_ARTIFACT_BYTES, request_limit=MAX_REQUEST_BODY_BYTES, responses=None):
         if type(wait_ms) is not int or not 0 <= wait_ms <= MAX_WAIT_MS:
             raise ValueError(f"wait_ms must be an integer between 0 and {MAX_WAIT_MS}")
         if wait_ms:
             path += f"?wait_ms={wait_ms}"
         reply = _request_json(
             self.service_url, self.token_file, path, method="GET" if body is None else "POST",
-            body=_encode_request_body(body, limit + 1024) if body is not None else None,
+            body=_encode_request_body(body, request_limit) if body is not None else None,
             conflict_message="service resource conflict", not_found_message="service resource not found",
             max_response_bytes=limit, reject_duplicate_keys=True,
             accepted_statuses=tuple(responses) if responses else (200,), include_status=responses is not None,
@@ -56,10 +58,12 @@ class WorkflowClient:
             raise ServiceActionError(status_code=status) from None
 
     def _submit(self, operation, body, wait_ms, **path_fields):
-        return self._call(url_for(operation, **path_fields), body=body, wait_ms=wait_ms, responses=HTTP_RESPONSES[operation])
+        return self._call(url_for(operation, **path_fields), body=body, wait_ms=wait_ms,
+                          request_limit=REQUESTS[operation].byte_limit, responses=HTTP_RESPONSES[operation])
 
     def _resource(self, operation, *, body=None, limit=MAX_WORKFLOW_ARTIFACT_BYTES, identity=None, **path_fields):
-        payload = self._call(url_for(operation, **path_fields), body=body, limit=limit)
+        request_limit = REQUESTS[operation].byte_limit if body is not None else 0
+        payload = self._call(url_for(operation, **path_fields), body=body, limit=limit, request_limit=request_limit)
         return validated_response(payload, HTTP_RESPONSES[operation][200], **(identity or {}))
 
     def trigger(self, workflow_id: str, version: str, request: Trigger, *, wait_ms: int = 0) -> Job | TriggerReceipt:
@@ -112,10 +116,10 @@ class WorkflowClient:
         return self._resource("skill_compile", body=request.model_dump(exclude_none=True))
 
     def export_graph(self, workflow: dict) -> dict:
-        return self._resource("graph_export", body={"workflow": workflow}, limit=8 * 1024 * 1024).graph
+        return self._resource("graph_export", body={"workflow": workflow}, limit=MAX_GRAPH_DOCUMENT_BYTES).graph
 
     def import_graph(self, graph: dict) -> dict:
-        return self._resource("graph_import", body={"graph": graph}, limit=8 * 1024 * 1024).workflow
+        return self._resource("graph_import", body={"graph": graph}, limit=MAX_GRAPH_DOCUMENT_BYTES).workflow
 
     def job(self, job_id: str) -> Job:
         if not isinstance(job_id, str) or not re.fullmatch(r"job_[0-9a-f]{32}", job_id):

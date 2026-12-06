@@ -1167,16 +1167,46 @@ def _qualify_systemd_unit(
     return True
 
 
-def _qualify_installed_preflight_inputs(repo_root: Path, console_script: Path, isolated_dir: Path) -> bool:
-    result = json.loads(_run([
-        sys.executable, str(repo_root / 'scripts/preflight_input_boundary_smoke.py'),
-        '--executable', str(console_script),
-    ], cwd=isolated_dir))
-    checks = ('exact_ascii', 'exact_unicode', 'oversize_ascii', 'oversize_unicode',
-              'numeric_expansion', 'bundle_parity', 'refusal_no_effects', 'valid_trigger')
-    if result != {'ok': True, 'installed': True, 'checks': {name: True for name in checks}}:
-        raise RuntimeError('installed preflight input qualification failed')
-    return True
+def _matches_evidence(actual, expected):
+    if isinstance(expected, dict):
+        return (isinstance(actual, dict) and actual.keys() == expected.keys()
+                and all(_matches_evidence(actual[key], value) for key, value in expected.items()))
+    if type(expected) is bool or type(actual) is bool:
+        return actual is expected
+    return actual == expected
+
+
+def _installed_drill(script, label, **checks):
+    expected = {"ok": True, "installed": True, **checks}
+
+    def qualify(repo_root, console_script, isolated_dir):
+        command = [sys.executable, str(repo_root / "scripts" / script), "--executable", str(console_script)]
+        if not _matches_evidence(json.loads(_run(command, cwd=isolated_dir)), expected):
+            raise RuntimeError(f"installed {label} qualification failed")
+        return True
+
+    return qualify
+
+
+_qualify_installed_preflight_inputs = _installed_drill(
+    "preflight_input_boundary_smoke.py", "preflight input",
+    checks=dict.fromkeys(("exact_ascii", "exact_unicode", "oversize_ascii", "oversize_unicode",
+                          "numeric_expansion", "bundle_parity", "refusal_no_effects", "valid_trigger"), True))
+_qualify_installed_http_assertions = _installed_drill(
+    "http_assertion_smoke.py", "HTTP assertion", cases_verified=10, precision_refusals_verified=3)
+_qualify_installed_skill_http_actions = _installed_drill("skill_http_action_smoke.py", "Skill HTTP action", cases_verified=9)
+_qualify_installed_ui_static = _installed_drill(
+    "ui_static_smoke.py", "UI static boundary", cases_verified=10, private_file_excluded=True)
+_qualify_installed_draft_input_ui = _installed_drill(
+    "draft_input_ui_smoke.py", "draft input UI", cases_verified=26, module_served=True,
+    diagnostics_verified=8, http_mapping_cases_verified=7, http_request_cases_verified=2)
+_qualify_installed_skill_compile_recovery = _installed_drill(
+    "skill_compile_recovery_smoke.py", "Skill compile recovery", cases_verified=30,
+    diagnostic_cases_verified=12, legacy_cases_verified=2, cli_cases_verified=11, module_served=True)
+_qualify_installed_skill_versions = _installed_drill(
+    "skill_version_smoke.py", "versioned Skill",
+    checks=dict.fromkeys(("compile", "artifacts", "repair", "bundles", "publication", "immutable_conflict",
+                          "pinned_runs", "quickstart", "ui", "invalid_source"), True))
 
 
 def _qualify_installed_authoring_journeys(repo_root: Path, python_bin: Path, console_script: Path, isolated_dir: Path) -> bool:
@@ -1203,26 +1233,6 @@ def _qualify_isolated_checks(jobs, failure: str) -> bool:
     return True
 
 
-def _qualify_installed_http_assertions(repo_root: Path, console_script: Path, isolated_dir: Path) -> bool:
-    result = json.loads(_run(
-        [sys.executable, str(repo_root / "scripts" / "http_assertion_smoke.py"),
-         "--executable", str(console_script)], cwd=isolated_dir,
-    ))
-    if result != {"ok": True, "installed": True, "cases_verified": 10, "precision_refusals_verified": 3}:
-        raise RuntimeError("installed HTTP assertion qualification failed")
-    return True
-
-
-def _qualify_installed_skill_http_actions(repo_root: Path, console_script: Path, isolated_dir: Path) -> bool:
-    result = json.loads(_run(
-        [sys.executable, str(repo_root / "scripts" / "skill_http_action_smoke.py"),
-         "--executable", str(console_script)], cwd=isolated_dir,
-    ))
-    if result != {"ok": True, "installed": True, "cases_verified": 9}:
-        raise RuntimeError("installed Skill HTTP action qualification failed")
-    return True
-
-
 def _qualify_installed_quickstart_inputs(python_bin: Path, console_script: Path, isolated_dir: Path) -> bool:
     result = json.loads(_run([
         sys.executable, str(Path(__file__).resolve().parent / "quickstart_input_smoke.py"),
@@ -1232,7 +1242,7 @@ def _qualify_installed_quickstart_inputs(python_bin: Path, console_script: Path,
                 'network_prefix_refused', 'custom_input_approved_http', 'custom_input_compact_result',
                 'quickstart_preview_no_workspace', 'required_mapping_no_workspace',
                 'custom_input_rejected_without_http', 'unconfigured_action_refused', 'reviewed_first_run')}
-    if result != expected:
+    if not _matches_evidence(result, expected):
         raise RuntimeError('installed input-aware quickstart qualification failed')
     return True
 
@@ -1240,55 +1250,6 @@ def _qualify_installed_quickstart_inputs(python_bin: Path, console_script: Path,
 def _qualify_installed_ui_cursor_boundary(repo_root: Path, python_bin: Path, isolated_dir: Path) -> bool:
     """Exercise UI proxy cursor boundaries against the isolated installed package."""
     return _installed_suite(repo_root, python_bin, isolated_dir, "ui")
-
-
-def _qualify_installed_ui_static(repo_root: Path, console_script: Path, isolated_dir: Path) -> bool:
-    result = json.loads(_run([
-        sys.executable, str(repo_root / 'scripts/ui_static_smoke.py'),
-        '--executable', str(console_script),
-    ], cwd=isolated_dir))
-    if result != {'ok': True, 'installed': True, 'cases_verified': 10, 'private_file_excluded': True}:
-        raise RuntimeError('installed UI static boundary qualification failed')
-    return True
-
-
-def _qualify_installed_draft_input_ui(repo_root: Path, console_script: Path, isolated_dir: Path) -> bool:
-    result = json.loads(_run(
-        [sys.executable, str(repo_root / 'scripts' / 'draft_input_ui_smoke.py'), '--executable', str(console_script)],
-        cwd=isolated_dir,
-    ))
-    if result != {'ok': True, 'installed': True, 'cases_verified': 26, 'module_served': True,
-                  'diagnostics_verified': 8, 'http_mapping_cases_verified': 7, 'http_request_cases_verified': 2}:
-        raise RuntimeError('installed draft input UI qualification failed')
-    return True
-
-
-def _qualify_installed_skill_compile_recovery(repo_root: Path, console_script: Path, isolated_dir: Path) -> bool:
-    result = json.loads(_run(
-        [sys.executable, str(repo_root / 'scripts' / 'skill_compile_recovery_smoke.py'), '--executable', str(console_script)],
-        cwd=isolated_dir,
-    ))
-    if result != {'ok': True, 'installed': True, 'cases_verified': 30,
-                  'diagnostic_cases_verified': 12, 'legacy_cases_verified': 2,
-                  'cli_cases_verified': 11, 'module_served': True} or any(
-                      result.get(key) is not True for key in ('ok', 'installed', 'module_served')):
-        raise RuntimeError('installed Skill compile recovery qualification failed')
-    return True
-
-
-def _qualify_installed_skill_versions(repo_root: Path, console_script: Path, isolated_dir: Path) -> bool:
-    result = json.loads(_run(
-        [sys.executable, str(repo_root / 'scripts' / 'skill_version_smoke.py'), '--executable', str(console_script)],
-        cwd=isolated_dir,
-    ))
-    names = {'compile', 'artifacts', 'repair', 'bundles', 'publication',
-             'immutable_conflict', 'pinned_runs', 'quickstart', 'ui', 'invalid_source'}
-    if (not isinstance(result, dict) or set(result) != {'ok', 'installed', 'checks'}
-            or result.get('ok') is not True or result.get('installed') is not True
-            or not isinstance(result.get('checks'), dict) or set(result['checks']) != names
-            or any(value is not True for value in result['checks'].values())):
-        raise RuntimeError('installed versioned Skill qualification failed')
-    return True
 
 
 def _qualify_installed_skill_compiles(console_script: Path, isolated_dir: Path) -> bool:

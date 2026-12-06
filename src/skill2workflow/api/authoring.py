@@ -6,16 +6,13 @@ from .._json_values import request_json_object
 from ..artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
 from ..compiler import compile_ir_to_workflow, summarize_skill_compile, validate_workflow_structured
 from ..frontmatter import skill_compile_diagnostic
-from ..parser import MAX_SKILL_FILE_BYTES, parse_skill_text
+from ..parser import parse_skill_text
 from ..service_routes import AUTHORING_ROUTES as AUTHORING_ROUTES
 from ..preflight import MAX_WORKFLOW_PREFLIGHT_BYTES, build_workflow_preflight
 from ..triggers import normalize_trigger_input
 
-_MAX_GRAPH_DOCUMENT_BYTES = 8 * 1024 * 1024
-_SKILL_COMPILE_MAX_REQUEST_BYTES = MAX_SKILL_FILE_BYTES + 1024
 _SKILL_COMPILE_MAX_RESPONSE_BYTES = MAX_WORKFLOW_ARTIFACT_BYTES
 _LOCAL_WORKFLOW_VALIDATION_SCHEMA_VERSION = "skill2workflow-local-workflow-validation-0.1.0"
-_LOCAL_WORKFLOW_VALIDATION_MAX_REQUEST_BYTES = MAX_WORKFLOW_ARTIFACT_BYTES + 1024
 _LOCAL_WORKFLOW_VALIDATION_MAX_RESPONSE_BYTES = 32 * 1024
 _LOCAL_WORKFLOW_VALIDATION_MAX_ERRORS = 100
 _LOCAL_WORKFLOW_VALIDATION_CODE_PATTERN = re.compile(r"^[a-z0-9_]{1,64}$")
@@ -79,10 +76,11 @@ class AuthoringRoutes:
             return None
 
     def _graph_document(self, *, exporting):
+        from ..domain.requests import MAX_GRAPH_DOCUMENT_BYTES
         from ..editor_exports import import_editor_graph
         from ..visualizer import workflow_to_litegraph
 
-        payload = self._read_json_body(_MAX_GRAPH_DOCUMENT_BYTES, "graph document rejected", "graph document too large")
+        payload = self._read_json_body(MAX_GRAPH_DOCUMENT_BYTES, "graph document rejected", "graph document too large")
         if payload is None:
             return
         try:
@@ -100,7 +98,7 @@ class AuthoringRoutes:
             else:
                 raise ValueError
             body = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
-            if len(body) > _MAX_GRAPH_DOCUMENT_BYTES:
+            if len(body) > MAX_GRAPH_DOCUMENT_BYTES:
                 raise ValueError
         except (TypeError, ValueError, KeyError, IndexError, RecursionError, OverflowError, AttributeError):
             self._write_json(400, {"error": "graph document rejected"})
@@ -114,11 +112,11 @@ class AuthoringRoutes:
         self._graph_document(exporting=False)
 
     def _serve_local_skill_compile(self):
-        payload = self._read_json_body(_SKILL_COMPILE_MAX_REQUEST_BYTES,
+        from ..domain.requests import COMPILE
+        payload = self._read_json_body(COMPILE.byte_limit,
                                        "skill compile body is malformed", "skill compile body is too large")
         if payload is None:
             return
-        from ..domain.requests import COMPILE
         try:
             payload = COMPILE.parse(payload, "skill compile body is malformed")
         except ValueError:
@@ -189,11 +187,11 @@ class AuthoringRoutes:
         self._write_json(200, response, content_type=_DRAFT_MAPPING_MEDIA if indices is not None else "application/json")
 
     def _serve_local_workflow_validation(self):
-        payload = self._read_json_body(_LOCAL_WORKFLOW_VALIDATION_MAX_REQUEST_BYTES,
+        from ..domain.requests import VALIDATE
+        payload = self._read_json_body(VALIDATE.byte_limit,
                                        "workflow validation body is malformed", "workflow validation body is too large")
         if payload is None:
             return
-        from ..domain.requests import VALIDATE
         try:
             payload = VALIDATE.parse(payload, "workflow validation body is malformed")
         except ValueError:

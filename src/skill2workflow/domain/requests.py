@@ -9,9 +9,11 @@ from . import audit, explanation_page, mutations, operations, reviews, run_detai
 from .api import GraphDocument, RequestFields, Resume, Signal, Trigger
 from .inventory import Digest, Nonempty
 from .reviews import Yes
+from .recurring import ScheduleDefinition, SchedulePatch
 from .retention import BackupPolicy, RunRetentionPolicy
 from ..webhooks import MAX_REQUEST_BODY_BYTES
 from ..artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
+from .._skill_source import MAX_SKILL_FILE_BYTES
 from ..explain import MAX_WORKFLOW_EXPLANATION_BYTES
 from ..preflight import MAX_WORKFLOW_PREFLIGHT_BYTES, MAX_WORKFLOW_PREFLIGHT_INPUT_KEYS
 from ..triggers import MAX_IDEMPOTENCY_KEY_BYTES, MAX_TRIGGER_INPUT_BYTES, MAX_TRIGGER_RUN_REVIEW_BYTES, _IDEMPOTENCY_KEY_PATTERN
@@ -63,7 +65,7 @@ class GuardedDeprecation(WorkflowTarget):
 
 
 class NewSchedule(RequestFields):
-    schedule: dict[str, Any]
+    schedule: ScheduleDefinition
 
 
 # The scheduler checks these optional fields, including their dependencies, under
@@ -82,6 +84,11 @@ class ScheduleEdit(ScheduleRevision):
 
 
 class ScheduleUpdateRequest(ScheduleEdit, NewSchedule):
+    expected_next_run_at: Nonempty
+
+
+class SchedulePatchRequest(ScheduleEdit):
+    schedule: SchedulePatch
     expected_next_run_at: Nonempty
 
 
@@ -157,37 +164,41 @@ class RunRetentionRequest(RequestFields):
 
 
 class RequestContract:
-    def __init__(self, shape, *, body_required=True):
+    def __init__(self, shape, *, body_required=True, byte_limit=MAX_REQUEST_BODY_BYTES):
         self.adapter = TypeAdapter(shape)
         self.body_required = body_required
+        self.byte_limit = byte_limit
 
-    def parse(self, payload, message):
+    def parse(self, payload, message, *, context=None):
         try:
-            return self.adapter.validate_python(payload)
+            return self.adapter.validate_python(payload, context=context)
         except ValidationError:
             raise ValueError(message) from None
 
 
 EMPTY_OBJECT = RequestContract(RequestFields)
-COMPILE = RequestContract(SkillSource | SkillDiagnostics)
-VALIDATE = RequestContract(WorkflowToValidate)
+MAX_GRAPH_DOCUMENT_BYTES = 8 * 1024 * 1024
+COMPILE = RequestContract(SkillSource | SkillDiagnostics, byte_limit=MAX_SKILL_FILE_BYTES + 1024)
+VALIDATE = RequestContract(WorkflowToValidate, byte_limit=MAX_WORKFLOW_ARTIFACT_BYTES + 1024)
 TRIGGER = RequestContract(Trigger, body_required=False)
 LOOKUP = RequestContract(TriggerLookup)
 LEGACY_RESUME = RequestContract(LegacyResume)
 INPUT_PREFLIGHT = RequestContract(InputPreflight, body_required=False)
-DRAFT_PREFLIGHT = RequestContract(DraftInputPreflight)
-WORKSPACE_PROOF = RequestContract(WorkspaceProof)
+DRAFT_PREFLIGHT = RequestContract(DraftInputPreflight, byte_limit=MAX_WORKFLOW_ARTIFACT_BYTES + MAX_TRIGGER_INPUT_BYTES + 1024)
+WORKSPACE_PROOF = RequestContract(WorkspaceProof, byte_limit=MAX_WORKSPACE_READINESS_REQUEST_BYTES)
 DISPATCH_REVIEW = RequestContract(ReviewDispatch)
 BACKUP_POLICY = RequestContract(BackupRetentionRequest)
-RETENTION_POLICY = RequestContract(RunRetentionRequest)
+RETENTION_POLICY = RequestContract(RunRetentionRequest, byte_limit=64 * 1024)
 PUBLISH = RequestContract(PublishRequest)
 RELEASE_REVIEW = RequestContract(Publication)
 RELEASE_PREFLIGHT = RequestContract(Publication | ReleaseChecks)
 PROMOTION = RequestContract(PromoteRequest)
 DEPRECATION = RequestContract(WorkflowTarget | GuardedDeprecation)
-def progress_timestamp(value):
+
+
+def progress_timestamp(value, field="expected_next_run_at"):
     if not isinstance(value, str) or not 1 <= len(value) <= 64 or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-        raise ValueError("expected_next_run_at must be a non-empty timestamp")
+        raise ValueError(f"{field} must be a non-empty timestamp")
     return value
 
 
@@ -211,7 +222,10 @@ class OperationContract:
     conflict: str = ""
     not_found: str = "run not found"
     reject_duplicate_keys: bool = False
-    request_limit: int = MAX_REQUEST_BODY_BYTES
+
+    @property
+    def request_limit(self):
+        return self.request.byte_limit if self.request is not None else 0
 
 
 def _schedule_write(label, request, response, conflict):
@@ -230,26 +244,24 @@ OPERATIONS = {
     "run_detail": OperationContract("run detail", None, RUN_DETAIL.responses + RUN_EVENTS.responses + APPROVAL_OUTCOME.responses,
                                    RUN_DETAIL.byte_limit, reject_duplicate_keys=True),
     "workspace_readiness": OperationContract("operational readiness", WORKSPACE_PROOF, (operations.WorkspaceReadiness, operations.WorkspaceDispatchReadiness),
-                                             16 * 1024, request_limit=MAX_WORKSPACE_READINESS_REQUEST_BYTES, reject_duplicate_keys=True),
+                                             16 * 1024, reject_duplicate_keys=True),
     "all_audit_consistency": OperationContract("audit consistency", None, (audit.RunAuditReport, audit.RunAuditPage, audit.RunAuditSummary),
                                                64 * 1024, reject_duplicate_keys=True),
     "audit_consistency": OperationContract("audit consistency", None, (audit.RunAuditReport,), 64 * 1024, reject_duplicate_keys=True),
-    "draft_input_preflight": OperationContract("draft input preflight", DRAFT_PREFLIGHT, PREFLIGHT_REPORTS, MAX_WORKFLOW_PREFLIGHT_BYTES,
-                                             request_limit=MAX_WORKFLOW_ARTIFACT_BYTES + MAX_TRIGGER_INPUT_BYTES + 1024),
+    "draft_input_preflight": OperationContract("draft input preflight", DRAFT_PREFLIGHT, PREFLIGHT_REPORTS, MAX_WORKFLOW_PREFLIGHT_BYTES),
     "trigger_run_review": OperationContract("trigger run evidence", LOOKUP, (run_detail.TriggerRunReview,), MAX_TRIGGER_RUN_REVIEW_BYTES,
                                            "trigger run evidence cannot be confirmed", "bound run not found or lookup unsupported; outcome is not confirmed",
                                            reject_duplicate_keys=True),
     "recurring_schedule_create": OperationContract("recurring schedule create", RequestContract(NewSchedule), (mutations.ScheduleCreate,),
                                                    16 * 1024, conflict="recurring schedule already exists"),
     "recurring_schedule_update": _schedule_write("update", ScheduleUpdateRequest, mutations.ScheduleUpdate, "recurring schedule update precondition failed"),
-    "recurring_schedule_patch": _schedule_write("patch", ScheduleUpdateRequest | ScheduleRepair, mutations.SchedulePatch, "recurring schedule patch precondition failed"),
+    "recurring_schedule_patch": _schedule_write("patch", SchedulePatchRequest | ScheduleRepair, mutations.SchedulePatch, "recurring schedule patch precondition failed"),
     "recurring_schedule_delete": _schedule_write("delete", ScheduleDeleteRequest, mutations.ScheduleDelete, "recurring schedule deletion conflict"),
     "recurring_schedule_enable": SCHEDULE_ACTION,
     "recurring_schedule_disable": SCHEDULE_ACTION,
     "record_dispatch_review": OperationContract("recurring dispatch review", DISPATCH_REVIEW, (mutations.DispatchReview,), 16 * 1024,
                                                 "recurring dispatch review conflict", "recurring dispatch review not found"),
-    "retention_readiness": OperationContract("retention readiness", RETENTION_POLICY, (operations.RetentionReadiness,), 16 * 1024,
-                                             request_limit=64 * 1024),
+    "retention_readiness": OperationContract("retention readiness", RETENTION_POLICY, (operations.RetentionReadiness,), 16 * 1024),
     "backup_retention_plan": OperationContract("backup retention plan", BACKUP_POLICY, (operations.BackupRetentionPlan,), 16 * 1024),
     "workflow_explanation": OperationContract("workflow explanation", None, (reviews.WorkflowExplanation, explanation_page.WorkflowExplanationPage),
                                              MAX_WORKFLOW_EXPLANATION_BYTES, not_found="workflow version not found"),
@@ -275,8 +287,8 @@ REQUESTS = {
     "submit_resume": RequestContract(Resume),
     "submit_signal": RequestContract(Signal),
     "skill_compile": COMPILE,
-    "graph_import": RequestContract(GraphDocument),
-    "graph_export": RELEASE_REVIEW,
+    "graph_import": RequestContract(GraphDocument, byte_limit=MAX_GRAPH_DOCUMENT_BYTES),
+    "graph_export": RequestContract(Publication, byte_limit=MAX_GRAPH_DOCUMENT_BYTES),
     "workflow_validation": VALIDATE,
     "run_resume": LEGACY_RESUME,
     "trigger_receipt": LOOKUP,

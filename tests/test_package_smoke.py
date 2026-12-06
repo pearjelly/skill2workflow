@@ -65,6 +65,10 @@ class PackageSmokeTests(TestCase):
         self.assertEqual(run.call_args.args[0][1:],
                          [str(root / 'scripts/http_assertion_smoke.py'), '--executable', str(executable)])
         self.assertEqual(run.call_args.kwargs['cwd'], isolated)
+        with patch('scripts.package_smoke._run', return_value=json.dumps(
+                {'ok': 1, 'installed': True, 'cases_verified': 10, 'precision_refusals_verified': 3})):
+            with self.assertRaisesRegex(RuntimeError, '^installed HTTP assertion qualification failed$'):
+                package_smoke._qualify_installed_http_assertions(root, executable, isolated)
         for count in (2, 8, 10):
             with patch('scripts.package_smoke._run', return_value=json.dumps(
                     {'ok': True, 'installed': True, 'cases_verified': count})):

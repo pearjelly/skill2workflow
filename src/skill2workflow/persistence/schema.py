@@ -324,6 +324,7 @@ def reference_columns():
             install(db, group)
         return {name: frozenset(column_names(db, name)) for name in table_names(db)}
 
+
 def projection_upsert(table, key, fields, *, values=None, updates=None):
     """Compile a named row projection for both SQL engines from trusted schema fields."""
     fields = (key, *fields)

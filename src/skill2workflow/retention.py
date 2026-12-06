@@ -173,7 +173,7 @@ def apply_state_retention(
     normalized = normalize_retention_policy(policy)
     inspect_state_retention(source, normalized, now_epoch=now_epoch)
     output = new_output_path(output_dir, "retention output directory")
-    if _is_within(output, source):
+    if output.is_relative_to(source):
         raise ValueError("retention output directory must be outside the source state")
 
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -438,11 +438,3 @@ def _existing_directory(path: Path, label: str) -> Path:
     if value.is_symlink() or not value.exists() or not value.is_dir():
         raise ValueError(f"{label} must be an existing non-symlink directory")
     return value.resolve()
-
-
-def _is_within(path: Path, parent: Path) -> bool:
-    try:
-        path.relative_to(parent)
-        return True
-    except ValueError:
-        return False

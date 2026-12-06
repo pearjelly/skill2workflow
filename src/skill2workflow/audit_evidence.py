@@ -10,6 +10,7 @@ from typing import Dict
 
 from .state_layout import VERSIONED_LAYOUTS, runtime_database
 from ._sqlite_access import sqlite_connection
+from ._json_values import is_sha256
 from .private_json import (
     ensure_private_directory_anchored,
     read_json_anchored,
@@ -235,7 +236,7 @@ def _valid_integrity(value: object) -> bool:
         or not isinstance(digest, str)
     ):
         return False
-    return (count == 0 and digest == "") or (count > 0 and _hex_digest(digest))
+    return (count == 0 and digest == "") or (count > 0 and is_sha256(digest))
 
 
 def _valid_page(value: object) -> bool:
@@ -328,7 +329,3 @@ def _valid_window(window: Dict[str, object], returned: int) -> bool:
 def _non_negative_integer(value: object) -> bool:
     return ((isinstance(value, int) and not isinstance(value, bool) and value >= 0)
             or (isinstance(value, _LargeEvidenceInteger) and not value.negative))
-
-
-def _hex_digest(value: str) -> bool:
-    return len(value) == 64 and all(character in "0123456789abcdef" for character in value)

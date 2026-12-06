@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import stat
 from pathlib import Path
 
-from .security.safe_io import read_stable_regular_file
-from ._json_values import encode_finite_json
+from .security.safe_io import path_has_symlink_component, read_stable_regular_file
+from ._json_values import canonical_json_checksum, encode_finite_json, is_sha256
 
 
 MAX_WORKFLOW_ARTIFACT_BYTES = 2 * 1024 * 1024
@@ -20,8 +21,7 @@ class WorkflowCandidateMismatch(ValueError):
 
 
 def validate_expected_candidate_checksum(value: object) -> str:
-    if (not isinstance(value, str) or len(value) != 64
-            or any(char not in "0123456789abcdef" for char in value)):
+    if not is_sha256(value):
         raise ValueError("expected candidate checksum must be a lowercase SHA-256 hex digest")
     return value
 
@@ -59,3 +59,25 @@ def publication_candidate_checksum(workflow: dict) -> str:
         raise ValueError("workflow.workflow must be an object")
     candidate = {**workflow, "workflow": {**metadata, "status": "published"}}
     return workflow_content_checksum(candidate)
+
+
+def workflow_artifact_issue(state_dir: Path, path: Path, checksum: str):
+    if path_has_symlink_component(state_dir, path):
+        return "unsafe_artifact"
+    try:
+        details = path.lstat()
+    except FileNotFoundError:
+        return "missing"
+    except (OSError, ValueError):
+        return "unsafe_artifact"
+    if not stat.S_ISREG(details.st_mode):
+        return "unsafe_artifact"
+    if details.st_size > MAX_WORKFLOW_ARTIFACT_BYTES:
+        return "oversized"
+    try:
+        workflow = read_workflow_artifact(path)
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        return "invalid_json"
+    if not checksum or canonical_json_checksum(workflow) != checksum:
+        return "checksum_mismatch"
+    return None

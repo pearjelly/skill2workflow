@@ -522,6 +522,20 @@ class RecurringSchedulePersistenceTests(TestCase):
         self.assertEqual(stored, reloaded_schedule)
         self.assertEqual(dispatches, [])
 
+    def test_edit_rejects_definition_borrowed_from_another_schedule_without_mutating_either(self):
+        with TemporaryDirectory() as tmp:
+            store = RecurringScheduleStore(Path(tmp))
+            for key in ("first", "second"):
+                store.add(_recurring_definition(extra_schedule={"id": key}))
+            with closing(sqlite3.connect(store.db_path)) as db, db:
+                db.execute("update recurring_schedules set definition_json=(select definition_json from "
+                           "recurring_schedules where schedule_id='second') where schedule_id='first'")
+                db.commit()
+                before = list(db.iterdump())
+                with self.assertRaisesRegex(ValueError, "identity"):
+                    store.set_enabled("first", False)
+                self.assertEqual(list(db.iterdump()), before)
+
     def test_sqlite_store_streams_bounded_schedule_inventory(self):
         with TemporaryDirectory() as tmp:
             store = RecurringScheduleStore(Path(tmp))

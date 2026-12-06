@@ -13,6 +13,7 @@ from .job_store import SQLiteJobQueue, _encode
 from ..api.tracing import job_identity, worker_span
 from ..api.identity import bound_identity, current_identity
 from ..control_plane import LocalControlPlane, last_recorded_approval
+from ..domain.dsl import MAX_DAG_CONCURRENCY
 from ..storage import ExecutionFencedError
 from ..triggers import normalize_trigger_request, trigger_request_fingerprint
 
@@ -73,6 +74,7 @@ class WorkerPool:
         self.guard_factory = guard_factory
         self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="job-admission")
         self._execution = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="workflow-execution")
+        self._branches = ThreadPoolExecutor(max_workers=max(MAX_DAG_CONCURRENCY, workers), thread_name_prefix="workflow-branch")
         self._wake = asyncio.Event()
         self._waiters = {}
         self._pump = None
@@ -113,6 +115,7 @@ class WorkerPool:
                 await batch.task
         self._io.shutdown()
         self._execution.shutdown()
+        self._branches.shutdown()
         self.queue.close()
 
     def _enqueue_trigger(self, request, identity):
@@ -318,7 +321,7 @@ class WorkerPool:
         from .checkpoints import job_scope
         identity = dict(payload.pop("_identity", {}))
         parent = identity.pop("traceparent", None)
-        with bound_identity(**identity), worker_span(job["operation"], parent), job_scope(job["job_id"]):
+        with bound_identity(**identity), worker_span(job["operation"], parent), job_scope(job["job_id"], self._branches):
             return self._execute_bound(job, payload)
 
     def _execute_bound(self, job, payload):

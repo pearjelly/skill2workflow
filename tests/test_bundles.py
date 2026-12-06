@@ -119,6 +119,22 @@ class WorkflowBundleTests(TestCase):
         self.assertEqual(report["errors"], [{"code": "local_source_path", "path": "$.workflow"}])
         self.assertNotIn("Users", json.dumps(report))
 
+    def test_verification_requires_a_numeric_finding_count_in_the_manifest(self):
+        with TemporaryDirectory() as temporary:
+            bundle = Path(temporary) / "workflow.s2w"
+            create_workflow_bundle(json.loads(FIXTURE.read_bytes()), bundle)
+            with zipfile.ZipFile(bundle) as archive:
+                workflow = archive.read("workflow.json")
+                manifest = json.loads(archive.read("manifest.json"))
+            manifest["secret_hygiene"]["findings"] = False
+            with zipfile.ZipFile(bundle, "w") as archive:
+                archive.writestr("workflow.json", workflow)
+                archive.writestr("manifest.json", json.dumps(manifest))
+            self.assertEqual(verify_workflow_bundle(bundle)["errors"],
+                             [{"code": "manifest_secret_hygiene", "path": "$.manifest.secret_hygiene"}])
+            with self.assertRaisesRegex(ValueError, "verification failed"):
+                load_verified_workflow_bundle(bundle)
+
     def test_verify_rejects_unexpected_members(self):
         with TemporaryDirectory() as temporary:
             bundle = Path(temporary) / "bad.s2w"

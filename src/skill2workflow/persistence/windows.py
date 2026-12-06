@@ -2,6 +2,11 @@
 from contextlib import contextmanager
 
 
+def validate_limit(value, maximum, label, *, through="through"):
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
+        raise ValueError(f"{label} must be an integer from 1 {through} {maximum}")
+
+
 @contextmanager
 def read_snapshot(connection):
     """Keep a multi-query read consistent and preserve an enclosing transaction."""

@@ -11,6 +11,7 @@ from skill2workflow.api.__main__ import openapi_bytes
 from scripts.response_schemas import responses
 from skill2workflow.domain.schema import workflow_schema
 from skill2workflow.domain.config import ServiceDocument
+from skill2workflow.domain.recurring import IntervalDefinition, CalendarDefinition
 from skill2workflow.domain.backup import BackupManifest
 from skill2workflow.example_skills import EXAMPLE_WORKFLOW_NAMES
 from skill2workflow.state_layout import MARKER
@@ -39,6 +40,21 @@ def retention_schemas():
         if policy is BackupPolicy:
             title = "local " + title
         schemas[filename] = standalone(schema, filename, f"skill2workflow {title}")
+    return schemas
+
+
+def recurring_schedule_schemas():
+    """Keep the published inline schedule and trigger fragments and their version-specific fields."""
+    schemas = {}
+    for shape, title in ((IntervalDefinition, "recurring"), (CalendarDefinition, "calendar")):
+        schema = TypeAdapter(shape).json_schema()
+        definitions = schema.pop("$defs")
+        fields = schema["properties"]
+        for name in ("schedule", "trigger"):
+            fields[name] = definitions[fields[name]["$ref"].rsplit("/", 1)[1]]
+        version = fields["schema_version"]["const"].removeprefix("skill2workflow-schedule-")
+        filename = f"recurring-schedule-{version}.schema.json"
+        schemas[filename] = standalone(schema, filename, f"skill2workflow durable {title} schedule")
     return schemas
 
 
@@ -88,6 +104,7 @@ def main():
         return 0
     schemas = responses()
     schemas.update(retention_schemas())
+    schemas.update(recurring_schedule_schemas())
     schemas["state-backup-manifest-0.1.0.schema.json"] = backup_schema()
     marker_name = "state-layout-marker-0.1.0.schema.json"
     schemas[marker_name] = standalone(MARKER.json_schema(), marker_name, "skill2workflow SQLite state layout marker")
