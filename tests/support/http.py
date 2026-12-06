@@ -48,9 +48,9 @@ def recorded_action_posts(*, status=200):
 
 class BlockingConnectorPeer(LoopbackServer):
     """Hold a real GET until the test releases the in-flight connector request."""
-    def __init__(self, response=b'{"ok":true}'):
+    def __init__(self, response=b'{"ok":true}', *, threaded=False):
         self.entered, self.release = Event(), Event()
-        super().__init__(_BlockedGET, entered=self.entered, release=self.release, response=response)
+        super().__init__(_BlockedGET, entered=self.entered, release=self.release, response=response, threaded=threaded)
 
     def close(self):
         self.release.set()

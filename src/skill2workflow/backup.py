@@ -78,12 +78,13 @@ _BACKUP_TABLES = {
     "runs.sqlite3": (
         {"runs", "run_events"},
         {"trigger_run_bindings", "run_deadline_index", "run_cancellations", "run_executions", "run_summaries",
-         "run_workflow_documents", "run_checkpoint_workflows", "run_checkpoint_changes", "worker_jobs", "run_timers"},
+         "run_workflow_documents", "run_checkpoint_workflows", "run_checkpoint_changes", "worker_jobs", "run_timers",
+         "run_projection_revisions"},
     ),
     "scheduler.sqlite3": (
         {"recurring_schedules", "schedule_dispatches", "scheduler_leases"},
         {"dispatch_trigger_bindings", "recurring_schedule_revisions", "recurring_schedule_update_receipts",
-         "recurring_schedule_summaries"},
+         "recurring_schedule_summaries", "schedule_jobs"},
     ),
 }
 

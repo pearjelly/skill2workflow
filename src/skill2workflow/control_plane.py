@@ -722,6 +722,10 @@ class LocalControlPlane:
 
     def _audit_gate_checkpoint(self, db, state, first, *, child=False):
         """Project a gate transition in its run transaction, preserving descendant audit order."""
+        with self.store.join_checkpoint(db):
+            self._append_audit_batch(self._checkpoint_audit_events(state, first, child=child))
+
+    def _checkpoint_audit_events(self, state, first, *, child):
         scope = _run_audit_scope(state, state["workflow_id"], state["workflow_version"])
         fresh = state["events"][first:]
         runtime = self._runtime_audit_events(state, scope["workflow_id"], scope["workflow_version"],
@@ -737,8 +741,26 @@ class LocalControlPlane:
                 events.append({**scope, "type": "run_" + status, "timestamp": last["timestamp"]})
             elif not child and (last["type"] in _SETTLED_GATE_EVENTS or status == "failed"):
                 events.append(_terminal_audit_event(scope, state, last["timestamp"]))
-        with self.store.join_checkpoint(db):
-            self._append_audit_batch(events)
+        return events
+
+    def _wake_persisted_timer(self, run_id, sequence):
+        if sequence >= 0:
+            return self.executor.wake_timer(run_id, sequence)
+        if self._unified:
+            # A hidden branch may settle without changing the visible parent gate.
+            with observe_run_checkpoints(run_id, self._audit_gate_checkpoint, descendants=self._audit_child_checkpoint):
+                return self.executor.wake_timer(run_id, sequence)
+        deferred = []
+
+        def collect(_db, state, first):
+            deferred.extend(self._checkpoint_audit_events(state, first, child=True))
+
+        # Historical split stores cannot append control evidence in the run transaction.
+        with observe_run_checkpoints(run_id, lambda *_: None, descendants=collect):
+            state = self.executor.wake_timer(run_id, sequence)
+        if deferred:
+            self.store.append_audit_batch_if_missing(deferred, write_guard=self.executor._current_execution_guard())
+        return state
 
     def audit_continuation(self, state):
         """Backfill durable execution evidence after a signal, timer, or checkpoint continuation."""

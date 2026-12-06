@@ -20,6 +20,13 @@ def job_scope(job_id, workers):
         active_job.reset(token)
 
 
+def scheduled_timer(execution):
+    """Return the next timer an execution can deliver independently of its public wait."""
+    background = execution.get("group", {}).get("timer")
+    wait = execution.get("wait", {})
+    return background or (wait if wait.get("kind") == "timer" else None)
+
+
 def child_ids(state):
     execution = state["execution"]
     yield from execution.get("group", {}).get("children", [])

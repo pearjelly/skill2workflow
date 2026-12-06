@@ -14,6 +14,13 @@ from skill2workflow.triggers import TriggerIdempotencyError
 
 @skipUnless(os.environ.get("HALFBEAK_TEST_POSTGRES_DSN"), "requires a disposable PostgreSQL database")
 class PostgresJobsTests(TestCase):
+    def test_idle_deadline_sweep_does_not_contend_for_the_workspace_writer(self):
+        from tests.test_control_plane import check_deadline_sweep_without_idle_writer
+        from tests.test_cron_replace_failover import _dispatcher
+
+        with TemporaryDirectory() as tmp, _dispatcher(Path(tmp), uuid.uuid4().hex, cleanup=True) as owner:
+            check_deadline_sweep_without_idle_writer(self, owner.control_plane)
+
     def test_bounded_operator_snapshots_match_sqlite_and_own_their_overlays(self):
         import json
         import psycopg
@@ -326,6 +333,51 @@ class PostgresJobsTests(TestCase):
                 with psycopg.connect(dsn) as db:
                     for schema in {b.namespace for b in backends}:
                         db.execute(f"drop schema {schema} cascade")
+
+    def test_replica_runs_queued_background_timer_without_changing_the_approval(self):
+        import asyncio
+        import psycopg
+        from contextlib import closing
+        from skill2workflow.engine.signals import current_approval
+        from skill2workflow.engine.worker_pool import WorkerPool
+        from tests.test_dag_runner import mixed_timer_dag
+
+        dsn, name = os.environ["HALFBEAK_TEST_POSTGRES_DSN"], uuid.uuid4().hex
+
+        async def run_timer(replica, root, child, gate):
+            pool = WorkerPool(replica, workers=2, lease_seconds=3)
+            await pool.start()
+            try:
+                for _ in range(100):
+                    if replica.get_run(child)["status"] == "completed":
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertEqual(replica.get_run(child)["status"], "completed")
+                self.assertEqual(current_approval(replica.executor.store, root).gate, gate)
+                job = await pool.submit_resume(root, True, gate.expected_waiting_sequence,
+                                               form={"memo": "original form"}, actor_id="operator")
+                self.assertEqual((await pool.wait(job["job_id"], 3000))["status"], "succeeded")
+                self.assertEqual(replica.get_run(root)["status"], "completed")
+                self.assertEqual(replica.verify_audit_integrity()["status"], "valid")
+                self.assertEqual(replica.inspect_run_audit(summary_only=True)["status"], "clean")
+            finally:
+                await pool.close()
+
+        with TemporaryDirectory() as tmp, closing(PostgresBackend(dsn, workspace=name)) as first:
+            try:
+                folder = Path(tmp)
+                control = LocalControlPlane(folder / "first", storage=first, execution_owner="first")
+                control.publish_workflow(mixed_timer_dag())
+                state = control.run_published_workflow("fan", "1")
+                root = state["run_id"]
+                child = state["execution"]["group"]["children"][1]
+                gate = current_approval(control.executor.store, root).gate
+                with closing(PostgresBackend(dsn, workspace=name)) as second:
+                    replica = LocalControlPlane(folder / "second", storage=second, execution_owner="second")
+                    asyncio.run(run_timer(replica, root, child, gate))
+            finally:
+                with psycopg.connect(dsn) as db:
+                    db.execute(f"drop schema {first.namespace} cascade")
 
     def test_durable_control_and_run_across_separate_service_hosts(self):
         import psycopg

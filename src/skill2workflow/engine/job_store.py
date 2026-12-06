@@ -13,11 +13,12 @@ from ..triggers import TriggerIdempotencyError
 
 
 _PUBLIC = "job_id, run_id, operation, status, result_json, error_json"
-# Distinct actors may enqueue votes together. Process them in admission order
-# so a parent execution ticket held by the first vote cannot fence the next.
-CLAIMABLE = """j.status='queued' and (j.operation!='resume' or not exists (
-    select 1 from worker_jobs earlier where earlier.run_id=j.run_id and earlier.operation='resume'
-    and earlier.status in ('queued','leased','running') and earlier.{position}<j.{position}))"""
+# Votes, signals and timers share the waiting run's execution ticket. An explicit
+# recovery instead claims an interrupted checkpoint after the old owner is fenced.
+_CONTINUATIONS = "('resume','signal','timer')"
+CLAIMABLE = f"""j.status='queued' and (j.operation not in {_CONTINUATIONS} or not exists (
+    select 1 from worker_jobs earlier where earlier.run_id=j.run_id and earlier.operation in {_CONTINUATIONS}
+    and earlier.status in ('queued','leased','running') and earlier.{{position}}<j.{{position}}))"""
 
 
 def _encode(value):

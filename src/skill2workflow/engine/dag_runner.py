@@ -12,6 +12,7 @@ from ..domain.graph import child_routes
 from ..domain.expr import condition_matches
 from ..domain.pointers import lookup, tokens
 from ..storage import ExecutionFencedError
+from .checkpoints import scheduled_timer
 
 GROUPS = {"parallel", "for_each", "sub_workflow"}
 
@@ -112,7 +113,7 @@ def fail(executor, state, code):
     return executor._fail_run(state, state["current_node"], code, code.replace("_", " "))
 
 
-def execute_group(executor, state, node):
+def execute_group(executor, state, node, *, keep_wait=False):
     key, kind = node["id"], node["type"]
     cursor = state["execution"]
     if cursor.get("depth", 0) >= 16:
@@ -204,25 +205,10 @@ def execute_group(executor, state, node):
         else:
             return fail(executor, state, "dag_child_failed")
     elif waiting_children := [child for child in children if child["status"] == "waiting"]:
-        # Only the parent owns a queued timer. Arm the earliest deadline when
-        # every suspended branch has one. Human and signal waits keep their order.
-        waiting = waiting_children[0]
-        if len(waiting_children) > 1 and all(
-            child["execution"].get("wait", {}).get("kind") == "timer" for child in waiting_children
-        ):
-            waiting = min(waiting_children, key=lambda child: child["execution"]["wait"]["due_at"])
-        frame["waiting_child"] = waiting["run_id"]
         state["status"] = "waiting"
-        child_wait = waiting["execution"].get("wait")
-        if child_wait:
-            wait = {**child_wait, "child_run_id": waiting["run_id"], "child_sequence": child_wait["sequence"],
-                    "sequence": len(state["events"]) + 1}
-            cursor["wait"] = wait
-            executor._event(state, "child_waiting", key, wait)
-        else:
-            from ..control_plane import _current_waiting_sequence
-            frame["waiting_sequence"] = _current_waiting_sequence(waiting)
-            executor._event(state, "human_gate_waiting", key, {"child_run_id": waiting["run_id"]})
+        if not keep_wait or not _same_group_wait(state, waiting_children):
+            _publish_group_wait(executor, state, waiting_children)
+        refresh_group_timer(state, waiting_children)
         executor._save(state)
         return state
     elif any(child["status"] != "completed" for child in children):
@@ -237,8 +223,64 @@ def execute_group(executor, state, node):
     state["node_results"][key] = {"status": "completed" if label == "next" else "failed", "execution": "enforced",
                                   "output": results, "child_run_ids": frame["children"], "timestamp": executor._now()}
     del cursor["group"]
+    cursor.pop("wait", None)
     executor._event(state, "node_completed" if label == "next" else "node_failed", key)
     if not executor._transition(state, target, label):
         return state
     executor._save(state)
     return None
+
+
+def _same_group_wait(state, children):
+    from ..control_plane import _current_waiting_sequence
+    execution = state["execution"]
+    frame = execution["group"]
+    previous = execution.get("wait")
+    for child in children:
+        if child["run_id"] == frame.get("waiting_child"):
+            child_wait = child["execution"].get("wait", {})
+            if previous is not None:
+                return child_wait.get("sequence") == previous["child_sequence"]
+            return not child_wait and _current_waiting_sequence(child) == frame.get("waiting_sequence")
+    return False
+
+
+def _publish_group_wait(executor, state, children):
+    from ..control_plane import _current_waiting_sequence
+    node_id = state["current_node"]
+    execution = state["execution"]
+    frame = execution["group"]
+    waiting = children[0]
+    if all(child["execution"].get("wait", {}).get("kind") == "timer" for child in children):
+        waiting = min(children, key=lambda child: child["execution"]["wait"]["due_at"])
+    frame["waiting_child"] = waiting["run_id"]
+    if child_wait := waiting["execution"].get("wait"):
+        frame.pop("waiting_sequence", None)
+        wait = {**child_wait, "child_run_id": waiting["run_id"], "child_sequence": child_wait["sequence"],
+                "sequence": len(state["events"]) + 1}
+        execution["wait"] = wait
+        executor._event(state, "child_waiting", node_id, wait)
+    else:
+        execution.pop("wait", None)
+        frame["waiting_sequence"] = _current_waiting_sequence(waiting)
+        executor._event(state, "human_gate_waiting", node_id, {"child_run_id": waiting["run_id"]})
+
+
+def refresh_group_timer(state, children):
+    """Track one earliest descendant timer while keeping the operator's current visit."""
+    execution = state["execution"]
+    frame = execution["group"]
+    visible = execution.get("wait", {})
+    timers = ((child["run_id"], timer) for child in children if (timer := scheduled_timer(child["execution"])))
+    child_id, timer = min(timers, key=lambda entry: entry[1]["due_at"], default=(None, None))
+    if timer is None or (visible.get("kind") == "timer" and visible["due_at"] <= timer["due_at"]):
+        frame.pop("timer", None)
+        return
+    target = {"child_run_id": child_id, "child_sequence": timer["sequence"], "due_at": timer["due_at"]}
+    armed = frame.get("timer", {})
+    if any(armed.get(key) != value for key, value in target.items()):
+        # Internal Timer jobs may share the root with a public gate or signal.
+        # A negative sequence never collides with a public event ordinal.
+        sequence = execution.get("background_timer_sequence", 0) - 1
+        execution["background_timer_sequence"] = sequence
+        frame["timer"] = {**target, "kind": "timer", "sequence": sequence}

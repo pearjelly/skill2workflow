@@ -58,7 +58,7 @@ class _AdmissionBatch:
 class WorkerPool:
     """One workspace's durable command processor, owned by the ASGI lifespan."""
 
-    def __init__(self, control, *, workers=16, lease_seconds=30, guard_factory=None, queue=None):
+    def __init__(self, control, *, workers=16, lease_seconds=30, guard_factory=None, queue=None, scheduler=None):
         if type(workers) is not int or workers < 1 or lease_seconds < 1 or control.storage not in ("sqlite", "postgres"):
             raise ValueError("workers require relational storage, positive concurrency and a positive lease")
         self.owner = "worker_" + uuid.uuid4().hex
@@ -69,6 +69,9 @@ class WorkerPool:
         self.control = control
         self.queue = queue if queue is not None else (control.backend.job_queue() if control.storage == "postgres"
                                                       else SQLiteJobQueue(control.executor.store.db_path))
+        self.scheduler = scheduler
+        self._scheduled_work = False
+        self._schedule_took_last_slot = False
         self.workers = workers
         self.lease_seconds = lease_seconds
         self.guard_factory = guard_factory
@@ -95,7 +98,14 @@ class WorkerPool:
             if hasattr(self.queue, "watch"):
                 loop = asyncio.get_running_loop()
                 self.queue.watch(lambda payload: loop.call_soon_threadsafe(self._notify, payload))
+            if self.scheduler is not None:
+                loop = asyncio.get_running_loop()
+                self.scheduler.set_worker_wakeup(lambda: loop.call_soon_threadsafe(self._notify_schedules))
             self._pump = asyncio.create_task(self._dispatch())
+
+    def _notify_schedules(self):
+        self._scheduled_work = True
+        self._wake.set()
 
     def _notify(self, payload):
         if payload == "work":
@@ -108,6 +118,8 @@ class WorkerPool:
         if self._closing:
             return
         self._closing = True
+        if self.scheduler is not None:
+            self.scheduler.set_worker_wakeup(None)
         self._wake.set()
         if self._pump is not None:
             await self._pump
@@ -275,15 +287,29 @@ class WorkerPool:
             self._wake.clear()
             try:
                 if loop.time() >= heartbeat:
-                    await self._db(self.queue.maintain, self.owner, self.lease_seconds, tuple(self._active.values()))
+                    await self._db(self.queue.maintain, self.owner, self.lease_seconds, tuple(key for key in self._active.values() if key is not None))
                     heartbeat = loop.time() + self.lease_seconds / 3
                 due = await self._db(self.queue.admit_timers) if not self._closing else None
                 capacity = self.workers - len(self._active)
-                if capacity and not self._closing:
-                    for job in await self._db(self.queue.claim, self.owner, capacity, self.lease_seconds):
-                        task = asyncio.create_task(self._work(job))
-                        self._active[task] = job["job_id"]
+                if capacity == 1 and not self._closing and self._scheduled_work and self._schedule_took_last_slot:
+                    # Alternate the final slot when both backlogs remain nonempty.
+                    capacity -= await self._start_commands(1)
+                    self._schedule_took_last_slot = False
+                if capacity and not self._closing and self._scheduled_work:
+                    # Share the same execution budget as HTTP commands. Ordinary arrivals do not probe schedules.
+                    self._scheduled_work = False
+                    limit = (capacity + 1) // 2
+                    jobs = await self._db(self.scheduler.take_jobs, limit)
+                    for generation, job in jobs:
+                        task = loop.run_in_executor(self._execution, self._execute_schedule, generation, job)
+                        self._active[task] = None
                         task.add_done_callback(self._finished)
+                    capacity -= len(jobs)
+                    self._schedule_took_last_slot = bool(jobs) and capacity == 0
+                    if len(jobs) == limit:
+                        self._notify_schedules()
+                if capacity and not self._closing:
+                    await self._start_commands(capacity)
             except Exception as error:
                 if not self.queue.transient_dispatch_error(error):
                     raise
@@ -301,8 +327,25 @@ class WorkerPool:
             except asyncio.TimeoutError:
                 pass
 
+    async def _start_commands(self, capacity):
+        jobs = await self._db(self.queue.claim, self.owner, capacity, self.lease_seconds)
+        for job in jobs:
+            task = asyncio.create_task(self._work(job))
+            self._active[task] = job["job_id"]
+            task.add_done_callback(self._finished)
+        return len(jobs)
+
+    def _execute_schedule(self, generation, job):
+        from .checkpoints import job_scope
+        # Scheduled runs are fenced and recovered by the scheduler lease. Only
+        # worker_jobs IDs can participate in the separate command lease recovery.
+        with job_scope("", self._branches):
+            self.scheduler.execute_job(generation, job)
+
     def _finished(self, task):
-        del self._active[task]
+        if self._active.pop(task) is None:
+            # Settling this occurrence can release its next forbid/replace job.
+            self._scheduled_work = True
         self._wake.set()
 
     async def _work(self, job):
@@ -352,7 +395,7 @@ class WorkerPool:
                 if job["operation"] == "signal":
                     state = executor.deliver_signal(run_id, **payload)
                 elif job["operation"] == "timer":
-                    state = executor.wake_timer(run_id, payload["sequence"])
+                    state = self.control._wake_persisted_timer(run_id, payload["sequence"])
                 else:
                     state = executor.resume_from_checkpoint(run_id)
                 self.control.audit_continuation(state)

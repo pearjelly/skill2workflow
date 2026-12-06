@@ -378,6 +378,7 @@ class RuntimeService:
             connector_runtime=self.connector_runtime,
             telemetry=self.telemetry,
             recurring_dispatch_enabled=config.recurring_dispatch_enabled,
+            queued=True,
             storage=self.backend or config.storage,
         )
         # HTTP, queued and scheduled work use the same owner. Request-specific
@@ -533,12 +534,15 @@ class ServiceScheduleLoop:
         connector_runtime=None,
         *,
         recurring_dispatch_enabled: bool = True,
+        queued: bool = False,
         storage="sqlite",
     ):
         self.distributed = getattr(storage, "name", None) == "postgres"
         if type(recurring_dispatch_enabled) is not bool:
             raise ValueError("recurring dispatch setting must be a boolean")
         self._recurring_dispatch_enabled = recurring_dispatch_enabled
+        self._queued = queued
+        self._wake_workers = None
         self.dispatcher = RecurringScheduleDispatcher(
             state_dir,
             credential_provider=credential_provider,
@@ -710,27 +714,18 @@ class ServiceScheduleLoop:
                     generation = self._recovery_generation
                 delay = None
                 if self._admit_scheduler_work(generation):
-                    tracked_dispatch = False
-                    if self.telemetry is not None:
-                        try:
-                            tracked_dispatch = self.telemetry.begin_scheduler_dispatch()
-                        except Exception:
-                            # Operational metrics are best-effort and must not
-                            # change recurring-trigger execution semantics.
-                            tracked_dispatch = False
-                    try:
-                        self.dispatcher.dispatch_due(
-                            datetime.now(timezone.utc).isoformat(),
-                            max_items=MAX_SERVICE_SCHEDULER_BATCH,
-                            admit_trigger=lambda generation=generation: self._admit_scheduler_work(generation),
-                            claim_guard=lambda generation=generation: self._require_dispatch_generation(generation),
-                        )
-                    finally:
-                        if self.telemetry is not None:
-                            try:
-                                self.telemetry.end_scheduler_dispatch(tracked_dispatch)
-                            except Exception:
-                                pass
+                    with self._track_dispatch():
+                        now = datetime.now(timezone.utc).isoformat()
+
+                        def claim_guard(generation=generation):
+                            self._require_dispatch_generation(generation)
+                        if self._queued:
+                            if self.dispatcher.enqueue_due(now, max_items=MAX_SERVICE_SCHEDULER_BATCH, claim_guard=claim_guard):
+                                self._notify_workers()
+                        else:
+                            self.dispatcher.dispatch_due(now, max_items=MAX_SERVICE_SCHEDULER_BATCH,
+                                admit_trigger=lambda generation=generation: self._admit_scheduler_work(generation),
+                                claim_guard=claim_guard)
                     next_at = self.dispatcher.store.next_enabled_at()
                     if next_at is not None:
                         delay = min(threading.TIMEOUT_MAX, max(0.0, next_at - time.time()))
@@ -740,6 +735,56 @@ class ServiceScheduleLoop:
                 self._record_failure(error)
                 delay = None
             wake.wait(delay)
+
+    @contextmanager
+    def _track_dispatch(self):
+        tracked = False
+        if self.telemetry is not None:
+            with suppress(Exception):
+                tracked = self.telemetry.begin_scheduler_dispatch()
+        try:
+            yield
+        finally:
+            if self.telemetry is not None:
+                with suppress(Exception):
+                    self.telemetry.end_scheduler_dispatch(tracked)
+
+    def set_worker_wakeup(self, wake):
+        with self._dispatch_gate_lock:
+            self._wake_workers = wake
+            if wake is not None:
+                wake()  # Durable jobs may predate this worker lifespan.
+
+    def _notify_workers(self):
+        with self._dispatch_gate_lock:
+            if self._wake_workers is not None:
+                self._wake_workers()
+
+    def take_jobs(self, limit):
+        with self._dispatch_gate_lock:
+            generation = self._recovery_generation
+        if not self._admit_dispatch() or not self._admit_scheduler_work(generation):
+            return []
+        try:
+            jobs = self.dispatcher.take_jobs(limit, lambda: self._require_dispatch_generation(generation))
+            return [(generation, job) for job in jobs]
+        except SchedulerLeaseError:
+            return []
+        except Exception as error:
+            self._record_failure(error)
+            return []
+
+    def execute_job(self, generation, job):
+        claim, fingerprint, policy = job
+        try:
+            if not self._admit_scheduler_work(generation):
+                self.dispatcher._finish_claim(claim, "uncertain", error_type="DispatchNotAdmitted")
+                return
+            guard = self._scheduler_run_write_guard(generation)
+            with self._track_dispatch(), self.dispatcher.control_plane.executor.bind_execution_guard(guard):
+                self.dispatcher.execute_claim(claim, fingerprint, policy, lambda: self._admit_scheduler_work(generation))
+        except Exception as error:
+            self._record_failure(error)
 
     def _poll_deadlines(self) -> None:
         while not self._dispatch_stop.is_set():
@@ -765,6 +810,7 @@ class ServiceScheduleLoop:
                 self._recovery_generation += 1
                 self._recovery_complete.set()
                 self.dispatcher.store.changed.set()
+                self._notify_workers()  # A previous leader may already have advanced every due cursor.
 
     def _admit_scheduler_work(self, generation: int) -> bool:
         """Check lease and recovery before admitting scheduled work."""

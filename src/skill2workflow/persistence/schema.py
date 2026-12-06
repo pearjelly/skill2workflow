@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS run_timers (
     run_id text primary key references runs(run_id) on delete cascade,
     sequence integer not null, due_at {real} not null, identity_json text not null);
 CREATE INDEX IF NOT EXISTS run_timers_due on run_timers(due_at,run_id);
+CREATE TABLE IF NOT EXISTS run_projection_revisions (projection text primary key);
 CREATE INDEX IF NOT EXISTS runs_updated_run_id on runs(updated_at desc, run_id desc);
 CREATE INDEX IF NOT EXISTS runs_status_run_id on runs(status, run_id);
 CREATE TABLE IF NOT EXISTS trigger_run_bindings (
@@ -221,6 +222,11 @@ CREATE TABLE IF NOT EXISTS dispatch_trigger_bindings (
     workflow_id text not null,
     request_fingerprint text not null,
     foreign key (dispatch_id) references schedule_dispatches(dispatch_id) on delete cascade
+);
+CREATE TABLE IF NOT EXISTS schedule_jobs (
+    dispatch_id text primary key references dispatch_trigger_bindings(dispatch_id) on delete cascade,
+    concurrency_policy text not null check (concurrency_policy in ('allow','forbid','replace')),
+    started integer not null default 0 check (started in (0,1))
 );
 CREATE TABLE IF NOT EXISTS schedule_dead_letter_acks (dispatch_id text primary key references schedule_dispatches(dispatch_id) on delete cascade, acknowledged_at text not null);
 CREATE INDEX IF NOT EXISTS dispatch_status_idx on schedule_dispatches(status);

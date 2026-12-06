@@ -2,8 +2,8 @@
 
 import json
 
-from ..storage import (_cancel_state, _decode_sqlite_run_state, _interrupt_state, _upsert_sqlite_state)
-from .checkpoints import child_ids, replayable
+from ..storage import (_cancel_state, _decode_sqlite_run_state, _interrupt_state, _read_checkpoint, _upsert_sqlite_state)
+from .checkpoints import child_ids, replayable, scheduled_timer
 
 
 def _fence_tree(db, run_id, job_id):
@@ -33,6 +33,38 @@ def _fence_tree(db, run_id, job_id):
     return state
 
 
+def _unconsumed_timer(db, run_id, sequence):
+    """Prove each visit, down to the actual timer, while holding the workspace writer."""
+    parent = None
+    for _ in range(17):  # A group can create children up to depth 16.
+        if type(sequence) is not int or sequence == 0:
+            return False
+        busy = db.execute("""select 1 from run_executions where run_id=? and status!='released'
+                             union all select 1 from run_cancellations where run_id=?""", (run_id, run_id)).fetchone()
+        if busy:
+            return False
+        try:
+            state = _read_checkpoint(db, run_id)
+            execution = state["execution"]
+            wait = scheduled_timer(execution)
+            if (state["status"] != "waiting" or execution.get("parent_run_id") != parent or not wait
+                    or wait.get("kind") != "timer" or wait.get("sequence") != sequence):
+                return False
+            child = wait.get("child_run_id")
+            if child is None:
+                if execution.get("group") or not 0 < sequence <= len(state["events"]):
+                    return False
+                event = state["events"][sequence - 1]
+                return (event["type"] == "timer_waiting" and event["node_id"] == state["current_node"]
+                        and event["sequence"] == sequence and event["due_at"] == wait["due_at"])
+            if not isinstance(child, str) or child not in execution["group"]["children"]:
+                return False
+            parent, run_id, sequence = run_id, child, wait["child_sequence"]
+        except (AttributeError, FileNotFoundError, KeyError, TypeError, ValueError):
+            return False
+    return False
+
+
 def recover_expired(db, epoch):
     db.execute("update worker_jobs set status='queued',owner=null,lease_until=null where status='leased' and lease_until<=?",
                (epoch,))
@@ -49,6 +81,8 @@ def recover_expired(db, epoch):
                           or state["status"] == "interrupted" and replayable(state)):
                 request["_checkpoint_recovery"] = True
                 status = "queued"
+        elif operation == "timer" and _unconsumed_timer(db, run_id, request.get("sequence")):
+            status = "queued"
         error = {"status_code": 409, "message": "execution interrupted; review the run before retrying"}
         db.execute("update worker_jobs set owner=null,lease_until=null,status=?,request_json=?,error_json=? where job_id=?",
                    (status, json.dumps(request), json.dumps(error) if status == "uncertain" else None, key))

@@ -6,7 +6,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from scripts.skill2workflow_testing.service import approval_workflow, linear_workflow
 from datetime import datetime, timedelta, timezone
-from contextlib import closing
+from contextlib import ExitStack, closing
 from tests.support.workflows import bearer_header, tool_workflow
 from tests.support.http import ConnectorPeer
 from pathlib import Path
@@ -68,6 +68,46 @@ def check_racing_trigger_claim(test, control, request):
             control.trigger_workflow(request)
     test.assertEqual(refused.exception.reason, "unresolved")
     test.assertEqual((control.list_runs(), control.list_audit_events()), before)
+
+
+def check_deadline_sweep_without_idle_writer(case, control):
+    """A held writer must not delay an idle tick, even with live timers or repaired history."""
+    clock = _TestClock()
+    workflow = _approval_workflow("8.0.0")
+    workflow["policies"] = {"workflow_timeout_ms": 5}
+    control.publish_workflow(workflow)
+    control.executor._clock = clock
+    store = control.executor.store
+
+    def idle_tick():
+        with ThreadPoolExecutor(1) as worker, ExitStack() as locks:
+            locks.enter_context(store._writer())
+            if not control._unified:
+                locks.enter_context(control.store._writer())
+            tick = worker.submit(control.expire_workflow_deadlines, clock())
+            case.assertEqual(tick.result(timeout=5)["expired_count"], 0)
+
+    idle_tick()
+    def lost_lease():
+        raise ValueError("lease changed")
+    with case.assertRaisesRegex(ValueError, "lease changed"):
+        control.expire_workflow_deadlines(clock(), write_guard=lost_lease)
+    first = control.run_published_workflow("workflow_control", "8.0.0")["run_id"]
+    idle_tick()
+    clock.advance(5)
+    expired, = control.executor.expire_workflow_deadlines(clock())
+    case.assertEqual(expired["run_id"], first)
+    case.assertEqual(control.list_audit_events(run_id=first, event_type="run_failed"), [])
+    case.assertEqual(control.expire_workflow_deadlines(clock()), {"expired_count": 0, "audit_candidate_count": 1})
+
+    second = control.run_published_workflow("workflow_control", "8.0.0")["run_id"]
+    clock.advance(5)
+    case.assertEqual(control.expire_workflow_deadlines(clock())["expired_count"], 1)
+    idle_tick()
+    for run_id in (first, second):
+        terminal, = control.list_audit_events(run_id=run_id, event_type="run_failed")
+        case.assertEqual(terminal["error_code"], "workflow_timeout")
+        case.assertEqual(control.inspect_run_audit(run_id)["status"], "clean")
 
 
 class ControlPlaneTests(StateWorkspaceTestCase):
@@ -302,6 +342,17 @@ class ControlPlaneTests(StateWorkspaceTestCase):
         control = published_control(self.root, workflow)
         control.executor._clock = clock
         return control, clock
+
+    def test_idle_sweep_preserves_writer_capacity_for_unified_and_split_workspaces(self):
+        from skill2workflow.state_layout import SPLIT_STATE_LAYOUT_VERSION, write_state_layout_marker
+
+        for layout in ("unified", "split"):
+            with self.subTest(layout=layout):
+                root = self.root / layout
+                if layout == "split":
+                    write_state_layout_marker(root, layout=SPLIT_STATE_LAYOUT_VERSION)
+                with closing(LocalControlPlane(root, storage="sqlite")) as control:
+                    check_deadline_sweep_without_idle_writer(self, control)
 
     def test_workflow_deadline_sweeper_reconciles_terminal_audit_and_is_idempotent(self):
         control, clock = self.control_with_deadline(_approval_workflow("8.0.0"))

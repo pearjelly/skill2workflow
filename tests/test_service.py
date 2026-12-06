@@ -1259,7 +1259,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
 
         service = RuntimeService(self.config)
         with patch.object(threading.Thread, "start", new=start), \
-             patch.object(service.scheduler.dispatcher, "dispatch_due") as dispatch:
+             patch.object(service.scheduler.dispatcher, "enqueue_due") as dispatch:
             with self.assertRaisesRegex(RuntimeError, "deadline worker unavailable"):
                 service.serve()
             dispatch.assert_not_called()
@@ -2378,7 +2378,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
     def test_dispatch_disk_io_failure_keeps_service_live_but_readiness_closed(self):
         service = RuntimeService(self.config)
         message = "private-storage-detail"
-        with patch.object(service.scheduler.dispatcher, "dispatch_due", side_effect=sqlite3.OperationalError(message)), serving(service):
+        with patch.object(service.scheduler.dispatcher, "enqueue_due", side_effect=sqlite3.OperationalError(message)), serving(service):
             self.assert_scheduler_storage_outage(service, message)
 
     def test_deadline_sweep_storage_failure_keeps_readiness_closed(self):

@@ -19,6 +19,32 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class UiTests(TestCase):
+    def local_response(self, resource, payload, *, expected=200):
+        with workspace_gateway() as port:
+            body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            request = urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/{resource}", data=body,
+                                             headers={"Content-Type": "application/json"}, method="POST")
+            if expected >= 400:
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    urllib.request.urlopen(request, timeout=2)
+                response = caught.exception
+            else:
+                response = urllib.request.urlopen(request, timeout=2)
+            with response:
+                self.assertEqual(response.status, expected)
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
+                return response.read()
+
+    def assert_checklist(self, markdown, marker):
+        status, raw = self._post_local_skill_compile(markdown)
+        self.assertEqual(status, 200)
+        compiled = json.loads(raw)
+        self.assertEqual([node['type'] for node in compiled['workflow']['nodes']],
+                         ['start', 'step', 'human_gate', 'step', 'failure', 'end'])
+        self.assertEqual(compiled['review']['ordered_step_count'], 3)
+        self.assertNotIn(marker, raw)
+        return compiled['review']
+
     def test_ui_port_zero_reports_the_actual_owned_loopback_port(self):
         import queue
         import subprocess
@@ -97,26 +123,13 @@ class UiTests(TestCase):
         markdown = ('## Checklist\n1. Prepare output\n    ~~~~markdown\n'
                     '    2. Run private nested example\n    ~~~~\n'
                     '2. Review <!-- skill2workflow: human_gate -->\n3. Deliver output\n')
-        status, raw = self._post_local_skill_compile(markdown)
-        self.assertEqual(status, 200)
-        compiled = json.loads(raw)
-        self.assertEqual([node['type'] for node in compiled['workflow']['nodes']],
-                         ['start', 'step', 'human_gate', 'step', 'failure', 'end'])
-        self.assertEqual(compiled['review']['ordered_step_count'], 3)
-        self.assertNotIn(b'private nested example', raw)
+        self.assert_checklist(markdown, b'private nested example')
 
     def test_ui_compile_excludes_fenced_checklist_examples(self):
         markdown = ('## Checklist\n1. Prepare output\n~~~~markdown\n'
                     '2. Run private example\n<HARD-GATE>private example</HARD-GATE>\n~~~~\n'
                     '2. Review <!-- skill2workflow: human_gate -->\n3. Deliver output\n')
-        status, raw = self._post_local_skill_compile(markdown)
-        self.assertEqual(status, 200)
-        compiled = json.loads(raw)
-        self.assertEqual([node['type'] for node in compiled['workflow']['nodes']],
-                         ['start', 'step', 'human_gate', 'step', 'failure', 'end'])
-        self.assertEqual(compiled['review']['ordered_step_count'], 3)
-        self.assertEqual(compiled['review']['hard_gate_count'], 0)
-        self.assertNotIn(b'private example', raw)
+        self.assertEqual(self.assert_checklist(markdown, b'private example')['hard_gate_count'], 0)
 
     def test_ui_compile_utf8_signature_matches_unmarked_and_keeps_frontmatter_refusals(self):
         skill = '---\nname: dispatch-review\n---\n## Steps\n1. Ask for approval\n'
@@ -224,22 +237,8 @@ class UiTests(TestCase):
         self.assertNotIn(b"https://", body)
 
     def test_ui_server_compiles_one_bounded_skill_without_service_credentials(self):
-        with workspace_gateway() as port:
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/v1/skill-compiles",
-                data=json.dumps(
-                    {
-                        "skill_markdown": "---\nname: local-preview\n---\n\n## Checklist\n\n1. Review draft\n",
-                    },
-                    separators=(",", ":"),
-                ).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(request, timeout=2) as response:
-                compiled = json.loads(response.read().decode("utf-8"))
-                self.assertEqual(response.status, 200)
-                self.assertEqual(response.headers["Cache-Control"], "no-store")
+        skill = "---\nname: local-preview\n---\n\n## Checklist\n\n1. Review draft\n"
+        compiled = json.loads(self.local_response("skill-compiles", {"skill_markdown": skill}))
         workflow = compiled["workflow"]
         self.assertEqual(workflow["workflow"]["id"], "workflow_local_preview")
         self.assertEqual(workflow["nodes"][1]["metadata"]["source"]["file"], "SKILL.md")
@@ -289,22 +288,8 @@ class UiTests(TestCase):
         return status, body
 
     def test_ui_server_validates_one_workflow_with_a_source_free_result(self):
-        workflow = json.loads(
-            (ROOT / "examples" / "workflows" / "approval-flow.workflow.json").read_text(
-                encoding="utf-8"
-            )
-        )
-        with workspace_gateway() as port:
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/v1/workflow-validations",
-                data=json.dumps({"workflow": workflow}, separators=(",", ":")).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(request, timeout=2) as response:
-                result = json.loads(response.read().decode("utf-8"))
-                self.assertEqual(response.status, 200)
-                self.assertEqual(response.headers["Cache-Control"], "no-store")
+        workflow = json.loads((ROOT / "examples/workflows/approval-flow.workflow.json").read_bytes())
+        result = json.loads(self.local_response("workflow-validations", {"workflow": workflow}))
         self.assertEqual(
             result,
             {
@@ -333,17 +318,8 @@ class UiTests(TestCase):
             ],
             "edges": [],
         }
-        with workspace_gateway() as port:
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/v1/workflow-validations",
-                data=json.dumps({"workflow": workflow}, separators=(",", ":")).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(request, timeout=2) as response:
-                raw = response.read()
-                result = json.loads(raw.decode("utf-8"))
-                self.assertEqual(response.status, 200)
+        raw = self.local_response("workflow-validations", {"workflow": workflow})
+        result = json.loads(raw)
         self.assertFalse(result["valid"])
         self.assertGreater(result["error_count"], 0)
         self.assertTrue(result["errors"])
@@ -358,24 +334,8 @@ class UiTests(TestCase):
         )
 
     def test_ui_server_rejects_malformed_skill_compile_before_parsing(self):
-        with workspace_gateway() as port:
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/v1/skill-compiles",
-                data=b'{"skill_markdown":"draft","source_path":"outside"}',
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with self.assertRaises(urllib.error.HTTPError) as raised:
-                urllib.request.urlopen(request, timeout=2)
-            error = raised.exception
-            try:
-                self.assertEqual(error.code, 400)
-                self.assertEqual(
-                    json.loads(error.read().decode("utf-8")),
-                    {"error": "skill compile body is malformed"},
-                )
-            finally:
-                error.close()
+        raw = self.local_response("skill-compiles", {"skill_markdown": "draft", "source_path": "outside"}, expected=400)
+        self.assertEqual(json.loads(raw), {"error": "skill compile body is malformed"})
 
     def test_cli_ui_command_forwards_loopback_server_options(self):
         captured = {}

@@ -1420,7 +1420,7 @@ class RecurringScheduleDispatcher(_SchedulerLease):
 
     def _claim_due_with_bindings(
         self, now_at: str, now_epoch: Optional[float], max_items: int = None, *,
-        claim_guard: Optional[Callable[[], None]] = None,
+        claim_guard: Optional[Callable[[], None]] = None, enqueue=False,
     ) -> List[Tuple[Dict[str, object], str, str]]:
         with self.store._connection() as connection:
             probe = connection.execute(_DUE_PROBE, (now_at, self.LEASE_NAME)).fetchone()
@@ -1501,6 +1501,10 @@ class RecurringScheduleDispatcher(_SchedulerLease):
                         """,
                         (record["dispatch_id"], request["workflow_id"], fingerprint),
                     )
+                    if enqueue:
+                        # The schedule cursor, fingerprint and queued job commit together, including in split layouts.
+                        connection.execute("insert into schedule_jobs(dispatch_id,concurrency_policy) values(?,?)",
+                                           (record["dispatch_id"], schedule.get("concurrency_policy", "allow")))
                 schedule["next_run_at"] = next_run_at
                 schedule["last_scheduled_for"] = scheduled_for
                 _update_recurring_definition(connection, definition)
@@ -1513,6 +1517,11 @@ class RecurringScheduleDispatcher(_SchedulerLease):
                 if claim_guard is not None:
                     claim_guard()
         return claimed
+
+    def enqueue_due(self, now, *, max_items, claim_guard):
+        claims = self._claim_due_with_bindings(_due_time(now, max_items), None, max_items,
+                                               claim_guard=claim_guard, enqueue=True)
+        return any(record["status"] == "claimed" for record, _, _ in claims)
 
     def dispatch_due(
         self, now: str, now_epoch: Optional[float] = None, max_items: int = None, admit_trigger=None, *,
@@ -1537,41 +1546,78 @@ class RecurringScheduleDispatcher(_SchedulerLease):
                 admission_closed = True
                 self._finish_claim(claim, "uncertain", error_type="DispatchNotAdmitted")
                 continue
-            try:
-                schedule = self.store.get(str(claim["schedule_id"]))
-                request = _trigger_request(schedule, str(claim["scheduled_for"]))
-                matches = trigger_request_fingerprint(request) == fingerprint
-            except (OSError, sqlite3.Error, TypeError, ValueError, RecursionError):
-                self._finish_claim(claim, "uncertain", error_type="DispatchRequestUnavailable")
-                continue
-            if not matches:
-                self._finish_claim(claim, "uncertain", error_type="DispatchRequestChanged")
-                continue
-            try:
-                if concurrency != "allow" and not self._admit_overlap(
-                    claim, concurrency, admit_trigger or (lambda: self.has_lease(now_epoch)),
-                ):
-                    self._finish_claim(claim, "skipped", error_type="ScheduleOverlap")
-                    result["skipped"] += 1
-                    continue
-                response = self.control_plane.trigger_workflow(request)
-            except SchedulerLeaseError:
-                self._finish_claim(claim, "uncertain", error_type="DispatchNotAdmitted")
-                continue
-            except Exception as error:
+            status, response = self.execute_claim(claim, fingerprint, concurrency,
+                                                  admit_trigger or (lambda: self.has_lease(now_epoch)))
+            if status == "completed":
+                result["runs"].append(response)
+            elif status == "failed":
                 result["failures"] += 1
-                self._finish_claim(claim, "failed", error_type=type(error).__name__)
-                continue
-            self._finish_claim(
-                claim,
-                "completed",
-                run_id=str(response["run_id"]),
-                trigger_id=str(response["trigger_id"]),
-            )
-            identity = ("schedule_id", "scheduled_for", "coalesced_occurrences", "dispatch_id")
-            result["runs"].append({**response, **{key: claim[key] for key in identity}})
+            elif status == "skipped":
+                result["skipped"] += 1
         result["count"] = len(result["runs"])
         return len(claims)
+
+    def execute_claim(self, claim, fingerprint, concurrency, admit_trigger):
+        try:
+            schedule = self.store.get(str(claim["schedule_id"]))
+            request = _trigger_request(schedule, str(claim["scheduled_for"]))
+            matches = trigger_request_fingerprint(request) == fingerprint
+        except (OSError, sqlite3.Error, TypeError, ValueError, RecursionError):
+            self._finish_claim(claim, "uncertain", error_type="DispatchRequestUnavailable")
+            return "uncertain", None
+        if not matches:
+            self._finish_claim(claim, "uncertain", error_type="DispatchRequestChanged")
+            return "uncertain", None
+        try:
+            if concurrency != "allow" and not self._admit_overlap(
+                claim, concurrency, admit_trigger,
+            ):
+                self._finish_claim(claim, "skipped", error_type="ScheduleOverlap")
+                return "skipped", None
+            response = self.control_plane.trigger_workflow(request)
+        except SchedulerLeaseError:
+            self._finish_claim(claim, "uncertain", error_type="DispatchNotAdmitted")
+            return "uncertain", None
+        except Exception as error:
+            self._finish_claim(claim, "failed", error_type=type(error).__name__)
+            return "failed", None
+        self._finish_claim(
+            claim,
+            "completed",
+            run_id=str(response["run_id"]),
+            trigger_id=str(response["trigger_id"]),
+        )
+        identity = ("schedule_id", "scheduled_for", "coalesced_occurrences", "dispatch_id")
+        return "completed", {**response, **{key: claim[key] for key in identity}}
+
+    def take_jobs(self, limit, guard):
+        """Reserve execution slots under the current scheduler lease, before any external effect."""
+        with self.store._writer(guard) as db:
+            self.require_current_lease(db)
+            rows = db.execute("""
+                select d.record_json, d.dispatch_id, d.schedule_id, d.scheduled_for, b.request_fingerprint, j.concurrency_policy
+                from schedule_jobs j join schedule_dispatches d using(dispatch_id)
+                join dispatch_trigger_bindings b using(dispatch_id)
+                where j.started=0 and d.status='claimed' and (j.concurrency_policy='allow' or not exists (
+                    select 1 from schedule_dispatches prior join schedule_jobs earlier using(dispatch_id)
+                    where prior.schedule_id=d.schedule_id and prior.status='claimed' and prior.scheduled_for<d.scheduled_for))
+                order by d.scheduled_for,d.schedule_id limit ?
+            """, (limit,)).fetchall()
+            jobs = []
+            for raw, dispatch_id, schedule_id, scheduled_for, fingerprint, policy in rows:
+                record = json.loads(raw)
+                if (record["dispatch_id"], record["schedule_id"], record["scheduled_for"]) != (dispatch_id, schedule_id, scheduled_for):
+                    raise ValueError("scheduled job identity is inconsistent")
+                if record["owner_id"] != self.owner_id:
+                    # Only a job with no execution start can move to a successor.
+                    record.update(owner_id=self.owner_id, claim_expires_at=time.time() + self.lease_seconds)
+                    db.execute("update schedule_dispatches set owner_id=?, claim_expires_at=?, record_json=? where dispatch_id=?",
+                               (self.owner_id, record["claim_expires_at"], _json_text(record), dispatch_id))
+                db.execute("update schedule_jobs set started=1 where dispatch_id=?", (dispatch_id,))
+                jobs.append((record, fingerprint, policy))
+            guard()
+            self.require_current_lease(db)
+        return jobs
 
     def _admit_overlap(self, claim: Dict[str, object], policy: str, admit) -> bool:
         def require_admission():
@@ -1682,7 +1728,10 @@ def _write_claim_result(connection, dispatch_id, record, status, completed_at, *
     if owner is not None:
         sql += " and status = 'claimed' and owner_id = ?"
         params += (owner,)
-    return connection.execute(sql, params).rowcount == 1
+    changed = connection.execute(sql, params).rowcount == 1
+    if changed:
+        connection.execute("delete from schedule_jobs where dispatch_id=?", (dispatch_id,))
+    return changed
 
 
 def _valid_recurring_key_prefix(prefix: object) -> bool:
@@ -1796,7 +1845,8 @@ def _update_cursor_jitter(existing: Schedule, effective: Schedule) -> None:
 def _iter_stale_claim_rows(connection, now_epoch: float, *, after_acquire: bool = False):
     """Return a cursor for stale claims without materializing the result set."""
 
-    query = "select dispatch_id, record_json from schedule_dispatches where status = 'claimed'"
+    query = ("select dispatch_id, record_json from schedule_dispatches d where status = 'claimed' "
+             "and not exists(select 1 from schedule_jobs j where j.dispatch_id=d.dispatch_id and j.started=0)")
     if after_acquire:
         return connection.execute(query)
     return connection.execute(query + " and claim_expires_at <= ?", (float(now_epoch),))

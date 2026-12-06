@@ -32,6 +32,33 @@ def dag(group_type="parallel"):
             "edges": [{"id": a+"_"+b, "from": a, "to": b} for a,b in pairs]}
 
 
+def mixed_timer_dag(*, signal=False, repeat_timer=False):
+    workflow = dag()
+    visible, timer = workflow["nodes"][2:4]
+    if signal:
+        visible.update(type="wait_signal", signal="reviewed")
+        del visible["connector"], visible["on_failure"]
+    else:
+        visible.update(type="human_gate", connector={"id": "manual", "kind": "manual"},
+                       form_schema={"type": "object", "properties": {"memo": {"type": "string"}},
+                                    "required": ["memo"], "additionalProperties": False})
+    timer.update(type="timer", delay_ms=40)
+    del timer["connector"], timer["on_failure"]
+    removed = {"right", "left"} if signal else {"right"}
+    workflow["edges"] = [edge for edge in workflow["edges"]
+                         if not (edge["from"] in removed and edge["to"] == "failure")]
+    if signal:
+        workflow["nodes"].pop()
+    if repeat_timer:
+        timer["on_success"] = "second_timer"
+        workflow["nodes"].append({"id": "second_timer", "title": "Second timer", "type": "timer",
+                                  "delay_ms": 30, "on_success": "join"})
+        edge = next(edge for edge in workflow["edges"] if edge["id"] == "right_join")
+        edge.update(id="right_second_timer", to="second_timer")
+        workflow["edges"].append({"id": "second_timer_join", "from": "second_timer", "to": "join"})
+    return workflow
+
+
 class ConcurrentEffects:
     def __init__(self):
         self.barrier = threading.Barrier(2)

@@ -2,7 +2,7 @@
 
 Loop 43 adds persistent interval scheduling to the authenticated self-hosted service. The contract is `skill2workflow-schedule-0.2.0`, stored in SQLite and executed by the same published-workflow trigger boundary used by CLI and webhook runs. Workflow DSL remains the execution source of truth.
 
-This is the supported single-team, single-state-directory scheduler. It is not a distributed queue and it is not exactly-once delivery.
+The service writes each occurrence and its queued job in the same transaction that advances the schedule cursor. The lease holder's worker pool can run independent occurrences concurrently within the configured worker limit. After takeover, jobs still queued can start under the new lease. Jobs that started execution without a confirmed result become `uncertain` for operator review. A manual `schedule-run-due` invocation returns its results synchronously.
 
 ## Schedule Contract
 
@@ -106,7 +106,9 @@ the trigger request. A stable alias is still resolved at trigger admission;
 use an exact version when an occurrence must target that version.
 
 After acquiring the scheduler lease and before admitting new work, the service
-or manual runner moves leftover `claimed` records to `uncertain`. This includes
+or manual runner moves previously started and historical unconfirmed claims to
+`uncertain`. The service can resume a queued occurrence whose durable job has
+not yet started. Recovery of an unconfirmed execution includes
 records whose individual claim expiry is later than the former owner's global
 lease. They are not retried automatically because the external effect might
 already have happened. Inspect workflow and provider evidence before taking a

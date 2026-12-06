@@ -165,10 +165,16 @@ def suspend(executor, state, node, *, retry_ms=None):
     return state
 
 
+def _expected_wait(execution, kind, sequence):
+    if kind == "timer" and type(sequence) is int and sequence < 0:
+        return execution.get("group", {}).get("timer", {})
+    return execution.get("wait", {})
+
+
 def wake(executor, state, kind, sequence, *, signal=None, payload=None, now=None):
     import time
     from .checkpoints import claim
-    wait = state["execution"].get("wait", {})
+    wait = _expected_wait(state["execution"], kind, sequence)
     if (state["status"] != "waiting" or wait.get("kind") != kind or type(sequence) is not int
             or wait["sequence"] != sequence):
         raise ValueError("run no longer has the expected wait")
@@ -184,12 +190,22 @@ def wake(executor, state, kind, sequence, *, signal=None, payload=None, now=None
         codes = ("workflow_timeout", "execution_timeout", "node_timeout") if state["execution"].get("retry") else ("workflow_timeout",)
         if executor._fail_if_expired(state, codes) is not None:
             return state
-        del state["execution"]["wait"]
+        background = kind == "timer" and sequence < 0
+        if not background:
+            del state["execution"]["wait"]
         state["status"] = "running"
         if child_id := wait.get("child_run_id"):
             child = executor.get_run(child_id)
-            if child["execution"].get("wait", {}).get("sequence") == wait["child_sequence"]:
-                wake(executor, child, kind, wait["child_sequence"], signal=signal, payload=payload, now=now)
+            if child["execution"].get("parent_run_id") != state["run_id"]:
+                raise ValueError("child wait is not owned by the parent run")
+            child_sequence = wait["child_sequence"]
+            if _expected_wait(child["execution"], kind, child_sequence).get("sequence") == child_sequence:
+                with executor.bind_execution_guard(executor._child_execution_guard(state["run_id"])):
+                    wake(executor, child, kind, child_sequence, signal=signal, payload=payload, now=now)
+            if background:
+                from .dag_runner import execute_group
+                stopped = execute_group(executor, state, node, keep_wait=True)
+                return executor._drive(state) if stopped is None else stopped
             executor._event(state, "child_woken", key, {"child_run_id": child_id})
         elif state["execution"].get("retry"):
             executor._event(state, "retry_timer_elapsed", key, {"waiting_sequence": sequence})

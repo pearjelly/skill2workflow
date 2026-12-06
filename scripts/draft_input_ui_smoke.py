@@ -11,16 +11,17 @@ import tempfile
 
 
 if __package__:
-    from .workspace_smoke import command_environment, running_workspace, workspace_response
+    from .workspace_smoke import command_environment, running_workspace, WorkspaceReview
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from workspace_smoke import command_environment, running_workspace, workspace_response
+    from workspace_smoke import command_environment, running_workspace, WorkspaceReview
 
 
 def qualify(executable=None, browser_module_tests=False):
     command, environment = command_environment(executable)
     with tempfile.TemporaryDirectory(prefix="s2w-draft-input-") as temporary, running_workspace(command, environment, temporary) as port:
         directory = Path(temporary)
+        review = WorkspaceReview(port, '/api/v1/draft-input-preflights')
         skill = directory / "SKILL.md"
         schema = {
             "type": "object",
@@ -56,24 +57,15 @@ def qualify(executable=None, browser_module_tests=False):
         untyped.pop("input_schema")
         cases.append(({"workflow": untyped, "input": {}}, False))
         for payload, ready in cases:
-            status, headers, raw = workspace_response(port, "POST",
-                "/api/v1/draft-input-preflights",
-                json.dumps(payload).encode("utf-8"),
-            )
-            report = json.loads(raw)
-            if status != 200 or report.get("ready") is not ready or headers.get("Cache-Control") != "no-store":
+            report = review.post(payload, private=(b"private-smoke-input-canary", b"https://"))
+            if report.get("ready") is not ready:
                 raise RuntimeError("draft input UI qualification failed")
-            if (
-                b"private-smoke-input-canary" in raw
-                or b"https://" in raw
-                or report.get("safety")
-                != {
-                    "side_effect_free": True,
-                    "connector_calls": False,
-                    "credentials_resolved": False,
-                    "raw_values_included": False,
-                }
-            ):
+            if report.get("safety") != {
+                "side_effect_free": True,
+                "connector_calls": False,
+                "credentials_resolved": False,
+                "raw_values_included": False,
+            }:
                 raise RuntimeError("draft input UI response boundary failed")
         reason_cases = [
             ("input_required", {}, {}),
@@ -90,16 +82,10 @@ def qualify(executable=None, browser_module_tests=False):
             candidate["input_schema"]["properties"]["id"] = dict({"type": "string", "minLength": 1}, **constraints)
             if constraints.get("type") == "number":
                 candidate["input_schema"]["properties"]["id"].pop("minLength")
-            status, _, raw = workspace_response(port, "POST",
-                "/api/v1/draft-input-preflights",
-                json.dumps({"workflow": candidate, "input": supplied}).encode(),
-            )
-            result = json.loads(raw)
+            result = review.post({'workflow': candidate, 'input': supplied}, private=(b'private-smoke-input-canary',))
             expected_path = ['input', 'private-key-canary' if code == 'input_unknown_property' else 'id']
-            if status != 200 or result.get('ready') is not False or result['input']['error_code'] != code or result['input']['error_path'] != expected_path:
+            if result.get('ready') is not False or result['input']['error_code'] != code or result['input']['error_path'] != expected_path:
                 raise RuntimeError('draft input diagnostic qualification failed')
-            if b'private-smoke-input-canary' in raw:
-                raise RuntimeError('draft input diagnostic value boundary failed')
         for token, required, ready in (('²', True, False), ('9' * 5000, True, False),
                                        ('0' * 5000, True, True), ('²', False, True)):
             candidate = copy.deepcopy(untyped)
@@ -107,11 +93,8 @@ def qualify(executable=None, browser_module_tests=False):
             action_node['connector']['request']['input_mapping'] = [
                 {'from': '/input/items/' + token, 'to': '/body/item', 'required': required}]
             supplied = {'items': ['private-array-input-canary']}
-            status, headers, raw = workspace_response(port, 'POST', '/api/v1/draft-input-preflights',
-                                           json.dumps({'workflow': candidate, 'input': supplied}).encode('utf-8'))
-            result = json.loads(raw)
-            if (status != 200 or headers.get('Cache-Control') != 'no-store' or result.get('ready') is not ready
-                    or b'private-array-input-canary' in raw
+            result = review.post({'workflow': candidate, 'input': supplied}, private=(b'private-array-input-canary',))
+            if (result.get('ready') is not ready
                     or (not ready and not any(issue.get('code') == 'required_mapping_input_missing'
                                              for issue in result.get('issues', [])))):
                 raise RuntimeError('draft array mapping qualification failed')
@@ -136,24 +119,18 @@ def qualify(executable=None, browser_module_tests=False):
                     node['connector']['request'] = request_spec
                 elif node.get('connector', {}).get('id') == 'http_assert':
                     node['connector'] = {'id': 'manual', 'kind': 'manual'}
-            status, headers, raw = workspace_response(port, 'POST', '/api/v1/draft-input-preflights',
-                json.dumps({'workflow': candidate, 'input': supplied, 'report_version': '0.2.0'}).encode('utf-8'))
-            result = json.loads(raw)
-            if (status != 200 or headers.get('Cache-Control') != 'no-store'
-                    or result.get('schema_version') != 'skill2workflow-workflow-preflight-0.2.0'
-                    or result.get('ready') is not (code is None) or b'private-value-canary' in raw
+            result = review.post({'workflow': candidate, 'input': supplied, 'report_version': '0.2.0'},
+                                 private=(b'private-value-canary',))
+            if (result.get('schema_version') != 'skill2workflow-workflow-preflight-0.2.0'
+                    or result.get('ready') is not (code is None)
                     or (code and {issue['code'] for issue in result.get('issues', [])} != {code})):
                 raise RuntimeError('draft detailed HTTP mapping qualification failed')
         supplied = {'id': 'synthetic-record', 'private-key-canary': 'private-value-canary'}
-        status, _, raw = workspace_response(port, 'POST', '/api/v1/draft-input-preflights',
-            json.dumps({'workflow': workflow, 'input': supplied, 'report_version': '0.2.0'}).encode('utf-8'))
-        result = json.loads(raw)
-        if (status != 200 or result.get('ready') is not False or result['input']['error_path'] != ['input']
-                or b'private-' in raw):
+        result = review.post({'workflow': workflow, 'input': supplied, 'report_version': '0.2.0'}, private=(b'private-',))
+        if result.get('ready') is not False or result['input']['error_path'] != ['input']:
             raise RuntimeError('draft detailed input privacy qualification failed')
-        status, _, raw = workspace_response(port, 'POST', '/api/v1/draft-input-preflights',
-            json.dumps({'workflow': workflow, 'report_version': '0.4.0'}).encode('utf-8'))
-        if status != 400 or json.loads(raw) != {'error': 'draft input preflight rejected'}:
+        refusal = {'error': 'draft input preflight rejected'}
+        if review.post({'workflow': workflow, 'report_version': '0.4.0'}, status=400) != refusal:
             raise RuntimeError('draft detailed report version qualification failed')
         for configured in (False, True):
             candidate = copy.deepcopy(workflow)
@@ -161,30 +138,20 @@ def qualify(executable=None, browser_module_tests=False):
             if not configured:
                 del node['connector']['request']
             supplied = {'id': 'private-smoke-input-canary'}
-            status, _, raw = workspace_response(port, 'POST', '/api/v1/draft-input-preflights',
-                json.dumps({'workflow': candidate, 'input': supplied, 'report_version': '0.3.0'}).encode())
-            report = json.loads(raw)
-            if (status != 200 or report.get('schema_version') != 'skill2workflow-workflow-preflight-0.3.0'
-                    or report.get('ready') is not configured or b'private-' in raw or b'https://' in raw
+            report = review.post({'workflow': candidate, 'input': supplied, 'report_version': '0.3.0'},
+                                 private=(b'private-', b'https://'))
+            if (report.get('schema_version') != 'skill2workflow-workflow-preflight-0.3.0'
+                    or report.get('ready') is not configured
                     or {'node_id': node['id'], 'status': 'configured' if configured else 'missing_request'}
                     not in report['http_requests']):
                 raise RuntimeError('draft HTTP request review qualification failed')
-        status, _, raw = workspace_response(port, 'POST', '/api/v1/draft-input-preflights',
-                                  b'{"workflow":{},"workflow":{}}')
-        if status != 400 or json.loads(raw) != {'error': 'draft input preflight rejected'}:
+        if review.post(b'{"workflow":{},"workflow":{}}', status=400) != refusal:
             raise RuntimeError('draft input UI refusal failed')
-        status, _, bundle = workspace_response(port, 'GET', '/web/assets/workspace.js')
-        if status != 200 or b'/api/v1/draft-input-preflights' not in bundle:
-            raise RuntimeError("installed workspace input review unavailable")
+        bundle = review.bundle()
         if set(directory.iterdir()) != {skill}:
             raise RuntimeError("draft input checks changed runtime state")
-        if browser_module_tests:
-            if __package__:
-                from .workspace_module_smoke import verify_workspace_bundle
-            else:
-                from workspace_module_smoke import verify_workspace_bundle
-            verify_workspace_bundle(directory, bundle, port)
-    result = {'ok': True, 'installed': executable is not None, 'cases_verified': 26, 'module_served': True,
+        review.check_module(directory, bundle, browser_module_tests)
+    result = {'ok': True, 'installed': executable is not None, 'cases_verified': review.checked, 'module_served': True,
               'diagnostics_verified': 8, 'http_mapping_cases_verified': 7, 'http_request_cases_verified': 2}
     if browser_module_tests:
         result["browser_module_verified"] = True

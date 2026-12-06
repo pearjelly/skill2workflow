@@ -952,6 +952,17 @@ class LocalExecutor:
             return
         self.store.save(state, append_events=True)
 
+    def _child_execution_guard(self, parent_run_id):
+        guard = self._current_execution_guard()
+        ticket = (self._execution_ids.get() or {}).get(parent_run_id, "")
+
+        def check():
+            self.store.ensure_execution_active(parent_run_id, self.execution_owner, ticket)
+            if guard is not None:
+                guard()
+
+        return check
+
     def _ensure_execution_active(self, state: RunState) -> None:
         if not self.execution_owner:
             return

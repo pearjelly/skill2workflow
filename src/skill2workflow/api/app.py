@@ -105,7 +105,7 @@ def create_app(runtime=None):
                     stack.enter_context(service.cleanup_on_exit(workspace.scheduler.stop))
                     workspace.scheduler.start()
                     workspace._status = "ready"
-                pool = WorkerPool(workspace.control_plane, workers=workspace.config.worker_concurrency,
+                pool = WorkerPool(workspace.control_plane, workers=workspace.config.worker_concurrency, scheduler=workspace.scheduler,
                                   guard_factory=None if workspace.backend else workspace.scheduler.capture_execution_guard)
                 stack.push_async_callback(pool.close)
                 await pool.start()

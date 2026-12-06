@@ -827,9 +827,7 @@ class SqliteRunStore(_SQLiteStore):
                     db.execute("delete from pending_timeout_audits where run_id=?", (run_id,))
             candidates = len(expired) + len(rows)
 
-        expired = self.expire_waiting_workflow_deadlines(
-            now, limit, write_guard=write_guard, on_expiry=append_timeout_events
-        )
+        expired = self._expire_deadline_batch(now, limit, write_guard, append_timeout_events, repair_pending=True)
         return {"expired_count": len(expired), "audit_candidate_count": candidates}
 
     def expire_waiting_workflow_deadlines(
@@ -837,7 +835,9 @@ class SqliteRunStore(_SQLiteStore):
         on_expiry=None,
     ) -> List[RunState]:
         """Atomically expire a bounded set of waiting workflow deadlines."""
+        return self._expire_deadline_batch(now, limit, write_guard, on_expiry)
 
+    def _expire_deadline_batch(self, now, limit, write_guard, on_expiry, *, repair_pending=False):
         _validate_sweep_limit(limit)
         expired = []
         try:
@@ -845,6 +845,20 @@ class SqliteRunStore(_SQLiteStore):
         except (TypeError, ValueError, OverflowError):
             # Match the authoritative expiry check's fail-closed behavior.
             now_us = (1 << 63) - 1
+        # A custom transaction callback can do work even without a due run.
+        # The built-in audit repair has its own indexed source of pending work.
+        if on_expiry is None or repair_pending:
+            probe = f"select exists({_DUE_WORKFLOW_DEADLINES_SQL})"
+            if repair_pending:
+                probe += " or exists(select 1 from pending_timeout_audits)"
+            with self._connection() as connection:
+                has_work, = connection.execute(probe, (now_us, 1)).fetchone()
+            if not has_work:
+                if write_guard is not None:
+                    write_guard()
+                return []
+        # A competing writer can change eligibility after the read. Claim only
+        # the rows still due after acquiring the writer and rechecking the lease.
         with self._writer(write_guard) as connection:
             rows = connection.execute(_DUE_WORKFLOW_DEADLINES_SQL, (now_us, limit)).fetchall()
             for (run_id,) in rows:
@@ -993,6 +1007,8 @@ def repair_run_projections(db):
             _rebuild_run_projections(db, run_id)
         else:
             _upsert_sqlite_summary(db, _decode_sqlite_run_state(raw, db))
+
+    repair_group_timers(db)
 
 
 def create_run_store(state_dir: Path, storage: str):
@@ -2520,15 +2536,51 @@ def _upsert_sqlite_state(connection, state: RunState, *, append_events: bool = T
 
 def _project_run(connection, state):
     if isinstance(state.get("workflow"), dict) and state["workflow"].get("schema_version") == "0.3.0":
+        from .engine.checkpoints import scheduled_timer
         execution = state.get("execution", {})
-        wait = execution.get("wait", {})
-        if state["status"] == "waiting" and wait.get("kind") == "timer" and not execution.get("parent_run_id"):
+        wait = scheduled_timer(execution)
+        if state["status"] == "waiting" and wait and not execution.get("parent_run_id"):
             connection.execute(_TIMER_UPSERT,
                                (state["run_id"], wait["sequence"], wait["due_at"], json.dumps(execution.get("identity", {}))))
         else:
             connection.execute("delete from run_timers where run_id=?", (state["run_id"],))
     _upsert_sqlite_summary(connection, state)
     _sync_workflow_deadline_index(connection, state)
+
+
+def repair_group_timers(db):
+    """Backfill suspended pre-upgrade groups in the schema transaction, without running any node."""
+    from .engine.dag_runner import refresh_group_timer
+    if not db.execute("insert into run_projection_revisions values ('group-timers-v1') on conflict do nothing").rowcount:
+        return
+
+    def rebuild(state):
+        execution = state.get("execution", {})
+        frame = execution.get("group")
+        if not frame:
+            return
+        children = []
+        for child_id in frame["children"]:
+            try:
+                child = _read_checkpoint(db, child_id)
+            except FileNotFoundError:
+                continue
+            if child["status"] == "waiting" and child["execution"].get("parent_run_id") == state["run_id"]:
+                rebuild(child)
+                children.append(child)
+        previous = frame.get("timer")
+        refresh_group_timer(state, children)
+        if previous != frame.get("timer"):
+            _upsert_sqlite_state(db, state)
+
+    after = ""
+    while rows := db.execute("select run_id from runs where status='waiting' and run_id>? "
+                             "order by run_id limit 100", (after,)).fetchall():
+        for (run_id,) in rows:
+            state = _read_checkpoint(db, run_id)
+            if not state.get("execution", {}).get("parent_run_id"):
+                rebuild(state)
+        after = rows[-1][0]
 
 
 def _rebuild_run_projections(db, run_id):

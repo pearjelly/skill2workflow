@@ -33,11 +33,10 @@ The ASGI service handles synchronous triggers and resumes in a separate
 execution lane, so run reads, cooperative cancellation and metrics can complete
 while connectors are busy. Tune concurrency alerts to the deployment's load.
 
-The `skill2workflow_scheduler_dispatch_inflight` gauge reports recurring
-dispatcher calls that passed the shutdown admission gate and have not returned.
-It is process-local, has no labels, and is `0` when the scheduler is polling
-without owning the lease. During drain, a value of `1` means an already-admitted
-dispatch may still be finishing; it does not mean a second dispatch can start.
+The `skill2workflow_scheduler_dispatch_inflight` gauge counts recurring dispatch
+calls and occurrence executions currently in flight in this process. Independent
+occurrences can contribute simultaneously. The gauge is zero on an idle standby.
+During drain, admitted occurrences may still be finishing.
 This gauge is also omitted from support-bundle 0.1.0.
 
 The response content type is:

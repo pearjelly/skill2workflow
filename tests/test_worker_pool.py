@@ -174,6 +174,90 @@ class WorkerPoolTests(IsolatedAsyncioTestCase):
         self.assertEqual((await self.pool.get(job["job_id"]))["status"], "uncertain")
         self.assertFalse(store.finish(job["job_id"], "old-worker", result={}, now=112))
 
+    async def test_background_timer_keeps_the_original_approval_or_signal_across_reopen(self):
+        from tests.test_dag_runner import mixed_timer_dag
+        from skill2workflow.engine.signals import current_approval
+
+        pending = []
+        for signal in (False, True):
+            flow = mixed_timer_dag(signal=signal, repeat_timer=True)
+            flow["workflow"]["id"] = "mixed_signal" if signal else "mixed_gate"
+            self.control.publish_workflow(flow)
+            root = self.control.run_published_workflow(flow["workflow"]["id"], "1")
+            timer = root["execution"]["group"]["children"][1]
+            visible = (root["execution"]["wait"] if signal else
+                       current_approval(self.control.executor.store, root["run_id"]).gate)
+            self.assertIsNotNone(visible)
+            pending.append((signal, root["run_id"], timer, visible))
+
+        await self.pool.close()
+        self.control.close()
+        self.control = LocalControlPlane(Path(self.tmp.name), storage="sqlite", execution_owner="replacement")
+        self.addCleanup(self.control.close)
+        pool = WorkerPool(self.control, workers=2, lease_seconds=3)
+        self.addAsyncCleanup(pool.close)
+        await pool.start()
+
+        for signal, root, timer, visible in pending:
+            with self.subTest(wait="signal" if signal else "approval"):
+                for _ in range(100):
+                    if self.control.get_run(timer)["status"] == "completed":
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertEqual(self.control.get_run(timer)["status"], "completed")
+                self.assertEqual(self.control.get_run(root)["status"], "waiting")
+                if signal:
+                    self.assertEqual(self.control.get_run(root)["execution"]["wait"], visible)
+                    job = await pool.submit_signal(root, "reviewed", {"checked": True}, visible["sequence"])
+                else:
+                    self.assertEqual(current_approval(self.control.executor.store, root).gate, visible)
+                    job = await pool.submit_resume(root, True, visible.expected_waiting_sequence,
+                                                   form={"memo": "original gate"}, actor_id="alice")
+                result = await pool.wait(job["job_id"], 3000)
+                self.assertEqual(result["status"], "succeeded", result)
+                self.assertEqual(self.control.get_run(root)["status"], "completed")
+                child = self.control.get_run(timer)
+                self.assertEqual(sum(event["type"] == "timer_elapsed" for event in child["events"]), 2)
+
+    async def test_older_nested_wait_backfills_the_timer_without_reissuing_the_gate(self):
+        from contextlib import closing
+        from skill2workflow.engine.signals import current_approval
+        from tests.test_dag_runner import mixed_timer_dag
+        from tests.test_engine_checkpoints import chain
+
+        root = Path(self.tmp.name) / "older"
+        with patch("skill2workflow.storage.repair_group_timers", create=True), \
+                patch("skill2workflow.engine.dag_runner.refresh_group_timer"):
+            with closing(LocalControlPlane(root, storage="sqlite", execution_owner="old")) as old:
+                old.publish_workflow(mixed_timer_dag())
+                old.publish_workflow(chain([{"id": "child", "title": "Child", "type": "sub_workflow",
+                                             "workflow_id": "fan", "version": "1"}]))
+                parent = old.run_published_workflow("flow", "1")
+                run_id = parent["run_id"]
+                nested = old.get_run(parent["execution"]["group"]["children"][0])
+                timer_id = nested["execution"]["group"]["children"][1]
+                gate = current_approval(old.executor.store, run_id).gate
+                with old.executor.store._connection() as db:
+                    self.assertIsNone(db.execute("select 1 from run_timers").fetchone())
+        with closing(LocalControlPlane(root, storage="sqlite", execution_owner="new")) as control:
+            pool = WorkerPool(control, workers=2, lease_seconds=3)
+            await pool.start()
+            try:
+                for _ in range(100):
+                    if control.get_run(timer_id)["status"] == "completed":
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertEqual(control.get_run(timer_id)["status"], "completed")
+                self.assertEqual(control.get_run(run_id)["events"], parent["events"])
+                self.assertEqual(current_approval(control.executor.store, run_id).gate, gate)
+                job = await pool.submit_resume(run_id, True, gate.expected_waiting_sequence,
+                                               form={"memo": "same saved approval"}, actor_id="alice")
+                self.assertEqual((await pool.wait(job["job_id"], 3000))["status"], "succeeded")
+                self.assertEqual(control.get_run(run_id)["status"], "completed")
+                self.assertEqual(control.inspect_run_audit(summary_only=True)["status"], "clean")
+            finally:
+                await pool.close()
+
     async def test_signal_and_persisted_timer_run_through_queue_after_restart(self):
         from tests.test_engine_checkpoints import chain
         from skill2workflow.api.identity import bound_identity
@@ -267,13 +351,20 @@ async def check_recovered_trigger(test, control, pool):
 def check_concurrent_votes(test, first, replica):
     one, two, other = [first.enqueue("resume", run, {}, "vote-" + actor, actor)
                        for run, actor in (("run_gate", "alice"), ("run_gate", "bob"), ("run_other", "carl"))]
-    claimed = first.claim("first", 3, 60)
+    timer = first.enqueue("timer", "run_gate", {"sequence": -1}, "branch-timer", "branch-timer")
+    claimed = first.claim("first", 4, 60)
     test.assertEqual({j["job_id"] for j in claimed}, {one["job_id"], other["job_id"]})
     test.assertEqual(replica.claim("second", 3, 60), [])
     test.assertTrue(first.begin(one["job_id"], "first"))
+    recovery = replica.enqueue("checkpoint", "run_gate", {}, "checkpoint-recovery", "checkpoint-recovery")
+    recovered, = replica.claim("second", 3, 60)
+    test.assertEqual(recovered["job_id"], recovery["job_id"])
     test.assertEqual(replica.claim("second", 3, 60), [])
     test.assertTrue(first.finish(one["job_id"], "first", result={}))
     test.assertEqual([j["job_id"] for j in replica.claim("second", 3, 60)], [two["job_id"]])
+    test.assertTrue(replica.begin(two["job_id"], "second"))
+    test.assertTrue(replica.finish(two["job_id"], "second", result={}))
+    test.assertEqual([j["job_id"] for j in first.claim("first", 3, 60)], [timer["job_id"]])
 
 
 async def check_worker_continuity(case, pool, request, admitted):
