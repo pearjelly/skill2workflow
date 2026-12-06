@@ -13,6 +13,8 @@ Choose `schema_version: "0.3.0"` to use structured nodes in the Workflow DSL. Ea
 
 A parallel group persists all child run IDs before starting external work. Its result contains `child_run_ids` for inspecting each branch. Groups accept an optional `on_failure` transition. A group without that transition fails when a child fails. A flow can declare a compensation on a completed step, for example `"compensation": {"workflow_id": "undo_reservation", "version": "1"}`. On failure the runtime invokes the published compensating workflows in reverse completion order and records each result.
 
+When every suspended child in a group is waiting on a timer, the parent wakes the earliest deadline first. A parent that fails after a join can compensate work completed by successful children. Each compensation receives the input of the child that completed the step, including that iteration's `input.item` for `for_each`. On recovery, a completed compensation is reused from its recorded run ID.
+
 For a recoverable connector operation, declare `side_effect` as `none` or `idempotent`. The declaration is a promise about the operation. An idempotent provider call should derive its idempotency token from the durable run ID and node ID. When a worker loses its lease, another worker can resume a replayable trigger from its saved node and reuse completed children. The default `unknown` keeps an interrupted external operation available for operator review. The CLI command `skill2workflow resume-from-checkpoint RUN_ID --state-dir DIR` accepts a fenced, replayable SQLite run. DSL 0.3 connector retry backoff uses a durable timer and releases the execution slot between attempts.
 
 ## Service requests

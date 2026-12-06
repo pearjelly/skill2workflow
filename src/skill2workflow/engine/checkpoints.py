@@ -71,17 +71,49 @@ def resume_checkpoint(executor, state):
         return executor._drive(state)
 
 
+def _branch_steps(executor, state, child_ids, depth):
+    steps = []
+    for child_id in child_ids:
+        try:
+            child = executor.get_run(child_id)
+        except FileNotFoundError:
+            # A persisted group can fail before every child has been admitted.
+            continue
+        if child["execution"].get("parent_run_id") != state["run_id"]:
+            raise ValueError("compensation branch is not owned by the parent run")
+        # A failed child owns its own compensation. An interrupted child can
+        # have an unknown outcome and is never replayed from the parent.
+        if child["status"] == "completed":
+            steps.extend(_compensable_steps(executor, child, depth + 1))
+    return sorted(steps, reverse=True)
+
+
+def _compensable_steps(executor, state, depth=0):
+    if depth >= 16:
+        return
+    group = state["execution"].get("group", {})
+    yield from _branch_steps(executor, state, group.get("children", ()), depth)
+    nodes = executor._node_map(state["workflow"])
+    events = state["events"]
+    for sequence in reversed(range(len(events))):
+        event = events[sequence]
+        node_id, kind = event["node_id"], event["type"]
+        if kind == "node_completed" and nodes.get(node_id, {}).get("compensation"):
+            yield event["timestamp"], state["run_id"], sequence, node_id
+        if kind in ("node_completed", "node_failed"):
+            result = state["node_results"].get(node_id, {})
+            yield from _branch_steps(executor, state, result.get("child_run_ids", ()), depth)
+
+
 def compensate(executor, state):
     from ..storage import ExecutionFencedError
-    nodes = executor._node_map(state["workflow"])
     flow = state["execution"]
     if flow.get("depth", 0) >= 16 or flow.get("compensation_finished"):
         return
     ledger = flow.get("compensations")
     if ledger is None:
-        ledger = [{"node": e["node_id"], "run_id": "run_" + uuid4().hex[:12]}
-                  for e in reversed(state["events"]) if e["type"] == "node_completed"
-                  and nodes.get(e["node_id"], {}).get("compensation")]
+        ledger = [{"node": node, "run_id": "run_" + uuid4().hex[:12], "source_run_id": origin}
+                  for _, origin, _, node in _compensable_steps(executor, state)]
         if not ledger:
             return
         flow["compensations"] = ledger
@@ -90,17 +122,21 @@ def compensate(executor, state):
     for step in ledger:
         if state["status"] == "cancelled":
             return
-        if "status" in step:
+        if step.get("status") == "completed":
             continue
+        if "status" in step:
+            break
         node_id = step["node"]
-        reference = nodes[node_id]["compensation"]
         try:
             try:
                 child = executor.get_run(step["run_id"])
             except FileNotFoundError:
+                origin = step.get("source_run_id", state["run_id"])
+                source = state if origin == state["run_id"] else executor.get_run(origin)
+                reference = executor._node_map(source["workflow"])[node_id]["compensation"]
                 workflow = executor.resolve_child_workflow(reference["workflow_id"], reference["version"])
                 from ..input_schema import validate_trigger_input
-                inputs = state["context"].get("input", {})
+                inputs = source["context"].get("input", {})
                 validate_trigger_input(workflow.get("input_schema"), inputs)
                 child = executor.run(workflow, {"input": inputs, "compensating_node": node_id},
                                      assigned_run_id=step["run_id"], branch_execution={

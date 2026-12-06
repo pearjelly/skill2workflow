@@ -208,7 +208,14 @@ def execute_group(executor, state, node):
             label = "failure"
         else:
             return fail(executor, state, "dag_child_failed")
-    elif waiting := next((child for child in children if child["status"] == "waiting"), None):
+    elif waiting_children := [child for child in children if child["status"] == "waiting"]:
+        # Only the parent owns a queued timer. Arm the earliest deadline when
+        # every suspended branch has one. Human and signal waits keep their order.
+        waiting = waiting_children[0]
+        if len(waiting_children) > 1 and all(
+            child["execution"].get("wait", {}).get("kind") == "timer" for child in waiting_children
+        ):
+            waiting = min(waiting_children, key=lambda child: child["execution"]["wait"]["due_at"])
         frame["waiting_child"] = waiting["run_id"]
         state["status"] = "waiting"
         child_wait = waiting["execution"].get("wait")

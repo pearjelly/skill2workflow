@@ -1,6 +1,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from skill2workflow.control_plane import LocalControlPlane
 from tests.test_dag_runner import dag
@@ -84,6 +85,72 @@ class EngineCheckpoints(TestCase):
         self.assertEqual(run["status"], "failed")
         self.assertEqual(self.runtime.calls, ["a", "b", "undo_b", "undo_a"])
         self.assertEqual([e["node_id"] for e in run["events"] if e["type"] == "compensation_completed"], ["b", "a"])
+
+    def test_saga_uses_successful_parallel_and_loop_branch_contexts(self):
+        class TrackInput(Effects):
+            def __init__(self):
+                super().__init__()
+                self.undone = []
+
+            def execute_connector(self, node, *, context, **kwargs):
+                if node["id"] == "undo_left":
+                    self.undone.append(context["input"].get("item"))
+                return super().execute_connector(node, **kwargs)
+
+        runtime = TrackInput()
+        self.control.executor.connector_runtime = runtime
+        self.control.publish_workflow(chain([effect("undo_left")], "undo_left"))
+        for kind, expected in (("parallel", [None]), ("for_each", ["first", "second"])):
+            with self.subTest(kind=kind):
+                runtime.undone.clear()
+                workflow = dag(kind)
+                workflow["workflow"]["id"] = kind
+                next(node for node in workflow["nodes"] if node["id"] == "collect")["max_concurrency"] = 1
+                next(node for node in workflow["nodes"] if node["id"] == "left")["compensation"] = {
+                    "workflow_id": "undo_left", "version": "1",
+                }
+                join = next(node for node in workflow["nodes"] if node["id"] == "join")
+                join.pop("on_success")
+                join.update(type="decision", branches=[{"when": {"path": "/input/commit", "exists": True}, "to": "end"}],
+                            default="failure")
+                next(edge for edge in workflow["edges"] if edge["id"] == "join_end")["label"] = "branch_0"
+                workflow["edges"].append({"id": "join_failure", "from": "join", "to": "failure", "label": "default"})
+                self.control.publish_workflow(workflow)
+                run = self.control.run_published_workflow(kind, "1", {"input": {"rows": expected}})
+                self.assertEqual(run["status"], "failed")
+                self.assertEqual(runtime.undone, expected[::-1])
+                compensated = [e for e in run["events"] if e["type"] == "compensation_completed"]
+                self.assertEqual([e["node_id"] for e in compensated], ["left"] * len(expected))
+                self.assertEqual(len({e["child_run_id"] for e in compensated}), len(expected))
+
+    def test_saga_recovers_joined_compensation_without_repeating_completed_undo(self):
+        self.control.publish_workflow(chain([effect("undo_left")], "undo_left"))
+        flow = dag()
+        next(node for node in flow["nodes"] if node["id"] == "left")["compensation"] = {
+            "workflow_id": "undo_left", "version": "1",
+        }
+        next(node for node in flow["nodes"] if node["id"] == "end")["type"] = "failure"
+        executor = self.control.executor
+        original = executor._event
+
+        def crash_after_undo(state, kind, node_id, extra=None, **options):
+            if kind == "compensation_completed":
+                raise RuntimeError("before saving compensation receipt")
+            return original(state, kind, node_id, extra, **options)
+
+        with patch.object(executor, "_event", side_effect=crash_after_undo):
+            with self.assertRaisesRegex(RuntimeError, "before saving compensation receipt"):
+                executor.run(flow, assigned_run_id="run_saga")
+        pending = self.control.get_run("run_saga")["execution"]["compensations"][0]
+        self.assertNotIn("status", pending)
+        self.assertEqual(self.control.get_run(pending["run_id"])["status"], "completed")
+        owner = self.open("recovery")
+        owner.recover_interrupted_runs()
+        recovered = owner.executor.resume_from_checkpoint("run_saga")
+        self.assertEqual(recovered["status"], "failed")
+        self.assertEqual(self.runtime.calls.count("undo_left"), 1)
+        self.assertEqual([e["child_run_id"] for e in recovered["events"] if e["type"] == "compensation_completed"],
+                         [pending["run_id"]])
 
     def test_durable_signal_matches_exact_wait_and_timer_survives_reopen(self):
         flow = chain([{"id": "go", "type": "wait_signal", "title": "Go", "signal": "release"},

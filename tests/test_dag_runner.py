@@ -1,4 +1,5 @@
 import threading
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -72,6 +73,38 @@ class DagRunnerTests(TestCase):
             children = [control.get_run(key) for key in result["child_run_ids"]]
             self.assertTrue(all(child["execution"]["parent_run_id"] == run["run_id"] for child in children))
             self.assertTrue(all("join" not in child["node_results"] for child in children))
+
+    def test_reopened_group_wakes_its_earliest_timer_before_a_slower_first_branch(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            control = LocalControlPlane(root, storage="sqlite", execution_owner="first")
+            workflow = dag()
+            for node in workflow["nodes"]:
+                if node["id"] in ("left", "right"):
+                    node.pop("connector")
+                    node.pop("on_failure")
+                    node.update(type="timer", delay_ms=60000 if node["id"] == "left" else 30)
+            workflow["nodes"] = [n for n in workflow["nodes"] if n["id"] != "failure"]
+            workflow["edges"] = [e for e in workflow["edges"] if e["to"] != "failure"]
+            control.publish_workflow(workflow)
+            state = control.run_published_workflow("fan", "1")
+            slow_id, fast_id = state["execution"]["group"]["children"]
+            fast = control.get_run(fast_id)["execution"]["wait"]
+            control.close()
+            with closing(LocalControlPlane(root, storage="sqlite", execution_owner="second")) as reopened:
+                parent = reopened.get_run(state["run_id"])
+                wait = parent["execution"]["wait"]
+                self.assertEqual((wait["due_at"], wait["child_run_id"], wait["child_sequence"]),
+                                 (fast["due_at"], fast_id, fast["sequence"]))
+                after = reopened.executor.wake_timer(state["run_id"], wait["sequence"], now=fast["due_at"])
+                self.assertEqual(reopened.get_run(fast_id)["status"], "completed")
+                self.assertEqual(reopened.get_run(slow_id)["status"], "waiting")
+                second = after["execution"]["wait"]
+                self.assertEqual(second["child_run_id"], slow_id)
+                with self.assertRaisesRegex(ValueError, "expected wait"):
+                    reopened.executor.wake_timer(state["run_id"], wait["sequence"], now=second["due_at"])
+                done = reopened.executor.wake_timer(state["run_id"], second["sequence"], now=second["due_at"])
+                self.assertEqual(done["status"], "completed")
 
     def test_for_each_bounds_parallel_work_and_rejects_excess_before_dispatch(self):
         with TemporaryDirectory() as tmp:
