@@ -13,7 +13,7 @@ from .backup import (
     _create_state_backup,
     _validate_runtime_state,
     inspect_state_backup_readiness,
-    restore_state_backup,
+    _restored_rollback,
 )
 from .persistence import schema, snapshot_shapes
 from .state_layout import (
@@ -91,9 +91,9 @@ def upgrade_state(
         if backup_summary["state_layout_version"] != plan["source_layout_version"]:
             raise ValueError("source layout changed during state upgrade")
         split = staging_root / "split"
-        restore_state_backup(backup, split)
-        _merge_split_state(split, upgraded)
-        _validate_runtime_state(upgraded, expected_layout=CURRENT_STATE_LAYOUT_VERSION)
+        with _restored_rollback(backup, split, backup_summary):
+            _merge_split_state(split, upgraded)
+            _validate_runtime_state(upgraded, expected_layout=CURRENT_STATE_LAYOUT_VERSION)
         publish_directory(upgraded, output, "upgrade output directory")
     return _upgrade_report("upgraded", plan["source_layout_version"], backup_summary)
 

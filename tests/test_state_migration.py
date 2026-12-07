@@ -505,6 +505,60 @@ class StateMigrationTests(StateWorkspaceTestCase):
                 self.assertEqual(_database_bytes(source), before)
                 self.assertEqual(verify_state_backup(backup)["status"], "valid")
 
+    def test_upgrade_uses_the_rollback_backup_captured_for_this_source(self):
+        from skill2workflow.backup import _create_state_backup
+
+        source, output, backup, _ = self._legacy_upgrade()
+        other, replacement = self.root / "other", self.root / "replacement"
+        _populate_legacy_state(other)
+        create_state_backup(other, replacement)
+        original = self.root / "original"
+        before = _database_bytes(source)
+
+        def switch_after_capture(*args, **kwargs):
+            result = _create_state_backup(*args, **kwargs)
+            backup.rename(original)
+            replacement.rename(backup)
+            return result
+
+        with patch("skill2workflow.migration._create_state_backup", side_effect=switch_after_capture):
+            with self.assertRaisesRegex(ValueError, "backup changed"):
+                upgrade_state(source, output, backup)
+        self.assertFalse(output.exists())
+        self.assertEqual(_database_bytes(source), before)
+        for archive in (original, backup):
+            self.assertEqual(verify_state_backup(archive)["status"], "valid")
+
+    def test_upgrade_rechecks_rollback_and_private_split_members_before_publication(self):
+        for boundary in ("private-restore", "rollback"):
+            with self.subTest(boundary=boundary), TemporaryDirectory() as tmp:
+                self._check_upgrade_rejects_stage_change(Path(tmp), boundary)
+
+    def _check_upgrade_rejects_stage_change(self, root, boundary):
+        from skill2workflow import backup as backup_module
+
+        source, output, backup = root / "source", root / "output", root / "backup"
+        _populate_state(source, split=True)
+        before = _database_bytes(source)
+        copy = backup_module._verify_backup_payload
+
+        def verify_then_add(root, manifest, *, copy_from=None):
+            copy(root, manifest, copy_from=copy_from)
+            if copy_from is not None and copy_from.samefile(backup) and boundary == "private-restore":
+                (root / "workflows" / "extra").write_text("unregistered")
+
+        def merge_then_change(split, unified):
+            _merge_split_state(split, unified)
+            if boundary == "rollback":
+                (backup / "runs.sqlite3").write_bytes(b"changed rollback")
+
+        with patch.object(backup_module, "_verify_backup_payload", side_effect=verify_then_add), \
+                patch("skill2workflow.migration._merge_split_state", side_effect=merge_then_change):
+            with self.assertRaisesRegex(ValueError, "backup changed|undeclared or missing"):
+                upgrade_state(source, output, backup)
+        self.assertFalse(output.exists())
+        self.assertEqual(_database_bytes(source), before)
+
     def test_upgrade_rechecks_source_layout_at_backup_boundary(self):
         source, output, backup, _ = self._legacy_upgrade()
 

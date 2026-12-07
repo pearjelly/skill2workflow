@@ -283,8 +283,9 @@ def _create_state_backup(state_dir, output_dir, now_epoch=None, *, online=False,
                             local_schedule_count=sum(entry["kind"] == "schedule" for entry in entries),
                             connector_inventory=any(entry["kind"] == "connectors" for entry in entries))
         _write_backup_manifest(staging / "manifest.json", manifest)
-        verified = _verify_backup_directory(staging)
-    return verified
+        if _verify_backup_directory(staging) != manifest:
+            raise ValueError("backup changed during snapshot verification")
+    return manifest
 
 
 def verify_state_backup(backup_dir: Path) -> Dict[str, object]:
@@ -679,20 +680,38 @@ def _verify_manifest_state(root, manifest):
                             synthesized=manifest["scheduler_database_synthesized"])
 
 
+@contextmanager
+def _restored_rollback(backup, stage, manifest):
+    """Copy the exact rollback archive verified at capture into a private migration stage."""
+    payload, signature = _inventory_manifest(backup)
+    if _parse_backup_manifest(payload) != manifest:
+        raise ValueError("pre-upgrade backup changed since capture")
+    with _unchanged_backup_tree(backup, manifest, "pre-upgrade backup changed during restore") as declared:
+        stage.mkdir(mode=0o700)
+        _verify_backup_payload(stage, manifest, copy_from=backup)
+        _verify_backup_tree(stage, declared, has_manifest=False)
+        yield
+    _inventory_manifest(backup, signature)
+
+
+@contextmanager
+def _unchanged_backup_tree(root, manifest, changed, *, transient_root=False):
+    declared = _declared_members(manifest)
+    before = _inventory_fingerprint(root, declared, transient_root=transient_root)
+    yield declared
+    if _inventory_fingerprint(root, declared, transient_root=transient_root) != before:
+        raise ValueError(changed)
+
+
 def _verify_retained_snapshot(root, manifest):
     """Recheck the private post-purge database and its preapproved files before publication."""
-    declared = _declared_members(manifest)
-    # A WAL fence can create and remove its sidecars. The root identity, exact
-    # membership, and the full version of every member must remain stable.
-    before = _inventory_fingerprint(root, declared, transient_root=True)
-    _, _, databases = _backup_source(root)
-    with ExitStack() as writers:
-        _lock_databases(root, writers, databases)
-        _verify_manifest_state(root, manifest)
-    # The closed files must still have their approved post-purge digests.
-    _verify_backup_members(root, manifest)
-    if _inventory_fingerprint(root, declared, transient_root=True) != before:
-        raise ValueError("retention workspace changed during verification")
+    # A WAL fence can create and remove its sidecars. Keep full identity checks for every member.
+    with _unchanged_backup_tree(root, manifest, "retention workspace changed during verification", transient_root=True):
+        _, _, databases = _backup_source(root)
+        with ExitStack() as writers:
+            _lock_databases(root, writers, databases)
+            _verify_manifest_state(root, manifest)
+        _verify_backup_members(root, manifest)
 
 
 @contextmanager
@@ -712,10 +731,10 @@ def _open_backup_directory(path, parent_fd=None):
         os.close(fd)
 
 
-def _verify_backup_tree(backup: Path, declared, *, identities=None) -> None:
+def _verify_backup_tree(backup: Path, declared, *, identities=None, has_manifest=True) -> None:
     """Walk only directories implied by the manifest and stop on the first extra."""
     root = PurePosixPath(".")
-    expected = {root: {"manifest.json": False}}
+    expected = {root: {"manifest.json": False} if has_manifest else {}}
     for relative in declared:
         expected.setdefault(relative.parent, {})[relative.name] = False
         for parent in relative.parents:
