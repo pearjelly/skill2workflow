@@ -649,14 +649,18 @@ def build_run_detail_from_control(
     if not isinstance(compact_overlays, dict):
         raise ValueError("run detail projection is invalid")
     audit_events = control.list_audit_events(run_id=str(run_id), limit=max_events)
-    safe_overlays = _safe_compact_run_overlays(node_ids, compact_overlays, audit_events, current_node, state)
+    from .domain.run_detail import DetailEvent, ExecutionEvent
+
+    legacy = detail_version == "0.1.0"
+    event_shape = DetailEvent if legacy else ExecutionEvent
+    safe_overlays = _safe_compact_run_overlays(node_ids, compact_overlays, audit_events, current_node, state, legacy=legacy)
     returned_events = events[-max_events:]
     start_index = max(0, total_event_count - len(returned_events))
     safe_events = []
     for index, event in enumerate(returned_events):
         if not isinstance(event, dict):
             continue
-        safe_event = redacted_run_event(event, sequence=start_index + index + 1)
+        safe_event = _project_run_event(event, start_index + index + 1, event_shape)
         # Deadline events carry a fixed code rather than error text. Use
         # the bounded event tail even for legacy SQLite overlays, without
         # publishing the code or treating a declared rejection as an error.
@@ -667,13 +671,7 @@ def build_run_detail_from_control(
             if isinstance(node_id, str) and node_id in safe_overlays:
                 safe_overlays[node_id]["has_error"] = True
         safe_events.append(safe_event)
-    if detail_version == "0.1.0":
-        for overlay in safe_overlays.values():
-            overlay.pop("execution", None)
-        for event in safe_events:
-            event.pop("execution", None)
-            event.pop("branch_index", None)
-    elif detail_version != "0.2.0":
+    if not legacy and detail_version != "0.2.0":
         raise ValueError("unsupported run detail version")
     return {
         "schema_version": "skill2workflow-run-detail-" + detail_version,
@@ -743,7 +741,7 @@ def _safe_compact_run_overlays(
     compact_overlays: Dict[str, object],
     audit_events: List[Dict[str, object]],
     current_node: str,
-    state: Dict[str, object],
+    state: Dict[str, object], *, legacy: bool = False,
 ) -> Dict[str, Dict[str, object]]:
     """Add bounded audit counts to the persisted value-free node projection."""
 
@@ -756,6 +754,7 @@ def _safe_compact_run_overlays(
             audit_counts[node_id] = audit_counts.get(node_id, 0) + 1
     from .domain.run_detail import ExecutionOverlay
 
+    excluded = {"execution"} if legacy else None
     projected = {}
     for node_id in node_ids:
         overlay = compact_overlays.get(node_id)
@@ -766,7 +765,7 @@ def _safe_compact_run_overlays(
         safe.update(node_id=node_id, audit_event_count=audit_counts.get(node_id, 0),
                     has_error=bool(overlay.get("error") or overlay.get("has_error")))
         try:
-            projected[node_id] = ExecutionOverlay.model_validate(safe).model_dump()
+            projected[node_id] = ExecutionOverlay.model_validate(safe).model_dump(exclude=excluded)
         except ValueError:
             raise ValueError("run detail projection is invalid") from None
     return projected
@@ -775,10 +774,13 @@ def _safe_compact_run_overlays(
 def redacted_run_event(event: Dict[str, object], sequence: int) -> Dict[str, object]:
     """Project one event using a fixed allowlist; never copy arbitrary payloads."""
 
-    safe: Dict[str, object] = {"sequence": _safe_non_negative_int(sequence)}
     from .domain.run_detail import ExecutionEvent
+    return _project_run_event(event, sequence, ExecutionEvent)
 
-    for field in ExecutionEvent.__annotations__:
+
+def _project_run_event(event, sequence, shape):
+    safe: Dict[str, object] = {"sequence": _safe_non_negative_int(sequence)}
+    for field in shape.__annotations__:
         if field == "sequence":
             continue
         if field == "has_error":

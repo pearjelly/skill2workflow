@@ -6,7 +6,7 @@ import re
 from .domain.run_detail import DetailEvent, ExplainedEventPage, RunEventPage
 from ._operator_text import operator_text
 from ._runtime_limit import describe_runtime_limit, recorded_runtime_limit
-from .dashboard import MAX_RUN_DETAIL_EVENTS, redacted_run_event
+from .dashboard import MAX_RUN_DETAIL_EVENTS, _project_run_event
 from .storage import MAX_EXPECTED_WAITING_SEQUENCE
 
 
@@ -15,7 +15,6 @@ EXPLAINED_SCHEMA = "skill2workflow-run-event-page-0.2.0"
 DEFAULT_LIMIT = 25
 MAX_BYTES = 64 * 1024
 _INVALID = "run event page unavailable"
-_FIELDS = DetailEvent.__annotations__.keys()
 
 
 class EventCursorError(ValueError):
@@ -60,8 +59,7 @@ def build_event_page(store, run_id, *, limit, before_sequence, explain_stop=Fals
                                                  check_terminal_node=explain_stop)
     first = rows[0][0] if rows else 0
     report = {"schema_version": SCHEMA, "run_id": run_id, "run_status": status,
-              "events": [{key: value for key, value in redacted_run_event(event, sequence).items() if key in _FIELDS}
-                         for sequence, event in rows],
+              "events": [_project_run_event(event, sequence, DetailEvent) for sequence, event in rows],
               "window": {"limit": limit, "before_sequence": before_sequence, "total": total,
                          "next_before_sequence": first if first > 1 else None}}
     if explain_stop:

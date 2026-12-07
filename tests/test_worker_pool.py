@@ -316,6 +316,52 @@ class WorkerPoolTests(IsolatedAsyncioTestCase):
         resumed = await self.pool.wait(resume["job_id"], 3000)
         self.assertEqual(resumed["result"], {"run_id": a["run_id"], "status": "completed", "approved": True})
 
+    async def test_committed_queue_cancellation_wakes_only_its_receipt_waiters(self):
+        import sqlite3
+
+        first = await self.pool.submit_trigger(self.request)
+        other = await self.pool.submit_trigger({**self.request, "idempotency_key": "other-wait"})
+        initial_reads = asyncio.Event()
+        reads = []
+        get = self.pool.get
+
+        async def observe(key):
+            result = await get(key)
+            reads.append(key)
+            if len(reads) == 3:
+                initial_reads.set()
+            return result
+
+        with patch.object(self.pool, "get", observe):
+            jobs = [asyncio.create_task(self.pool.wait(key, 30000))
+                    for key in (first["job_id"], first["job_id"], other["job_id"])]
+            try:
+                await asyncio.wait_for(initial_reads.wait(), 3)
+                self.assertFalse(await self.pool.cancel_queued("missing"))
+                with self.pool.queue._write() as db:
+                    db.execute("create table reject_commit(id text references worker_jobs(job_id) "
+                               "deferrable initially deferred)")
+                    db.execute("create trigger reject_cancel after update of status on worker_jobs "
+                               "begin insert into reject_commit values('missing'); end")
+                with self.assertRaises(sqlite3.IntegrityError):
+                    await self.pool.cancel_queued(first["run_id"])
+                self.assertEqual((await get(first["job_id"]))["status"], "queued")
+                self.assertFalse(any(job.done() for job in jobs))
+                with self.pool.queue._write() as db:
+                    db.execute("drop trigger reject_cancel")
+                self.assertTrue(await self.pool.cancel_queued(first["run_id"]))
+                completed, _ = await asyncio.wait(jobs, timeout=3, return_when=asyncio.FIRST_COMPLETED)
+                self.assertTrue(completed)
+                reports = await asyncio.wait_for(asyncio.gather(*jobs[:2]), 2)
+                self.assertEqual(reports, [dict(first, status="cancelled")] * 2)
+                self.assertFalse(jobs[2].done())
+                self.assertEqual(reads.count(other["job_id"]), 1)
+            finally:
+                for job in jobs:
+                    job.cancel()
+                await asyncio.gather(*jobs, return_exceptions=True)
+        self.assertFalse(self.pool._waiters)
+
     async def test_split_recovery_holds_run_evidence_across_the_workers_lease_guard(self):
         from skill2workflow.state_layout import SPLIT_STATE_LAYOUT_VERSION, write_state_layout_marker
 

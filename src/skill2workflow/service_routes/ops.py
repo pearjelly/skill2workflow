@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .. import service as service_module
 from ..domain import resources
-from ..api.transport import admitted, discovery, bounded_json, projection
+from ..api.transport import admitted, discovery, bounded_json, projection, read_query
 from ..operational_readiness import service_layout_version
 
 
@@ -115,12 +115,9 @@ class OpsRoutes:
         summary_only = not run_id and query == "summary=1"
         page = None
         if query and not summary_only:
-            try:
-                if run_id:
-                    raise ValueError("audit consistency query is invalid")
-                page = service_module._run_audit_page_query(query)
-            except ValueError:
-                raise service_module.WebhookError("audit consistency query is invalid") from None
+            if run_id:
+                raise service_module.WebhookError("audit consistency query is invalid")
+            page = read_query(service_module._run_audit_page_query, query, "audit consistency query is invalid")
         try:
             if page is None:
                 options = {"summary_only": True} if summary_only else {}

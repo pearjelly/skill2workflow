@@ -1,7 +1,7 @@
 """Read-only backup and retention resources."""
 
 from .. import service as service_module
-from ..api.transport import admitted, discovery, projection, read_contract
+from ..api.transport import admitted, discovery, projection, read_contract, read_query
 from ..domain import resources
 from ..domain.requests import OPERATIONS
 
@@ -18,10 +18,7 @@ class BackupRoutes:
 
     def _inventory(self, label, query_reader, build):
         content_length = service_module._content_length(self)
-        try:
-            query = query_reader(self.path)
-        except ValueError as error:
-            raise service_module.WebhookError(str(error), status_code=400) from error
+        query = read_query(query_reader, self.path)
         if content_length:
             raise service_module.WebhookError(f"{label} request must not include a body", status_code=400)
         return build(self._backup_directory(label), **query)

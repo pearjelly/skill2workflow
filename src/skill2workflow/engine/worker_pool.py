@@ -140,8 +140,11 @@ class WorkerPool:
             self._probe_unwatched_timers()
             self._wake.set()
         else:
-            for waiter in self._waiters.get(payload, ()):
-                waiter.set()
+            self._wake_waiters(payload)
+
+    def _wake_waiters(self, key):
+        for waiter in self._waiters.get(key, ()):
+            waiter.set()
 
     async def close(self):
         if self._closing:
@@ -321,7 +324,10 @@ class WorkerPool:
                 self._waiters.pop(job_id, None)
 
     async def cancel_queued(self, run_id):
-        return await self._db(self.queue.cancel_queued, run_id)
+        jobs = await self._db(self.queue.cancel_trigger_jobs, run_id)
+        for key in jobs:
+            self._wake_waiters(key)
+        return bool(jobs)
 
     def _arm_timer(self, source, deadline, *, notify=True):
         # Replace in place on edits/cancellation; high churn never leaves stale heads.
@@ -443,8 +449,7 @@ class WorkerPool:
         else:
             await self._db(self.queue.finish, key, self.owner, result=result)
         finally:
-            for waiter in self._waiters.get(key, ()):
-                waiter.set()
+            self._wake_waiters(key)
 
     def _execute(self, job):
         payload = dict(job["request"])

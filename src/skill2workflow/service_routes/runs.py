@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl
 from .. import service as service_module
 from ..domain import resources
 from ..domain.requests import APPROVAL_OUTCOME, EMPTY_OBJECT, LEGACY_RESUME, LOOKUP, RUN_DETAIL, RUN_EVENTS
-from ..api.transport import admitted, discovery, projection, read_contract
+from ..api.transport import admitted, discovery, projection, read_contract, read_query
 
 
 def run_write(operation, contract, required, malformed):
@@ -57,25 +57,20 @@ class RunRoutes:
 
         from ..run_event_page import parse_event_query
         query = service_module.urlsplit(self.path).query
+        if not query:
+            return self._run_detail(run_id, "0.2.0")
         params = parse_qsl(query, keep_blank_values=True)
-        detail_version = "0.2.0"
         if any(key == "detail_version" for key, _ in params):
             if len(params) != 1 or params[0][1] not in ("0.1.0", "0.2.0"):
                 raise service_module.WebhookError("invalid run detail version")
-            detail_version = params[0][1]
-        try:
-            options = parse_event_query(query)
-        except ValueError:
-            raise service_module.WebhookError("invalid run event page query") from None
+            return self._run_detail(run_id, params[0][1])
+        options = read_query(parse_event_query, query, "invalid run event page query")
         if options is not None:
             return self._run_events(run_id, options)
-        try:
-            sequence = service_module._approval_outcome_query(self.path)
-        except ValueError:
-            raise service_module.WebhookError("approval outcome query is invalid") from None
+        sequence = read_query(service_module._approval_outcome_query, self.path, "approval outcome query is invalid")
         if sequence is not None:
             return self._approval_outcome(run_id, sequence)
-        return self._run_detail(run_id, detail_version)
+        return self._run_detail(run_id, "0.2.0")
 
     @projection(RUN_EVENTS, missing_file="run not found", compact=True)
     def _run_events(self, run_id, options):

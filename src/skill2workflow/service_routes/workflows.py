@@ -6,7 +6,7 @@ from functools import partial
 
 from .. import service as service_module
 from ..domain import requests, resources
-from ..api.transport import admitted, discovery, mutation, projection, read_contract
+from ..api.transport import admitted, discovery, mutation, projection, read_contract, read_query
 from ..preflight import HttpMappingPreflightBudgetError, _PreflightInput, build_workflow_release_request_preflight
 
 
@@ -54,10 +54,7 @@ class WorkflowRoutes:
 
         from .pagination import ExplanationQuery
         from ..explanation_page import build_explanation_page, ExplanationChecksumMismatch, ExplanationPageRangeError
-        try:
-            paging = ExplanationQuery.parse(self.path)
-        except ValueError:
-            raise service_module.WebhookError("workflow explanation query is invalid") from None
+        paging = read_query(ExplanationQuery.parse, self.path, "workflow explanation query is invalid")
         workflow = self.runtime_service.control_plane.get_workflow(*parts)
         try:
             return build_explanation_page(workflow, **paging) if paging else service_module.build_workflow_explanation(workflow)

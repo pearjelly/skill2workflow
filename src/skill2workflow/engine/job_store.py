@@ -158,17 +158,20 @@ class JobQueue:
             return self._first_timer(db)
 
     def cancel_queued(self, run_id):
+        return bool(self.cancel_trigger_jobs(run_id))
+
+    def cancel_trigger_jobs(self, run_id):
         with self._write() as db:
             # Cover the gap between claiming a trigger and allocating its run.
             # The executor rechecks the job guard under the run's writer lock.
-            changed = db.execute("""
+            db.execute("""
                 update worker_jobs set status='cancelled', request_json=null, owner=null, lease_until=null
                 where run_id=? and operation='trigger' and (status in ('queued','leased') or
                     (status='running' and not exists(select 1 from runs where run_id=?)))
-            """, (run_id, run_id)).rowcount
-            return bool(changed or db.execute(
-                "select 1 from worker_jobs where run_id=? and operation='trigger' and status='cancelled'", (run_id,),
-            ).fetchone())
+            """, (run_id, run_id))
+            return [key for key, in db.execute(
+                "select job_id from worker_jobs where run_id=? and operation='trigger' and status='cancelled'", (run_id,),
+            )]
 
 
 class SQLiteJobQueue(JobQueue):
@@ -189,21 +192,21 @@ class SQLiteJobQueue(JobQueue):
     def close(self):
         self._connections.close()
 
-    def _has_work(self, source, parameters=()):
-        with self._connections.connection() as db:
-            return db.execute("select 1 " + source + " limit 1", parameters).fetchone() is not None
-
     def recover(self, *, now=None):
         epoch = time.time() if now is None else now
-        if self._has_work("from worker_jobs where status in ('leased','running') and lease_until<=?", (epoch,)):
+        with self._connections.connection() as db:
+            expired = db.execute("select 1 from worker_jobs where status in ('leased','running') "
+                                 "and lease_until<=? limit 1", (epoch,)).fetchone()
+        if expired:
             super().recover(now=now)
 
     def _claim_rows(self, owner, count, lease, *, now):
         source = "from worker_jobs j where " + CLAIMABLE.format(position="rowid")
-        if not self._has_work(source):
-            return []
-        # A peer may claim or cancel after the read; select again under the writer.
-        with self._write() as db:
+        with self._connections.connection() as db:
+            if not db.execute(f"select 1 {source} limit 1").fetchone():
+                return []
+            # Another writer may have claimed or cancelled before this lock.
+            db.execute("begin immediate")
             epoch = time.time() if now is None else now
             rows = db.execute(
                 f"select job_id,run_id,operation,request_json {source} order by j.rowid limit ?", (count,),

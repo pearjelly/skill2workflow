@@ -19,6 +19,27 @@ from tests.test_service import AUTH_TOKEN, _get_json
 
 
 class RunEventPageTests(TestCase):
+    def test_both_history_profiles_read_only_their_public_event_fields(self):
+        from skill2workflow.run_event_page import build_event_page
+        from tests.test_approval_preconditions import _control
+
+        class HistoryEvent(dict):
+            def __contains__(self, field):
+                if field in ("branch_index", "execution"):
+                    raise AssertionError(f"history page read execution-only field {field}")
+                return super().__contains__(field)
+
+        with TemporaryDirectory() as tmp:
+            control, _, waiting = _control(Path(tmp))
+            self.addCleanup(control.close)
+            store, run_id = control.executor.store, waiting["run_id"]
+            status, total, rows = store.read_event_window(run_id, limit=50, before_sequence=None)
+            observed = [(sequence, HistoryEvent(event)) for sequence, event in rows]
+            with patch.object(store, "read_event_window", return_value=(status, total, observed)):
+                for explained in (True, False):
+                    page = build_event_page(store, run_id, limit=50, before_sequence=None, explain_stop=explained)
+                    self.assertEqual([event["type"] for event in page["events"]], [event["type"] for _, event in rows])
+
     def test_explain_stop_reads_only_the_terminal_marker_in_this_page(self):
         with TemporaryDirectory() as tmp, _service(Path(tmp)) as (svc, runtime, first, cfg):
             c, rid = svc.control_plane, first["run_id"]

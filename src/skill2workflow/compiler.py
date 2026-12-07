@@ -683,25 +683,12 @@ def _validate_dag_dependencies(node_map, successors, entry, indexes, errors):
               and isinstance(node.get("requires"), list) and node["requires"]}
     if not agents or entry not in node_map:
         return single_entry
-    # Only named output dependencies can be observed by an agent. Keeping every
-    # ancestor here would take quadratic memory even for a simple step chain.
-    required = {key for values in agents.values() for key in values if isinstance(key, str)}
-    dominators: dict[str, set[str]] = {}
-    ready = roots
-    while ready:
-        for key in ready:
-            sources = parents[key]
-            available = set.intersection(*(dominators[source] for source in sources)) if sources else set()
-            if key in required:
-                available.add(key)
-            dominators[key] = available
-        topology.done(*ready)
-        ready = topology.get_ready()
+    dominates = _index_dag_dominators(topology, parents, roots)
     for node_id, requires in agents.items():
         for dependency_index, dependency in enumerate(requires):
             if not isinstance(dependency, str) or dependency not in node_map:
                 code = "agent_dependency_missing"
-            elif dependency == node_id or dependency not in dominators.get(node_id, set()):
+            elif not dominates(dependency, node_id):
                 code = "agent_dependency_not_dominating"
             else:
                 continue
@@ -710,6 +697,52 @@ def _validate_dag_dependencies(node_map, successors, entry, indexes, errors):
                 ["nodes", indexes[node_id], "requires", dependency_index],
             ))
     return single_entry
+
+
+def _index_dag_dominators(topology, parents, ready):
+    """Index strict dominators with logarithmic ancestor lookups."""
+    root = object()
+    depths = {root: 0}
+    ancestors = {root: []}
+
+    def ascend(node, distance):
+        while distance:
+            level = distance.bit_length() - 1
+            node = ancestors[node][level]
+            distance -= 1 << level
+        return node
+
+    def shared_ancestor(left, right):
+        if depths[left] < depths[right]:
+            left, right = right, left
+        left = ascend(left, depths[left] - depths[right])
+        if left == right:
+            return left
+        for level in range(depths[left].bit_length() - 1, -1, -1):
+            if level < len(ancestors[left]) and ancestors[left][level] != ancestors[right][level]:
+                left, right = ancestors[left][level], ancestors[right][level]
+        return ancestors[left][0]
+
+    while ready:
+        for node in ready:
+            incoming = iter(parents[node])
+            parent = next(incoming, root)
+            for predecessor in incoming:
+                parent = shared_ancestor(parent, predecessor)
+                if parent is root:
+                    break
+            depths[node] = depths[parent] + 1
+            levels = ancestors[node] = [parent]
+            for level in range(depths[node].bit_length() - 1):
+                levels.append(ancestors[levels[-1]][level])
+        topology.done(*ready)
+        ready = topology.get_ready()
+
+    def dominates(source, target):
+        distance = depths[target] - depths[source]
+        return distance > 0 and ascend(target, distance) == source
+
+    return dominates
 
 
 def _apply_step_routes(workflow, steps):

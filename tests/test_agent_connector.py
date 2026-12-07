@@ -143,6 +143,31 @@ class AgentConnectorTests(TestCase):
                 change(candidate['nodes'][1])
                 self.assertTrue(validate_workflow_structured(candidate))
 
+    def test_large_chain_of_agent_dependencies_has_a_bounded_validation_footprint(self):
+        import tracemalloc
+
+        ids = ["start", *(f"agent_{i}" for i in range(1200)), "end"]
+        nodes = [{"id": "start", "type": "start", "title": "Start", "on_success": ids[1]}]
+        for previous, key, successor in zip(ids[:-2], ids[1:-1], ids[2:], strict=True):
+            nodes.append({"id": key, "type": "tool_call", "title": key, "on_success": successor,
+                          "connector": {"id": "deterministic_agent", "kind": "agent"},
+                          "action": {"kind": "agent_instruction", "instruction": "Classify"},
+                          "requires": [] if previous == "start" else [previous], "output_schema": OUTPUT})
+        nodes.append({"id": "end", "type": "end", "title": "End"})
+        workflow = {
+            "schema_version": "0.2.0",
+            "workflow": {"id": "agent-chain", "name": "Agent chain", "status": "draft", "version": "0.1.0"},
+            "entry": "start", "nodes": nodes,
+            "edges": [{"id": key, "from": key, "to": target, "label": "next"} for key, target in zip(ids[:-1], ids[1:], strict=True)],
+        }
+        tracemalloc.start()
+        try:
+            self.assertEqual(validate_workflow_structured(workflow), [])
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 16 * 1024 * 1024)
+
     def test_dependency_must_dominate_the_agent_across_all_decision_paths(self):
         config = {'connector': 'deterministic_agent', 'instruction': 'Classify', 'requires': [2], 'output_schema': OUTPUT}
         text = ('## Steps\n'
