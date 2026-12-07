@@ -3,7 +3,6 @@ import json
 import socket
 import threading
 import time
-from contextlib import contextmanager
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -13,7 +12,7 @@ from unittest.mock import patch
 
 from scripts.skill2workflow_testing.service import linear_workflow
 from tests.http_fixtures import HTTPServer
-from tests.support.http import LoopbackServer, authenticated_peer, bearer_file, json_peer, request_peer, send_json as _send_json
+from tests.support.http import LoopbackServer, asserted_exchanges, authenticated_peer, bearer_file, json_peer, request_peer, send_json as _send_json
 from tests.support.backups import state_retention_policy
 from tests.support.service_reports import (
     filtered_run_page, probe_report, run_listing, run_status_counts, schedule_deleted, schedule_write, workflow_diff, workflow_inventory, workflow_receipt,
@@ -105,22 +104,8 @@ class ServiceClientTests(TestCase):
         self.assertEqual(observed, [{"path": path, "authorization": None} for path in ("/healthz", "/readyz")])
         return report
 
-    @contextmanager
-    def assert_peer(self, *exchanges):
-        observed, expected, handlers = [], [], []
-        for method, path, body, response in exchanges:
-            entry = {"method": method, "path": path, "authorization": f"Bearer {AUTH_TOKEN}", "body": body}
-            if method == "GET":
-                entry["content_length"] = None
-            expected.append(entry)
-            handlers.append(json_peer(method, response, observed=observed, raw_body=isinstance(body, bytes),
-                                      fields=tuple(entry)))
-        with authenticated_peer(handlers[0], AUTH_TOKEN, *handlers[1:]) as remote:
-            yield remote
-        self.assertEqual(observed, expected)
-
     def assert_wire(self, fetch, method, path, payload, *args, body=b"", **options):
-        with self.assert_peer((method, path, body, payload)) as (url, token_file):
+        with asserted_exchanges(self, AUTH_TOKEN, (method, path, body, payload)) as (url, token_file):
             report = fetch(url, token_file, *args, **options)
         self.assertEqual(report, payload)
         return report
@@ -295,64 +280,32 @@ class ServiceClientTests(TestCase):
         )
         self.assert_refused_before_transport(cases)
 
-    def test_recurring_schedule_update_uses_authenticated_put_and_validates_redacted_contract(self):
+    def test_recurring_schedule_replace_and_patch_bind_their_body_and_receipt(self):
+        fields = {"workflow_id": "workflow_recurring_v2", "version": "2.0.0", "interval_seconds": 120}
         definition = _recurring_definition()
-        definition["schedule"].update(
-            {
-                "workflow_id": "workflow_recurring_v2",
-                "version": "2.0.0",
-                "interval_seconds": 120,
-            }
-        )
+        definition["schedule"].update(fields)
         definition["trigger"]["input"] = {"report": "updated"}
+        expected_at = "2026-08-11T00:00:00+00:00"
+        for fetch, method, action, document in (
+            (put_recurring_schedule_update, "PUT", "update", definition),
+            (patch_recurring_schedule, "PATCH", "patch", fields),
+        ):
+            with self.subTest(method=method):
+                payload = schedule_write(action, workflow_id="workflow_recurring_v2", version="2.0.0", interval=120,
+                                         next_run_at="2026-08-11T00:01:00+00:00", changed=True)
+                result = self.assert_wire(fetch, method, "/api/v1/recurring-schedules/schedule_hourly_report", payload,
+                                          "schedule_hourly_report", document, expected_next_run_at=expected_at,
+                                          body={"schedule": document, "expected_next_run_at": expected_at})
+                self.assertTrue(result["changed"])
 
-        payload = schedule_write(
-            "update", workflow_id="workflow_recurring_v2", version="2.0.0", interval=120,
-            next_run_at="2026-08-11T00:01:00+00:00", changed=True,
-        )
-
-        result = self.assert_wire(
-            put_recurring_schedule_update, "PUT", "/api/v1/recurring-schedules/schedule_hourly_report",
-            payload, "schedule_hourly_report", definition, expected_next_run_at="2026-08-11T00:00:00+00:00",
-            body={'schedule': definition, 'expected_next_run_at': '2026-08-11T00:00:00+00:00'},
-        )
-
-        self.assertTrue(result["changed"])
-
-    def test_recurring_schedule_patch_uses_authenticated_patch_and_rejects_trigger_input(self):
-        patch_fields = {"workflow_id": "workflow_recurring_v2", "version": "2.0.0", "interval_seconds": 120}
-
-        payload = schedule_write(
-            "patch", workflow_id="workflow_recurring_v2", version="2.0.0", interval=120,
-            next_run_at="2026-08-11T00:01:00+00:00", changed=True,
-        )
-
-        result = self.assert_wire(
-            patch_recurring_schedule, "PATCH", "/api/v1/recurring-schedules/schedule_hourly_report",
-            payload, "schedule_hourly_report", patch_fields,
-            expected_next_run_at="2026-08-11T00:00:00+00:00",
-            body={'schedule': patch_fields, 'expected_next_run_at': '2026-08-11T00:00:00+00:00'},
-        )
-
-        self.assertTrue(result["changed"])
-
-    def test_recurring_schedule_create_uses_authenticated_post_and_redacted_contract(self):
-        definition = _recurring_definition()
-
-        payload = schedule_write("create", created=True)
-
-        result = self.assert_wire(
-            post_recurring_schedule_create, "POST", "/api/v1/recurring-schedules", payload, definition,
-            body={"schedule": definition},
-        )
-
-        self.assertTrue(result["created"])
-
-    def test_recurring_schedule_create_accepts_replay_with_advanced_progress(self):
-        definition = _recurring_definition()
-        payload = schedule_write("create", next_run_at="2026-08-11T01:00:00+00:00", created=False)
-        self.assert_wire(post_recurring_schedule_create, "POST", "/api/v1/recurring-schedules",
-                         payload, definition, body={"schedule": definition})
+    def test_recurring_schedule_creation_binds_new_and_replayed_receipts(self):
+        for receipt in (schedule_write("create", created=True),
+                        schedule_write("create", next_run_at="2026-08-11T01:00:00+00:00", created=False)):
+            with self.subTest(created=receipt["created"]):
+                definition = _recurring_definition()
+                result = self.assert_wire(post_recurring_schedule_create, "POST", "/api/v1/recurring-schedules",
+                                          receipt, definition, body={"schedule": definition})
+                self.assertIs(result["created"], receipt["created"])
 
     def test_audit_event_page_uses_authenticated_get_and_validates_contract(self):
         self.assert_wire(
@@ -531,21 +484,13 @@ class ServiceClientTests(TestCase):
             payload, "workflow_remote_release", "1.2.2", "1.2.3",
         )
 
-    def test_service_workflow_deprecate_uses_fixed_redacted_contract(self):
-        payload = workflow_receipt("deprecation", "workflow_remote_release", "1.2.2", "deprecated", "a" * 64)
-
-        self.assert_wire(
-            post_workflow_deprecation, "POST", "/api/v1/workflow-deprecations", payload,
-            "workflow_remote_release", "1.2.2",
-            body={"workflow_id": "workflow_remote_release", "version": "1.2.2"},
-        )
-
-    def test_service_workflow_deprecate_sends_compare_and_swap_metadata(self):
-        payload = workflow_receipt("deprecation", "workflow_remote_release", "1.2.2", "deprecated", "a" * 64)
-        guard = {"expected_checksum": "a" * 64, "expected_aliases": []}
-        self.assert_wire(post_workflow_deprecation, "POST", "/api/v1/workflow-deprecations", payload,
-                         "workflow_remote_release", "1.2.2", **guard,
-                         body={"workflow_id": "workflow_remote_release", "version": "1.2.2", **guard})
+    def test_workflow_deprecation_binds_identity_and_optional_compare_and_swap(self):
+        workflow, version = "workflow_remote_release", "1.2.2"
+        receipt = workflow_receipt("deprecation", workflow, version, "deprecated", "a" * 64)
+        for guard in ({}, {"expected_checksum": "a" * 64, "expected_aliases": []}):
+            with self.subTest(guard=guard):
+                self.assert_wire(post_workflow_deprecation, "POST", "/api/v1/workflow-deprecations", receipt,
+                                 workflow, version, **guard, body={"workflow_id": workflow, "version": version, **guard})
 
     def test_invalid_workflow_arguments_are_refused_before_transport(self):
         cases = (
@@ -575,35 +520,18 @@ class ServiceClientTests(TestCase):
             body={'workflow_id': 'workflow_remote_release', 'version': '1.2.3', 'alias': 'production', 'expected_current_version': '1.2.2'},
         )
 
-    def test_service_workflow_publish_uses_fixed_contract(self):
+    def test_draft_workflow_operations_bind_document_and_value_free_receipt(self):
         workflow = _workflow_document()
-        payload = workflow_receipt("release", "workflow_remote_release", "1.2.3", "published", publication_candidate_checksum(workflow))
-
-        self.assert_wire(
-            post_workflow_release, "POST", "/api/v1/workflow-releases", payload, workflow,
-            body={"workflow": workflow},
-        )
-
-    def test_service_workflow_release_preflight_uses_fixed_value_free_contract(self):
-        payload = release_preflight("workflow_remote_release", "1.2.3", nodes=2)
-
-
-        workflow = _workflow_document()
-        self.assert_wire(
-            post_workflow_release_preflight, "POST", "/api/v1/workflow-release-preflights", payload,
-            workflow, body={"workflow": workflow},
-        )
-
-    def test_service_workflow_release_target_review_uses_fixed_value_free_contract(self):
-        workflow = _workflow_document()
-        payload = release_target_review(
-            "workflow_remote_release", "1.2.3", nodes=2, checksum=publication_candidate_checksum(workflow),
-        )
-
-        self.assert_wire(
-            post_workflow_release_target_review, "POST", "/api/v1/workflow-release-target-reviews", payload,
-            workflow, body={"workflow": workflow},
-        )
+        identity = ("workflow_remote_release", "1.2.3")
+        checksum = publication_candidate_checksum(workflow)
+        for fetch, path, payload in (
+            (post_workflow_release, "/api/v1/workflow-releases", workflow_receipt("release", *identity, "published", checksum)),
+            (post_workflow_release_preflight, "/api/v1/workflow-release-preflights", release_preflight(*identity, nodes=2)),
+            (post_workflow_release_target_review, "/api/v1/workflow-release-target-reviews",
+             release_target_review(*identity, nodes=2, checksum=checksum)),
+        ):
+            with self.subTest(endpoint=path):
+                self.assert_wire(fetch, "POST", path, payload, copy.deepcopy(workflow), body={"workflow": workflow})
 
     def test_service_workflow_publish_rejects_oversized_request_before_network(self):
         with bearer_file(AUTH_TOKEN) as token_file:
@@ -809,7 +737,7 @@ class ServiceClientTests(TestCase):
     def test_recurring_dispatch_list_uses_authenticated_global_and_targeted_paths(self):
         schedule_id = "schedule_hourly_report"
         global_listing, targeted = dispatch_list(), dispatch_list(schedule_id)
-        with self.assert_peer(
+        with asserted_exchanges(self, AUTH_TOKEN,
             ("GET", "/api/v1/recurring-schedule-dispatches", b"", global_listing),
             ("GET", f"/api/v1/recurring-schedules/{schedule_id}/dispatches", b"", targeted),
         ) as (url, token):
@@ -834,7 +762,7 @@ class ServiceClientTests(TestCase):
         body = {"expected_completed_at": "2026-08-11T00:01:00+00:00", "outcome": "effect_not_observed"}
         posted = dispatch_review(changed=True)
         fetched = dispatch_review(changed=False)
-        with self.assert_peer(("POST", path, body, posted), ("GET", path, b"", fetched)) as (url, token):
+        with asserted_exchanges(self, AUTH_TOKEN, ("POST", path, body, posted), ("GET", path, b"", fetched)) as (url, token):
             self.assertEqual(post_recurring_schedule_dispatch_review(url, token, "dispatch_001", **body), posted)
             self.assertEqual(fetch_recurring_schedule_dispatch_review(url, token, "dispatch_001"), fetched)
 
@@ -892,7 +820,7 @@ class ServiceClientTests(TestCase):
     def test_resume_and_cancel_send_bearer_token_and_exact_json_contracts(self):
         resumed = {"run_id": RUN_ID, "status": "completed", "approved": True}
         cancelled = {"run_id": RUN_ID, "status": "cancelled"}
-        with self.assert_peer(
+        with asserted_exchanges(self, AUTH_TOKEN,
             ("POST", f"/runs/{RUN_ID}/resume", {"approved": True}, resumed),
             ("POST", f"/runs/{RUN_ID}/cancel", {}, cancelled),
         ) as (url, token):

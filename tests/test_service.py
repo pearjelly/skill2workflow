@@ -291,6 +291,21 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             self.assertGetBodyRejected(host, port, path, operation)
         return report
 
+    @contextmanager
+    def two_report_pages(self, config, path, query, *, anonymous_query=""):
+        """Read the second real socket response using only the cursor supplied by the first."""
+        with serving_address(config) as (host, port):
+            url = f"http://{host}:{port}{path}"
+            self.assertUnauthorized(_get_json(url + anonymous_query))
+            first = self.assertResponseStatus(_get_json(url + query, token=AUTH_TOKEN))
+            next_url = url + query + "&cursor=" + first["window"]["next_cursor"]
+            second = self.assertResponseStatus(_get_json(next_url, token=AUTH_TOKEN))
+            yield url, first, second
+
+    def authenticated_asgi_read(self, request, path):
+        self.assertUnauthorized(request("GET", path))
+        return self.assertResponseStatus(request("GET", path, token=AUTH_TOKEN))
+
     def assertIngressAudit(self, events, route, *, authenticated):
         self.assertEqual(
             [event["type"] for event in events if event.get("route") == route],
@@ -1532,29 +1547,36 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertEqual(service.status, "starting")
         self.assertEqual(audit_count_after, audit_count_before)
 
-    def test_recurring_schedule_create_is_authenticated_idempotent_redacted_and_audited(self):
-        config = self.config
-        state_dir = config.state_dir
-        service = RuntimeService(config)
-        definition = _recurring(
-            "schedule_remote_create", enabled=True, trigger={"input": {"private": "must-not-leak"}}
-        )
+    def schedule_fixture(self, schedule_id, *, private="must-not-leak", existing=True):
+        service = RuntimeService(self.config)
+        definition = _recurring(schedule_id, enabled=True, trigger={"input": {"private": private}})
+        if existing:
+            service.scheduler.dispatcher.store.add(definition)
+        return service, definition
+
+    @contextmanager
+    def schedule_change(self, service, path, method, valid):
         with serving(service):
             host, port = service.server_address
-            url = f"http://{host}:{port}/api/v1/recurring-schedules"
-            self.assertPostRefusals(url, {"schedule": definition},
-                                  {"unexpected": definition}, "recurring schedule create body must contain schedule")
-            created = self.assertResponseStatus(_post_json(url, {'schedule': definition}, token=AUTH_TOKEN))
-            replay = self.assertResponseStatus(_post_json(url, {'schedule': definition}, token=AUTH_TOKEN))
+            url = f"http://{host}:{port}/api/v1/recurring-schedules{path}"
+            self.assertUnauthorized(method(url, valid))
+            yield partial(method, url, token=AUTH_TOKEN)
+
+    def test_recurring_schedule_create_is_authenticated_idempotent_redacted_and_audited(self):
+        service, definition = self.schedule_fixture("schedule_remote_create", existing=False)
+        with self.schedule_change(service, "", _post_json, {"schedule": definition}) as create:
+            self.assertApiError(create({"unexpected": definition}), 400, "recurring schedule create body must contain schedule")
+            created = self.assertResponseStatus(create({"schedule": definition}))
+            replay = self.assertResponseStatus(create({"schedule": definition}))
             changed = json.loads(json.dumps(definition))
             changed["schedule"]["interval_seconds"] = 120
             self.assertApiError(
-                _post_json(url, {"schedule": changed}, token=AUTH_TOKEN),
+                create({"schedule": changed}),
                 409,
                 "recurring schedule already exists",
             )
         stored = service.scheduler.dispatcher.store.get("schedule_remote_create")
-        audit = LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
+        audit = self.open_control().list_audit_events()
 
         self.assertTrue(created["created"])
         self.assertEqual(created["schedule_id"], "schedule_remote_create")
@@ -1572,17 +1594,8 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertEqual([event["created"] for event in created_events], [True, False])
 
     def test_recurring_schedule_action_is_authenticated_idempotent_and_audited(self):
-        config = self.config
-        state_dir = config.state_dir
-        service = RuntimeService(config)
-        service.scheduler.dispatcher.store.add(
-            _recurring('schedule_service_report', enabled=True, trigger={'input': {'private': 'must-not-leak'}})
-        )
-        with serving(service):
-            host, port = service.server_address
-            url = f"http://{host}:{port}/api/v1/recurring-schedules/schedule_service_report/disable"
-            self.assertUnauthorized(_post_json(url, {}))
-            disable = partial(_post_json, url, token=AUTH_TOKEN)
+        service, _ = self.schedule_fixture("schedule_service_report")
+        with self.schedule_change(service, "/schedule_service_report/disable", _post_json, {}) as disable:
             for body, status, diagnostic in (
                 ({"unexpected": True}, 400, "recurring schedule action body must be an empty JSON object"),
                 ({"expected_next_run_at": None}, 400, "expected_next_run_at must be a non-empty timestamp"),
@@ -1593,7 +1606,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             action = self.assertResponseStatus(disable({"expected_next_run_at": "2099-08-11T00:00:00Z"}))
             repeated = self.assertResponseStatus(disable({}))
         stored = service.scheduler.dispatcher.store.get("schedule_service_report")
-        audit = LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
+        audit = self.open_control().list_audit_events()
 
         self.assertEqual(action["schema_version"], "skill2workflow-recurring-schedule-action-0.1.0")
         self.assertEqual(action["schedule_id"], "schedule_service_report")
@@ -1609,13 +1622,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertNotIn("must-not-leak", json.dumps(audit, ensure_ascii=False))
 
     def test_recurring_schedule_update_is_authenticated_cas_preserving_and_redacted(self):
-        config = self.config
-        state_dir = config.state_dir
-        service = RuntimeService(config)
-        definition = _recurring(
-            "schedule_remote_update", enabled=True, trigger={"input": {"private": "must-not-leak"}}
-        )
-        service.scheduler.dispatcher.store.add(definition)
+        service, definition = self.schedule_fixture("schedule_remote_update")
         dispatcher = service.scheduler.dispatcher
         self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
         dispatcher.claim_due("2099-08-11T00:00:00Z", now_epoch=1001)
@@ -1629,19 +1636,13 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
                 "enabled": True,
             }
         )
-        with serving(service):
-            host, port = service.server_address
-            url = f"http://{host}:{port}/api/v1/recurring-schedules/schedule_remote_update"
-            self.assertUnauthorized(
-                _put_json(url, {"schedule": update, "expected_next_run_at": "2099-08-11T00:00:00+00:00"})
-            )
-            self.assertApiError(
-                _put_json(url, {"schedule": update}, token=AUTH_TOKEN),
-                400,
-                "recurring schedule update body must contain schedule and expected_next_run_at",
-            )
+        original_time = "2099-08-11T00:00:00+00:00"
+        with self.schedule_change(service, "/schedule_remote_update", _put_json,
+                                  {"schedule": update, "expected_next_run_at": original_time}) as submit:
+            self.assertApiError(submit({"schedule": update}), 400,
+                                "recurring schedule update body must contain schedule and expected_next_run_at")
             def replace_schedule(definition, timestamp):
-                return _put_json(url, {"schedule": definition, "expected_next_run_at": timestamp}, token=AUTH_TOKEN)
+                return submit({"schedule": definition, "expected_next_run_at": timestamp})
 
             updated = self.assertResponseStatus(replace_schedule(update, current["schedule"]["next_run_at"]))
             repeated = self.assertResponseStatus(replace_schedule(update, updated["next_run_at"]))
@@ -1649,7 +1650,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             self.assertApiError(replace_schedule(stale, "2099-08-11T00:00:00+00:00"), 409,
                                 "recurring schedule update precondition failed")
         stored = dispatcher.store.get("schedule_remote_update")
-        audit = LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
+        audit = self.open_control().list_audit_events()
 
         self.assertTrue(updated["changed"])
         self.assertEqual(updated["workflow_id"], "workflow_service_v2")
@@ -1667,13 +1668,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertNotIn("must-not-leak", json.dumps(audit, ensure_ascii=False))
 
     def test_recurring_schedule_patch_preserves_trigger_and_rejects_trigger_fields(self):
-        config = self.config
-        state_dir = config.state_dir
-        service = RuntimeService(config)
-        definition = _recurring(
-            "schedule_remote_patch", enabled=True, trigger={"input": {"private": "patch-secret"}}
-        )
-        service.scheduler.dispatcher.store.add(definition)
+        service, _ = self.schedule_fixture("schedule_remote_patch", private="patch-secret")
         with serving(service):
             host, port = service.server_address
             url = f"http://{host}:{port}/api/v1/recurring-schedules/schedule_remote_patch"
@@ -1692,7 +1687,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
                 with self.subTest(changes=changes):
                     self.assertApiError(submit({"schedule": changes, "expected_next_run_at": timestamp}), status, diagnostic)
         stored = service.scheduler.dispatcher.store.get("schedule_remote_patch")
-        audit = LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
+        audit = self.open_control().list_audit_events()
 
         self.assertTrue(updated["changed"])
         self.assertEqual(updated["workflow_id"], "workflow_service_v2")
@@ -1703,29 +1698,19 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         self.assertTrue(any(event.get("type") == "recurring_schedule_patched" for event in audit))
 
     def test_recurring_schedule_delete_requires_disabled_cas_and_preserves_history(self):
-        config = self.config
-        state_dir = config.state_dir
-        service = RuntimeService(config)
-        definition = _recurring(
-            "schedule_remote_delete", enabled=True, trigger={"input": {"private": "must-not-leak"}}
-        )
+        service, _ = self.schedule_fixture("schedule_remote_delete")
         store = service.scheduler.dispatcher.store
-        store.add(definition)
         store.set_enabled_with_result("schedule_remote_delete", False)
-        with serving(service):
-            host, port = service.server_address
-            url = f"http://{host}:{port}/api/v1/recurring-schedules/schedule_remote_delete"
-            timestamp = "2099-08-11T00:00:00+00:00"
-            confirmed = {"expected_next_run_at": timestamp, "confirm": True}
-            self.assertUnauthorized(_delete_json(url, confirmed))
-            remove = partial(_delete_json, url, token=AUTH_TOKEN)
+        timestamp = "2099-08-11T00:00:00+00:00"
+        confirmed = {"expected_next_run_at": timestamp, "confirm": True}
+        with self.schedule_change(service, "/schedule_remote_delete", _delete_json, confirmed) as remove:
             self.assertApiError(remove({"expected_next_run_at": timestamp}), 400,
                                 "recurring schedule delete body must contain expected_next_run_at and confirm")
             self.assertApiError(remove(dict(confirmed, expected_next_run_at="2099-08-11T00:01:00+00:00")), 409,
                                 "recurring schedule delete precondition failed")
             deleted = self.assertResponseStatus(remove(confirmed))
             replay = self.assertResponseStatus(remove(confirmed))
-        audit = LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
+        audit = self.open_control().list_audit_events()
         with store._connection() as connection:
             dispatch_count = connection.execute(
                 "select count(*) from schedule_dispatches where schedule_id = ?",
@@ -1842,8 +1827,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         service._server.server_close()
         (state_dir / "workflows" / "orphan.json").write_text("{}", encoding="utf-8")
         with api_request(config) as request:
-            self.assertUnauthorized(request('GET', '/api/v1/workflow-artifacts'))
-            accepted = self.assertResponseStatus(request('GET', '/api/v1/workflow-artifacts', token=AUTH_TOKEN))
+            accepted = self.authenticated_asgi_read(request, '/api/v1/workflow-artifacts')
 
         self.assertEqual(
             accepted["schema_version"],
@@ -1857,8 +1841,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
     def test_backup_readiness_is_authenticated_and_reports_active_lease(self):
         config = self.config
         with api_request(config) as request:
-            self.assertUnauthorized(request('GET', '/api/v1/backup-readiness'))
-            accepted = self.assertResponseStatus(request('GET', '/api/v1/backup-readiness', token=AUTH_TOKEN))
+            accepted = self.authenticated_asgi_read(request, '/api/v1/backup-readiness')
 
         self.assertEqual(
             accepted["schema_version"],
@@ -1874,10 +1857,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         backup_parent = config.backup_parent_dir
         create_state_backup(config.state_dir, backup_parent / "customer-private-2026-08-17")
         with api_request(config) as request:
-            self.assertUnauthorized(request('GET', '/api/v1/backup-inventory?max_items=1'))
-            accepted = self.assertResponseStatus(
-                request("GET", "/api/v1/backup-inventory?max_items=1", token=AUTH_TOKEN)
-            )
+            accepted = self.authenticated_asgi_read(request, '/api/v1/backup-inventory?max_items=1')
             self.assertApiError(
                 request("GET", "/api/v1/backup-inventory?max_items=101", token=AUTH_TOKEN),
                 400,
@@ -1906,27 +1886,10 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
         manifest_path = invalid / "manifest.json"
         original = manifest_path.read_text(encoding="utf-8")
         manifest_path.write_text(original.replace("{", '{"database_count": 3,', 1), encoding="utf-8")
-        with serving_address(config) as (host, port):
-            base_url = f"http://{host}:{port}"
-            self.assertUnauthorized(_get_json(f'{base_url}/api/v1/backup-inventory-pages?max_items=2'))
-            first = self.assertResponseStatus(
-                _get_json(f"{base_url}/api/v1/backup-inventory-pages?max_items=2", token=AUTH_TOKEN)
-            )
-            cursor = first["window"]["next_cursor"]
-            second = self.assertResponseStatus(
-                _get_json(
-                    f"{base_url}/api/v1/backup-inventory-pages?max_items=2&cursor={cursor}",
-                    token=AUTH_TOKEN,
-                )
-            )
-            self.assertApiError(
-                _get_json(
-                    f"{base_url}/api/v1/backup-inventory-pages?cursor=not-a-valid-cursor",
-                    token=AUTH_TOKEN,
-                ),
-                400,
-                "backup inventory page cursor is invalid",
-            )
+        with self.two_report_pages(config, "/api/v1/backup-inventory-pages", "?max_items=2",
+                                   anonymous_query="?max_items=2") as (url, first, second):
+            self.assertApiError(_get_json(url + "?cursor=not-a-valid-cursor", token=AUTH_TOKEN),
+                                400, "backup inventory page cursor is invalid")
 
         self.assertEqual(first["schema_version"], "skill2workflow-remote-backup-inventory-page-0.1.0")
         self.assertEqual(first["total"], 4)
@@ -2120,32 +2083,16 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
                     "connector_metadata": {"secret": "private connector value"},
                 }
             )
-        audit_count_before = len(control.list_audit_events())
-        with serving(config) as running:
-            host, port = running.server_address
-            base_url = f"http://{host}:{port}/api/v1/audit-events"
-            self.assertUnauthorized(_get_json(base_url))
-            first_status, first = _get_json(
-                base_url + "?workflow_id=workflow_private_remote&max_items=2",
-                token=AUTH_TOKEN,
-            )
-            second_status, second = _get_json(
-                base_url + "?workflow_id=workflow_private_remote&max_items=2&cursor=" + first["window"]["next_cursor"],
-                token=AUTH_TOKEN,
-            )
-            self.assertApiError(
-                _get_raw_get(base_url, token=AUTH_TOKEN, body=b"{}"),
-                400,
-                "audit event page request must not include a body",
-            )
-        audit_count_after = len(self.open_control().list_audit_events())
+        with self.assertAuditCountUnchanged(control), self.two_report_pages(
+            config, "/api/v1/audit-events", "?workflow_id=workflow_private_remote&max_items=2"
+        ) as (url, first, second):
+            self.assertApiError(_get_raw_get(url, token=AUTH_TOKEN, body=b"{}"),
+                                400, "audit event page request must not include a body")
 
-        self.assertEqual((first_status, second_status), (200, 200))
         self.assertEqual(first["schema_version"], "skill2workflow-audit-event-list-0.1.0")
         self.assertEqual([event["sequence"] for event in first["events"]], [2, 3])
         self.assertEqual([event["sequence"] for event in second["events"]], [1])
         self.assertRedacted(first, "private raw provider error", "private connector value")
-        self.assertEqual(audit_count_after, audit_count_before)
 
     def test_support_bundle_is_authenticated_redacted_bounded_and_read_only(self):
         control, _ = self.seed_private_run("private-bundle-input", "private-bundle-output")

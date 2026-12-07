@@ -10,6 +10,7 @@ from starlette.responses import JSONResponse
 from .. import service
 from ..domain.api import HTTP_RESPONSES, Job, Resume, Signal
 from ..domain.requests import EMPTY_OBJECT
+from ..engine.job_store import job_is_terminal
 from ..service_routes import JOB_ROUTES, MAX_WAIT_MS, url_for
 from ..webhooks import parse_webhook_request, _content_length
 
@@ -58,7 +59,8 @@ def install_jobs(app, resources, read):
                     job = await worker.submit_resume(run_id, approval.approved, approval.expected_waiting_sequence,
                                                      form=approval.form, actor_id=request.scope["grant"].actor_id)
             if wait_ms:
-                job = await worker.wait(job["job_id"], wait_ms)
+                if not job_is_terminal(job):
+                    job = await worker.wait(job["job_id"], wait_ms)
                 if job["status"] == "succeeded":
                     return JSONResponse(job["result"])
                 if error := job.get("error"):

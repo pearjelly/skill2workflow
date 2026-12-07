@@ -11,16 +11,13 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from datetime import datetime, timezone
 
-from .job_store import SQLiteJobQueue, _encode
+from .job_store import SQLiteJobQueue, _encode, job_is_terminal
 from ..api.tracing import job_identity, worker_span
 from ..api.identity import bound_identity, current_identity
 from ..control_plane import LocalControlPlane, last_recorded_approval
 from ..domain.dsl import MAX_DAG_CONCURRENCY
 from ..storage import ExecutionFencedError
 from ..triggers import normalize_trigger_request, trigger_request_fingerprint
-
-
-_TERMINAL = {"succeeded", "failed", "cancelled", "uncertain"}
 
 
 class _AdmissionBatch:
@@ -229,10 +226,13 @@ class WorkerPool:
             self.queue.enqueue_unkeyed(inserts)
         return responses
 
-    async def submit_trigger(self, request):
-        report = await self._trigger_batch.add((request, job_identity()))
-        self._wake.set()
+    def _submitted(self, report):
+        if not job_is_terminal(report):
+            self._wake.set()
         return report
+
+    async def submit_trigger(self, request):
+        return self._submitted(await self._trigger_batch.add((request, job_identity())))
 
     def _enqueue_resume(self, run_id, approved, sequence, form, actor_id, identity):
         from .signals import checked_vote, current_approval
@@ -269,8 +269,7 @@ class WorkerPool:
 
     async def submit_resume(self, run_id, approved, expected_waiting_sequence=None, *, form=None, actor_id=None):
         report = await self._db(self._enqueue_resume, run_id, approved, expected_waiting_sequence, form, actor_id or current_identity().get("actor_id"), job_identity())
-        self._wake.set()
-        return report
+        return self._submitted(report)
 
     async def submit_signal(self, run_id, signal, payload, expected_waiting_sequence):
         from ..triggers import normalize_trigger_input
@@ -289,8 +288,7 @@ class WorkerPool:
                 or wait.get("sequence") != expected_waiting_sequence):
             raise ValueError("signal does not match the waiting run")
         job = await self._db(self.queue.enqueue, "signal", run_id, {**request, "_identity": job_identity()}, key, digest)
-        self._wake.set()
-        return job
+        return self._submitted(job)
 
     async def submit_checkpoint(self, run_id):
         from .checkpoints import replayable_tree
@@ -299,8 +297,7 @@ class WorkerPool:
             raise ValueError("run has no replayable interrupted checkpoint")
         key = _encode(["checkpoint", run_id, len(state["events"])])
         job = await self._db(self.queue.enqueue, "checkpoint", run_id, {"_identity": job_identity()}, key, key)
-        self._wake.set()
-        return job
+        return self._submitted(job)
 
     async def get(self, job_id):
         return await self._db(self.queue.get, job_id)
@@ -311,7 +308,7 @@ class WorkerPool:
         waiters.add(signal)
         try:
             report = await self.get(job_id)
-            if report["status"] in _TERMINAL or wait_ms <= 0:
+            if job_is_terminal(report) or wait_ms <= 0:
                 return report
             try:
                 await asyncio.wait_for(signal.wait(), wait_ms / 1000)

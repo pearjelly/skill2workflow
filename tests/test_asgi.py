@@ -435,6 +435,43 @@ class ASGICompatibilityTests(TestCase):
                 self.assertEqual(resumed.json()["status"], "completed")
             runtime.scheduler.stop()
 
+    def test_waiting_http_replay_uses_the_acknowledged_terminal_receipt(self):
+        from contextlib import nullcontext
+        from unittest.mock import patch
+        from skill2workflow.engine.worker_pool import WorkerPool
+        from tests.support.runtime import asgi_client
+        from tests.test_service import _approval_workflow
+
+        with TemporaryDirectory() as tmp:
+            runtime = RuntimeService(_service_config(Path(tmp)))
+            runtime.control_plane.publish_workflow(_approval_workflow())
+            path = "/api/v1/triggers/workflow_service_approval/0.1.0"
+            headers = {"Authorization": "Bearer " + AUTH_TOKEN}
+            with asgi_client(runtime, ready=True) as client:
+                for status, error in ((200, None), (409, ValueError("unavailable")), (503, OSError("interrupted"))):
+                    with self.subTest(status=status):
+                        headers["Idempotency-Key"] = f"settled-{status}"
+                        execution = patch.object(WorkerPool, "_execute", side_effect=error) if error else nullcontext()
+                        with execution:
+                            done = client.post(path + "?wait_ms=3000", headers=headers, json={})
+                        self.assertEqual(done.status_code, status)
+                        with patch.object(WorkerPool, "wait", side_effect=AssertionError("already settled")):
+                            replay = client.post(path + "?wait_ms=3000", headers=headers, json={})
+                        self.assertEqual((replay.status_code, replay.content), (status, done.content))
+
+                headers["Idempotency-Key"] = "settled-cancelled"
+                with patch.object(WorkerPool, "_start_commands", return_value=0):
+                    job = client.post(path, headers=headers, json={})
+                    self.assertEqual(job.status_code, 202)
+                    stop = client.post("/runs/" + job.json()["run_id"] + "/cancel", headers=headers, json={})
+                    self.assertEqual(stop.status_code, 200)
+                location = job.headers["Location"]
+                done = client.get(location, headers=headers)
+                self.assertEqual(done.json()["status"], "cancelled")
+                with patch.object(WorkerPool, "wait", side_effect=AssertionError("already settled")):
+                    replay = client.post(path + "?wait_ms=3000", headers=headers, json={})
+                self.assertEqual((replay.status_code, replay.content, replay.headers["Location"]), (202, done.content, location))
+
     def test_latency_histogram_uses_bounded_labels(self):
         with TemporaryDirectory() as tmp:
             runtime = RuntimeService(_service_config(Path(tmp)))

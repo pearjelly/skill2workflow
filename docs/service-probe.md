@@ -107,6 +107,6 @@ PYTHONWARNINGS=ignore::ResourceWarning PYTHONPATH=src python3 -m unittest \
   tests.test_service_client.ServiceClientTests.test_service_probe_distinguishes_not_ready_from_unavailable \
   tests.test_service_client.ServiceClientTests.test_service_wait_shares_real_transport_budget_and_does_not_contact_after_expiry \
   tests.test_service_client.ServiceClientTests.test_service_wait_refuses_late_ready_and_retains_the_last_complete_probe \
-  tests.test_cli.CliTests.test_service_probe_command_prints_contract_and_maps_ready_exit_code \
+  tests.test_cli.CliTests.test_service_probe_and_wait_return_status_and_options \
   -v
 ```

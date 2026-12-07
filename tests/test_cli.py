@@ -16,7 +16,7 @@ from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES
 from tests.support.workflows import (
     assert_numbered_skill_review, bearer_header, mapped_customer_workflow, numbered_skill_source, tool_workflow,
 )
-from tests.support.http import ConnectorPeer, authenticated_peer, json_peer
+from tests.support.http import ConnectorPeer, asserted_exchanges
 from tests.support.backups import backup_retention_policy, state_retention_policy
 from tests.support.cli import StateCommands, checked_cli, invoke_cli
 from tests.support.service_reports import (
@@ -645,13 +645,10 @@ name: authoring-publish
         )
 
     def assert_service_wire(self, args, method, path, payload, *, body=b""):
-        observed = []
         token = "cli-contract-test-token-0123456789abcdef"
-        peer = json_peer(method, payload, observed=observed, fields=("path", "authorization", "body"))
-        with authenticated_peer(peer, token) as (url, credential):
+        with asserted_exchanges(self, token, (method, path, body, payload)) as (url, credential):
             reply = self.assert_cli(*args, "--service-url", url, "--auth-token-file", credential)
         self.assertEqual(json.loads(reply.stdout), payload)
-        self.assertEqual(observed, [{"path": path, "authorization": "Bearer " + token, "body": body}])
 
     def test_service_retention_commands_load_the_named_policy_and_print_blocked_reports(self):
         from skill2workflow.cli import _load_json
@@ -689,18 +686,16 @@ name: authoring-publish
         self.assertEqual(json.loads(result.stdout), report)
         action.assert_called_once_with(origin, **sdk_options)
 
-    def test_service_probe_command_prints_contract_and_maps_ready_exit_code(self):
-        self.assert_readiness_cli("service-probe", "ready", 0)
-
-    def test_service_probe_command_maps_not_ready_exit_code(self):
-        self.assert_readiness_cli("service-probe", "not_ready", 1)
-
-    def test_service_wait_command_prints_ready_contract_and_options(self):
-        self.assert_readiness_cli("service-wait", "ready", 0, "--timeout-seconds", "12", "--poll-interval-seconds", "0.25",
-                                  timeout_seconds=12.0, poll_interval_seconds=0.25)
-
-    def test_service_wait_command_maps_unavailable_exit_code(self):
-        self.assert_readiness_cli("service-wait", "unavailable", 2, timeout_seconds=60.0, poll_interval_seconds=1.0)
+    def test_service_probe_and_wait_return_status_and_options(self):
+        for command, status, code, arguments, options in (
+            ("service-probe", "ready", 0, [], {}),
+            ("service-probe", "not_ready", 1, [], {}),
+            ("service-wait", "ready", 0, ["--timeout-seconds", "12", "--poll-interval-seconds", "0.25"],
+             {"timeout_seconds": 12.0, "poll_interval_seconds": 0.25}),
+            ("service-wait", "unavailable", 2, [], {"timeout_seconds": 60.0, "poll_interval_seconds": 1.0}),
+        ):
+            with self.subTest(command=command, status=status):
+                self.assert_readiness_cli(command, status, code, *arguments, **options)
 
     def test_service_wait_config_uses_only_the_configured_loopback_address(self):
         from skill2workflow.service_bootstrap import initialize_service_workspace
@@ -819,61 +814,36 @@ name: authoring-publish
                 self.assertEqual(reply.stderr, "authoring artifact verification failed\n")
                 send.assert_not_called()
 
-    def test_service_workflow_promote_command_uses_cas_options(self):
-        expected = workflow_receipt("promotion", "workflow_demo", "0.2.0", "promoted", "b" * 64, alias="production")
-        self.assert_service_report(
-            'post_workflow_promotion',
-            [
-                'service-workflow-promote', 'workflow_demo', '--version', '0.2.0', '--alias', 'production',
-                '--expected-current-version', '0.1.0',
-            ], expected,
-            'workflow_demo', '0.2.0', alias='production', expected_current_version='0.1.0',
+    def test_service_workflow_commands_preserve_versions_guards_and_receipts(self):
+        workflow, older, newer = "workflow_demo", "0.1.0", "0.2.0"
+        cases = (
+            (["service-workflows"], "fetch_workflow_inventory", workflow_inventory(workflow, older), (), {}),
+            (["service-workflow-diff", workflow, "--from-version", older, "--to-version", newer], "fetch_workflow_diff",
+             workflow_diff(workflow, older, newer, production_version=newer), (workflow, older, newer), {}),
+            (["service-workflow-promote", workflow, "--version", newer, "--alias", "production", "--expected-current-version", older],
+             "post_workflow_promotion", workflow_receipt("promotion", workflow, newer, "promoted", "b" * 64, alias="production"),
+             (workflow, newer), {"alias": "production", "expected_current_version": older}),
+            (["service-workflow-deprecate", workflow, "--version", older], "post_workflow_deprecation",
+             workflow_receipt("deprecation", workflow, older, "deprecated", "a" * 64), (workflow, older), {}),
         )
+        for command, operation, receipt, arguments, options in cases:
+            with self.subTest(command=command[0]):
+                self.assert_service_report(operation, command, receipt, *arguments, **options)
 
-    def test_service_workflow_diff_command_uses_version_options(self):
-        expected = workflow_diff(
-            "workflow_demo", "0.1.0", "0.2.0",
-            production_version="0.2.0",
+    def test_service_schedule_state_commands_preserve_guards_and_receipts(self):
+        schedule, remote = "schedule_hourly_report", "schedule_remote"
+        enable_at, delete_at = "2026-08-11T00:00:00Z", "2026-08-11T00:00:00+00:00"
+        cases = (
+            (["service-schedule-disable", schedule], "post_recurring_schedule_state",
+             schedule_state(enabled=False), {"enabled": False}),
+            (["service-schedule-enable", schedule, "--expected-next-run-at", enable_at], "post_recurring_schedule_state",
+             schedule_state(enabled=True), {"enabled": True, "expected_next_run_at": enable_at}),
+            (["service-recurring-schedule-delete", remote, "--expected-next-run-at", delete_at], "delete_recurring_schedule",
+             schedule_deleted(remote), {"expected_next_run_at": delete_at}),
         )
-        self.assert_service_report(
-            'fetch_workflow_diff',
-            [
-                'service-workflow-diff', 'workflow_demo', '--from-version', '0.1.0', '--to-version', '0.2.0',
-            ], expected,
-            'workflow_demo', '0.1.0', '0.2.0',
-        )
-
-    def test_service_workflows_command_prints_inventory(self):
-        expected = workflow_inventory("workflow_demo", "0.1.0")
-        self.assert_service_report(
-            'fetch_workflow_inventory', ['service-workflows'], expected,
-        )
-
-    def test_service_workflow_deprecate_command_uses_version_options(self):
-        expected = workflow_receipt("deprecation", "workflow_demo", "0.1.0", "deprecated", "a" * 64)
-        self.assert_service_report(
-            'post_workflow_deprecation',
-            ['service-workflow-deprecate', 'workflow_demo', '--version', '0.1.0'], expected,
-            'workflow_demo', '0.1.0',
-        )
-
-    def test_service_schedule_state_command_prints_action(self):
-        expected = schedule_state(enabled=False)
-        self.assert_service_report(
-            'post_recurring_schedule_state', ['service-schedule-disable', 'schedule_hourly_report'], expected,
-            'schedule_hourly_report', enabled=False,
-        )
-
-    def test_service_schedule_state_command_accepts_expected_next_run_at(self):
-        expected = schedule_state(enabled=True)
-        self.assert_service_report(
-            'post_recurring_schedule_state',
-            [
-                'service-schedule-enable', 'schedule_hourly_report', '--expected-next-run-at',
-                '2026-08-11T00:00:00Z',
-            ], expected,
-            'schedule_hourly_report', enabled=True, expected_next_run_at='2026-08-11T00:00:00Z',
-        )
+        for command, operation, receipt, options in cases:
+            with self.subTest(command=command[0]):
+                self.assert_service_report(operation, command, receipt, command[1], **options)
 
     def test_recurring_schedule_file_commands_preserve_definitions_patches_and_cas(self):
         schedule_id, expected_next = "schedule_remote", "2026-08-11T00:00:00+00:00"
@@ -899,17 +869,6 @@ name: authoring-publish
                 else:
                     self.assert_service_report(operation, [*args, schedule_id, source, "--expected-next-run-at", expected_next],
                                                expected, schedule_id, document, expected_next_run_at=expected_next)
-
-    def test_service_recurring_schedule_delete_command_prints_delete_result(self):
-        expected = schedule_deleted("schedule_remote")
-        self.assert_service_report(
-            'delete_recurring_schedule',
-            [
-                'service-recurring-schedule-delete', 'schedule_remote', '--expected-next-run-at',
-                '2026-08-11T00:00:00+00:00',
-            ], expected,
-            'schedule_remote', expected_next_run_at='2026-08-11T00:00:00+00:00',
-        )
 
     def test_service_support_bundle_writes_private_output(self):
         token_file = Path("/private/ingress.token")

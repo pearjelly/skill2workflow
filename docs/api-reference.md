@@ -2416,7 +2416,7 @@ guard when moving the alias.
 PYTHONWARNINGS=ignore::ResourceWarning PYTHONPATH=src python3 -m unittest \
   tests.test_service.RuntimeServiceTests.test_remote_workflow_diff_is_authenticated_value_free_and_read_only \
   tests.test_service_client.ServiceClientTests.test_service_workflow_diff_uses_fixed_redacted_contract \
-  tests.test_cli.CliTests.test_service_workflow_diff_command_uses_version_options \
+  tests.test_cli.CliTests.test_service_workflow_commands_preserve_versions_guards_and_receipts \
   -v
 ```
 <!-- end: remote-workflow-diff -->
@@ -2499,7 +2499,7 @@ turned into a telemetry label or error detail.
 PYTHONWARNINGS=ignore::ResourceWarning PYTHONPATH=src python3 -m unittest \
   tests.test_service.RuntimeServiceTests.test_remote_workflow_inventory_is_authenticated_bounded_and_read_only \
   tests.test_service_client.ServiceClientTests.test_service_workflow_inventory_uses_fixed_redacted_contract \
-  tests.test_cli.CliTests.test_service_workflows_command_prints_inventory \
+  tests.test_cli.CliTests.test_service_workflow_commands_preserve_versions_guards_and_receipts \
   -v
 ```
 <!-- end: remote-workflow-inventory -->
@@ -2589,7 +2589,7 @@ rollbacks, or claim exactly-once provider effects.
 PYTHONWARNINGS=ignore::ResourceWarning PYTHONPATH=src python3 -m unittest \
   tests.test_service.RuntimeServiceTests.test_remote_workflow_promotion_is_authenticated_cas_and_redacted \
   tests.test_service_client.ServiceClientTests.test_service_workflow_promote_uses_fixed_contract \
-  tests.test_cli.CliTests.test_service_workflow_promote_command_uses_cas_options \
+  tests.test_cli.CliTests.test_service_workflow_commands_preserve_versions_guards_and_receipts \
   -v
 ```
 <!-- end: remote-workflow-promotion -->
@@ -2849,12 +2849,8 @@ PYTHONWARNINGS=ignore::ResourceWarning PYTHONPATH=src python3 -m unittest \
   tests.test_service.RuntimeServiceTests.test_remote_workflow_publication_is_authenticated_immutable_and_redacted \
   tests.test_service.RuntimeServiceTests.test_remote_workflow_release_preflight_validates_unpublished_document_without_writing \
   tests.test_service.RuntimeServiceTests.test_remote_workflow_release_target_review_is_authenticated_read_only_and_race_advisory \
-  tests.test_service_client.ServiceClientTests.test_service_workflow_publish_uses_fixed_contract \
-  tests.test_service_client.ServiceClientTests.test_service_workflow_release_preflight_uses_fixed_value_free_contract \
-  tests.test_service_client.ServiceClientTests.test_service_workflow_release_target_review_uses_fixed_value_free_contract \
-  tests.test_cli.CliTests.test_service_workflow_release_preflight_command_loads_unpublished_workflow \
-  tests.test_cli.CliTests.test_service_workflow_release_target_review_command_loads_candidate \
-  tests.test_cli.CliTests.test_service_workflow_publish_command_loads_workflow \
+  tests.test_service_client.ServiceClientTests.test_draft_workflow_operations_bind_document_and_value_free_receipt \
+  tests.test_cli.CliTests.test_service_release_commands_submit_the_supplied_workflow \
   -v
 ```
 <a id="remote-workflow-release--verified-authoring-set-handoff"></a>

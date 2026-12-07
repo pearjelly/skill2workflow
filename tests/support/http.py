@@ -206,6 +206,22 @@ def authenticated_peer(handler, token, *next_handlers):
 
 
 @contextmanager
+def asserted_exchanges(case, token, *exchanges):
+    """Verify the full ordered request transcript recorded by a loopback peer."""
+    observed, expected, handlers = [], [], []
+    for method, path, body, response in exchanges:
+        entry = {"method": method, "path": path, "authorization": f"Bearer {token}", "body": body}
+        if method == "GET":
+            entry["content_length"] = None
+        expected.append(entry)
+        handlers.append(json_peer(method, response, observed=observed, raw_body=isinstance(body, bytes),
+                                  fields=tuple(entry)))
+    with authenticated_peer(handlers[0], token, *handlers[1:]) as remote:
+        yield remote
+    case.assertEqual(observed, expected)
+
+
+@contextmanager
 def request_peer(handler, *next_handlers):
     """Serve a fixed sequence of real HTTP requests on one loopback port."""
     handlers = (handler, *next_handlers)

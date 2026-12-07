@@ -703,7 +703,7 @@ def _index_dag_dominators(topology, parents, ready):
     """Index strict dominators with logarithmic ancestor lookups."""
     root = object()
     depths = {root: 0}
-    ancestors = {root: []}
+    ancestors: dict[object, list[object]] = {root: []}
 
     def ascend(node, distance):
         while distance:

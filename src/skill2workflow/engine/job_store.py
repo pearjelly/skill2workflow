@@ -25,6 +25,10 @@ def _encode(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
+def job_is_terminal(report):
+    return report["status"] in ("succeeded", "failed", "cancelled", "uncertain")
+
+
 def _job(row):
     if row is None:
         raise FileNotFoundError("job not found")

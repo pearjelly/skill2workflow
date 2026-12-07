@@ -235,6 +235,16 @@ class WorkerPoolTests(IsolatedAsyncioTestCase):
         self.request = {"workflow_id": "workflow_service_approval", "version": "0.1.0",
                         "idempotency_key": "ticket.101", "input": {"team": "A"}}
 
+    async def test_terminal_trigger_replay_leaves_the_dispatcher_asleep(self):
+        first = await self.pool.submit_trigger(self.request)
+        self.pool.queue.claim("owner", 1, 30, now=1)
+        self.assertTrue(self.pool.queue.begin(first["job_id"], "owner", now=2))
+        self.assertTrue(self.pool.queue.finish(first["job_id"], "owner", result={"run_id": first["run_id"]}, now=3))
+        self.pool._wake.clear()
+        replay = await self.pool.submit_trigger(self.request)
+        self.assertEqual(replay, dict(first, status="succeeded", result={"run_id": first["run_id"]}))
+        self.assertFalse(self.pool._wake.is_set())
+
     async def test_trigger_batch_checks_one_contract_per_scope_and_refreshes_aliases_between_batches(self):
         for version, field in (("0.1.0", "team"), ("0.2.0", "division")):
             workflow = _approval_workflow()
