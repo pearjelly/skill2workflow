@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 from collections import deque
-from contextlib import closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from functools import cached_property, lru_cache
 from pathlib import Path
 from weakref import WeakSet, WeakValueDictionary
@@ -114,6 +114,20 @@ def sqlite_connection(path: Path, *, mode: str = "rwc", timeout: float = 5):
                   else native_existing_file(path, writable=mode == "rw", timeout=timeout))
         with opened as connection, connection:
             yield connection
+
+
+@contextmanager
+def sampled_readers(paths, *, watch_single_file=True):
+    """Open each physical path once. Check for commits after leaving the read transactions."""
+    with ExitStack() as stack:
+        readers = {path: stack.enter_context(sqlite_connection(path, mode="ro")) for path in dict.fromkeys(paths)}
+        watched = readers.values() if watch_single_file or len(readers) > 1 else ()
+
+        def versions():
+            return tuple(db.execute("pragma data_version").fetchone()[0] for db in watched)
+
+        before = versions()
+        yield readers, lambda: versions() != before
 
 
 class _RuntimeConnection(sqlite3.Connection):

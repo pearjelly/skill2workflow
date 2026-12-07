@@ -52,19 +52,23 @@ def _routes(node):
 
 def _gate_routes(nodes):
     routes = {key: _routes(node) for key, node in nodes.items()}
-    joins = {node["on_success"] for node in nodes.values() if node["type"] == "parallel"}
+    joins = dict.fromkeys(node["on_success"] for node in nodes.values() if node["type"] == "parallel")
     if joins:
-        # DSL 0.3 is acyclic. In reverse topological order we already know if
-        # every child can finish its own path before another human approval.
+        # Give each join one bit so overlapping reachability does not copy a
+        # set of join names into every node along a long chain.
+        join_bits = {join: 1 << index for index, join in enumerate(joins)}
         dependencies = {key: [*routes[key], *child_entries(node)] for key, node in nodes.items()}
         reachable = {}
         for key in TopologicalSorter(dependencies).static_order():
             node = nodes[key]
-            if node["type"] == "parallel" and any(node["on_success"] not in reachable[child] for child in child_entries(node)):
-                routes[key] = routes[key][1:]
-            reachable[key] = set().union(*(reachable[target] for target in routes[key]))
-            if key in joins:
-                reachable[key].add(key)
+            if node["type"] == "parallel":
+                join = join_bits[node["on_success"]]
+                if any(not (reachable[child] & join) for child in child_entries(node)):
+                    routes[key] = routes[key][1:]
+            mask = join_bits.get(key, 0)
+            for target in routes[key]:
+                mask |= reachable[target]
+            reachable[key] = mask
     return routes
 
 

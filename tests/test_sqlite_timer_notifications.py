@@ -4,6 +4,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 from collections import Counter
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -95,6 +96,10 @@ unregister()
                     queries["workflow"] += 1
                 elif sql.startswith("update scheduler_leases set expires_at="):
                     queries["renew"] += 1
+                elif sql.startswith("select 1 from (select lease_until from worker_jobs"):
+                    queries["recover"] += 1
+                elif sql.startswith("select 1 from worker_jobs j"):
+                    queries["claim"] += 1
             opened = SQLiteRuntimeConnections.connection
             @contextmanager
             def traced(pool):
@@ -110,6 +115,9 @@ unregister()
                     before = queries.copy()
                     await eventually(lambda: queries["renew"] >= before["renew"] + 2)
                     self.assertEqual((queries["recurring"], queries["workflow"]), (before["recurring"], before["workflow"]))
+                    # Equal worker/scheduler periods do not provide enough delivery margin.
+                    self.assertGreater(queries["claim"], before["claim"])
+                    self.assertGreater(queries["recover"], before["recover"])
                     # Retain the historical lease shape, including positional inserts.
                     with store._writer() as db:
                         db.execute("insert into scheduler_leases values('legacy', 'peer', 0)")
@@ -169,6 +177,92 @@ os._exit(0)"""
                     await pool.close()
                     scheduler.stop()
 
+    async def test_idle_owner_skips_command_queries_and_silent_old_writer_is_recovered_within_one_worker_period(self):
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(TemporaryDirectory()))
+            scheduler = ServiceScheduleLoop(root, queued=True)
+            owner = scheduler.dispatcher
+            owner.lease_seconds = 2
+            stack.callback(owner.control_plane.close)
+            stack.callback(owner.store._connections.close)
+            owner.control_plane.publish_workflow(_workflow())
+            pool = WorkerPool(owner.control_plane, scheduler=scheduler, workers=1, lease_seconds=6)
+            period = pool.lease_seconds / 3
+            sql = []
+            opened = pool.queue._connections.connection
+
+            @contextmanager
+            def trace_jobs():
+                with opened() as db:
+                    db.set_trace_callback(lambda query: sql.append(query) if "worker_jobs" in query.lower() else None)
+                    yield db
+
+            stack.enter_context(patch.object(pool.queue._connections, "connection", trace_jobs))
+            # Model an old writer with no file hint. Lease renewal still samples the real database.
+            events = native_events()
+            stack.enter_context(patch.object(events, "__init__", return_value=None))
+            stack.enter_context(patch.object(events, "close"))
+            scheduler.start()
+            try:
+                await pool.start()
+                clock = pool._sqlite_clock
+                await eventually(clock.is_set)
+                await asyncio.sleep(period)
+                before = len(sql)
+                await asyncio.sleep(2 * period)
+                self.assertEqual(sql[before:], [])
+                peer = stack.enter_context(closing(sqlite3.connect(owner.store.db_path)))
+                def status(key):
+                    return peer.execute("select status from worker_jobs where job_id=?", (key,)).fetchone()[0]
+
+                # Neither an uncommitted insert nor rollback is work.
+                def insert_running(key, expires):
+                    peer.execute("""insert into worker_jobs(job_id,run_id,operation,status,request_json,fingerprint,lease_until)
+                                    values(?,'old-run','signal','running','{}','',?)""", (key, expires))
+
+                insert_running("rolled-back", 0)
+                await asyncio.sleep(owner.lease_seconds / 3 + .1)
+                with closing(sqlite3.connect(owner.store.db_path)) as reader:
+                    self.assertIsNone(reader.execute("select 1 from worker_jobs where job_id='rolled-back'").fetchone())
+                self.assertEqual(status("rolled-back"), "running")
+                peer.rollback()
+                self.assertIsNone(peer.execute("select 1 from worker_jobs where job_id='rolled-back'").fetchone())
+
+                # An old live lease has no more writes between commit and expiry.
+                expiry = time.time() + period * 1.5
+                insert_running("old-owner", expiry)
+                peer.commit()
+                await eventually(lambda: pool._job_snapshot == (clock.revision, False))
+                self.assertEqual(status("old-owner"), "running")
+                await asyncio.wait_for(eventually(lambda: status("old-owner") == "uncertain"),
+                                       expiry - time.time() + period + .1)
+
+                await eventually(lambda: pool._job_snapshot == (clock.revision, True))
+                previous = clock.sampled_at
+                await eventually(lambda: clock.sampled_at > previous)
+                # Isolate both event delivery and renewal confirmations. A separate
+                # legacy writer commits and exits without any local wake.
+                stack.enter_context(patch.object(clock, "observe", return_value=None))
+                code = """import json, os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+trigger = {"workflow_id": "workflow_recurring", "version": "1.0.0", "input": {}}
+for key, status, operation, data in [("lost-hint", "running", "signal", {}),
+    ("old-claim", "leased", "trigger", {"trigger": trigger, "pinned_version": "1.0.0"})]:
+    db.execute("insert into worker_jobs(job_id,run_id,operation,status,request_json,fingerprint,lease_until) "
+               "values(?,?,?,?,?,'',0)", (key, "run_" + key.replace("-", "_"), operation, status, json.dumps(data)))
+db.commit()
+os._exit(0)"""
+                child = await asyncio.create_subprocess_exec(sys.executable, "-c", code, str(owner.store.db_path))
+                self.assertEqual(await child.wait(), 0)
+                await asyncio.wait_for(eventually(lambda: status("lost-hint") == "uncertain"), period + .1)
+                await eventually(lambda: status("old-claim") == "succeeded")
+                self.assertEqual(owner.control_plane.get_run("run_old_claim")["status"], "completed")
+            finally:
+                await pool.close()
+                scheduler.stop()
+
     async def test_silent_stream_catches_external_commit_on_lease_renewal_and_drop_restores_probes(self):
         with TemporaryDirectory() as tmp:
             FileEvents = native_events()
@@ -225,6 +319,9 @@ os._exit(0)"""
                 first, second = (pool._timer_listening for pool in pools)
                 await eventually(first.is_set)
                 self.assertFalse(second.is_set())
+                self.assertIsNotNone(first.job_observation(3)[0])
+                self.assertIsNone(first.job_observation(.1)[0])  # Short worker cadence keeps fallback checks.
+                self.assertIsNone(second.job_observation(3)[0])
                 old_generation = second.generation
                 await pools[0].close()
                 schedulers[0].stop()
@@ -232,6 +329,7 @@ os._exit(0)"""
                 second.observe(True, old_generation, 0)
                 self.assertTrue(second.is_set())
                 self.assertGreater(second.generation, old_generation)
+                self.assertIsNotNone(second.job_observation(3)[0])
             finally:
                 for pool in pools:
                     await pool.close()

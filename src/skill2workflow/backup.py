@@ -34,7 +34,7 @@ from .security.safe_io import (existing_directory, file_identity, new_output_pat
 from ._directory_publish import publish_directory, staged_directory, staged_member_path, write_staged_member
 from ._cursors import decode_cursor, encode_cursor
 from ._json_values import canonical_json_checksum, is_sha256, unique_json_object
-from ._sqlite_access import native_existing_file, sqlite_connection
+from ._sqlite_access import native_existing_file, sampled_readers, sqlite_connection
 from .artifact_io import (MAX_WORKFLOW_ARTIFACT_BYTES as MAX_WORKFLOW_ARTIFACT_BYTES, inspect_workflow_document,
                           read_workflow_artifact_bytes)
 from .state_layout import (
@@ -42,6 +42,7 @@ from .state_layout import (
     LEGACY_STATE_LAYOUT_VERSION,
     STATE_LAYOUT_MARKER,
     inspect_state_layout,
+    component_databases,
     database_names,
     read_state_layout_marker_bytes,
     UNIFIED_DATABASE,
@@ -926,25 +927,19 @@ def _validate_runtime_state(
 @contextmanager
 def _checked_state_databases(root, layout, files):
     """Pin each physical database once throughout catalog, lease and structural checks."""
-    with ExitStack() as opened:
-        # Match the mode-admission order used by retention and audit scans.
-        names = (UNIFIED_DATABASE,) if UNIFIED_DATABASE in files else ("runs.sqlite3", "control.sqlite3", "scheduler.sqlite3")
-        readers = {name: opened.enter_context(sqlite_connection(root / name, mode="ro"))
-                   for name in names if files[name] is not None}
-        # A split workspace has no single WAL snapshot. Require a quiet interval across every database.
-        def versions():
-            return tuple(db.execute("pragma data_version").fetchone()[0] for db in readers.values())
-
-        before = versions() if len(readers) > 1 else ()
+    paths = component_databases(root, layout)
+    _, control, scheduler = paths
+    present = (path for path in paths if files[path.name] is not None)
+    with sampled_readers(present, watch_single_file=False) as (readers, changed):
         with ExitStack() as snapshots:
             for name, identity in files.items():
                 if identity is not None:
-                    _require_source_database_identity(root / name, identity)
-                    snapshots.enter_context(read_snapshot(readers[name]))
-                    _validate_database(root / name, name, connection=readers[name])
-            unified = readers.get(UNIFIED_DATABASE)
-            yield (unified or readers["control.sqlite3"], unified or readers.get("scheduler.sqlite3"))
-        if (before and versions() != before) or inspect_state_layout(root) != layout:
+                    path = root / name
+                    _require_source_database_identity(path, identity)
+                    connection = snapshots.enter_context(read_snapshot(readers[path]))
+                    _validate_database(path, name, connection=connection)
+            yield readers[control], readers.get(scheduler)
+        if changed() or inspect_state_layout(root) != layout:
             raise ValueError("SQLite state changed during backup validation")
         if any(_source_database_identity(root / name) != identity for name, identity in files.items()):
             raise sqlite3.OperationalError("SQLite database changed during validation")

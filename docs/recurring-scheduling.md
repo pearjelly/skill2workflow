@@ -86,6 +86,14 @@ during the next successful scheduler lease renewal, normally one third of the le
 duration. Each renewal performs a SQLite `data_version` read. A quiet trusted owner
 reads neither deadline index.
 
+A recovered SQLite owner can also suspend worker job claims and recovery checks
+after an indexed read confirms that all jobs are terminal. Each unchanged commit
+version keeps this observation valid until the earlier of scheduler lease expiry
+and two scheduler renewal periods after the version read. The usual checks
+resume at that deadline if confirmations stop. This optimization requires room
+for three scheduler renewals within one worker maintenance period. Any queued,
+leased or running job keeps the usual claim and recovery path active.
+
 SQLite standbys, split databases and unsupported mounts or platforms use indexed
 maintenance. A reported queue overflow, replacement of a watched file, or a failed
 macOS writer barrier also restores indexed maintenance. A service restart reconnects

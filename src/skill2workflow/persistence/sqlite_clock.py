@@ -42,7 +42,8 @@ class SQLiteTimerWatch:
         self.path, self.notify, self.scheduler = path, notify, scheduler
         self.external = threading.Event()
         self.lock = threading.Lock()
-        self.until = 0.0
+        self.until = self.sampled_at = 0.0
+        self.revision = None
         self.owner = object()
         self.generation = 0
         self.stopped = False
@@ -50,6 +51,16 @@ class SQLiteTimerWatch:
 
     def is_set(self):
         return not self.stopped and time.monotonic() < self.until
+
+    def job_observation(self, period):
+        """Fall back after two missed renewals, with a third still inside the worker period."""
+        lease = self.scheduler.dispatcher.lease_seconds
+        with self.lock:
+            deadline = min(self.until, self.sampled_at + 2 * lease / 3)
+            if (lease <= period and not self.stopped and self.scheduler._recovery_complete.is_set()
+                    and time.monotonic() < deadline):
+                return self.revision, deadline
+        return None, 0.0
 
     def reset(self):
         with self.lock:
@@ -83,24 +94,29 @@ class SQLiteTimerWatch:
         if db.file_identity != self.identity:
             self.fail()
             return db.execute(update, args).rowcount == 1, None
+        sampled = time.monotonic()
         row = db.execute(update + " returning " + READ, args).fetchone()
         # This connection's own lease UPDATE does not advance its data_version.
         if row is None:
             self.until = 0.0
-        return row is not None, self._compare(db, row[0]) if row else None
+        return row is not None, self._observation(db, row[0], sampled) if row else None
 
-    def _compare(self, db, stamp):
+    def _observation(self, db, stamp, sampled):
         # SQLite versions may be compared only on the same connection. A fresh
         # handle, a different service, or a new owner always starts with both heads.
         token = self.owner, self.generation, stamp
-        changed = getattr(db, "timer_data_version", None) != token
-        db.timer_data_version = token
-        return changed
+        previous = getattr(db, "timer_data_version", None)
+        if previous is None or previous[0] != token:
+            db.timer_data_version = (token, object())
+        return db.timer_data_version[1], sampled
 
-    def observe(self, changed, generation, expires_at=None):
+    def observe(self, observation, generation, expires_at=None):
         with self.lock:
             if self.stopped or self.generation != generation:
                 return
+            revision, self.sampled_at = observation
+            changed = revision is not self.revision
+            self.revision = revision
             if expires_at is not None:
                 self.until = time.monotonic() + max(0, min(10, expires_at - time.time()))
         if changed:
@@ -129,8 +145,9 @@ class SQLiteTimerWatch:
                     if db.file_identity != self.identity:
                         self.fail()
                         return
-                    changed = self._compare(db, db.execute("pragma data_version").fetchone()[0])
-                self.observe(changed, generation)
+                    sampled = time.monotonic()
+                    observation = self._observation(db, db.execute("pragma data_version").fetchone()[0], sampled)
+                self.observe(observation, generation)
             except (OSError, sqlite3.Error):
                 self.fail()
                 return

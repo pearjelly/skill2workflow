@@ -68,6 +68,25 @@ class ExportedContractTests(TestCase):
             self.assertEqual((destination / "standalone.sha256").read_text(), expected)
             self.assertEqual((root / "schemas/standalone.sha256").read_text(), expected)
 
+    def test_verified_export_refuses_stale_checkout_before_writing_artifacts(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from shutil import copytree
+        from unittest.mock import patch
+        from scripts import export_contracts as exporter
+
+        with TemporaryDirectory() as directory:
+            checkout = Path(directory)
+            schemas = copytree(exporter.SCHEMA_DIRECTORY, checkout / "schemas")
+            destination = checkout / "public-contracts"
+            (schemas / "openapi.sha256").write_text("outdated\n")
+            command = ["export_contracts", "--verify-before-export", "--output-directory", str(destination)]
+            with patch.object(exporter, "SCHEMA_DIRECTORY", schemas), patch.object(exporter, "ROOT", checkout), \
+                 patch.object(sys, "argv", command), redirect_stderr(StringIO()) as errors:
+                self.assertEqual(exporter.main(), 1)
+            self.assertEqual(errors.getvalue(), "contract export is out of date: schemas/openapi.sha256\n")
+            self.assertFalse(destination.exists())
+
     def test_local_diff_contracts_use_the_same_structural_change_model_as_the_api(self):
         from scripts.diff_schemas import workflow_diff_files
         from skill2workflow.domain.mutations import StructuralChanges

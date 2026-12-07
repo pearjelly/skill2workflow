@@ -70,6 +70,7 @@ class WorkerPool:
                                                       else SQLiteJobQueue(control.executor.store.db_path))
         self.scheduler = scheduler
         self._sqlite_clock = None
+        self._job_snapshot = None
         self._scheduled_work = False
         self._schedule_took_last_slot = False
         self.workers = workers
@@ -228,6 +229,7 @@ class WorkerPool:
 
     def _submitted(self, report):
         if not job_is_terminal(report):
+            self._job_snapshot = None
             self._wake.set()
         return report
 
@@ -360,10 +362,17 @@ class WorkerPool:
                         self.scheduler.dispatcher.store.changed.set()
                     else:
                         workflow_due = True
+                period = self.lease_seconds / 3
+                revision, valid_until = (self._sqlite_clock.job_observation(period)
+                                         if self._sqlite_clock and not self._active else (None, 0))
+                if workflow_due:
+                    self._job_snapshot = None  # Admitting a timer below can create a local command.
+                idle = revision is not None and self._job_snapshot == (revision, True)
                 if loop.time() >= heartbeat:
                     self._probe_unwatched_timers()
-                    await self._db(self.queue.maintain, self.owner, self.lease_seconds, tuple(key for key in self._active.values() if key is not None))
-                    heartbeat = loop.time() + self.lease_seconds / 3
+                    if not idle:
+                        await self._db(self.queue.maintain, self.owner, self.lease_seconds, tuple(key for key in self._active.values() if key is not None))
+                    heartbeat = loop.time() + period
                 if (self._probe_timers or workflow_due) and not self._closing:
                     self._probe_timers = False
                     read = self.queue.admit_timers if workflow_due else self.queue.next_timer_at
@@ -386,13 +395,22 @@ class WorkerPool:
                     self._schedule_took_last_slot = bool(jobs) and capacity == 0
                     if len(jobs) == limit:
                         self._notify_schedules()
-                if capacity and not self._closing:
+                if capacity and not self._closing and not idle:
                     await self._start_commands(capacity)
+                    if (revision is not None and not self._active and not self._wake.is_set()
+                            and self._job_snapshot != (revision, False)):
+                        empty = await self._db(self.queue.no_unfinished_jobs)
+                        if not self._wake.is_set():
+                            self._job_snapshot = revision, empty
+                if revision is not None and self._job_snapshot == (revision, True):
+                    # Even a silently stalled observer cannot move recovery past the original period.
+                    heartbeat = min(heartbeat, loop.time() + max(0, valid_until - time.monotonic()))
             except Exception as error:
                 if not self.queue.transient_dispatch_error(error):
                     raise
                 # No job body is replayed here. Rolled-back claims remain queued, while
                 # unconfirmed committed claims are recovered by the usual lease checks.
+                self._job_snapshot = None
                 self._probe_timers = True
                 await asyncio.sleep(min(1, self.lease_seconds / 3))
                 continue

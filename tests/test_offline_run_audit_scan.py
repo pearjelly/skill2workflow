@@ -1,7 +1,5 @@
 import json
 from contextlib import closing
-import subprocess
-import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -12,6 +10,10 @@ from skill2workflow.schedules import RecurringScheduleStore
 from tests.test_approval_review import _invoke
 from tests.test_http_json_admission import _runtime
 from tests.test_run_audit_pages import _fixture
+
+
+def _advance_schedule_revision(db):
+    return db.execute("update schedule_changes set revision=revision+1 where singleton=1").rowcount
 
 
 def _command(path):
@@ -73,28 +75,43 @@ class OfflineRunAuditScanTests(TestCase):
                 self.assertIn('active scheduler lease', errors)
                 self.assertNotIn(tmp, errors)
 
-    def test_a_commit_during_scan_invalidates_progress_even_without_an_active_lease_at_end(self):
+    def test_live_and_stopped_scans_observe_only_their_physical_databases(self):
+        from skill2workflow.state_layout import CURRENT_STATE_LAYOUT_VERSION, SPLIT_STATE_LAYOUT_VERSION
+        for layout in (CURRENT_STATE_LAYOUT_VERSION, SPLIT_STATE_LAYOUT_VERSION):
+            with self.subTest(layout=layout), TemporaryDirectory() as tmp:
+                self.check_scheduler_commit(Path(tmp), layout)
+
+    def check_scheduler_commit(self, root, layout):
         from skill2workflow import run_audit_scan
+        from skill2workflow.control_plane import LocalControlPlane
+        from skill2workflow.sqlite_lock_probe import _wal_writer
+        from skill2workflow.state_layout import CURRENT_STATE_LAYOUT_VERSION, write_state_layout_marker
 
-        with TemporaryDirectory(prefix='private-changing-audit-') as tmp:
-            config, _, _, _ = _fixture(Path(tmp))
-            scheduler = RecurringScheduleStore(config.state_dir).db_path
-            read = run_audit_scan.build_run_audit_page
+        state = root / "state"
+        write_state_layout_marker(state, layout=layout)
+        _, control, _, _ = _fixture(root)
+        control.close()
+        scheduler = RecurringScheduleStore(state)
+        scheduler._connections.close()
+        identity = state.stat()
+        with _wal_writer(scheduler.db_path, _advance_schedule_revision) as commit:
+            read = LocalControlPlane._compare_run_audit
+            def commit_after_read(*args, **kwargs):
+                result = read(*args, **kwargs)
+                self.assertEqual(commit(), 1)
+                return result
 
-            def write_during_scan(*args, **kwargs):
-                page = read(*args, **kwargs)
-                result = subprocess.run([sys.executable, '-I', '-c',
-                    'import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); '
-                    'db.execute("create table synthetic_scan_write (n integer)"); db.commit(); db.close()',
-                    str(scheduler)], capture_output=True, timeout=6)
-                self.assertEqual(result.returncode, 0)
-                return page
-
-            with patch('skill2workflow.run_audit_scan.build_run_audit_page', side_effect=write_during_scan):
-                code, output, errors = _invoke(_command(config.state_dir))
-            self.assertEqual((code, output), (1, ''))
-            self.assertIn('state changed during scan', errors)
-            self.assertNotIn(tmp, errors)
+            with patch.object(LocalControlPlane, "_compare_run_audit", side_effect=commit_after_read) as pages:
+                self.assertEqual(_invoke(_command(state)), (1, "", "offline run audit state changed during scan; "
+                                                            "stop writers and restart the scan\n"))
+                expected = identity.st_dev, identity.st_ino
+                if layout == CURRENT_STATE_LAYOUT_VERSION:
+                    with self.assertRaisesRegex(ValueError, "^live run audit state changed during scan$"):
+                        run_audit_scan.scan_live_run_audit(state, expected_identity=expected)
+                else:
+                    self.assertEqual(run_audit_scan.scan_live_run_audit(state, expected_identity=expected),
+                                     {"status": "clean", "checked_runs": 1, "attention_runs": 0})
+                self.assertEqual(pages.call_count, 2)
 
     def test_layout_cutover_during_admission_never_certifies_the_previous_database(self):
         from skill2workflow import run_audit_scan

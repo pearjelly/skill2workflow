@@ -99,6 +99,34 @@ class BundleGatePreviewTests(TestCase):
         self.assertEqual([item["node_id"] for item in branch["connector_nodes"]], ["right"])
         self.assertNotIn("completed", branch["terminal_states"])
 
+    def test_many_parallel_continuations_keep_join_reachability_bounded(self):
+        import tracemalloc
+        from skill2workflow.gate_preview import _gate_routes
+
+        # Sequential groups each contribute another reachable join to every
+        # prior continuation. A late approval must still stop its parent.
+        nodes = {"done": {"type": "end"}}
+        for index in reversed(range(240)):
+            group, next_group = f"group_{index}", f"group_{index + 1}"
+            left, right, join = f"left_{index}", f"right_{index}", f"join_{index}"
+            nodes[group] = {"type": "parallel", "branches": [left, right], "on_success": join}
+            nodes[left] = {"type": "step", "on_success": join}
+            nodes[right] = {"type": "step", "on_success": join}
+            nodes[join] = {"type": "step", "on_success": "done" if index == 239 else next_group}
+        nodes["right_237"]["type"] = "human_gate"
+
+        tracemalloc.start()
+        try:
+            routes = _gate_routes(nodes)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        self.assertEqual(routes["group_236"], ["join_236"])
+        self.assertEqual(routes["group_237"], [])
+        self.assertEqual(routes["group_238"], ["join_238"])
+        self.assertLess(peak, 2 * 1024 * 1024)
+
     def test_child_definition_and_compensation_are_explicit_in_effects_and_selected_http_checks(self):
         from skill2workflow.gate_preview import gate_effects, render_gate_effect_lines, require_gate_http_ready, GateHttpRequestBlocked
         from tests.test_dag_runner import dag

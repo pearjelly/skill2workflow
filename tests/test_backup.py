@@ -17,7 +17,7 @@ from tests.support.sqlite import state_database
 from tests.support.state import StateWorkspaceTestCase, cancellation_workflow
 from unittest.mock import patch
 
-from skill2workflow import backup as backup_module
+from skill2workflow import _sqlite_access, backup as backup_module
 from skill2workflow.backup import (
     BACKUP_RETENTION_PLAN_SCHEMA_VERSION,
     BACKUP_LIST_SCHEMA_VERSION,
@@ -323,8 +323,8 @@ class StateBackupTests(StateWorkspaceTestCase):
             RecurringScheduleStore(state)
             database = control.store.db_path
         with _wal_writer(database, _replace_readiness_state) as commit:
-            opening = before_query(backup_module.sqlite_connection, "select artifact, checksum", commit)
-            with patch.object(backup_module, "sqlite_connection", opening):
+            opening = before_query(_sqlite_access.native_existing_file, "select artifact, checksum", commit)
+            with patch.object(_sqlite_access, "native_existing_file", opening):
                 observed = inspect_state_backup_readiness(state, now_epoch=1, require_stopped=False)
             self.assertEqual((observed["active_scheduler_lease"], observed["workflow_artifact_count"]), (False, 1))
         current = inspect_state_backup_readiness(state, now_epoch=1, require_stopped=False)
@@ -335,8 +335,9 @@ class StateBackupTests(StateWorkspaceTestCase):
         state = self.root / "state"
         _populate_state(state)
         with _wal_writer(state / "scheduler.sqlite3", _start_readiness_lease) as commit:
-            opening = before_query(backup_module.sqlite_connection, "select artifact, checksum", commit)
-            with patch.object(backup_module, "sqlite_connection", opening), self.assertRaisesRegex(ValueError, "changed"):
+            opening = before_query(_sqlite_access.native_existing_file, "select artifact, checksum", commit)
+            with patch.object(_sqlite_access, "native_existing_file", opening), self.assertRaisesRegex(
+                    ValueError, "^SQLite state changed during backup validation$"):
                 inspect_state_backup_readiness(state, now_epoch=1, require_stopped=False)
         self.assertTrue(inspect_state_backup_readiness(state, now_epoch=1, require_stopped=False)["active_scheduler_lease"])
 
@@ -1104,7 +1105,7 @@ class StateBackupTests(StateWorkspaceTestCase):
         (state / STATE_LAYOUT_MARKER).unlink()
         (state / "scheduler.sqlite3").unlink()
         create_state_backup(state, backup)
-        with patch.object(backup_module, "sqlite_connection", wraps=backup_module.sqlite_connection) as opened:
+        with patch.object(_sqlite_access, "native_existing_file", wraps=_sqlite_access.native_existing_file) as opened:
             self.assertTrue(verify_state_backup(backup)["scheduler_database_synthesized"])
         self.assertEqual(sum(call.args[0].name == "scheduler.sqlite3" for call in opened.call_args_list), 1)
 

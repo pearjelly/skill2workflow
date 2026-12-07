@@ -205,6 +205,11 @@ class SQLiteJobQueue(JobQueue):
     def close(self):
         self._connections.close()
 
+    def no_unfinished_jobs(self):
+        # A claim miss can hide a continuation behind a live peer or orphaned lease.
+        with self._connections.connection() as db:
+            return db.execute("select 1 from worker_jobs where status in ('queued','leased','running') limit 1").fetchone() is None
+
     def _claim_rows(self, owner, count, lease, *, now):
         source = "from worker_jobs j where " + CLAIMABLE.format(position="rowid")
         with self._connections.connection() as db:

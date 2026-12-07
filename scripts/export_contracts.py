@@ -152,7 +152,11 @@ def main():
     parser.add_argument("--openapi", metavar="PATH", type=Path, help="Write just the current OpenAPI document")
     parser.add_argument("--workspace-catalog", action="store_true", help="Print the browser's versioned node types and examples")
     parser.add_argument("--output-directory", type=Path, help="Export all standalone contracts and OpenAPI to this directory")
+    parser.add_argument("--verify-before-export", action="store_true",
+                        help="Require current checkout projections and digests before writing --output-directory")
     args = parser.parse_args()
+    if args.verify_before_export and (args.output_directory is None or args.check or args.openapi or args.workspace_catalog):
+        parser.error("--verify-before-export requires --output-directory alone")
     if args.workspace_catalog:
         print(json.dumps(workspace_catalog()))
         return 0
@@ -164,13 +168,14 @@ def main():
     inventory = "".join(f"{hashlib.sha256(payload).hexdigest()}  {name}\n" for name, payload in sorted(files.items()))
     wire = openapi_bytes()
     metadata = {"openapi.sha256": digest(wire), "standalone.sha256": digest(inventory.encode("utf-8"))}
-    if args.check:
+    if args.check or args.verify_before_export:
         for name, payload in sorted((checkout | metadata).items()):
             path = SCHEMA_DIRECTORY / name
             if not path.is_file() or path.read_bytes() != payload:
                 print(f"contract export is out of date: {path.relative_to(ROOT)}", file=sys.stderr)
                 return 1
-        return 0
+        if args.check:
+            return 0
     directory = args.output_directory or SCHEMA_DIRECTORY
     directory.mkdir(parents=True, exist_ok=True)
     selected = (files if args.output_directory is not None else
