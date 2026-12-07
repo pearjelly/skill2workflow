@@ -38,6 +38,11 @@ class _TimerWatch:
 
 
 class PostgresJobQueue(JobQueue):
+    # Normal leases use the existing owner index. Historical ownerless leases
+    # have a separate partial index requiring no entries for healthy jobs.
+    _recovery_deadlines = (JobQueue._recovery_deadlines + " and owner is not null union all " +
+                           JobQueue._recovery_deadlines + " and owner is null")
+
     @staticmethod
     def transient_dispatch_error(error):
         from psycopg import OperationalError
@@ -93,6 +98,10 @@ class PostgresJobQueue(JobQueue):
         self._stop.set()
         if self._watcher is not None:
             self._watcher.join()
+
+    def _recovery_due(self, epoch):
+        # A composing caller keeps the workspace writer through its outer commit.
+        return self._connections.has_transaction_context or super()._recovery_due(epoch)
 
     def _claim_rows(self, owner, count, lease, *, now):
         with self._pool.connection() as db:

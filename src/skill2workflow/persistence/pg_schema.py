@@ -4,6 +4,8 @@ from .schema import postgres_ddl
 
 
 SCHEMA = postgres_ddl() + """
+CREATE INDEX IF NOT EXISTS worker_jobs_ownerless_lease ON worker_jobs(lease_until)
+    WHERE owner IS NULL AND status IN ('leased','running');
 CREATE OR REPLACE FUNCTION notify_job() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF NEW.status='queued' THEN

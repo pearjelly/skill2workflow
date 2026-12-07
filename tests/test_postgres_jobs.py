@@ -14,6 +14,35 @@ from skill2workflow.triggers import TriggerIdempotencyError
 
 @skipUnless(os.environ.get("HALFBEAK_TEST_POSTGRES_DSN"), "requires a disposable PostgreSQL database")
 class PostgresJobsTests(TestCase):
+    def test_idle_recovery_can_pass_a_busy_workspace_but_expired_jobs_still_need_the_fence(self):
+        from tests.support.runtime import poll_until
+        from tests.test_cron_replace_failover import _dispatcher
+
+        with TemporaryDirectory() as tmp, _dispatcher(Path(tmp), uuid.uuid4().hex, cleanup=True) as owner:
+            backend = owner.control_plane.backend
+            queue = backend.job_queue()
+            job = queue.enqueue("signal", "run", {}, None, "")
+            queue.claim("owner", 1, 10, now=100)
+            self.assertTrue(queue.begin(job["job_id"], "owner", now=101))
+            with ThreadPoolExecutor(1) as worker:
+                with backend.pool.connection() as lock:
+                    lock.execute("select pg_advisory_xact_lock(hashtext(%s))", (backend.namespace,))
+                    self.assertIsNone(worker.submit(queue.recover, now=109).result(timeout=3))
+                    expired = worker.submit(queue.recover, now=110)
+                    waiting = "select exists(select 1 from pg_locks where not granted and locktype='advisory' " \
+                              "and pg_backend_pid()=any(pg_blocking_pids(pid)))"
+                    poll_until(lambda: lock.execute(waiting).fetchone()[0], bool, timeout=3)
+                    self.assertEqual(queue.get(job["job_id"])["status"], "running")
+                    lock.execute("update worker_jobs set lease_until=115,owner=null where job_id=%s", (job["job_id"],))
+                expired.result(timeout=3)
+            self.assertEqual(queue.get(job["job_id"])["status"], "running")
+            queue.recover(now=115)
+            self.assertEqual(queue.get(job["job_id"])["status"], "uncertain")
+            with backend.connection(), backend.pool.connection() as peer:
+                queue.recover(now=116)
+                self.assertFalse(peer.execute("select pg_try_advisory_xact_lock(hashtext(%s))",
+                                              (backend.namespace,)).fetchone()[0])
+
     def test_claim_and_takeover_stream_only_their_requested_batch(self):
         from contextlib import contextmanager
         from unittest.mock import patch

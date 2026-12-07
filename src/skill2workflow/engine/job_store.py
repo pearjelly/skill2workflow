@@ -44,6 +44,8 @@ def _job(row):
 
 class JobQueue:
     """Shared idempotency, lease transitions, and public result encoding."""
+    _recovery_deadlines = "select lease_until from worker_jobs where status in ('leased','running')"
+
     @contextmanager
     def _write(self):
         with self._connections.connection() as db:
@@ -117,7 +119,14 @@ class JobQueue:
                                [(now + lease, job_id, owner, now) for job_id in active_jobs])
         self.recover()
 
+    def _recovery_due(self, epoch):
+        with self._connections.connection() as db:
+            return db.execute(f"select 1 from ({self._recovery_deadlines}) jobs where lease_until<=? limit 1",
+                              (epoch,)).fetchone() is not None
+
     def recover(self, *, now=None):
+        if not self._recovery_due(time.time() if now is None else now):
+            return
         with self._write() as db:
             epoch = time.time() if now is None else now
             from .recover_jobs import recover_expired
@@ -195,14 +204,6 @@ class SQLiteJobQueue(JobQueue):
 
     def close(self):
         self._connections.close()
-
-    def recover(self, *, now=None):
-        epoch = time.time() if now is None else now
-        with self._connections.connection() as db:
-            expired = db.execute("select 1 from worker_jobs where status in ('leased','running') "
-                                 "and lease_until<=? limit 1", (epoch,)).fetchone()
-        if expired:
-            super().recover(now=now)
 
     def _claim_rows(self, owner, count, lease, *, now):
         source = "from worker_jobs j where " + CLAIMABLE.format(position="rowid")

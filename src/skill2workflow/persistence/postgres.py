@@ -228,6 +228,10 @@ class PostgresBackend:
         except (Error, PoolTimeout) as exc:
             raise OSError("PostgreSQL workflow storage is unavailable") from exc
 
+    @property
+    def has_transaction_context(self):
+        return self._active.get() is not None
+
     def workspace_run_audit(self, challenge, expected, *, permitted):
         from ..run_audit_scan import live_audit_coverage
 

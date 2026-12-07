@@ -106,7 +106,7 @@ class PostgresTimerNoticeTests(TestCase):
                     "id": f"future_{index}", "starts_at": "2099-01-01T00:00:00Z",
                 }))
             prefixes = {"schedule_lease": "update scheduler_leases set expires_at",
-                        "job_recovery": "select job_id,run_id,operation,request_json from worker_jobs",
+                        "job_recovery": "select 1 from (select lease_until from worker_jobs",
                         "recurring": "select next_run_at from recurring_schedule_summaries",
                         "workflow": "select min(due_at) from run_timers"}
             queries = Counter()
