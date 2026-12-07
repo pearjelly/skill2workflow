@@ -46,6 +46,14 @@ def checked_cli(case, *arguments, status=0):
     return reply
 
 
+def assert_service_report(case, operation, command, expected, *sdk_args, token=Path("/private/ingress.token"), **sdk_options):
+    origin = "https://service.example"
+    with patch("skill2workflow.cli." + operation, return_value=expected) as action:
+        reply = invoke_cli(*command, "--service-url", origin, "--auth-token-file", token)
+    case.assertEqual(json.loads(reply.checked_stdout(case)), expected)
+    action.assert_called_once_with(origin, token, *sdk_args, **sdk_options)
+
+
 class StateCommands:
     """Run real CLI commands against one workspace, with its selected storage option."""
     def __init__(self, case, directory, storage=None):

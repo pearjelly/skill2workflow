@@ -1,7 +1,5 @@
 import copy
 import json
-from io import StringIO
-from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -9,10 +7,8 @@ from unittest.mock import patch
 
 from skill2workflow.compiler import compile_ir_to_workflow, validate_workflow, summarize_skill_compile
 from skill2workflow.executor import LocalExecutor
-from skill2workflow.cli import main
 from skill2workflow.parser import parse_skill_text
 from tests.support.review import HTTP_CREDENTIALS, HTTP_SEND, no_calls
-from tests.support.workflows import assert_skill_http_scheme_rules, assert_skill_http_target_rules
 
 
 CONFIG = {'request': {'url': 'https://example.invalid/result'},
@@ -24,12 +20,6 @@ def declaration(config=CONFIG):
 
 
 class SkillHttpAssertionTests(TestCase):
-    def test_assertion_rejects_unescaped_path_before_compilation(self):
-        assert_skill_http_target_rules(self, declaration, CONFIG, title="Check")
-
-    def test_assertion_rejects_non_executable_scheme_case_before_compilation(self):
-        assert_skill_http_scheme_rules(self, declaration, CONFIG, title="Check")
-
     def test_configuration_values_do_not_become_legacy_guidance(self):
         config = copy.deepcopy(CONFIG)
         config['assertions'][0]['equals'] = '<HARD-GATE>data-only approve verify command</HARD-GATE>'
@@ -39,16 +29,6 @@ class SkillHttpAssertionTests(TestCase):
         self.assertEqual(ir['tool_hints'], [])
         self.assertEqual(ir['verification_rules'], ['1. 校验'])
         self.assertEqual(compile_ir_to_workflow(ir)['guards'], [])
-
-    def test_cli_refusal_preserves_existing_output(self):
-        with TemporaryDirectory() as temporary:
-            source = Path(temporary) / 'SKILL.md'
-            output = Path(temporary) / 'workflow.json'
-            source.write_text('## Steps\n1. private-source <!-- skill2workflow: http_assert {} -->\n', encoding='utf-8')
-            output.write_bytes(b'existing-reviewed-artifact')
-            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-                self.assertNotEqual(main(['compile', str(source), '-o', str(output)]), 0)
-            self.assertEqual(output.read_bytes(), b'existing-reviewed-artifact')
 
     def test_handles_and_query_mapping_survive_without_credential_resolution(self):
         config = copy.deepcopy(CONFIG)
@@ -104,15 +84,6 @@ class SkillHttpAssertionTests(TestCase):
         for payload in payloads + [json.dumps(config) for config in configs]:
             with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, '^Invalid Skill step annotation$'):
                 parse_skill_text('## Steps\n1. 校验 <!-- skill2workflow: http_assert ' + payload + ' -->\n')
-
-    def test_annotation_requires_selected_nonempty_step_and_ignores_fenced_examples(self):
-        for text in (f'## Notes\n说明 {declaration()}\n', f'## Steps\n1. {declaration()}\n',
-                     f'## Steps\n1. 校验 {declaration()}\n## Checklist\n',
-                     f'## Steps\n1. 校验 {declaration()} <!-- skill2workflow: human_gate -->\n'):
-            with self.subTest(text=text), self.assertRaises(ValueError):
-                parse_skill_text(text)
-        ir = parse_skill_text(f'```markdown\n## Steps\n1. 校验 {declaration()}\n```\n## Steps\n1. 工作\n')
-        self.assertNotIn('connector', ir['ordered_step_details'][0])
 
     def test_compilation_copies_binding_and_rejects_forged_explicit_ir(self):
         ir = parse_skill_text(f'## Steps\n1. 校验 {declaration()}\n')

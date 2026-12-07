@@ -1,6 +1,5 @@
 import copy
 import json
-import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -12,7 +11,7 @@ from skill2workflow.connectors import MAX_HTTP_ORIGIN_BYTES, MAX_HTTP_PAYLOAD_BY
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.parser import parse_skill_text
 from skill2workflow.preflight import build_workflow_preflight, build_workflow_release_preflight, render_workflow_preflight_text
-from skill2workflow.service import RuntimeService
+from tests.support.runtime import serving
 from skill2workflow.service_client import ServiceActionError, fetch_workflow_preflight
 from tests.support.review import HTTP_CREDENTIALS, HTTP_SEND, no_calls
 from tests.test_service import _service_config
@@ -696,12 +695,7 @@ class HttpRequestPreflightTests(TestCase):
             _call(workflow)['connector']['request'] = {}
             meta = workflow['workflow']
             LocalControlPlane(config.state_dir, storage='sqlite').publish_workflow(workflow)
-            runtime = RuntimeService(config)
-            ready = threading.Event()
-            server = threading.Thread(target=runtime.serve, kwargs={'ready_callback': lambda _: ready.set()}, daemon=True)
-            server.start()
-            try:
-                self.assertTrue(ready.wait(3))
+            with serving(config, ready_timeout=3, join_timeout=3) as runtime:
                 url = 'http://127.0.0.1:' + str(runtime.server_address[1])
                 args = (url, config.auth_token_file, meta['id'], meta['version'])
                 before = runtime.control_plane.list_audit_events()
@@ -721,10 +715,6 @@ class HttpRequestPreflightTests(TestCase):
                 self.assertNotIn('DSL /nodes/', stdout)
                 self.assertEqual(runtime.control_plane.list_runs(), [])
                 self.assertEqual(runtime.control_plane.list_audit_events(), before)
-            finally:
-                runtime.begin_shutdown()
-                server.join(3)
-            self.assertFalse(server.is_alive())
 
     def test_remote_profile_rejects_inconsistent_status_and_downgrade(self):
         from pydantic import ValidationError

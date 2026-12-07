@@ -7,13 +7,13 @@ from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
 from unittest import TestCase, skipUnless
 
 from skill2workflow.service import RuntimeService
 from skill2workflow.schedules import RecurringScheduleDispatcher
 from tests.test_recurring_schedules import _recurring_definition
 from tests.support.http import workspace_gateway
+from tests.support.runtime import serving
 from tests.test_dag_runner import dag
 from tests.test_service import _service_config
 
@@ -48,12 +48,7 @@ class BrowserApprovalTests(TestCase):
             access.write_text(json.dumps({"keys": keys}))
             access.chmod(0o600)
             runtime = RuntimeService(replace(config, access_file=access))
-            ready = Event()
-            service = Thread(target=runtime.serve, kwargs={"ready_callback": lambda _: ready.set()}, daemon=True)
-            service.start()
-            stack.callback(service.join, 5)
-            stack.callback(runtime.begin_shutdown)
-            self.assertTrue(ready.wait(5))
+            stack.enter_context(serving(runtime, ready_timeout=5))
             fixture = dag()
             for node in fixture["nodes"]:
                 if node["id"] in ("left", "right"):

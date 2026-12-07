@@ -16,12 +16,13 @@ import threading
 import time
 from collections import Counter
 from contextlib import ExitStack, contextmanager, suppress
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .persistence import SQLWorkspaceStore, read_rows, schema
+from .persistence.schema import SCHEDULE_FIELDS as _SCHEDULE_FIELDS
 from .persistence.windows import read_snapshot, status_counts as count_statuses, status_inventory, status_page, validate_limit
 from .security.safe_io import read_stable_regular_file
 from .state_layout import runtime_database
@@ -29,7 +30,7 @@ from ._sqlite_access import SQLiteRuntimeConnections, sqlite_connection, sqlite_
 from .control_plane import LocalControlPlane
 from .domain import recurring
 from .domain.recurring import MAX_SCHEDULE_FILE_BYTES as MAX_SCHEDULE_FILE_BYTES
-from .scheduler import DISPATCH_ID_FIELDS, DISPATCH_RESULT_FIELDS, DISPATCH_STATUSES, calendar_fields
+from .scheduler import DISPATCH_ID_FIELDS, DISPATCH_RESULT_FIELDS, DISPATCH_STATUSES, calendar_fields, interval_window
 from .triggers import (
     MAX_IDEMPOTENCY_KEY_BYTES, normalize_trigger_input, trigger_request_fingerprint,
     valid_trigger_idempotency_key,
@@ -67,9 +68,6 @@ Schedule = Dict[str, object]
 ScheduleRunResult = Dict[str, object]
 
 
-_SCHEDULE_FIELDS = ("workflow_id", "workflow_version", "status", "enabled", "starts_at", "next_run_at",
-                    "interval_seconds", "missed_run_policy", "last_activity_at", "last_scheduled_for",
-                    "last_run_id", "last_trigger_id")
 _SCHEDULE_STATUSES = ("active", "pending", "completed", "disabled", "other")
 _CALENDAR_FIELDS = ("cron", "timezone", "jitter_seconds", "concurrency_policy")
 _SCHEDULE_UPSERT = schema.projection_upsert("recurring_schedule_summaries", "schedule_id", (*_SCHEDULE_FIELDS, "updated_at"))
@@ -1466,10 +1464,7 @@ class RecurringScheduleDispatcher(_SchedulerLease):
                         latest_at += offset
                         future_at += offset
                     else:
-                        interval = int(schedule["interval_seconds"])
-                        due_count = int((current_at - next_at).total_seconds() // interval) + 1
-                        latest_at = next_at + timedelta(seconds=(due_count - 1) * interval)
-                        future_at = next_at + timedelta(seconds=due_count * interval)
+                        latest_at, future_at, due_count = interval_window(next_at, current_at, schedule["interval_seconds"])
                     scheduled_for = _format_timestamp(latest_at)
                     next_run_at = _format_timestamp(future_at)
                     policy = str(schedule["missed_run_policy"])

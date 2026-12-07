@@ -3,7 +3,6 @@ from contextlib import ExitStack
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
 from unittest import TestCase
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -13,6 +12,7 @@ from skill2workflow.domain.resources import RUNS, SUPPORT
 from skill2workflow.domain.api import Job, SkillCompile, Trigger, TriggerReceipt
 from skill2workflow.service import RuntimeService
 from tests.support.http import workspace_gateway
+from tests.support.runtime import serving
 from tests.test_service import _approval_workflow, _service_config
 
 
@@ -34,13 +34,7 @@ class WorkspaceClientTests(TestCase):
         with ExitStack() as stack:
             root = Path(stack.enter_context(TemporaryDirectory()))
             runtime = RuntimeService(_service_config(root))
-            ready = Event()
-            service = Thread(target=runtime.serve, kwargs={"ready_callback": lambda _: ready.set()},
-                             daemon=True)
-            service.start()
-            stack.callback(service.join, 5)
-            stack.callback(runtime.begin_shutdown)
-            self.assertTrue(ready.wait(5))
+            stack.enter_context(serving(runtime, ready_timeout=5))
             origin = "http://127.0.0.1:" + str(runtime.server_address[1])
             token = root / "ingress.token"
             sdk = WorkflowClient(origin, token)

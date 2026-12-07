@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import croniter
 
+from . import interval_window
 from ..domain import recurring
 
 
@@ -33,7 +34,13 @@ def _calendar(expr, zone):
     minutes, hours, *_ = croniter.expand(expr)[0]
     slots = tuple(hour * 60 + minute for hour in (range(24) if hours == ["*"] else hours)
                   for minute in (range(60) if minutes == ["*"] else minutes))
-    return tz, slots
+    # A daily UTC rule is a fixed cadence only when the slots also line up across midnight.
+    interval = 0
+    if zone in ("UTC", "Etc/UTC") and fields[2:] == ["*", "*", "*"]:
+        stride = 1440 // len(slots)
+        if slots == tuple(range(slots[0], slots[0] + 1440, stride)):
+            interval = stride * 60
+    return tz, slots, interval
 
 
 def validate_calendar(expr, zone, jitter=0, policy="allow"):
@@ -53,14 +60,14 @@ def jitter_offset(schedule):
 
 
 def first_occurrence(expr, zone, starts_at):
-    tz, _ = _calendar(expr, zone)
+    tz, _, _ = _calendar(expr, zone)
     before = starts_at - timedelta(seconds=1)
     return croniter(expr, before.astimezone(tz)).get_next(datetime).astimezone(timezone.utc)
 
 
 def due_window(expr, zone, first, cutoff):
     """Return latest due UTC instant, next cursor, and exact coalescing count."""
-    tz, slots = _calendar(expr, zone)
+    tz, slots, interval = _calendar(expr, zone)
     iterator = croniter(expr, first.astimezone(tz))
     latest = first
     count = 1
@@ -69,6 +76,11 @@ def due_window(expr, zone, first, cutoff):
         instant = local.astimezone(timezone.utc)
         if instant > cutoff:
             return latest, instant, count
+        # Preserve croniter's out-of-range errors at the datetime ceiling.
+        if interval and cutoff.year < datetime.max.year:
+            # A stored cursor can predate a cadence edit. Anchor on the first actual match.
+            latest, future, matches = interval_window(instant, cutoff, interval)
+            return latest, future, count + matches
         latest = instant
         count += 1
         if (cutoff - instant).days < 1 or len(slots) == 1:

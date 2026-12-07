@@ -8,18 +8,30 @@ from contextlib import closing
 from functools import lru_cache
 
 
-WORKFLOWS = """
+REGISTRY_FIELDS = ("workflow_id", "name", "version", "status", "checksum", "artifact", "published_at", "deprecated_at")
+RUN_HEADER = ("run_id", "workflow_id", "workflow_version", "status", "current_node")
+RUN_COUNTS = ("event_count", "node_result_count")
+RUN_SUMMARY_FIELDS = (*RUN_HEADER, *RUN_COUNTS)
+EVENT_FIELDS = ("event_type", "node_id", "timestamp", "payload_json")
+AUDIT_IDENTITY = ("workflow_id", "workflow_version", "run_id", "timestamp")
+AUDIT_INDEX = ("event_type", *AUDIT_IDENTITY)
+AUDIT_SEALS = ("prev_digest", "digest")
+AUDIT_FIELDS = (*AUDIT_INDEX, "payload_json", *AUDIT_SEALS)
+AUDIT_SEAL_TYPE = "text not null default ''"
+SCHEDULE_FIELDS = ("workflow_id", "workflow_version", "status", "enabled", "starts_at", "next_run_at",
+                   "interval_seconds", "missed_run_policy", "last_activity_at", "last_scheduled_for",
+                   "last_run_id", "last_trigger_id")
+
+
+def _required_columns(fields, *, integers=()):
+    """Declare each positional projection in the same order used by its readers and writers."""
+    return ",\n    ".join(f"{field} {'integer' if field in integers else 'text'} not null" for field in fields)
+
+
+WORKFLOWS = f"""
 CREATE TABLE IF NOT EXISTS workflow_versions (
     record_key text primary key,
-    workflow_id text not null,
-    name text not null,
-    version text not null,
-    status text not null,
-    checksum text not null,
-    artifact text not null,
-    published_at text not null,
-    deprecated_at text not null,
-    record_json text not null
+    {_required_columns((*REGISTRY_FIELDS, "record_json"))}
 );
 create table if not exists workflow_topology_counts (
     record_key text primary key references workflow_versions(record_key) on delete cascade,
@@ -28,22 +40,14 @@ create table if not exists workflow_topology_counts (
 );
 """
 
-RUN_HEADER = ("run_id", "workflow_id", "workflow_version", "status", "current_node")
-RUN_SUMMARY_FIELDS = (*RUN_HEADER, "event_count", "node_result_count")
-
-RUNS = """
+RUNS = f"""
 CREATE TABLE IF NOT EXISTS runs (
     run_id text primary key,
-    workflow_id text not null,
-    workflow_version text not null,
-    status text not null,
-    current_node text not null,
-    state_json text not null,
-    updated_at text not null
+    {_required_columns((*RUN_HEADER[1:], "state_json", "updated_at"))}
 );
 CREATE TABLE IF NOT EXISTS run_timers (
     run_id text primary key references runs(run_id) on delete cascade,
-    sequence integer not null, due_at {real} not null, identity_json text not null);
+    sequence integer not null, due_at {{real}} not null, identity_json text not null);
 CREATE INDEX IF NOT EXISTS run_timers_due on run_timers(due_at,run_id);
 CREATE TABLE IF NOT EXISTS run_projection_revisions (projection text primary key);
 CREATE INDEX IF NOT EXISTS runs_updated_run_id on runs(updated_at desc, run_id desc);
@@ -74,23 +78,14 @@ CREATE TABLE IF NOT EXISTS run_executions (
 CREATE TABLE IF NOT EXISTS run_events (
     run_id text not null,
     sequence integer not null,
-    event_type text not null,
-    node_id text not null,
-    timestamp text not null,
-    payload_json text not null,
+    {_required_columns(EVENT_FIELDS)},
     primary key (run_id, sequence),
     foreign key (run_id) references runs(run_id) on delete cascade
 );
 CREATE INDEX IF NOT EXISTS run_interruption_marker on run_events(run_id, sequence) where event_type='run_interrupted';
 CREATE TABLE IF NOT EXISTS run_summaries (
     run_id text primary key,
-    workflow_id text not null,
-    workflow_version text not null,
-    status text not null,
-    current_node text not null,
-    event_count integer not null,
-    node_result_count integer not null,
-    updated_at text not null,
+    {_required_columns((*RUN_SUMMARY_FIELDS[1:], "updated_at"), integers=RUN_COUNTS)},
     detail_projection_json text not null default '',
     snapshot_errors_json text not null default '',
     foreign key (run_id) references runs(run_id) on delete cascade
@@ -112,17 +107,13 @@ CREATE TABLE IF NOT EXISTS run_checkpoint_changes (
     primary key(run_id,revision));
 """
 
-AUDIT = """
+_SEAL_COLUMNS = ",\n    ".join(f"{field} {AUDIT_SEAL_TYPE}" for field in AUDIT_SEALS)
+
+AUDIT = f"""
 CREATE TABLE IF NOT EXISTS audit_events (
-    sequence {auto_sequence},
-    event_type text not null,
-    workflow_id text not null,
-    workflow_version text not null,
-    run_id text not null,
-    timestamp text not null,
-    payload_json text not null,
-    prev_digest text not null default '',
-    digest text not null default ''
+    sequence {{auto_sequence}},
+    {_required_columns((*AUDIT_INDEX, "payload_json"))},
+    {_SEAL_COLUMNS}
 );
 CREATE TABLE IF NOT EXISTS trigger_idempotency (
     workflow_id text not null,
@@ -165,7 +156,7 @@ CREATE TABLE IF NOT EXISTS pending_timeout_audits (
     run_id text primary key references run_deadline_index(run_id) on delete cascade);
 """
 
-SCHEDULES = """
+SCHEDULES = f"""
 CREATE TABLE IF NOT EXISTS recurring_schedules (
     schedule_id text primary key,
     definition_json text not null,
@@ -174,7 +165,7 @@ CREATE TABLE IF NOT EXISTS recurring_schedules (
 CREATE TABLE IF NOT EXISTS schedule_changes (singleton integer primary key check(singleton = 1), revision integer not null);
 CREATE TABLE IF NOT EXISTS schedule_calendars (schedule_id text primary key references recurring_schedules(schedule_id) on delete cascade, cron text not null, timezone text not null, jitter_seconds integer not null, concurrency_policy text not null);
 CREATE TABLE IF NOT EXISTS recurring_schedule_update_receipts (
-    sequence {sequence},
+    sequence {{sequence}},
     operation_id text not null unique check(length(operation_id) = 40),
     schedule_id text not null check(length(schedule_id) between 1 and 128),
     previous_revision text not null check(length(previous_revision) = 41),
@@ -189,19 +180,7 @@ CREATE TABLE IF NOT EXISTS recurring_schedule_tombstones (
 );
 CREATE TABLE IF NOT EXISTS recurring_schedule_summaries (
     schedule_id text primary key,
-    workflow_id text not null,
-    workflow_version text not null,
-    status text not null,
-    enabled integer not null,
-    starts_at text not null,
-    next_run_at text not null,
-    interval_seconds integer not null,
-    missed_run_policy text not null,
-    last_activity_at text not null,
-    last_scheduled_for text not null,
-    last_run_id text not null,
-    last_trigger_id text not null,
-    updated_at text not null,
+    {_required_columns((*SCHEDULE_FIELDS, "updated_at"), integers=("enabled", "interval_seconds"))},
     foreign key (schedule_id) references recurring_schedules(schedule_id) on delete cascade
 );
 CREATE INDEX IF NOT EXISTS recurring_schedule_summaries_activity_idx
@@ -213,7 +192,7 @@ CREATE TABLE IF NOT EXISTS schedule_dispatches (
     scheduled_for text not null,
     status text not null,
     owner_id text not null,
-    claim_expires_at {real} not null,
+    claim_expires_at {{real}} not null,
     record_json text not null,
     unique(schedule_id, scheduled_for)
 );
@@ -237,7 +216,7 @@ CREATE INDEX IF NOT EXISTS dispatch_schedule_status_idx on schedule_dispatches(s
 CREATE TABLE IF NOT EXISTS scheduler_leases (
     lease_name text primary key,
     owner_id text not null,
-    expires_at {real} not null
+    expires_at {{real}} not null
 );
 """
 

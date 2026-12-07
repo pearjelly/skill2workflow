@@ -18,7 +18,7 @@ from tests.support.workflows import (
 )
 from tests.support.http import ConnectorPeer, asserted_exchanges
 from tests.support.backups import backup_retention_policy, state_retention_policy
-from tests.support.cli import StateCommands, checked_cli, invoke_cli
+from tests.support.cli import StateCommands, assert_service_report, checked_cli, invoke_cli
 from tests.support.service_reports import (
     filtered_run_page, run_listing, schedule_deleted, schedule_write, workflow_diff, workflow_inventory, workflow_receipt,
     artifact_report, audit_consistency, backup_inventory, backup_page, backup_plan, backup_readiness, dispatch_review,
@@ -29,6 +29,7 @@ from tests.support.service_reports import (
 
 class CliTests(StateWorkspaceTestCase):
     assert_cli = checked_cli
+    assert_service_report = assert_service_report
 
     @cached_property
     def default_cli(self):
@@ -75,14 +76,6 @@ class CliTests(StateWorkspaceTestCase):
         source.write_text(json.dumps(workflow), encoding="utf-8")
         self.assert_cli("bundle-create", source, "--output", bundle)
         return bundle
-
-    def assert_service_report(self, operation, command, expected, *sdk_args, **sdk_options):
-        origin = "https://service.example"
-        token = Path("/private/ingress.token")
-        with patch("skill2workflow.cli." + operation, return_value=expected) as action:
-            reply = self.assert_cli(*command, "--service-url", origin, "--auth-token-file", token)
-        self.assertEqual(json.loads(reply.stdout), expected)
-        action.assert_called_once_with(origin, token, *sdk_args, **sdk_options)
 
     def test_remote_preflight_text_format_matches_local_and_preserves_exit_codes(self):
         from skill2workflow.preflight import build_workflow_preflight, render_workflow_preflight_text

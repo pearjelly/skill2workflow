@@ -1,6 +1,9 @@
+from contextlib import ExitStack
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from skill2workflow import service_client
 from tests.support.runtime import serving
@@ -19,6 +22,39 @@ def _calendar(expr, zone, starts_at, policy="latest"):
 
 
 class CronScheduleTests(TestCase):
+    def test_backlogged_fixed_utc_cron_advances_from_the_recorded_cursor_in_one_match(self):
+        from croniter import croniter
+
+        with TemporaryDirectory() as tmp, ExitStack() as cleanup:
+            runner = RecurringScheduleDispatcher(Path(tmp), owner_id="cron-owner")
+            cleanup.callback(runner.control_plane.close)
+            cleanup.callback(runner.store._connections.close)
+            rule = _calendar("5 */2 * * *", "UTC", "2024-01-01T00:00:00Z")
+            saved = runner.store.add(rule)["schedule"]
+            # Editing the cadence can leave a cursor between two slots of the new rule.
+            runner.store.patch_with_result(saved["id"], {"cron": "15 */2 * * *"},
+                                           expected_next_run_at=saved["next_run_at"])
+            self.assertTrue(runner.try_acquire(now_epoch=100))
+            with patch.object(croniter, "get_next", autospec=True, side_effect=croniter.get_next) as next_match:
+                claim, = runner.claim_due("2024-02-01T02:15:00Z", now_epoch=101)
+            self.assertEqual((claim["scheduled_for"], claim["coalesced_occurrences"]),
+                             ("2024-02-01T02:15:00+00:00", 374))
+            self.assertEqual(runner.store.get(saved["id"])["schedule"]["next_run_at"],
+                             "2024-02-01T04:15:00+00:00")
+            self.assertLessEqual(next_match.call_count, 1)
+
+    def test_calendar_catchup_keeps_uneven_midnight_spacing_and_weekday_restrictions(self):
+        from skill2workflow.scheduler.cron import due_window
+
+        first = datetime(2024, 1, 2, tzinfo=timezone.utc)
+        cutoff = datetime(2024, 1, 9, tzinfo=timezone.utc)
+        for expression, next_date, count in (
+            ("*/23 * * * *", datetime(2024, 1, 9, 0, 23, tzinfo=timezone.utc), 505),
+            ("0 0 * * TUE", datetime(2024, 1, 16, tzinfo=timezone.utc), 2),
+        ):
+            with self.subTest(expression=expression):
+                self.assertEqual(due_window(expression, "UTC", first, cutoff), (cutoff, next_date, count))
+
     def test_calendar_insert_and_update_bind_named_columns_in_a_reordered_table(self):
         with TemporaryDirectory() as tmp:
             runner = LocalScheduleRunner(Path(tmp))

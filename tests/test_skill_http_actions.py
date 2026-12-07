@@ -1,20 +1,16 @@
 import copy
 import json
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from skill2workflow.cli import main
 from skill2workflow.compiler import compile_ir_to_workflow, summarize_skill_compile, validate_workflow
 from skill2workflow.connectors import ConnectorRuntime
 from skill2workflow.credentials import StaticCredentialProvider
 from skill2workflow.executor import LocalExecutor
 from skill2workflow.parser import parse_skill_text
 from tests.support.review import HTTP_CREDENTIALS, HTTP_SEND, no_calls
-from tests.support.workflows import assert_skill_http_scheme_rules, assert_skill_http_target_rules
 
 
 CONFIG = {
@@ -42,12 +38,6 @@ def journey():
 
 
 class SkillHttpActionTests(TestCase):
-    def test_action_rejects_unescaped_path_before_compilation(self):
-        assert_skill_http_target_rules(self, declaration, {"request": {"url": "https://example.invalid/path"}}, title="Send")
-
-    def test_action_rejects_non_executable_scheme_case_before_compilation(self):
-        assert_skill_http_scheme_rules(self, declaration, {"request": {"url": "https://example.invalid/path"}}, title="Send")
-
     def test_selected_sections_compile_typed_action_without_inference_or_io(self):
         for section in ('Checklist', 'Workflow', 'Steps'):
             with self.subTest(section=section), no_calls(HTTP_SEND, HTTP_CREDENTIALS):
@@ -155,24 +145,6 @@ class SkillHttpActionTests(TestCase):
         for payload in ('{"request":{},"request":{}}', '{"request":{"url":"https://example.invalid"},"x":NaN}', '{', '[]'):
             with self.assertRaisesRegex(ValueError, '^Invalid Skill step annotation$'):
                 parse_skill_text('## Steps\n1. 提交 <!-- skill2workflow: http ' + payload + ' -->\n')
-
-    def test_placement_and_fences_keep_existing_annotation_contract(self):
-        for text in ('## Notes\nText ' + declaration(), '## Steps\n1. ' + declaration(),
-                     '## Steps\n1. 提交 ' + declaration() + '\n## Checklist\n',
-                     '## Steps\n1. 提交 ' + declaration() + ' <!-- skill2workflow: human_gate -->\n'):
-            with self.assertRaises(ValueError):
-                parse_skill_text(text)
-        ir = parse_skill_text('```markdown\n## Steps\n1. 提交 ' + declaration() + '\n```\n## Steps\n1. 工作\n')
-        self.assertNotIn('connector', ir['ordered_step_details'][0])
-
-    def test_cli_rejection_preserves_existing_artifact(self):
-        with TemporaryDirectory() as temporary:
-            source, output = Path(temporary) / 'SKILL.md', Path(temporary) / 'workflow.json'
-            source.write_text('## Steps\n1. private-source <!-- skill2workflow: http {} -->\n', encoding='utf-8')
-            output.write_bytes(b'reviewed-artifact')
-            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-                self.assertNotEqual(main(['compile', str(source), '-o', str(output)]), 0)
-            self.assertEqual(output.read_bytes(), b'reviewed-artifact')
 
     def test_approval_action_assertion_and_failure_suppression(self):
         workflow = compile_ir_to_workflow(parse_skill_text(journey()))

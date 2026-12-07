@@ -47,6 +47,17 @@ class ContinuousIntegrationContractTests(TestCase):
         self.assertEqual(_ranked_modules(modules)[:2],
                          ["tests.test_interrupted_recovery", "tests.test_production_drill_workspaces"])
 
+    def test_coverage_preloads_the_library_only_for_a_covered_forkserver_run(self):
+        from scripts import test_suite
+        if test_suite.CONTEXT.get_start_method() != "forkserver":
+            self.skipTest("requires forkserver preloading")
+        with patch.object(test_suite, "discovered_modules", return_value={}), patch.object(test_suite, "print",
+                create=True), patch.object(test_suite.CONTEXT, "set_forkserver_preload") as preload:
+            for options in ([], ["--coverage-file", "unused"]):
+                with self.subTest(covered=bool(options)), patch.object(test_suite.sys, "argv", ["test_suite.py", *options]):
+                    self.assertEqual(test_suite.main(), 0)
+                    self.assertEqual("coverage" in preload.call_args.args[0], bool(options))
+
     def test_forkserver_workers_read_each_exit_status_once(self):
         from scripts import test_suite
         if test_suite.CONTEXT.get_start_method() != "forkserver":

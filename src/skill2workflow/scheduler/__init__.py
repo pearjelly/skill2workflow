@@ -1,6 +1,7 @@
 """Calendar scheduling for durable workflow triggers."""
 
 
+from datetime import timedelta
 from typing import Literal, get_args
 
 DispatchStatus = Literal["claimed", "completed", "failed", "skipped", "uncertain", "other"]
@@ -8,6 +9,14 @@ DISPATCH_STATUSES = get_args(DispatchStatus)
 # Both public dispatch views omit the claim owner, lease, binding, and operator notes.
 DISPATCH_ID_FIELDS = ("dispatch_id", "schedule_id", "scheduled_for", "status")
 DISPATCH_RESULT_FIELDS = ("run_id", "trigger_id", "error_type", "completed_at")
+
+
+def interval_window(first, cutoff, seconds):
+    """Return the last due occurrence, next cursor and count of a fixed cadence."""
+    interval = timedelta(seconds=seconds)
+    elapsed = (cutoff - first) // interval
+    last = first + elapsed * interval
+    return last, last + interval, elapsed + 1
 
 
 def calendar_fields(schedule):

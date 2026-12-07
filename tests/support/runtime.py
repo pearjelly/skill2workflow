@@ -60,9 +60,9 @@ def _service_thread(start, ready_timeout, join_timeout, runtime=None):
             raise errors[0]
 
 
-def serving_entry(config, *, ready_timeout=2):
+def serving_entry(config, *, ready_timeout=2, join_timeout=3):
     """Exercise the public entry point, including its exporter and signal-handler lifecycle."""
-    return _service_thread(partial(serve_runtime_service, config), ready_timeout, 3)
+    return _service_thread(partial(serve_runtime_service, config), ready_timeout, join_timeout)
 
 
 @contextmanager

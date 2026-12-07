@@ -41,13 +41,18 @@ def discovered_modules():
     return modules
 
 
-# These process-heavy modules take about 4–30s under branch coverage despite
-# having only 1–13 methods. Units match test counts (122 service methods took 30s).
+# Real subprocess and timer waits can outweigh hundreds of fast test methods.
+# Estimate their cost in test-count units and keep reporting actual counts.
 _MODULE_COST_FLOORS = {
     "tests.test_bundle_interrupt_process": 32,
+    "tests.test_cli_startup": 40,
+    "tests.test_dispatch_timers": 32,
+    "tests.test_example_skill_cli": 32,
     "tests.test_interrupted_recovery": 128,
     "tests.test_interrupted_workspace": 32,
     "tests.test_production_drill_workspaces": 128,
+    "tests.test_sqlite_timer_notifications": 64,
+    "tests.test_ui_static_boundary": 36,
 }
 
 
@@ -165,7 +170,10 @@ def main():
     # coverage, database connections and event loops start independently.
     context = multiprocessing.get_context(args.start_method)
     if args.start_method == "forkserver":
-        context.set_forkserver_preload(["pydantic", "fastapi", "httpx", "jsonschema", "yaml", "markdown_it"])
+        libraries = ["pydantic", "fastapi", "httpx", "jsonschema", "yaml", "markdown_it"]
+        if args.coverage_file:
+            libraries.append("coverage")
+        context.set_forkserver_preload(libraries)
     started = time.monotonic()
     modules = discovered_modules()
     if args.shard:

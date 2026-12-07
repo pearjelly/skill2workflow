@@ -71,25 +71,15 @@ MAX_SQLITE_TRIGGER_RESPONSE_BYTES = 64 * 1024
 # one fixed UTF-8 envelope so JSONL and SQLite cannot become unbounded sinks.
 MAX_AUDIT_EVENT_BYTES = 1 * 1024 * 1024
 _AUDIT_GENESIS_DIGEST = ""
-_LEGACY_AUDIT_COLUMNS = {
-    "sequence",
-    "event_type",
-    "workflow_id",
-    "workflow_version",
-    "run_id",
-    "timestamp",
-    "payload_json",
-}
-_CURRENT_AUDIT_COLUMNS = _LEGACY_AUDIT_COLUMNS | {"prev_digest", "digest"}
+_LEGACY_AUDIT_COLUMNS = {"sequence", *schema.AUDIT_INDEX, "payload_json"}
+_CURRENT_AUDIT_COLUMNS = {"sequence", *schema.AUDIT_FIELDS}
 
-_RUN_HEADER = schema.RUN_HEADER
-_RUN_SUMMARY_FIELDS = schema.RUN_SUMMARY_FIELDS
 _RUN_UPSERT = schema.projection_upsert(
-    "runs", "run_id", (*_RUN_HEADER[1:], "state_json", "updated_at"), values={"updated_at": "datetime('now')"},
+    "runs", "run_id", (*schema.RUN_HEADER[1:], "state_json", "updated_at"), values={"updated_at": "datetime('now')"},
     updates={"updated_at": "case when runs.state_json=excluded.state_json then runs.updated_at else excluded.updated_at end"},
 )
 _RUN_SUMMARY_UPSERT = schema.projection_upsert(
-    "run_summaries", "run_id", (*_RUN_SUMMARY_FIELDS[1:], "updated_at", "detail_projection_json", "snapshot_errors_json"),
+    "run_summaries", "run_id", (*schema.RUN_SUMMARY_FIELDS[1:], "updated_at", "detail_projection_json", "snapshot_errors_json"),
     values={"updated_at": "(select updated_at from runs where run_id=?)"},
 )
 _TICKET_FIELDS = ("owner_id", "execution_id", "status", "claimed_at", "updated_at")
@@ -1643,18 +1633,17 @@ def _audit_page_from_connection(
             "next_cursor": int(selected[-1][0]) if has_more and selected else 0}
 
 
-_AUDIT_INDEX_FIELDS = (("type", "event"), ("workflow_id", ""), ("workflow_version", ""), ("run_id", ""), ("timestamp", ""))
-
-
-_EVENT_COLUMNS = ("event_type", "node_id", "timestamp", "payload_json")
+_AUDIT_INDEX_FIELDS = (("type", "event"), *((field, "") for field in schema.AUDIT_IDENTITY))
+_AUDIT_INSERT = f"insert into audit_events({','.join(schema.AUDIT_FIELDS)}) values (?,?,?,?,?,?,?,'')"
+_EVENT_INSERT = f"insert into run_events(run_id,sequence,{','.join(schema.EVENT_FIELDS)}) values "
 
 
 def _bounded_event_columns(limit, predicate=""):
     return ", ".join(f"case when {predicate}length(cast({column} as blob)) <= {limit} then {column} end"
-                     for column in _EVENT_COLUMNS)
+                     for column in schema.EVENT_FIELDS)
 
 
-_DETAIL_EVENT_COLUMNS = ", ".join(_EVENT_COLUMNS)
+_DETAIL_EVENT_COLUMNS = ", ".join(schema.EVENT_FIELDS)
 _PAGE_EVENT_COLUMNS = _bounded_event_columns(65536)
 _GATE_EVENT_COLUMNS = _bounded_event_columns(_MAX_APPROVAL_EVENT_BYTES, "event_type in ('human_gate_waiting', ?) and ")
 
@@ -1663,7 +1652,7 @@ def gate_event_rows(db, run_id, first, last, decision_kind):
     """Seek one visit without transferring documents or metadata from unrelated events."""
     return db.execute(f"select sequence, {_GATE_EVENT_COLUMNS} from run_events "
                       "where run_id = ? and sequence between ? and ? order by sequence",
-                      (decision_kind,) * len(_EVENT_COLUMNS) + (run_id, first, last))
+                      (decision_kind,) * len(schema.EVENT_FIELDS) + (run_id, first, last))
 
 
 def _event_tail(db, run_id, limit, *, before=None, columns=_DETAIL_EVENT_COLUMNS):
@@ -1702,9 +1691,8 @@ def _event_value(event: Dict[str, object], key: str, default: str) -> str:
     return str(value) if value is not None else default
 
 
-_REGISTRY_COLUMNS = ("workflow_id", "name", "version", "status", "checksum", "artifact", "published_at", "deprecated_at")
 _INSERT_REGISTRY_RECORD = (
-    "insert into workflow_versions(record_key, " + ", ".join(_REGISTRY_COLUMNS)
+    "insert into workflow_versions(record_key, " + ", ".join(schema.REGISTRY_FIELDS)
     + ", record_json) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 
@@ -1714,7 +1702,7 @@ def _registry_fields(record, columns):
 
 
 def _registry_values(key, record):
-    return (key, *_registry_fields(record, _REGISTRY_COLUMNS), _encode_sqlite_workflow_record(record))
+    return (key, *_registry_fields(record, schema.REGISTRY_FIELDS), _encode_sqlite_workflow_record(record))
 
 
 def _registry_record(connection, key, *, required=True, mutation=False):
@@ -1906,10 +1894,7 @@ def _append_audit_connection(connection, event: AuditEvent, previous_digest=None
         previous_digest = str(row[0]) if row and row[0] is not None else ""
     indexed = tuple(_event_value(event, key, default) for key, default in _AUDIT_INDEX_FIELDS)
     returning = getattr(connection, "audit_returning", "")
-    cursor = connection.execute(
-        """insert into audit_events(event_type,workflow_id,workflow_version,run_id,timestamp,payload_json,prev_digest,digest)
-           values (?,?,?,?,?,?,?,'')""" + returning,
-        (*indexed, _encode_audit_event(event), previous_digest))
+    cursor = connection.execute(_AUDIT_INSERT + returning, (*indexed, _encode_audit_event(event), previous_digest))
     sequence = cursor.fetchone()[0] if returning else cursor.lastrowid
     digest = _audit_digest(sequence, previous_digest, event)
     connection.execute("update audit_events set digest = ? where sequence = ?", (digest, sequence))
@@ -1919,12 +1904,8 @@ def _append_audit_connection(connection, event: AuditEvent, previous_digest=None
 def _ensure_audit_integrity_schema(connection, *, rebuild=False) -> None:
     columns = set(schema.column_names(connection, "audit_events"))
     if columns == _LEGACY_AUDIT_COLUMNS:
-        connection.execute(
-            "alter table audit_events add column prev_digest text not null default ''"
-        )
-        connection.execute(
-            "alter table audit_events add column digest text not null default ''"
-        )
+        for field in schema.AUDIT_SEALS:
+            connection.execute(f"alter table audit_events add column {field} {schema.AUDIT_SEAL_TYPE}")
         rebuild = True
     elif columns != _CURRENT_AUDIT_COLUMNS:
         raise ValueError("SQLite table has an incompatible audit_events layout")
@@ -1972,8 +1953,7 @@ def _verify_audit_integrity_snapshot(connection) -> Dict[str, object]:
     def invalid(reason, sequence=0):
         return _audit_integrity_result(status="invalid", event_count=source_count(), first_invalid_sequence=sequence, reason=reason)
 
-    query = """select sequence, 1 as is_event, event_type, workflow_id, workflow_version, run_id,
-                      timestamp, payload_json, prev_digest, digest from audit_events"""
+    query = f"select sequence, 1 as is_event, {', '.join(schema.AUDIT_FIELDS)} from audit_events"
     if _retention_links.exists(connection):
         if not _retention_links.valid_receipts(connection):
             return invalid("digest_mismatch")
@@ -2554,8 +2534,7 @@ def _upsert_sqlite_state(connection, state: RunState, *, append_events: bool = T
                 for index, event in enumerate(events[last:], start=last + 1) if isinstance(event, dict))
     while batch := tuple(islice(rows, _run_checkpoint.EVENT_BATCH_SIZE)):
         values = ",".join(["(?,?,?,?,?,?)"] * len(batch))
-        connection.execute("insert into run_events(run_id,sequence,event_type,node_id,timestamp,payload_json) values " + values,
-                           tuple(chain.from_iterable(batch)))
+        connection.execute(_EVENT_INSERT + values, tuple(chain.from_iterable(batch)))
     observer = _checkpoint_observer.get()
     if observer:
         if observer[0] == run_id:
@@ -2765,7 +2744,7 @@ def _copy_snapshot_runs(items, counts):
 
 
 def _run_summary_columns(table):
-    return ", ".join(f"{table}.{column}" for column in _RUN_SUMMARY_FIELDS)
+    return ", ".join(f"{table}.{column}" for column in schema.RUN_SUMMARY_FIELDS)
 
 
 def _run_summary_from_row(row) -> RunState:
