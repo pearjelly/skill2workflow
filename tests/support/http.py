@@ -99,11 +99,11 @@ class _BlockedPOST(_BlockedRequest):
 class ConnectorPeer(LoopbackServer):
     """Record real connector requests and optionally fail the first attempt."""
     def __init__(self, path="/connector", *, methods=("POST",), fail_first=False):
-        super().__init__(_ConnectorHandler, methods=methods, fail_first=fail_first)
+        super().__init__(ConnectorHandler, methods=methods, fail_first=fail_first)
         self.endpoint = self.url(path)
 
 
-class _ConnectorHandler(BaseHTTPRequestHandler):
+class ConnectorHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.command not in self.server.methods:
             self.send_error(405)
@@ -111,6 +111,9 @@ class _ConnectorHandler(BaseHTTPRequestHandler):
         payload = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         self.server.requests.append({"method": self.command, "path": self.path, "headers": dict(self.headers),
                                      "body": json.loads(payload) if payload else None})
+        self.reply()
+
+    def reply(self):
         failed = self.server.fail_first and len(self.server.requests) == 1
         send_json(self, 503 if failed else 200, {"error": "temporary"} if failed else {"ok": True})
 
@@ -118,6 +121,19 @@ class _ConnectorHandler(BaseHTTPRequestHandler):
 
     def log_message(self, *_):
         pass
+
+
+class MalformedStatusHandler(ConnectorHandler):
+    """Send the fixture's invalid status line, optionally recovering on the second real request."""
+    def reply(self):
+        if self.server.recover and len(self.server.requests) > 1:
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+        else:
+            self.connection.sendall(b"private-provider-canary\r\n\r\n")
+            self.close_connection = True
 
 
 class JSONPeer(BaseHTTPRequestHandler):

@@ -36,6 +36,39 @@ def _candidate_checksum(workflow):
 
 
 class DraftReleasePreflightTests(TestCase):
+    def test_request_preflight_bounds_the_complete_response_once(self):
+        workflow = _example()
+        for status in ("draft", "published", "deprecated"):
+            workflow["workflow"]["status"] = status
+            with self.subTest(status=status), patch("skill2workflow.review_ir.json.dumps", wraps=json.dumps) as encode:
+                response = build_workflow_release_request_preflight(workflow)
+                self.assertEqual(response["preflight"]["workflow"]["status"], "draft")
+                self.assertEqual(response["candidate_checksum"], _candidate_checksum(workflow))
+                measured = [call for call in encode.call_args_list if call.kwargs.get("indent") == 2]
+                self.assertEqual(len(measured), 1)
+
+    def test_request_preflight_preserves_byte_limits_and_checksum_error_priority(self):
+        workflow = _example()
+        workflow["workflow"]["id"] = "café"
+        limit = "skill2workflow.preflight.MAX_WORKFLOW_PREFLIGHT_BYTES"
+        for status in ("draft", "published", "deprecated"):
+            workflow["workflow"]["status"] = status
+            response = build_workflow_release_request_preflight(workflow)
+            size = len(json.dumps(response, ensure_ascii=False, indent=2).encode("utf-8"))
+            with self.subTest(status=status), patch(limit, size):
+                self.assertEqual(build_workflow_release_request_preflight(workflow), response)
+            with (self.subTest(status=status), patch(limit, size - 1),
+                  self.assertRaisesRegex(ValueError, f"workflow preflight exceeds {size - 1} bytes")):
+                build_workflow_release_request_preflight(workflow)
+        _call(workflow)["connector"]["request"]["url"] = {"unsupported": float("nan")}
+        report = build_workflow_preflight(workflow, http_request_checks=True)
+        inner_size = len(json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8"))
+        with patch(limit, inner_size), self.assertRaisesRegex(ValueError, "workflow document must be JSON serializable"):
+            build_workflow_release_request_preflight(workflow)
+        with (patch(limit, inner_size - 1),
+              self.assertRaisesRegex(ValueError, f"workflow preflight exceeds {inner_size - 1} bytes")):
+            build_workflow_release_request_preflight(workflow)
+
     def test_each_party_admits_the_supplied_input_once_for_published_and_draft_preflights(self):
         from threading import get_ident
         from skill2workflow.client import WorkflowClient

@@ -2,15 +2,14 @@ import json
 import httpx
 import sqlite3
 from contextlib import closing
-from http.server import BaseHTTPRequestHandler
 from tests.support.workflows import bearer_header, tool_workflow
 from tests.support.connector_runtime import (
     AdvancingConnectorRuntime, FailingConnectorRuntime, WorkflowClock, ECHO_FIXTURE,
 )
-from tests.support.http import ConnectorPeer, LoopbackServer
+from tests.support.http import ConnectorPeer, LoopbackServer, MalformedStatusHandler
+from tests.support.state import StateWorkspaceTestCase
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from scripts.skill2workflow_testing.service import approval_workflow
@@ -29,7 +28,18 @@ from skill2workflow.external_connectors import load_external_connector
 from skill2workflow.executor import LocalExecutor
 
 
-class ExecutorTests(TestCase):
+class ExecutorTests(StateWorkspaceTestCase):
+    def executor(self, **options):
+        return LocalExecutor(self.root, **options)
+
+    def assert_connector_failure(self, snapshots, error, private, *, full_snapshot=True):
+        for state in snapshots:
+            self.assertEqual(state["status"], "failed")
+            self.assertEqual(state["node_results"]["call_api"]["error"], error)
+            # Configured URLs and caller input may intentionally remain in the saved workflow.
+            evidence = state if full_snapshot else [state["events"], state["node_results"]]
+            self.assertNotIn(private, json.dumps(evidence, ensure_ascii=False))
+
     def assert_refused_before_http(self, workflow, error, private, *, inputs=None, provider=None, full_snapshot=False):
         provider = Mock() if provider is None else provider
         with TemporaryDirectory() as root, patch("skill2workflow.connectors._open_http_request") as transport:
@@ -38,12 +48,7 @@ class ExecutorTests(TestCase):
             persisted = executor.get_run(state["run_id"])
             provider.resolve.assert_not_called()
             transport.assert_not_called()
-        for snapshot in (state, persisted):
-            self.assertEqual(snapshot["status"], "failed")
-            self.assertEqual(snapshot["node_results"]["call_api"]["error"], error)
-            # The saved workflow and caller context intentionally retain configured values.
-            evidence = snapshot if full_snapshot else [snapshot["events"], snapshot["node_results"]]
-            self.assertNotIn(private, json.dumps(evidence))
+        self.assert_connector_failure((state, persisted), error, private, full_snapshot=full_snapshot)
 
     def test_repeated_large_query_fails_durably_before_credentials_and_network(self):
         workflow = _http_connector_workflow('http://127.0.0.1:9/')
@@ -88,18 +93,14 @@ class ExecutorTests(TestCase):
         workflow['nodes'][1]['connector']['request']['input_mapping'] = [
             {'from': '/input/id', 'to': '/query/id', 'required': True}]
         failure = UnicodeEncodeError('utf-8', 'private-value-canary\ud800', 20, 21, 'invalid')
-        with TemporaryDirectory() as tmp:
-            executor = LocalExecutor(Path(tmp), storage='sqlite')
-            with patch('skill2workflow.connectors.urlencode', side_effect=failure), \
-                    patch('skill2workflow.connectors._open_http_request') as transport:
-                state = executor.run(workflow, context={'input': {'id': 'safe'}})
-                transport.assert_not_called()
-            persisted = executor.get_run(state['run_id'])
-        for result in (state, persisted):
-            self.assertEqual(result['status'], 'failed')
-            self.assertEqual(result['node_results']['call_api']['error'],
-                             'http connector query input mapping must be valid UTF-8')
-            self.assertNotIn('private-value-canary', json.dumps(result))
+        executor = self.executor(storage="sqlite")
+        with patch('skill2workflow.connectors.urlencode', side_effect=failure), \
+                patch('skill2workflow.connectors._open_http_request') as transport:
+            state = executor.run(workflow, context={'input': {'id': 'safe'}})
+            transport.assert_not_called()
+        persisted = executor.get_run(state['run_id'])
+        self.assert_connector_failure((state, persisted), "http connector query input mapping must be valid UTF-8",
+                                      "private-value-canary")
 
     def test_missing_digit_like_array_mapping_follows_failure_path(self):
         workflow = _mapped_http_connector_workflow('http://127.0.0.1:9/')
@@ -129,19 +130,24 @@ class ExecutorTests(TestCase):
 
         self.assertEqual(len(summaries), 1)
 
-    def test_workflow_timeout_includes_human_gate_wait_and_fails_on_resume(self):
+    def waiting_gate(self, workflow=None, **options):
+        executor = self.executor(**options)
+        return executor, executor.run(_approval_workflow() if workflow is None else workflow)
+
+    def waiting_workflow_deadline(self):
         clock = WorkflowClock()
         workflow = _approval_workflow()
         workflow["policies"] = {"workflow_timeout_ms": 5}
+        executor, waiting = self.waiting_gate(workflow, storage="sqlite", clock=clock)
+        return clock, executor, waiting
 
-        with TemporaryDirectory() as tmp:
-            executor = LocalExecutor(Path(tmp), storage="sqlite", clock=clock)
-            waiting = executor.run(workflow)
-            self.assertEqual(waiting["status"], "waiting")
-            self.assertEqual(waiting["execution"]["workflow_timeout_ms"], 5)
-            self.assertNotEqual(waiting["execution"]["workflow_deadline_at"], "")
-            clock.advance(5)
-            failed = executor.resume(waiting["run_id"], approved=True)
+    def test_workflow_timeout_includes_human_gate_wait_and_fails_on_resume(self):
+        clock, executor, waiting = self.waiting_workflow_deadline()
+        self.assertEqual(waiting["status"], "waiting")
+        self.assertEqual(waiting["execution"]["workflow_timeout_ms"], 5)
+        self.assertNotEqual(waiting["execution"]["workflow_deadline_at"], "")
+        clock.advance(5)
+        failed = executor.resume(waiting["run_id"], approved=True)
 
         self.assertEqual(failed["status"], "failed")
         self.assertEqual(failed["error_code"], "workflow_timeout")
@@ -167,34 +173,22 @@ class ExecutorTests(TestCase):
         self.assertEqual(runtime.calls, 1)
 
     def test_workflow_deadline_survives_restart_before_late_resume(self):
-        clock = WorkflowClock()
-        workflow = _approval_workflow()
-        workflow["policies"] = {"workflow_timeout_ms": 5}
-
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            waiting = LocalExecutor(state_dir, storage="sqlite", clock=clock).run(workflow)
-            clock.advance(5)
-            failed = LocalExecutor(state_dir, storage="sqlite", clock=clock).resume(
-                waiting["run_id"], approved=False
-            )
+        clock, _, waiting = self.waiting_workflow_deadline()
+        clock.advance(5)
+        failed = self.executor(storage="sqlite", clock=clock).resume(
+            waiting["run_id"], approved=False
+        )
 
         self.assertEqual(failed["status"], "failed")
         self.assertEqual(failed["error_code"], "workflow_timeout")
         self.assertEqual(failed["node_results"]["review"]["approved"], False)
 
     def test_workflow_deadline_sweeper_expires_waiting_run_without_successor(self):
-        clock = WorkflowClock()
-        workflow = _approval_workflow()
-        workflow["policies"] = {"workflow_timeout_ms": 5}
-
-        with TemporaryDirectory() as tmp:
-            executor = LocalExecutor(Path(tmp), storage="sqlite", clock=clock)
-            waiting = executor.run(workflow)
-            clock.advance(5)
-            expired = executor.expire_workflow_deadlines()
-            failed = executor.get_run(waiting["run_id"])
-            repeated = executor.expire_workflow_deadlines()
+        clock, executor, waiting = self.waiting_workflow_deadline()
+        clock.advance(5)
+        expired = executor.expire_workflow_deadlines()
+        failed = executor.get_run(waiting["run_id"])
+        repeated = executor.expire_workflow_deadlines()
 
         self.assertEqual(len(expired), 1)
         self.assertEqual(failed["status"], "failed")
@@ -223,21 +217,20 @@ class ExecutorTests(TestCase):
         self.assertEqual(persisted["execution"]["timeout_ms"], 5)
         self.assertEqual(persisted["execution"]["deadline_at"], "")
 
-    def test_default_timeout_pauses_while_waiting_for_human_gate(self):
+    def assert_timeout_paused_at_gate(self, workflow, deadline):
         clock = WorkflowClock()
-        workflow = _approval_workflow()
-        workflow["policies"] = {"default_timeout_ms": 5}
-
-        with TemporaryDirectory() as tmp:
-            executor = LocalExecutor(Path(tmp), clock=clock)
-            waiting = executor.run(workflow)
-            clock.advance(1000)
-            self.assertEqual(waiting["status"], "waiting")
-            self.assertEqual(waiting["execution"]["deadline_at"], "")
-            completed = executor.resume(waiting["run_id"], approved=True)
-
+        executor, waiting = self.waiting_gate(workflow, clock=clock)
+        clock.advance(1000)
+        self.assertEqual(waiting["status"], "waiting")
+        self.assertEqual(waiting["execution"][deadline], "")
+        completed = executor.resume(waiting["run_id"], approved=True)
         self.assertEqual(completed["status"], "completed")
         self.assertNotIn("error_code", completed)
+
+    def test_default_timeout_pauses_while_waiting_for_human_gate(self):
+        workflow = _approval_workflow()
+        workflow["policies"] = {"default_timeout_ms": 5}
+        self.assert_timeout_paused_at_gate(workflow, "deadline_at")
 
     def test_node_timeout_fails_after_connector_return_without_successor(self):
         workflow = _http_connector_workflow("https://unused.invalid")
@@ -252,20 +245,9 @@ class ExecutorTests(TestCase):
         self.assertEqual(persisted["error_code"], "node_timeout")
 
     def test_node_timeout_is_paused_while_human_gate_waits(self):
-        clock = WorkflowClock()
         workflow = _approval_workflow()
         workflow["nodes"][1]["timeout_ms"] = 5
-
-        with TemporaryDirectory() as tmp:
-            executor = LocalExecutor(Path(tmp), clock=clock)
-            waiting = executor.run(workflow)
-            clock.advance(1000)
-            completed = executor.resume(waiting["run_id"], approved=True)
-
-        self.assertEqual(waiting["status"], "waiting")
-        self.assertEqual(waiting["execution"]["node_deadline_at"], "")
-        self.assertEqual(completed["status"], "completed")
-        self.assertNotIn("error_code", completed)
+        self.assert_timeout_paused_at_gate(workflow, "node_deadline_at")
 
     def test_malformed_persisted_deadline_fails_closed(self):
         workflow = _approval_workflow()
@@ -345,51 +327,33 @@ class ExecutorTests(TestCase):
         self.assertEqual(runtime.calls, 1)
 
     def test_run_pauses_at_human_gate_and_resume_completes(self):
-        workflow = _approval_workflow()
-
-        with TemporaryDirectory() as tmp:
-            executor = LocalExecutor(Path(tmp))
-            waiting = executor.run(workflow)
-            self.assertEqual(waiting["status"], "waiting")
-            self.assertEqual(waiting["current_node"], "review")
-
-            completed = executor.resume(waiting["run_id"], approved=True)
-
+        executor, waiting = self.waiting_gate()
+        self.assertEqual(waiting["status"], "waiting")
+        self.assertEqual(waiting["current_node"], "review")
+        completed = executor.resume(waiting["run_id"], approved=True)
         self.assertEqual(completed["status"], "completed")
         self.assertEqual(completed["current_node"], "end")
 
+    def assert_gate_decision(self, approved, status):
+        executor, waiting = self.waiting_gate()
+        state = executor.resume(waiting["run_id"], approved=approved)
+        result = state["node_results"]["review"]
+        self.assertEqual(result["status"], status)
+        self.assertEqual(result["title"], "Review")
+        self.assertEqual(result["approved"], approved)
+        self.assertIn("timestamp", result)
+        return state
+
     def test_resume_records_human_gate_result_and_terminal_result(self):
-        workflow = _approval_workflow()
-
-        with TemporaryDirectory() as tmp:
-            executor = LocalExecutor(Path(tmp))
-            waiting = executor.run(workflow)
-            completed = executor.resume(waiting["run_id"], approved=True)
-
-        review_result = completed["node_results"]["review"]
-        self.assertEqual(review_result["status"], "approved")
-        self.assertEqual(review_result["title"], "Review")
-        self.assertEqual(review_result["approved"], True)
-        self.assertIn("timestamp", review_result)
-        self.assertEqual(completed["node_results"]["end"]["status"], "completed")
-        self.assertEqual(completed["node_results"]["end"]["title"], "End")
+        state = self.assert_gate_decision(True, "approved")
+        self.assertEqual(state["node_results"]["end"]["status"], "completed")
+        self.assertEqual(state["node_results"]["end"]["title"], "End")
 
     def test_resume_rejection_records_human_gate_result_and_fails(self):
-        workflow = _approval_workflow()
-
-        with TemporaryDirectory() as tmp:
-            executor = LocalExecutor(Path(tmp))
-            waiting = executor.run(workflow)
-            failed = executor.resume(waiting["run_id"], approved=False)
-
-        self.assertEqual(failed["status"], "failed")
-        self.assertEqual(failed["current_node"], "failure")
-        review_result = failed["node_results"]["review"]
-        self.assertEqual(review_result["status"], "rejected")
-        self.assertEqual(review_result["title"], "Review")
-        self.assertEqual(review_result["approved"], False)
-        self.assertIn("timestamp", review_result)
-        self.assertEqual(failed["node_results"]["failure"]["status"], "failed")
+        state = self.assert_gate_decision(False, "rejected")
+        self.assertEqual(state["status"], "failed")
+        self.assertEqual(state["current_node"], "failure")
+        self.assertEqual(state["node_results"]["failure"]["status"], "failed")
 
     def test_list_runs_returns_control_plane_summaries(self):
         workflow = _approval_workflow()
@@ -526,40 +490,20 @@ class ExecutorTests(TestCase):
         self.assertNotIn("secret-token", json.dumps(state["context"]))
 
     def test_http_transport_failure_persists_fixed_value_free_error(self):
-        private_marker = "private-provider-detail-should-not-leak"
+        private = "private-provider-detail-should-not-leak"
         workflow = _http_connector_workflow("https://provider.example/private")
-
-        with TemporaryDirectory() as tmp:
-            with patch(
-                "skill2workflow.adapters.http.request_bytes",
-                side_effect=httpx.ConnectError(private_marker),
-            ):
-                state = LocalExecutor(Path(tmp), storage="sqlite").run(workflow)
-            persisted = LocalExecutor(Path(tmp), storage="sqlite").get_run(
-                state["run_id"]
-            )
-
-        for result in (
-            state["node_results"]["call_api"],
-            persisted["node_results"]["call_api"],
-        ):
-            self.assertEqual(result["error"], "http connector request failed")
-        self.assertNotIn(private_marker, json.dumps(state, ensure_ascii=False))
-        self.assertNotIn(private_marker, json.dumps(persisted, ensure_ascii=False))
+        with patch("skill2workflow.adapters.http.request_bytes", side_effect=httpx.ConnectError(private)):
+            state = self.executor(storage="sqlite").run(workflow)
+        persisted = self.executor(storage="sqlite").get_run(state["run_id"])
+        self.assert_connector_failure((state, persisted), "http connector request failed", private)
 
     def test_http_protocol_failure_completes_failure_path_without_leaking_error(self):
-        private_marker = 'private-provider-canary'
-        workflow = _http_connector_workflow('http://127.0.0.1:9/')
-        with TemporaryDirectory() as tmp:
-            executor = LocalExecutor(Path(tmp), storage='sqlite')
-            with patch('skill2workflow.adapters.http.request_bytes',
-                       side_effect=httpx.RemoteProtocolError(private_marker)):
-                state = executor.run(workflow)
-            persisted = executor.get_run(state['run_id'])
-        for result in (state, persisted):
-            self.assertEqual(result['status'], 'failed')
-            self.assertEqual(result['node_results']['call_api']['error'], 'http connector request failed')
-            self.assertNotIn(private_marker, json.dumps(result, ensure_ascii=False))
+        private = "private-provider-canary"
+        workflow = _http_connector_workflow("http://127.0.0.1:9/")
+        executor = self.executor(storage="sqlite")
+        with patch("skill2workflow.adapters.http.request_bytes", side_effect=httpx.RemoteProtocolError(private)):
+            state = executor.run(workflow)
+        self.assert_connector_failure((state, executor.get_run(state["run_id"])), "http connector request failed", private)
 
     def test_unescaped_http_path_is_a_durable_failed_run(self):
         private_marker = 'private-url-canary'
@@ -568,30 +512,22 @@ class ExecutorTests(TestCase):
             {'target': 'header', 'name': 'Authorization', 'handle': 'token'}]
         self.assertEqual(validate_workflow(workflow), [])
         provider = Mock()
-        with TemporaryDirectory() as tmp:
-            executor = LocalExecutor(Path(tmp), storage='sqlite', credential_provider=provider)
-            with patch('socket.create_connection') as connect:
-                state = executor.run(workflow)
-                connect.assert_not_called()
-                provider.resolve.assert_not_called()
-            persisted = executor.get_run(state['run_id'])
-        for result in (state, persisted):
-            self.assertEqual(result['status'], 'failed')
-            self.assertEqual(result['node_results']['call_api']['error'], 'http connector request metadata is invalid')
-            self.assertNotIn(private_marker, json.dumps(result['node_results']))
-            self.assertNotIn(private_marker, json.dumps(result['events']))
+        executor = self.executor(storage="sqlite", credential_provider=provider)
+        with patch('socket.create_connection') as connect:
+            state = executor.run(workflow)
+            connect.assert_not_called()
+            provider.resolve.assert_not_called()
+        persisted = executor.get_run(state['run_id'])
+        self.assert_connector_failure((state, persisted), "http connector request metadata is invalid", private_marker,
+                                      full_snapshot=False)
 
     def test_hostname_encoding_failure_is_a_durable_value_free_failure(self):
-        workflow = _http_connector_workflow('http://example.invalid/')
-        with TemporaryDirectory() as tmp:
-            executor = LocalExecutor(Path(tmp), storage='sqlite')
-            with patch('socket.getaddrinfo', side_effect=UnicodeError('private-host-canary')):
-                state = executor.run(workflow)
-            persisted = executor.get_run(state['run_id'])
-        for result in (state, persisted):
-            self.assertEqual(result['status'], 'failed')
-            self.assertEqual(result['node_results']['call_api']['error'], 'http connector request metadata is invalid')
-            self.assertNotIn('private-host-canary', json.dumps(result))
+        private = "private-host-canary"
+        workflow = _http_connector_workflow("http://example.invalid/")
+        executor = self.executor(storage="sqlite")
+        with patch("socket.getaddrinfo", side_effect=UnicodeError(private)):
+            state = executor.run(workflow)
+        self.assert_connector_failure((state, executor.get_run(state["run_id"])), "http connector request metadata is invalid", private)
 
     def test_static_wire_failure_is_durable_without_credentials_or_http(self):
         for url, headers in (
@@ -607,28 +543,12 @@ class ExecutorTests(TestCase):
                 self.assert_refused_before_http(workflow, "http connector request metadata is invalid", "private-")
 
     def test_http_protocol_failure_obeys_existing_retry_policy(self):
-        class FlakyProtocolHandler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                self.rfile.read(int(self.headers['Content-Length']))
-                self.server.calls += 1
-                if self.server.calls == 1:
-                    self.connection.sendall(b'private-provider-canary\r\n\r\n')
-                    self.close_connection = True
-                else:
-                    self.send_response(200)
-                    self.send_header('Content-Length', '2')
-                    self.end_headers()
-                    self.wfile.write(b'{}')
-
-            def log_message(self, *args):
-                pass
-
-        with LoopbackServer(FlakyProtocolHandler, calls=0) as peer, TemporaryDirectory() as tmp:
+        with LoopbackServer(MalformedStatusHandler, methods=("POST",), recover=True) as peer:
             workflow = _http_connector_workflow(peer.url("/"))
             workflow["nodes"][1]["retry"] = {"max_attempts": 1}
-            state = LocalExecutor(Path(tmp), storage="sqlite").run(workflow)
+            state = self.executor(storage="sqlite").run(workflow)
         self.assertFalse(peer.thread.is_alive())
-        self.assertEqual(peer.server.calls, 2)
+        self.assertEqual(len(peer.requests), 2)
         self.assertEqual(state['status'], 'completed')
         self.assertEqual(state['node_results']['call_api']['attempts'], 2)
         self.assertIn('node_retrying', [event['type'] for event in state['events']])
@@ -644,13 +564,7 @@ class ExecutorTests(TestCase):
 
         state, persisted = _run_and_reopen(workflow, runtime, "sqlite")
 
-        for result in (
-            state["node_results"]["call_api"],
-            persisted["node_results"]["call_api"],
-        ):
-            self.assertEqual(result["error"], EXTERNAL_CONNECTOR_DURABLE_FAILURE)
-        self.assertNotIn(private_marker, json.dumps(state, ensure_ascii=False))
-        self.assertNotIn(private_marker, json.dumps(persisted, ensure_ascii=False))
+        self.assert_connector_failure((state, persisted), EXTERNAL_CONNECTOR_DURABLE_FAILURE, private_marker)
 
     def test_external_connector_error_text_is_sanitized_before_durable_persistence(self):
         private_marker = "provider-response-detail-should-not-be-persisted"
@@ -689,16 +603,8 @@ class ExecutorTests(TestCase):
 
         workflow, runtime = _external_workflow(execute)
 
-        with TemporaryDirectory() as tmp:
-            state = LocalExecutor(
-                Path(tmp), storage="sqlite", connector_runtime=runtime
-            ).run(workflow)
-
-        self.assertEqual(
-            state["node_results"]["call_api"]["error"],
-            EXTERNAL_CONNECTOR_DURABLE_FAILURE,
-        )
-        self.assertNotIn(private_marker, json.dumps(state, ensure_ascii=False))
+        state = self.executor(storage="sqlite", connector_runtime=runtime).run(workflow)
+        self.assert_connector_failure((state,), EXTERNAL_CONNECTOR_DURABLE_FAILURE, private_marker)
 
     def test_external_connector_metadata_is_projected_before_durable_persistence(self):
         private_marker = "provider-value=private-secret"

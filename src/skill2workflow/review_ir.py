@@ -51,8 +51,18 @@ def connector_counts(nodes):
     return {"connector_node_count": sum(bound.values()), "side_effecting_node_count": bound["tool_call"]}
 
 
-def bound_report(report, label, limit):
-    # The indented representation contains every byte in the compact JSON plus whitespace.
-    if len(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")) > limit:
+REPORT_INDENT = 2
+
+
+def report_bytes(report):
+    return json.dumps(report, ensure_ascii=False, indent=REPORT_INDENT, allow_nan=False).encode("utf-8")
+
+
+def require_report_size(size, label, limit):
+    if size > limit:
         raise ValueError(f"{label} exceeds {limit} bytes")
+
+
+def bound_report(report, label, limit):
+    require_report_size(len(report_bytes(report)), label, limit)
     return report

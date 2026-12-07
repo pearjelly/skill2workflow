@@ -189,12 +189,24 @@ class SQLiteJobQueue(JobQueue):
     def close(self):
         self._connections.close()
 
+    def _has_work(self, source, parameters=()):
+        with self._connections.connection() as db:
+            return db.execute("select 1 " + source + " limit 1", parameters).fetchone() is not None
+
+    def recover(self, *, now=None):
+        epoch = time.time() if now is None else now
+        if self._has_work("from worker_jobs where status in ('leased','running') and lease_until<=?", (epoch,)):
+            super().recover(now=now)
+
     def _claim_rows(self, owner, count, lease, *, now):
+        source = "from worker_jobs j where " + CLAIMABLE.format(position="rowid")
+        if not self._has_work(source):
+            return []
+        # A peer may claim or cancel after the read; select again under the writer.
         with self._write() as db:
             epoch = time.time() if now is None else now
             rows = db.execute(
-                "select job_id,run_id,operation,request_json from worker_jobs j where "
-                + CLAIMABLE.format(position="rowid") + " order by j.rowid limit ?", (count,),
+                f"select job_id,run_id,operation,request_json {source} order by j.rowid limit ?", (count,),
             ).fetchall()
             db.executemany(
                 "update worker_jobs set status='leased', owner=?, lease_until=? where job_id=?",

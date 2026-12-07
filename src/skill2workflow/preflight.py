@@ -21,7 +21,8 @@ from ._skill_source import recorded_skill_line, source_field_hint
 from ._operator_text import operator_text as _operator_text
 from .artifact_io import publication_candidate_checksum
 from ._json_values import is_sha256
-from .review_ir import NodeReview, bound_report, connector_counts, review_safety, workflow_identity
+from .review_ir import (REPORT_INDENT, NodeReview, bound_report, connector_counts, report_bytes,
+                        require_report_size, review_safety, workflow_identity)
 from .compiler import validate_workflow_structured
 from .connectors import (
     ConnectorExecutionError, _HttpRequestBodyTooLarge,
@@ -150,7 +151,7 @@ class _PreflightInput:
         return self._value
 
     def report(self, workflow, *, http_mapping_checks=False, http_request_checks=False,
-               service_http_allowed_origins=None, mapping_hints=None, mapping_indices=None):
+               service_http_allowed_origins=None, mapping_hints=None, mapping_indices=None, check_size=True):
         if mapping_hints is not None:
             mapping_hints.clear()
         if mapping_indices is not None:
@@ -166,7 +167,7 @@ class _PreflightInput:
         return self._report(
             workflow, http_mapping_checks=http_mapping_checks,
             request_status=(lambda node: _http_request_status(node["connector"], service_http_allowed_origins))
-            if http_request_checks else None, mapping_hints=mapping_hints, mapping_indices=mapping_indices,
+            if http_request_checks else None, mapping_hints=mapping_hints, mapping_indices=mapping_indices, check_size=check_size,
         )
 
     def matches(self, workflow, report, mapping_hints=None):
@@ -191,7 +192,7 @@ class _PreflightInput:
             mapping_hints.update(checked_hints)
         return matches
 
-    def _report(self, workflow, *, http_mapping_checks, request_status, mapping_hints=None, mapping_indices=None):
+    def _report(self, workflow, *, http_mapping_checks, request_status, mapping_hints=None, mapping_indices=None, check_size=True):
         if not isinstance(workflow, dict):
             raise ValueError("workflow document must be a JSON object")
         errors = validate_workflow_structured(http_review_document(workflow) if request_status is not None else workflow)
@@ -202,7 +203,7 @@ class _PreflightInput:
         return _preflight_report(
             workflow, raw_nodes, effective_input, input_present=self.present, input_bytes=self._size,
             http_mapping_checks=http_mapping_checks, request_status=request_status,
-            mapping_hints=mapping_hints, mapping_indices=mapping_indices,
+            mapping_hints=mapping_hints, mapping_indices=mapping_indices, check_size=check_size,
         )
 
 
@@ -226,7 +227,7 @@ def _bounded_preflight_inputs(workflow, input_value, input_present):
 
 def _preflight_report(
     workflow, raw_nodes, effective_input, *, input_present, input_bytes,
-    http_mapping_checks=False, request_status=None, mapping_hints=None, mapping_indices=None, input_report=None,
+    http_mapping_checks=False, request_status=None, mapping_hints=None, mapping_indices=None, input_report=None, check_size=True,
 ):
     """Project an already validated graph and canonical input without reading them again."""
     http_request_checks = request_status is not None
@@ -320,7 +321,8 @@ def _preflight_report(
         result["http_requests"] = [
             {"node_id": node_id, "status": status} for node_id, status in request_statuses.items()
         ]
-    _check_size(result)
+    if check_size:
+        _check_size(result)
     if indices is not None:
         # Keep ordinals paired with the final, capped list, after static issues move forward.
         mapping_indices.extend(indices.get(_mapping_issue_key(issue)) for issue in issues)
@@ -499,18 +501,26 @@ def build_workflow_release_request_preflight(
     service_http_allowed_origins: Optional[Tuple[str, ...]] = None,
 ) -> Dict[str, object]:
     """Review an unpublished candidate without reading or reserving its registry target."""
-    report = build_workflow_preflight(
-        workflow, input_value, input_present=input_present, http_request_checks=True,
-        service_http_allowed_origins=service_http_allowed_origins,
+    report = _PreflightInput(input_value, input_present).report(
+        workflow, http_request_checks=True, service_http_allowed_origins=service_http_allowed_origins, check_size=False,
     )
-    # This is caller-supplied DSL, not evidence about a published version.
+    raw = report_bytes(report)
+    require_report_size(len(raw), "workflow preflight", MAX_WORKFLOW_PREFLIGHT_BYTES)
+    checksum = publication_candidate_checksum(workflow)
+    status = report["workflow"]["status"]
     report["workflow"]["status"] = "draft"
-    result = {
-        "schema_version": WORKFLOW_RELEASE_REQUEST_PREFLIGHT_SCHEMA_VERSION,
-        "candidate_checksum": publication_candidate_checksum(workflow),
-        "preflight": report,
-    }
-    return _check_size(result)
+    # Nesting adds one indent to every line after the first. JSON escapes line breaks inside strings.
+    size = len(raw) + raw.count(b"\n") * REPORT_INDENT + _REQUEST_ENVELOPE_BYTES + len("draft") - len(status)
+    require_report_size(size, "workflow preflight", MAX_WORKFLOW_PREFLIGHT_BYTES)
+    return _request_envelope(checksum, report)
+
+
+def _request_envelope(checksum, report):
+    return {"schema_version": WORKFLOW_RELEASE_REQUEST_PREFLIGHT_SCHEMA_VERSION,
+            "candidate_checksum": checksum, "preflight": report}
+
+
+_REQUEST_ENVELOPE_BYTES = len(report_bytes(_request_envelope("0" * 64, 0))) - 1
 
 
 def build_workflow_release_target_review(

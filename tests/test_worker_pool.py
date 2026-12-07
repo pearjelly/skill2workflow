@@ -96,6 +96,67 @@ class WorkerPoolTests(IsolatedAsyncioTestCase):
                 await asyncio.wait_for(hit.wait(), 10)
             await check_worker_continuity(self, self.pool, self.request, job)
 
+    async def test_idle_claim_and_recovery_read_past_a_peer_writer(self):
+        import sqlite3
+        from contextlib import closing, contextmanager
+
+        queue = self.pool.queue
+        first = queue.enqueue("signal", "root", {}, None, "")
+        queue.claim("owner", 1, 10, now=100)
+        self.assertTrue(queue.begin(first["job_id"], "owner", now=100))
+        second = queue.enqueue("resume", "root", {}, None, "")
+
+        connect = queue._connections.connection
+
+        @contextmanager
+        def short_wait():
+            with connect() as db:
+                db.execute("pragma busy_timeout=50")
+                yield db
+
+        with closing(sqlite3.connect(self.control.executor.store.db_path)) as peer:
+            peer.execute("begin immediate")
+            peer.execute("update worker_jobs set status='succeeded' where job_id=?", (first["job_id"],))
+            with patch.object(queue._connections, "connection", short_wait):
+                with self.subTest(probe="claim blocked continuation"):
+                    self.assertEqual(queue.claim("standby", 1, 10, now=105), [])
+                with self.subTest(probe="recover live lease"):
+                    queue.recover(now=105)
+            peer.commit()
+        claimed, = queue.claim("standby", 1, 10, now=106)
+        self.assertEqual(claimed["job_id"], second["job_id"])
+
+    async def test_worker_rechecks_eligibility_and_expiry_after_another_writer_commits(self):
+        import sqlite3
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import closing
+        from threading import Event, get_ident
+        from tests.support.lease_races import trace_writer
+
+        queue = self.pool.queue
+        leased = queue.enqueue("resume", "alpha", {}, None, "")
+        queue.claim("owner", 1, 10, now=100)
+        pending = queue.enqueue("signal", "bravo", {}, None, "")
+        with ThreadPoolExecutor(1) as pool, closing(sqlite3.connect(self.control.executor.store.db_path)) as peer:
+            for change, operation, expected in (
+                (("status='cancelled'", pending), lambda: queue.claim("racer", 1, 10, now=101), []),
+                (("lease_until=150", leased), lambda: queue.recover(now=120), None),
+            ):
+                assignment, job = change
+                peer.execute("update worker_jobs set " + assignment + " where job_id=?", (job["job_id"],))
+                attempting = Event()
+                with trace_writer(queue._connections, "connection", get_ident, attempting):
+                    result = pool.submit(operation)
+                    try:
+                        self.assertTrue(attempting.wait(3))
+                    finally:
+                        peer.commit()
+                    self.assertEqual(result.result(timeout=3), expected)
+        self.assertTrue(queue.begin(leased["job_id"], "owner", now=130))
+        self.assertEqual(queue.get(pending["job_id"])["status"], "cancelled")
+        queue.recover(now=150)
+        self.assertEqual(queue.get(leased["job_id"])["status"], "uncertain")
+
     async def test_worker_renews_only_claims_bound_to_live_tasks(self):
         from threading import Event
 
